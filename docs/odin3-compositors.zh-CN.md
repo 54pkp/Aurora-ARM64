@@ -79,6 +79,12 @@
 
 [只读平面工具](../tools/odin3-planes.c)面向已启动的 Odin 3 实体显示会话。它只报告活动平面的元数据，不映射或读取像素。打开只读描述符，仅为这个描述符启用 atomic 属性查询。两次读取的帧缓冲或方向有变化时标记 stable=false。没有显式 modifier 时返回 null，不推断为线性。对照 [Linux DRM UAPI](https://docs.kernel.org/gpu/drm-uapi.html) 和 [旋转位定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_blend.c#L264-L285)。不能靠一次采样判断持续直出。
 
+### 实体内屏的只读基线
+
+用[2dd7069 构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49367679730)的工具在原有 Gamescope 会话、Aurora 前台时取三次快照，间隔约 150 ms。每次读取中，两个活动主平面 68、89 的属性在查询缓冲区前后一致。两者的源区和缓冲区均为 1920×1080，目标为 1080×1920，AR24，modifier 为 0x0500000000000001（高通压缩），旋转掩码为 8。不同快照间允许切换缓冲区。未记录实际像素、账户数据或绝对时间。
+
+这说明本机驱动及当前显示链路能够处理这种压缩格式和硬件旋转，尚不清楚缓冲区来自游戏还是合成器。不能把此次观察记作 Sway 或 KWin 的直出结果。原会话使用的 DRM 270° 与 Sway 配置字符串中的数值没有直接对应关系。首次独立实屏应先用不对称的四角图案、触摸坐标和属性快照确认方向，再比较常规合成和旋转直出。
+
 ## 复测入口
 
 [隔离脚本](../tools/odin3-wayland-matrix.py)使用[共用的 Bubblewrap 隔离检查](../tools/odin3-wayland-probe.py)。工作目录仅放已校验的测试文件。将 Aurora-Linux-aarch64、Sway-Odin3-aarch64、可选 Odin3-Sway-Rotation-Lab 按归档目录解开，将 [odin3-present](../tools/odin3-present.c) 可执行文件放在同一级。可选的 Fedora 44 已验签 RPM 解至 fedora/usr。客户端只使用演示数据。每行是单独一次测试。

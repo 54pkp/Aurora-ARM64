@@ -2498,5 +2498,152 @@
         0
       ]
     }
+  ],
+  "plane_reader": "2dd70692e84b0f2ee55776b778361c9803d23e30",
+  "existing_gamescope_session_only": [
+    [
+      {
+        "plane": 68,
+        "type": "primary",
+        "stable": true,
+        "rotation_mask": 8,
+        "source_xywh": [
+          0,
+          0,
+          1920,
+          1080
+        ],
+        "destination": [
+          1080,
+          1920
+        ],
+        "buffer": [
+          1920,
+          1080
+        ],
+        "fourcc": "AR24",
+        "modifier": "0x0500000000000001",
+        "qcom_compressed": true
+      },
+      {
+        "plane": 89,
+        "type": "primary",
+        "stable": true,
+        "rotation_mask": 8,
+        "source_xywh": [
+          0,
+          0,
+          1920,
+          1080
+        ],
+        "destination": [
+          1080,
+          1920
+        ],
+        "buffer": [
+          1920,
+          1080
+        ],
+        "fourcc": "AR24",
+        "modifier": "0x0500000000000001",
+        "qcom_compressed": true
+      }
+    ],
+    [
+      {
+        "plane": 68,
+        "type": "primary",
+        "stable": true,
+        "rotation_mask": 8,
+        "source_xywh": [
+          0,
+          0,
+          1920,
+          1080
+        ],
+        "destination": [
+          1080,
+          1920
+        ],
+        "buffer": [
+          1920,
+          1080
+        ],
+        "fourcc": "AR24",
+        "modifier": "0x0500000000000001",
+        "qcom_compressed": true
+      },
+      {
+        "plane": 89,
+        "type": "primary",
+        "stable": true,
+        "rotation_mask": 8,
+        "source_xywh": [
+          0,
+          0,
+          1920,
+          1080
+        ],
+        "destination": [
+          1080,
+          1920
+        ],
+        "buffer": [
+          1920,
+          1080
+        ],
+        "fourcc": "AR24",
+        "modifier": "0x0500000000000001",
+        "qcom_compressed": true
+      }
+    ],
+    [
+      {
+        "plane": 68,
+        "type": "primary",
+        "stable": true,
+        "rotation_mask": 8,
+        "source_xywh": [
+          0,
+          0,
+          1920,
+          1080
+        ],
+        "destination": [
+          1080,
+          1920
+        ],
+        "buffer": [
+          1920,
+          1080
+        ],
+        "fourcc": "AR24",
+        "modifier": "0x0500000000000001",
+        "qcom_compressed": true
+      },
+      {
+        "plane": 89,
+        "type": "primary",
+        "stable": true,
+        "rotation_mask": 8,
+        "source_xywh": [
+          0,
+          0,
+          1920,
+          1080
+        ],
+        "destination": [
+          1080,
+          1920
+        ],
+        "buffer": [
+          1920,
+          1080
+        ],
+        "fourcc": "AR24",
+        "modifier": "0x0500000000000001",
+        "qcom_compressed": true
+      }
+    ]
   ]
 }
