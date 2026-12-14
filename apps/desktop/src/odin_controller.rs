@@ -1,0 +1,275 @@
+//! Short-lived setup, then one blocking wait for Aurora's exit or a stop signal.
+//! This is a separate process launched immediately before the shell execs Aurora.
+
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::{fs::MetadataExt, process::parent_id};
+use std::path::Path;
+use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
+use tokio::time::{sleep, timeout};
+use zbus::{Connection, Proxy};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const SERVICE: &str = "org.shadowblip.InputPlumber";
+const DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+const COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
+const ORIGINAL: [&str; 3] = ["deck-uhid", "keyboard", "mouse"];
+const AUGMENTED: [&str; 4] = ["deck-uhid", "keyboard", "mouse", "xb360"];
+
+pub fn run() {
+    if std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    if let Err(e) = guard() {
+        eprintln!("aurora-pad: {e}");
+    }
+}
+
+fn guard() -> Result<()> {
+    let pid: u32 = std::env::args_os().nth(2).and_then(|arg| arg.to_str()?.parse().ok()).ok_or("invalid parent PID")?;
+    if pid <= 1 || pid != parent_id() {
+        return Ok(());
+    }
+    let watch = Watch::new(pid)?;
+    // Allow the shell to exec Aurora and its SDL reader to open the Deck pad.
+    let parent = Path::new("/proc").join(pid.to_string());
+    if watch.stopped(2000)? || !same_parent(pid, &parent)? || has_pad(&parent)? {
+        return Ok(());
+    }
+    let rt = Builder::new_current_thread().enable_all().build()?;
+    let original = rt.block_on(async { timeout(Duration::from_secs(3), Controller::read()).await })??;
+    if !original.matches(&ORIGINAL) || !same_parent(pid, &parent)? || has_pad(&parent)? || watch.stopped(0)? {
+        return Ok(());
+    }
+    // Arm cleanup before sending the request. A timeout may still mean the
+    // service accepted the change. Only an exact match is eligible for rollback.
+    let session = Session { rt: &rt, original };
+    rt.block_on(async { timeout(Duration::from_secs(5), session.original.add_xbox()).await })??;
+    if !watch.stopped(1000)? {
+        let active = rt.block_on(async { timeout(Duration::from_secs(3), Controller::read()).await })??;
+        if !session.original.owns(&active) {
+            return Err("temporary controller targets not confirmed".into());
+        }
+        eprintln!("aurora-pad: temporary xb360 target active");
+        watch.stopped(-1)?;
+    }
+    Ok(())
+}
+
+fn same_parent(pid: u32, parent: &Path) -> io::Result<bool> {
+    let ours = fs::metadata("/proc/self/exe")?;
+    let theirs = fs::metadata(parent.join("exe"))?;
+    Ok(parent_id() == pid && (ours.dev(), ours.ino()) == (theirs.dev(), theirs.ino()))
+}
+
+// Conservative duplicate prevention, matching the previous session helper.
+// Only inspect symlink names. Never open the input devices or read events.
+fn has_pad(parent: &Path) -> io::Result<bool> {
+    for fd in fs::read_dir(parent.join("fd"))? {
+        let path = match fs::read_link(fd?.path()) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if ["/dev/input/event", "/dev/input/js", "/dev/hidraw"].iter().any(|prefix| path.as_os_str().as_encoded_bytes().starts_with(prefix.as_bytes())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct Controller {
+    owner: String,
+    name: String,
+    targets: Vec<String>,
+}
+
+impl Controller {
+    async fn read() -> Result<Self> {
+        // Use a fresh snapshot and pin calls to a unique owner. Never start a
+        // stopped service or overwrite a restarted InputPlumber's configuration.
+        let bus = Connection::system().await?;
+        let dbus = Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        let owner: String = dbus.call("GetNameOwner", &(SERVICE,)).await?;
+        let pad = Proxy::new(&bus, owner.as_str(), DEVICE, COMPOSITE).await?;
+        let name: String = pad.get_property("Name").await?;
+        let paths: Vec<String> = pad.get_property("TargetDevices").await?;
+        drop(pad);
+        let mut targets = Vec::new();
+        for path in paths {
+            let target = Proxy::new(&bus, owner.as_str(), path.as_str(), "org.shadowblip.Input.Target").await?;
+            targets.push(target.get_property::<String>("DeviceType").await?);
+        }
+        Ok(Self { owner, name, targets })
+    }
+
+    fn matches(&self, expected: &[&str]) -> bool {
+        let mut types: Vec<&str> = self.targets.iter().map(String::as_str).collect();
+        types.sort_unstable();
+        self.name == "AYN Odin 3" && types.as_slice() == expected
+    }
+
+    fn owns(&self, current: &Self) -> bool {
+        self.matches(&ORIGINAL) && self.owner == current.owner && current.matches(&AUGMENTED)
+    }
+
+    async fn set(&self, targets: &[String]) -> Result<()> {
+        let bus = Connection::system().await?;
+        let pad = Proxy::new(&bus, self.owner.as_str(), DEVICE, COMPOSITE).await?;
+        pad.call::<_, _, ()>("SetTargetDevices", &(targets,)).await?;
+        Ok(())
+    }
+
+    async fn add_xbox(&self) -> Result<()> {
+        let mut targets = self.targets.clone();
+        targets.push("xb360".into());
+        self.set(&targets).await
+    }
+}
+
+struct Session<'a> {
+    rt: &'a Runtime,
+    original: Controller,
+}
+
+impl Session<'_> {
+    async fn restore(&self) -> Result<()> {
+        // InputPlumber recreates targets asynchronously. A quick parent exit
+        // or a transient missing object can race the first snapshot.
+        let mut requested = false;
+        for attempt in 0..5 {
+            if attempt != 0 {
+                sleep(Duration::from_millis(300)).await;
+            }
+            let current = match Controller::read().await {
+                Err(_) if attempt < 4 => continue,
+                other => other?,
+            };
+            if self.original.owner != current.owner || current.name != self.original.name {
+                return Ok(());
+            }
+            if requested && current.matches(&ORIGINAL) {
+                eprintln!("aurora-pad: original controller targets restored");
+                return Ok(());
+            }
+            if !requested && self.original.owns(&current) {
+                match self.original.set(&self.original.targets).await {
+                    Err(_) if attempt < 3 => continue,
+                    other => other?,
+                }
+                requested = true;
+            } else if !current.matches(&AUGMENTED) && current.targets.len() >= AUGMENTED.len() {
+                return Ok(());
+            }
+        }
+        if requested { Err("restored targets not confirmed".into()) } else { Ok(()) }
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        match self.rt.block_on(async { timeout(Duration::from_secs(5), self.restore()).await }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("aurora-pad: restore failed: {e}"),
+            Err(_) => eprintln!("aurora-pad: restore timed out"),
+        }
+    }
+}
+
+struct Watch {
+    parent: OwnedFd,
+    signals: OwnedFd,
+}
+
+impl Watch {
+    fn new(pid: u32) -> io::Result<Self> {
+        // SAFETY: run before starting any threads in this dedicated process.
+        // The initialized mask stays blocked until exit, including during
+        // rollback, so signal handlers never need to perform D-Bus work.
+        unsafe {
+            libc::prctl(libc::PR_SET_NAME, c"aurora-pad".as_ptr(), 0, 0, 0);
+            let mut mask = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut mask);
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::sigaddset(&mut mask, sig);
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let signals = OwnedFd::from_raw_fd(fd);
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int;
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { parent: OwnedFd::from_raw_fd(fd), signals })
+        }
+    }
+
+    fn stopped(&self, timeout_ms: i32) -> io::Result<bool> {
+        let mut fds = [&self.parent, &self.signals].map(|fd| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        // SAFETY: both file descriptors and the writable array live through poll.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 { Err(io::Error::last_os_error()) } else { Ok(ready != 0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{fs::symlink, net::UnixStream};
+
+    fn odin(types: &[&str]) -> Controller {
+        Controller { owner: ":1.10".into(), name: "AYN Odin 3".into(), targets: types.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn only_manage_the_expected_controller_and_exact_target_sets() {
+        let original = odin(&["mouse", "deck-uhid", "keyboard"]);
+        assert!(original.matches(&ORIGINAL));
+        assert!(!odin(&["mouse", "mouse", "keyboard"]).matches(&ORIGINAL));
+        let mut current = odin(&["xb360", "mouse", "keyboard", "deck-uhid"]);
+        assert!(!current.matches(&ORIGINAL));
+        assert!(original.owns(&current));
+        current.owner = ":1.11".into();
+        assert!(!original.owns(&current));
+        current.owner.clone_from(&original.owner);
+        current.name = "Other controller".into();
+        assert!(!original.owns(&current));
+        assert!(!original.owns(&odin(&["xb360", "keyboard", "mouse"])));
+        assert!(!original.owns(&odin(&["xb360", "deck-uhid", "keyboard", "mouse", "ds5"])));
+    }
+
+    #[test]
+    fn open_input_descriptor_prevents_a_duplicate_without_reading_events() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-pad-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("fd")).unwrap();
+        symlink("/dev/null", root.join("fd/0")).unwrap();
+        assert!(!has_pad(&root).unwrap());
+        for path in ["/dev/input/event17", "/dev/input/js0", "/dev/hidraw2"] {
+            symlink(path, root.join("fd/1")).unwrap();
+            assert!(has_pad(&root).unwrap());
+            fs::remove_file(root.join("fd/1")).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn either_exit_or_signal_wakes_the_guard() {
+        for exit in [true, false] {
+            let (a, parent) = UnixStream::pair().unwrap();
+            let (b, signal) = UnixStream::pair().unwrap();
+            let watch = Watch { parent: a.into(), signals: b.into() };
+            assert!(!watch.stopped(0).unwrap());
+            if exit { drop(parent) } else { drop(signal) }
+            assert!(watch.stopped(200).unwrap());
+        }
+    }
+}

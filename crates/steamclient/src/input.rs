@@ -586,6 +586,56 @@ fn current_slot(handle: u64) -> Option<usize> {
 }
 
 const ALL: u64 = u64::MAX;
+const MAX_ACTIVE_LAYERS: usize = 16; // STEAM_INPUT_MAX_ACTIVE_LAYERS in ISteamInput.
+
+#[derive(Clone, Copy)]
+enum ActionUpdate {
+    Set(u64),
+    Activate(u64),
+    Deactivate(u64),
+    ClearLayers,
+}
+
+impl Input {
+    fn action_state(&self, handle: u64) -> Option<&(u64, Vec<u64>)> {
+        self.active.get(&handle).or_else(|| self.active.get(&ALL))
+    }
+
+    fn update_actions(&mut self, handle: u64, update: ActionUpdate) {
+        use ActionUpdate::*;
+        // https://partner.steamgames.com/doc/features/steam_controller/action_set_layers
+        let apply = |(current, layers): &mut (u64, Vec<u64>)| match update {
+            Set(set) if *current != set => {
+                *current = set;
+                layers.clear();
+            }
+            Activate(layer) if !layers.contains(&layer) => layers.push(layer),
+            Deactivate(layer) => layers.retain(|&l| l != layer),
+            ClearLayers => layers.clear(),
+            _ => {}
+        };
+        let activating = matches!(update, Set(_) | Activate(_));
+        if handle == ALL {
+            // Keep the shared default and each controller's overrides in sync.
+            // A set change clears only the controllers switching sets.
+            if activating {
+                self.active.entry(ALL).or_insert((1, Vec::new()));
+            }
+            self.active.values_mut().for_each(apply);
+        } else if let Some(state) = self.active.get_mut(&handle) {
+            apply(state);
+        } else if let Some(mut state) = self.active.get(&ALL).cloned().or_else(|| activating.then(|| (1, Vec::new()))) {
+            // A first per-device edit inherits the last broadcast, including layers.
+            apply(&mut state);
+            self.active.insert(handle, state);
+        }
+    }
+
+    fn reported_layers(&self, handle: u64) -> &[u64] {
+        // GetActiveActionSetLayers callers provide exactly MAX_ACTIVE_LAYERS slots.
+        self.action_state(handle).map_or(&[], |(_, layers)| &layers[..layers.len().min(MAX_ACTIVE_LAYERS)])
+    }
+}
 
 /// The pad, the active set's name, active layers, and calibration context for a controller.
 fn context(s: &mut Input, handle: u64) -> Option<(Pad, bool, PadCalibration, String, Vec<String>)> {
@@ -595,7 +645,7 @@ fn context(s: &mut Input, handle: u64) -> Option<(Pad, bool, PadCalibration, Str
     if !entry.calibrated && c.nintendo_layout {
         entry.pad.buttons = pads_shm::swap_nintendo_buttons(entry.pad.buttons);
     }
-    let (set, layers) = s.active.get(&handle).or_else(|| s.active.get(&ALL)).cloned().unwrap_or((1, Vec::new()));
+    let (set, layers) = s.action_state(handle).cloned().unwrap_or((1, Vec::new()));
     let name = |h: u64| s.sets.get(h.saturating_sub(1) as usize).cloned().unwrap_or_default();
     Some((entry.pad, entry.calibrated, c, name(set), layers.into_iter().map(name).collect()))
 }
@@ -674,43 +724,28 @@ extern "C" fn set_handle(_t: This, name: *const c_char) -> u64 {
 }
 
 extern "C" fn activate_set(_t: This, handle: u64, set: u64) {
-    let mut s = st();
-    if handle == ALL {
-        s.active.retain(|_, (cur, _)| {
-            *cur = set;
-            true
-        });
-    }
-    s.active.entry(handle).or_default().0 = set;
+    st().update_actions(handle, ActionUpdate::Set(set));
 }
 
 extern "C" fn current_set(_t: This, handle: u64) -> u64 {
-    st().active.get(&handle).map(|a| a.0).unwrap_or(0)
+    st().action_state(handle).map_or(0, |a| a.0)
 }
 
 extern "C" fn activate_layer(_t: This, handle: u64, layer: u64) {
-    let mut s = st();
-    let layers = &mut s.active.entry(handle).or_insert((1, Vec::new())).1;
-    if !layers.contains(&layer) {
-        layers.push(layer);
-    }
+    st().update_actions(handle, ActionUpdate::Activate(layer));
 }
 
 extern "C" fn deactivate_layer(_t: This, handle: u64, layer: u64) {
-    if let Some(a) = st().active.get_mut(&handle) {
-        a.1.retain(|l| *l != layer);
-    }
+    st().update_actions(handle, ActionUpdate::Deactivate(layer));
 }
 
 extern "C" fn deactivate_layers(_t: This, handle: u64) {
-    if let Some(a) = st().active.get_mut(&handle) {
-        a.1.clear();
-    }
+    st().update_actions(handle, ActionUpdate::ClearLayers);
 }
 
 extern "C" fn active_layers(_t: This, handle: u64, out: *mut u64) -> i32 {
     let s = st();
-    let layers = s.active.get(&handle).map(|a| a.1.clone()).unwrap_or_default();
+    let layers = s.reported_layers(handle);
     for (i, l) in layers.iter().enumerate() {
         if !out.is_null() {
             unsafe { out.add(i).write_unaligned(*l) };
@@ -912,6 +947,73 @@ extern "C" fn translate_origin(_t: This, _kind: i32, o: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_set_changes_clear_layers_but_repeats_preserve_order() {
+        use ActionUpdate::*;
+        let mut s = Input::default();
+        s.update_actions(1, Set(10));
+        s.update_actions(1, Activate(11));
+        s.update_actions(1, Activate(12));
+        s.update_actions(1, Set(10));
+        s.update_actions(1, Activate(11));
+        assert_eq!(s.reported_layers(1), &[11, 12]);
+        s.update_actions(1, Deactivate(11));
+        s.update_actions(1, Activate(11));
+        assert_eq!(s.reported_layers(1), &[12, 11]);
+        s.update_actions(1, Set(20));
+        assert_eq!(s.action_state(1).unwrap().0, 20);
+        assert!(s.reported_layers(1).is_empty());
+    }
+
+    #[test]
+    fn action_set_broadcast_preserves_per_device_state() {
+        use ActionUpdate::*;
+        let mut s = Input::default();
+        s.update_actions(ALL, Set(10));
+        s.update_actions(ALL, Activate(11));
+        s.update_actions(1, Activate(12));
+        assert_eq!(s.action_state(1).unwrap().0, 10);
+        assert_eq!(s.reported_layers(1), &[11, 12]);
+        assert_eq!(s.reported_layers(2), &[11]);
+        s.update_actions(2, Set(20));
+        assert!(s.reported_layers(2).is_empty());
+        s.update_actions(2, Activate(21));
+        s.update_actions(ALL, Set(10));
+        assert_eq!(s.reported_layers(1), &[11, 12]);
+        assert_eq!(s.action_state(2).unwrap().0, 10);
+        assert!(s.reported_layers(2).is_empty());
+        s.update_actions(ALL, Activate(13));
+        s.update_actions(ALL, Activate(11));
+        assert_eq!(s.reported_layers(1), &[11, 12, 13]);
+        assert_eq!(s.reported_layers(2), &[13, 11]);
+        assert_eq!(s.reported_layers(3), &[11, 13]);
+        s.update_actions(3, Deactivate(11));
+        assert_eq!(s.reported_layers(3), &[13]);
+        s.update_actions(ALL, Deactivate(13));
+        assert_eq!(s.reported_layers(1), &[11, 12]);
+        assert_eq!(s.reported_layers(2), &[11]);
+        assert!(s.reported_layers(3).is_empty());
+        s.update_actions(ALL, ClearLayers);
+        for handle in [1, 2, 3, ALL] {
+            assert_eq!(s.action_state(handle).unwrap().0, 10);
+            assert!(s.reported_layers(handle).is_empty());
+        }
+    }
+
+    #[test]
+    fn action_set_output_respects_sdk_buffer_size() {
+        use ActionUpdate::*;
+        let mut s = Input::default();
+        s.update_actions(ALL, ClearLayers);
+        s.update_actions(1, Deactivate(11));
+        assert!(s.action_state(1).is_none());
+        s.update_actions(1, Set(10));
+        for layer in 11..=27 {
+            s.update_actions(1, Activate(layer));
+        }
+        assert_eq!(s.reported_layers(1).len(), 16);
+    }
 
     const CONFIG: &str = r##""controller_mappings"
 {

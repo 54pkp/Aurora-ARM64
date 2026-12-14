@@ -48,6 +48,13 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
     let force_official = false;
 
     let executable = launch_exe(app, install_dir).filter(|path| path.is_file());
+    // A missing mount, tool or game file doesn't require the Steam UI.
+    // Keep the actual plan error and let spawn report it without a handoff.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if executable.is_none() {
+        let reason = linux::plan(app, install_dir).err().unwrap_or_else(|| format!("{} isn't installed completely", app.name));
+        return LaunchMode::NoSteam { reason };
+    }
     let use_host = host_ready && !force_official && executable.is_some();
     let ac = anti_cheat(app, install_dir);
     if !use_host {
@@ -648,7 +655,11 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
                 .env("SteamGameId", &game_id)
                 .env("SteamOverlayGameId", &game_id);
         }
-        return opts.wrap(cmd).spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
+        let cmd = opts.wrap(cmd);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let cmd = odin_scope(cmd, steam_app_id);
+        let mut cmd = cmd;
+        return cmd.spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
     {
@@ -694,12 +705,49 @@ pub fn non_steam_compat_data(exe: &str, steam_app_id: Option<u32>) -> Option<Pat
 /// rebuilding the command for a wrapper would drop it.
 fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, cmd: Command) -> Command {
     let cmd = opts.wrap(cmd);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let cmd = odin_scope(cmd, Some(app.app_id));
     #[cfg(target_os = "linux")]
     if colon::colon_folder(install_dir).is_some() && linux::plan(app, install_dir).is_ok_and(|p| !p.uses_proton()) {
         return colon::redirect(cmd, install_dir);
     }
     let _ = app;
     cmd
+}
+
+/// Track all descendants in the Aurora Wayland session, including launchers
+/// which create new process groups. This identifies a launch, not focus.
+/// Use an independent scope per launch, never a global focus lock. The suffix
+/// identifies the launcher owning the scope. The game retains its own PGID.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn odin_scope(mut cmd: Command, app_id: Option<AppId>) -> Command {
+    let active = std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
+    cmd.env_remove("AURORA_ODIN_SESSION");
+    if !active || !Path::new("/usr/bin/systemd-run").is_file() {
+        return cmd;
+    }
+    odin_scoped_command(cmd, app_id, std::process::id())
+}
+
+#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+fn odin_scoped_command(cmd: Command, app_id: Option<AppId>, owner: u32) -> Command {
+    let Some(id) = app_id.filter(|&id| id != 0) else { return cmd };
+    // Use argv directly, not a shell. In particular, neither systemd nor
+    // Aurora should expand dollar signs in paths or player-supplied arguments.
+    // Do not let a missing executable turn into a successful wrapper spawn.
+    if Path::new(cmd.get_program()).is_absolute() && !Path::new(cmd.get_program()).is_file() {
+        return cmd;
+    }
+    UserOptions {
+        wrapper: vec![
+            "/usr/bin/systemd-run".into(), "--user".into(), "--scope".into(),
+            "--quiet".into(), "--collect".into(), "--expand-environment=no".into(),
+            format!("--unit=app-aurora-game{id}-{owner}.scope"),
+            format!("--description=Aurora game {id}"), "--".into(),
+        ],
+        ..Default::default()
+    }.wrap(cmd)
 }
 
 /// The game's own command plus the player's arguments; their variables and
@@ -3598,6 +3646,46 @@ mod tests {
         assert_eq!(executable(&app, &install_dir), Some(install_dir.join(legacy_exe)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn odin_scope_preserves_arguments_environment_and_shortcut_identity() {
+        use std::ffi::OsStr;
+        let mut game = Command::new("/bin/true");
+        game.args(["--", "$HOME", "中文 名称"]).current_dir("/tmp")
+            .env("SteamAppId", "0").env("SteamGameId", "example").env_remove("AURORA_ODIN_SESSION");
+        let launch = odin_scoped_command(game, Some(3_000_000_123), 42);
+        assert_eq!(launch.get_program(), "/usr/bin/systemd-run");
+        assert_eq!(launch.get_current_dir(), Some(Path::new("/tmp")));
+        let args: Vec<_> = launch.get_args().collect();
+        assert!(args.contains(&OsStr::new("--unit=app-aurora-game3000000123-42.scope")));
+        assert!(args.contains(&OsStr::new("--expand-environment=no")));
+        assert!(args.contains(&OsStr::new("--collect")));
+        assert_eq!(args[args.len() - 5..], ["--", "/bin/true", "--", "$HOME", "中文 名称"]);
+        let env: std::collections::HashMap<_, _> = launch.get_envs().collect();
+        assert_eq!(env[OsStr::new("SteamAppId")], Some(OsStr::new("0")));
+        assert_eq!(env[OsStr::new("SteamGameId")], Some(OsStr::new("example")));
+        assert_eq!(env[OsStr::new("AURORA_ODIN_SESSION")], None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn odin_scope_never_invents_an_id_or_hides_a_missing_binary() {
+        for id in [Some(0), None] {
+            assert_eq!(odin_scoped_command(Command::new("/bin/true"), id, 1).get_program(), "/bin/true");
+        }
+        let p = "/missing-aurora-odin-scope-test/program";
+        assert_eq!(odin_scoped_command(Command::new(p), Some(123), 1).get_program(), p);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn launch_host_policy_missing_launch_plan_is_a_local_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = OwnedApp { app_id: 4_000_000_224, name: "Missing".into(), ..Default::default() };
+        let mode = mode_with_host(&app, dir.path(), 2, false);
+        assert!(matches!(mode, LaunchMode::NoSteam { reason } if reason.contains("no launch option")));
     }
 
     #[test]

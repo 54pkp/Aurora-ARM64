@@ -2,11 +2,26 @@
 set -eu
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
-# Only when Gamescope selected Aurora as its primary client for this session.
-unset AURORA_ODIN_SESSION
-CLIENTCMD=${CLIENTCMD:-}
-if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] && [ "${CLIENTCMD%% *}" = "$base/launch-aurora" ] && ! pgrep -x steam >/dev/null 2>&1; then
+role=${AURORA_KWIN_SESSION:-}
+unset AURORA_ODIN_SESSION AURORA_KWIN_SESSION AURORA_WAYLAND_PROBE
+if [ -n "$role" ]; then
+  : "${WAYLAND_DISPLAY:?missing compositor socket}"
   export AURORA_ODIN_SESSION=1
-  /usr/bin/python3 "$base/libexec/odin-session.py" "$$" &
+  if [ "${AURORA_PREVIOUS_CONFIG+x}" = x ]; then
+    if [ -n "$AURORA_PREVIOUS_CONFIG" ]; then
+      export XDG_CONFIG_HOME="$AURORA_PREVIOUS_CONFIG"
+    else
+      unset XDG_CONFIG_HOME
+    fi
+    unset AURORA_PREVIOUS_CONFIG
+  fi
+  if [ "$role" = probe ]; then
+    # Probe has no user account, gamepad or X11 connection.
+    unset DISPLAY
+    export AURORA_WAYLAND_PROBE=1
+    exec "$base/aurora" --separate --demo --no-local --no-auto-login --lang=zh-CN --steam-deck
+  fi
+  [ "$role" = drm ] || exit 2
+  "$base/aurora" --odin-controller-guard "$$" &
 fi
-exec "$base/aurora" --steam-deck "$@"
+exec "$base/aurora" --steam-deck --lang=zh-CN "$@"

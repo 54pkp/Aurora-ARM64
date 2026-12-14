@@ -31,7 +31,7 @@ jobs:
             cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev \
             libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
-            dbus-x11 xauth x11-utils xvfb libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 fonts-noto-cjk
+            dbus-x11 xauth x11-utils xvfb libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 fonts-noto-cjk weston
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
       - uses: Swatinem/rust-cache@v2
@@ -55,11 +55,10 @@ jobs:
           cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
           mkdir -p "dist/$name/libexec"
           mv "dist/$name/aurora-html-helper" "dist/$name/libexec/"
-          install -m 755 packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
-          install -m 644 packaging/odin3/libexec/odin-session.py "dist/$name/libexec/"
+          install -m 755 packaging/odin3/start-aurora-wayland packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
+          sh -n "dist/$name/start-aurora-wayland"
           sh -n "dist/$name/launch-aurora"
           sh -n "dist/$name/aurora-html-helper"
-          python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("packaging/odin3/libexec/odin-session.py").read_text())'
           cd dist
           tar -czf "$name.tar.gz" "$name"
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
@@ -89,12 +88,44 @@ jobs:
           xwininfo -root -tree
           exit 1
           EOF
+      - name: Verify native Wayland using a private headless compositor
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          unset DISPLAY
+          dbus-run-session -- bash -eu <<'EOF'
+          weston --backend=headless-backend.so --socket=aurora-test --idle-time=0 --width=1280 --height=720 >"$HOME/weston.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..40}; do
+            if [ -S "$XDG_RUNTIME_DIR/aurora-test" ]; then break; fi
+            sleep 0.25
+          done
+          test -S "$XDG_RUNTIME_DIR/aurora-test" || { cat "$HOME/weston.log"; exit 1; }
+          WAYLAND_DISPLAY=aurora-test AURORA_KWIN_SESSION=probe dist/Aurora-Linux-aarch64/launch-aurora >"$HOME/probe.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..40}; do
+            if grep -qF 'Aurora: native Wayland viewport confirmed' "$HOME/probe.log"; then
+              sleep 3
+              kill -0 "$pid"
+              exit 0
+            fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.5
+          done
+          cat "$HOME/weston.log" "$HOME/probe.log"
+          exit 1
+          EOF
       - name: Run platform-neutral tests
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
-          cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_prefers_ launch_host_policy_ proton_architecture_
-          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut
+          cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_prefers_ launch_host_policy_ proton_architecture_ odin_scope_
+          cargo test --release --locked -p steamclient --lib -- input::tests::action_set_
+          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut links::arm_desktop::tests odin_controller::
       - uses: actions/upload-artifact@v7
         with:
           name: Aurora-Linux-aarch64

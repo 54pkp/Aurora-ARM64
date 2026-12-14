@@ -171,7 +171,7 @@ pub fn credentials(account: &str) -> Option<SavedAccount> {
     static MIGRATION: std::sync::Once = std::sync::Once::new();
     let dir = config_dir();
     MIGRATION.call_once(|| {
-        if std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none() {
+        if std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none() && std::env::var_os("AURORA_ODIN_SESSION").is_none() {
             migrate_fallback_with(&dir, &secrets::OsKeyring);
         }
     });

@@ -288,7 +288,13 @@ impl BigPicture {
             deck_preview,
             windowed,
             fullscreen_asked: f64::NEG_INFINITY,
-            pad: Some(input::spawn(ctx.clone())),
+            pad: if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && std::env::var_os("AURORA_WAYLAND_PROBE").is_some()
+            {
+                None
+            } else {
+                Some(input::spawn(ctx.clone()))
+            },
             slide: 0.0,
             ..Default::default()
         };

@@ -561,8 +561,231 @@ pub fn unregister() -> Result<(), String> {
     Ok(())
 }
 
+// In a standalone session a URI given to the system handler could start the
+// official Steam client. Pass it directly to Aurora's existing parser instead.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
+    let desktop = directories::UserDirs::new().and_then(|dirs| dirs.desktop_dir().map(Path::to_owned)).ok_or("No desktop folder found")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    arm_desktop::create(&desktop, &client::store::config_dir(), app_id, name, &exe, icon.as_deref()).map_err(|e| e.to_string())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
+    let Some(desktop) = directories::UserDirs::new().and_then(|dirs| dirs.desktop_dir().map(Path::to_owned)) else { return 0 };
+    usize::from(arm_desktop::remove(&desktop, &client::store::config_dir(), app_id))
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", test)))]
+mod arm_desktop {
+    use super::{read_token_file, write_token_file};
+    use sha2::{Digest, Sha256};
+    use std::fs::{self, File, Metadata, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    const MAX_ENTRY: u64 = 64 * 1024;
+
+    fn paths(desktop: &Path, config: &Path, id: u32) -> (PathBuf, PathBuf) {
+        (desktop.join(format!("aurora-game-{id}.desktop")), config.join("desktop-shortcuts").join(format!("{id}.sha256")))
+    }
+
+    // Desktop Entry string escapes are decoded before Exec quoting. Escape
+    // literal field codes too, even inside a quoted path. Do not use a shell.
+    fn exec_path(path: &Path) -> io::Result<String> {
+        let raw = path.to_str().filter(|s| path.is_absolute() && !s.contains('=') && !s.chars().any(char::is_control))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid executable path for a desktop entry"))?;
+        let mut out = String::from("\"");
+        for c in raw.chars() {
+            match c {
+                '\\' => out.push_str(r"\\\\"),
+                '"' | '$' | '\x60' => {
+                    out.push_str(r"\\");
+                    out.push(c);
+                }
+                '%' => out.push_str("%%"),
+                _ => out.push(c),
+            }
+        }
+        out.push('"');
+        Ok(out)
+    }
+
+    fn entry(id: u32, name: &str, exe: &Path, icon: Option<&Path>) -> io::Result<String> {
+        let exe_arg = exec_path(exe)?;
+        let title = name.replace(char::is_control, " ").replace('\\', r"\\");
+        let title = if title.trim().is_empty() { "Aurora" } else { title.trim() };
+        // The Windows helper normally returns the game's .exe, not an image.
+        let bundled = exe.with_file_name("icon.png");
+        let icon = icon.into_iter().chain([bundled.as_path()]).find_map(|p| {
+            let raw = p.to_str()?;
+            (p.is_absolute() && !raw.chars().any(char::is_control)
+                && matches!(p.extension()?.to_str()?, "png" | "svg" | "xpm") && p.is_file()).then_some(raw)
+        }).unwrap_or("applications-games").replace('\\', r"\\");
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName={title}\nExec={exe_arg} steam://rungameid/{id}\nIcon={icon}\nTerminal=false\nCategories=Game;\nX-Aurora-GameId={id}\n"
+        );
+        if id == 0 || text.len() as u64 > MAX_ENTRY {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid desktop entry"));
+        }
+        Ok(text)
+    }
+
+    // A matching text marker alone cannot prove ownership. Keep a private
+    // receipt for the exact file we created, without storing names or paths.
+    fn fingerprint(meta: &Metadata, text: &[u8]) -> String {
+        let mut hash = Sha256::new();
+        for part in [meta.dev(), meta.ino(), meta.mode() as u64, meta.ctime() as u64, meta.ctime_nsec() as u64] {
+            hash.update(part.to_le_bytes());
+        }
+        hash.update(text);
+        format!("{:x}", hash.finalize())
+    }
+
+    fn same_file(path: &Path, file: &File) -> bool {
+        let (Ok(info), Ok(current)) = (file.metadata(), fs::symlink_metadata(path)) else { return false };
+        current.is_file() && current.nlink() == 1 && info.dev() == current.dev() && info.ino() == current.ino()
+    }
+
+    fn owned(path: &Path, receipt: &Path) -> Option<(File, Vec<u8>)> {
+        if fs::symlink_metadata(receipt).ok()?.len() != 64 {
+            return None;
+        }
+        let expected = read_token_file(receipt)?;
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_ENTRY {
+            return None;
+        }
+        let mut data = Vec::new();
+        (&file).take(MAX_ENTRY + 1).read_to_end(&mut data).ok()?;
+        if expected != fingerprint(&meta, &data) || expected != fingerprint(&file.metadata().ok()?, &data) || !same_file(path, &file) {
+            return None;
+        }
+        Some((file, data))
+    }
+
+    pub(super) fn create(desktop: &Path, config: &Path, id: u32, name: &str, exe: &Path, icon: Option<&Path>) -> io::Result<PathBuf> {
+        let text = entry(id, name, exe, icon)?;
+        let (path, receipt) = paths(desktop, config, id);
+        let mut file = match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && owned(&path, &receipt).is_some_and(|(_, data)| data == text.as_bytes()) => return Ok(path),
+            Err(e) => return Err(e),
+        };
+        let save = (|| {
+            file.write_all(text.as_bytes())?;
+            file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            file.sync_all()?;
+            if receipt.try_exists()? && read_token_file(&receipt).is_none() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Unrecognized desktop shortcut record"));
+            }
+            write_token_file(&receipt, &fingerprint(&file.metadata()?, text.as_bytes()))
+        })();
+        if let Err(err) = save {
+            if same_file(&path, &file) {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(err);
+        }
+        Ok(path)
+    }
+
+    pub(super) fn remove(desktop: &Path, config: &Path, id: u32) -> bool {
+        let (path, receipt) = paths(desktop, config, id);
+        let Some((file, _)) = owned(&path, &receipt) else { return false };
+        if !same_file(&path, &file) || fs::remove_file(&path).is_err() {
+            return false;
+        }
+        let _ = fs::remove_file(receipt);
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        struct Fixture(PathBuf);
+
+        impl Fixture {
+            fn new() -> Self {
+                let dir = std::env::temp_dir().join(format!("aurora-shortcut-{}", super::super::generate_token()));
+                fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+                Self(dir)
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn exec_uses_aurora_directly_and_escapes_desktop_syntax() {
+            let exe = Path::new("/app/游戏 \"A\" $v \\ %F \x60hi\x60 ';/aurora");
+            let text = entry(42, "标题\nExec=other\r\\n", exe, Some(Path::new("/bad\nIcon=oops.png"))).unwrap();
+            assert_eq!(text.lines().filter(|l| l.starts_with("Exec=")).count(), 1);
+            assert!(text.contains("Name=标题 Exec=other \\\\n\n"));
+            assert!(text.lines().any(|line| line == r#"Exec="/app/游戏 \\"A\\" \\$v \\\\ %%F \\`hi\\` ';/aurora" steam://rungameid/42"#));
+            assert!(!text.contains("oops"));
+            for bad in ["relative/aurora", "/app/bad=path", "/app/return\nExec=other"] {
+                assert!(exec_path(Path::new(bad)).is_err());
+            }
+        }
+
+        #[test]
+        fn only_original_unmodified_entries_are_removed() {
+            let dir = Fixture::new();
+            let root = &dir.0;
+            let config = root.join("config");
+            let add = |id| create(root, &config, id, "Title", Path::new("/app/aurora"), None);
+            let legacy = root.join("Title.url");
+            fs::write(&legacy, "URL=steam://rungameid/42").unwrap();
+            let original = add(42).unwrap();
+            assert_eq!(add(42).unwrap(), original);
+            assert_eq!(fs::metadata(&original).unwrap().mode() & 0o777, 0o700);
+            assert!(remove(root, &config, 42));
+            assert!(!original.exists() && legacy.exists());
+            assert!(!remove(root, &config, 42));
+
+            let (collision, _) = paths(root, &config, 43);
+            fs::write(&collision, "existing").unwrap();
+            assert!(add(43).is_err());
+            assert!(!remove(root, &config, 43));
+            assert_eq!(fs::read_to_string(&collision).unwrap(), "existing");
+
+            let edited = add(44).unwrap();
+            fs::write(&edited, "changed").unwrap();
+            assert!(!remove(root, &config, 44));
+            assert_eq!(fs::read_to_string(edited).unwrap(), "changed");
+
+            let replaced = add(45).unwrap();
+            let old = root.join("old");
+            fs::rename(&replaced, &old).unwrap();
+            fs::copy(&old, &replaced).unwrap();
+            assert!(!remove(root, &config, 45));
+            fs::remove_file(&replaced).unwrap();
+            symlink(&old, &replaced).unwrap();
+            assert!(add(45).is_err());
+            assert!(!remove(root, &config, 45));
+            assert!(replaced.is_symlink() && old.exists());
+
+            let no_record = add(46).unwrap();
+            let (_, receipt) = paths(root, &config, 46);
+            assert_eq!(fs::metadata(&receipt).unwrap().mode() & 0o777, 0o600);
+            fs::remove_file(receipt).unwrap();
+            assert!(!remove(root, &config, 46));
+            assert!(no_record.exists());
+        }
+    }
+}
+
 /// Put a shortcut to a game on the desktop (an internet shortcut to
 /// `steam://rungameid/<id>`, with the game's own icon).
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
     let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
     let safe: String = name
@@ -585,6 +808,7 @@ pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Resul
 
 /// Delete desktop shortcuts that start this game (ours and Steam's both use
 /// `steam://rungameid/<id>`). Returns how many were removed.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
     let mut dirs = Vec::new();
     if let Some(d) = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())) {

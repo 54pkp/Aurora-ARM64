@@ -1,7 +1,7 @@
-//! Read-only Decky Loader 3.3.x inventory transport. The Loader allows only one
-//! frontend; never compete with Steam, reconnect or invoke plugin methods.
+//! Decky Loader 3.3.x transport. The Loader allows only one frontend.
+//! Read-only. Never compete with Steam or reconnect in the background.
 
-use super::inventory::valid_label;
+use super::{inventory::valid_label, npu};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ pub(super) enum Failure {
     Invalid,
     Rejected,
     Interrupted,
+    Version,
+    Unavailable,
 }
 
 fn process_gate<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Failure> {
@@ -113,9 +115,36 @@ fn acknowledge(id: u64) -> Value {
     json!({"type": 3, "id": id})
 }
 
-// Ignore unrelated events. Do not echo exception details or accidentally
-// consume a stale reply from a previous frontend.
-fn reply(text: &str, id: u64) -> Option<Result<Vec<Loaded>, Failure>> {
+// Only native operations represented by these variants can cross the wire.
+// No caller supplies arbitrary plugin names, method names, routes or parameters.
+enum Request {
+    Inventory,
+    ReadNpu,
+}
+
+impl Request {
+    fn message(&self, id: u64) -> Value {
+        let args = match self {
+            Self::Inventory => return inventory_call(id),
+            Self::ReadNpu => json!([npu::NAME, "get_npu_status"]),
+        };
+        json!({"type": 0, "id": id, "route": "loader/call_plugin_method", "args": args})
+    }
+}
+
+fn decode_inventory(result: Value) -> Result<Vec<Loaded>, Failure> {
+    let list: Vec<Loaded> = serde_json::from_value(result).map_err(|_| Failure::Invalid)?;
+    let mut names = std::collections::HashSet::new();
+    for item in &list {
+        if !valid_label(&item.name) || item.version.as_deref().is_some_and(|v| !valid_label(v)) || !names.insert(&item.name) {
+            return Err(Failure::Invalid);
+        }
+    }
+    Ok(list)
+}
+
+// Ignore unrelated events and never expose backend tracebacks in the UI.
+fn reply(text: &str, id: u64) -> Option<Result<Value, Failure>> {
     let Ok(mut msg) = serde_json::from_str::<Value>(text) else {
         return Some(Err(Failure::Invalid));
     };
@@ -123,48 +152,40 @@ fn reply(text: &str, id: u64) -> Option<Result<Vec<Loaded>, Failure>> {
         return None;
     }
     match msg["type"].as_i64() {
-        Some(1) => {
-            let Ok(list) = serde_json::from_value::<Vec<Loaded>>(msg["result"].take()) else {
-                return Some(Err(Failure::Invalid));
-            };
-            let mut names = std::collections::HashSet::new();
-            for item in &list {
-                if !valid_label(&item.name) || item.version.as_deref().is_some_and(|v| !valid_label(v)) || !names.insert(&item.name) {
-                    return Some(Err(Failure::Invalid));
-                }
-            }
-            Some(Ok(list))
-        }
+        Some(1) if msg.get("result").is_some() => Some(Ok(msg["result"].take())),
         Some(-1) => Some(Err(Failure::Rejected)),
         Some(2) => Some(Err(Failure::Interrupted)),
-        _ => None,
+        _ => Some(Err(Failure::Invalid)),
     }
 }
 
-async fn query() -> Result<Vec<Loaded>, Failure> {
+type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+async fn connect() -> Result<Socket, Failure> {
     check_session().await?;
     let auth = authentication().await?;
-    // Check again immediately before the connection that would take over
-    // Decky's sole frontend slot. Use a direct loopback stream, no redirects.
+    // Check again immediately before taking Decky's sole frontend slot.
     check_session().await?;
     let stream = tokio::net::TcpStream::connect("127.0.0.1:1337").await.map_err(|_| Failure::Unreachable)?;
     let config = WebSocketConfig::default().max_frame_size(Some(LIMIT)).max_message_size(Some(LIMIT));
     let url = format!("ws://127.0.0.1:1337/ws?auth={auth}");
     drop(auth);
-    let (mut ws, _) = tokio_tungstenite::client_async_with_config(url.as_str(), stream, Some(config))
+    let (ws, _) = tokio_tungstenite::client_async_with_config(url.as_str(), stream, Some(config))
         .await
         .map_err(|_| Failure::Auth)?;
-    drop(url);
+    Ok(ws)
+}
 
+// Keep this helper private. Only the typed requests above can be sent.
+async fn exchange(ws: &mut Socket, request: Request) -> Result<Value, Failure> {
     // No FULL_SYNC: it can discard another frontend's pending operations.
     let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-    ws.send(Message::Text(inventory_call(id).to_string().into())).await.map_err(|_| Failure::Interrupted)?;
+    ws.send(Message::Text(request.message(id).to_string().into())).await.map_err(|_| Failure::Interrupted)?;
     while let Some(msg) = ws.next().await {
         match msg.map_err(|_| Failure::Interrupted)? {
             Message::Text(data) => {
                 if let Some(response) = reply(data.as_str(), id) {
                     ws.send(Message::Text(acknowledge(id).to_string().into())).await.map_err(|_| Failure::Interrupted)?;
-                    let _ = ws.close(None).await;
                     return response;
                 }
             }
@@ -176,12 +197,39 @@ async fn query() -> Result<Vec<Loaded>, Failure> {
     Err(Failure::Interrupted)
 }
 
-pub(super) async fn list() -> Result<Vec<Loaded>, Failure> {
+async fn session<T>(duration: Duration, query: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
     let _lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
-    // Keep HTTP and WS tracing, including the private handshake URL, out
-    // of Aurora's log even when the user enables verbose diagnostics.
-    let future = query().with_subscriber(tracing::subscriber::NoSubscriber::default());
-    timeout(Duration::from_millis(2600), future).await.map_err(|_| Failure::Timeout)?
+    // Keep HTTP and WS tracing, including the private handshake URL, out of logs.
+    let future = query.with_subscriber(tracing::subscriber::NoSubscriber::default());
+    timeout(duration, future).await.map_err(|_| Failure::Timeout)?
+}
+
+pub(super) async fn list() -> Result<Vec<Loaded>, Failure> {
+    session(Duration::from_millis(2600), async {
+        let mut ws = connect().await?;
+        let response = exchange(&mut ws, Request::Inventory).await;
+        let _ = ws.close(None).await;
+        decode_inventory(response?)
+    }).await
+}
+
+fn require_npu(list: &[Loaded]) -> Result<(), Failure> {
+    let plugin = list.iter().find(|p| p.name == npu::NAME && !p.disabled).ok_or(Failure::Unavailable)?;
+    if plugin.version.as_deref() != Some(npu::VERSION) {
+        return Err(Failure::Version);
+    }
+    Ok(())
+}
+
+pub(super) async fn npu_status() -> Result<npu::Snapshot, Failure> {
+    session(Duration::from_secs(6), async {
+        let mut ws = connect().await?;
+        // A hot reload may have changed the plugin since opening the drawer.
+        require_npu(&decode_inventory(exchange(&mut ws, Request::Inventory).await?)?)?;
+        let response = exchange(&mut ws, Request::ReadNpu).await;
+        let _ = ws.close(None).await;
+        npu::Snapshot::decode(response?)
+    }).await
 }
 
 #[cfg(test)]
@@ -207,15 +255,42 @@ mod tests {
     }
 
     #[test]
+    fn npu_read_requires_exact_version_and_active_loader_entry() {
+        let mut installed = Loaded { name: npu::NAME.to_owned(), version: Some("0.1.2".into()), disabled: false };
+        assert_eq!(require_npu(std::slice::from_ref(&installed)), Err(Failure::Version));
+        installed.version = Some(npu::VERSION.into());
+        assert_eq!(require_npu(std::slice::from_ref(&installed)), Ok(()));
+        installed.disabled = true;
+        assert_eq!(require_npu(&[installed]), Err(Failure::Unavailable));
+        assert_eq!(require_npu(&[]), Err(Failure::Unavailable));
+    }
+
+    #[test]
+    fn only_inventory_and_zero_argument_status_reads_are_supported() {
+        // Exhaustive match: adding a new request must update this read-only contract.
+        fn expected(request: Request) -> Value {
+            match request {
+                Request::Inventory => json!({"id":5,"type":0,"route":"loader/get_plugins","args":[]}),
+                Request::ReadNpu => json!({
+                    "id":5,"type":0,"route":"loader/call_plugin_method","args":["Odin3 NPU Power","get_npu_status"]
+                }),
+            }
+        }
+        for request in [Request::Inventory, Request::ReadNpu] {
+            assert_eq!(request.message(5), expected(request));
+        }
+    }
+
+    #[test]
     fn request_is_read_only_and_correlated() {
         assert_eq!(inventory_call(7), json!({"id":7,"type":0,"route":"loader/get_plugins","args":[]}));
         assert_eq!(reply(r#"{"type":5,"event":"loader/import_plugin"}"#, 7), None);
         assert_eq!(reply(r#"{"id":1,"type":1,"result":[]}"#, 7), None);
         let data = r#"{"id":7,"type":1,"result":[{"name":"Vela","version":"0.25.1","load_type":1,"disabled":false}]}"#;
-        assert_eq!(reply(data, 7), Some(Ok(vec![Loaded { name: "Vela".into(), version: Some("0.25.1".into()), disabled: false }])));
+        assert_eq!(reply(data, 7).map(|r| r.and_then(decode_inventory)), Some(Ok(vec![Loaded { name: "Vela".into(), version: Some("0.25.1".into()), disabled: false }])));
         assert_eq!(acknowledge(7), json!({"id":7,"type":3}));
         assert_eq!(reply(r#"{"id":7,"type":-1,"error":{}}"#, 7), Some(Err(Failure::Rejected)));
         assert_eq!(reply(r#"{"id":7,"type":2}"#, 7), Some(Err(Failure::Interrupted)));
-        assert_eq!(reply(r#"{"id":7,"type":1,"result":[{"name":"Vela"}]}"#, 7), Some(Err(Failure::Invalid)));
+        assert_eq!(reply(r#"{"id":7,"type":1,"result":[{"name":"Vela"}]}"#, 7).map(|r| r.and_then(decode_inventory)), Some(Err(Failure::Invalid)));
     }
 }

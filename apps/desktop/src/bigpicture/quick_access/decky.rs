@@ -1,8 +1,9 @@
-//! Native, read-only Decky browser for the primary Odin Gamescope session.
+//! Native Decky browser for the primary Odin Gamescope session.
 //! Local installation and Loader state are separate facts.
 
 mod inventory;
 mod loader;
+mod npu;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
 use egui::{Align2, Id, vec2};
@@ -22,6 +23,7 @@ pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, SectionState)>,
+    npu: npu::Panel,
 }
 
 struct Snapshot {
@@ -59,7 +61,7 @@ impl Route {
             "Decky Clash ARM64" => Self::Clash,
             "Wine Cellar" => Self::Wine,
             "LSFG-VK + SGSR" => Self::Lsfg,
-            "Odin3 NPU Power" => Self::Npu,
+            npu::NAME => Self::Npu,
             "Tech Collections" => Self::Collections,
             "Vela" => Self::Vela,
             _ => Self::Other,
@@ -105,6 +107,7 @@ impl Drop for Panel {
 
 impl Panel {
     pub(super) fn cancel(&mut self) {
+        self.npu.cancel_read();
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
         }
@@ -153,6 +156,9 @@ impl Panel {
             let Some(plugin) = snapshot.local.plugins.get(*index) else {
                 return Some(Navigation::Back);
             };
+            if Route::of(&plugin.name) == Route::Npu {
+                return self.npu.show(rows, f, plugin);
+            }
             return details(rows, plugin, snapshot.runtime);
         }
         if self.pending.is_some() || self.snapshot.is_none() {
@@ -212,6 +218,7 @@ impl Panel {
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
         if let Some((_, list)) = self.detail.take() {
+            self.npu.leave();
             *section = list;
             true
         } else {
@@ -232,6 +239,8 @@ fn error_text(error: Failure) -> &'static str {
         Failure::Invalid => t!("Decky returned an invalid plugin list."),
         Failure::Rejected => t!("Decky Loader rejected the plugin list request."),
         Failure::Interrupted => t!("The Decky check was interrupted. Refresh to try again."),
+        Failure::Version => t!("The NPU plugin version changed. Refresh the plugin list."),
+        Failure::Unavailable => t!("The NPU plugin is disabled or no longer loaded."),
     }
 }
 

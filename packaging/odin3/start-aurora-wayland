@@ -1,0 +1,40 @@
+#!/bin/sh
+# Start from a new login session with a free seat. No display manager changes.
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+cd "$base"
+[ -x "$base/launch-aurora" ] && [ -x "$base/aurora" ] || exit 1
+[ -x /usr/bin/kwin_wayland ] || { echo "kwin_wayland unavailable" >&2; exit 1; }
+: "${XDG_RUNTIME_DIR:?missing runtime directory}"
+if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}${GAMESCOPE_WAYLAND_DISPLAY:-}" ]; then
+  echo "Refusing to replace or nest inside a running display session" >&2
+  exit 1
+fi
+export XDG_SESSION_TYPE=wayland
+export AURORA_PREVIOUS_CONFIG="${XDG_CONFIG_HOME:-}"
+case "${1:-}" in
+  --virtual)
+    # Only use with a disposable HOME, private D-Bus and runtime directory.
+    [ "${AURORA_ISOLATED_PROBE:-}" = 1 ] || exit 2
+    export AURORA_KWIN_SESSION=probe
+    export LIBGL_ALWAYS_SOFTWARE=1
+    set -- --virtual --width 1920 --height 1080 --no-lockscreen --no-global-shortcuts
+    ;;
+  --drm)
+    [ -z "${AURORA_ISOLATED_PROBE:-}" ] || exit 2
+    export AURORA_KWIN_SESSION=drm
+    set -- --drm --xwayland
+    ;;
+  *) echo "Select --drm or --virtual" >&2; exit 2 ;;
+esac
+# Isolate KWin's output state. Seed the panel transform and refresh rate from
+# this device on the first physical login. Never modify Plasma's own settings.
+original=${XDG_CONFIG_HOME:-$HOME/.config}
+export XDG_CONFIG_HOME="$original/aurora-odin/kwin"
+(umask 077; mkdir -p "$XDG_CONFIG_HOME")
+if [ "$AURORA_KWIN_SESSION" = drm ] && [ -f "$original/kwinoutputconfig.json" ] && [ ! -e "$XDG_CONFIG_HOME/kwinoutputconfig.json" ]; then
+  (umask 077; set -C; cat "$original/kwinoutputconfig.json" > "$XDG_CONFIG_HOME/kwinoutputconfig.json")
+fi
+# KWin splits this argument as a command. The constant relative path avoids
+# interpreting names from the installation path as command arguments.
+exec /usr/bin/kwin_wayland "$@" --no-kactivities --socket aurora-odin-0 --exit-with-session ./launch-aurora

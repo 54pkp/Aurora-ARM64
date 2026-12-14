@@ -15,6 +15,10 @@ mod launch_popup;
 mod links;
 mod login;
 mod offline_ui;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_controller;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_session;
 mod overlay;
 mod shell;
 mod taskbar;
@@ -29,6 +33,11 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--odin-controller-guard")) {
+        odin_controller::run();
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--adwaita-helper") {
         if let Err(error) = themes::adwaita::run_adwaita_helper() {
             eprintln!("Native Adwaita helper: {error}");
@@ -63,7 +72,7 @@ fn main() -> eframe::Result {
             .with_inner_size([560.0, 400.0])
             // Our own title bar (see chrome.rs) instead of the Windows one.
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(!cfg!(all(target_os = "linux", target_arch = "aarch64")) || std::env::var_os("AURORA_ODIN_SESSION").is_none())
             .with_icon(std::sync::Arc::new(ui::brand::window_icon(256))),
         // The app keeps the main window's geometry itself (app.rs): eframe's
         // copy would reopen the small sign-in window at the main size.
@@ -72,7 +81,11 @@ fn main() -> eframe::Result {
     };
     // "SteamInRust" names the settings folder (and Wayland app id): kept so
     // existing settings carry over to Aurora.
-    ui::native::run("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
+    ui::native::run("SteamInRust", options, Box::new(move |cc| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        odin_session::verify_window(cc)?;
+        Ok(Box::new(app::SteamApp::new(cc, link)))
+    }))
 }
 
 /// glibc's malloc raises its mmap threshold (up to 32 MiB) each time a big

@@ -22,6 +22,7 @@ pub(super) enum Status {
 pub(super) struct Plugin {
     pub name: String,
     pub version: Option<String>,
+    pub api_version: Option<u32>,
     pub root: bool,
     pub status: Status,
     pub loaded_version: Option<String>,
@@ -39,6 +40,7 @@ pub(super) struct Inventory {
 #[derive(Deserialize)]
 struct Manifest {
     name: String,
+    api_version: Option<u32>,
     #[serde(default)]
     flags: Vec<String>,
 }
@@ -69,7 +71,7 @@ pub(super) fn valid_label(value: &str) -> bool {
 
 impl Plugin {
     fn parse(manifest: &[u8], package: Option<&[u8]>) -> Option<Self> {
-        let Manifest { name, flags } = serde_json::from_slice(manifest).ok()?;
+        let Manifest { name, api_version, flags } = serde_json::from_slice(manifest).ok()?;
         if !valid_label(&name) {
             return None;
         }
@@ -80,6 +82,7 @@ impl Plugin {
         Some(Self {
             name,
             version,
+            api_version,
             root: flags.iter().any(|flag| flag == "root"),
             status: Status::Unknown,
             loaded_version: None,

@@ -52,6 +52,7 @@ pub struct OskState {
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<HoldState>; 2],
     pointer_hold: Option<HoldState>,
+    ignore_pointer_release: bool,
     confirm_hold: Option<HoldState>,
     confirm_down: bool,
     opened_at: Option<f64>,
@@ -85,6 +86,7 @@ impl Default for OskState {
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
             pointer_hold: None,
+            ignore_pointer_release: false,
             confirm_hold: None,
             confirm_down: false,
             opened_at: None,
@@ -97,16 +99,53 @@ impl Default for OskState {
 }
 
 impl OskState {
+    /// A key can be committed on release. A release from the previous field,
+    /// layout or composition must never type into a new one.
+    fn discard_presses(&mut self) {
+        self.pad_clicks.clear();
+        self.last_hovered_key = [None; 2];
+        self.pad_holds = [None; 2];
+        self.pointer_hold = None;
+        self.confirm_hold = None;
+        self.key_pop = None;
+        // egui can still report a click when an old pointer press ends.
+        self.ignore_pointer_release = true;
+    }
+
+    fn reset_edit_state(&mut self) {
+        self.discard_presses();
+        self.pinyin.clear();
+        self.selected_all = false;
+        self.ctrl = false;
+        self.alt = false;
+        self.shift = false;
+        self.function_key = None;
+    }
+
+    fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
+        let focused = ctx.input(|i| {
+            let viewport = i.viewport();
+            viewport.focused.unwrap_or(i.raw.focused) && viewport.minimized != Some(true)
+        });
+        if !focused {
+            self.reset_edit_state();
+            self.confirm_down = false;
+            self.focus.pause_frame();
+        }
+        focused
+    }
+
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
         if allowed != self.chinese_layout {
+            self.reset_edit_state();
             self.chinese_layout = allowed;
             self.pinyin_enabled = allowed;
             self.cyrillic = false;
-            self.pinyin.clear();
         }
     }
 
     fn switch_layout(&mut self) {
+        self.discard_presses();
         self.pinyin.clear();
         (self.pinyin_enabled, self.cyrillic) = if self.pinyin_enabled {
             (false, false)
@@ -137,12 +176,9 @@ impl OskState {
     pub fn sync_target(&mut self, target_id: Id, text: &str) {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
-            self.pinyin.clear();
+            self.reset_edit_state();
             self.active_target = Some(target_id);
             self.caret = len;
-            self.selected_all = false;
-            self.ctrl = false;
-            self.alt = false;
             self.reveal_pending = true;
         } else {
             self.caret = self.caret.min(len);
@@ -161,6 +197,9 @@ impl OskState {
     }
 
     pub fn restore_function_key(&mut self, ctx: &egui::Context) {
+        if !self.accepts_input(ctx) {
+            return;
+        }
         if let Some(key) = self.function_key.take() {
             ctx.input_mut(|input| input.events.push(egui::Event::Key {
                 key,
@@ -204,13 +243,8 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
-        self.pinyin.clear();
+        self.reset_edit_state();
         self.focus.current = None;
-        self.pad_clicks.clear();
-        self.last_hovered_key = [None; 2];
-        self.pad_holds = [None; 2];
-        self.pointer_hold = None;
-        self.confirm_hold = None;
         self.opened_at = None;
         self.reveal_pending = true;
     }
@@ -361,6 +395,9 @@ pub fn edit_physical(
     copy_allowed: bool,
 ) -> bool {
     use egui::{Event, Key};
+    if !state.accepts_input(ctx) {
+        return false;
+    }
     let mut edits = Vec::new();
     ctx.input_mut(|input| input.events.retain(|event| {
         let edit = match event {
@@ -390,8 +427,24 @@ pub fn edit_physical(
     }));
 
     let max_chars = guard_code.then_some(5);
-    let handled = !edits.is_empty();
+    let mut handled = false;
     for edit in edits {
+        if !state.pinyin.is_empty() {
+            // Physical input edits the committed field directly. Backspace
+            // first edits the preedit, just like X on the controller.
+            state.discard_presses();
+            if let PhysicalEdit::Backspace(word) = &edit {
+                if *word {
+                    state.pinyin.clear();
+                } else {
+                    state.pinyin.backspace();
+                }
+                ctx.request_repaint();
+                continue;
+            }
+            state.pinyin.clear();
+        }
+        handled = true;
         match edit {
             PhysicalEdit::Insert(insert) => {
                 insert_text_at_caret(state, text, &insert, max_chars, guard_code);
@@ -925,7 +978,10 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
         CaretRight | PageDown if pending => { state.pinyin.next_page(); }
         Char(' ') | Submit if pending => commit_candidate(state, 0, out),
         Char(c @ '1'..='5') if pending => commit_candidate(state, (c as u8 - b'1') as usize, out),
-        Escape | Hide if pending => state.pinyin.clear(),
+        Escape | Hide if pending => {
+            state.discard_presses();
+            state.pinyin.clear();
+        }
         Char(c) if pending => {
             while !state.pinyin.is_empty() {
                 commit_candidate(state, 0, out);
@@ -951,6 +1007,9 @@ pub fn draw_overlay(
     go_label: &str,
     input: OskInput,
 ) -> Vec<OverlayAction> {
+    if !state.accepts_input(ui.ctx()) {
+        return Vec::new();
+    }
     if input.lt {
         state.shift = !state.shift;
     }
@@ -959,6 +1018,7 @@ pub fn draw_overlay(
     }
     if input.back {
         if !state.pinyin.is_empty() {
+            state.discard_presses();
             state.pinyin.clear();
             ui.ctx().request_repaint();
             return Vec::new();
@@ -1359,6 +1419,19 @@ fn draw_panel(
 
     let mut operations: Vec<(Id, KeyOp)> = Vec::new();
 
+    // A pointer can stay down across a field change or a cancellation. Ignore
+    // both the old hold and the click egui generates on its release.
+    if state.ignore_pointer_release {
+        let (pressed, down) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.primary_down()));
+        state.ignore_pointer_release = down && !pressed;
+        if !pressed {
+            pointer_down_cap = None;
+            if let Some((id, _)) = op_triggered && ui.ctx().read_response(id).is_some_and(|r| r.clicked()) {
+                op_triggered = None;
+            }
+        }
+    }
+
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = false;
     if let Some(down_id) = pointer_down_cap {
@@ -1525,6 +1598,10 @@ fn draw_panel(
     if let Some(action) = shortcut {
         compose(state, action, &mut actions);
         ui.ctx().request_repaint();
+        if action == OverlayAction::Submit {
+            state.discard_presses();
+            return actions;
+        }
     }
     for (id, op) in operations {
         ui.ctx().request_repaint();
@@ -1542,6 +1619,14 @@ fn draw_panel(
             KeyOp::ToggleCtrl => state.ctrl = !state.ctrl,
             KeyOp::ToggleAlt => state.alt = !state.alt,
             KeyOp::ToggleFnPage => state.fn_keys_page = !state.fn_keys_page,
+        }
+        // The caller may change text fields immediately after applying this
+        // action. Do not replay additional releases into the next field.
+        if matches!(op, KeyOp::ToggleLang | KeyOp::Action(
+            OverlayAction::Tab | OverlayAction::BackTab | OverlayAction::Hide | OverlayAction::Escape | OverlayAction::Submit
+        )) {
+            state.discard_presses();
+            break;
         }
     }
     actions
@@ -1735,6 +1820,179 @@ fn paint_key_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preedit(state: &mut OskState, raw: &str) {
+        state.allow_pinyin(true);
+        let mut actions = Vec::new();
+        for c in raw.chars() {
+            compose(state, OverlayAction::Char(c), &mut actions);
+        }
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.preedit(), raw);
+    }
+
+    fn held_keys(state: &mut OskState) {
+        let hold = HoldState {
+            id: Id::unique("previous-key"),
+            primary: KeyOp::Action(OverlayAction::Char('a')),
+            secondary: KeyOp::Action(OverlayAction::Char('A')),
+            started_at: 1.0,
+            long_fired: false,
+        };
+        state.confirm_hold = Some(hold);
+        state.pointer_hold = Some(hold);
+        state.pad_holds = [Some(hold); 2];
+        state.pad_clicks.push((0, Default::default()));
+        state.key_pop = Some((hold.id, 1.0));
+    }
+
+    fn assert_no_pending_input(state: &OskState) {
+        assert!(state.pinyin.is_empty() && state.pinyin.candidates().is_empty());
+        assert_eq!((state.pinyin.page(), state.pinyin.page_count()), (0, 0));
+        assert!(state.confirm_hold.is_none() && state.pointer_hold.is_none());
+        assert!(state.pad_holds.iter().all(Option::is_none));
+        assert!(state.pad_clicks.is_empty() && state.key_pop.is_none());
+    }
+
+    #[test]
+    fn pinyin_nonfirst_choice_and_punctuation_preserve_word_boundaries() {
+        use OverlayAction::*;
+        let mut state = OskState::default();
+        let mut actions = Vec::new();
+        preedit(&mut state, "shi");
+        compose(&mut state, PageDown, &mut actions);
+        let word = state.pinyin.candidates()[1];
+        compose(&mut state, Char('2'), &mut actions);
+        assert_eq!(actions, word.chars().map(Char).collect::<Vec<_>>());
+        assert!(state.pinyin.is_empty());
+        actions.clear();
+        preedit(&mut state, "nihaoyouxi");
+        compose(&mut state, Char('!'), &mut actions);
+        assert_eq!(actions, [Char('你'), Char('好'), Char('游'), Char('戏'), Char('!')]);
+        assert!(state.pinyin.is_empty());
+    }
+
+    #[test]
+    fn field_and_sensitive_layout_changes_drop_held_keys_and_composition() {
+        let mut state = OskState::default();
+        let field = Id::unique("initial-field");
+        state.sync_target(field, "中文");
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.next_page());
+        held_keys(&mut state);
+        state.sync_target(field, "中文");
+        assert_eq!(state.pinyin.page(), 2);
+        assert!(state.confirm_hold.is_some());
+        state.caps = true;
+        state.master_bar = true;
+        state.shift = true;
+        state.ctrl = true;
+        state.alt = true;
+        state.selected_all = true;
+        state.queue_function_key(OverlayAction::FunctionKey(2));
+        state.sync_target(Id::unique("next-field"), "字");
+        assert_no_pending_input(&state);
+        assert_eq!(state.caret, 1);
+        assert!(!state.shift && !state.ctrl && !state.alt && !state.selected_all);
+        assert!(state.function_key.is_none());
+        assert!(state.caps && state.master_bar && state.pinyin_enabled);
+
+        preedit(&mut state, "youxi");
+        held_keys(&mut state);
+        state.allow_pinyin(false);
+        assert_no_pending_input(&state);
+        assert!(!state.pinyin_enabled);
+        let mut actions = Vec::new();
+        compose(&mut state, OverlayAction::Char('q'), &mut actions);
+        assert_eq!(actions, [OverlayAction::Char('q')]);
+        state.allow_pinyin(true);
+        assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn cancel_then_release_cannot_reopen_the_composition() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        preedit(&mut state, "nihao");
+        held_keys(&mut state);
+        let draw = |state: &mut OskState, input, now| {
+            let mut output = Vec::new();
+            let mut pending = Some(input);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    output = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
+                }
+            }).textures_delta.clear();
+            output
+        };
+        let back = OskInput { back: true, ..Default::default() };
+        assert!(draw(&mut state, back, 1.1).is_empty());
+        assert_no_pending_input(&state);
+        state.set_confirm_down(false);
+        assert!(draw(&mut state, OskInput::default(), 1.2).is_empty());
+        assert_no_pending_input(&state);
+        assert_eq!(draw(&mut state, back, 1.3), [OverlayAction::Hide]);
+    }
+
+    #[test]
+    fn focus_loss_discards_held_keys_and_does_not_replay_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        preedit(&mut state, "youxi");
+        held_keys(&mut state);
+        state.queue_function_key(OverlayAction::FunctionKey(3));
+        state.set_confirm_down(true);
+        ctx.input_mut(|i| i.raw.focused = false);
+        state.restore_function_key(&ctx);
+        assert_no_pending_input(&state);
+        assert!(!state.confirm_down && state.function_key.is_none());
+        ctx.input_mut(|i| i.raw.focused = true);
+        state.restore_function_key(&ctx);
+        assert!(ctx.input(|i| i.events.is_empty()));
+    }
+
+    #[test]
+    fn masked_input_never_copies_or_cuts_into_the_system_clipboard() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::from("synthetic");
+        state.sync_target(Id::unique("masked-field"), &text);
+        state.selected_all = true;
+        let frame = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Copy, egui::Event::Cut],
+            ..Default::default()
+        }, |ui| {
+            edit_physical(&mut state, &mut text, ui.ctx(), true, false, false);
+        });
+        assert_eq!(text, "synthetic");
+        assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+        state.reset_focus();
+        assert!(!state.selected_all);
+        assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn physical_backspace_edits_preedit_first_and_paste_replaces_stale_input() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::from("原文");
+        state.sync_target(Id::unique("field"), &text);
+        preedit(&mut state, "shi");
+        ctx.input_mut(|i| i.events.push(egui::Event::Key {
+            key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        assert!(!edit_physical(&mut state, &mut text, &ctx, true, false, true));
+        assert_eq!(text, "原文");
+        assert_eq!(state.pinyin.preedit(), "sh");
+        assert!(ctx.input(|i| i.events.is_empty()));
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste("已选".into())));
+        assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
+        assert_eq!(text, "原文已选");
+        assert_no_pending_input(&state);
+    }
 
     #[test]
     fn handheld_pinyin_commits_without_sending_and_never_composes_guard_codes() {
