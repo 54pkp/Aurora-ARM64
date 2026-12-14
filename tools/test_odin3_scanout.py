@@ -92,6 +92,130 @@ class Trial(unittest.TestCase):
                 data, [1_000_000_000, 1_050_000_000, 2_600_000_000, 3_000_000_000]
             )
 
+    def test_sustained_requires_distinct_consecutive_presentations(self):
+        trial = sample()
+        # The frame at 3s is a one-off. Drop the next update before the
+        # uninterrupted run. First zero and sustained recovery are distinct.
+        trial["frames"][181][5] = 7
+        result = self.measure(trial)
+        self.assertEqual(result["first_zero_after_close_ms"], 2)
+        self.assertAlmostEqual(
+            result["sustained_zero_after_close_ms"], 35.333, places=3
+        )
+        rows = [
+            {"state": "presented", "flags": 15, "present_ns": t}
+            for t in [1, 1, 1, 2, 3, 4]
+        ]
+        self.assertEqual(scan["zero_runs"](rows, 5), (4, None))
+        rows[3] = {"state": "discarded"}
+        self.assertEqual(scan["zero_runs"](rows, 3), (2, None))
+        self.assertIsNone(scan["evidence"]({"scope": "virtual"})["physical"])
+
+    def test_internal_crtc_and_rotation_must_match_in_window(self):
+        panel = scan["panel_sample"]
+        row = {
+            "crtc": 3,
+            "stable": True,
+            "panel_crtc": 3,
+            "plane": 77,
+            "type": "primary",
+            "fb": 12,
+            "fourcc": "XR24",
+            "t_ns": 100,
+            "source_xywh": [0, 0, 1920, 1080],
+            "buffer": [1920, 1080],
+            "rotation_mask": 8,
+            "origin": [0, 0],
+            "destination": [1080, 1920],
+        }
+
+        def kind(**extra):
+            return panel(
+                [dict(row, **extra), dict(row, crtc=4, plane=98)],
+                [1920, 1080],
+                0,
+                [80, 110],
+            )[0]
+
+        self.assertEqual(kind(), "rotated-primary")
+        self.assertEqual(kind(type="overlay"), "overlay")
+        self.assertEqual(kind(panel_crtc=0), "unknown")
+        self.assertEqual(kind(t_ns=120), "unknown")
+        self.assertEqual(kind(stable=False), "unknown")
+        self.assertEqual(kind(rotation_mask=1), "different")
+        self.assertEqual(kind(origin=[0, 20]), "different")
+        self.assertEqual(kind(buffer=[1280, 720]), "different")
+        self.assertEqual(kind(source_xywh=[0, 0, 1600, 900]), "different")
+        upright = dict(
+            row, source_xywh=[0, 0, 1080, 1920], buffer=[1080, 1920], rotation_mask=1
+        )
+        self.assertEqual(
+            panel([upright], [1080, 1920], 3, [80, 110])[0], "pre-rotated-primary"
+        )
+        self.assertEqual(panel([upright], [1080, 1920], 0, [80, 110])[0], "different")
+
+    def test_sustained_feedback_and_multiple_distinct_fbs_required(self):
+        report = self.measure(sample())
+        observations = {}
+        for name, phase in report["phases"].items():
+            observations[name] = [
+                {
+                    "planes": [
+                        {
+                            "crtc": 1,
+                            "stable": True,
+                            "panel_crtc": 1,
+                            "plane": 70,
+                            "type": "primary",
+                            "fb": n,
+                            "t_ns": phase["window_ns"][0] + n * 20000000,
+                            "source_xywh": [0, 0, 1920, 1080],
+                            "buffer": [1920, 1080],
+                            "rotation_mask": 8,
+                            "fourcc": "AR24",
+                            "origin": [0, 0],
+                            "destination": [1080, 1920],
+                        }
+                    ],
+                    "scene": {"direct": True},
+                }
+                for n in [1, 2, 3, 4]
+            ]
+
+        def phases():
+            return scan["evidence"](
+                {"scope": "panel", "report": report, "observations": observations}
+            )["physical"]
+
+        self.assertEqual(phases()["full"]["verdict"], "primary-consistent")
+        self.assertEqual(phases()["menu"]["verdict"], "no-zero-copy")
+        for sample_ in observations["full"]:
+            sample_["planes"][0]["fb"] = 42
+        self.assertEqual(phases()["full"]["verdict"], "insufficient")
+        observations["resumed"][0]["scene"]["direct"] = False
+        self.assertEqual(phases()["resumed"]["verdict"], "conflicting")
+        observations["resumed"][0]["planes"][0]["type"] = "overlay"
+        self.assertEqual(phases()["resumed"]["verdict"], "overlay-present")
+
+    @unittest.skipUnless(hasattr(os, "pread"), "pread requires Unix")
+    def test_log_has_transitions_not_frame_counts(self):
+        with tempfile.TemporaryFile() as f:
+            f.write(
+                b"[DEBUG] [wlr] [types/scene/wlr_scene.c:2465] Direct scan-out enabled\n"
+            )
+            f.write(
+                b"Odin primary 89 committed rotation mask 0x8 (1920x1080 -> 1080x1920)\n"
+            )
+            f.flush()
+            state = scan["trace_summary"](f)
+            self.assertTrue(state["direct"])
+            self.assertEqual(state["rotation"], [89, 8])
+            f.write(b"[types/scene/wlr_scene.c:2465] Direct scan-out disabled\n")
+            f.flush()
+            state = scan["trace_summary"](f)
+            self.assertFalse(state["direct"])
+            self.assertEqual(state["transitions"], 2)
+
     def test_phase_separation(self):
         report = self.measure(sample())
         full, menu, resumed = report["phases"].values()

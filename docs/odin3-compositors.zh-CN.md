@@ -100,6 +100,14 @@ python3 tools/odin3-scanout-test.py "$testdir" --rehearse sway-vk --hz 120 --pre
 python3 tools/odin3-scanout-test.py "$testdir" --rehearse kwin --hz 60
 ```
 
+### 内屏识别与恢复判据
+
+测试只读 [DRM 当前连接器](https://docs.kernel.org/gpu/drm-kms.html)，以 DSI-1 的 CRTC_ID 选择内屏，不从编号或分辨率推断。每个阶段计划采样四次，取样时刻避开双缓冲和三缓冲的固定周期。每份样本校验连接器路由和缓冲属性是否稳定，并与该阶段实际呈现的单调时钟窗口比对。采样期间控制器改变、读不到格式或内屏关联不明确时保留未知。仅观察元数据，不读取像素。
+
+- `first_zero_after_close_ms` 记录菜单销毁后新提交的第一帧零拷贝。`sustained_zero_after_close_ms` 记录首次连续约四分之一秒的零拷贝序列起点。60 Hz 需要连续 15 次提交，120 Hz 需要 30 次。时间戳相同不重复累计，丢弃和超时打断序列。卡顿、长帧与此分开统计。
+- `primary-consistent` 需要整个阶段已呈现帧均有零拷贝、硬件时钟和硬件完成标记，满足连续帧数、无超时，且至少三组样本由同一内屏主平面覆盖全部输出，观察到至少两个不同的缓冲编号，方向、源区、目标区和格式匹配。其他叠加平面、对应日志明确关停直出或实验旋转失败时不能作此判断。硬件光标单独处理。
+- wlroots 的[场景日志](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/types/scene/wlr_scene.c#L2441-2470)仅在决策切换时打印。未收到日志保留未知。方向分为横向客户端缓冲交给 KMS 旋转、客户端已预旋转两类。记录结果代表各项信号吻合，无法仅从内核帧缓冲编号反推出所属进程，仍需检查四角方向、HDR 和触摸对应关系。独立物理测试前不选定最终合成器。虚拟输出统一记录为 `physical: null`。
+
 ## 复测入口
 
 [隔离脚本](../tools/odin3-wayland-matrix.py)使用[共用的 Bubblewrap 隔离检查](../tools/odin3-wayland-probe.py)。工作目录仅放已校验的测试文件。将 Aurora-Linux-aarch64、Sway-Odin3-aarch64、可选 Odin3-Sway-Rotation-Lab 按归档目录解开，将 [odin3-present](../tools/odin3-present.c) 可执行文件放在同一级。可选的 Fedora 44 已验签 RPM 解至 fedora/usr。客户端只使用演示数据。每行是单独一次测试。

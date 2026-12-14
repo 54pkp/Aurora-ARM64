@@ -65,6 +65,31 @@ def percentiles(ns):
     ]
 
 
+def zero_runs(rows, threshold):
+    """Count consecutive *submissions*, including discards and timeouts.
+
+    A long gap records a pacing issue separately. Never infer direct scanout
+    just from two consecutive samples sharing the same presentation time.
+    """
+    streak = longest = 0
+    first = start = previous = None
+    for r in rows:
+        if r["state"] != "presented" or not r["flags"] & ZERO_COPY:
+            streak = 0
+            continue
+        timestamp = r["present_ns"]
+        if previous is not None and timestamp <= previous:
+            streak = 0
+        if not streak:
+            start = timestamp
+        previous = timestamp
+        streak += 1
+        longest = max(longest, streak)
+        if streak >= threshold and first is None:
+            first = start
+    return longest, first
+
+
 def summarize(data, edges):
     require(
         data.get("ok") and data["fullscreen"] and data["size"] == [1920, 1080],
@@ -108,6 +133,7 @@ def summarize(data, edges):
     result["opening_ms"] = round((opened - label) / 1e6, 3)
     result["teardown_ms"] = round((closed - close_sent) / 1e6, 3)
     result["phases"] = {}
+    result["streak_frames"] = max(2, data["hz"] // 4)
     for idx, (start, end) in enumerate(bounds):
         name = PHASES[idx]
         commits = [r for r in rows if start <= r["submit_ns"] < end]
@@ -121,6 +147,9 @@ def summarize(data, edges):
         require(all(t >= 0 for t in intervals), "nonmonotonic display clock")
         result["phases"][name] = {
             "submitted": len(commits),
+            "window_ns": [shown[0]["present_ns"], shown[-1]["present_ns"]],
+            "longest_zero": zero_runs(commits, result["streak_frames"])[0],
+            "timed_out": sum(r["state"] == "timeout" for r in commits),
             "presented": len(shown),
             "discarded": sum(r["state"] == "discarded" for r in commits),
             "zero": sum(bool(r["flags"] & ZERO_COPY) for r in shown),
@@ -136,6 +165,12 @@ def summarize(data, edges):
     restored = next((r["present_ns"] for r in eligible if r["flags"] & ZERO_COPY), None)
     result["first_zero_after_close_ms"] = (
         None if restored is None else round((restored - closed) / 1e6, 3)
+    )
+    _, steady = zero_runs(
+        [r for r in rows if r["submit_ns"] >= closed], result["streak_frames"]
+    )
+    result["sustained_zero_after_close_ms"] = (
+        None if steady is None else round((steady - closed) / 1e6, 3)
     )
     return result
 
@@ -807,6 +842,127 @@ def planes(root):
     return []
 
 
+def trace_summary(log):
+    # wlroots 0.20.2 emits only a transition, not one message per frame.
+    # Unknown is distinct from disabled. Do not carry evidence across a gap.
+    if os.fstat(log.fileno()).st_size > 8 * 1024 * 1024:
+        return None
+    data = os.pread(log.fileno(), 8 * 1024 * 1024, 0)
+    decisions = re.findall(
+        rb"wlr_scene\.c:\d+[^\n]{0,24}Direct scan-out (enabled|disabled)\b", data
+    )
+    masks = re.findall(
+        rb"Odin primary (\d+) committed rotation mask (0x[0-9a-f]+)", data
+    )
+    return {
+        "direct": decisions[-1] == b"enabled" if decisions else None,
+        "transitions": len(decisions),
+        "rotation": [int(masks[-1][0]), int(masks[-1][1], 16)] if masks else None,
+        "failed": data.count(b"Disabling Odin rotation after failed commit"),
+    }
+
+
+def panel_sample(rows, buffer, transform, window):
+    """Classify one KMS observation, without attributing an FB to a process."""
+    controllers = {p.get("panel_crtc") for p in rows}
+    if len(controllers) != 1 or not all(controllers):
+        return "unknown", None
+    attached = [p for p in rows if p.get("crtc") in controllers]
+    if not attached or not all(
+        r.get("stable") and window[0] <= r["t_ns"] <= window[1] for r in attached
+    ):
+        return "unknown", None
+    if any(p["type"] == "overlay" for p in attached):
+        return "overlay", None
+    primary = [p for p in attached if p["type"] != "cursor"]
+    if len(primary) != 1 or primary[0]["type"] != "primary":
+        return "unknown", None
+    p = primary[0]
+    if not p.get("buffer") or not p.get("fourcc") or not p.get("fb"):
+        return "unknown", None
+    if (
+        p["buffer"] != buffer
+        or p["source_xywh"] != [0, 0, *buffer]
+        or p.get("origin") != [0, 0]
+        or p["destination"] != [1080, 1920]
+    ):
+        return "different", None
+    # A quarter-turn swaps the native landscape dimensions. Pre-rotated
+    # buffers already match the panel and need the identity KMS transform.
+    if buffer == [1920, 1080] and transform == 0 and p["rotation_mask"] in (2, 8):
+        kind = "rotated-primary"
+    elif buffer == [1080, 1920] and transform in (1, 3) and p["rotation_mask"] == 1:
+        kind = "pre-rotated-primary"
+    else:
+        return "different", None
+    return kind, (
+        p["crtc"],
+        p["plane"],
+        p["rotation_mask"],
+        p["fourcc"],
+        p.get("modifier"),
+        p["fb"],
+    )
+
+
+def evidence(result):
+    """Report agreement among independent indicators, never a guessed pass."""
+    if result["scope"] != "panel":
+        return {"scope": "virtual", "physical": None}
+    report = result["report"]
+    stages = {}
+    for stage in PHASES:
+        phase = report["phases"][stage]
+        records = result["observations"][stage]
+        samples = [
+            panel_sample(
+                x["planes"],
+                report["buffer"],
+                report["wl_transform"],
+                phase["window_ns"],
+            )
+            for x in records
+        ]
+        types = [kind for kind, _ in samples]
+        signatures = [tag[:-1] for _, tag in samples if tag is not None]
+        fbs = {tag[-1] for _, tag in samples if tag is not None}
+        consistent = (
+            len(samples) >= 3
+            and len(signatures) == len(samples)
+            and len(set(signatures)) == 1
+            and len(fbs) >= 2
+        )
+        decisions = [x["scene"]["direct"] for x in records if x["scene"] is not None]
+        if not phase["zero"]:
+            verdict = "no-zero-copy"
+        elif phase["zero"] != phase["presented"]:
+            verdict = "intermittent"
+        elif "overlay" in types:
+            verdict = "overlay-present"
+        elif False in decisions or any(
+            x["scene"] and x["scene"].get("failed", 0) for x in records
+        ):
+            verdict = "conflicting"
+        elif (
+            consistent
+            and phase["longest_zero"] >= report["streak_frames"]
+            and phase["hardware"] == phase["presented"]
+            and not phase["timed_out"]
+        ):
+            verdict = "primary-consistent"
+        else:
+            verdict = "insufficient"
+        stages[stage] = {
+            "verdict": verdict,
+            "samples": types,
+            "framebuffers": len(fbs),
+            "scene_direct": decisions
+            if any(d is not None for d in decisions)
+            else None,
+        }
+    return {"scope": "panel", "physical": stages}
+
+
 def resources(pid):
     base = Path("/proc", str(pid))
     fields = (base / "stat").read_text().rsplit(")", 1)[1].split()
@@ -837,6 +993,7 @@ def execute(args):
         "lab": args.lab,
         "pre_rotate": args.pre_rotate,
         "planes": {},
+        "observations": {},
         "resources": {},
         "tick_hz": os.sysconf("SC_CLK_TCK"),
     }
@@ -871,9 +1028,28 @@ def execute(args):
                                 stage in PHASES and stage not in result["resources"],
                                 "unexpected phase",
                             )
-                            if args.panel:
-                                result["planes"][stage] = planes(root)
                             result["resources"][stage] = resources(server.pid)
+                            if args.panel:
+                                initial = time.monotonic()
+                                records = result["observations"][stage] = []
+                                for frames in (0.0, 1.3, 3.8, 7.2):
+                                    # Avoid repeatedly sampling the same slot of a double/triple-buffered game.
+                                    delay = (
+                                        initial + frames / args.hz - time.monotonic()
+                                    )
+                                    if delay > 0:
+                                        time.sleep(delay)
+                                    if time.monotonic() - initial > 0.35:
+                                        break
+                                    records.append(
+                                        {
+                                            "planes": planes(root),
+                                            "scene": trace_summary(log),
+                                        }
+                                    )
+                                result["planes"][stage] = (
+                                    records[0]["planes"] if records else []
+                                )
                         else:
                             result["report"] = message["result"]
                     require(
@@ -901,6 +1077,8 @@ def execute(args):
             }
             if "report" not in result:
                 print(json.dumps({"failed": result["log_counts"]}), file=sys.stderr)
+    if not args.stress:
+        result["scanout"] = evidence(result)
     print(json.dumps(result), flush=True)
 
 

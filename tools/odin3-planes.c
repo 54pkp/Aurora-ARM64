@@ -16,6 +16,7 @@
 
 struct plane {
     uint32_t fb, crtc, x, y, w, h, width, height;
+    int32_t dst_x, dst_y;
     uint64_t rotation, type;
 };
 
@@ -39,6 +40,8 @@ static bool read_plane(int fd, uint32_t id, struct plane *out)
         else if (!strcmp(p->name, "SRC_Y")) out->y = v;
         else if (!strcmp(p->name, "SRC_W")) out->w = v;
         else if (!strcmp(p->name, "SRC_H")) out->h = v;
+        else if (!strcmp(p->name, "CRTC_X")) out->dst_x = (int32_t)v;
+        else if (!strcmp(p->name, "CRTC_Y")) out->dst_y = (int32_t)v;
         else if (!strcmp(p->name, "CRTC_W")) out->width = v;
         else if (!strcmp(p->name, "CRTC_H")) out->height = v;
         drmModeFreeProperty(p);
@@ -47,7 +50,46 @@ static bool read_plane(int fd, uint32_t id, struct plane *out)
     return got_fb && got_crtc;
 }
 
-static bool snapshot(int fd, uint32_t id)
+/* A handheld can expose more than one active primary, even with no external
+ * monitor. Identify DSI-1 through its current connector properties. Never use
+ * drmModeGetConnector (which can reprobe connectors) or guess by plane id.
+ */
+static uint32_t panel_crtc(int fd)
+{
+    drmModeResPtr resources = drmModeGetResources(fd);
+    uint32_t result = 0;
+    if (!resources)
+        return 0;
+    for (int i = 0; i < resources->count_connectors; ++i) {
+        uint32_t id = resources->connectors[i];
+        drmModeConnectorPtr c = drmModeGetConnectorCurrent(fd, id);
+        if (!c)
+            continue;
+        bool internal = c->connector_type == DRM_MODE_CONNECTOR_DSI &&
+            c->connector_type_id == 1 && c->connection == DRM_MODE_CONNECTED;
+        drmModeFreeConnector(c);
+        if (!internal)
+            continue;
+        drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(
+            fd, id, DRM_MODE_OBJECT_CONNECTOR);
+        if (!props)
+            break;
+        for (uint32_t j = 0; j < props->count_props; ++j) {
+            drmModePropertyPtr p = drmModeGetProperty(fd, props->props[j]);
+            if (!p)
+                continue;
+            if (!strcmp(p->name, "CRTC_ID"))
+                result = props->prop_values[j];
+            drmModeFreeProperty(p);
+        }
+        drmModeFreeObjectProperties(props);
+        break;
+    }
+    drmModeFreeResources(resources);
+    return result;
+}
+
+static bool snapshot(int fd, uint32_t id, uint32_t internal)
 {
     struct plane p, after;
     if (!read_plane(fd, id, &p))
@@ -61,7 +103,8 @@ static bool snapshot(int fd, uint32_t id)
     bool stable = read_plane(fd, id, &after) && p.fb == after.fb &&
         p.crtc == after.crtc && p.rotation == after.rotation &&
         p.w == after.w && p.h == after.h && p.x == after.x && p.y == after.y &&
-        p.width == after.width && p.height == after.height;
+        p.width == after.width && p.height == after.height &&
+        p.dst_x == after.dst_x && p.dst_y == after.dst_y;
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) {
         if (fb)
@@ -77,6 +120,8 @@ static bool snapshot(int fd, uint32_t id)
            (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec,
            id, type, p.crtc, p.fb, stable ? "true" : "false", p.rotation,
            p.x / 65536., p.y / 65536., p.w / 65536., p.h / 65536., p.width, p.height);
+    printf("\"origin\":[%" PRId32 ",%" PRId32 "],\"panel_crtc\":%u,",
+           p.dst_x, p.dst_y, internal);
     if (fb && stable) {
         char fourcc[5] = {0};
         for (int i = 0; i < 4; i++) {
@@ -121,9 +166,12 @@ int main(void)
         close(fd);
         return 1;
     }
+    uint32_t internal = panel_crtc(fd);
     bool ok = true;
     for (uint32_t i = 0; i < list->count_planes; i++)
-        ok &= snapshot(fd, list->planes[i]);
+        ok &= snapshot(fd, list->planes[i], internal);
+    if (panel_crtc(fd) != internal)
+        ok = false;
     drmModeFreePlaneResources(list);
     close(fd);
     return ok ? 0 : 1;
