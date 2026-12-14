@@ -144,10 +144,36 @@ struct CustomGame {
     name: String,
     exe: String,
     args: String,
+    /// Steam's StartDir can differ from the program directory, especially for shared launchers.
+    start_dir: String,
     /// Steam shortcut app id (when imported from `shortcuts.vdf`), so Linux
     /// can reuse Steam's existing Proton prefix in `steamapps/compatdata/`.
     #[serde(default)]
     steam_app_id: Option<u32>,
+}
+
+impl CustomGame {
+    fn matches_shortcut(&self, s: &local::shortcuts::Shortcut) -> bool {
+        self.exe.trim().trim_matches('"') == s.exe
+            && self.args.trim() == s.launch_options
+            && self.steam_app_id.is_none_or(|id| id == s.app_id)
+            && (self.start_dir.is_empty() || self.start_dir == s.start_dir)
+    }
+
+    fn fill_shortcut_metadata(&mut self, shortcuts: &[local::shortcuts::Shortcut]) {
+        // Several games can use one program. Never guess between ambiguous entries.
+        let mut matches = shortcuts.iter().filter(|s| self.matches_shortcut(s));
+        let Some(s) = matches.next() else { return };
+        if matches.next().is_some() {
+            return;
+        }
+        if self.steam_app_id.is_none() && s.app_id != 0 {
+            self.steam_app_id = Some(s.app_id);
+        }
+        if self.start_dir.is_empty() {
+            self.start_dir.clone_from(&s.start_dir);
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -361,7 +387,7 @@ pub struct Library {
     family_loading: bool,
     /// Sidebar grouped by recent activity instead of the theme's grouping.
     recent_order: bool,
-    /// Backfilled `steam_app_id` from `shortcuts.vdf` for legacy non-Steam games.
+    /// Checked `shortcuts.vdf` for missing IDs and start directories of legacy entries.
     shortcuts_backfilled: bool,
 }
 
@@ -1986,8 +2012,7 @@ impl Library {
             let mut g = self.adding.take().unwrap();
             if g.steam_app_id.is_none() && !ctx.local.steam_root.as_os_str().is_empty() {
                 let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
-                let exe_path = std::path::Path::new(g.exe.trim().trim_matches('"'));
-                g.steam_app_id = local::shortcuts::app_id_for_exe(&ctx.local.steam_root, account, exe_path);
+                g.fill_shortcut_metadata(&local::shortcuts::load(&ctx.local.steam_root, account));
             }
             ctx.toast(t!("{name} was added to your library", name = g.name));
             self.custom.push(g);
@@ -2013,7 +2038,7 @@ impl Library {
         }
         let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
         local::shortcuts::load(root, account).into_iter().map(|s| {
-            let new = !self.custom.iter().any(|c| c.exe.trim().trim_matches('"') == s.exe && c.args.trim() == s.launch_options);
+            let new = !self.custom.iter().any(|c| c.matches_shortcut(&s));
             (s, new)
         }).collect()
     }
@@ -2024,6 +2049,7 @@ impl Library {
                 name: s.display_name(),
                 exe: s.exe,
                 args: s.launch_options,
+                start_dir: s.start_dir,
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
             });
         }
@@ -2381,14 +2407,11 @@ impl Library {
     }
 
     fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        if !self.shortcuts_backfilled && !ctx.local.steam_root.as_os_str().is_empty() && self.custom.iter().any(|g| g.steam_app_id.is_none()) {
+        if !self.shortcuts_backfilled && !ctx.local.steam_root.as_os_str().is_empty() && self.custom.iter().any(|g| g.steam_app_id.is_none() || g.start_dir.is_empty()) {
             let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
             let shortcuts = local::shortcuts::load(&ctx.local.steam_root, account);
             for c in &mut self.custom {
-                if c.steam_app_id.is_none() {
-                    let exe = std::path::Path::new(c.exe.trim().trim_matches('"'));
-                    c.steam_app_id = shortcuts.iter().find(|s| s.app_id != 0 && std::path::Path::new(&s.exe) == exe).map(|s| s.app_id);
-                }
+                c.fill_shortcut_metadata(&shortcuts);
             }
             self.shortcuts_backfilled = true;
         }
@@ -2407,7 +2430,7 @@ impl Library {
                 if w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg).clicked() {
                     // Windows programs run with Proton on Linux; shortcuts and
                     // admin-only programs go through the shell on Windows.
-                    match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id) {
+                    match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id, &g.start_dir) {
                         Ok(Some(mut child)) => {
                             std::thread::spawn(move || child.wait());
                         }
@@ -5338,6 +5361,28 @@ impl crate::theme_renderer::LibraryHost for Library {
 #[cfg(test)]
 mod themed_library_tests {
     use super::*;
+
+    #[test]
+    fn legacy_shortcuts_match_by_options_and_preserve_existing_metadata() {
+        let mut game: CustomGame = serde_json::from_str(r#"{"name":"Saved","exe":"/bin/launcher","args":"--slot 2"}"#).unwrap();
+        let shortcuts = [1u32, 2].map(|n| local::shortcuts::Shortcut {
+            exe: "/bin/launcher".into(),
+            launch_options: format!("--slot {n}"),
+            app_id: 0x9000_0000 + n,
+            start_dir: format!("/games/{n}"),
+            ..Default::default()
+        });
+        let mut other = shortcuts[1].clone();
+        other.start_dir = "/elsewhere".into();
+        other.app_id += 1;
+        game.fill_shortcut_metadata(&[other.clone(), shortcuts[1].clone()]);
+        assert!(game.steam_app_id.is_none() && game.start_dir.is_empty());
+        game.fill_shortcut_metadata(&shortcuts);
+        assert_eq!(game.steam_app_id, Some(0x9000_0002));
+        assert_eq!(game.start_dir, "/games/2");
+        game.fill_shortcut_metadata(&[other]);
+        assert_eq!((game.steam_app_id, game.start_dir.as_str(), game.name.as_str()), (Some(0x9000_0002), "/games/2", "Saved"));
+    }
 
     #[test]
     fn game_page_requests_family_again_after_account_switch() {

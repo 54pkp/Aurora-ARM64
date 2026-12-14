@@ -73,13 +73,13 @@ pub fn files(steam_root: &Path, account_id: Option<u32>) -> Vec<PathBuf> {
 }
 
 /// Every non-Steam game in a Steam install (see [`files`]), without
-/// duplicates (same program and options).
+/// duplicates. A shared launcher may serve multiple game profiles or start directories.
 pub fn load(steam_root: &Path, account_id: Option<u32>) -> Vec<Shortcut> {
     let mut out: Vec<Shortcut> = Vec::new();
     for f in files(steam_root, account_id) {
         let Ok(data) = std::fs::read(&f) else { continue };
         for s in parse(&data) {
-            if !out.iter().any(|o| o.exe == s.exe && o.launch_options == s.launch_options) {
+            if !out.iter().any(|o| o.app_id == s.app_id && o.exe == s.exe && o.launch_options == s.launch_options && o.start_dir == s.start_dir) {
                 out.push(s);
             }
         }

@@ -610,7 +610,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// runs directly (made executable first if it isn't). Windows: shortcuts,
 /// batch files and programs that need admin rights start through the shell,
 /// which gives no process to wait for (`None`).
-pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Result<Option<Child>, String> {
+pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str) -> Result<Option<Child>, String> {
     let exe = PathBuf::from(exe.trim().trim_matches('"'));
     if !exe.exists() {
         return Err(format!("{} doesn't exist", exe.display()));
@@ -619,13 +619,28 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Resu
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
+        let start = start_dir.trim().trim_matches('"');
+        let cwd = if start.is_empty() { dir } else { dir.join(start) };
+        if !cwd.is_dir() {
+            return Err(format!("working directory not found: {}", cwd.display()));
+        }
         let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id)?;
-        cmd.current_dir(&dir);
+        cmd.current_dir(cwd);
+        if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+            // Steamworks CGameID for a shortcut: ModID = shortcuts.vdf appid,
+            // type = 2, underlying store AppID = 0. Keep the original profile ID
+            // independent of the Proton prefix chosen for legacy Aurora saves.
+            let game_id = ((u64::from(id) << 32) | (2 << 24)).to_string();
+            cmd.env("STEAM_COMPAT_APP_ID", id.to_string())
+                .env("SteamAppId", "0")
+                .env("SteamGameId", &game_id)
+                .env("SteamOverlayGameId", &game_id);
+        }
         return opts.wrap(cmd).spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
     {
-        let _ = steam_app_id;
+        let _ = (steam_app_id, start_dir);
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
@@ -3858,10 +3873,32 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opts = format!("AURORA_T=on '{}' %command% -a \"b c\"", wrapper.display());
-        let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, None).unwrap().unwrap();
+        let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, None, "").unwrap().unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "on yes -a b c");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_steam_shortcut_preserves_working_directory_and_ids_through_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("game data");
+        std::fs::create_dir(&cwd).unwrap();
+        let game = dir.path().join("shared launcher.sh");
+        std::fs::write(&game, r#"#!/bin/sh
+printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlayGameId" "$1" > ./observed
+"#).unwrap();
+        let app_id = 0xf123_4567;
+        for (overrides, expected) in [("", "0"), ("SteamAppId=42 ", "42")] {
+            let opts = format!("{overrides}/bin/sh %command% 'slot two'");
+            let start = format!("\"{}\"", cwd.display());
+            let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, Some(app_id), &start).unwrap().unwrap();
+            assert!(child.wait().unwrap().success());
+            let game_id = 0xf123_4567_0200_0000u64;
+            let output = std::fs::read_to_string(cwd.join("observed")).unwrap();
+            assert_eq!(output, format!("{app_id}\n{expected}\n{game_id}\n{game_id}\nslot two\n"));
+        }
     }
 
     fn app(categories: Vec<u32>, exe: &str) -> OwnedApp {

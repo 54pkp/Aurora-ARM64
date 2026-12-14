@@ -22,10 +22,11 @@ pub enum Lang {
     Russian,
     French,
     Spanish,
+    SimplifiedChinese,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 4] = [Lang::English, Lang::French, Lang::Spanish, Lang::Russian];
+    pub const ALL: [Lang; 5] = [Lang::English, Lang::French, Lang::Spanish, Lang::Russian, Lang::SimplifiedChinese];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -33,6 +34,7 @@ impl Lang {
             Lang::Russian => "ru",
             Lang::French => "fr",
             Lang::Spanish => "es",
+            Lang::SimplifiedChinese => "zh-CN",
         }
     }
     /// The language's own name.
@@ -42,6 +44,7 @@ impl Lang {
             Lang::Russian => "Русский",
             Lang::French => "Français",
             Lang::Spanish => "Español",
+            Lang::SimplifiedChinese => "简体中文",
         }
     }
     /// Name Steam's store API expects (`l=` parameter).
@@ -51,10 +54,22 @@ impl Lang {
             Lang::Russian => "russian",
             Lang::French => "french",
             Lang::Spanish => "spanish",
+            Lang::SimplifiedChinese => "schinese",
         }
     }
     pub fn from_code(code: &str) -> Option<Lang> {
-        Lang::ALL.into_iter().find(|l| code.to_lowercase().starts_with(l.code()))
+        // Accept both BCP 47 tags and Linux locales such as zh_CN.UTF-8.
+        // Respect an explicit script before the region, e.g. zh-Hant-CN.
+        let normalized = code.trim().to_ascii_lowercase();
+        let mut parts = normalized.split(['.', '@']).next()?.split(['-', '_']);
+        match parts.next()? {
+            "zh" => match parts.next() {
+                None | Some("hans" | "chs" | "cn" | "sg" | "my") => Some(Lang::SimplifiedChinese),
+                _ => None,
+            },
+            "简体" | "简体中文" => Some(Lang::SimplifiedChinese),
+            tag => Lang::ALL.into_iter().find(|l| tag == l.code() || tag == l.steam_name()),
+        }
     }
     /// The system language if we have it, otherwise English.
     pub fn detect() -> Lang {
@@ -73,6 +88,7 @@ pub fn language() -> Lang {
         1 => Lang::Russian,
         2 => Lang::French,
         3 => Lang::Spanish,
+        4 => Lang::SimplifiedChinese,
         _ => Lang::English,
     }
 }
@@ -81,11 +97,13 @@ fn table(lang: Lang) -> Option<&'static HashMap<String, &'static str>> {
     static RU: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     static FR: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     static ES: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    static ZH_CN: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     match lang {
         Lang::English => None,
         Lang::Russian => Some(RU.get_or_init(|| load(include_str!("../locales/ru.toml")))),
         Lang::French => Some(FR.get_or_init(|| load(include_str!("../locales/fr.toml")))),
         Lang::Spanish => Some(ES.get_or_init(|| load(include_str!("../locales/es.toml")))),
+        Lang::SimplifiedChinese => Some(ZH_CN.get_or_init(|| load(include_str!("../locales/zh-CN.toml")))),
     }
 }
 
@@ -193,7 +211,47 @@ mod tests {
         set_language(Lang::Russian);
         assert_eq!(t!("Sign in"), "Войти");
         assert_eq!(t!("Playing {game}", game = "Dota 2"), "Играет в Dota 2");
+        set_language(Lang::SimplifiedChinese);
+        assert_eq!(language(), Lang::SimplifiedChinese);
+        assert!(t!("Sign in").contains("登录"));
+        assert!(t!("Playing {game}", game = "测试游戏").contains("测试游戏"));
+        assert_eq!(tr_dyn("Sign in"), t!("Sign in"));
         set_language(Lang::English);
+    }
+
+    #[test]
+    fn locale_codes_round_trip() {
+        for lang in Lang::ALL {
+            assert_eq!(Lang::from_code(lang.code()), Some(lang));
+            assert_eq!(Lang::from_code(lang.steam_name()), Some(lang));
+        }
+        assert_eq!(Lang::from_code("en_US.UTF-8"), Some(Lang::English));
+        assert_eq!(Lang::from_code("fr-CA"), Some(Lang::French));
+        assert_eq!(Lang::from_code("es-419"), Some(Lang::Spanish));
+        assert_eq!(Lang::from_code("ru_RU"), Some(Lang::Russian));
+    }
+
+    #[test]
+    fn simplified_chinese_locales_respect_script_and_region() {
+        let zh = Lang::SimplifiedChinese;
+        assert_eq!(zh.code(), "zh-CN");
+        assert_eq!(zh.native_name(), "简体中文");
+        assert_eq!(zh.steam_name(), "schinese");
+        for code in ["zh", "zh_CN.UTF-8", "zh-Hans", "zh-Hans-HK", "ZH_hans_CN", "zh-CHS", "zh-SG", "zh_MY", "简体", "简体中文", " SChinese "] {
+            assert_eq!(Lang::from_code(code), Some(zh), "{code}");
+        }
+        for code in ["zh-Hant", "zh-Hant-CN", "zh_TW.UTF-8", "zh-HK", "zh-MO", "zh-CHT", "tchinese", "zho", ""] {
+            assert_eq!(Lang::from_code(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn simplified_chinese_includes_dynamic_strings() {
+        // The t! scanner below cannot see keys passed to tr_dyn at runtime.
+        let zh = table(Lang::SimplifiedChinese).unwrap();
+        for key in table(Lang::French).unwrap().keys() {
+            assert!(zh.get(key).is_some_and(|s| !s.trim().is_empty()), "missing Chinese text for {key:?}");
+        }
     }
 
     /// Every `t!("...")` in the app, as written in the code.
@@ -206,6 +264,9 @@ mod tests {
                 let p = e.path();
                 if p.is_dir() {
                     stack.push(p);
+                    continue;
+                }
+                if !p.extension().is_some_and(|ext| ext == "rs") {
                     continue;
                 }
                 let src = std::fs::read_to_string(&p).unwrap();
