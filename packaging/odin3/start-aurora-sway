@@ -1,0 +1,6 @@
+#!/bin/sh
+# Separate from the system's Sway, user config and existing graphical login.
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+cd "$base"
+exec "$base/aurora" --odin-sway "$@"

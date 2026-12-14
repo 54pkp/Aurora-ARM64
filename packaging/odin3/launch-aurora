@@ -2,8 +2,8 @@
 set -eu
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
-role=${AURORA_KWIN_SESSION:-}
-unset AURORA_ODIN_SESSION AURORA_KWIN_SESSION AURORA_WAYLAND_PROBE
+role=${AURORA_WAYLAND_SESSION:-${AURORA_KWIN_SESSION:-}}
+unset AURORA_ODIN_SESSION AURORA_WAYLAND_SESSION AURORA_KWIN_SESSION AURORA_WAYLAND_PROBE
 if [ -n "$role" ]; then
   : "${WAYLAND_DISPLAY:?missing compositor socket}"
   export AURORA_ODIN_SESSION=1

@@ -49,6 +49,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 winresource = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal"] }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 eframe = { workspace = true, features = ["wayland", "x11"] }

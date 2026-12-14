@@ -1,0 +1,367 @@
+//! A dedicated Sway session. The supervisor owns both children and sleeps in
+//! epoll between lifecycle events. No process list scans or IPC polling.
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::Duration;
+use tokio::net::{UnixDatagram, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::timeout;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const HELPER: &str = "--odin-sway-ready";
+const HANDSHAKE: &str = "AURORA_SWAY_HANDSHAKE";
+const EXE: &str = "AURORA_SWAY_EXECUTABLE";
+const PROBE: &str = "AURORA_ISOLATED_PROBE";
+
+pub(super) fn entrypoint() -> Option<Result<()>> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.first()?.to_str()? {
+        "--odin-sway" => Some((|| {
+            let settings = Settings::read(&args[1..])?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(supervise(settings))
+        })()),
+        HELPER => Some(notify()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settings {
+    headless: bool,
+    vulkan: bool,
+    lab: Option<bool>,
+    transform: u16,
+    hz: u16,
+}
+
+impl Settings {
+    fn parse(args: &[impl AsRef<OsStr>]) -> Result<Self> {
+        let mut args = args.iter().map(|s| s.as_ref().to_str().unwrap_or(""));
+        let headless = match args.next() {
+            Some("--virtual") => true,
+            Some("--drm") => false,
+            _ => return Err("expected --virtual or --drm".into()),
+        };
+        let mut s = Settings {
+            headless,
+            vulkan: false,
+            lab: None,
+            transform: 90,
+            hz: 120,
+        };
+        for flag in args {
+            match flag {
+                "--vulkan" => s.vulkan = true,
+                "--lab-on" if s.lab.is_none() => s.lab = Some(true),
+                "--lab-off" if s.lab.is_none() => s.lab = Some(false),
+                "--reverse" => s.transform = 270,
+                "--60hz" => s.hz = 60,
+                _ => return Err("unknown or conflicting Sway option".into()),
+            }
+        }
+        Ok(s)
+    }
+
+    fn read(args: &[impl AsRef<OsStr>]) -> Result<Self> {
+        let settings = Self::parse(args)?;
+        if [
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "DISPLAY",
+            "GAMESCOPE_WAYLAND_DISPLAY",
+            "SWAYSOCK",
+            "I3SOCK",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
+        {
+            return Err("refusing to replace or nest in an existing graphical session".into());
+        }
+        if settings.headless {
+            if env::var_os(PROBE).as_deref() != Some(OsStr::new("1"))
+                || Path::new("/dev/input").exists()
+                || Path::new("/run/dbus/system_bus_socket").exists()
+                || fs::read_dir("/dev/dri")?.try_fold(false, |found, e| {
+                    Ok::<_, io::Error>(found || e?.file_name().as_encoded_bytes().starts_with(b"card"))
+                })?
+            {
+                return Err("use a render-node-only sandbox for --virtual".into());
+            }
+        } else if env::var_os(PROBE).is_some() || env::var_os("XDG_SESSION_ID").is_none() {
+            return Err("a dedicated login session is required for --drm".into());
+        }
+        Ok(settings)
+    }
+
+    fn config(self) -> String {
+        let (xwayland, panel) = if self.headless {
+            ("disable", "HEADLESS-1")
+        } else {
+            ("enable", "DSI-1")
+        };
+        // Clockwise Sway angles. Keep 1:1 pixels; do not enable fractional scaling.
+        format!(
+            "xwayland {xwayland}\n\
+                 swaybg_command -\n\
+                 default_border none\n\
+                 default_floating_border none\n\
+                 focus_follows_mouse no\n\
+                 focus_on_window_activation focus\n\
+                 seat * hide_cursor 3000\n\
+                 output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
+                 exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
+            self.hz, self.transform
+        )
+    }
+}
+
+// Sway decides both display names. Pass only these names, never the compositor
+// environment, to the parent. This also keeps the private wlroots out of games.
+fn notify() -> Result<()> {
+    let path = env::var_os(HANDSHAKE).ok_or("no supervisor")?;
+    let data = (env::var("SWAYSOCK")?, env::var("WAYLAND_DISPLAY")?, env::var("DISPLAY").ok());
+    std::os::unix::net::UnixDatagram::unbound()?.send_to(&serde_json::to_vec(&data)?, path)?;
+    Ok(())
+}
+
+struct Runtime(PathBuf);
+
+impl Runtime {
+    fn create(dir: &Path) -> Result<Self> {
+        let m = fs::symlink_metadata(dir)?;
+        // SAFETY: geteuid has no preconditions.
+        if !dir.is_absolute() || !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+            return Err("expected a private XDG_RUNTIME_DIR".into());
+        }
+        let path = dir.join(format!("aurora-sway-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        for name in ["ready", "config"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+struct Displays {
+    ipc: String,
+    wayland: String,
+    x11: Option<String>,
+}
+
+impl Displays {
+    fn parse(data: &[u8], dir: &Path, headless: bool) -> Result<Self> {
+        let (ipc, wayland, x11): (String, String, Option<String>) = serde_json::from_slice(data)?;
+        fn numbered(s: &str, prefix: &str) -> bool {
+            s.strip_prefix(prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }
+        if Path::new(&ipc).parent() != Some(dir)
+            || !Path::new(&ipc).is_absolute()
+            || !numbered(&wayland, "wayland-")
+            || x11.as_deref().is_some_and(|x| headless || !numbered(x, ":"))
+        {
+            return Err("unexpected Sway display addresses".into());
+        }
+        Ok(Self { ipc, wayland, x11 })
+    }
+
+    async fn receive(socket: &UnixDatagram, dir: &Path, headless: bool, pid: u32) -> Result<Self> {
+        let mut bytes = [0u8; 1024];
+        let len = socket.recv(&mut bytes).await?;
+        let names = Self::parse(&bytes[..len], dir, headless)?;
+        for address in [PathBuf::from(&names.ipc), dir.join(&names.wayland)] {
+            let peer = UnixStream::connect(address).await?.peer_cred()?;
+            // SAFETY: geteuid has no preconditions.
+            if peer.pid() != Some(pid as i32) || peer.uid() != unsafe { libc::geteuid() } {
+                return Err("display socket belongs to another process".into());
+            }
+        }
+        Ok(names)
+    }
+}
+
+fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    let parent = std::process::id();
+    // SAFETY: this single-threaded supervisor only makes async-signal-safe
+    // system calls in the child and creates no shared state there.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent as i32 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
+    cmd.kill_on_drop(true).spawn()
+}
+
+async fn stop(child: &mut Child) -> io::Result<()> {
+    if let Some(pid) = child.id() {
+        // SAFETY: an unreaped direct child's PID cannot be recycled.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        match timeout(Duration::from_secs(4), child.wait()).await {
+            Ok(result) => {
+                result?;
+            }
+            Err(_) => child.kill().await?,
+        }
+    }
+    Ok(())
+}
+
+fn finished(name: &str, status: ExitStatus) -> Result<()> {
+    if !status.success() {
+        return Err(format!("{name} ended with {status}").into());
+    }
+    Ok(())
+}
+
+async fn supervise(settings: Settings) -> Result<()> {
+    let exe = env::current_exe()?;
+    let root = exe.parent().ok_or("missing application directory")?;
+    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("no runtime directory")?);
+    let session = Runtime::create(&runtime)?;
+    let socket = UnixDatagram::bind(session.0.join("ready"))?;
+    let config = session.0.join("config");
+    fs::write(&config, settings.config())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut intr = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let dir = root.join(if settings.lab.is_some() {
+        "libexec/sway-rotation"
+    } else {
+        "libexec/sway"
+    });
+    let mut cmd = Command::new(dir.join("sway"));
+    cmd.arg("-c")
+        .arg(config)
+        .current_dir(root)
+        .env(EXE, &exe)
+        .env(HANDSHAKE, session.0.join("ready"))
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("WLR_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
+        .env_remove("WLR_ODIN_SCANOUT_ROTATION")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .env_remove("WLR_DRM_DEVICES")
+        .env_remove("WLR_RENDER_DRM_DEVICE")
+        .env_remove("WLR_BACKENDS");
+    if settings.headless {
+        cmd.env("WLR_BACKENDS", "headless")
+            .env("WLR_HEADLESS_OUTPUTS", "1")
+            .env("WLR_RENDER_DRM_DEVICE", "/dev/dri/renderD128")
+            .env("WLR_XWAYLAND", "/nonexistent");
+    }
+    if let Some(enabled) = settings.lab {
+        if !dir.join("libwlroots-0.20.so").is_file() {
+            return Err("rotation experiment requires matching wlroots".into());
+        }
+        cmd.env("LD_LIBRARY_PATH", &dir);
+        if enabled {
+            cmd.env("WLR_ODIN_SCANOUT_ROTATION", "1");
+        }
+    }
+    let mut sway = spawn(&mut cmd)?;
+    let pid = sway.id().ok_or("missing compositor pid")?;
+    let result = async {
+        let displays = tokio::select! {
+            v = timeout(Duration::from_secs(15), Displays::receive(&socket, &runtime, settings.headless, pid)) => v??,
+            v = sway.wait() => return Err(format!("Sway exited during startup: {}", v?).into()),
+            _ = term.recv() => return Ok(()),
+            _ = intr.recv() => return Ok(()),
+            _ = hup.recv() => return Ok(()),
+        };
+        let mut client = Command::new(root.join("launch-aurora"));
+        client
+            .current_dir(root)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", "sway")
+            .env("AURORA_WAYLAND_SESSION", if settings.headless { "probe" } else { "drm" })
+            .env("AURORA_SWAY_PID", pid.to_string())
+            .env("SWAYSOCK", displays.ipc)
+            .env("WAYLAND_DISPLAY", displays.wayland)
+            .env_remove("WLR_ODIN_SCANOUT_ROTATION")
+            .env_remove("DISPLAY");
+        if let Some(x11) = displays.x11 {
+            client.env("DISPLAY", x11);
+        }
+        let mut app = spawn(&mut client)?;
+        eprintln!("aurora-sway: display ownership verified");
+        let outcome = tokio::select! {
+            v = app.wait() => finished("Aurora", v?),
+            v = sway.wait() => Err(format!("Sway ended before Aurora: {}", v?).into()),
+            _ = term.recv() => Ok(()),
+            _ = intr.recv() => Ok(()),
+            _ = hup.recv() => Ok(()),
+        };
+        stop(&mut app).await?;
+        outcome
+    }
+    .await;
+    stop(&mut sway).await?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_accept_explicit_session_modes_and_known_parameters() {
+        for bad in [
+            vec![],
+            vec!["--vulkan"],
+            vec!["--virtual", "--drm"],
+            vec!["--drm", "--lab-on", "--lab-off"],
+            vec!["--virtual", "; exec anything"],
+        ] {
+            assert!(Settings::parse(&bad).is_err());
+        }
+        let opts = Settings::parse(&["--virtual"]).unwrap();
+        assert_eq!(opts.lab, None);
+        assert!(!opts.vulkan);
+        assert!(opts.config().contains("xwayland disable\n"));
+        assert!(opts.config().contains("HEADLESS-1 mode 1080x1920@120Hz transform 90 scale 1\n"));
+        let opts = Settings::parse(&["--drm", "--vulkan", "--reverse", "--60hz", "--lab-off"]).unwrap();
+        assert_eq!(opts.lab, Some(false));
+        assert!(opts.config().contains("DSI-1 mode 1080x1920@60Hz transform 270 scale 1\n"));
+        assert!(opts.vulkan);
+        assert!(!opts.config().contains("include "));
+    }
+
+    #[test]
+    fn limit_handshake_to_local_sockets_and_isolate_x11() {
+        let runtime = Path::new("/test");
+        let valid = br#"["/test/sway.sock","wayland-1",":0"]"#;
+        assert!(Displays::parse(valid, runtime, false).is_ok());
+        assert!(Displays::parse(valid, runtime, true).is_err());
+        assert!(Displays::parse(br#"["/test/sway.sock","wayland-0",null]"#, runtime, true).is_ok());
+        for bad in ["/other/foo", "../test/evil", "/test/dir/evil"] {
+            let msg = serde_json::to_vec(&(bad, "wayland-1", ":0")).unwrap();
+            assert!(Displays::parse(&msg, runtime, false).is_err());
+        }
+        for bad in ["wayland-", "wayland-1/other", "../wayland-1", "/test/wayland-0"] {
+            let msg = serde_json::to_vec(&("/test/sock", bad, ":1")).unwrap();
+            assert!(Displays::parse(&msg, runtime, false).is_err());
+        }
+        assert!(Displays::parse(br#"["/test/s","wayland-0","host:1"]"#, runtime, false).is_err());
+    }
+}

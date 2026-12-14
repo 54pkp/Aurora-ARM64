@@ -16,13 +16,12 @@ case "${1:-}" in
   --virtual)
     # Only use with a disposable HOME, private D-Bus and runtime directory.
     [ "${AURORA_ISOLATED_PROBE:-}" = 1 ] || exit 2
-    export AURORA_KWIN_SESSION=probe
-    export LIBGL_ALWAYS_SOFTWARE=1
+    export AURORA_WAYLAND_SESSION=probe
     set -- --virtual --width 1920 --height 1080 --no-lockscreen --no-global-shortcuts
     ;;
   --drm)
     [ -z "${AURORA_ISOLATED_PROBE:-}" ] || exit 2
-    export AURORA_KWIN_SESSION=drm
+    export AURORA_WAYLAND_SESSION=drm
     set -- --drm --xwayland
     ;;
   *) echo "Select --drm or --virtual" >&2; exit 2 ;;
@@ -32,7 +31,7 @@ esac
 original=${XDG_CONFIG_HOME:-$HOME/.config}
 export XDG_CONFIG_HOME="$original/aurora-odin/kwin"
 (umask 077; mkdir -p "$XDG_CONFIG_HOME")
-if [ "$AURORA_KWIN_SESSION" = drm ] && [ -f "$original/kwinoutputconfig.json" ] && [ ! -e "$XDG_CONFIG_HOME/kwinoutputconfig.json" ]; then
+if [ "$AURORA_WAYLAND_SESSION" = drm ] && [ -f "$original/kwinoutputconfig.json" ] && [ ! -e "$XDG_CONFIG_HOME/kwinoutputconfig.json" ]; then
   (umask 077; set -C; cat "$original/kwinoutputconfig.json" > "$XDG_CONFIG_HOME/kwinoutputconfig.json")
 fi
 # KWin splits this argument as a command. The constant relative path avoids

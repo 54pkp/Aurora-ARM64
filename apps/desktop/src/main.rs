@@ -19,6 +19,8 @@ mod offline_ui;
 mod odin_controller;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_session;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_sway;
 mod overlay;
 mod shell;
 mod taskbar;
@@ -33,6 +35,14 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(result) = odin_sway::entrypoint() {
+        if let Err(e) = result {
+            eprintln!("aurora-sway: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--odin-controller-guard")) {
         odin_controller::run();
