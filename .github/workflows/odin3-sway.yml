@@ -1,0 +1,61 @@
+name: Odin Sway ARM64
+
+on:
+  push:
+    branches: [codex/linux-arm64]
+    paths:
+      - .github/workflows/odin3-sway.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sway:
+    runs-on: ubuntu-24.04-arm
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 15
+    env:
+      SWAY_REV: 88869399f421d9180dd8b6ed0b5a1f4a3585d252
+      SWAY_SHA: ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676
+    steps:
+      - name: Build upstream Sway 1.12 for the existing wlroots ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          dnf -y --setopt=install_weak_deps=False install \
+            gcc meson ninja-build pkgconf-pkg-config binutils tar gzip \
+            wlroots-devel wayland-devel wayland-protocols-devel libxkbcommon-devel \
+            json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
+            libinput-devel libxcb-devel libdrm-devel systemd-devel xcb-util-wm-devel
+          pkg-config --modversion wlroots-0.20
+          curl -fLsS --retry 3 "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o src.tar.gz
+          echo "$SWAY_SHA  src.tar.gz" | sha256sum -c -
+          tar -xzf src.tar.gz
+          src="sway-$SWAY_REV"
+          meson setup build "$src" --buildtype=release --wrap-mode=nofallback \
+            -Dman-pages=disabled -Ddefault-wallpaper=false
+          meson compile -C build
+          name=Sway-Odin3-aarch64
+          mkdir -p "$name"
+          cp "$src/LICENSE" "$name/"
+          for tool in sway swaymsg; do
+            install -m 755 "build/$tool/$tool" "$name/"
+            readelf -h "$name/$tool" | grep -E 'Machine: +AArch64$'
+            ldd "$name/$tool" > "$tool.deps"
+            if grep 'not found' "$tool.deps"; then exit 1; fi
+          done
+          grep 'libwlroots-0.20.so' sway.deps
+          "$name/sway" --version | grep -F '1.12'
+          rpm -q wlroots wlroots-devel glibc > "$name/build-info"
+          echo "$SWAY_REV" >> "$name/build-info"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Sway-Odin3-aarch64
+          path: |
+            Sway-Odin3-aarch64.tar.gz
+            Sway-Odin3-aarch64.tar.gz.sha256
+          if-no-files-found: error
