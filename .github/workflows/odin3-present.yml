@@ -1,0 +1,38 @@
+name: Odin Wayland presentation probe
+
+on:
+  push:
+    branches: [codex/linux-arm64]
+    paths:
+      - .github/workflows/odin3-present.yml
+      - tools/odin3-present.c
+      - tools/build-odin3-present.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build native Wayland probe and check launch guards
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc pkg-config libwayland-dev wayland-protocols libegl-dev libgles-dev
+          sh tools/build-odin3-present.sh odin3-present
+          readelf -h odin3-present | grep -E 'Machine: +AArch64$'
+          if ./odin3-present 60 > test.out; then exit 1; fi
+          grep -F 'explicit_wayland_display_and_opt_in_required' test.out
+          sha256sum odin3-present > odin3-present.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: odin3-present-arm64
+          path: |
+            odin3-present
+            odin3-present.sha256
+          if-no-files-found: error
