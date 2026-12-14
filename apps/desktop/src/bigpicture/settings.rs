@@ -1245,6 +1245,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 ),
                 toggle(
+                    "gen-instant-menus",
+                    t!("Instant menus"),
+                    t!("Skip slide animations for the main and quick access menus, including in games."),
+                    f.app.prefs.bigpicture_instant_menus,
+                    act(|_, f, _| f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus),
+                ),
+                toggle(
                     "gen-fullscreen",
                     t!("Fullscreen"),
                     t!("Press F11 to switch at any time in Big Picture."),

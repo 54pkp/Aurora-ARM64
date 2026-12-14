@@ -2825,3 +2825,5 @@
 "Keep the game's display settings" = "Conservar los ajustes de pantalla del juego"
 "Manual launch variables take priority. Choosing Wayland does not guarantee direct scanout." = "Las variables de inicio manuales tienen prioridad. Wayland no garantiza la salida directa."
 "This Proton build may disable Steam Input on Wayland. Your controller settings take priority." = "Esta versión de Proton puede desactivar Steam Input en Wayland. Tienen prioridad los ajustes del mando."
+"Instant menus" = "Menús instantáneos"
+"Skip slide animations for the main and quick access menus, including in games." = "Omite las animaciones de deslizamiento del menú principal y del menú de acceso rápido, incluso durante las partidas."

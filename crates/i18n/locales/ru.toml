@@ -2934,3 +2934,5 @@
 "Keep the game's display settings" = "Сохранить настройки вывода игры"
 "Manual launch variables take priority. Choosing Wayland does not guarantee direct scanout." = "Переменные запуска, заданные вручную, имеют приоритет. Выбор Wayland не гарантирует прямой вывод."
 "This Proton build may disable Steam Input on Wayland. Your controller settings take priority." = "Эта версия Proton может отключить Steam Input в Wayland. Настройки контроллера имеют приоритет."
+"Instant menus" = "Мгновенные меню"
+"Skip slide animations for the main and quick access menus, including in games." = "Отключить анимацию главного меню и меню быстрого доступа, в том числе во время игры."

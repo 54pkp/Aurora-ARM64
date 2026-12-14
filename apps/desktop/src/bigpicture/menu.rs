@@ -121,12 +121,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     };
     let (t, s, now) = (f.t.clone(), f.s, f.now);
-    if menu.closing.is_some_and(|at| now - at >= f64::from(OPEN_SECS)) {
+    let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, OPEN_SECS, f.app.prefs.bigpicture_instant_menus) else {
         ui.ctx().request_repaint();
         return;
-    }
-    let e = drawer_extent(now, menu.opened, menu.closing, OPEN_SECS);
-    if menu.closing.is_some() || now - menu.opened < f64::from(OPEN_SECS) {
+    };
+    if animating {
         ui.ctx().request_repaint();
     }
     let width = (560.0 * s).min(screen.width() * 0.92);
@@ -508,7 +507,21 @@ pub(super) fn running_game(rows: &mut DrawerRows<'_>, f: &Frame<'_>, id: AppId) 
     );
 }
 
-pub(super) fn drawer_extent(now: f64, opened: f64, closing: Option<f64>, secs: f32) -> f32 {
+/// None releases the layer without waiting for another animation frame.
+/// Immediate mode still goes through the normal confirm/back navigation.
+pub(super) fn drawer_position(now: f64, opened: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
+    if instant {
+        return closing.is_none().then_some((1.0, false));
+    }
+    let animating = now - closing.unwrap_or(opened) < f64::from(secs);
+    if closing.is_some() && !animating {
+        return None;
+    }
+    let extent = drawer_extent(now, opened, closing, secs);
+    Some((extent, animating))
+}
+
+fn drawer_extent(now: f64, opened: f64, closing: Option<f64>, secs: f32) -> f32 {
     let open = ease(((closing.unwrap_or(now) - opened) as f32) / secs);
     open * closing.map_or(1.0, |at| 1.0 - ease((now - at) as f32 / secs))
 }
@@ -707,6 +720,28 @@ impl DrawerRows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instant_drawers_open_fully_and_release_on_the_close_event() {
+        for secs in [0.24, 0.28] {
+            assert_eq!(drawer_position(0.0, 0.0, None, secs, true), Some((1.0, false)));
+            assert_eq!(drawer_position(0.0, 0.0, Some(0.0), secs, true), None);
+            assert_eq!(drawer_position(0.0, 0.0, None, secs, false), Some((0.0, true)));
+            let (fraction, animating) = drawer_position(0.1, 0.0, None, secs, false).unwrap();
+            assert!(fraction > 0.0 && fraction < 1.0 && animating);
+            assert_eq!(drawer_position(1.0, 0.0, None, secs, false), Some((1.0, false)));
+            assert_eq!(drawer_position(2.0, 0.0, Some(1.0), secs, false), None);
+        }
+    }
+
+    #[test]
+    fn instant_drawers_are_opt_in_and_survive_preference_reload() {
+        let mut prefs: crate::app::Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!prefs.bigpicture_instant_menus);
+        prefs.bigpicture_instant_menus = true;
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        assert!(serde_json::from_str::<crate::app::Prefs>(&encoded).unwrap().bigpicture_instant_menus);
+    }
 
     #[test]
     fn quit_confirmation_focuses_cancel() {

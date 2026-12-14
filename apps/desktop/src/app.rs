@@ -132,6 +132,7 @@ pub struct Prefs {
     pub bigpicture_scale: f32,
     pub bigpicture_library: u8,
     pub bigpicture_swap_ab: bool,
+    pub bigpicture_instant_menus: bool,
     pub bigpicture_repeat: u8,
     pub bigpicture_stick: u8,
     /// Which button glyphs Big Picture shows in its hint bar (Auto / Controller / Keyboard).
@@ -196,6 +197,7 @@ impl Default for Prefs {
             bigpicture_scale: 1.0,
             bigpicture_library: 0,
             bigpicture_swap_ab: false,
+            bigpicture_instant_menus: false,
             bigpicture_repeat: 1,
             bigpicture_stick: 1,
             bigpicture_hints: crate::bigpicture::ButtonHintMode::Auto,

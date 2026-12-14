@@ -333,6 +333,13 @@ def client(args):
     )
     ctrl = RUNTIME / CONTROL
     require(not ctrl.exists(), "stale test socket")
+    if args.instant:
+        # Confirm that eframe actually loads the preference from a fresh
+        # isolated HOME. Do not override application logic via a test flag.
+        prefs = Path("/tmp/home/.local/share/steaminrust/app.ron")
+        prefs.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with prefs.open("x") as f:
+            f.write('{"prefs":"(bigpicture_instant_menus:true)"}')
     with contextlib.ExitStack() as stack:
         log = stack.enter_context(tempfile.TemporaryFile())
         game_log = stack.enter_context(tempfile.TemporaryFile())
@@ -493,6 +500,7 @@ def switches(args):
         + (["--pre-rotate"] if args.pre_rotate else [])
         + ["--lab", args.lab]
         + (["--stress"] if args.stress else [])
+        + (["--instant"] if args.instant else [])
     )
 
 
@@ -802,6 +810,11 @@ def main():
     p.add_argument("--lab", choices=("stock", "on", "off"), default="stock")
     p.add_argument("--hz", type=int, choices=[60, 120], default=120)
     p.add_argument("--pre-rotate", action="store_true")
+    p.add_argument(
+        "--instant",
+        action="store_true",
+        help="seed instant menu preference in isolated test data",
+    )
     p.add_argument(
         "--stress",
         action="store_true",

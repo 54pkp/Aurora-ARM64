@@ -2795,3 +2795,5 @@
 "Keep the game's display settings" = "沿用游戏显示设置"
 "Manual launch variables take priority. Choosing Wayland does not guarantee direct scanout." = "手动指定的启动变量优先。选择 Wayland 不保证能够直出。"
 "This Proton build may disable Steam Input on Wayland. Your controller settings take priority." = "这个版本的 Proton 在 Wayland 下可能会关闭 Steam 输入。优先保留你的手柄设置。"
+"Instant menus" = "即时开关菜单"
+"Skip slide animations for the main and quick access menus, including in games." = "跳过主菜单和快捷菜单的滑动动画，游戏中也生效。"

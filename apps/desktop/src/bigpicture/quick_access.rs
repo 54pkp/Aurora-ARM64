@@ -3,7 +3,7 @@
 use super::focus::{Dir, Focus, Place, Scroller};
 use super::input::Press;
 use super::menu::{
-    DrawerRows, active_downloads, avatar, clipped_child, drawer_extent, drawer_panel, friend_is_online, friend_unread,
+    DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
     game_name, running_game, scroll_body,
 };
 use super::{BigPicture, ChatTarget, Frame, Page, Tab, paint, settings};
@@ -142,8 +142,8 @@ impl QuickAccess {
         }
     }
 
-    pub fn is_animating(&self, now: f64) -> bool {
-        now - self.closing.unwrap_or(self.opened) < f64::from(OPEN_SECS)
+    fn position(&self, now: f64, instant: bool) -> Option<(f32, bool)> {
+        drawer_position(now, self.opened, self.closing, OPEN_SECS, instant)
     }
 
     pub fn close(&mut self, now: f64) {
@@ -228,15 +228,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     };
     let (theme, s, now) = (f.t.clone(), f.s, f.now);
-    let animating = drawer.is_animating(now);
-    if drawer.closing.is_some() && !animating {
+    let Some((e, animating)) = drawer.position(now, f.app.prefs.bigpicture_instant_menus) else {
         ui.ctx().request_repaint();
         return;
-    }
+    };
     if animating {
         ui.ctx().request_repaint();
     }
-    let e = drawer_extent(now, drawer.opened, drawer.closing, OPEN_SECS);
     let width = (660.0 * s).min(screen.width() * 0.90);
     let (panel, outside) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
     if outside && drawer.closing.is_none() {
@@ -1045,8 +1043,9 @@ mod tests {
             let mut drawer = QuickAccess::new(0.0, Section::Performance);
             drawer.input(&[(close, false), (Press::Rb, false)], 1.0);
             assert_eq!(drawer.section, Section::Performance);
-            assert!(drawer.is_animating(1.1));
-            assert!(!drawer.is_animating(2.0));
+            assert!(drawer.position(1.1, false).unwrap().1);
+            assert!(drawer.position(2.0, false).is_none());
+            assert!(drawer.position(1.0, true).is_none());
         }
     }
 }
