@@ -498,6 +498,7 @@
 "Announcement" = "公告"
 "Updates" = "更新"
 "Versions & betas" = "版本与测试版"
+"The in-game controller menu is unavailable. Check InputPlumber and its active profile." = "游戏内手柄菜单不可用，请检查 InputPlumber 及其当前配置。"
 "Controller" = "控制器"
 "Privacy" = "隐私"
 "Customization" = "自定义"

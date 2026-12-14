@@ -1,0 +1,303 @@
+//! A press must not reach the game and a menu. Guide and Quick are separate
+//! D-Bus-only mappings. The rest of the pad is diverted for the shortest
+//! possible time, from the first down edge until the last release.
+use std::time::{Duration, Instant};
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Key {
+    Guide = 1,
+    Quick,
+    South,
+    East,
+    North,
+    West,
+    Up,
+    Down,
+    Left,
+    Right,
+    L1,
+    L2,
+    L3,
+    R1,
+    R2,
+    R3,
+    Start,
+    Select,
+}
+
+impl Key {
+    fn from_action(name: &str) -> Option<Self> {
+        Some(match name {
+            "ui_guide" => Self::Guide,
+            "ui_quick" => Self::Quick,
+            "ui_accept" => Self::South,
+            "ui_back" => Self::East,
+            "ui_context" => Self::North,
+            "ui_action" => Self::West,
+            "ui_up" => Self::Up,
+            "ui_down" => Self::Down,
+            "ui_left" => Self::Left,
+            "ui_right" => Self::Right,
+            "ui_l1" => Self::L1,
+            "ui_l2" => Self::L2,
+            "ui_l3" => Self::L3,
+            "ui_r1" => Self::R1,
+            "ui_r2" => Self::R2,
+            "ui_r3" => Self::R3,
+            "ui_option" => Self::Start,
+            "ui_select" => Self::Select,
+            _ => return None,
+        })
+    }
+
+    fn mask(self) -> u32 {
+        1 << (self as u8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Ignore,
+    Acquire,
+    Key(Key),
+    Release,
+    Abort,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Gate {
+    held: u32,
+    captured: bool,
+    draining: bool,
+    guide_chord: bool,
+    visible: bool,
+    opening: Option<Instant>,
+    escape: Option<Instant>,
+    awaiting: Option<Instant>,
+    repeat: Option<(Key, Instant)>,
+}
+
+impl Gate {
+    pub fn event(&mut self, action: &str, value: f64, now: Instant) -> Step {
+        let Some(key) = Key::from_action(action) else {
+            return Step::Ignore;
+        };
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Step::Ignore;
+        }
+        let down = value >= 0.5;
+        let mask = key.mask();
+        if (self.held & mask != 0) == down {
+            return Step::Ignore;
+        }
+        if !self.captured {
+            if !down || !matches!(key, Key::Guide | Key::Quick) {
+                return Step::Ignore;
+            }
+            self.captured = true;
+            self.held = mask;
+            self.opening = Some(now + Duration::from_secs(4));
+            if key == Key::Guide {
+                self.escape = Some(now + Duration::from_secs(3));
+            }
+            return Step::Acquire;
+        }
+        if down {
+            self.held |= mask;
+        } else {
+            self.held &= !mask;
+            if self.repeat.is_some_and(|(held, _)| held == key) {
+                self.repeat = None;
+            }
+        }
+        if self.draining {
+            if self.held == 0 {
+                return self.release();
+            }
+            return Step::Ignore;
+        }
+        if key == Key::Guide {
+            if down {
+                self.escape = Some(now + Duration::from_secs(3));
+                self.guide_chord = false;
+                return Step::Ignore;
+            }
+            self.escape = None;
+            if std::mem::take(&mut self.guide_chord) {
+                return Step::Ignore;
+            }
+            return self.send(Key::Guide, now);
+        }
+        if key == Key::Quick {
+            if down {
+                return Step::Ignore;
+            }
+            self.guide_chord = self.held & Key::Guide.mask() != 0;
+            return self.send(Key::Quick, now);
+        }
+        if !down || self.held & Key::Quick.mask() != 0 {
+            return Step::Ignore;
+        }
+        if self.held & Key::Guide.mask() != 0 {
+            if !self.guide_chord && key == Key::South {
+                self.guide_chord = true;
+                return self.send(Key::Quick, now);
+            }
+            return Step::Ignore;
+        }
+        // Do not accept a button a player was pressing before the drawer
+        // appeared. This includes the confirm input used by a Guide+A chord.
+        if !self.visible {
+            return Step::Ignore;
+        }
+        if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
+            self.repeat = Some((key, now + Duration::from_millis(380)));
+        }
+        self.send(key, now)
+    }
+
+    fn send(&mut self, key: Key, now: Instant) -> Step {
+        self.awaiting.get_or_insert(now + Duration::from_secs(4));
+        Step::Key(key)
+    }
+
+    pub fn mapped(&mut self) {
+        if self.captured && !self.draining {
+            self.opening = None;
+            self.visible = true;
+            self.awaiting = None;
+        }
+    }
+
+    pub fn ack(&mut self) {
+        self.awaiting = None;
+    }
+
+    pub fn closed(&mut self, now: Instant) -> Step {
+        if !self.captured {
+            return Step::Ignore;
+        }
+        if self.held == 0 {
+            return self.release();
+        }
+        self.repeat = None;
+        self.visible = false;
+        self.draining = true;
+        self.awaiting = Some(now + Duration::from_millis(850));
+        Step::Ignore
+    }
+
+    fn release(&mut self) -> Step {
+        *self = Self::default();
+        Step::Release
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        [self.opening, self.escape, self.awaiting, self.repeat.map(|(_, t)| t)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    pub fn due(&mut self, now: Instant) -> Step {
+        if self.escape.is_some_and(|t| t <= now)
+            || self.opening.is_some_and(|t| t <= now)
+            || self.awaiting.is_some_and(|t| t <= now)
+        {
+            if self.draining {
+                return self.release();
+            }
+            *self = Self::default();
+            return Step::Abort;
+        }
+        if let Some((key, at)) = self.repeat
+            && at <= now
+            && self.visible
+        {
+            self.repeat = Some((key, now + Duration::from_millis(95)));
+            return self.send(key, now);
+        }
+        Step::Ignore
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn never_consume_play_inputs_or_wake_a_timer_while_idle() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        for name in ["ui_up", "ui_accept", "ui_back", "ui_quick2", "ui_osk", "ui_start", "bad"] {
+            assert_eq!(gate.event(name, 1.0, now), Step::Ignore);
+        }
+        assert_eq!(gate.event("ui_guide", f64::NAN, now), Step::Ignore);
+        assert_eq!(gate.event("ui_quick", 0.0, now), Step::Ignore);
+        assert!(gate.deadline().is_none());
+        assert_eq!(gate.held, 0);
+    }
+    fn open(g: &mut Gate, t: Instant) {
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t), Step::Key(Key::Guide));
+        g.mapped();
+        assert_eq!(g.deadline(), None);
+    }
+    #[test]
+    fn guide_a_is_one_quick_without_confirm_or_second_guide() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+        assert_eq!(g.event("ui_accept", 1.0, t), Step::Key(Key::Quick));
+        g.mapped();
+        assert_eq!(g.event("ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 0.0, t), Step::Ignore);
+        assert_eq!(g.closed(t), Step::Release);
+        assert_eq!(g.deadline(), None);
+    }
+    #[test]
+    fn wait_for_release_before_game_receives_the_pad() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        assert_eq!(g.event("ui_quick", 1.0, t), Step::Acquire);
+        assert_eq!(g.event("ui_quick", 0.0, t), Step::Key(Key::Quick));
+        assert_eq!(g.event("ui_accept", 1.0, t), Step::Ignore);
+        g.mapped();
+        assert_eq!(g.event("ui_accept", 0.0, t), Step::Ignore);
+        assert_eq!(g.event("ui_back", 1.0, t), Step::Key(Key::East));
+        assert_eq!(g.closed(t), Step::Ignore);
+        assert_eq!(g.event("ui_back", 0.0, t), Step::Release);
+        assert_eq!(g.event("ui_accept", 1.0, t), Step::Ignore);
+    }
+    #[test]
+    fn missing_mapping_or_stuck_ui_has_a_bounded_escape() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        g.event("ui_quick", 1.0, t);
+        assert_eq!(g.due(t + Duration::from_secs(5)), Step::Abort);
+        open(&mut g, t);
+        g.event("ui_accept", 1.0, t);
+        assert_eq!(g.due(t + Duration::from_secs(5)), Step::Abort);
+        open(&mut g, t);
+        g.event("ui_guide", 1.0, t);
+        assert_eq!(g.due(t + Duration::from_secs(3)), Step::Abort);
+        open(&mut g, t);
+        g.event("ui_back", 1.0, t);
+        g.closed(t);
+        assert_eq!(g.due(t + Duration::from_secs(1)), Step::Release);
+    }
+    #[test]
+    fn repeat_only_when_held_and_stop_after_release() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        open(&mut g, t);
+        assert_eq!(g.event("ui_down", 1.0, t), Step::Key(Key::Down));
+        g.ack();
+        assert_eq!(g.due(t + Duration::from_millis(275)), Step::Ignore);
+        assert_eq!(g.due(t + Duration::from_millis(380)), Step::Key(Key::Down));
+        g.ack();
+        g.event("ui_down", 0.0, t);
+        assert_eq!(g.deadline(), None);
+    }
+}

@@ -59,7 +59,7 @@ fn guard() -> Result<()> {
     Ok(())
 }
 
-fn same_parent(pid: u32, parent: &Path) -> io::Result<bool> {
+pub(crate) fn same_parent(pid: u32, parent: &Path) -> io::Result<bool> {
     let ours = fs::metadata("/proc/self/exe")?;
     let theirs = fs::metadata(parent.join("exe"))?;
     Ok(parent_id() == pid && (ours.dev(), ours.ino()) == (theirs.dev(), theirs.ino()))

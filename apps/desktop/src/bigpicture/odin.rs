@@ -8,10 +8,17 @@ use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+mod bridge;
+pub(crate) use bridge::guard;
+mod gate;
+mod plumber;
 
 #[derive(Default)]
 pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<Press>>,
+    enabled: bool,
+    game: Option<model::AppId>,
+    controller: Option<bridge::Bridge>,
     drawer: Option<Drawer>,
 }
 
@@ -19,6 +26,7 @@ impl GameMenu {
     pub(super) fn new(ctx: &Context) -> Self {
         Self {
             test: probe_keys(ctx),
+            enabled: bridge::enabled(),
             ..Default::default()
         }
     }
@@ -71,6 +79,8 @@ struct Drawer {
     ctx: Context,
     size: Option<[u32; 2]>,
     slot: bool,
+    submitted: bool,
+    mapped: bool,
     dirty: bool,
     next: Arc<Mutex<Option<Instant>>>,
     events: Vec<egui::Event>,
@@ -110,6 +120,8 @@ impl Drawer {
             ctx,
             size: None,
             slot: false,
+            submitted: false,
+            mapped: false,
             dirty: true,
             next,
             events: vec![],
@@ -130,7 +142,10 @@ impl Drawer {
                     self.size = Some(size);
                     self.dirty = true;
                 }
-                Ok(Message::Ready) => self.slot = true,
+                Ok(Message::Ready) => {
+                    self.slot = true;
+                    self.mapped |= self.submitted;
+                }
                 Ok(Message::Input(e)) => {
                     self.events.push(e);
                     self.dirty = true;
@@ -292,6 +307,7 @@ impl Drawer {
             None
         };
         self.slot = false;
+        self.submitted = true;
         self.host.submit(odin_layer::Frame {
             primitives,
             probe_label,
@@ -302,31 +318,99 @@ impl Drawer {
 }
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
+    let playing = app.state.playing;
+    let active = app.bigpicture.active && !app.demo && !app.exiting;
     let state = &mut app.bigpicture.odin;
     let probe = state.test.is_some() && app.demo;
-    if !probe && state.drawer.is_none() {
+    let target = if state.enabled && active { playing } else { None };
+    let mut failed = false;
+    if state.game != target {
+        state.drawer = None;
+        state.controller = None;
+        state.game = target;
+        if target.is_some() {
+            match bridge::Bridge::start(main) {
+                Ok(bridge) => state.controller = Some(bridge),
+                Err(e) => {
+                    eprintln!("aurora-menu-input: {e}");
+                    failed = true;
+                }
+            }
+        }
+    }
+    if !probe && state.controller.is_none() && state.drawer.is_none() && !failed {
+        return;
+    }
+    let mut buttons = vec![];
+    if probe && let Some(keys) = &state.test {
+        buttons.extend(keys.try_iter());
+    }
+    if let Some(bridge) = &mut state.controller {
+        loop {
+            let press = match bridge.events.try_recv() {
+                Ok(bridge::Event::Press(press)) => press,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(bridge::Event::Ended) | Err(mpsc::TryRecvError::Disconnected) => {
+                    failed = true;
+                    break;
+                }
+            };
+            let mapped = match (app.prefs.bigpicture_swap_ab, press) {
+                (true, Press::A) => Press::B,
+                (true, Press::B) => Press::A,
+                _ => press,
+            };
+            buttons.push(mapped);
+        }
+        if !buttons.is_empty() {
+            bridge.notify(plumber::ACK);
+        }
+    }
+    if failed {
+        state.drawer = None;
+        state.controller = None;
+        app.toast(
+            main.input(|i| i.time),
+            i18n::t!("Controller"),
+            i18n::t!("The in-game controller menu is unavailable. Check InputPlumber and its active profile."),
+        );
+        return;
+    }
+    if buttons.is_empty() && state.drawer.is_none() {
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
-    if probe && let Some(keys) = &layer.test {
-        for key in keys.try_iter() {
-            if let Some(drawer) = &mut layer.drawer {
-                drawer.keys.push(key);
-                drawer.dirty = true;
-            } else if matches!(key, Press::Guide | Press::QuickAccess) {
-                match Drawer::open(main, app, key) {
-                    Ok(drawer) => layer.drawer = Some(drawer),
-                    Err(e) => eprintln!("aurora-layer: failed to start: {e}"),
+    for key in buttons {
+        if let Some(drawer) = &mut layer.drawer {
+            drawer.keys.push(key);
+            drawer.dirty = true;
+        } else if matches!(key, Press::Guide | Press::QuickAccess) {
+            match Drawer::open(main, app, key) {
+                Ok(drawer) => layer.drawer = Some(drawer),
+                Err(e) => {
+                    eprintln!("aurora-layer: failed to start: {e}");
+                    if let Some(bridge) = &mut layer.controller {
+                        bridge.notify(plumber::CLOSED);
+                    }
                 }
             }
         }
     }
-    if let Some(drawer) = &mut layer.drawer
-        && !drawer.draw(main, &mut bp, app, &mut actions, probe)
-    {
-        layer.drawer = None;
+    if let Some(drawer) = &mut layer.drawer {
+        let was_mapped = drawer.mapped;
+        if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
+            layer.drawer = None;
+            if let Some(bridge) = &mut layer.controller {
+                bridge.notify(plumber::CLOSED);
+            }
+        } else if !was_mapped
+            && drawer.mapped
+            && let Some(bridge) = &mut layer.controller
+        {
+            bridge.notify(plumber::MAPPED);
+        }
     }
     bp.odin = layer;
     app.bigpicture = bp;

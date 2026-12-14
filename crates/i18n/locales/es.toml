@@ -499,6 +499,7 @@
 "Announcement" = "Anuncio"
 "Updates" = "Actualizaciones"
 "Versions & betas" = "Versiones y betas"
+"The in-game controller menu is unavailable. Check InputPlumber and its active profile." = "El menú de mando del juego no está disponible. Comprueba InputPlumber y su perfil activo."
 "Controller" = "Mando"
 "Privacy" = "Privacidad"
 "Customization" = "Personalización"

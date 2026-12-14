@@ -549,6 +549,7 @@
 # --- Properties ---
 "Updates" = "Обновления"
 "Versions & betas" = "Версии и бета-версии"
+"The in-game controller menu is unavailable. Check InputPlumber and its active profile." = "Меню геймпада в игре недоступно. Проверьте InputPlumber и активный профиль."
 "Controller" = "Контроллер"
 "Privacy" = "Конфиденциальность"
 "Customization" = "Оформление"
