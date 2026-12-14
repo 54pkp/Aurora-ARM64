@@ -3006,3 +3006,7 @@
 "Vela can take priority over SGSR." = "Vela может иметь приоритет над SGSR."
 "Layer output FPS" = "FPS слоя"
 "Generated frames · {actual} of {expected} expected" = "Сгенерировано кадров · {actual} из {expected} ожидаемых"
+"Frame data comes from the running game. Refresh to reload saved settings." = "Данные о кадрах поступают от запущенной игры. Обновите страницу, чтобы перечитать сохранённые настройки."
+"Preview only. Changes will not be saved." = "Режим просмотра. Изменения не сохранятся."
+"Read only. Saved settings may differ from the running game." = "Только чтение. Сохранённые настройки могут отличаться от применённых в игре."
+"Waiting for frame rate data…" = "Ожидание данных о частоте кадров…"

@@ -68,6 +68,40 @@ class Layer(unittest.TestCase):
         record["transitions"] = []
         self.assertFalse(check(record)["hot_reload"])
 
+    def test_focus_needs_one_visible_fullscreen_game(self):
+        check = methods["game_focused"]
+        leaf = {"pid": 789, "focused": True, "visible": True, "fullscreen_mode": 1}
+        tree = {"nodes": [{"floating_nodes": [leaf]}]}
+        self.assertTrue(check(tree, 789))
+        self.assertFalse(check(tree, 100))
+        self.assertFalse(check({"nodes": [leaf, leaf]}, 789))
+        for field in ["visible", "focused", "fullscreen_mode"]:
+            self.assertFalse(check(dict(leaf, **{field: 0}), 789))
+
+    def test_return_requires_following_frames_and_focus_evidence(self):
+        check = methods["checks"]
+        r = {
+            "mode": "off",
+            "frames_requested": 120,
+            "game_layer": False,
+            "server_layer_absent": True,
+            "exit": 0,
+            "trace": {"faults": {}, "attaches": 120, "dmabuf": {"1920x1080": 3}},
+            "status": {},
+            "compositor": "sway-vk",
+            "drawer": [[k, 20] for k in ("system", "decky", "lsfg", "decky", "closed")],
+        }
+        self.assertFalse(check(r)["resumed_submissions"])
+        r.update(attaches_after_close=90, game_focus=[True, False])
+        self.assertFalse(check(r)["game_focused"])
+        r.update(game_focus=[True, True], inotify=[2, 3, 3, 2])
+        self.assertFalse(check(r)["watch_lifetime"])
+        r["inotify"] = [2, 3, 2, 2]
+        self.assertTrue(all(check(r).values()))
+        r["compositor"] = "kwin"
+        r["game_focus"] = [False, True]
+        self.assertFalse(check(r)["game_focused"])
+
     def test_hot_reload_is_driven_by_fresh_reports(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()

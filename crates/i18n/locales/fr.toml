@@ -2897,3 +2897,7 @@
 "Vela can take priority over SGSR." = "Vela peut avoir priorité sur SGSR."
 "Layer output FPS" = "IPS de la couche"
 "Generated frames · {actual} of {expected} expected" = "Images générées · {actual} sur {expected} prévues"
+"Frame data comes from the running game. Refresh to reload saved settings." = "Les statistiques proviennent du jeu en cours. Actualisez pour relire les paramètres enregistrés."
+"Preview only. Changes will not be saved." = "Aperçu uniquement. Les modifications ne seront pas enregistrées."
+"Read only. Saved settings may differ from the running game." = "Lecture seule. Les réglages enregistrés peuvent différer de ceux du jeu en cours."
+"Waiting for frame rate data…" = "En attente de la fréquence d’images…"

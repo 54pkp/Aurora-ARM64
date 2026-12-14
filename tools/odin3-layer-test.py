@@ -93,6 +93,12 @@ def outer(args):
     ]:
         require(path.resolve(strict=True) == path, "unexpected staging path")
         cmd += ["--ro-bind", str(path), str(dst)]
+    if args.screens:
+        grim = root / "grim"
+        require(grim.is_file() and not grim.is_symlink(), "missing test capture tool")
+        evidence = tempfile.mkdtemp(prefix="menu-probe-", dir=root)
+        print(Path(evidence).name, file=sys.stderr, flush=True)
+        cmd += ["--ro-bind", str(grim), "/app/grim", "--bind", evidence, "/evidence"]
     for path, dst in verified_assets(Path.home()):
         cmd += ["--ro-bind", str(path), str(dst)]
     env = {
@@ -138,6 +144,10 @@ exec dbus-run-session -- /usr/bin/python3 -I -B /app/layer.py "$@"
         cmd += ["--drawer"]
     if args.switch:
         cmd += ["--switch"]
+    if args.screens:
+        cmd += ["--screens"]
+    if args.kwin_fullscreen:
+        cmd += ["--kwin-fullscreen"]
     return subprocess.run(cmd, timeout=40, check=False).returncode
 
 
@@ -277,8 +287,115 @@ def inspect_trace(raw):
     }
 
 
+def game_focused(tree, pid):
+    # A layer-shell surface isn't a normal leaf in the Sway tree. Only query
+    # the game before opening the layer and after its worker has exited.
+    def leaves(node):
+        if node.get("pid") == pid:
+            yield node
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            yield from leaves(child)
+
+    matches = list(leaves(tree))
+    if len(matches) != 1:
+        return False
+    game = matches[0]
+    return (
+        game.get("focused") is True
+        and game.get("fullscreen_mode") in (1, 2)
+        and game.get("visible") is True
+    )
+
+
+def sway_focus(pid):
+    (ipc,) = Path("/tmp/run").glob("sway-ipc.*.sock")
+    require(ipc.is_socket() and not ipc.is_symlink(), "bad IPC socket")
+    tree = json.loads(
+        subprocess.check_output(
+            [
+                "/app/Aurora/libexec/sway/swaymsg",
+                "-s",
+                str(ipc),
+                "-r",
+                "-t",
+                "get_tree",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+    )
+    return game_focused(tree, pid)
+
+
+def kwin_probe(pid, phase, log, *, configure=False):
+    # run only in sandbox_check()'s private D-Bus session. The query lives
+    # in the anonymous tmpfs and emits no window titles or identifiers.
+    require(
+        SCRIPT == Path("/app/layer.py")
+        and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith(
+            "unix:path=/tmp/"
+        ),
+        "not a private bus",
+    )
+
+    def api(path, *args):
+        return subprocess.check_output(
+            [
+                "/usr/bin/busctl",
+                "--user",
+                "--timeout=2s",
+                "call",
+                "org.kde.KWin",
+                path,
+                *args,
+            ],
+            text=True,
+            timeout=3,
+        ).strip()
+
+    if configure:
+        require(
+            Path("/proc", str(pid), "exe").resolve(strict=True)
+            == Path("/usr/bin/vkcube").resolve(strict=True),
+            "not the disposable test client",
+        )
+    change = (
+        f"if (client && client.pid === {int(pid)} && client.active) client.fullScreen = true;"
+        if configure
+        else ""
+    )
+    tag = f"aurora-check-{int(phase)}"
+    script = Path("/tmp/work", tag + ".js")
+    with script.open("x") as f:
+        f.write(f"""const client = workspace.activeWindow;
+{change}
+console.warn("{tag}=" + (client && client.pid === {int(pid)} && client.active && !client.minimized ? 'yes' : 'no') + "," + (client && client.fullScreen ? 'yes' : 'no'));
+""")
+    offset = os.fstat(log.fileno()).st_size
+    interface = "org.kde.kwin.Scripting"
+    serial = api("/Scripting", interface, "loadScript", "ss", str(script), tag)
+    require(re.fullmatch(r"i \d+", serial), "KWin could not load private probe")
+    api("/Scripting/Script" + serial[2:], "org.kde.kwin.Script", "run")
+    try:
+        raw = os.pread(log.fileno(), 65536, offset).decode("utf-8", "replace")
+        match = re.search(tag + r"=(yes|no),(yes|no)", raw)
+        require(match, "missing private KWin focus marker")
+        return [v == "yes" for v in match.groups()]
+    finally:
+        api("/Scripting", interface, "unloadScript", "s", tag)
+        script.unlink()
+
+
 class LiveDrawer:
-    def __init__(self, display, tools, stack):
+    def __init__(self, display, tools, stack, args, server_log):
+        self.server_log = server_log
+        self.configure_fullscreen = args.kwin_fullscreen
+        self.display = display
+        self.screens = args.screens
+        self.kwin = args.compositor == "kwin"
+        self.focus = []
+        self.kwin_fullscreen = []
+        self.closed_at = None
         # Only create the local manifest and profile. Frame reports have to
         # come from the running Vulkan layer, never a prefilled status file.
         plugin = Path.home() / "homebrew/plugins/lsfg-vk-sgsr"
@@ -321,8 +438,35 @@ class LiveDrawer:
         self.pad.settimeout(1)
         self.pad.connect(str(probe))
         self.events = []
+        self.watches = []
+        self.warming = False
 
-    def tick(self, game):
+    def watch_count(self):
+        count = 0
+        for fd in Path("/proc", str(self.app.pid), "fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                count += int(os.readlink(fd) == "anon_inode:inotify")
+        self.watches.append(count)
+
+    def observe(self, pid):
+        if self.kwin:
+            focused, fullscreen = kwin_probe(pid, len(self.focus), self.server_log)
+            self.focus.append(focused)
+            self.kwin_fullscreen.append(fullscreen)
+        else:
+            self.focus.append(sway_focus(pid))
+
+    def capture(self, label):
+        if self.screens:
+            subprocess.run(
+                ["/app/grim", "-o", "HEADLESS-1", f"/evidence/{label}.png"],
+                env=dict(os.environ, WAYLAND_DISPLAY=self.display),
+                capture_output=True,
+                timeout=2,
+                check=True,
+            )
+
+    def tick(self, game, output):
         if self.events:
             return
         status = report_status()
@@ -332,6 +476,11 @@ class LiveDrawer:
             or not status.get("actual_gen_frames")
         ):
             return
+        if self.configure_fullscreen:
+            kwin_probe(game.pid, 2, self.server_log, configure=True)
+            time.sleep(0.25)
+        self.observe(game.pid)
+        self.watch_count()
         for key, label in [
             ("quick", "system"),
             ("prev", "decky"),
@@ -341,6 +490,11 @@ class LiveDrawer:
         ]:
             self.send(key, label, game)
             time.sleep(0.28)
+            if label == "lsfg":
+                self.watch_count()
+                self.capture("layer")
+            elif key == "back" and label == "decky":
+                self.watch_count()
 
         def released():
             for comm in Path("/proc", str(self.app.pid), "task").glob("*/comm"):
@@ -350,6 +504,10 @@ class LiveDrawer:
             return True
 
         self.tools["ready"](released, 1)
+        self.watch_count()
+        self.observe(game.pid)
+        self.capture("returned")
+        self.closed_at = os.fstat(output.fileno()).st_size
         require(
             self.app.poll() is None and game.poll() is None,
             "client stopped on menu close",
@@ -378,7 +536,11 @@ class LiveDrawer:
                 return int(at[1])
 
         try:
-            timestamp = self.tools["ready"](ack, 1.5)
+            timestamp = self.tools["ready"](ack, 2.5 if label == "lsfg" else 1.5)
+            if label == "lsfg":
+                self.warming = b"aurora-layer-ui: lsfg-pending " in os.pread(
+                    self.log.fileno(), 2**18, offset
+                )
         except RuntimeError as error:
             raise RuntimeError(
                 f"missing live drawer acknowledgement: {label}"
@@ -478,9 +640,23 @@ def checks(result):
     if result.get("transitions") is not None:
         seen = result["transitions"]
         answers["hot_reload"] = len(seen) == len(SwitchTrial.steps) and all(
-            [x["output_width"], x["output_height"]] == [1920, 1080] for x in seen
+            [x["output_width"], x["output_height"]] == [1920, 1080]
+            and x["fg"] is on
+            and (not on or x["multiplier"] == multiplier)
+            for x, (on, multiplier) in zip(seen, SwitchTrial.steps, strict=True)
         )
     if "drawer" in result:
+        watches = result.get("inotify", [])
+        answers["watch_lifetime"] = len(watches) == 4 and watches == [
+            watches[0],
+            watches[0] + 1,
+            watches[0],
+            watches[0],
+        ]
+        answers["game_focused"] = result.get("game_focus") == [True, True]
+        if result.get("requested_fullscreen"):
+            answers["kwin_fullscreen"] = result.get("kwin_fullscreen") == [True, True]
+        answers["resumed_submissions"] = result.get("attaches_after_close", 0) >= 30
         answers["live_drawer"] = [a[0] for a in result["drawer"]] == [
             "system",
             "decky",
@@ -509,6 +685,12 @@ def child(args):
     args.panel = False
     args.lab = "stock"
     env = dict(os.environ)
+    if args.drawer and args.compositor == "kwin":
+        env.update(
+            QT_FORCE_STDERR_LOGGING="1",
+            QT_LOGGING_RULES="js.warning=true",
+            QT_MESSAGE_PATTERN="%{message}",
+        )
     launch = tools["compositor"](args, args.root, env)
     with (
         tempfile.TemporaryFile() as log,
@@ -526,7 +708,9 @@ def child(args):
             SteamAppId=APP_ID,
             STEAM_COMPAT_APP_ID=APP_ID,
         )
-        drawer = LiveDrawer(socket.name, tools, stack) if args.drawer else None
+        drawer = (
+            LiveDrawer(socket.name, tools, stack, args, log) if args.drawer else None
+        )
         if args.mode != "off":
             env.pop("DISABLE_LSFG_SGSR")
         start = time.monotonic()
@@ -551,7 +735,7 @@ def child(args):
                 elapsed = time.monotonic() - start
                 require(elapsed < 29, "client timeout")
                 if drawer:
-                    drawer.tick(game)
+                    drawer.tick(game, output)
                 if switching:
                     switching.tick(elapsed)
                 if not mapped:
@@ -581,6 +765,17 @@ def child(args):
         }
         if drawer:
             result["drawer"] = drawer.events
+            result["game_focus"] = drawer.focus
+            result["inotify"] = drawer.watches
+            result["warming"] = drawer.warming
+            if drawer.kwin:
+                result["kwin_fullscreen"] = drawer.kwin_fullscreen
+                result["requested_fullscreen"] = drawer.configure_fullscreen
+            if drawer.closed_at is not None:
+                after = os.pread(
+                    output.fileno(), 12 * 1024 * 1024, drawer.closed_at
+                ).decode("utf-8", "replace")
+                result["attaches_after_close"] = inspect_trace(after)["attaches"]
         if switching:
             result["transitions"] = switching.readings
         result["checks"] = checks(result)
@@ -596,12 +791,30 @@ def main():
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--switch", action="store_true")
     parser.add_argument("--drawer", action="store_true")
+    parser.add_argument(
+        "--kwin-fullscreen",
+        action="store_true",
+        help="match Sway fullscreen policy for only the isolated vkcube window",
+    )
+    parser.add_argument(
+        "--screens",
+        action="store_true",
+        help="only the synthetic drawer on private Sway HEADLESS-1",
+    )
     parser.add_argument("--hz", type=int, choices=[50, 60, 100, 120], default=120)
     parser.add_argument("--frames", type=int, default=180)
     args = parser.parse_args()
     require(
         os.geteuid() != 0 and 60 <= args.frames <= 600,
         "unprivileged bounded testing only",
+    )
+    require(
+        not args.screens or (args.drawer and args.compositor.startswith("sway")),
+        "screens require a Sway drawer trial",
+    )
+    require(
+        not args.kwin_fullscreen or (args.drawer and args.compositor == "kwin"),
+        "only for a KWin drawer trial",
     )
     require(args.hz == 60 or args.compositor != "kwin", "KWin virtual mode is 60 Hz")
     require(

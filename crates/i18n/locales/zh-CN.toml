@@ -2867,3 +2867,7 @@
 "Vela can take priority over SGSR." = "Vela 运行时可能优先于 SGSR。"
 "Layer output FPS" = "图层输出帧率"
 "Generated frames · {actual} of {expected} expected" = "已生成 {actual} 帧，预计 {expected} 帧"
+"Frame data comes from the running game. Refresh to reload saved settings." = "帧率来自当前游戏的图层上报。刷新可重新读取已保存的设置。"
+"Preview only. Changes will not be saved." = "当前为预览，修改不会保存。"
+"Read only. Saved settings may differ from the running game." = "只读查看。已保存的设置可能与游戏实际状态不同。"
+"Waiting for frame rate data…" = "正在等待帧率数据…"

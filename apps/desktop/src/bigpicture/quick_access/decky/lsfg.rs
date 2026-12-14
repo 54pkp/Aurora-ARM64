@@ -1,6 +1,7 @@
 //! Native LSFG-VK + SGSR settings. Opening the plugin's legacy panel
 //! runs maintenance and can migrate settings, so never use it for a read.
 mod editor;
+mod live;
 mod model;
 mod save;
 
@@ -26,6 +27,7 @@ type Read = Result<Snapshot, Issue>;
 #[derive(Default)]
 pub(super) struct Panel {
     target: Playback,
+    feed: Option<live::Feed>,
     pending: Option<(Receiver<Read>, JoinHandle<()>)>,
     result: Option<Read>,
     global: bool,
@@ -50,7 +52,13 @@ impl Panel {
         else {
             return None;
         };
-        Some(if Instant::now() < s.expires { "lsfg" } else { "stale" })
+        Some(if Instant::now() >= s.expires {
+            "stale"
+        } else if s.report.native_fps > 0. && s.report.output_fps > 0. {
+            "lsfg"
+        } else {
+            "lsfg-pending"
+        })
     }
 
     pub(super) fn back(&mut self) -> Option<&'static str> {
@@ -74,6 +82,7 @@ impl Panel {
         if self.pending.is_some() {
             return;
         }
+        self.feed = None;
         let id = self.target.profile();
         let (send, recv) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
@@ -123,6 +132,7 @@ impl Panel {
             && plugin.loaded_version.as_deref() == Some(VERSION)
             && (target == Playback::Idle || target.profile().is_some_and(|id| id != 0));
         if let Some(editor) = self.editor.as_mut() {
+            self.feed = None;
             if !writable && !preview {
                 self.editor = None;
                 self.notice = Some(Outcome::Unverified);
@@ -150,6 +160,7 @@ impl Panel {
             || plugin.version.as_deref() != Some(VERSION)
             || plugin.loaded_version.as_deref().is_some_and(|version| version != VERSION)
         {
+            self.feed = None;
             rows.note(t!("This plugin version has not been verified. Settings were left untouched."));
             return None;
         }
@@ -175,9 +186,13 @@ impl Panel {
             return None;
         }
         rows.note(if writable {
-            t!("Saved settings can differ from the running game. Refresh to sample again.")
+            t!("Frame data comes from the running game. Refresh to reload saved settings.")
         } else {
-            t!("Read only. Refresh for a new sample. Saved settings may differ from the running game.")
+            if preview {
+                t!("Preview only. Changes will not be saved.")
+            } else {
+                t!("Read only. Saved settings may differ from the running game.")
+            }
         });
         if target == Playback::Multiple {
             rows.note(t!("Several games are running. Only global settings are shown."));
@@ -203,6 +218,17 @@ impl Panel {
                 rows.ui.ctx().request_repaint();
             }
         }
+        if !self.global
+            && rows.active
+            && let Some(id) = target.profile().filter(|id| *id != 0)
+            && let Some(Ok(snapshot)) = self.result.as_mut()
+        {
+            self.feed
+                .get_or_insert_with(|| live::Feed::start(f.app._rt.handle(), id, rows.ui.ctx().clone()))
+                .collect(&mut snapshot.sample);
+        } else {
+            self.feed = None;
+        }
         match &self.result {
             Some(Err(issue)) => rows.note(message(*issue)),
             Some(Ok(data)) => {
@@ -226,6 +252,7 @@ impl Panel {
                         for (index, section) in [Section::Frames, Section::Upscale].into_iter().enumerate() {
                             let from = if flags[index] { t!("Per-game") } else { t!("Global") };
                             if rows.button(qa_id(section.button()), icons::SLIDERS, section.title(), from, false) {
+                                self.feed = None;
                                 self.editor = Editor::new(section, id, flags[index], revision, global, profile);
                                 self.notice = None;
                                 return Some(Navigation::Focus("lsfg-cancel"));
@@ -314,10 +341,18 @@ fn telemetry(rows: &mut DrawerRows<'_>, sample: Option<&Sample>) {
             );
         }
     }
+    let p95 = if d.output_frametime_p95_ms > 0. {
+        format!("P95  {:.2} ms", d.output_frametime_p95_ms)
+    } else {
+        String::new()
+    };
     rows.note(&format!(
-        "{}×{} → {}×{}     P95  {:.2} ms",
-        d.render_width, d.render_height, d.output_width, d.output_height, d.output_frametime_p95_ms
+        "{}×{} → {}×{}     {p95}",
+        d.render_width, d.render_height, d.output_width, d.output_height
     ));
+    if d.native_fps == 0. || d.output_fps == 0. {
+        rows.note(t!("Waiting for frame rate data…"));
+    }
     rows.note(&format!(
         "FG {}   ·   SGSR {}   ·   Vela {}",
         toggle_value(d.fg_active),

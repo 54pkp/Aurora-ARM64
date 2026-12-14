@@ -116,7 +116,7 @@ pub(super) struct Snapshot {
     pub sample: Option<Sample>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct Report {
     app_id: String,
     pub native_fps: f64,
@@ -135,7 +135,7 @@ pub(super) struct Report {
     pub expected_gen_frames: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Sample {
     pub report: Report,
     pub expires: Instant,
@@ -243,7 +243,7 @@ fn select(base: &Value, saved: Option<&Value>) -> Result<Selected, Issue> {
 // Open each component relative to an already-open directory. Do not
 // traverse symlinks, block on a FIFO, read another user's report or load
 // files of unbounded size.
-fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime, String), Issue> {
+fn open_node(root: &Path, parts: &[&str], directory: bool) -> Result<File, Issue> {
     let mut file = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_PATH | libc::O_CLOEXEC)
@@ -254,7 +254,7 @@ fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime, String), Issu
             return Err(Issue::Invalid);
         }
         let path = std::ffi::CString::new(part).map_err(|_| Issue::Invalid)?;
-        let dir_flags = if index + 1 < parts.len() {
+        let dir_flags = if directory || index + 1 < parts.len() {
             libc::O_DIRECTORY | libc::O_PATH
         } else {
             libc::O_RDONLY
@@ -269,6 +269,11 @@ fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime, String), Issu
         // SAFETY: successful openat returns a fresh, owned descriptor.
         file = unsafe { File::from_raw_fd(fd) };
     }
+    Ok(file)
+}
+
+fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime, String), Issue> {
+    let file = open_node(root, parts, false)?;
     let meta = file.metadata().map_err(map_io)?;
     // SAFETY: geteuid takes no arguments and cannot fail.
     if !meta.is_file() || meta.len() > MAX_BYTES || meta.uid() != unsafe { libc::geteuid() } {
@@ -315,21 +320,37 @@ fn report(id: u32, value: Value, modified: SystemTime, now: SystemTime) -> Optio
     })
 }
 
-fn telemetry(home: &Path, runtime: Option<&Path>, id: u32) -> Option<Sample> {
+fn sources<'a>(home: &'a Path, runtime: Option<&'a Path>) -> impl Iterator<Item = (&'a Path, &'static [&'static str])> {
+    const CACHE: &[&str] = &[".cache", "lsfg-vk-sgsr", "live"];
+    const RUN: &[&str] = &["lsfg-vk-sgsr", "live"];
+    const TMP: &[&str] = &["lsfg-sgsr-live"];
+    [
+        Some((home, CACHE)),
+        runtime.filter(|p| p.is_absolute()).map(|root| (root, RUN)),
+        Some((Path::new("/tmp"), TMP)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+pub(super) fn report_dirs<'a>(home: &'a Path, runtime: Option<&'a Path>) -> impl Iterator<Item = File> + 'a {
+    sources(home, runtime).filter_map(|(root, parts)| {
+        let dir = open_node(root, parts, true).ok()?;
+        let meta = dir.metadata().ok()?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        (meta.is_dir() && meta.uid() == unsafe { libc::geteuid() }).then_some(dir)
+    })
+}
+
+pub(super) fn telemetry(home: &Path, runtime: Option<&Path>, id: u32) -> Option<Sample> {
     let filename = format!("status-{id}.json");
-    // Prefer the user's cache, followed by their own runtime. Never read
-    // status-active or another title's log, even if it is newer.
-    let candidate = |root: &Path, parts: &[&str]| {
-        let (value, modified, _) = read(root, parts).ok()?;
+    // Preserve the layer's per-app lookup order. Never read status-active.
+    sources(home, runtime).find_map(|(root, parts)| {
+        let mut path = parts.to_vec();
+        path.push(filename.as_str());
+        let (value, modified, _) = read(root, &path).ok()?;
         report(id, value, modified, SystemTime::now())
-    };
-    candidate(home, &[".cache", "lsfg-vk-sgsr", "live", &filename])
-        .or_else(|| {
-            runtime
-                .filter(|p| p.is_absolute())
-                .and_then(|p| candidate(p, &["lsfg-vk-sgsr", "live", &filename]))
-        })
-        .or_else(|| candidate(Path::new("/tmp"), &["lsfg-sgsr-live", &filename]))
+    })
 }
 
 pub(super) fn snapshot(id: Option<u32>) -> Result<Snapshot, Issue> {
