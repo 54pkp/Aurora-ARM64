@@ -162,6 +162,168 @@ def sandbox_check():
     )
 
 
+def inspect_process(pid):
+    """Inspect only children of this isolated trial, never the active session."""
+    root = Path("/proc", str(pid))
+    stats = resources(pid)
+    stats["fd"] = len(list((root / "fd").iterdir()))
+    tids = {}
+    for entry in (root / "task").iterdir():
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            fields = dict(
+                line.split(":", 1)
+                for line in (entry / "status").read_text().splitlines()
+                if ":" in line
+            )
+            ns = int((entry / "schedstat").read_text().split()[0])
+            tids[entry.name] = (
+                fields["Name"].strip(),
+                ns,
+                int(fields["voluntary_ctxt_switches"]),
+                int(fields["nonvoluntary_ctxt_switches"]),
+            )
+    stats["threads"] = len(tids)
+    return stats, tids
+
+
+def utilization(before, after):
+    start, old = before
+    end, new = after
+    elapsed = end["time_ns"] - start["time_ns"]
+    ticks = end["ticks"] - start["ticks"]
+    require(elapsed > 0 and ticks >= 0, "invalid counters")
+    common = old.keys() & new.keys()
+    rows = []
+    for tid in common:
+        name, ns, voluntary, involuntary = new[tid]
+        if name != old[tid][0] or ns < old[tid][1]:
+            continue
+        rows.append(
+            [name, ns - old[tid][1], voluntary - old[tid][2], involuntary - old[tid][3]]
+        )
+    groups = {}
+    for name, ns, vol, forced in rows:
+        sums = groups.setdefault(name, [0, 0, 0])
+        sums[0] += ns
+        sums[1] += vol
+        sums[2] += forced
+    return {
+        "elapsed_ms": round(elapsed / 1e6, 2),
+        "one_core_pct": round(ticks * 1e11 / (elapsed * os.sysconf("SC_CLK_TCK")), 3),
+        "sampled_ns": sum(row[1] for row in rows),
+        "voluntary": sum(row[2] for row in rows),
+        "involuntary": sum(row[3] for row in rows),
+        "churn": [len(old) - len(rows), len(new) - len(rows)],
+        "top": sorted(groups.items(), key=lambda pair: pair[1], reverse=True)[:6],
+        "start": start,
+        "end": end,
+    }
+
+
+def stress_trial(args, app, pad, log, out, game_log, env):
+    """Hold one real opaque EGL surface over the demo, with no render loop."""
+    server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
+    result = {"intervals": {}, "cycles": []}
+    game = None
+
+    def live():
+        require(app.poll() is None, "demo exited early")
+        if game is not None:
+            require(game.poll() is None, "static surface exited early")
+        require(os.fstat(log.fileno()).st_size < 2**22, "oversized trace")
+
+    def sample(phase):
+        live()
+        targets = {"demo": app.pid, "server": server}
+        if game is not None:
+            targets["surface"] = game.pid
+        a = {k: inspect_process(v) for k, v in targets.items()}
+        time.sleep(3)
+        live()
+        result["intervals"][phase] = {
+            k: utilization(a[k], inspect_process(v)) for k, v in targets.items()
+        }
+
+    def send(key, label):
+        live()
+        cursor = os.fstat(log.fileno()).st_size
+        start = time.monotonic_ns()
+        pad.send(key)
+        prefix = "ui" if label == "closed" else "present"
+        pattern = re.compile(rf"aurora-layer-{prefix}: {label} (\d+)\n".encode("ascii"))
+
+        def matched():
+            live()
+            raw = os.pread(log.fileno(), 2**18, cursor)
+            at = pattern.search(raw)
+            if at and int(at[1]) >= start:
+                return int(at[1])
+
+        at = ready(matched, 1.5)
+        return at - start
+
+    def released():
+        live()
+        for path in Path("/proc", str(app.pid), "task").glob("*/comm"):
+            with contextlib.suppress(ProcessLookupError, FileNotFoundError):
+                if path.read_text().strip() == "odin-layer":
+                    return False
+        return True
+
+    time.sleep(0.8)
+    sample("launcher")
+    with running(
+        ["/app/odin3-present", str(args.hz), "10", "4"],
+        env=dict(env, AURORA_PROBE_HOLD="1"),
+        stdout=out,
+        stderr=game_log,
+    ) as surface:
+        game = surface
+
+        def stationary():
+            live()
+            return b'{"stationary":true,"fullscreen":true}\n' in os.pread(
+                out.fileno(), 1024, 0
+            )
+
+        ready(stationary, 3)
+        time.sleep(0.5)
+        sample("covered")
+        for i in range(12):
+            key, label = (b"quick", "system") if i % 2 else (b"guide", "guide")
+            opening = send(key, label)
+            if i < 2:
+                time.sleep(0.75)
+                sample(label)
+            else:
+                time.sleep(0.22)
+            closing = time.monotonic_ns()
+            response = send(b"back", "closed")
+            ready(released, 1)
+            release = time.monotonic_ns() - closing
+            time.sleep(0.11)
+            result["cycles"].append(
+                {
+                    "menu": label,
+                    "first_present_ns": opening,
+                    "close_ack_ns": response,
+                    "release_ns": release,
+                    "demo": inspect_process(app.pid)[0],
+                    "server": inspect_process(server)[0],
+                }
+            )
+        time.sleep(0.5)
+        sample("released")
+    game = None
+    time.sleep(0.7)
+    sample("returned")
+    result["opening_ms"] = percentiles(
+        [row["first_present_ns"] for row in result["cycles"]]
+    )
+    result["release_ms"] = percentiles([row["release_ns"] for row in result["cycles"]])
+    print(json.dumps({"result": result}), flush=True)
+
+
 def client(args):
     sandbox_check()
     display = os.environ["WAYLAND_DISPLAY"]
@@ -199,6 +361,8 @@ def client(args):
         pad.settimeout(1)
         pad.connect(str(ctrl))
         env = dict(os.environ, AURORA_PROBE_PRE_ROTATE=str(int(args.pre_rotate)))
+        if args.stress:
+            return stress_trial(args, app, pad, log, out, game_log, env)
         game = stack.enter_context(
             running(
                 [
@@ -328,6 +492,7 @@ def switches(args):
         [args.compositor, "--hz", str(args.hz)]
         + (["--pre-rotate"] if args.pre_rotate else [])
         + ["--lab", args.lab]
+        + (["--stress"] if args.stress else [])
     )
 
 
@@ -510,6 +675,8 @@ def execute(args):
                         *switches(args),
                     ]
                     env["WAYLAND_DISPLAY"] = display.name
+                    if args.stress:
+                        env["AURORA_STRESS_COMPOSITOR"] = str(server.pid)
                 with running(cmd, env=env, stdout=subprocess.PIPE, text=True) as guest:
                     for line in guest.stdout:
                         message = json.loads(line)
@@ -527,7 +694,8 @@ def execute(args):
                     require(
                         guest.wait(timeout=2) == 0
                         and "report" in result
-                        and tuple(result["resources"]) == PHASES,
+                        and tuple(result["resources"])
+                        == (() if args.stress else PHASES),
                         "client trial failed",
                     )
         finally:
@@ -634,11 +802,17 @@ def main():
     p.add_argument("--lab", choices=("stock", "on", "off"), default="stock")
     p.add_argument("--hz", type=int, choices=[60, 120], default=120)
     p.add_argument("--pre-rotate", action="store_true")
+    p.add_argument(
+        "--stress",
+        action="store_true",
+        help="virtual stationary fullscreen and 12 menu cycles",
+    )
     group = p.add_mutually_exclusive_group(required=True)
     for name in ("rehearse", "panel", "client", "headless"):
         group.add_argument("--" + name, action="store_true")
     args = p.parse_args()
     require(os.geteuid() != 0, "run unprivileged")
+    require(not (args.panel and args.stress), "stress trials must be virtual")
     if args.compositor == "kwin":
         require(
             args.lab == "stock" and (args.panel or args.client or args.hz == 60),
@@ -646,7 +820,9 @@ def main():
         )
     if args.rehearse:
         return subprocess.run(
-            sandbox(args.root.resolve(strict=True), args), check=False, timeout=30
+            sandbox(args.root.resolve(strict=True), args),
+            check=False,
+            timeout=60 if args.stress else 30,
         ).returncode
 
     def interrupt(signum, frame):
@@ -654,7 +830,7 @@ def main():
 
     for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, interrupt)
-    signal.alarm(22)
+    signal.alarm(50 if args.stress else 22)
     if args.client:
         client(args)
     else:

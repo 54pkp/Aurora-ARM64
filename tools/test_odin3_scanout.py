@@ -57,6 +57,33 @@ def sample():
 
 
 class Trial(unittest.TestCase):
+    def test_idle_percent_and_thread_lifetimes(self):
+        old = (
+            {"time_ns": 100, "ticks": 123},
+            {"1": ("main", 200, 4, 1), "2": ("old", 600, 1, 5)},
+        )
+        new = (
+            {"time_ns": 2_000_000_100, "ticks": 125},
+            {"1": ("main", 750, 20, 2), "3": ("new", 600, 6, 0)},
+        )
+        with mock.patch.object(os, "sysconf", return_value=100, create=True):
+            info = scan["utilization"](old, new)
+        self.assertEqual(info["one_core_pct"], 1.0)
+        self.assertEqual(info["churn"], [1, 1])
+        self.assertEqual(info["voluntary"], 16)
+        self.assertEqual(info["involuntary"], 1)
+        self.assertEqual(info["sampled_ns"], 550)
+        with self.assertRaises(RuntimeError):
+            scan["utilization"](new, old)
+
+    def test_stress_not_on_panel(self):
+        with (
+            mock.patch.object(os, "geteuid", return_value=1000, create=True),
+            mock.patch("sys.argv", ["probe", ".", "sway", "--panel", "--stress"]),
+            self.assertRaisesRegex(RuntimeError, "must be virtual"),
+        ):
+            scan["main"]()
+
     def measure(self, data):
         with mock.patch.object(time, "CLOCK_MONOTONIC", 1, create=True):
             return scan["summarize"](

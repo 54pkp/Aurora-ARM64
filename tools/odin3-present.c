@@ -573,6 +573,18 @@ int main(int argc, char **argv)
     wait_until(DRAIN, now(CLOCK_MONOTONIC) + 2 * NS);
     if (!ready())
         fail("fullscreen_or_size_changed");
+    /* An isolated menu stress test needs an occluding, stationary game.
+     * Keep the last actually presented buffer mapped, answer pings and
+     * configure events, and do not queue any more GPU work. */
+    if (isolated && enabled("AURORA_PROBE_HOLD")) {
+        if (samples[n + warmup - 1].state != PRESENTED)
+            fail("no_static_frame");
+        alarm(46);
+        puts("{\"stationary\":true,\"fullscreen\":true}");
+        fflush(stdout);
+        wait_until(DEADLINE, now(CLOCK_MONOTONIC) + 42 * NS);
+        _exit(0);
+    }
     alarm(0);
     int rc = report(samples, hz, n, warmup, isolated);
     /* This is a one-shot process. Never tear down a blocked driver or dispatch
