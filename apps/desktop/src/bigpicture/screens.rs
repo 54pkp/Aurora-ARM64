@@ -239,8 +239,42 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// The main button for a game, as label, icon, look and progress.
-fn main_button(a: MainAction) -> (String, &'static str, Kind, Option<f32>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GameButton {
+    Normal,
+    Resume,
+    CurrentGameMenu,
+}
+
+fn game_button(in_game: bool, playing: Option<AppId>, id: AppId, action: MainAction) -> GameButton {
+    if !in_game {
+        return GameButton::Normal;
+    }
+    if playing == Some(id) || action == MainAction::Running {
+        GameButton::Resume
+    } else if action == MainAction::Play && playing.is_some() {
+        GameButton::CurrentGameMenu
+    } else {
+        GameButton::Normal
+    }
+}
+
+#[test]
+fn overlay_primary_button_does_not_stop_or_replace_the_current_game() {
+    assert_eq!(game_button(true, Some(42), 42, MainAction::Running), GameButton::Resume);
+    assert_eq!(game_button(true, Some(42), 42, MainAction::Play), GameButton::Resume);
+    assert_eq!(game_button(true, Some(42), 7, MainAction::Play), GameButton::CurrentGameMenu);
+    assert_eq!(game_button(true, Some(42), 7, MainAction::Install), GameButton::Normal);
+    assert_eq!(game_button(false, Some(42), 42, MainAction::Running), GameButton::Normal);
+}
+
+/// Keep game stop behind the menu's existing confirmation.
+fn main_button(a: MainAction, target: GameButton) -> (String, &'static str, Kind, Option<f32>) {
+    match target {
+        GameButton::Resume => return (t!("Return to game").into(), icons::PLAY, Kind::Play, None),
+        GameButton::CurrentGameMenu => return (t!("Current game menu").into(), icons::LIST, Kind::Secondary, None),
+        GameButton::Normal => (),
+    }
     match a {
         MainAction::Play => (t!("Play").into(), icons::PLAY, Kind::Play, None),
         MainAction::Running => (t!("Stop").into(), icons::STOP, Kind::Danger, None),
@@ -359,13 +393,18 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             p.text(pos2(inner.left(), inner.bottom() - 102.0 * s), Align2::LEFT_BOTTOM, facts.join("   ·   "), w::font_medium(20.0 * s), Color32::from_white_alpha(225));
             let action = with_library(f.app, f.actions, |lib, cx| lib.main_action(cx, id)).unwrap_or(MainAction::Play);
-            let (label, icon, kind, progress) = main_button(action);
+            let target = game_button(bp.in_game(), playing, id, action);
+            let (label, icon, kind, progress) = main_button(action, target);
             let main_id = Id::unique(("bp-home-main", id));
             let (b, main) = button(bp, &c, f, main_id, pos2(inner.left(), inner.bottom() - 72.0 * s), 250.0 * s, Some(icon), &label, kind, progress);
             let (_, details) = button(bp, &c, f, Id::unique(("bp-home-details", id)), pos2(b.right() + 18.0 * s, b.top()), 0.0, Some(icons::INFO), t!("Game details"), Kind::Secondary, None);
             bp.preferred = Some(main_id);
             if main.activated {
-                if action == MainAction::StorePage {
+                if target == GameButton::Resume {
+                    bp.leave(ui.ctx());
+                } else if target == GameButton::CurrentGameMenu {
+                    bp.open_menu(f.now);
+                } else if action == MainAction::StorePage {
                     bp.open(Page::StoreApp(id), f.now);
                 } else {
                     with_library(f.app, f.actions, |lib, cx| lib.run_main_action(cx, id));
@@ -964,12 +1003,17 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     if f.y {
         bp.open(Page::GameManage(id), f.now);
     }
-    let (label, icon, kind, progress) = main_button(action);
+    let target = game_button(bp.in_game(), f.app.state.playing, id, action);
+    let (label, icon, kind, progress) = main_button(action, target);
     let main_id = Id::unique(("bp-game-main", id));
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
     if main.activated {
-        if action == MainAction::StorePage {
+        if target == GameButton::Resume {
+            bp.leave(ui.ctx());
+        } else if target == GameButton::CurrentGameMenu {
+            bp.open_menu(f.now);
+        } else if action == MainAction::StorePage {
             bp.open(Page::StoreApp(id), f.now);
         } else if action == MainAction::Install {
             // Like Steam: size, where, and a shortcut, before anything starts.

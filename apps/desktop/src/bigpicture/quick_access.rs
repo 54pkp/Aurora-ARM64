@@ -623,10 +623,11 @@ fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>
         rows.separator();
     }
     rows.caption(t!("Account"));
-    if rows.button(qa_id("fullscreen"), icons::MONITOR, t!("Fullscreen"), toggle_value(!bp.is_windowed()), false) {
+    if !bp.in_game() && rows.button(qa_id("fullscreen"), icons::MONITOR, t!("Fullscreen"), toggle_value(!bp.is_windowed()), false) {
         bp.toggle_fullscreen(rows.ui.ctx());
     }
-    if rows.button(qa_id("leave"), icons::DESKTOP, t!("Exit Big Picture"), "", false) {
+    let (icon, label) = if bp.in_game() { (icons::PLAY, t!("Return to game")) } else { (icons::DESKTOP, t!("Exit Big Picture")) };
+    if rows.button(qa_id("leave"), icon, label, "", false) {
         bp.leave(rows.ui.ctx());
         return true;
     }

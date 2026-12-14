@@ -2797,3 +2797,7 @@
 "This Proton build may disable Steam Input on Wayland. Your controller settings take priority." = "这个版本的 Proton 在 Wayland 下可能会关闭 Steam 输入。优先保留你的手柄设置。"
 "Instant menus" = "即时开关菜单"
 "Skip slide animations for the main and quick access menus, including in games." = "跳过主菜单和快捷菜单的滑动动画，游戏中也生效。"
+"Return to game" = "返回游戏"
+"Available in the launcher" = "请在启动器中操作"
+"Session and desktop controls are available from the launcher after the game closes." = "退出游戏后，可在启动器中管理登录会话和桌面。"
+"Current game menu" = "当前游戏菜单"

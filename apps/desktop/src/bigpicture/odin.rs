@@ -2,7 +2,7 @@
 //! background UI. The Wayland/EGL worker owns neither Steam state nor inputs
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
-use super::{BigPicture, Device, Frame, Press, SteamApp, input, menu, quick_access};
+use super::{BigPicture, Device, Frame, Page, PictureSurface, Press, SteamApp, Tab, input, menu, quick_access};
 use crate::odin_layer::{self, Host, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
@@ -33,7 +33,8 @@ impl GameMenu {
 }
 
 // A small, one-way test port inside the disposable demo namespace only.
-// No arbitrary keys, confirm, text, account access, network, or system bus.
+// The only synthetic activation allowed is the main menu’s focused Home
+// row. No general confirm, text, account access, network, or system bus.
 fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
     use std::{env, os::unix::net::UnixDatagram, path::Path};
     if !["AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"]
@@ -58,6 +59,7 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
             while let Ok(len) = socket.recv(&mut buf) {
                 let key = match &buf[..len] {
                     b"guide" => Press::Guide,
+                    b"home" => Press::A,
                     b"quick" => Press::QuickAccess,
                     b"back" => Press::B,
                     b"next" => Press::Rb,
@@ -86,8 +88,7 @@ struct Drawer {
     next: Arc<Mutex<Option<Instant>>>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
-    menu: Option<menu::Menu>,
-    quick: Option<quick_access::QuickAccess>,
+    sheet: Box<BigPicture>,
     started: Instant,
     last_label: Option<&'static str>,
 }
@@ -128,8 +129,7 @@ impl Drawer {
             next,
             events: vec![],
             keys: vec![press],
-            menu: None,
-            quick: None,
+            sheet: Box::new(BigPicture::game_drawer()),
             started,
             last_label: None,
         })
@@ -156,7 +156,14 @@ impl Drawer {
         }
     }
 
-    fn draw(&mut self, main: &Context, bp: &mut BigPicture, app: &mut SteamApp, actions: &mut Vec<Action>, probe: bool) -> bool {
+    fn draw(
+        &mut self,
+        main: &Context,
+        root: &mut BigPicture,
+        app: &mut SteamApp,
+        actions: &mut Vec<Action>,
+        probe: bool,
+    ) -> bool {
         if !self.receive() {
             return false;
         }
@@ -194,10 +201,19 @@ impl Drawer {
         vp.native_pixels_per_point = Some(1.0);
         vp.monitor_size = Some(screen.size());
         vp.focused = Some(true);
-        // Keep the root's drawer state intact, including pending transitions.
-        std::mem::swap(&mut self.menu, &mut bp.menu);
-        std::mem::swap(&mut self.quick, &mut bp.quick_access);
+        // The root can keep receiving compositor frames while a layer is up.
+        // Share the control worker but never share page stacks or egui ids.
+        let bp = &mut *self.sheet;
+        std::mem::swap(&mut bp.system, &mut root.system);
+        bp.pads = root.pads;
+        let mut transitioned = false;
         let mut out = self.ctx.run_ui(raw, |ui| {
+            transitioned = false;
+            if bp.surface == PictureSurface::Pages {
+                bp.queued.append(&mut self.keys);
+                bp.frame(app, ui, actions);
+                return;
+            }
             let mut presses: Vec<_> = input::keyboard(ui.ctx(), false).into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
             if let Some((_, from_keyboard)) = presses.last() {
@@ -252,21 +268,43 @@ impl Drawer {
             if bp.quick_access.is_some() {
                 quick_access::show(bp, ui, &mut frame, screen);
             }
+            if bp.surface == PictureSurface::Pages {
+                // A drawer opened a tab, chat, settings or another page.
+                // Repaint that page on this layer, even with the launcher
+                // fully occluded. Do not present it as a new popup.
+                transitioned = true;
+                bp.menu = None;
+                bp.quick_access = None;
+                ui.ctx().request_repaint();
+            }
         });
-        std::mem::swap(&mut self.menu, &mut bp.menu);
-        std::mem::swap(&mut self.quick, &mut bp.quick_access);
-        let label = if self.menu.is_some() {
+        std::mem::swap(&mut bp.system, &mut root.system);
+        let label = if !bp.active {
+            None
+        } else if bp.menu.is_some() {
             Some("guide")
-        } else {
-            self.quick.as_ref().map(|drawer| match drawer.section {
+        } else if let Some(drawer) = &bp.quick_access {
+            Some(match drawer.section {
                 quick_access::Section::System => "system",
                 quick_access::Section::Performance => "performance",
                 quick_access::Section::Notifications => "notifications",
                 quick_access::Section::Friends => "friends",
                 quick_access::Section::Decky => "decky",
             })
+        } else if bp.surface == PictureSurface::Pages {
+            Some(match bp.page() {
+                Page::Tab(Tab::Home) => "home",
+                Page::Tab(Tab::Library) => "library",
+                Page::Tab(Tab::Friends) => "people",
+                Page::Tab(Tab::Downloads) => "downloads",
+                Page::Tab(Tab::Store) => "store",
+                Page::Settings => "settings",
+                _ => "page",
+            })
+        } else {
+            None
         };
-        if probe && self.last_label != label {
+        if probe && !transitioned && self.last_label != label {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             // SAFETY: the pointer refers to writable timespec storage.
             if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
@@ -278,7 +316,9 @@ impl Drawer {
             }
             eprintln!("aurora-layer-probe: {}", label.unwrap_or("closed"));
         }
-        self.last_label = label;
+        if !transitioned {
+            self.last_label = label;
+        }
         if label.is_none() {
             self.closing = true;
             self.host.close();
@@ -298,6 +338,7 @@ impl Drawer {
         // Skip the completely transparent bootstrap frame when the opening
         // animation has not reached the visible part of the screen yet.
         let probe_label = if probe
+            && !transitioned
             && primitives.iter().any(|item| match &item.primitive {
                 egui::epaint::Primitive::Mesh(m) => m.vertices.iter().any(|v| {
                     v.color.a() > 220
@@ -395,6 +436,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut actions = vec![];
     for key in buttons {
         if let Some(drawer) = &mut layer.drawer {
+            if probe
+                && key == Press::A
+                && (!drawer.keys.is_empty()
+                    || drawer.last_label != Some("guide")
+                    || !drawer.sheet.menu.as_ref().is_some_and(menu::Menu::on_home))
+            {
+                continue;
+            }
             if !drawer.closing {
                 drawer.keys.push(key);
                 drawer.dirty = true;

@@ -1448,7 +1448,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         pos2(x - 12.0 * s, body_top - 8.0 * s),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
     );
-    let list_rows = rows(bp, f, ui.ctx());
+    let mut list_rows = rows(bp, f, ui.ctx());
+    if bp.in_game() {
+        for row in &mut list_rows {
+            let label = match row {
+                Row::Button { key, label, .. }
+                    if matches!(key.as_str(), "ctrl-advanced" | "gen-desktop" | "storage-desktop" | "acct-signout") => label,
+                Row::Toggle { key, label, .. } if key == "gen-fullscreen" => label,
+                _ => continue,
+            };
+            *row = Row::Info { label: std::mem::take(label), value: t!("Available in the launcher").into() };
+        }
+    }
     let section = bp.settings.section;
     let pos = bp.scroller("rows").pos;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));

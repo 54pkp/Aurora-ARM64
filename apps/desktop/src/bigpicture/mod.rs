@@ -181,8 +181,19 @@ pub(crate) struct ChatLayoutCache {
     pub total: f32,
 }
 
+/// Game overlays navigate in a separate Big Picture state. The launcher
+/// underneath the game keeps its own page stack, focus, scroll and keyboard.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+enum PictureSurface {
+    #[default]
+    Launcher,
+    Drawer,
+    Pages,
+}
+
 #[derive(Default)]
 pub struct BigPicture {
+    surface: PictureSurface,
     pub active: bool,
     pub(crate) deck_preview: bool,
     /// `--bigpicture=window`: stay in a window (previews, testing).
@@ -286,6 +297,30 @@ pub struct BigPicture {
 }
 
 impl BigPicture {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn game_drawer() -> Self {
+        // No SDL listener, second Guide guard, app startup or saved
+        // navigation on this second surface. The owner supplies input.
+        Self {
+            surface: PictureSurface::Drawer,
+            active: true,
+            deck_preview: true,
+            device: Device::Pad,
+            entered_at: f64::NEG_INFINITY,
+            ..Default::default()
+        }
+    }
+
+    fn in_game(&self) -> bool {
+        self.surface != PictureSurface::Launcher
+    }
+
+    fn select_page(&mut self) {
+        if self.surface == PictureSurface::Drawer {
+            self.surface = PictureSurface::Pages;
+        }
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         let mode = crate::links::big_picture_request(std::env::args().skip(1)).and_then(crate::links::big_picture_mode);
         let (deck_preview, windowed) = mode.unwrap_or_default();
@@ -472,7 +507,7 @@ impl BigPicture {
         self.pointer_hint = None;
         self.modal_keys.clear();
         if was_active {
-            if !self.windowed {
+            if !self.in_game() && !self.windowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -560,6 +595,7 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.select_page();
         shortcuts::close_picker(self);
         self.chat_keys = false;
         self.library_search_open = false;
@@ -621,6 +657,8 @@ impl BigPicture {
             self.remember();
             self.stack.pop();
             self.arrive(now, -1.0);
+        } else if self.in_game() {
+            self.active = false;
         } else if self.tab != Tab::Home {
             self.switch_tab(Tab::Home, now, true);
         } else {
@@ -631,6 +669,7 @@ impl BigPicture {
     /// Show another tab. `take_focus`: move focus into it (LB/RB, B), or
     /// leave it on the tab bar (moving along the tabs).
     pub(crate) fn switch_tab(&mut self, tab: Tab, now: f64, take_focus: bool) {
+        self.select_page();
         if tab == self.tab && self.stack.is_empty() {
             return;
         }
@@ -794,6 +833,9 @@ impl BigPicture {
     }
 
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
+        if self.in_game() {
+            return;
+        }
         if !self.fullscreen_sent {
             self.fullscreen_sent = true;
             if self.entered_at == 0.0 {
@@ -933,6 +975,10 @@ impl BigPicture {
             if !self.modal_keys.is_empty() {
                 ctx.request_repaint();
             }
+        }
+        if self.in_game() && presses.iter().any(|(p, _)| *p == Press::Guide) {
+            self.leave(&ctx);
+            return;
         }
         let mut dir = None;
         let mut press = false;
@@ -1443,9 +1489,10 @@ impl BigPicture {
         let exit = Rect::from_center_size(pos2(left_edge + 22.0 * s, bar.center().y), vec2(44.0 * s, 44.0 * s));
         let exit_hit = self.focus.item(ui, top_exit_id(), exit, screen, Place::Bar);
         p.circle_filled(exit.center(), 22.0 * s, w::mix(Color32::from_white_alpha(18), Color32::from_white_alpha(44), exit_hit.glow));
-        p.text(exit.center(), Align2::CENTER_CENTER, icons::DESKTOP, w::font(22.0 * s), t.text);
+        let exit_icon = if self.in_game() { icons::PLAY } else { icons::DESKTOP };
+        p.text(exit.center(), Align2::CENTER_CENTER, exit_icon, w::font(22.0 * s), t.text);
         if let Some(response) = exit_hit.response {
-            response.on_hover_text(t!("Exit Big Picture"));
+            response.on_hover_text(if self.in_game() { t!("Return to game") } else { t!("Exit Big Picture") });
         }
         if exit_hit.focused {
             self.focus.ring_around(exit, 22.0 * s);
@@ -1890,6 +1937,38 @@ pub(crate) fn glyph_for(p: Press, pad: bool) -> (&'static str, bool) {
 #[cfg(test)]
 mod guide_tests {
     use super::*;
+
+    #[test]
+    fn game_drawer_navigation_has_an_independent_root_and_back_path() {
+        let mut launcher = BigPicture::default();
+        launcher.switch_tab(Tab::Library, 0.0, true);
+        launcher.open(Page::Game(12), 0.1);
+        let mut game = BigPicture::game_drawer();
+        assert!(game.pad.is_none() && game.active && game.in_game());
+        assert_eq!(game.surface, PictureSurface::Drawer);
+        game.switch_tab(Tab::Home, 0.3, true);
+        assert_eq!(game.surface, PictureSurface::Pages);
+        game.switch_tab(Tab::Friends, 0.4, true);
+        game.open(Page::Settings, 0.5);
+        game.back(0.6);
+        assert!(game.active && game.page() == Page::Tab(Tab::Friends));
+        game.back(0.7);
+        assert!(!game.active);
+        assert!(launcher.page() == Page::Game(12));
+        assert!(!launcher.in_game());
+    }
+
+    #[test]
+    fn game_settings_from_quick_access_do_not_change_launcher_fullscreen() {
+        let mut game = BigPicture::game_drawer();
+        game.open_settings_at(settings::GENERAL, 0.1);
+        assert!(game.surface == PictureSurface::Pages && game.page() == Page::Settings);
+        let ctx = egui::Context::default();
+        game.ensure_fullscreen(&ctx, 0.2);
+        assert!(!game.fullscreen_sent);
+        game.leave(&ctx);
+        assert!(!game.active);
+    }
 
     #[test]
     fn guide_opens_fullscreen_big_picture_from_the_desktop() {

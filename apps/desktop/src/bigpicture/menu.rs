@@ -71,6 +71,11 @@ impl Menu {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn on_home(&self) -> bool {
+        self.view == View::Main && self.closing.is_none() && self.focus.current == Some(menu_id("home"))
+    }
+
     fn set_view(&mut self, view: View) {
         self.view = view;
         self.focus = Focus::default();
@@ -169,7 +174,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     let mut action = match menu.view {
         View::Main => main_rows(&mut rows, f),
-        View::Power => power_rows(&mut rows, bp.is_windowed()),
+        View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game()),
         view => confirm_rows(&mut rows, f, view),
     };
     if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
@@ -184,7 +189,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             ui: &footer_ui, theme: &t, focus: &mut menu.focus, clip, span,
             y: footer.top() + 12.0 * s, s, active, place: Place::Bar, open_style: false,
         };
-        if footer_exit(&mut footer_rows) {
+        if footer_exit(&mut footer_rows, bp.in_game()) {
             action = Some(MenuAction::Leave);
         }
     }
@@ -334,12 +339,21 @@ fn menu_footer(panel: Rect, s: f32, view: View) -> Rect {
     Rect::from_min_max(pos2(panel.left(), panel.bottom() - height), panel.max)
 }
 
-fn footer_exit(rows: &mut DrawerRows<'_>) -> bool {
-    rows.button(menu_id("leave"), icons::DESKTOP, t!("Exit Big Picture"), "", false)
+fn footer_exit(rows: &mut DrawerRows<'_>, in_game: bool) -> bool {
+    let (icon, label) = if in_game { (icons::PLAY, t!("Return to game")) } else { (icons::DESKTOP, t!("Exit Big Picture")) };
+    rows.button(menu_id("leave"), icon, label, "", false)
 }
 
-fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool) -> Option<MenuAction> {
+fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Option<MenuAction> {
     rows.heading(t!("Power"));
+    if in_game {
+        // The overlay owns no desktop window or login session.
+        rows.note(t!("Session and desktop controls are available from the launcher after the game closes."));
+        if footer_exit(rows, true) {
+            return Some(MenuAction::Leave);
+        }
+        return rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
+    }
     let mut action = None;
     let fullscreen = if windowed { t!("Off") } else { t!("On") };
     for (key, icon, label, danger, result) in [
@@ -798,7 +812,7 @@ fn main_menu_footer_keeps_exit_visible_and_selectable() {
                 span: footer.x_range().shrink(28.0), y: footer.top() + 12.0 * 1.25,
                 s: 1.25, active: true, place: Place::Bar, open_style: false,
             };
-            assert_eq!(footer_exit(&mut rows), press);
+            assert_eq!(footer_exit(&mut rows, false), press);
             if press {
                 assert_eq!(focus.current, Some(menu_id("leave")));
                 let (rect, place) = focus.focused().unwrap();

@@ -2827,3 +2827,7 @@
 "This Proton build may disable Steam Input on Wayland. Your controller settings take priority." = "Cette version de Proton peut désactiver Steam Input sous Wayland. Vos réglages de manette sont prioritaires."
 "Instant menus" = "Menus instantanés"
 "Skip slide animations for the main and quick access menus, including in games." = "Désactivez les animations du menu principal et du menu d’accès rapide, même en jeu."
+"Return to game" = "Revenir au jeu"
+"Available in the launcher" = "Disponible dans le lanceur"
+"Session and desktop controls are available from the launcher after the game closes." = "Les options de session et de bureau sont disponibles dans le lanceur après avoir quitté le jeu."
+"Current game menu" = "Menu du jeu en cours"

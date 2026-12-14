@@ -259,7 +259,14 @@ def stress_trial(args, app, pad, log, out, game_log, env):
             if at and int(at[1]) >= start:
                 return int(at[1])
 
-        at = ready(matched, 1.5)
+        try:
+            at = ready(matched, 1.5)
+        except RuntimeError as error:
+            trace = os.pread(log.fileno(), 2**18, cursor)
+            labels = re.findall(rb"aurora-layer-probe: ([a-z]+)", trace)
+            raise RuntimeError(
+                f"no {label} after {key!r}, observed {labels[-5:]}"
+            ) from error
         return at - start
 
     def released():
@@ -271,7 +278,8 @@ def stress_trial(args, app, pad, log, out, game_log, env):
         return True
 
     time.sleep(0.8)
-    sample("launcher")
+    if not args.pages:
+        sample("launcher")
     with running(
         ["/app/odin3-present", str(args.hz), "10", "4"],
         env=dict(env, AURORA_PROBE_HOLD="1"),
@@ -288,6 +296,38 @@ def stress_trial(args, app, pad, log, out, game_log, env):
 
         ready(stationary, 3)
         time.sleep(0.5)
+        if args.pages:
+            # No arbitrary confirm. "home" can only activate the already
+            # focused Home entry on the demo's main drawer.
+            result["navigation"] = []
+            routes = [
+                [
+                    (b"guide", "guide"),
+                    (b"home", "home"),
+                    (b"next", "library"),
+                    (b"quick", "system"),
+                    (b"next", "performance"),
+                    (b"back", "library"),
+                    (b"guide", "closed"),
+                ],
+                [
+                    (b"guide", "guide"),
+                    (b"home", "home"),
+                    (b"next", "library"),
+                    (b"prev", "home"),
+                    (b"back", "closed"),
+                ],
+            ]
+            for route in routes:
+                for key, label in route:
+                    delta = send(key, label)
+                    result["navigation"].append([label, round(delta / 1e6, 3)])
+                    time.sleep(0.34)
+                ready(released, 1)
+                result["cycles"].append(inspect_process(app.pid)[0])
+            live()
+            print(json.dumps({"result": result}), flush=True)
+            return
         sample("covered")
         for i in range(12):
             key, label = (b"quick", "system") if i % 2 else (b"guide", "guide")
@@ -501,6 +541,7 @@ def switches(args):
         + ["--lab", args.lab]
         + (["--stress"] if args.stress else [])
         + (["--instant"] if args.instant else [])
+        + (["--pages"] if args.pages else [])
     )
 
 
@@ -820,11 +861,17 @@ def main():
         action="store_true",
         help="virtual stationary fullscreen and 12 menu cycles",
     )
+    p.add_argument(
+        "--pages",
+        action="store_true",
+        help="exercise in-game pages on a stationary virtual surface",
+    )
     group = p.add_mutually_exclusive_group(required=True)
     for name in ("rehearse", "panel", "client", "headless"):
         group.add_argument("--" + name, action="store_true")
     args = p.parse_args()
     require(os.geteuid() != 0, "run unprivileged")
+    args.stress |= args.pages
     require(not (args.panel and args.stress), "stress trials must be virtual")
     if args.compositor == "kwin":
         require(
