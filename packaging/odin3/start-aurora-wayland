@@ -10,6 +10,7 @@ if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}${GAMESCOPE_WAYLAND_DISPLAY:-}" ]; then
   echo "Refusing to replace or nest inside a running display session" >&2
   exit 1
 fi
+. "$base/libexec/odin3-shell-graphics"
 export XDG_SESSION_TYPE=wayland
 export AURORA_PREVIOUS_CONFIG="${XDG_CONFIG_HOME:-}"
 case "${1:-}" in

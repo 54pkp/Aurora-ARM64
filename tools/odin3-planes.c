@@ -17,7 +17,7 @@
 struct plane {
     uint32_t fb, crtc, x, y, w, h, width, height;
     int32_t dst_x, dst_y;
-    uint64_t rotation, type;
+    uint64_t rotation, type, zpos, alpha, blend;
 };
 
 static bool read_plane(int fd, uint32_t id, struct plane *out)
@@ -25,7 +25,8 @@ static bool read_plane(int fd, uint32_t id, struct plane *out)
     drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, id, DRM_MODE_OBJECT_PLANE);
     if (!props)
         return false;
-    *out = (struct plane){ .type = UINT64_MAX };
+    *out = (struct plane){ .type = UINT64_MAX, .zpos = UINT64_MAX,
+        .alpha = UINT64_MAX, .blend = UINT64_MAX };
     bool got_fb = false, got_crtc = false;
     for (uint32_t i = 0; i < props->count_props; i++) {
         drmModePropertyPtr p = drmModeGetProperty(fd, props->props[i]);
@@ -36,6 +37,9 @@ static bool read_plane(int fd, uint32_t id, struct plane *out)
         else if (!strcmp(p->name, "CRTC_ID")) { out->crtc = v; got_crtc = true; }
         else if (!strcmp(p->name, "type")) out->type = v;
         else if (!strcmp(p->name, "rotation")) out->rotation = v;
+        else if (!strcmp(p->name, "zpos")) out->zpos = v;
+        else if (!strcmp(p->name, "alpha")) out->alpha = v;
+        else if (!strcmp(p->name, "pixel blend mode")) out->blend = v;
         else if (!strcmp(p->name, "SRC_X")) out->x = v;
         else if (!strcmp(p->name, "SRC_Y")) out->y = v;
         else if (!strcmp(p->name, "SRC_W")) out->w = v;
@@ -89,6 +93,14 @@ static uint32_t panel_crtc(int fd)
     return result;
 }
 
+static void emit_optional(const char *name, uint64_t value)
+{
+    if (value == UINT64_MAX)
+        printf("\"%s\":null,", name);
+    else
+        printf("\"%s\":%" PRIu64 ",", name, value);
+}
+
 static bool snapshot(int fd, uint32_t id, uint32_t internal)
 {
     struct plane p, after;
@@ -104,7 +116,8 @@ static bool snapshot(int fd, uint32_t id, uint32_t internal)
         p.crtc == after.crtc && p.rotation == after.rotation &&
         p.w == after.w && p.h == after.h && p.x == after.x && p.y == after.y &&
         p.width == after.width && p.height == after.height &&
-        p.dst_x == after.dst_x && p.dst_y == after.dst_y;
+        p.dst_x == after.dst_x && p.dst_y == after.dst_y && p.type == after.type &&
+        p.zpos == after.zpos && p.alpha == after.alpha && p.blend == after.blend;
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) {
         if (fb)
@@ -122,6 +135,9 @@ static bool snapshot(int fd, uint32_t id, uint32_t internal)
            p.x / 65536., p.y / 65536., p.w / 65536., p.h / 65536., p.width, p.height);
     printf("\"origin\":[%" PRId32 ",%" PRId32 "],\"panel_crtc\":%u,",
            p.dst_x, p.dst_y, internal);
+    emit_optional("zpos", p.zpos);
+    emit_optional("alpha", p.alpha);
+    emit_optional("pixel_blend_mode", p.blend);
     if (fb && stable) {
         char fourcc[5] = {0};
         for (int i = 0; i < 4; i++) {

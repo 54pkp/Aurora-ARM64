@@ -240,6 +240,31 @@ def game_transition(args, info, sock, app, log):
                 game.wait(2)
 
 
+def shell_environment(args):
+    # The matrix runs in a private namespace with a synthetic HOME. Exercise
+    # unset, disabled and explicitly empty login values without touching games.
+    env = dict(
+        os.environ, WAYLAND_DEBUG="client", AURORA_MENU_PROBE="1" if args.menu else "0"
+    )
+    env.pop("AURORA_ODIN_GAME_LSFG", None)
+    if args.name == "kwin" or args.hz == 120:
+        env.pop("DISABLE_LSFG_SGSR", None)
+    else:
+        env["DISABLE_LSFG_SGSR"] = "" if args.name.endswith("-vk") else "1"
+    return env
+
+
+def verify_shell_graphics(pid, env):
+    items = proc(pid, "environ").read_bytes().split(b"\0")
+    saved = "set:" + env["DISABLE_LSFG_SGSR"] if "DISABLE_LSFG_SGSR" in env else "unset"
+    require(
+        b"DISABLE_LSFG_SGSR=1" in items
+        and ("AURORA_ODIN_GAME_LSFG=" + saved).encode() in items
+        and "libVkLayer_LSFG_SGSR.so" not in proc(pid, "maps").read_text(),
+        "session effects isolation failed",
+    )
+
+
 def kwin_session(args, probe):
     names = probe["processes"]
     blocked = prohibited - {"kwin_wayland"} | {"sway"}
@@ -248,11 +273,7 @@ def kwin_session(args, probe):
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as output:
         server = subprocess.Popen(
             [str(root / "start-aurora-wayland"), "--virtual"],
-            env=dict(
-                os.environ,
-                WAYLAND_DEBUG="client",
-                AURORA_MENU_PROBE="1" if args.menu else "0",
-            ),
+            env=shell_environment(args),
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -281,7 +302,9 @@ def kwin_session(args, probe):
             else:
                 raise RuntimeError("KWin virtual output did not map")
             (app,) = apps
-            info.update(native=True, dmabuf=True)
+            verify_shell_graphics(server.pid, shell_environment(args))
+            verify_shell_graphics(app, shell_environment(args))
+            info.update(native=True, dmabuf=True, shell_graphics_isolated=True)
             if args.game:
                 game = subprocess.Popen(
                     ["/app/odin3-present", "60", "420" if args.menu else "120", "15"],
@@ -369,11 +392,7 @@ def run(args, probe):
             cmd,
             stdout=log,
             stderr=subprocess.STDOUT,
-            env=dict(
-                os.environ,
-                WAYLAND_DEBUG="client",
-                AURORA_MENU_PROBE="1" if args.menu else "0",
-            ),
+            env=shell_environment(args),
         )
         try:
             deadline = time.monotonic() + 15
@@ -429,6 +448,9 @@ def run(args, probe):
                     [view["rect"][k] for k in ("width", "height")] == [1920, 1080],
                     "wrong view size",
                 )
+                verify_shell_graphics(server, shell_environment(args))
+                verify_shell_graphics(app, shell_environment(args))
+                info["shell_graphics_isolated"] = True
                 server_maps = proc(server, "maps").read_text()
                 client_maps = proc(app, "maps").read_text()
                 env = proc(app, "environ").read_bytes().split(b"\0")

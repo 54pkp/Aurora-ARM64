@@ -3,4 +3,5 @@
 set -eu
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
+. "$base/libexec/odin3-shell-graphics"
 exec "$base/aurora" --odin-sway "$@"

@@ -85,6 +85,8 @@
 
 这说明本机驱动及当前显示链路能够处理这种压缩格式和硬件旋转，尚不清楚缓冲区来自游戏还是合成器。不能把此次观察记作 Sway 或 KWin 的直出结果。原会话使用的 DRM 270° 与 Sway 配置字符串中的数值没有直接对应关系。首次独立实屏应先用不对称的四角图案、触摸坐标和属性快照确认方向，再比较常规合成和旋转直出。
 
+[8c9d810 工具](https://github.com/54pkp/Aurora-ARM64/actions/runs/49400056202)进一步核实 DSI-1 当前连接控制器为 257，两张主平面都属于该控制器。原会话 24 组属性读取均稳定。68 在三个缓冲编号之间切换，89 只见一个。独立属性检查两者 zpos 都是 0，alpha 均为 65535，像素混合模式均为 0。不能仅按层级、更新次数或全局透明度认定像素归属。因此同一控制器出现多个活动主平面时，结果保留“主平面不确定”，不把其中之一自动算成游戏。此处数字只描述本次开机，测试脚本每次重新解析路由。
+
 ## 三阶段直出核验
 
 [私有打包工具](../tools/odin3-bundle.py)对每份输入核对 SHA-256。取新客户端、标准 Sway、可选实验 Sway 和旧整包中的 WebKit 子树，略过 RPM 调试索引。保留许可证且不覆盖已有文件。整包解包目录为 Aurora。软件包只供本地试验。
@@ -99,6 +101,8 @@ python3 tools/odin3-scanout-test.py "$testdir" --rehearse sway --hz 120
 python3 tools/odin3-scanout-test.py "$testdir" --rehearse sway-vk --hz 120 --pre-rotate
 python3 tools/odin3-scanout-test.py "$testdir" --rehearse kwin --hz 60
 ```
+
+第二轮使用 98645af 的客户端及 8c9d810 的采集工具。五种虚拟模式合计提交 2700 帧，呈现 2692 帧，丢弃 8 帧，无超时。包括 KWin 60 Hz、Sway GLES 与 Vulkan 各自的 120 Hz 旋转试验和预旋转输入。全部按虚拟屏处理，未推断硬件直出。掌机 Linux 跑过全部 12 项模拟计时、路由、启动保护和打包测试。
 
 ### 内屏识别与恢复判据
 

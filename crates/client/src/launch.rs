@@ -724,10 +724,32 @@ fn odin_scope(mut cmd: Command, app_id: Option<AppId>) -> Command {
     let active = std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
         && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
     cmd.env_remove("AURORA_ODIN_SESSION");
+    if active {
+        odin_scope_graphics(&mut cmd, std::env::var_os("AURORA_ODIN_GAME_LSFG").as_deref());
+    }
     if !active || !Path::new("/usr/bin/systemd-run").is_file() {
         return cmd;
     }
     odin_scoped_command(cmd, app_id, std::process::id())
+}
+
+/// Restore the exact pre-session implicit-layer override for games only.
+/// Game arguments are already applied at this point. Even an empty explicit
+/// override, or an explicit removal, takes precedence over the login value.
+#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+fn odin_scope_graphics(cmd: &mut Command, inherited: Option<&std::ffi::OsStr>) {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let key = OsStr::new("DISABLE_LSFG_SGSR");
+    cmd.env_remove("AURORA_ODIN_GAME_LSFG");
+    if cmd.get_envs().any(|(name, _)| name == key) {
+        return;
+    }
+    match inherited.map(OsStr::as_bytes) {
+        Some(b"unset") => { cmd.env_remove(key); }
+        Some([b's', b'e', b't', b':', value @ ..]) => { cmd.env(key, OsStr::from_bytes(value)); }
+        _ => {}
+    }
 }
 
 #[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
@@ -3657,6 +3679,39 @@ mod tests {
         assert_eq!(executable(&app, &install_dir), Some(install_dir.join(legacy_exe)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn odin_scope_graphics_restores_game_policy_even_with_a_wrapper() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        for (inherited, explicit, expected) in [
+            ("unset", None, None),
+            ("set:1", None, Some("1")),
+            ("set:", None, Some("")),
+            ("unset", Some("1"), Some("1")),
+            ("set:0", Some("custom"), Some("custom")),
+        ] {
+            let mut game = Command::new("/bin/true");
+            if let Some(value) = explicit {
+                game.env("DISABLE_LSFG_SGSR", value);
+            }
+            odin_scope_graphics(&mut game, Some(OsStr::new(inherited)));
+            let launch = odin_scoped_command(game, Some(42), 7);
+            let env: std::collections::HashMap<_, _> = launch.get_envs().collect();
+            assert_eq!(env[OsStr::new("DISABLE_LSFG_SGSR")], expected.map(OsStr::new));
+            assert_eq!(env[OsStr::new("AURORA_ODIN_GAME_LSFG")], None);
+        }
+        let mut game = Command::new("/bin/true");
+        odin_scope_graphics(&mut game, None);
+        assert!(!game.get_envs().any(|(k, _)| k == "DISABLE_LSFG_SGSR"));
+        odin_scope_graphics(&mut game, Some(OsStr::from_bytes(b"set:\xff")));
+        assert!(game.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v == Some(OsStr::from_bytes(b"\xff"))));
+        let mut game = Command::new("/bin/true");
+        game.env_remove("DISABLE_LSFG_SGSR");
+        odin_scope_graphics(&mut game, Some(OsStr::new("set:1")));
+        assert!(game.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v.is_none()));
     }
 
     #[test]

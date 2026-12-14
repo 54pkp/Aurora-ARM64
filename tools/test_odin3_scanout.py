@@ -139,6 +139,17 @@ class Trial(unittest.TestCase):
 
         self.assertEqual(kind(), "rotated-primary")
         self.assertEqual(kind(type="overlay"), "overlay")
+        self.assertEqual(kind(alpha=32767), "blended")
+        self.assertEqual(
+            panel([row, dict(row, plane=89, fb=279)], [1920, 1080], 0, [80, 110])[0],
+            "multiple-primaries",
+        )
+        self.assertEqual(
+            panel(
+                [row, dict(row, plane=92, type="cursor")], [1920, 1080], 0, [80, 110]
+            )[0],
+            "rotated-primary",
+        )
         self.assertEqual(kind(panel_crtc=0), "unknown")
         self.assertEqual(kind(t_ns=120), "unknown")
         self.assertEqual(kind(stable=False), "unknown")

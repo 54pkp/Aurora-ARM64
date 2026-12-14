@@ -6,7 +6,10 @@ role=${AURORA_WAYLAND_SESSION:-${AURORA_KWIN_SESSION:-}}
 unset AURORA_ODIN_SESSION AURORA_WAYLAND_SESSION AURORA_KWIN_SESSION AURORA_WAYLAND_PROBE
 if [ -n "$role" ]; then
   : "${WAYLAND_DISPLAY:?missing compositor socket}"
-  export AURORA_ODIN_SESSION=1
+  if [ "${AURORA_ODIN_GAME_LSFG+x}" != x ]; then
+    . "$base/libexec/odin3-shell-graphics"
+  fi
+  export DISABLE_LSFG_SGSR=1 AURORA_ODIN_SESSION=1
   if [ "${AURORA_PREVIOUS_CONFIG+x}" = x ]; then
     if [ -n "$AURORA_PREVIOUS_CONFIG" ]; then
       export XDG_CONFIG_HOME="$AURORA_PREVIOUS_CONFIG"

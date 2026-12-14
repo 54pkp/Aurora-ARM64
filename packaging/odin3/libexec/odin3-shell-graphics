@@ -1,0 +1,8 @@
+# Sourced before starting a dedicated compositor. Only Aurora's game launcher
+# unwraps this value. Preserve absence, empty strings and explicit overrides.
+if [ "${DISABLE_LSFG_SGSR+x}" = x ]; then
+  export AURORA_ODIN_GAME_LSFG="set:$DISABLE_LSFG_SGSR"
+else
+  export AURORA_ODIN_GAME_LSFG=unset
+fi
+export DISABLE_LSFG_SGSR=1

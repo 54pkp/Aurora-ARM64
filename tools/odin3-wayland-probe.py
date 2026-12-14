@@ -90,9 +90,20 @@ def isolation():
     return cmd
 
 
+def bind_graphics(cmd, package, destination):
+    name = "libexec/odin3-shell-graphics"
+    path = package / name
+    # Pre-isolation packages do not source this helper.
+    if path.exists():
+        if not path.is_file() or path.resolve(strict=True) != path:
+            raise SystemExit("Invalid shell graphics helper")
+        cmd += ["--ro-bind", str(path), str(Path(destination) / name)]
+
+
 def sandbox(package, sway=None, renderer="gles2", hz=120):
     cmd = isolation()
     device = Path("/dev/dri/renderD128")
+    bind_graphics(cmd, package, "/app")
     for name in ("aurora", "launch-aurora", "start-aurora-wayland"):
         path = package / name
         if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):

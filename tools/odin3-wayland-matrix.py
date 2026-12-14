@@ -26,6 +26,7 @@ def outer(args):
     root = args.root.resolve(strict=True)
     aurora = root / "Aurora-Linux-aarch64"
     cmd = tools["isolation"]()
+    tools["bind_graphics"](cmd, aurora, "/app/Aurora-Linux-aarch64")
     for src, dest in [
         (aurora / name, "/app/Aurora-Linux-aarch64/" + name)
         for name in ("aurora", "launch-aurora")

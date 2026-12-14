@@ -261,6 +261,7 @@ async fn supervise(settings: Settings) -> Result<()> {
         .env(EXE, &exe)
         .env(HANDSHAKE, session.0.join("ready"))
         .env("XDG_SESSION_TYPE", "wayland")
+        .env("DISABLE_LSFG_SGSR", "1")
         .env("WLR_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
         .env_remove("WLR_ODIN_SCANOUT_ROTATION")
         .env_remove("LD_LIBRARY_PATH")

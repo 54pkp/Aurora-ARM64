@@ -875,9 +875,15 @@ def panel_sample(rows, buffer, transform, window):
     if any(p["type"] == "overlay" for p in attached):
         return "overlay", None
     primary = [p for p in attached if p["type"] != "cursor"]
+    # Some Qualcomm sessions expose several planes of type PRIMARY on
+    # the same CRTC. Never pick the first or assume a fixed id is the game.
+    if sum(p["type"] == "primary" for p in primary) > 1:
+        return "multiple-primaries", None
     if len(primary) != 1 or primary[0]["type"] != "primary":
         return "unknown", None
     p = primary[0]
+    if p.get("alpha") not in (None, 65535):
+        return "blended", None
     if not p.get("buffer") or not p.get("fourcc") or not p.get("fb"):
         return "unknown", None
     if (
@@ -939,6 +945,10 @@ def evidence(result):
             verdict = "intermittent"
         elif "overlay" in types:
             verdict = "overlay-present"
+        elif "multiple-primaries" in types:
+            verdict = "ambiguous-primary"
+        elif "blended" in types:
+            verdict = "blended"
         elif False in decisions or any(
             x["scene"] and x["scene"].get("failed", 0) for x in records
         ):
