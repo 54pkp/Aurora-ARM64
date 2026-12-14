@@ -136,3 +136,5 @@
 - 目标为单一运行中的游戏，其次是无游戏运行时的库详情页。多游戏、无标识的快捷方式或没有目标时不编辑。自动选择移除 sysmem 和 gmem，保留其他标志和次序。若全局强制了渲染路径，单独选择自动时保留明确覆盖。与全局标志完全相同时才清除冗余的游戏覆盖。
 - [Loader 写入](../apps/desktop/src/bigpicture/quick_access/decky/loader/turnip.rs)经用户确认后才执行。核对 Armada Control 0.1.0、API 1、安装清单、模块散列、活动后端、目标与磁盘旧值。按 [Loader 3.3.1](https://github.com/SteamDeckHomebrew/decky-loader/blob/v3.3.1/backend/decky_loader/loader.py#L224-L233)的参数约定调用 patch_tweaks。已查本机空列表分支只读。再次确认当前模式和标志未改变后，仅提交 games 下当前 ID 的 env.TU_DEBUG，检查回包和磁盘。插件没有跨 RPC 的条件写接口，两次请求之间依然存在并发修改窗口。无法核实时不自动重发，也不擅自恢复。要回退，重新选择原有路径，在下次启动时生效。
 - 原生 NPU 页仍只能查看状态。Turnip 的虚拟测试只使用模拟配置和独立进程内的测试服务。正式 Loader、真实配置和真实游戏单独验收。
+
+82ef8f4 的 ARM64 工作流共通过 206 个测试，另有 1 个忽略。Odin 3 虚拟输出运行 6 次手柄事件序列，包括 Sway GLES2、Vulkan 的 60 和 120 Hz、KWin 60 Hz 和一次额外截图复核。每轮 17 步，包含等待失效、编辑、预览、取消、进入 Turnip、切换至 sysmem 确认页、取消和返回。独立五组回归结束后演示进程均为 36 个文件描述符。另以真实 Vulkan 图层和 vkcube 的临时 2 倍补帧及 SGSR 配置交叉检查，中文面板分列原生与输出帧率，退出后仍有 536 次游戏缓冲区挂接，游戏保持焦点，监视器已经释放。后端写入、真实手柄拦截和显示器扫描输出不在本次范围内。

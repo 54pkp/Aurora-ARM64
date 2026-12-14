@@ -90,6 +90,51 @@ def zero_runs(rows, threshold):
     return longest, first
 
 
+def spacing(commits, hz):
+    """Attribute each long gap to the application and to post-submit delay.
+
+    Timestamps are from the same monotonic clock. Keep raw ns arithmetic here
+    so the wait change and the submission gap add back to the display gap.
+    """
+
+    def intervals(rows, key):
+        return [b[key] - rows[i - 1][key] for i, b in enumerate(rows) if i]
+
+    shown = [(i, c) for i, c in enumerate(commits) if c["state"] == "presented"]
+    events = []
+    for index, (j, b) in enumerate(shown[1:]):
+        i, a = shown[index]
+        gap = b["present_ns"] - a["present_ns"]
+        if gap * hz <= 1_500_000_000:
+            continue
+        between = commits[i : j + 1]
+        submits = intervals(between, "submit_ns")
+        before = a["present_ns"] - a["submit_ns"]
+        after = b["present_ns"] - b["submit_ns"]
+        events.append(
+            {
+                "index": j,
+                "omitted": j - i - 1,
+                "display_ns": gap,
+                "present_ns": b["present_ns"],
+                "submit_ns": sum(submits),
+                "slowest_submit_ns": max(submits),
+                "wait_before_ns": before,
+                "wait_after_ns": after,
+                "change_ns": after - before,
+            }
+        )
+    return {
+        "submit_ms": percentiles(intervals(commits, "submit_ns")),
+        "swap_ms": percentiles([r.get("swap_ns") for r in commits]),
+        "long_submit": sum(
+            1 for gap in intervals(commits, "submit_ns") if gap * hz > 1_500_000_000
+        ),
+        "long_events": events[:16],
+        "long_truncated": len(events) > 16,
+    }
+
+
 def summarize(data, edges, *, collect_keys=False):
     require(
         data.get("ok") and data["fullscreen"] and data["size"] == [1920, 1080],
@@ -156,6 +201,7 @@ def summarize(data, edges, *, collect_keys=False):
             "hardware": sum((r["flags"] & 6) == 6 for r in shown),
             "long": sum(t > 1.5e9 / data["hz"] for t in intervals),
             "interval_ms": percentiles(intervals),
+            "spacing": spacing(commits, data["hz"]),
             "latency_ms": percentiles([r["submit_to_present_ns"] for r in shown]),
             "refresh_ns": sorted({r["refresh_ns"] for r in shown}),
         }
@@ -611,19 +657,21 @@ def client(args):
         phase("full")
         time.sleep(0.66)
         start = time.monotonic_ns()
-        pad.send(b"guide")
+        if not args.control:
+            pad.send(b"guide")
 
         def first_menu():
             healthy()
             match = re.search(r"aurora-layer-present: guide (\d+)", text())
             return int(match[1]) if match else None
 
-        opened = ready(first_menu, 1)
+        opened = ready(first_menu, 1) if not args.control else start
         time.sleep(0.58)
         phase("menu")
         time.sleep(0.74)
         close_sent = time.monotonic_ns()
-        pad.send(b"back")
+        if not args.control:
+            pad.send(b"back")
 
         def layer_gone():
             healthy()
@@ -635,7 +683,10 @@ def client(args):
                         return False
             return True
 
-        ready(layer_gone, 1)
+        if args.control:
+            time.sleep(0.30)
+        else:
+            ready(layer_gone, 1)
         closed = time.monotonic_ns()
         time.sleep(0.52)
         phase("resumed")
@@ -644,6 +695,31 @@ def client(args):
         result = summarize(
             json.load(out), [start, opened, close_sent, closed], collect_keys=args.flips
         )
+        # The probe already asks wp_presentation for feedback on the layer.
+        # Keep timestamps only, never introduce extra wakeups or scene damage.
+        stamps = [
+            int(t) for t in re.findall(r"aurora-layer-present: guide (\d+)", text())
+        ]
+        require(
+            (not stamps) if args.control else stamps and stamps[0] == opened,
+            "unexpected Guide presentation",
+        )
+        result["guide_present_ns"] = stamps
+        result["idle_repaints"] = {
+            "submitted": text().count("aurora-layer-idle: submit "),
+            "unchanged": text().count("aurora-layer-idle: unchanged "),
+            "sources": sorted(
+                set(
+                    re.findall(
+                        r'aurora-layer-idle: \w+ Some\(\("([a-zA-Z0-9_]+\.rs)", (\d+)\)\)',
+                        text(),
+                    )
+                )
+            ),
+        }
+        if args.control:
+            result["opening_ms"] = result["teardown_ms"] = None
+            result["control_no_menu"] = True
         print(json.dumps({"result": result}), flush=True)
 
 
@@ -726,6 +802,8 @@ def switches(args):
         + (["--screens"] if args.screens else [])
         + (["--lsfg"] if args.lsfg else [])
         + (["--flips"] if args.flips else [])
+        + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
+        + (["--control"] if args.control else [])
     )
 
 
@@ -819,7 +897,8 @@ def compositor(args, root, env):
         f.write(
             "for_window [tiling] fullscreen enable\nseat * hide_cursor 10\ninput * events disabled\n"
         )
-        f.write(f"output {conn} mode 1080x1920@{args.hz}Hz transform 90 scale 1\n")
+        refresh = getattr(args, "virtual_hz", None) or args.hz
+        f.write(f"output {conn} mode 1080x1920@{refresh}Hz transform 90 scale 1\n")
     return [lib / "sway", "-d", "-c", p]
 
 
@@ -1124,6 +1203,8 @@ def execute(args):
         "name": args.compositor,
         "lab": args.lab,
         "pre_rotate": args.pre_rotate,
+        "output_hz": args.virtual_hz or args.hz,
+        "control_no_menu": args.control,
         "planes": {},
         "observations": {},
         "resources": {},
@@ -1301,6 +1382,17 @@ def main():
     p.add_argument("--hz", type=int, choices=[60, 120], default=120)
     p.add_argument("--pre-rotate", action="store_true")
     p.add_argument(
+        "--virtual-hz",
+        type=int,
+        choices=[50, 58, 60, 63, 90, 100, 120],
+        help="vary Sway headless refresh independently from the app clock",
+    )
+    p.add_argument(
+        "--control",
+        action="store_true",
+        help="virtual no-menu control with matching phase windows",
+    )
+    p.add_argument(
         "--instant",
         action="store_true",
         help="seed instant menu preference in isolated test data",
@@ -1347,6 +1439,12 @@ def main():
         ),
         "flip correlation needs an isolated Sway panel lab",
     )
+    if args.control or args.virtual_hz:
+        require(
+            not (args.panel or args.stress or args.lsfg or args.pages or args.flips)
+            and (not args.virtual_hz or args.compositor.startswith("sway")),
+            "pacing controls are virtual only",
+        )
     args.pages |= args.lsfg
     require(
         not args.screens

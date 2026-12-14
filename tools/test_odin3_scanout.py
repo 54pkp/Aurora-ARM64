@@ -77,7 +77,14 @@ class Trial(unittest.TestCase):
             scan["utilization"](new, old)
 
     def test_stress_not_on_panel(self):
-        for option in ("--stress", "--pages", "--lsfg", "--screens"):
+        for option in (
+            "--stress",
+            "--pages",
+            "--lsfg",
+            "--screens",
+            "--control",
+            "--virtual-hz=60",
+        ):
             with (
                 self.subTest(option=option),
                 mock.patch.object(os, "geteuid", return_value=1000, create=True),
@@ -90,6 +97,41 @@ class Trial(unittest.TestCase):
         with mock.patch.object(time, "CLOCK_MONOTONIC", 1, create=True):
             return scan["summarize"](
                 data, [1_000_000_000, 1_050_000_000, 2_600_000_000, 3_000_000_000]
+            )
+
+    def test_long_gap_is_submit_span_plus_wait_change(self):
+        row = self.measure(sample())["phases"]["menu"]
+        info = row["spacing"]
+        self.assertEqual(info["swap_ms"], [None] * 3)
+        self.assertEqual(info["long_submit"], 0)
+        self.assertEqual(row["long"], 1)
+        (event,) = info["long_events"]
+        self.assertEqual(event["omitted"], 1)
+        self.assertEqual(event["change_ns"], 0)
+        self.assertLess(event["slowest_submit_ns"], 17_000_000)
+        self.assertEqual(event["display_ns"], event["submit_ns"])
+        self.assertFalse(info["long_truncated"])
+
+    def test_post_submit_wait_and_slow_submit_are_independent(self):
+        commits = [
+            {
+                "state": "presented",
+                "submit_ns": sub * 1_000_000,
+                "present_ns": show * 1_000_000,
+                "swap_ns": 44_000,
+            }
+            for sub, show in [(1, 3), (17, 35), (49, 61), (65, 77)]
+        ]
+        info = scan["spacing"](commits, 60)
+        self.assertEqual(info["swap_ms"], [0.044] * 3)
+        self.assertEqual(info["long_submit"], 1)
+        e1, e2 = info["long_events"]
+        self.assertEqual(e1["change_ns"], 16_000_000)
+        self.assertEqual(e2["change_ns"], -6_000_000)
+        for event in (e1, e2):
+            self.assertEqual(event["omitted"], 0)
+            self.assertEqual(
+                event["display_ns"], event["submit_ns"] + event["change_ns"]
             )
 
     def test_sustained_requires_distinct_consecutive_presentations(self):

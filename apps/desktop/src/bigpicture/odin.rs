@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 mod bridge;
 pub(crate) use bridge::guard;
+mod damage;
 mod gate;
 mod plumber;
 
@@ -111,6 +112,7 @@ struct Drawer {
     lsfg_fixture: bool,
     started: Instant,
     last_label: Option<&'static str>,
+    damage: damage::Damage,
 }
 
 impl Drawer {
@@ -153,6 +155,7 @@ impl Drawer {
             lsfg_fixture: false,
             started,
             last_label: None,
+            damage: damage::Damage::default(),
         })
     }
 
@@ -163,6 +166,7 @@ impl Drawer {
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Ok(Message::Configure(size)) => {
                     self.size = Some(size);
+                    self.damage = damage::Damage::default();
                     self.dirty = true;
                 }
                 Ok(Message::Ready) => {
@@ -380,6 +384,19 @@ impl Drawer {
             label
         } else {
             None
+        };
+        // Reuse the existing frame callback slot if we don't commit. A new
+        // callback is only scheduled by the layer worker on submission.
+        let idle = out.viewport_output.get(&ViewportId::ROOT)
+            .is_none_or(|vp| vp.repaint_delay >= Duration::from_millis(40));
+        let scene = self.damage.prepare(primitives, ppp, &out.textures_delta, probe_label, idle);
+        if probe && idle {
+            let causes = self.ctx.repaint_causes();
+            let cause = causes.first().map(|c| (c.file.rsplit('/').next().unwrap_or("?"), c.line));
+            eprintln!("aurora-layer-idle: {} {cause:?}", if scene.is_some() {"submit"} else {"unchanged"});
+        }
+        let Some(primitives) = scene else {
+            return true;
         };
         self.slot = false;
         self.submitted = true;

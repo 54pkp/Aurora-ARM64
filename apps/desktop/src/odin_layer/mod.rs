@@ -47,7 +47,7 @@ impl Wake {
 
 pub(crate) struct Frame {
     pub ppp: f32,
-    pub primitives: Vec<egui::ClippedPrimitive>,
+    pub primitives: std::sync::Arc<[egui::ClippedPrimitive]>,
     pub textures: egui::TexturesDelta,
     pub probe_label: Option<&'static str>,
 }
