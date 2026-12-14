@@ -18,7 +18,12 @@ case "${1:-}" in
     # Only use with a disposable HOME, private D-Bus and runtime directory.
     [ "${AURORA_ISOLATED_PROBE:-}" = 1 ] || exit 2
     export AURORA_WAYLAND_SESSION=probe
-    set -- --virtual --width 1920 --height 1080 --no-lockscreen --no-global-shortcuts
+    case "${AURORA_PROBE_PORTRAIT:-0}" in
+      0) set -- --virtual --width 1920 --height 1080 ;;
+      1) set -- --virtual --width 1080 --height 1920 ;;
+      *) exit 2 ;;
+    esac
+    set -- "$@" --no-lockscreen --no-global-shortcuts
     ;;
   --drm)
     [ -z "${AURORA_ISOLATED_PROBE:-}" ] || exit 2

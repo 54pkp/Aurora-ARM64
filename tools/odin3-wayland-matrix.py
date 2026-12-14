@@ -172,7 +172,7 @@ def prepare(name, hz=60, rotate=False):
         )
     if name.startswith("sway"):
         Path("/tmp/sway.conf").write_text(
-            f"xwayland disable\nswaybg_command -\ndefault_border none\noutput HEADLESS-1 mode {w}x{h}@{hz}Hz transform {'270' if rotate else 'normal'} scale 1\n"
+            f"xwayland disable\nswaybg_command -\ndefault_border none\noutput HEADLESS-1 mode {w}x{h}@{hz}Hz transform {'90' if rotate else 'normal'} scale 1\n"
         )
         cmd = ["sway", "-c", "/tmp/sway.conf"]
     elif name.startswith("cage"):
@@ -206,6 +206,9 @@ def prepare(name, hz=60, rotate=False):
             # Weston takes protocol degrees, Sway takes clockwise degrees.
             cmd += ["--transform=rotate-90"]
     elif name == "kwin":
+        probe["seed_virtual_kwin"](
+            Path(env["XDG_CONFIG_HOME"]) / "kwinoutputconfig.json", hz, rotate
+        )
         cmd = [
             "kwin_wayland",
             "--virtual",
@@ -446,6 +449,8 @@ def run_micro(name, hz, n, warm, rotate=False):
     proc, env, cap = launch(name, log, hz, rotate)
     if not cap:
         raise SystemExit("No isolated Wayland output: " + name)
+    if name == "kwin":
+        probe["check_virtual_mode"](cap, hz, rotate)
     mode = [s.strip() for s in cap.splitlines() if "width:" in s and "refresh:" in s]
     if not any(
         "width: " + ("1080" if rotate else "1920") + " px" in line
@@ -500,7 +505,9 @@ def run_micro(name, hz, n, warm, rotate=False):
         ) from error
     result["status"] = data.get("error", "ok")
     if args.pre_rotate and (
-        data.get("buffer") != [1080, 1920] or data.get("wl_transform") != 1
+        data.get("buffer") != [1080, 1920]
+        or data.get("wl_transform")
+        != (3 if name == "kwin" or name.startswith("sway") else 1)
     ):
         raise SystemExit("Missing matched portrait buffer transform")
     if "measured" in data:
@@ -528,6 +535,8 @@ def run_micro(name, hz, n, warm, rotate=False):
         result["reported_ns"] = sorted(
             {f["refresh_ns"] for f in rows if f["refresh_ns"] is not None}
         )[:4]
+        if name == "kwin":
+            probe["check_virtual_feedback"](result["reported_ns"], hz)
     print(json.dumps(result, separators=(",", ":")))
     if result["status"] != "ok" or result["unexpected"] or not result["gpu"]:
         raise SystemExit(1)
@@ -671,10 +680,8 @@ if __name__ == "__main__":
         parser.error("Pre-rotation requires --rotate")
     if (args.test == "nested") != (args.name in ("niri", "cosmic")):
         parser.error("Use nested with niri or cosmic only")
-    if args.rotate and not args.name.startswith(("sway", "weston")):
-        parser.error("Virtual rotation implemented only for Sway and Weston")
-    if args.name == "kwin" and args.hz != 60:
-        parser.error("KWin virtual test runs at 60 Hz")
+    if args.rotate and not args.name.startswith(("sway", "weston", "kwin")):
+        parser.error("Virtual rotation requires Sway, Weston or KWin")
     if Path(__file__) != Path("/matrix.py"):
         sys.exit(outer(args))
     probe = runpy.run_path("/probe.py")

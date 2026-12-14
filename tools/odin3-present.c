@@ -54,7 +54,8 @@ static struct wl_surface *surface;
 static struct wl_egl_window *window;
 static EGLDisplay egl;
 static EGLSurface drawable;
-static EGLint interval_min, red, green, blue;
+static EGLint interval_min, red, green, blue, alpha, visual;
+static bool enabled(const char *name);
 static GLint phase;
 static int tick_fd, pending, width, height;
 static bool configured, fullscreen, pending_fullscreen;
@@ -358,13 +359,36 @@ static void setup_egl(void)
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE
     };
-    EGLConfig config;
+    EGLConfig config = NULL;
     EGLint count;
-    if (!eglChooseConfig(egl, attributes, &config, 1, &count) || count != 1 ||
-        !eglGetConfigAttrib(egl, config, EGL_MIN_SWAP_INTERVAL, &interval_min) ||
-        !eglGetConfigAttrib(egl, config, EGL_RED_SIZE, &red) ||
-        !eglGetConfigAttrib(egl, config, EGL_GREEN_SIZE, &green) ||
-        !eglGetConfigAttrib(egl, config, EGL_BLUE_SIZE, &blue))
+    if (!eglChooseConfig(egl, attributes, NULL, 0, &count) || count < 1 || count > 4096)
+        fail("egl_config_count");
+    EGLConfig *modes = calloc((size_t)count, sizeof(*modes));
+    if (!modes || !eglChooseConfig(egl, attributes, modes, count, &count))
+        fail("egl_choose_config");
+    /* EGL component sizes are minima. A request for 8 bits may select 10.
+     * Preserve the original first match for the control. In the 8-bit
+     * trial require exact RGBA8888 with no MSAA and keep the visual ID as
+     * evidence only. EGL does not prove the KMS plane format. */
+    const bool rgba8 = enabled("AURORA_PROBE_RGBA8");
+    for (EGLint i = 0; i < count; i++) {
+        EGLint samples;
+        if (!eglGetConfigAttrib(egl, modes[i], EGL_RED_SIZE, &red) ||
+            !eglGetConfigAttrib(egl, modes[i], EGL_GREEN_SIZE, &green) ||
+            !eglGetConfigAttrib(egl, modes[i], EGL_BLUE_SIZE, &blue) ||
+            !eglGetConfigAttrib(egl, modes[i], EGL_ALPHA_SIZE, &alpha) ||
+            !eglGetConfigAttrib(egl, modes[i], EGL_SAMPLE_BUFFERS, &samples))
+            fail("egl_config_format");
+        if (rgba8 && (red != 8 || green != 8 || blue != 8 || alpha != 8 || samples != 0))
+            continue;
+        config = modes[i];
+        break;
+    }
+    free(modes);
+    if (!config)
+        fail("egl_missing_rgba8888");
+    if (!eglGetConfigAttrib(egl, config, EGL_MIN_SWAP_INTERVAL, &interval_min) ||
+        !eglGetConfigAttrib(egl, config, EGL_NATIVE_VISUAL_ID, &visual))
         fail("egl_config");
     const EGLint attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     EGLContext context = eglCreateContext(egl, config, EGL_NO_CONTEXT, attrs);
@@ -473,10 +497,12 @@ static int report(const struct sample *samples, int hz, int n, int warmup, bool 
     printf("{\"protocol\":\"wp_presentation\",\"scope\":\"%s\","
            "\"size\":[%d,%d],\"fullscreen\":true,\"hz\":%d,\"clock_id\":%d,"
            "\"buffer\":[%d,%d],\"wl_transform\":%d,"
-           "\"rgb_bits\":[%d,%d,%d],\"swap_interval_request\":0,\"swap_interval_min\":%d,"
+           "\"rgb_bits\":[%d,%d,%d],\"alpha_bits\":%d,\"egl_visual\":%d,"
+           "\"swap_interval_request\":0,\"swap_interval_min\":%d,"
            "\"submit_point\":\"before_eglSwapBuffers\",\"warmup\":",
            isolated ? "isolated" : "physical_opt_in", WIDTH, HEIGHT, hz,
-           (int)presentation_clock, buffer_w, buffer_h, buffer_transform, red, green, blue, interval_min);
+           (int)presentation_clock, buffer_w, buffer_h, buffer_transform,
+           red, green, blue, alpha, visual, interval_min);
     totals(samples, warmup, 0);
     printf(",\"measured\":");
     int shown = totals(samples + warmup, n, warmup ? samples[warmup-1].slot + 1 : 0);

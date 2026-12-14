@@ -415,6 +415,58 @@ class Trial(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 self.measure(dict(sample(), **{field: value}))
 
+    def test_virtual_kwin_only_seeds_approved_modes(self):
+        probe = scan["virtual_tools"]()
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "test"
+            with self.assertRaises(ValueError):
+                probe["seed_virtual_kwin"](out, 100)
+            self.assertFalse(out.exists())
+            for hz in (60, 120):
+                for rotate in (False, True):
+                    probe["seed_virtual_kwin"](out, hz, rotate)
+                    panel = json.loads(out.read_bytes())[0]["data"][0]
+                    self.assertEqual(panel["connectorName"], "Virtual-0")
+                    self.assertEqual(
+                        panel["mode"]["basic"]["width"], 1080 if rotate else 1920
+                    )
+                    self.assertEqual(panel["mode"]["basic"]["refreshRate"], hz * 1000)
+                    self.assertEqual(
+                        panel["transform"], "Rotated270" if rotate else "Normal"
+                    )
+                    self.assertEqual(
+                        panel.get("customModes", []),
+                        [panel["mode"]] if hz == 120 else [],
+                    )
+                    with self.assertRaises(FileExistsError):
+                        probe["seed_virtual_kwin"](out, 60)
+                    out.unlink()
+
+    def test_virtual_kwin_rejects_listed_but_inactive_refresh(self):
+        probe = scan["virtual_tools"]()
+        example = """logical_width: 1920, logical_height: 1080
+subpixel_orientation: unknown, output_transform: 270°,
+width: 1080 px, height: 1920 px, refresh: 60.000 Hz,
+    flags: current preferred
+width: 1080 px, height: 1920 px, refresh: 120.000 Hz,
+    flags: none
+"""
+        mode = probe["check_virtual_mode"]
+        self.assertEqual(mode(example, 60)["rotation"], 270)
+        with self.assertRaises(RuntimeError):
+            mode(example, 120)
+        fixed = example.replace("current preferred", "preferred").replace(
+            "none", "current"
+        )
+        self.assertEqual(mode(fixed, 120)["hz"], 120)
+        for bad in ("270°", "logical_width: 1920", "height: 1920", "current"):
+            with self.assertRaises(RuntimeError):
+                mode(fixed.replace(bad, "?"), 120)
+        for bad in ([], [16666666], [8333333, 16666666]):
+            with self.assertRaises(RuntimeError):
+                probe["check_virtual_feedback"](bad, 120)
+        probe["check_virtual_feedback"]([8333333, 8333333], 120)
+
     def test_kwin_seed_is_private_and_one_to_one(self):
         with tempfile.TemporaryDirectory() as d:
             old = Path(d) / "desktop"
@@ -452,6 +504,14 @@ class Trial(unittest.TestCase):
             self.assertEqual(panel["brightness"], 0.25)
             with self.assertRaises(FileExistsError):
                 scan["seed_kwin"](old, new, 120, 0.3)
+            nested = json.loads(snapshot)
+            output = nested[0]["data"][0]
+            output["mode"] = {"basic": output["mode"], "flags": 1}
+            old.write_text(json.dumps(nested))
+            scan["seed_kwin"](old, Path(d) / "nested", 60, 0.75)
+            mode = json.loads((Path(d) / "nested").read_bytes())[0]["data"][0]["mode"]
+            self.assertEqual(mode["basic"]["refreshRate"], 60000)
+            self.assertNotIn("refreshRate", mode)
 
     def test_running_desktop_is_never_a_test_seat(self):
         with mock.patch.dict(os.environ, {}, clear=True):

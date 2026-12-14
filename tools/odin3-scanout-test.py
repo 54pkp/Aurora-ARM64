@@ -175,6 +175,8 @@ def summarize(data, edges, *, collect_keys=False):
             "rgb_bits",
         )
     }
+    result["alpha_bits"] = data.get("alpha_bits")
+    result["egl_visual"] = data.get("egl_visual")
     result["opening_ms"] = round((opened - label) / 1e6, 3)
     result["teardown_ms"] = round((closed - close_sent) / 1e6, 3)
     result["phases"] = {}
@@ -632,7 +634,11 @@ def client(args):
         pad = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
         pad.settimeout(1)
         pad.connect(str(ctrl))
-        env = dict(os.environ, AURORA_PROBE_PRE_ROTATE=str(int(args.pre_rotate)))
+        env = dict(
+            os.environ,
+            AURORA_PROBE_PRE_ROTATE=str(int(args.pre_rotate)),
+            AURORA_PROBE_RGBA8=str(int(args.rgba8)),
+        )
         if args.stress:
             return stress_trial(args, app, pad, log, out, game_log, env)
         game = stack.enter_context(
@@ -705,6 +711,11 @@ def client(args):
         result = summarize(
             json.load(out), [start, opened, close_sent, closed], collect_keys=args.flips
         )
+        if args.rgba8:
+            require(
+                result["rgb_bits"] == [8, 8, 8] and result["alpha_bits"] == 8,
+                "missing exact RGBA8888 probe",
+            )
         # The probe already asks wp_presentation for feedback on the layer.
         # Keep timestamps only, never introduce extra wakeups or scene damage.
         stamps = [
@@ -741,6 +752,7 @@ def sandbox(root, args, display=None):
     cmd = tools["isolation"]()
     for f, dest in [
         (SCRIPT, "/app/test.py"),
+        (SCRIPT.with_name("odin3-wayland-probe.py"), "/app/odin3-wayland-probe.py"),
         (root / "Aurora", "/app/Aurora"),
         (root / "odin3-present", "/app/odin3-present"),
     ]:
@@ -814,6 +826,7 @@ def switches(args):
     return (
         [args.compositor, "--hz", str(args.hz)]
         + (["--pre-rotate"] if args.pre_rotate else [])
+        + (["--rgba8"] if args.rgba8 else [])
         + ["--lab", args.lab]
         + (["--stress"] if args.stress else [])
         + (["--instant"] if args.instant else [])
@@ -845,7 +858,8 @@ def seed_kwin(original, target, hz, brightness):
     data = json.loads(original.read_bytes())
     (outputs,) = [group["data"] for group in data if group["name"] == "outputs"]
     (selected,) = [x for x in outputs if x.get("connectorName") == "DSI-1"]
-    mode = selected["mode"]
+    mode = selected["mode"].get("basic", selected["mode"])
+    require(hz in (60, 120) and "cvt" not in selected["mode"], "unsupported panel mode")
     require(
         [mode["width"], mode["height"]] == [1080, 1920]
         and selected["transform"] in ("Rotated270", "Rotated90"),
@@ -861,6 +875,10 @@ def seed_kwin(original, target, hz, brightness):
         json.dump(data, f)
 
 
+def virtual_tools():
+    return runpy.run_path(str(SCRIPT.with_name("odin3-wayland-probe.py")))
+
+
 def compositor(args, root, env):
     physical = args.panel
     config = Path(env["XDG_CONFIG_HOME"])
@@ -872,12 +890,16 @@ def compositor(args, root, env):
                 args.hz,
                 panel_brightness(),
             )
+        else:
+            virtual_tools()["seed_virtual_kwin"](
+                config / "kwinoutputconfig.json", args.hz
+            )
         return [
             "/usr/bin/kwin_wayland",
             *(
                 ["--drm"]
                 if physical
-                else ["--virtual", "--width", "1920", "--height", "1080"]
+                else ["--virtual", "--width", "1080", "--height", "1920"]
             ),
             "--no-lockscreen",
             "--no-global-shortcuts",
@@ -1250,6 +1272,10 @@ def execute(args):
                         *switches(args),
                     ]
                     env["WAYLAND_DISPLAY"] = display.name
+                    if args.compositor == "kwin":
+                        result["output"] = virtual_tools()["read_virtual_mode"](
+                            display.name, args.hz
+                        )
                     if args.stress:
                         env["AURORA_STRESS_COMPOSITOR"] = str(server.pid)
                 with running(cmd, env=env, stdout=subprocess.PIPE, text=True) as guest:
@@ -1313,6 +1339,8 @@ def execute(args):
     if not args.stress:
         result["scanout"] = evidence(result, parse_flips(raw) if args.flips else None)
         for p in result["report"]["phases"].values():
+            if not args.panel and args.compositor == "kwin":
+                virtual_tools()["check_virtual_feedback"](p["refresh_ns"], args.hz)
             p.pop("_feedback", None)
     print(json.dumps(result), flush=True)
 
@@ -1402,6 +1430,11 @@ def main():
     p.add_argument("--hz", type=int, choices=[60, 120], default=120)
     p.add_argument("--pre-rotate", action="store_true")
     p.add_argument(
+        "--rgba8",
+        action="store_true",
+        help="require RGBA8888 rather than the first EGL config",
+    )
+    p.add_argument(
         "--virtual-hz",
         type=int,
         choices=[50, 58, 60, 63, 90, 100, 120],
@@ -1482,11 +1515,12 @@ def main():
         "page captures require virtual Sway",
     )
     args.stress |= args.pages
+    require(not (args.rgba8 and args.stress), "RGBA trials require timed presentation")
     require(not (args.panel and args.stress), "stress trials must be virtual")
     if args.compositor == "kwin":
         require(
-            args.lab == "stock" and (args.panel or args.client or args.hz == 60),
-            "KWin virtual clock requires 60 Hz",
+            args.lab == "stock",
+            "KWin has no wlroots rotation lab",
         )
     if args.rehearse:
         return subprocess.run(

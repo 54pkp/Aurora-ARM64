@@ -18,6 +18,88 @@ import time
 from pathlib import Path
 
 
+def seed_virtual_kwin(target, hz, rotate=True):
+    """Only for a new disposable Virtual-0, never for a KMS connector."""
+    if hz not in (60, 120):
+        raise ValueError("unsupported virtual KWin clock")
+    w, h = (1080, 1920) if rotate else (1920, 1080)
+    # KWin 6.8 ships a 60 Hz Preferred virtual mode; Generated | Custom
+    # adds a second mode and makes VirtualOutput::applyChanges set its timer.
+    mode = {
+        "basic": {"width": w, "height": h, "refreshRate": hz * 1000},
+        "flags": 10 if hz == 120 else 1,
+    }
+    output = {
+        "connectorName": "Virtual-0",
+        "autoRotation": "Never",
+        "scale": 1,
+        "transform": "Rotated270" if rotate else "Normal",
+        "mode": mode,
+    }
+    if hz != 60:
+        output["customModes"] = [mode]
+    layout = {
+        "enabled": True,
+        "outputIndex": 0,
+        "position": {"x": 0, "y": 0},
+        "priority": 0,
+        "replicationSource": "",
+    }
+    with target.open("x", encoding="utf8") as f:
+        json.dump(
+            [
+                {"name": "outputs", "data": [output]},
+                {"name": "setups", "data": [{"lidClosed": False, "outputs": [layout]}]},
+            ],
+            f,
+        )
+
+
+def check_virtual_mode(output, hz, rotate=True):
+    """A listed 120 Hz mode does not imply the compositor selected it."""
+    w, h = (1080, 1920) if rotate else (1920, 1080)
+    rotation = "270°" if rotate else "normal"
+    modes = re.findall(
+        r"width: (\d+) px, height: (\d+) px, refresh: (\d+\.\d+) Hz,\s+flags: ([^\n]+)",
+        output,
+    )
+    current = [
+        (width, height, rate)
+        for width, height, rate, flags in modes
+        if "current" in flags.replace(",", " ").split()
+    ]
+    if (
+        current != [(str(w), str(h), f"{hz}.000")]
+        or f"output_transform: {rotation}," not in output
+        or "logical_width: 1920, logical_height: 1080" not in output
+    ):
+        raise RuntimeError(f"unexpected virtual KWin mode: {current}")
+    return {"width": w, "height": h, "hz": hz, "rotation": 270 if rotate else 0}
+
+
+def read_virtual_mode(socket, hz, rotate=True):
+    result = subprocess.run(
+        ["/usr/bin/wayland-info"],
+        env=dict(os.environ, WAYLAND_DISPLAY=socket),
+        text=True,
+        capture_output=True,
+        timeout=3,
+        check=True,
+    )
+    return check_virtual_mode(result.stdout, hz, rotate)
+
+
+def check_virtual_feedback(refresh, hz):
+    if set(refresh) != {1_000_000_000 // hz}:
+        raise RuntimeError(f"wrong presentation clock for {hz} Hz")
+
+
+def seed_launcher(hz, rotate):
+    target = Path(os.environ["XDG_CONFIG_HOME"]) / "aurora-odin" / "kwin"
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    seed_virtual_kwin(target / "kwinoutputconfig.json", hz, rotate)
+
+
 def isolation():
     cmd = [
         "/usr/bin/bwrap",
@@ -119,6 +201,7 @@ def sandbox(package, sway=None, renderer="gles2", hz=120):
         "PATH": "/usr/bin:/bin",
         "XDG_SESSION_TYPE": "wayland",
         "AURORA_ISOLATED_PROBE": "1",
+        "AURORA_PROBE_HZ": str(hz),
         "KWIN_RENDER_NODES": str(device),
         "LP_NUM_THREADS": "2",
         "QT_QPA_PLATFORM": "wayland",
@@ -139,7 +222,6 @@ def sandbox(package, sway=None, renderer="gles2", hz=120):
             WLR_HEADLESS_OUTPUTS="1",
             WLR_RENDERER=renderer,
             WLR_RENDER_DRM_DEVICE=str(device),
-            AURORA_PROBE_HZ=str(hz),
             VK_DRIVER_FILES="/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
         )
     for k, v in env.items():
@@ -431,6 +513,8 @@ def inside():
         "gamescope",
     }
     env = dict(os.environ, WAYLAND_DEBUG="client")
+    hz = int(os.environ["AURORA_PROBE_HZ"])
+    seed_launcher(hz, False)
     info = {}
     passed = False
     with tempfile.TemporaryFile() as trace:
@@ -480,6 +564,7 @@ def inside():
                 if mapped_at is None:
                     mapped_at = time.monotonic()
                 if time.monotonic() - mapped_at >= 2:
+                    info["output"] = read_virtual_mode("aurora-odin-0", hz, False)
                     passed = True
                     break
         finally:

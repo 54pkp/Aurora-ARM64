@@ -1,0 +1,61 @@
+name: Odin Jay ARM64
+
+on:
+  push:
+    branches: [codex/linux-arm64]
+    paths:
+      - .github/workflows/odin3-jay.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A private comparison artifact. No service installation and no entry in
+# the Aurora runtime bundle. Keep the upstream code, lock and build recipe.
+jobs:
+  jay:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      JAY_REV: 26cca1079b73e7a626d2428d83624eef6a00bb6d # 1.15.0
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: "debuginfo"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: mahkoh/jay
+          ref: ${{ env.JAY_REV }}
+          persist-credentials: false
+      - name: Build unmodified pinned upstream with locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$JAY_REV"
+          test "$(uname -m)" = aarch64
+          test -f Cargo.lock
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libinput-dev libpango1.0-dev libfontconfig-dev \
+            libudev-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --bin jay
+          mkdir output
+          git archive --format=tar.gz --prefix=jay-1.15.0/ -o output/source.tar.gz HEAD
+          cp LICENSE output/
+          install -m 755 target/release/jay output/jay
+          (
+            cd output
+            readelf -h jay | grep -E 'Machine: +AArch64$'
+            readelf -d jay | grep NEEDED
+            ./jay --help > help.txt
+            printf '%s\n' "$JAY_REV" > REVISION
+            rustc +stable -Vv > compiler.txt
+            sha256sum jay > jay.sha256
+            sha256sum source.tar.gz LICENSE > sources.sha256
+          )
+      - uses: actions/upload-artifact@v7
+        with:
+          name: odin3-jay-arm64
+          path: output
+          if-no-files-found: error
+          retention-days: 3

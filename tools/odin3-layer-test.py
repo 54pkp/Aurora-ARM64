@@ -89,6 +89,7 @@ def outer(args):
     for path, dst in [
         (SCRIPT, "/app/layer.py"),
         (root / "odin3-scanout-test.py", "/app/test.py"),
+        (root / "odin3-wayland-probe.py", "/app/odin3-wayland-probe.py"),
         (root / "Aurora", "/app/Aurora"),
     ]:
         require(path.resolve(strict=True) == path, "unexpected staging path")
@@ -701,6 +702,9 @@ def child(args):
         socket = tools["ready"](
             lambda: tools["verified_socket"](Path("/tmp/run"), server), 6
         )
+        mode = None
+        if args.compositor == "kwin":
+            mode = tools["virtual_tools"]()["read_virtual_mode"](socket.name, args.hz)
         env = dict(
             os.environ,
             WAYLAND_DISPLAY=socket.name,
@@ -760,6 +764,7 @@ def child(args):
             "polls": records,
             "frames_requested": args.frames,
             "elapsed_s": round(elapsed, 3),
+            "output": mode,
             "trace": inspect_trace(raw),
             "status": report_status(),
         }
@@ -816,7 +821,10 @@ def main():
         not args.kwin_fullscreen or (args.drawer and args.compositor == "kwin"),
         "only for a KWin drawer trial",
     )
-    require(args.hz == 60 or args.compositor != "kwin", "KWin virtual mode is 60 Hz")
+    require(
+        args.hz in (60, 120) or args.compositor != "kwin",
+        "KWin virtual mode needs 60 or 120 Hz",
+    )
     require(
         not (args.switch or args.drawer)
         or (

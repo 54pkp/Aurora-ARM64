@@ -310,11 +310,14 @@ def kwin_session(args, probe):
     names = probe["processes"]
     blocked = prohibited - {"kwin_wayland"} | {"sway"}
     info = {"name": "kwin", "game": args.game, "menu": args.menu}
+    probe["seed_launcher"](args.hz, args.rotate)
     ok = False
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as output:
         server = subprocess.Popen(
             [str(root / "start-aurora-wayland"), "--virtual"],
-            env=shell_environment(args),
+            env=dict(
+                shell_environment(args), AURORA_PROBE_PORTRAIT=str(int(args.rotate))
+            ),
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -345,11 +348,19 @@ def kwin_session(args, probe):
             (app,) = apps
             verify_shell_graphics(server.pid, shell_environment(args))
             verify_shell_graphics(app, shell_environment(args))
+            info["output"] = probe["read_virtual_mode"](
+                "aurora-odin-0", args.hz, args.rotate
+            )
             info.update(native=True, dmabuf=True, shell_graphics_isolated=True)
             idle_measure(args, info, app, server.pid)
             if args.game:
                 game = subprocess.Popen(
-                    ["/app/odin3-present", "60", "420" if args.menu else "120", "15"],
+                    [
+                        "/app/odin3-present",
+                        str(args.hz),
+                        str(args.hz * (7 if args.menu else 2)),
+                        str(args.hz // 4),
+                    ],
                     env=dict(os.environ, WAYLAND_DISPLAY="aurora-odin-0"),
                     stdout=output,
                     stderr=subprocess.DEVNULL,
@@ -364,6 +375,11 @@ def kwin_session(args, probe):
                 info["game_presented"] = data.get("measured", {}).get("presented", 0)
                 info["game_status"] = data.get("error", rc)
                 require(rc == 0 and info["game_presented"], "KWin presentation failed")
+                idx = data["columns"].index("refresh_ns")
+                info["refresh_ns"] = sorted(
+                    {row[idx] for row in data["frames"] if row[idx] is not None}
+                )
+                probe["check_virtual_feedback"](info["refresh_ns"], args.hz)
             require(
                 server.poll() is None and names().get(app) == "aurora",
                 "launcher missing",
