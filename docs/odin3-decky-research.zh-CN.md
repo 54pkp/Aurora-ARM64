@@ -125,3 +125,14 @@
 [50e855b](https://github.com/54pkp/Aurora-ARM64/actions/runs/49404180050) 用同一图层再次测试焦点。Sway 四组通过窗口树核对游戏的进程、可见、全屏与焦点，关闭菜单、绘制线程退出后到应用结束间另有 606 至 718 次带缓冲提交。KWin 以[脚本接口](https://develop.kde.org/docs/plasma/kwin/api/)在私有会话中核对活动窗口和进程。普通 1920×1080 窗口前后均有焦点但不带全屏状态，关闭后 705 次提交。额外的 `--kwin-fullscreen` 只对测试进程的活动窗口设置全屏，再次确认菜单前后全屏和焦点，关闭后 687 次提交。每组仅一次。提交数只是画面仍在更新的证据，不用于性能排名或实体直出判断。
 
 第一次抓取虚拟屏时，图层已生成四帧，帧率窗口还没填满。旧版只读一次，导致两个数字暂时缺失。现在[帧率订阅](../apps/desktop/src/bigpicture/quick_access/decky/lsfg/live.rs)只在查看当前游戏状态时开启，通过 Linux inotify 等待已存在的上报目录内对应游戏 ID 的写入或替换。合并频繁变化，最多每秒两次读取。没有写入就不定时读取。未计算时显示等待，四秒过期。进入编辑、改全局范围、切游戏、退出插件或关菜单都撤掉订阅。配置仍由用户手动刷新，读数不覆盖编辑内容。目录不存在或内核资源不足时保留手动读取。测试检查进入前、页内、退出页及关闭后的 inotify 数量，额外的 `--screens` 只允许私有 Sway 虚拟样例。
+
+[8550756 复测](https://github.com/54pkp/Aurora-ARM64/actions/runs/49407224503)中，6 组虚拟 Vulkan 运行加 1 组 Sway GLES 截取演示输出，7 次都先展示等待状态，首次可用的帧率卡片在请求页面后 532 至 545 毫秒呈现。此值包含图层统计预热，不能作为菜单输入延迟。进入前、页内、退回和关菜单后的 inotify 数量每组均为 0、1、0、0，游戏窗口恢复焦点，关闭后到退出还有 534 至 689 次带缓冲的提交。另 5 组固定的四秒过期和取消流程均结束于 36 个文件描述符。未使用用户配置、实际登录、物理显示或游戏存档。
+
+### Turnip 渲染路径
+
+[原生面板](../apps/desktop/src/bigpicture/quick_access/decky/turnip.rs)由 Armada Control 和 LSFG-VK + SGSR 两个入口共用。[Mesa 的说明](https://docs.mesa3d.org/drivers/freedreno.html)说明 Turnip 能在 sysmem 和 GMEM 之间动态选择。面板管理的是已保存的选择，驱动实际采取的路径仍需另行验证。
+
+- [Rust 读取与启动](../crates/client/src/odin_turnip.rs)仅取 TU_DEBUG。按本机 armada_game_tweaks.py 的规则，将 /etc 的全局值浅合并到出厂值，存在 games 键时替换整张逐游戏表。游戏被禁用时继承全局值。独立 ARM64 会话在已识别游戏与快捷方式的子进程中应用，显式启动参数优先。启动器与合成器不注入。其他环境变量、FEX 设定、时钟和 HDR 有各自的适配任务。直接复用 armada-game-launch 还可能触发控制器修复和进程调度，因此此处未调用。
+- 目标为单一运行中的游戏，其次是无游戏运行时的库详情页。多游戏、无标识的快捷方式或没有目标时不编辑。自动选择移除 sysmem 和 gmem，保留其他标志和次序。若全局强制了渲染路径，单独选择自动时保留明确覆盖。与全局标志完全相同时才清除冗余的游戏覆盖。
+- [Loader 写入](../apps/desktop/src/bigpicture/quick_access/decky/loader/turnip.rs)经用户确认后才执行。核对 Armada Control 0.1.0、API 1、安装清单、模块散列、活动后端、目标与磁盘旧值。按 [Loader 3.3.1](https://github.com/SteamDeckHomebrew/decky-loader/blob/v3.3.1/backend/decky_loader/loader.py#L224-L233)的参数约定调用 patch_tweaks。已查本机空列表分支只读。再次确认当前模式和标志未改变后，仅提交 games 下当前 ID 的 env.TU_DEBUG，检查回包和磁盘。插件没有跨 RPC 的条件写接口，两次请求之间依然存在并发修改窗口。无法核实时不自动重发，也不擅自恢复。要回退，重新选择原有路径，在下次启动时生效。
+- 原生 NPU 页仍只能查看状态。Turnip 的虚拟测试只使用模拟配置和独立进程内的测试服务。正式 Loader、真实配置和真实游戏单独验收。

@@ -1,0 +1,349 @@
+//! The single Armada environment setting consumed by Aurora's Turnip controls.
+//! Decode just TU_DEBUG. Never copy arbitrary fields, command lines or paths
+//! out of the system configuration into the launcher environment or logs.
+use serde_json::{Map, Value, json};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Command;
+
+const MAX: u64 = 512 * 1024;
+const FACTORY: &str = "/usr/share/armada/game-tweaks.json";
+const OVERRIDE: &str = "/etc/armada/game-tweaks.json";
+const TU: &str = "TU_DEBUG";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Auto,
+    Sysmem,
+    Gmem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Unavailable,
+    Invalid,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+// Do not derive Debug. Other TU_DEBUG flags are unrelated to our selector.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Settings {
+    id: u32,
+    disabled: bool,
+    inherited: Option<String>,
+    own: Option<String>,
+    mask: bool,
+}
+
+pub struct Change {
+    id: u32,
+    next: Option<String>,
+}
+
+impl Change {
+    /// The only possible path is games/<this numeric id>/env/TU_DEBUG.
+    pub fn patch(&self) -> Value {
+        let path = ["games", &self.id.to_string(), "env", TU];
+        match &self.next {
+            Some(v) => json!({"path":path,"value":v}),
+            None => json!({"path":path,"remove":true}),
+        }
+    }
+    pub fn confirmed(&self, s: &Settings) -> bool {
+        self.id == s.id && !s.disabled && s.own == self.next && !s.mask
+    }
+}
+
+fn flags(value: Option<&str>) -> impl Iterator<Item = &str> {
+    value
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+}
+type Object = Map<String, Value>;
+fn section<'a>(parent: &'a Object, key: &str) -> Result<Option<&'a Object>> {
+    parent.get(key).map(|v| v.as_object().ok_or(Error::Invalid)).transpose()
+}
+fn debug_value(env: Option<&Object>) -> Result<Option<String>> {
+    match env.and_then(|e| e.get(TU)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.contains('\0') && s.len() <= 8192 => Ok(Some(s.clone())),
+        _ => Err(Error::Invalid),
+    }
+}
+
+impl Settings {
+    pub fn from_tweaks(id: u32, tweaks: &Value) -> Result<Self> {
+        if id == 0 {
+            return Err(Error::Invalid);
+        }
+        let raw = tweaks.as_object().ok_or(Error::Invalid)?;
+        let global = section(raw, "global")?.ok_or(Error::Invalid)?;
+        let games = section(raw, "games")?.ok_or(Error::Invalid)?;
+        let empty = Object::new();
+        let item = section(games, &id.to_string())?.unwrap_or(&empty);
+        let disabled = match item.get("enabled") {
+            Some(Value::Bool(v)) => !*v,
+            None => false,
+            _ => return Err(Error::Invalid),
+        };
+        let inherited = debug_value(section(global, "env")?)?;
+        let own_env = section(item, "env")?;
+        let own = debug_value(own_env)?;
+        let mask = own_env.is_some_and(|env| env.get(TU) == Some(&Value::Null));
+        Ok(Self {
+            id,
+            disabled,
+            inherited,
+            own,
+            mask,
+        })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    pub fn disabled(&self) -> bool {
+        self.disabled
+    }
+    pub fn overridden(&self) -> bool {
+        !self.disabled && (self.own.is_some() || self.mask)
+    }
+    fn effective(&self) -> Option<&str> {
+        if self.overridden() {
+            self.own.as_deref()
+        } else {
+            self.inherited.as_deref()
+        }
+    }
+
+    /// Don't guess which flag the driver will choose in a conflicting file.
+    pub fn mode(&self) -> Option<Mode> {
+        let mut mode = Mode::Auto;
+        for f in flags(self.effective()) {
+            match f {
+                "sysmem" if mode != Mode::Gmem => mode = Mode::Sysmem,
+                "gmem" if mode != Mode::Sysmem => mode = Mode::Gmem,
+                "sysmem" | "gmem" => return None,
+                _ => {}
+            }
+        }
+        Some(mode)
+    }
+
+    /// Same merge rule as the handheld panel. An explicit empty string is
+    /// needed when auto must mask a forced *global* sysmem or gmem.
+    pub fn change(&self, mode: Mode) -> Option<Change> {
+        if self.disabled {
+            return None;
+        }
+        let mut value = flags(self.effective())
+            .filter(|f| !matches!(*f, "sysmem" | "gmem"))
+            .collect::<Vec<_>>();
+        let next = match mode {
+            Mode::Auto if value.iter().copied().eq(flags(self.inherited.as_deref())) => None,
+            _ => {
+                match mode {
+                    Mode::Auto => {}
+                    Mode::Sysmem => value.push("sysmem"),
+                    Mode::Gmem => value.push("gmem"),
+                }
+                let next = value.join(",");
+                if next.len() > 8192 {
+                    return None;
+                }
+                Some(next)
+            }
+        };
+        if next == self.own && !self.mask {
+            return None;
+        }
+        Some(Change { id: self.id, next })
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        // Explicit game options (including an intentional removal or empty
+        // value) have already been applied. Do not change them or the shell.
+        if let Some(value) = self.effective()
+            && !cmd.get_envs().any(|(key, _)| key == TU)
+        {
+            cmd.env(TU, value);
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<Option<Value>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::Unavailable),
+    };
+    let meta = file.metadata().map_err(|_| Error::Unavailable)?;
+    if !meta.is_file() || meta.len() > MAX {
+        return Err(Error::Invalid);
+    }
+    let mut buf = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut buf).map_err(|_| Error::Unavailable)?;
+    if buf.len() as u64 > MAX {
+        return Err(Error::Invalid);
+    }
+    serde_json::from_slice(&buf).map(Some).map_err(|_| Error::Invalid)
+}
+
+fn load_at(id: u32, defaults: &Path, overrides: &Path) -> Result<Settings> {
+    let base = read(defaults)?;
+    let custom = read(overrides)?;
+    if base.is_none() && custom.is_none() {
+        return Err(Error::Unavailable);
+    }
+    // Armada overlays global at one level and replaces the *entire* games
+    // map if it is present. The per-game env is merged with global later.
+    let mut root = json!({"global":{},"games":{}});
+    for raw in [base, custom].into_iter().flatten() {
+        let map = raw.as_object().ok_or(Error::Invalid)?;
+        if let Some(global) = section(map, "global")?
+            && let Some(env) = global.get("env")
+        {
+            root["global"]["env"] = env.clone();
+        }
+        if let Some(games) = section(map, "games")? {
+            root["games"] = json!({});
+            let key = id.to_string();
+            if let Some(game) = games.get(&key) {
+                root["games"][key] = game.clone();
+            }
+        }
+    }
+    Settings::from_tweaks(id, &root)
+}
+
+pub fn load(id: u32) -> Result<Settings> {
+    load_at(id, Path::new(FACTORY), Path::new(OVERRIDE))
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn apply(cmd: &mut Command, id: Option<u32>) {
+    if let Some(id) = id.filter(|id| *id != 0)
+        && let Ok(settings) = load(id)
+    {
+        settings.apply(cmd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn sample(global: &str, own: Value) -> Settings {
+        Settings::from_tweaks(
+            999901,
+            &json!({
+                "global":{"env":{"TU_DEBUG":global,"OTHER":"private"}},
+                "games":{"999901":own,"999902":{"env":{"TU_DEBUG":"other"}}}
+            }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mode_changes_only_rewrite_current_render_path_flags() {
+        let s = sample(
+            "perf,nobin",
+            json!({"env":{"TU_DEBUG":"nobin sysmem,perf,gmem","LD_PRELOAD":"private"}}),
+        );
+        assert_eq!(s.mode(), None);
+        assert_eq!(
+            s.change(Mode::Sysmem).unwrap().patch(),
+            json!({"path":["games","999901","env","TU_DEBUG"],"value":"nobin,perf,sysmem"})
+        );
+        assert_eq!(s.change(Mode::Gmem).unwrap().patch()["value"], "nobin,perf,gmem");
+        assert_eq!(s.change(Mode::Auto).unwrap().patch()["value"], "nobin,perf");
+        let same = sample("perf", json!({"env":{"TU_DEBUG":"perf,gmem"}}));
+        assert_eq!(
+            same.change(Mode::Auto).unwrap().patch(),
+            json!({"path":["games","999901","env","TU_DEBUG"],"remove":true})
+        );
+        assert!(same.change(Mode::Gmem).is_none());
+        let change = same.change(Mode::Auto).unwrap();
+        assert!(!change.confirmed(&same));
+        assert!(change.confirmed(&sample("perf", json!({}))));
+        assert!(sample("perf", json!({})).change(Mode::Auto).is_none());
+    }
+
+    #[test]
+    fn explicit_auto_can_override_forced_global_and_disabled_games_never_write() {
+        let s = sample("sysmem", json!({}));
+        assert_eq!(s.mode(), Some(Mode::Sysmem));
+        assert!(!s.overridden());
+        let change = s.change(Mode::Auto).unwrap();
+        assert_eq!(change.patch()["value"], "");
+        let forced_auto = sample("sysmem", json!({"env":{"TU_DEBUG":""}}));
+        assert!(forced_auto.overridden());
+        assert_eq!(forced_auto.mode(), Some(Mode::Auto));
+        assert!(change.confirmed(&forced_auto));
+        assert!(forced_auto.change(Mode::Auto).is_none());
+        let blocked = sample("gmem", json!({"enabled":false,"env":{"TU_DEBUG":"sysmem"}}));
+        assert_eq!(blocked.mode(), Some(Mode::Gmem));
+        assert!(blocked.change(Mode::Auto).is_none());
+        assert!(!blocked.overridden());
+        let unset = sample("gmem", json!({"env":{"TU_DEBUG":null}}));
+        assert_eq!(unset.effective(), None);
+        assert_eq!(unset.change(Mode::Auto).unwrap().patch()["value"], "");
+    }
+
+    #[test]
+    fn game_environment_obeys_explicit_options_and_excludes_every_other_key() {
+        let s = sample("noprefetch,gmem", json!({"env":{"SHELL":"no"}}));
+        let mut cmd = Command::new("private-test");
+        s.apply(&mut cmd);
+        let mut actual = cmd.get_envs();
+        assert_eq!(actual.next(), Some((TU.as_ref(), Some("noprefetch,gmem".as_ref()))));
+        assert_eq!(actual.next(), None);
+        for val in [Some(""), None, Some("sysmem")] {
+            if let Some(v) = val {
+                cmd.env(TU, v);
+            } else {
+                cmd.env_remove(TU);
+            }
+            s.apply(&mut cmd);
+            assert_eq!(cmd.get_envs().next().unwrap().1, val.map(AsRef::as_ref));
+        }
+    }
+
+    #[test]
+    fn merge_matches_system_across_missing_override_and_replaced_game_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-turnip-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let base = dir.join("defaults.json");
+        let custom = dir.join("user.json");
+        assert!(matches!(load_at(7, &base, &custom), Err(Error::Unavailable)));
+        fs::write(
+            &base,
+            br#"{"global":{"env":{"TU_DEBUG":"sysmem"}},"games":{"7":{"env":{"TU_DEBUG":"gmem"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_at(7, &base, &custom).unwrap().mode(), Some(Mode::Gmem));
+        fs::write(&custom, br#"{"global":{"hdr":"auto"},"games":{"8":{}}}"#).unwrap();
+        assert_eq!(load_at(7, &base, &custom).unwrap().mode(), Some(Mode::Sysmem));
+        fs::write(&custom, br#"{"global":{"env":{"OTHER":true}},"games":{}}"#).unwrap();
+        assert_eq!(load_at(7, &base, &custom).unwrap().effective(), None);
+        fs::write(&custom, br#"{"games":{"7":{"env":{"TU_DEBUG":12}}}}"#).unwrap();
+        assert!(matches!(load_at(7, &base, &custom), Err(Error::Invalid)));
+        fs::remove_file(&custom).unwrap();
+        std::os::unix::fs::symlink(&base, &custom).unwrap();
+        assert!(matches!(load_at(7, &base, &custom), Err(Error::Unavailable)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

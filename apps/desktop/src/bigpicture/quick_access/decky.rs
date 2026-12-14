@@ -5,6 +5,7 @@ mod inventory;
 mod loader;
 mod lsfg;
 mod npu;
+mod turnip;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
 use egui::{Align2, Id, vec2};
@@ -26,6 +27,7 @@ pub(super) struct Panel {
     detail: Option<(usize, SectionState)>,
     npu: npu::Panel,
     lsfg: lsfg::Panel,
+    turnip: Option<turnip::Panel>,
 }
 
 struct Snapshot {
@@ -35,6 +37,7 @@ struct Snapshot {
 
 pub(super) enum Navigation {
     Open(usize),
+    Turnip,
     Focus(&'static str),
     Back,
 }
@@ -110,6 +113,7 @@ impl Drop for Panel {
 
 impl Panel {
     pub(super) fn cancel(&mut self) {
+        self.turnip = None;
         self.npu.cancel_read();
         self.lsfg.leave();
         if let Some((_, handle)) = self.pending.take() {
@@ -150,7 +154,10 @@ impl Panel {
         self.pending = None;
     }
 
-    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>, target: crate::bigpicture::Playback, step: super::Step) -> Option<Navigation> {
+    pub(super) fn show(
+        &mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>, target: crate::bigpicture::Playback,
+        detail_game: Option<u32>, step: super::Step,
+    ) -> Option<Navigation> {
         self.collect();
         if self.snapshot.is_none() && self.pending.is_none() && rows.active {
             self.start(f, rows.ui.ctx().clone());
@@ -160,6 +167,9 @@ impl Panel {
             let Some(plugin) = snapshot.local.plugins.get(*index) else {
                 return Some(Navigation::Back);
             };
+            if let Some(page) = self.turnip.as_mut() {
+                return page.show(rows, f, turnip::Target::resolve(target, detail_game), &snapshot.local.plugins);
+            }
             if Route::of(&plugin.name) == Route::Npu {
                 return self.npu.show(rows, f, plugin);
             }
@@ -230,11 +240,18 @@ impl Panel {
     #[cfg(target_arch = "aarch64")]
     pub(super) fn sample_label(&self) -> Option<&'static str> {
         self.detail.as_ref()?;
+        if let Some(page) = self.turnip.as_ref() {
+            return page.label();
+        }
         self.lsfg.sample_label()
     }
 
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
+            Navigation::Turnip => {
+                self.turnip = Some(turnip::Panel::default());
+                self.navigate(Navigation::Focus(turnip::BACK), section);
+            }
             Navigation::Open(i) => {
                 self.detail = Some((i, std::mem::take(section)));
                 section.focus.current = Some(qa_id("decky-back"));
@@ -250,6 +267,15 @@ impl Panel {
     }
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
+        if let Some(page) = self.turnip.as_mut() {
+            if let Some(key) = page.back() {
+                self.navigate(Navigation::Focus(key), section);
+            } else {
+                self.turnip = None;
+                self.navigate(Navigation::Focus(turnip::BUTTON), section);
+            }
+            return true;
+        }
         if let Some(key) = self.lsfg.back() {
             self.navigate(Navigation::Focus(key), section);
             return true;
@@ -331,7 +357,13 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
     if let Err(reason) = runtime {
         rows.note(error_text(reason));
     }
-    rows.note(t!("This panel shows plugin information only. Settings are not yet available in Aurora."));
+    if Route::of(&plugin.name) == Route::ArmadaControl {
+        if turnip::open(rows) {
+            return Some(Navigation::Turnip);
+        }
+    } else {
+        rows.note(t!("This panel shows plugin information only. Settings are not yet available in Aurora."));
+    }
     None
 }
 

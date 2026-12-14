@@ -461,6 +461,10 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         (b"back", "stale"),
                         (b"edit", "edit"),
                         (b"back", "stale"),
+                        (b"turnip", "turnip"),
+                        (b"sysmem", "turnip-review"),
+                        (b"back", "turnip"),
+                        (b"back", "stale"),
                         (b"back", "decky"),
                         (b"back", "closed"),
                     ]

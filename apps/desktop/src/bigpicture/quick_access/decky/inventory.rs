@@ -65,6 +65,41 @@ fn metadata(path: &Path) -> Option<Vec<u8>> {
     (data.len() as u64 <= MAX_METADATA).then_some(data)
 }
 
+// Armada Control's patch_tweaks([]) path is read-only in this exact trio.
+// Validate it without importing any plugin code. A package update reverts
+// to the saved-value display until its contract has been verified.
+pub(super) fn armada_backend_verified() -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return false;
+    };
+    let plugin = dirs.home_dir().join("homebrew/plugins/armada-control");
+    [
+        (
+            plugin.join("main.py"),
+            "b63c44f0763bc3100ae8329b3adbc9cf6bed1eddb3d7dc5b1641472f2876492b",
+        ),
+        (
+            plugin.join("py_modules/armada_control/tweaks.py"),
+            "de64e856f2baa4ec6eeda72ce7bdd1cd7b726a14afc602424ea34f1276c2e1e6",
+        ),
+        (
+            std::path::PathBuf::from("/usr/lib/armada/armada_game_tweaks.py"),
+            "a240cb199147c2caa887723fb26b90f35391af38263a088f9715a6361c38bd67",
+        ),
+        (
+            plugin.join("plugin.json"),
+            "82e80f56c9342efcce441e43537f05040b29b51b1dc5adbc86e416d3d56e25c5",
+        ),
+        (
+            plugin.join("package.json"),
+            "d6e69dfbc616c1fd4c73af11fec23471ccaf30cbeb6b494c343df72be7a84724",
+        ),
+    ]
+    .into_iter()
+    .all(|(p, sha)| metadata(&p).is_some_and(|b| format!("{:x}", Sha256::digest(b)) == sha))
+}
+
 pub(super) fn valid_label(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 192 && !value.chars().any(char::is_control)
 }

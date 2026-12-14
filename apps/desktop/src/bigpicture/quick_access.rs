@@ -168,6 +168,8 @@ impl QuickAccess {
             (Some("stale"),"edit") => ("sgsr-edit",None),
             (Some("edit"),"adjust") => ("scale_mode",Some(Dir::Right)),
             (Some("modified"),"review") => ("lsfg-review",None),
+            (Some("stale"),"turnip") => ("turnip-page",None),
+            (Some("turnip"),"sysmem") => ("turnip-sysmem",None),
             _ => return false,
         };
         let focus = &mut self.sections[self.section.index()].focus;
@@ -360,7 +362,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         Section::Friends => friend_rows(&mut rows, bp, f),
         #[cfg(target_os = "linux")]
         Section::Decky => {
-            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, step);
+            let detail = match bp.page() {
+                Page::Game(id) | Page::GameManage(id) => Some(id),
+                _ => None,
+            };
+            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, step);
             false
         }
     };

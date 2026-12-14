@@ -64,10 +64,12 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
         .spawn(move || {
             let mut buf = [0; 16];
             while let Ok(len) = socket.recv(&mut buf) {
-                let key = if fixture && matches!(&buf[..len], b"edit" | b"adjust" | b"review") {
+                let key = if fixture && matches!(&buf[..len], b"edit" | b"adjust" | b"review" | b"turnip" | b"sysmem") {
                     ProbeEvent::Preview(match &buf[..len] {
                         b"edit" => "edit",
                         b"adjust" => "adjust",
+                        b"turnip" => "turnip",
+                        b"sysmem" => "sysmem",
                         _ => "review",
                     })
                 } else if fixture && &buf[..len] == b"lsfg" {

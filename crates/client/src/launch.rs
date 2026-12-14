@@ -726,6 +726,7 @@ fn odin_scope(mut cmd: Command, app_id: Option<AppId>) -> Command {
     cmd.env_remove("AURORA_ODIN_SESSION");
     if active {
         odin_scope_graphics(&mut cmd, std::env::var_os("AURORA_ODIN_GAME_LSFG").as_deref());
+        crate::odin_turnip::apply(&mut cmd, app_id);
     }
     if !active || !Path::new("/usr/bin/systemd-run").is_file() {
         return cmd;

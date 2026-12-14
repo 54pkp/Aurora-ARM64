@@ -1,5 +1,8 @@
 //! Decky Loader 3.3.x transport. The Loader allows only one frontend.
-//! Read-only. Never compete with Steam or reconnect in the background.
+//! Never compete with Steam or reconnect in the background. NPU is
+//! read-only. A Turnip write requires an explicit per-game confirmation.
+
+pub(super) mod turnip;
 
 use super::{inventory::valid_label, npu};
 use futures_util::{SinkExt, StreamExt};
@@ -117,16 +120,20 @@ fn acknowledge(id: u64) -> Value {
 
 // Only native operations represented by these variants can cross the wire.
 // No caller supplies arbitrary plugin names, method names, routes or parameters.
-enum Request {
+enum Request<'a> {
     Inventory,
     ReadNpu,
+    ReadTurnip,
+    SetTurnip(&'a client::odin_turnip::Change),
 }
 
-impl Request {
+impl Request<'_> {
     fn message(&self, id: u64) -> Value {
         let args = match self {
             Self::Inventory => return inventory_call(id),
             Self::ReadNpu => json!([npu::NAME, "get_npu_status"]),
+            Self::ReadTurnip => json!([turnip::NAME, "patch_tweaks", []]),
+            Self::SetTurnip(change) => json!([turnip::NAME, "patch_tweaks", [change.patch()]]),
         };
         json!({"type": 0, "id": id, "route": "loader/call_plugin_method", "args": args})
     }
@@ -177,7 +184,7 @@ async fn connect() -> Result<Socket, Failure> {
 }
 
 // Keep this helper private. Only the typed requests above can be sent.
-async fn exchange(ws: &mut Socket, request: Request) -> Result<Value, Failure> {
+async fn exchange(ws: &mut Socket, request: Request<'_>) -> Result<Value, Failure> {
     // No FULL_SYNC: it can discard another frontend's pending operations.
     let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
     ws.send(Message::Text(request.message(id).to_string().into())).await.map_err(|_| Failure::Interrupted)?;
@@ -266,23 +273,27 @@ mod tests {
     }
 
     #[test]
-    fn only_inventory_and_zero_argument_status_reads_are_supported() {
-        // Exhaustive match: adding a new request must update this read-only contract.
-        fn expected(request: Request) -> Value {
-            match request {
-                Request::Inventory => json!({"id":5,"type":0,"route":"loader/get_plugins","args":[]}),
-                Request::ReadNpu => json!({
-                    "id":5,"type":0,"route":"loader/call_plugin_method","args":["Odin3 NPU Power","get_npu_status"]
-                }),
-            }
+    fn inventory_npu_status_and_armada_turnip_have_fixed_rpc_shapes() {
+        fn expected(request: Request<'_>) -> Value {
+            let args = match request {
+                Request::Inventory => return json!({"id":5,"type":0,"route":"loader/get_plugins","args":[]}),
+                Request::ReadNpu => json!(["Odin3 NPU Power","get_npu_status"]),
+                Request::ReadTurnip => json!(["Armada Control","patch_tweaks",[]]),
+                Request::SetTurnip(_) => json!(["Armada Control","patch_tweaks",[
+                    {"path":["games","73","env","TU_DEBUG"],"value":"sysmem"}
+                ]]),
+            };
+            json!({"id":5,"type":0,"route":"loader/call_plugin_method","args":args})
         }
-        for request in [Request::Inventory, Request::ReadNpu] {
+        let prefs = client::odin_turnip::Settings::from_tweaks(73, &json!({"global":{},"games":{}})).unwrap();
+        let change = prefs.change(client::odin_turnip::Mode::Sysmem).unwrap();
+        for request in [Request::Inventory, Request::ReadNpu, Request::ReadTurnip, Request::SetTurnip(&change)] {
             assert_eq!(request.message(5), expected(request));
         }
     }
 
     #[test]
-    fn request_is_read_only_and_correlated() {
+    fn inventory_request_is_read_only_and_correlated() {
         assert_eq!(inventory_call(7), json!({"id":7,"type":0,"route":"loader/get_plugins","args":[]}));
         assert_eq!(reply(r#"{"type":5,"event":"loader/import_plugin"}"#, 7), None);
         assert_eq!(reply(r#"{"id":1,"type":1,"result":[]}"#, 7), None);

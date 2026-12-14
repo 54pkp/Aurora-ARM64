@@ -120,6 +120,8 @@ python3 tools/odin3-scanout-test.py "$testdir" --rehearse kwin --hz 60
 2. 按内屏控制器、序号和单调时间戳精确配对。拒绝缺项、序号为零、重复的序号或时间、试验期间更换控制器或主平面。要求同阶段至少两个缓冲编号。DRM 属性查询可能提前看到已排队的下一个缓冲，因此只读快照与相邻的上一次或下一次反馈对照，限制在 1.5 个刷新周期以内，并逐一核对编号和旋转。这个容差不用于反馈和完成事件之间的配对。
 3. `flip_trace.state=aligned` 仅说明两种记录与只读快照一致。多主平面、叠加平面、无零拷贝位、合成器报告矛盾等仍按原条件判定。当显式要求对齐时，缺少证据会使结论从 `primary-consistent` 降为无法确认。没有匹配时不据此断言必然发生拷贝。Windows 合成数据只验证判断逻辑，尚未采集候选会话的实体翻页。
 
+[c0f77e9 实验库](https://github.com/54pkp/Aurora-ARM64/actions/runs/49408600209) 和 [同版 Aurora](https://github.com/54pkp/Aurora-ARM64/actions/runs/49408600273) 完成 16 组虚拟输出回归，覆盖 GLES 和 Vulkan、60 和 120 Hz、开关试验旋转和两种输入方向。60 Hz 提交 2400 帧，全部呈现。120 Hz 提交 4800 帧，呈现 4793 帧，丢弃 7 帧。均未超时、漏掉提交时隙或报告硬件完成。60 Hz 组在菜单稳定显示时各出现一次约 32 毫秒间隔，120 Hz 合计 7 次超过 1.5 帧周期。全屏与关闭后这两段均无此类长间隔。此处没有真实的 KMS 回调或逐帧日志，无法从虚拟反馈推断实际面板。
+
 ## 复测入口
 
 [隔离脚本](../tools/odin3-wayland-matrix.py)使用[共用的 Bubblewrap 隔离检查](../tools/odin3-wayland-probe.py)。工作目录仅放已校验的测试文件。将 Aurora-Linux-aarch64、Sway-Odin3-aarch64、可选 Odin3-Sway-Rotation-Lab 按归档目录解开，将 [odin3-present](../tools/odin3-present.c) 可执行文件放在同一级。可选的 Fedora 44 已验签 RPM 解至 fedora/usr。客户端只使用演示数据。每行是单独一次测试。

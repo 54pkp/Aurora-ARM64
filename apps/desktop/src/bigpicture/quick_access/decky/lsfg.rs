@@ -229,6 +229,10 @@ impl Panel {
         } else {
             self.feed = None;
         }
+        if super::turnip::open(rows) {
+            self.feed = None;
+            return Some(Navigation::Turnip);
+        }
         match &self.result {
             Some(Err(issue)) => rows.note(message(*issue)),
             Some(Ok(data)) => {
