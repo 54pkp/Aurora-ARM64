@@ -83,6 +83,7 @@ class Trial(unittest.TestCase):
             "--lsfg",
             "--screens",
             "--control",
+            "--color",
             "--virtual-hz=60",
         ):
             with (

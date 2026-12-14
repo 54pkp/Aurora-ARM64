@@ -436,7 +436,7 @@ def stress_trial(args, app, pad, log, out, game_log, env):
             at = ready(matched, 5.5 if not key else 1.5)
         except RuntimeError as error:
             trace = os.pread(log.fileno(), 2**18, cursor)
-            labels = re.findall(rb"aurora-layer-probe: ([a-z]+)", trace)
+            labels = re.findall(rb"aurora-layer-probe: ([a-z-]+)", trace)
             raise RuntimeError(
                 f"no {label} after {key!r}, observed {labels[-5:]}"
             ) from error
@@ -492,6 +492,15 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 ],
             ]
             check = None
+            if args.color:
+                routes = [
+                    [
+                        (b"quick", "system"),
+                        (b"next", "performance"),
+                        (b"panel", "capabilities"),
+                        (b"back", "closed"),
+                    ]
+                ]
             if args.lsfg:
                 check = lsfg_fixture()
                 routes = [
@@ -604,6 +613,7 @@ def client(args):
                     AURORA_MENU_PROBE="1",
                     AURORA_WAYLAND_SESSION="probe",
                     AURORA_LSFG_FIXTURE=str(int(args.lsfg)),
+                    AURORA_COLOR_FIXTURE=str(int(args.color)),
                 ),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -736,6 +746,15 @@ def sandbox(root, args, display=None):
     ]:
         require(f.resolve(strict=True) == f, "invalid test artifact")
         cmd += ["--ro-bind", str(f), dest]
+    if args.color:
+        fixture = root / "color.json"
+        require(
+            fixture.is_file()
+            and not fixture.is_symlink()
+            and fixture.stat().st_size <= 256 * 1024,
+            "expected recorded color inventory",
+        )
+        cmd += ["--ro-bind", str(fixture), "/app/color.json"]
     env = {
         "HOME": "/tmp/home",
         "XDG_RUNTIME_DIR": str(RUNTIME),
@@ -801,6 +820,7 @@ def switches(args):
         + (["--pages"] if args.pages else [])
         + (["--screens"] if args.screens else [])
         + (["--lsfg"] if args.lsfg else [])
+        + (["--color"] if args.color else [])
         + (["--flips"] if args.flips else [])
         + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
         + (["--control"] if args.control else [])
@@ -1418,6 +1438,11 @@ def main():
         help="verify the native plugin panel with virtual data",
     )
     p.add_argument(
+        "--color",
+        action="store_true",
+        help="replay a recorded panel report in virtual Performance",
+    )
+    p.add_argument(
         "--flips",
         action="store_true",
         help="match DRM completions, only for the private Sway panel lab",
@@ -1439,6 +1464,11 @@ def main():
         ),
         "flip correlation needs an isolated Sway panel lab",
     )
+    if args.color:
+        require(
+            not (args.panel or args.lsfg or args.flips), "color replay is virtual only"
+        )
+        args.pages = True
     if args.control or args.virtual_hz:
         require(
             not (args.panel or args.stress or args.lsfg or args.pages or args.flips)

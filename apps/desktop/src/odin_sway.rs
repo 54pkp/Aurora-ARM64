@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
+pub(crate) mod color;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
 
@@ -32,6 +33,7 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
                 .build()?
                 .block_on(supervise(settings))
         })()),
+        "--odin-color-check" if args.len() == 1 => Some(color::replay()),
         HELPER => Some(notify()),
         _ => None,
     }

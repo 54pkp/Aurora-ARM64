@@ -36,6 +36,7 @@ impl GameMenu {
 enum ProbeEvent {
     Key(Press),
     LsfgFixture,
+    PanelInfo,
     Preview(&'static str),
 }
 
@@ -57,6 +58,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
         return None;
     }
     let fixture = env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home");
+    let panel = env::var("AURORA_COLOR_FIXTURE").as_deref() == Ok("1")
+        && !Path::new("/dev/dri/card1").exists() && Path::new("/app/color.json").is_file();
     let socket = UnixDatagram::bind("/tmp/run/aurora-menu-probe").ok()?;
     let (send, recv) = mpsc::sync_channel(8);
     let main = odin_layer::Wake::new(ctx);
@@ -73,6 +76,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
                         b"sysmem" => "sysmem",
                         _ => "review",
                     })
+                } else if panel && &buf[..len] == b"panel" {
+                    ProbeEvent::PanelInfo
                 } else if fixture && &buf[..len] == b"lsfg" {
                     ProbeEvent::LsfgFixture
                 } else {
@@ -316,6 +321,7 @@ impl Drawer {
         } else if let Some(drawer) = &bp.quick_access {
             Some(match drawer.section {
                 quick_access::Section::System => "system",
+                quick_access::Section::Performance if probe => drawer.color_label(),
                 quick_access::Section::Performance => "performance",
                 quick_access::Section::Notifications => "notifications",
                 quick_access::Section::Friends => "friends",
@@ -457,6 +463,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         && drawer.lsfg_fixture
                         && drawer.keys.is_empty()
                         && drawer.sheet.quick_access.as_mut().is_some_and(|q| q.preview_action(action))
+                    {
+                        drawer.dirty = true;
+                    }
+                }
+                ProbeEvent::PanelInfo => {
+                    if let Some(drawer) = &mut state.drawer
+                        && drawer.last_label == Some("performance")
+                        && !drawer.closing && drawer.keys.is_empty()
+                        && drawer.sheet.quick_access.as_mut().is_some_and(quick_access::QuickAccess::preview_panel)
                     {
                         drawer.dirty = true;
                     }

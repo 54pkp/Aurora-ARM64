@@ -135,3 +135,20 @@ python3 tools/odin3-wayland-matrix.py "$testdir" niri nested
 python3 tools/odin3-wayland-matrix.py "$testdir" sway present --rotate --hz 120 --lab disabled
 python3 tools/odin3-wayland-matrix.py "$testdir" sway present --rotate --hz 120 --lab enabled
 ```
+
+## 内屏色彩能力与原生直出
+
+在同一台 Odin 3 上验证了 [Armada 设备配置](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/system_files/usr/lib/armada/devices/ayn-odin-3.conf)和 [ICNA3520 内屏描述](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/system_files/usr/share/gamescope/scripts/10-armada/ayn.icna3520.oled.lua)所需的 DRM 能力。设备配置与屏幕描述是上游参考值。P3 原色、D65 白点、Gamma 2.2 和 650 尼特来自配置文件，不能当作亮度或色准实测结果。
+
+| 层次 | 只读结果 | 边界 |
+| --- | --- | --- |
+| 内屏连接器 | DSI-1，连接器 36，CRTC 257，没有标准 HDR_OUTPUT_METADATA 属性 | 暂不能由标准连接器属性确定原生 HDR |
+| CRTC | DEGAMMA_LUT_SIZE 为 256，同时提供 CTM 和 DPU_3D_LUT | 对整个输出的调色会影响菜单 |
+| 主平面 | 47、68、89 均报告 AR24、XR24、AR30、XR30 和 270° 旋转 | 需要用实际缓冲区和 modifier 一起做原子测试 |
+| 逐平面能力 | 3 个主平面、5 个叠加平面、2 个光标平面均有 257 点线性一维表和边长 17 的四面体插值三维表 | 光标不计入菜单和游戏候选。多个平面可能共享硬件资源，未验证能同时工作 |
+
+2026-12-15 使用 7.2.6 内核与 libdrm 2.4.134 三次读取元数据，三个结果的 SHA-256 均为 `6134b06eb6e6e7947e99d1111202ed1ed2f89f98256e619812fea000ca4b4acd`。工具只在新建的只读文件描述符上协商原子与[平面色彩接口](https://docs.kernel.org/gpu/drm-kms.html#plane-color-pipeline)。它遍历管线枚举和不可变 NEXT 链，限制节点数并检测环路。不会读取像素、查找表内容或设置当前管线。默认快照仍独立，测试后复核 68 和 89 均保持 AR24、270°。
+
+在专用会话里打开快捷菜单 → 性能 → 检测内屏硬件，只有按下按钮才执行。也可使用包内 `libexec/odin3-planes --color-caps`，把输出送入 `aurora --odin-color-check` 离线解析。解析失败、缺少管线或驱动不支持时不声称可用。虚拟演示只从临时只读样本回放。关闭面板可停止尚在进行的查询，无需恢复显示设置。
+
+[Armada 的逐平面实现](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/packages/gamescope/patches/0021-drm-per-plane-color-management-through-msm-plane-color-pipelines.patch)使用一维表再接三维表。wlroots 0.20.2 的 [原子输出实现](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/backend/drm/atomic.c)没有这套绑定。仍需核实游戏单独调色、菜单不受影响、原生 HDR 不重复转换、外屏和预旋转、无法分配硬件资源时的合成以及退出后释放。此处保持现有自动 HDR 和整机设置不变。

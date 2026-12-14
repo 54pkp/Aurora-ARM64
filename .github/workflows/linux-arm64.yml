@@ -34,7 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
-            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
             libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
             dbus-x11 xauth x11-utils xvfb libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 fonts-noto-cjk weston
           rustup toolchain install stable --profile minimal
@@ -60,6 +60,9 @@ jobs:
           cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
           mkdir -p "dist/$name/libexec"
           mv "dist/$name/aurora-html-helper" "dist/$name/libexec/"
+          cc -std=c11 -Wall -Wextra -Werror -O2 tools/odin3-planes.c -o "dist/$name/libexec/odin3-planes" $(pkg-config --cflags --libs libdrm)
+          readelf -h "dist/$name/libexec/odin3-planes" | grep -E 'Machine: +AArch64$'
+          if "dist/$name/libexec/odin3-planes" --invalid; then exit 1; fi
           install -m 644 packaging/odin3/libexec/odin3-fex-wayland.json packaging/odin3/libexec/odin3-shell-graphics "dist/$name/libexec/"
           sh -n "dist/$name/libexec/odin3-shell-graphics"
           install -m 755 packaging/odin3/start-aurora-wayland packaging/odin3/start-aurora-sway packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"

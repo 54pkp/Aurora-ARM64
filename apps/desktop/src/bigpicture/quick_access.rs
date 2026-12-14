@@ -17,6 +17,8 @@ use std::cmp::Reverse;
 use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod color;
 #[cfg(target_os = "linux")]
 mod decky;
 
@@ -117,6 +119,8 @@ pub struct QuickAccess {
     sections: [SectionState; SECTIONS.len()],
     #[cfg(target_os = "linux")]
     decky: decky::Panel,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    color: color::Panel,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -135,6 +139,8 @@ impl QuickAccess {
             sections: Default::default(),
             #[cfg(target_os = "linux")]
             decky: decky::Panel::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            color: color::Panel::default(),
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -152,6 +158,23 @@ impl QuickAccess {
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn preview_panel(&mut self) -> bool {
+        if self.section != Section::Performance || self.closing.is_some() || self.pending.press || self.pending.dir.is_some() {
+            return false;
+        }
+        let focus = &mut self.sections[self.section.index()].focus;
+        focus.current = Some(qa_id("plane-check"));
+        focus.by_pointer = false;
+        self.pending.press = true;
+        true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn color_label(&self) -> &'static str {
+        self.color.label()
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -370,6 +393,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             false
         }
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !close && drawer.section == Section::Performance && decky::dedicated_session() {
+        drawer.color.show(&mut rows, f);
+    }
     let height = rows.y - top + 16.0 * s;
     section.focus.end(&[], Id::NULL);
     if let Some((rect, Place::Page)) = section.focus.focused() {

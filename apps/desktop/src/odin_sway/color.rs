@@ -1,0 +1,264 @@
+//! Read-only inventory. Advertised colorops are a prerequisite, never
+//! evidence that the driver can allocate them with a given framebuffer.
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::{self, Read};
+use std::process::Stdio;
+use std::time::Duration;
+
+const MAX_BYTES: usize = 256 * 1024;
+const IMMUTABLE: u32 = 4;
+const BLOB: u32 = 16;
+const ENUM: u32 = 8;
+const BITMASK: u32 = 32;
+const RANGE: u32 = 2;
+const AR24: u32 = u32::from_le_bytes(*b"AR24");
+const XR24: u32 = u32::from_le_bytes(*b"XR24");
+
+#[derive(Deserialize)]
+struct Prop {
+    name: String,
+    flags: u32,
+    constant: Option<u64>,
+    #[serde(default)]
+    options: Vec<(u64, String)>,
+    bounds: Option<[u64; 2]>,
+}
+
+fn prop<'a>(props: &'a [Prop], name: &str) -> Option<&'a Prop> {
+    let mut matches = props.iter().filter(|p| p.name == name);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+fn constant(props: &[Prop], name: &str) -> Option<u64> {
+    prop(props, name).filter(|p| p.flags & IMMUTABLE != 0)?.constant
+}
+
+#[derive(Deserialize)]
+struct Op {
+    id: u32,
+    next: u32,
+    props: Vec<Prop>,
+}
+impl Op {
+    fn compatible(&self, kind: u64, size: u64, interpolation: &str) -> bool {
+        self.id > 0
+            && constant(&self.props, "TYPE") == Some(kind)
+            && constant(&self.props, "SIZE") == Some(size)
+            && prop(&self.props, "NEXT").is_some_and(|p| p.flags & IMMUTABLE != 0)
+            && prop(&self.props, "DATA").is_some_and(|p| p.flags & (IMMUTABLE | BLOB) == BLOB)
+            && prop(&self.props, "BYPASS").is_some_and(|p| p.flags & (IMMUTABLE | RANGE) == RANGE && p.bounds == Some([0, 1]))
+            && prop(&self.props, interpolation)
+                .is_some_and(|p| p.flags & ENUM != 0 && p.options.len() == 1 && p.options[0].0 == 0)
+    }
+}
+
+#[derive(Deserialize)]
+struct Plane {
+    id: u32,
+    formats: Vec<u32>,
+    props: Vec<Prop>,
+    pipelines: Vec<Vec<Op>>,
+}
+impl Plane {
+    fn pair(&self) -> bool {
+        let Some(heads) = prop(&self.props, "COLOR_PIPELINE").filter(|p| p.flags & (ENUM | IMMUTABLE) == ENUM) else {
+            return false;
+        };
+        heads.options.iter().any(|(v, _)| *v == 0)
+            && self.pipelines.iter().any(|path| {
+                let [a, b] = path.as_slice() else { return false };
+                a.id != b.id
+                    && a.next == b.id
+                    && b.next == 0
+                    && heads.options.iter().any(|(v, _)| *v == u64::from(a.id))
+                    && a.compatible(1, 257, "LUT1D_INTERPOLATION")
+                    && b.compatible(4, 17, "LUT3D_INTERPOLATION")
+            })
+    }
+}
+
+#[derive(Deserialize)]
+struct Inventory {
+    panel_crtc: u32,
+    connector: u32,
+    complete: bool,
+    plane_color_api: bool,
+    connector_props: Vec<Prop>,
+    crtc_props: Vec<Prop>,
+    planes: Vec<Plane>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Report {
+    pub primary: usize,
+    pub overlay: usize,
+    pub rotated_argb: usize,
+    pub rotated_xrgb: usize,
+    pub plane_color_api: bool,
+    pub hdr_metadata_property: bool,
+    pub crtc_lut: bool,
+}
+
+fn inspect(data: &[u8]) -> Option<Report> {
+    if data.len() > MAX_BYTES {
+        return None;
+    }
+    let i: Inventory = serde_json::from_slice(data).ok()?;
+    if !i.complete || i.panel_crtc == 0 || i.connector == 0 || i.planes.is_empty() {
+        return None;
+    }
+    let mut summary = Report {
+        primary: 0,
+        overlay: 0,
+        rotated_argb: 0,
+        rotated_xrgb: 0,
+        plane_color_api: i.plane_color_api,
+        hdr_metadata_property: prop(&i.connector_props, "HDR_OUTPUT_METADATA").is_some(),
+        crtc_lut: prop(&i.crtc_props, "DPU_3D_LUT").is_some(),
+    };
+    let mut seen = HashSet::new();
+    for plane in i.planes {
+        if plane.id == 0 || !seen.insert(plane.id) {
+            return None;
+        }
+        let kind = constant(&plane.props, "type")?;
+        if !i.plane_color_api || !plane.pair() {
+            continue;
+        }
+        match kind {
+            1 => {
+                summary.primary += 1;
+                if prop(&plane.props, "rotation")
+                    .is_some_and(|p| p.flags & (BITMASK | IMMUTABLE) == BITMASK && p.options.iter().any(|(v, _)| *v == 3))
+                {
+                    summary.rotated_argb += usize::from(plane.formats.contains(&AR24));
+                    summary.rotated_xrgb += usize::from(plane.formats.contains(&XR24));
+                }
+            }
+            0 => summary.overlay += 1,
+            _ => {}
+        }
+    }
+    Some(summary)
+}
+
+// No Wayland connection or account access is needed to replay a report.
+pub(crate) fn sample() -> Option<Report> {
+    let file = std::fs::File::open("/app/color.json").ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+    inspect(&bytes)
+}
+
+pub(super) fn replay() -> super::Result<()> {
+    let mut bytes = Vec::new();
+    io::stdin().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    let report = inspect(&bytes).ok_or("incomplete panel inventory")?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+pub(crate) async fn read() -> Option<Report> {
+    let exe = std::env::current_exe().ok()?;
+    let helper = exe.parent()?.join("libexec/odin3-planes");
+    if !helper.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut cmd = tokio::process::Command::new(helper);
+    cmd.arg("--color-caps")
+        .kill_on_drop(true)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    inspect(&output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn operation(id: u32, next: u32, kind: u32, edge: usize, interpolation: &str) -> Value {
+        json!({"id":id, "next":next, "props":[
+          {"name":"TYPE","flags":12,"constant":kind},
+          {"name":"SIZE","flags":6,"constant":edge},
+          {"name":"BYPASS","flags":2,"bounds":[0,1]},
+          {"name":"DATA","flags":16},
+          {"name":"NEXT","flags":68},
+          {"name":interpolation,"flags":8,"options":[[0,"default"]]}
+        ]})
+    }
+    fn plane(id: u32, kind: u32) -> Value {
+        json!({"id":id,"formats":[AR24],"props":[
+            {"name":"type","flags":12,"constant":kind},
+            {"name":"rotation","flags":32,"options":[[3,"rotate-270"]]},
+            {"name":"COLOR_PIPELINE","flags":8,"options":[[0,"Bypass"],[id+1,"chain"]]}
+        ],"pipelines":[[
+            operation(id+1,id+2,1,257,"LUT1D_INTERPOLATION"),
+            operation(id+2,0,4,17,"LUT3D_INTERPOLATION")
+        ]]})
+    }
+    fn data() -> Value {
+        json!({"complete":true, "panel_crtc":1, "connector":2, "plane_color_api":true,
+            "crtc_props":[{"name":"DPU_3D_LUT","flags":16}], "connector_props":[],
+            "planes":[plane(10,1),plane(20,0),plane(30,2)]})
+    }
+    fn report(value: &Value) -> Option<Report> {
+        inspect(&serde_json::to_vec(value).unwrap())
+    }
+    #[test]
+    fn requires_per_plane_support_with_distinct_roles() {
+        let mut fixture = data();
+        let r = report(&fixture).unwrap();
+        assert_eq!((r.primary, r.overlay, r.rotated_argb, r.rotated_xrgb), (1, 1, 1, 0));
+        assert!(!r.hdr_metadata_property && r.crtc_lut);
+        fixture["plane_color_api"] = json!(false);
+        let r = report(&fixture).unwrap();
+        assert_eq!((r.primary, r.overlay), (0, 0));
+        fixture["plane_color_api"] = json!(true);
+        fixture["planes"][0]["props"][1]["options"] = json!([[0, "rotate-0"]]);
+        let r = report(&fixture).unwrap();
+        assert_eq!((r.primary, r.rotated_argb), (1, 0));
+    }
+    #[test]
+    fn reject_incomplete_unlinked_or_incompatible_tables() {
+        for (key, value) in [
+            ("/props/2/options/1/0", json!(88)),
+            ("/pipelines/0/0/next", json!(99)),
+            ("/pipelines/0/1/next", json!(11)),
+            ("/pipelines/0/0/props/1/constant", json!(256)),
+            ("/pipelines/0/1/props/1/constant", json!(9)),
+            ("/pipelines/0/1/props/0/constant", json!(1)),
+            ("/pipelines/0/1/props/3/flags", json!(20)),
+            ("/pipelines/0/1/props/4/flags", json!(64)),
+            ("/pipelines/0/1/props/2/bounds", json!([0, 0])),
+            ("/pipelines/0/1/props/5/options", json!([[1, "other"]])),
+        ] {
+            let mut fixture = data();
+            *fixture["planes"][0].pointer_mut(key).unwrap() = value;
+            let r = report(&fixture).unwrap();
+            assert_eq!((r.primary, r.overlay), (0, 1), "{key}");
+        }
+    }
+    #[test]
+    fn cannot_report_partial_or_duplicate_inventory() {
+        let mut fixture = data();
+        fixture["planes"][2]["id"] = json!(20);
+        assert!(report(&fixture).is_none());
+        let mut fixture = data();
+        fixture["complete"] = json!(false);
+        assert!(report(&fixture).is_none());
+        let mut payload = serde_json::to_vec(&data()).unwrap();
+        payload.resize(MAX_BYTES + 1, b' ');
+        assert!(inspect(&payload).is_none());
+        assert!(inspect(b"").is_none());
+    }
+}

@@ -58,7 +58,7 @@ static bool read_plane(int fd, uint32_t id, struct plane *out)
  * monitor. Identify DSI-1 through its current connector properties. Never use
  * drmModeGetConnector (which can reprobe connectors) or guess by plane id.
  */
-static uint32_t panel_crtc(int fd)
+static uint32_t panel_crtc(int fd, uint32_t *connector)
 {
     drmModeResPtr resources = drmModeGetResources(fd);
     uint32_t result = 0;
@@ -74,6 +74,8 @@ static uint32_t panel_crtc(int fd)
         drmModeFreeConnector(c);
         if (!internal)
             continue;
+        if (connector)
+            *connector = id;
         drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(
             fd, id, DRM_MODE_OBJECT_CONNECTOR);
         if (!props)
@@ -161,8 +163,187 @@ static bool snapshot(int fd, uint32_t id, uint32_t internal)
     return true;
 }
 
-int main(void)
+/* Some build hosts ship libdrm headers older than the plane colour API.
+ * These are the stable Linux UAPI ids. Only negotiate on the private
+ * read-only descriptor. Never attach a blob or select a pipeline. */
+#ifndef DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE
+#define DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE 7
+#endif
+#ifndef DRM_MODE_OBJECT_COLOROP
+#define DRM_MODE_OBJECT_COLOROP 0xfafafafa
+#endif
+
+static void name_json(const char *s)
 {
+    putchar('"');
+    for (size_t i = 0; i < DRM_PROP_NAME_LEN && s[i]; ++i) {
+        unsigned char c = s[i];
+        if (c < 32 || c > 126 || c == '\\' || c == '"')
+            printf("\\u%04x", (unsigned)c);
+        else
+            putchar(c);
+    }
+    putchar('"');
+}
+
+/* A colour pipeline is an enum on a plane. Each nonzero enum value is
+ * the id of a chain of colour operations. NEXT is immutable. No EDID,
+ * LUT data, actual colour settings or framebuffer ids are emitted here. */
+struct links {
+    uint32_t heads[32], length, next;
+    bool got_next;
+};
+
+static bool describe(int fd, uint32_t id, uint32_t kind, struct links *links)
+{
+    drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, id, kind);
+    if (!props) {
+        fputs("null", stdout);
+        return false;
+    }
+    bool ok = true;
+    putchar('[');
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        drmModePropertyPtr p = drmModeGetProperty(fd, props->props[i]);
+        if (i)
+            putchar(',');
+        if (!p) {
+            fputs("null", stdout);
+            ok = false;
+            continue;
+        }
+        fputs("{\"name\":", stdout);
+        name_json(p->name);
+        printf(",\"flags\":%u", p->flags);
+        bool pipeline = kind == DRM_MODE_OBJECT_PLANE && !strcmp(p->name, "COLOR_PIPELINE");
+        bool op = kind == DRM_MODE_OBJECT_COLOROP;
+        if (p->flags & DRM_MODE_PROP_IMMUTABLE) {
+            uint64_t v = props->prop_values[i];
+            if (op && !strcmp(p->name, "NEXT") && v <= UINT32_MAX) {
+                links->next = (uint32_t)v;
+                links->got_next = true;
+            }
+            if ((op && (!strcmp(p->name, "TYPE") || !strcmp(p->name, "SIZE"))) ||
+                    (kind == DRM_MODE_OBJECT_PLANE && !strcmp(p->name, "type")) ||
+                    (kind == DRM_MODE_OBJECT_CRTC && strstr(p->name, "LUT_SIZE")))
+                printf(",\"constant\":%" PRIu64, v);
+        }
+        if ((p->flags & DRM_MODE_PROP_RANGE) && p->count_values == 2)
+            printf(",\"bounds\":[%" PRIu64 ",%" PRIu64 "]", p->values[0], p->values[1]);
+        if ((p->flags & DRM_MODE_PROP_ENUM) || (p->flags & DRM_MODE_PROP_BITMASK)) {
+            fputs(",\"options\":[", stdout);
+            for (int j = 0; j < p->count_enums; ++j) {
+                uint64_t v = p->enums[j].value;
+                if (j)
+                    putchar(',');
+                printf("[%" PRIu64 ",", v);
+                name_json(p->enums[j].name);
+                putchar(']');
+                if (pipeline && v) {
+                    if (v > UINT32_MAX || links->length == sizeof(links->heads) / sizeof(links->heads[0]))
+                        ok = false;
+                    else
+                        links->heads[links->length++] = (uint32_t)v;
+                }
+            }
+            putchar(']');
+        }
+        putchar('}');
+        drmModeFreeProperty(p);
+    }
+    putchar(']');
+    drmModeFreeObjectProperties(props);
+    return ok;
+}
+
+static bool pipeline_json(int fd, uint32_t id)
+{
+    uint32_t seen[64], count = 0;
+    bool ok = true;
+    putchar('[');
+    while (id && ok) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (seen[i] == id)
+                ok = false;
+        if (!ok || count == sizeof(seen) / sizeof(seen[0])) {
+            ok = false;
+            break;
+        }
+        if (count)
+            putchar(',');
+        seen[count++] = id;
+        struct links op = {0};
+        printf("{\"id\":%u,\"props\":", id);
+        ok = describe(fd, id, DRM_MODE_OBJECT_COLOROP, &op) && op.got_next;
+        printf(",\"next\":%u}", op.next);
+        id = op.next;
+    }
+    putchar(']');
+    return ok;
+}
+
+static bool color_caps(int fd, drmModePlaneResPtr list, uint32_t internal, uint32_t connector)
+{
+    if (!internal || !connector)
+        return false;
+    drmModeResPtr res = drmModeGetResources(fd);
+    if (!res)
+        return false;
+    uint32_t mask = 0;
+    for (int i = 0; i < res->count_crtcs && i < 32; ++i)
+        if (res->crtcs[i] == internal)
+            mask = UINT32_C(1) << i;
+    drmModeFreeResources(res);
+    if (!mask)
+        return false;
+    bool api = !drmSetClientCap(fd, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1);
+    printf("{\"panel_crtc\":%u,\"connector\":%u,\"plane_color_api\":%s,\"connector_props\":",
+           internal, connector, api ? "true" : "false");
+    bool ok = describe(fd, connector, DRM_MODE_OBJECT_CONNECTOR, NULL);
+    fputs(",\"crtc_props\":", stdout);
+    ok &= describe(fd, internal, DRM_MODE_OBJECT_CRTC, NULL);
+    fputs(",\"planes\":[", stdout);
+    bool first = true;
+    for (uint32_t i = 0; i < list->count_planes; ++i) {
+        drmModePlanePtr plane = drmModeGetPlane(fd, list->planes[i]);
+        if (!plane) {
+            ok = false;
+            continue;
+        }
+        if (!(plane->possible_crtcs & mask)) {
+            drmModeFreePlane(plane);
+            continue;
+        }
+        if (!first)
+            putchar(',');
+        first = false;
+        struct links pipelines = {0};
+        printf("{\"id\":%u,\"formats\":[", plane->plane_id);
+        for (uint32_t j = 0; j < plane->count_formats; ++j)
+            printf("%s%u", j ? "," : "", plane->formats[j]);
+        fputs("],\"props\":", stdout);
+        ok &= describe(fd, plane->plane_id, DRM_MODE_OBJECT_PLANE, &pipelines);
+        drmModeFreePlane(plane);
+        fputs(",\"pipelines\":[", stdout);
+        for (uint32_t j = 0; j < pipelines.length; ++j) {
+            if (j)
+                putchar(',');
+            ok &= pipeline_json(fd, pipelines.heads[j]);
+        }
+        fputs("]}", stdout);
+    }
+    ok &= !first && panel_crtc(fd, NULL) == internal;
+    printf("],\"complete\":%s}\n", ok ? "true" : "false");
+    return ok;
+}
+
+int main(int argc, char **argv)
+{
+    bool caps = argc == 2 && !strcmp(argv[1], "--color-caps");
+    if (argc != 1 && !caps) {
+        fputs("usage: odin3-planes [--color-caps]\n", stderr);
+        return 2;
+    }
     if (geteuid() == 0 || access("/sys/class/drm/card1-DSI-1/status", R_OK)) {
         fputs("Requires an unprivileged user and the Odin panel connector.\n", stderr);
         return 2;
@@ -182,11 +363,18 @@ int main(void)
         close(fd);
         return 1;
     }
-    uint32_t internal = panel_crtc(fd);
+    uint32_t connector = 0;
+    uint32_t internal = panel_crtc(fd, &connector);
+    if (caps) {
+        bool ok = color_caps(fd, list, internal, connector);
+        drmModeFreePlaneResources(list);
+        close(fd);
+        return ok ? 0 : 1;
+    }
     bool ok = true;
     for (uint32_t i = 0; i < list->count_planes; i++)
         ok &= snapshot(fd, list->planes[i], internal);
-    if (panel_crtc(fd) != internal)
+    if (panel_crtc(fd, NULL) != internal)
         ok = false;
     drmModeFreePlaneResources(list);
     close(fd);

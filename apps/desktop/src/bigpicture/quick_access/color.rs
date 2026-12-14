@@ -1,0 +1,95 @@
+//! Manual capability check only. Never sample the game, change its LUTs
+//! or start a recurring monitoring job from the Performance page.
+use super::{DrawerRows, Frame, qa_id};
+use crate::odin_sway::color::{self, Report};
+use i18n::t;
+use tokio::{sync::oneshot, task::JoinHandle};
+use ui::icons;
+
+#[derive(Default)]
+pub(super) struct Panel {
+    pending: Option<(oneshot::Receiver<Option<Report>>, JoinHandle<()>)>,
+    result: Option<Option<Report>>,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if let Some((_, task)) = self.pending.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Panel {
+    pub(super) fn label(&self) -> &'static str {
+        match self.result {
+            Some(Some(_)) => "capabilities",
+            Some(None) => "unavailable",
+            None => "performance",
+        }
+    }
+    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
+        rows.separator();
+        rows.caption(t!("Direct scanout and color"));
+        if let Some((rx, _)) = self.pending.as_mut() {
+            match rx.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    rows.note(t!("Reading display capabilities…"));
+                }
+                result => {
+                    self.result = Some(result.unwrap_or_default());
+                    self.pending = None;
+                }
+            }
+        }
+        if let Some(result) = &self.result {
+            if frame.app.demo {
+                rows.note(t!("Recorded sample · No access to the physical display."));
+            }
+            match result {
+                Some(r) if r.plane_color_api => {
+                    rows.note(&t!(
+                        "Color LUTs · {primary} primary · {overlay} overlay",
+                        primary = r.primary,
+                        overlay = r.overlay
+                    ));
+                    rows.note(&t!(
+                        "270° rotation · AR24 × {argb} · XR24 × {xrgb}",
+                        argb = r.rotated_argb,
+                        xrgb = r.rotated_xrgb
+                    ));
+                    rows.note(t!(
+                        "Hardware capabilities only. Direct scanout and Auto HDR need separate verification."
+                    ));
+                }
+                Some(_) => rows.note(t!("Per-plane color controls are unavailable.")),
+                None => rows.note(t!("Could not read the internal panel. No display settings were changed.")),
+            }
+        }
+        if rows.button(
+            qa_id("plane-check"),
+            icons::MONITOR,
+            t!("Check the internal panel"),
+            t!("Read only"),
+            false,
+        ) && self.pending.is_none()
+        {
+            let (tx, rx) = oneshot::channel();
+            let ctx = rows.ui.ctx().clone();
+            let demo = frame.app.demo;
+            let task = frame.app._rt.spawn(async move {
+                let report = if demo {
+                    tokio::task::spawn_blocking(color::sample).await.unwrap_or_default()
+                } else {
+                    color::read().await
+                };
+                if tx.send(report).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+            self.pending = Some((rx, task));
+            self.result = None;
+            rows.ui.ctx().request_repaint();
+        }
+    }
+}
