@@ -49,6 +49,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 winresource = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 tokio = { workspace = true, features = ["io-util", "net", "process", "signal"] }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true

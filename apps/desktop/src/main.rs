@@ -18,6 +18,8 @@ mod offline_ui;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_controller;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_layer;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_session;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_sway;

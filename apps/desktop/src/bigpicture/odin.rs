@@ -1,0 +1,302 @@
+//! Drive game-mode drawers from App::logic, independently of the launcher's
+//! background UI. The Wayland/EGL worker owns neither Steam state nor inputs
+//! outside the short-lived layer. An SDL background event alone never grants
+//! us ownership of the buttons that still belong to the game.
+use super::{BigPicture, Device, Frame, Press, SteamApp, input, menu, quick_access};
+use crate::odin_layer::{self, Host, Message};
+use egui::{Context, Pos2, Rect, Vec2, ViewportId};
+use extensions::Action;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct GameMenu {
+    test: Option<mpsc::Receiver<Press>>,
+    drawer: Option<Drawer>,
+}
+
+impl GameMenu {
+    pub(super) fn new(ctx: &Context) -> Self {
+        Self {
+            test: probe_keys(ctx),
+            ..Default::default()
+        }
+    }
+}
+
+// A small, one-way test port inside the disposable demo namespace only.
+// No arbitrary keys, confirm, text, account access, network, or system bus.
+fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
+    use std::{env, os::unix::net::UnixDatagram, path::Path};
+    if !["AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"]
+        .iter()
+        .all(|k| env::var(k).as_deref() == Ok("1"))
+        || env::var("XDG_RUNTIME_DIR").as_deref() != Ok("/tmp/run")
+        || !["--demo", "--no-local", "--no-auto-login", "--separate"]
+            .iter()
+            .all(|k| env::args().any(|v| v == *k))
+        || Path::new("/dev/input").exists()
+        || Path::new("/run/dbus/system_bus_socket").exists()
+    {
+        return None;
+    }
+    let socket = UnixDatagram::bind("/tmp/run/aurora-menu-probe").ok()?;
+    let (send, recv) = mpsc::sync_channel(8);
+    let main = ctx.clone();
+    std::thread::Builder::new()
+        .name("menu-test".into())
+        .spawn(move || {
+            let mut buf = [0; 16];
+            while let Ok(len) = socket.recv(&mut buf) {
+                let key = match &buf[..len] {
+                    b"guide" => Press::Guide,
+                    b"quick" => Press::QuickAccess,
+                    b"back" => Press::B,
+                    b"next" => Press::Rb,
+                    b"prev" => Press::Lb,
+                    _ => continue,
+                };
+                if send.send(key).is_err() {
+                    break;
+                }
+                main.request_repaint_of(ViewportId::ROOT);
+            }
+        })
+        .ok()?;
+    Some(recv)
+}
+
+struct Drawer {
+    host: Host,
+    ctx: Context,
+    size: Option<[u32; 2]>,
+    slot: bool,
+    dirty: bool,
+    next: Arc<Mutex<Option<Instant>>>,
+    events: Vec<egui::Event>,
+    keys: Vec<Press>,
+    menu: Option<menu::Menu>,
+    quick: Option<quick_access::QuickAccess>,
+    started: Instant,
+    last_label: Option<&'static str>,
+}
+
+impl Drawer {
+    fn open(main: &Context, app: &SteamApp, press: Press) -> std::io::Result<Self> {
+        let host = Host::open(main.clone())?;
+        let ctx = Context::default();
+        let t = &app.prefs.theme;
+        egui_extras::install_image_loaders(&ctx);
+        ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
+        crate::image_cache::ImageCache::install(&ctx, app._rt.handle().clone());
+        t.apply(&ctx);
+        let next: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let (wake, target) = (Arc::clone(&next), main.clone());
+        ctx.set_request_repaint_callback(move |request| {
+            let Some(at) = Instant::now().checked_add(request.delay) else {
+                return;
+            };
+            if let Ok(mut pending) = wake.lock()
+                && pending.is_none_or(|old| at < old)
+            {
+                *pending = Some(at);
+                drop(pending);
+                target.request_repaint_after_for(request.delay, ViewportId::ROOT);
+            }
+        });
+        Ok(Self {
+            host,
+            ctx,
+            size: None,
+            slot: false,
+            dirty: true,
+            next,
+            events: vec![],
+            keys: vec![press],
+            menu: None,
+            quick: None,
+            started: Instant::now(),
+            last_label: None,
+        })
+    }
+
+    fn receive(&mut self) -> bool {
+        loop {
+            match self.host.events.try_recv() {
+                Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Ok(Message::Configure(size)) => {
+                    self.size = Some(size);
+                    self.dirty = true;
+                }
+                Ok(Message::Ready) => self.slot = true,
+                Ok(Message::Input(e)) => {
+                    self.events.push(e);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn draw(&mut self, main: &Context, bp: &mut BigPicture, app: &mut SteamApp, actions: &mut Vec<Action>, probe: bool) -> bool {
+        if !self.receive() {
+            return false;
+        }
+        let Some([w, h]) = self.size else { return true };
+        if !self.slot {
+            return true;
+        }
+        if let Ok(mut next) = self.next.lock() {
+            if next.is_some_and(|deadline| deadline <= Instant::now()) {
+                self.dirty = true;
+            }
+            if !self.dirty {
+                if let Some(at) = *next {
+                    main.request_repaint_after_for(at.saturating_duration_since(Instant::now()), ViewportId::ROOT);
+                }
+                return true;
+            }
+            *next = None;
+        }
+        self.dirty = false;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+        let now = self.started.elapsed().as_secs_f64();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            focused: true,
+            events: std::mem::take(&mut self.events),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        let vp = raw.viewports.entry(ViewportId::ROOT).or_default();
+        vp.native_pixels_per_point = Some(1.0);
+        vp.monitor_size = Some(screen.size());
+        vp.focused = Some(true);
+        // Keep the root's drawer state intact, including pending transitions.
+        std::mem::swap(&mut self.menu, &mut bp.menu);
+        std::mem::swap(&mut self.quick, &mut bp.quick_access);
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            let mut presses: Vec<_> = input::keyboard(ui.ctx(), false).into_iter().map(|p| (p, true)).collect();
+            presses.extend(self.keys.drain(..).map(|p| (p, false)));
+            if let Some((_, from_keyboard)) = presses.last() {
+                bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
+            }
+            for (press, keyboard) in presses {
+                match press {
+                    Press::Guide | Press::Start if bp.menu.is_none() => bp.open_menu(now),
+                    Press::QuickAccess if bp.quick_access.is_none() => {
+                        bp.open_quick_access(ui.ctx(), quick_access::Section::System, now)
+                    }
+                    _ if bp.menu.is_some() => {
+                        // Guide toggles this in-game layer. Never exit Big
+                        // Picture or switch sessions from a repeated Guide.
+                        let key = if press == Press::Guide { Press::B } else { press };
+                        if let Some(m) = &mut bp.menu {
+                            m.input(&[(key, keyboard)], now);
+                        }
+                    }
+                    _ => {
+                        if let Some(qa) = &mut bp.quick_access {
+                            qa.input(&[(press, keyboard)], now);
+                        }
+                    }
+                }
+            }
+            bp.sys_status = bp.system.snapshot(bp.quick_access.is_some(), Some(ui.ctx()));
+            let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
+            let t = app.prefs.theme.clone();
+            let mut frame = Frame {
+                app,
+                actions,
+                t,
+                s,
+                view: screen,
+                pad: 40.0 * s,
+                now,
+                x: false,
+                y: false,
+                lt: false,
+                rt: false,
+                stick_scroll: 0.0,
+            };
+            if bp.menu.is_some() {
+                menu::show(bp, ui, &mut frame, screen);
+            }
+            if bp.quick_access.is_some() {
+                quick_access::show(bp, ui, &mut frame, screen);
+            }
+        });
+        std::mem::swap(&mut self.menu, &mut bp.menu);
+        std::mem::swap(&mut self.quick, &mut bp.quick_access);
+        let label = if self.menu.is_some() {
+            Some("guide")
+        } else {
+            self.quick.as_ref().map(|drawer| match drawer.section {
+                quick_access::Section::System => "system",
+                quick_access::Section::Performance => "performance",
+                quick_access::Section::Notifications => "notifications",
+                quick_access::Section::Friends => "friends",
+                quick_access::Section::Decky => "decky",
+            })
+        };
+        if probe && self.last_label != label {
+            eprintln!("aurora-layer-probe: {}", label.unwrap_or("closed"));
+        }
+        self.last_label = label;
+        if label.is_none() {
+            return false;
+        }
+        if let Some(vp) = out.viewport_output.get(&ViewportId::ROOT)
+            && vp.repaint_delay < Duration::from_secs(3600)
+            && let Some(at) = Instant::now().checked_add(vp.repaint_delay)
+            && let Ok(mut pending) = self.next.lock()
+            && pending.is_none_or(|v| at < v)
+        {
+            *pending = Some(at);
+            main.request_repaint_after_for(vp.repaint_delay, ViewportId::ROOT);
+        }
+        let ppp = out.pixels_per_point;
+        let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        self.slot = false;
+        self.host.submit(odin_layer::Frame {
+            primitives,
+            ppp,
+            textures: out.textures_delta,
+        })
+    }
+}
+
+pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
+    let state = &mut app.bigpicture.odin;
+    let probe = state.test.is_some() && app.demo;
+    if !probe && state.drawer.is_none() {
+        return;
+    }
+    let mut bp = std::mem::take(&mut app.bigpicture);
+    let mut layer = std::mem::take(&mut bp.odin);
+    let mut actions = vec![];
+    if probe && let Some(keys) = &layer.test {
+        for key in keys.try_iter() {
+            if let Some(drawer) = &mut layer.drawer {
+                drawer.keys.push(key);
+                drawer.dirty = true;
+            } else if matches!(key, Press::Guide | Press::QuickAccess) {
+                match Drawer::open(main, app, key) {
+                    Ok(drawer) => layer.drawer = Some(drawer),
+                    Err(e) => eprintln!("aurora-layer: failed to start: {e}"),
+                }
+            }
+        }
+    }
+    if let Some(drawer) = &mut layer.drawer
+        && !drawer.draw(main, &mut bp, app, &mut actions, probe)
+    {
+        layer.drawer = None;
+    }
+    bp.odin = layer;
+    app.bigpicture = bp;
+    if !actions.is_empty() {
+        app.apply_actions(main, actions);
+    }
+}

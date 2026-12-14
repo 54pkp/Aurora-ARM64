@@ -126,7 +126,7 @@ jobs:
         run: |
           cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_prefers_ launch_host_policy_ proton_architecture_ odin_scope_
           cargo test --release --locked -p steamclient --lib -- input::tests::action_set_
-          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut links::arm_desktop::tests odin_controller:: odin_sway::
+          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut links::arm_desktop::tests odin_controller:: odin_sway:: odin_layer::
       - uses: actions/upload-artifact@v7
         with:
           name: Aurora-Linux-aarch64

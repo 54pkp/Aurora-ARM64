@@ -12,6 +12,8 @@ mod input;
 pub mod login;
 mod manage;
 mod menu;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod odin;
 mod osk;
 mod paint;
 mod pinyin;
@@ -200,6 +202,8 @@ pub struct BigPicture {
     page_since: f64,
     slide: f32,
     menu: Option<menu::Menu>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    odin: odin::GameMenu,
     quick_access: Option<quick_access::QuickAccess>,
     pub(crate) system: system::SystemMonitor,
     pub(crate) sys_status: system::SystemStatus,
@@ -285,6 +289,8 @@ impl BigPicture {
         let (deck_preview, windowed) = mode.unwrap_or_default();
         let mut bp = Self {
             active: mode.is_some(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            odin: odin::GameMenu::new(ctx),
             deck_preview,
             windowed,
             fullscreen_asked: f64::NEG_INFINITY,

@@ -44,6 +44,29 @@ python3 tools/odin3-wayland-probe.py /path/to/unpacked/Aurora-Linux-aarch64
 
 [同机对照工具](../tools/odin3-wayland-matrix.py)分别验证每个合成器的功能和呈现反馈，记录方式和启动参数见[对照说明](odin3-compositors.zh-CN.md)。测试不使用系统默认会话，不启动游戏，不需要改动手柄配置。请勿直接在真实用户环境手动设置隔离标志来运行虚拟入口。
 
+## Sway 独立入口和前台窗口
+
+[会话管理进程](../apps/desktop/src/odin_sway.rs)使用私有配置启动与系统分开的 Sway 1.12。启动时从合成器取得 Wayland 和 IPC 地址，并核对两个 Unix 套接字的对端 PID、UID。Aurora 单独继承筛选出的显示地址。实验开关和实验库目录仅传给 Sway。无图形环境、专用登录会话、已确认的回退入口均就绪后才可以进行实体屏幕测试。隔离模式拒绝 KMS 节点、实体输入和系统总线，正常入口拒绝已有的图形会话。
+
+打包时将原版 Sway 目录内容置于 Aurora 安装目录的 `libexec/sway/`，可选实验包放在 `libexec/sway-rotation/`。两份均保留许可证。默认使用原版、GLES2、120 Hz、1 倍缩放。Sway 的 90° 和 270° 分别做单独试验，应用层旋转、KMS 的 rotation 掩码与实际手持方向必须分别核实。
+
+| 2026-12-15 实验 | 结论 |
+| --- | --- |
+| [c1d9f2d](https://github.com/54pkp/Aurora-ARM64/actions/runs/49371346591) 的演示应用和虚拟屏幕 | SHA-256 `bf619fa7307abdb29674d7a448fbe3bbcf8958c7ae17152fa70078f888b9c9f4`。157 个测试通过，1 个忽略。掌机上 6 组分别覆盖 Sway 原版、私有库关闭和开启旋转试验，GLES2 和 Vulkan，60 和 120 Hz。各次均有 1920×1080 DMA-BUF、原生全屏及焦点。分别向管理进程、客户端和合成器发送 SIGTERM，各 2 组，均清理完毕。管理进程每次 1.1 秒空闲观察中 CPU tick 增量均为 0，不代表整个会话的开销 |
+| c1d9f2d 再开全屏测试客户端 | 两种渲染器都复现游戏失去全屏。测试客户端已经收到 1920×1080，随后捕捉到启动器额外的 set_fullscreen 请求。旧逻辑在失去全屏后会间隔 500 毫秒再次要求全屏。新增 [Sway IPC](https://github.com/swaywm/sway/blob/1.12/sway/sway-ipc.7.scd) 关闭事件恢复策略，回归要求同时验证第二窗口持续呈现及关闭后的返回 |
+
+在已核对的解包根目录使用[测试工具](../tools/odin3-session-test.py)。测试窗口使用 [EGL 呈现探针](../tools/odin3-present.c)，不启动实际游戏。按 [Sway 的窗口匹配规则](https://github.com/swaywm/sway/blob/1.12/sway/sway.5.scd)区分平铺和浮动窗口。生产环境仍需覆盖非全屏游戏、启动器、多窗口、对话框、外屏和 Xwayland。
+
+```sh
+python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120
+python3 tools/odin3-wayland-matrix.py "$testdir" sway-vk session --hz 120 --stop client
+python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 60 --rotate --stop compositor
+python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120 --lab disabled --stop client
+python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120 --lab enabled --stop compositor
+python3 tools/odin3-wayland-matrix.py "$testdir" sway-vk session --hz 120 --lab enabled
+python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120 --game
+```
+
 ## 必须独立验收的环节
 
 - **窗口与输入**　游戏分组供跟踪后代进程使用。应用 ID 和进程组不授予抢焦点权限。需要在真实 KWin 下检查激活令牌、游戏子窗口、焦点回退、手柄事件是否穿透菜单，以及 Guide、快捷键和输入法是否在后台可用。

@@ -1422,6 +1422,8 @@ impl eframe::App for SteamApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::bigpicture::odin::logic(self, ctx);
         crate::overlay::logic(self, ctx);
     }
 

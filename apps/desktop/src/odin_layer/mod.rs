@@ -1,0 +1,237 @@
+//! On-demand layer-shell surface for game-mode menus. The compositor must
+//! stop seeing the layer when it closes, including if the frontend goes away.
+mod egl;
+mod seat;
+
+use std::{
+    io::{self, Write},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::net::UnixStream,
+    },
+    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    time::Duration,
+};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_callback, wl_compositor, wl_registry, wl_surface},
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self as layer, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) struct Frame {
+    pub ppp: f32,
+    pub primitives: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+}
+
+pub(crate) enum Message {
+    Configure([u32; 2]),
+    Ready,
+    Input(egui::Event),
+    Closed,
+}
+
+pub(crate) struct Host {
+    pub events: Receiver<Message>,
+    frames: SyncSender<Frame>,
+    wake: UnixStream,
+}
+
+impl Host {
+    pub fn open(repaint: egui::Context) -> io::Result<Self> {
+        let (sender, events) = mpsc::channel();
+        let (frames, receiver) = mpsc::sync_channel(1);
+        let (wake, socket) = UnixStream::pair()?;
+        // One byte per frame. The capacity-one queue prevents unbounded
+        // buffering and preserves every textures_delta, including frees.
+        let state = State {
+            sender,
+            repaint,
+            closed: false,
+            size: None,
+            seat: Default::default(),
+        };
+        std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
+            let mut state = state;
+            if let Err(e) = worker(&mut state, socket, receiver) {
+                eprintln!("aurora-layer: {e}");
+            }
+            state.send(Message::Closed);
+        })?;
+        Ok(Self { events, frames, wake })
+    }
+
+    pub fn submit(&mut self, frame: Frame) -> bool {
+        self.frames.try_send(frame).is_ok() && self.wake.write_all(&[1]).is_ok()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Wake the worker even when frame delivery has stopped (output off).
+        let _ = self.wake.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+struct State {
+    sender: Sender<Message>,
+    repaint: egui::Context,
+    closed: bool,
+    size: Option<[u32; 2]>,
+    seat: seat::Input,
+}
+
+impl State {
+    fn send(&self, message: Message) {
+        if self.sender.send(message).is_ok() {
+            self.repaint.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore ZwlrLayerShellV1);
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
+    fn event(state: &mut Self, layer: &ZwlrLayerSurfaceV1, event: layer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            layer::Event::Closed => state.closed = true,
+            layer::Event::Configure { serial, width, height } => {
+                layer.ack_configure(serial);
+                // The layer anchors to all edges. A zero dimension leaves
+                // that choice to the client. Prefer the previous size then.
+                let old = state.size.unwrap_or([1920, 1080]);
+                let size = [
+                    if width == 0 { old[0] } else { width },
+                    if height == 0 { old[1] } else { height },
+                ];
+                if state.size != Some(size) {
+                    let first = state.size.is_none();
+                    state.size = Some(size);
+                    state.send(Message::Configure(size));
+                    if first {
+                        state.send(Message::Ready);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.send(Message::Ready);
+    }
+}
+
+fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> Result<()> {
+    use std::io::Read;
+    let conn = Connection::connect_to_env()?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+    let q = queue.handle();
+    let compositor: wl_compositor::WlCompositor = globals.bind(&q, 1..=5, ())?;
+    let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
+    let _seat = seat::bind(&globals, &q);
+    let surface = compositor.create_surface(&q, ());
+    let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, "aurora-game-menu".into(), &q, ());
+    layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+    layer.set_size(0, 0);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    // The first commit must be empty. No EGL surface until configure/ack.
+    surface.commit();
+    let mut renderer = None;
+    let started = std::time::Instant::now();
+    loop {
+        queue.dispatch_pending(state)?;
+        if state.closed {
+            break;
+        }
+        queue.flush()?;
+        let Some(guard) = queue.prepare_read() else { continue };
+        let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = if state.size.is_none() {
+            let deadline = Duration::from_secs(3).saturating_sub(started.elapsed());
+            deadline.as_millis() as i32
+        } else {
+            -1
+        };
+        // SAFETY: both descriptors are borrowed from live owners. poll only
+        // writes revents on the two stack entries.
+        let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if count == 0 {
+            return Err("layer configure timed out".into());
+        }
+        if count < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.into());
+        }
+        if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            break;
+        }
+        if fds[0].revents != 0 {
+            guard.read()?;
+            queue.dispatch_pending(state)?;
+            if state.closed {
+                break;
+            }
+        } else {
+            drop(guard);
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            if wake.read(&mut [0])? == 0 {
+                break;
+            }
+            let Ok(frame) = frames.try_recv() else {
+                break;
+            };
+            let size = state.size.ok_or("frame before configure")?;
+            if renderer.is_none() {
+                renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
+            }
+            surface.frame(&q, ());
+            renderer.as_mut().unwrap().paint(frame, size)?;
+        }
+    }
+    drop(renderer);
+    layer.destroy();
+    surface.destroy();
+    if shell.version() >= 3 {
+        shell.destroy();
+    }
+    conn.flush()?;
+    Ok(())
+}

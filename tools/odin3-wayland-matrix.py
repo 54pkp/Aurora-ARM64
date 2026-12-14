@@ -37,6 +37,20 @@ def outer(args):
             raise SystemExit("Missing regular file: " + src.name)
         cmd += ["--ro-bind", str(src), dest]
     if args.test == "session":
+        if args.screens:
+            grabber = root / "grim"
+            if not grabber.is_file() or grabber.resolve() != grabber:
+                raise SystemExit("A verified grim executable is required for --screens")
+            scratch = tempfile.mkdtemp(prefix="menu-probe-", dir=root)
+            print("Isolated demo evidence:", Path(scratch).name, flush=True)
+            cmd += [
+                "--ro-bind",
+                str(grabber),
+                "/app/grim",
+                "--bind",
+                scratch,
+                "/evidence",
+            ]
         for src, dest in [
             (
                 Path(__file__).with_name("odin3-session-test.py").resolve(),
@@ -127,6 +141,10 @@ exec dbus-run-session -- /usr/bin/python3 /matrix.py "$@"
         cmd += ["--stop", args.stop]
     if args.game:
         cmd += ["--game"]
+    if args.menu:
+        cmd += ["--menu"]
+    if args.screens:
+        cmd += ["--screens"]
     return subprocess.run(cmd, timeout=32, check=False).returncode
 
 
@@ -621,6 +639,8 @@ if __name__ == "__main__":
     parser.add_argument("--rotate", action="store_true")
     parser.add_argument("--pre-rotate", action="store_true")
     parser.add_argument("--game", action="store_true")
+    parser.add_argument("--menu", action="store_true")
+    parser.add_argument("--screens", action="store_true")
     parser.add_argument(
         "--lab", choices=["stock", "enabled", "disabled"], default="stock"
     )
@@ -629,7 +649,9 @@ if __name__ == "__main__":
         parser.error("Private rotation builds apply to Sway only")
     if args.test == "session" and not args.name.startswith("sway"):
         parser.error("Session test requires Sway")
-    if args.test != "session" and (args.stop != "supervisor" or args.game):
+    if args.screens and not args.menu:
+        parser.error("Screens are only captured from an isolated menu test")
+    if args.test != "session" and (args.stop != "supervisor" or args.game or args.menu):
         parser.error("Stop and game overrides apply to session tests only")
     if args.test != "present" and (
         args.test != "session" and (args.hz != 60 or args.rotate) or args.pre_rotate

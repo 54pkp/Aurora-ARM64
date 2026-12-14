@@ -1,0 +1,222 @@
+//! Events addressed to the mapped layer only. No evdev reads or global grabs.
+//! Menu keys use physical navigation codes. Text belongs to the OSK/IME.
+use super::{Message, State};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, WEnum,
+    globals::GlobalList,
+    protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch},
+};
+
+pub(super) fn bind(globals: &GlobalList, q: &QueueHandle<State>) -> Option<wl_seat::WlSeat> {
+    globals.bind(q, 5..=8, ()).ok()
+}
+
+#[derive(Default)]
+pub(super) struct Input {
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
+    position: Option<Pos2>,
+    finger: Option<(i32, Pos2)>,
+}
+
+fn pos(x: f64, y: f64) -> Pos2 {
+    Pos2::new(x as f32, y as f32)
+}
+fn click(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+fn nav(code: u32) -> Option<Key> {
+    Some(match code {
+        1 => Key::Escape,
+        28 | 96 => Key::Enter,
+        57 => Key::Space,
+        59 => Key::F1,
+        60 => Key::F2,
+        102 => Key::Home,
+        103 => Key::ArrowUp,
+        104 => Key::PageUp,
+        105 => Key::ArrowLeft,
+        106 => Key::ArrowRight,
+        108 => Key::ArrowDown,
+        109 => Key::PageDown,
+        _ => return None,
+    })
+}
+
+impl State {
+    fn input(&self, event: Event) {
+        self.send(Message::Input(event))
+    }
+    fn cancel_touch(&mut self) {
+        if self.seat.finger.take().is_some() {
+            self.input(Event::PointerGone);
+            self.input(click(Pos2::new(-100.0, -100.0), PointerButton::Primary, false));
+            self.input(Event::PointerGone);
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(s: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, q: &QueueHandle<Self>) {
+        use wl_seat::Capability as Caps;
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        else {
+            return;
+        };
+        if caps.contains(Caps::Keyboard) {
+            s.seat.keyboard.get_or_insert_with(|| seat.get_keyboard(q, ()));
+        } else if let Some(obj) = s.seat.keyboard.take() {
+            obj.release();
+        }
+        if caps.contains(Caps::Pointer) {
+            s.seat.pointer.get_or_insert_with(|| seat.get_pointer(q, ()));
+        } else if let Some(obj) = s.seat.pointer.take() {
+            obj.release();
+            s.seat.position = None;
+            s.input(Event::PointerGone);
+        }
+        if caps.contains(Caps::Touch) {
+            s.seat.touch.get_or_insert_with(|| seat.get_touch(q, ()));
+        } else if let Some(obj) = s.seat.touch.take() {
+            obj.release();
+            s.cancel_touch();
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(status),
+            ..
+        } = event
+            && let Some(key) = nav(key)
+        {
+            s.input(Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: status == wl_keyboard::KeyState::Pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for State {
+    fn event(s: &mut Self, _: &wl_touch::WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wl_touch::Event::*;
+        match event {
+            Down { id, x, y, .. } if s.seat.finger.is_none() => {
+                let p = pos(x, y);
+                s.seat.finger = Some((id, p));
+                s.input(Event::PointerMoved(p));
+                s.input(click(p, PointerButton::Primary, true));
+            }
+            Motion { id, x, y, .. } if s.seat.finger.is_some_and(|(i, _)| i == id) => {
+                let p = pos(x, y);
+                s.seat.finger = Some((id, p));
+                s.input(Event::PointerMoved(p));
+            }
+            Up { id, .. } if s.seat.finger.is_some_and(|(i, _)| i == id) => {
+                let (_, p) = s.seat.finger.take().unwrap();
+                s.input(click(p, PointerButton::Primary, false));
+                s.input(Event::PointerGone);
+            }
+            Cancel => s.cancel_touch(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(s: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wl_pointer::Event::*;
+        if s.seat.finger.is_some() {
+            return;
+        }
+        match event {
+            Enter {
+                surface_x: x,
+                surface_y: y,
+                ..
+            }
+            | Motion {
+                surface_x: x,
+                surface_y: y,
+                ..
+            } => {
+                let p = pos(x, y);
+                s.seat.position = Some(p);
+                s.input(Event::PointerMoved(p));
+            }
+            Leave { .. } => {
+                s.seat.position = None;
+                s.input(Event::PointerGone);
+            }
+            Button {
+                button,
+                state: WEnum::Value(status),
+                ..
+            } => {
+                let Some(p) = s.seat.position else { return };
+                let b = match button {
+                    0x110 => PointerButton::Primary,
+                    0x111 => PointerButton::Secondary,
+                    0x112 => PointerButton::Middle,
+                    _ => return,
+                };
+                s.input(click(p, b, status == wl_pointer::ButtonState::Pressed));
+            }
+            Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                let v = -(value as f32);
+                let delta = if axis == wl_pointer::Axis::VerticalScroll {
+                    Vec2::new(0.0, v)
+                } else {
+                    Vec2::new(v, 0.0)
+                };
+                s.input(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn map_only_menu_navigation() {
+        assert_eq!(nav(103), Some(Key::ArrowUp));
+        assert_eq!(nav(96), Some(Key::Enter));
+        assert_eq!(nav(30), None);
+        assert_eq!(nav(116), None);
+    }
+}

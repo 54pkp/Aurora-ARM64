@@ -7,6 +7,7 @@ The raw protocol trace never leaves the disposable private /tmp.
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import time
@@ -61,12 +62,97 @@ def ticks(pid):
     return int(parts[11]) + int(parts[12])
 
 
+def menu_cycle(args, info, log, app):
+    require(Path("/tmp/run/aurora-menu-probe").is_socket(), "no private menu input")
+    (display,) = [p for p in runtime.glob("wayland-*") if p.is_socket()]
+    original = len(trace(log))
+    info["stages"] = []
+    info["ack_ms"] = []
+
+    def get_probe():
+        return trace(log)[original:]
+
+    def screenshot(name):
+        if args.screens:
+            subprocess.run(
+                ["/app/grim", "-o", "HEADLESS-1", f"/evidence/{name}.png"],
+                env=dict(os.environ, WAYLAND_DISPLAY=display.name),
+                check=True,
+                timeout=2,
+                capture_output=True,
+            )
+
+    def resources():
+        return [
+            len(list(proc(app, "fd").iterdir())),
+            len(list(proc(app, "task").iterdir())),
+        ]
+
+    info["resources"] = [resources()]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as test:
+        test.connect(str(runtime / "aurora-menu-probe"))
+
+        def press(key, label):
+            prev = len(get_probe())
+            started = time.monotonic()
+            test.send(key.encode())
+            while time.monotonic() - started < 1.65:
+                if ("aurora-layer-probe: " + label + "\n") in get_probe()[prev:]:
+                    info["stages"].append(label)
+                    info["ack_ms"].append(round((time.monotonic() - started) * 1000, 1))
+                    return
+                time.sleep(0.008)
+            raise RuntimeError("no layer transition to " + label)
+
+        press("guide", "guide")
+        time.sleep(0.38)
+        screenshot("guide")
+        press("quick", "system")
+        time.sleep(0.38)
+        screenshot("system")
+        press("prev", "decky")
+        time.sleep(0.4)
+        screenshot("decky")
+        press("quick", "closed")
+        time.sleep(0.22)
+        info["resources"].append(resources())
+        press("quick", "system")
+        time.sleep(0.34)
+        press("next", "performance")
+        time.sleep(0.34)
+        screenshot("performance")
+        press("back", "closed")
+        time.sleep(0.24)
+        info["resources"].append(resources())
+    raw = get_probe()
+    info["layers"] = [
+        len(re.findall(r"zwlr_layer_shell_v1[#@]\d+\.get_layer_surface\(", raw)),
+        len(re.findall(r"zwlr_layer_surface_v1[#@]\d+\.ack_configure\(", raw)),
+        len(re.findall(r"zwlr_layer_surface_v1[#@]\d+\.destroy\(", raw)),
+    ]
+    require(
+        info["layers"][0] == 2 and info["layers"][1] >= 2 and info["layers"][2] == 2,
+        "layer lifecycle mismatch",
+    )
+    require(
+        not any(
+            "odin-layer" in x.read_text() for x in proc(app, "task").glob("*/comm")
+        ),
+        "layer thread leak",
+    )
+
+
 def game_transition(args, info, sock, app, log):
     (display,) = [p for p in runtime.glob("wayland-*") if p.is_socket()]
     offset = len(trace(log))
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as debug:
         game = subprocess.Popen(
-            ["/app/odin3-present", str(args.hz), str(args.hz * 2), "15"],
+            [
+                "/app/odin3-present",
+                str(args.hz),
+                str(args.hz * (7 if args.menu else 2)),
+                "15",
+            ],
             env=dict(os.environ, WAYLAND_DISPLAY=display.name, WAYLAND_DEBUG="client"),
             stdout=output,
             stderr=debug,
@@ -88,7 +174,17 @@ def game_transition(args, info, sock, app, log):
                 v["pid"] == game.pid and v["focused"] and v["fullscreen_mode"]
                 for v in views
             )
-            rc = game.wait(6)
+            if args.menu:
+                menu_cycle(args, info, log, app)
+                require(game.poll() is None, "game exited while menu open")
+                require(
+                    any(
+                        v["pid"] == game.pid and v["focused"] and v["fullscreen_mode"]
+                        for v in windows(ipc(sock, "get_tree"))
+                    ),
+                    "game did not regain focus",
+                )
+            rc = game.wait(8)
             raw = trace(output)
             report = json.loads(raw or "{}")
             info["game_presented"] = report.get("measured", {}).get("presented", 0)
@@ -151,7 +247,11 @@ def run(args, probe):
             cmd,
             stdout=log,
             stderr=subprocess.STDOUT,
-            env=dict(os.environ, WAYLAND_DEBUG="client"),
+            env=dict(
+                os.environ,
+                WAYLAND_DEBUG="client",
+                AURORA_MENU_PROBE="1" if args.menu else "0",
+            ),
         )
         try:
             deadline = time.monotonic() + 15
@@ -253,6 +353,8 @@ def run(args, probe):
                 require(parent.poll() is None, "supervisor exited early")
                 if args.game:
                     game_transition(args, info, sock, app, log)
+                elif args.menu:
+                    menu_cycle(args, info, log, app)
                 if args.stop == "supervisor":
                     parent.terminate()
                 else:
@@ -290,7 +392,14 @@ def run(args, probe):
                 info["diagnostics"] = [
                     line[:200]
                     for line in trace(log).splitlines()
-                    if line.startswith("aurora-sway:")
+                    if line.startswith(
+                        (
+                            "aurora-sway:",
+                            "aurora-layer:",
+                            "aurora-layer-probe:",
+                            "thread ",
+                        )
+                    )
                     or "[ERROR]" in line
                     or "failed to" in line.lower()
                 ][:6]
