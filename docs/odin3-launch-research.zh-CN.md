@@ -1,0 +1,43 @@
+# 从点击游玩到返回游戏库
+
+2026-12-15。先研究 Armada Linux 现有 Gamescope 会话作为基线。最终实现采用[独立 KWin Wayland 会话](odin3-wayland.zh-CN.md)，不依赖 Gamescope。每次扩展功能先确定公开行为和可观察事实，记录本机差异，再写 Rust 并在隔离环境复现，最后做实机对照。[验收清单](odin3-game-mode.zh-CN.md)区分实现、CI 通过和实机通过。
+
+## 证据边界
+
+- **公开约定**来自 Valve 的 Steamworks 文档、公开的 Gamescope 和 Proton 源码、systemd 手册。Gamescope 代码链接固定在 3.17.0，上游实现不能证明发行版未打补丁。
+- **本机观测**来自系统包信息、会话脚本、已安装目录结构、历史日志的分类计数及窗口属性。没有登录官方客户端或采集键盘输入。实际版本为 Armada 打包的 terra-gamescope 3.17.0 系列、gamescope-session 08e65a6、gamescope-session-steam 82c45fc、systemd 259 和 InputPlumber 0.83.0。
+- **待验证**包括官方客户端在这台设备上的事件顺序和每款游戏真正发起的请求。公开接口只能说明游戏可以请求什么，不能证明游戏一定调用，也无法还原闭源客户端的内部设计。官方会话的对照测试须先征得同意。
+
+## 游戏模式分工
+
+| 阶段 | 已知机制 | Aurora 已有实现及下一项验证 |
+| --- | --- | --- |
+| 会话启动 | Armada 的 gamescope-session-plus 以 `--steam` 和多个 Xwayland 运行合成器，默认会话脚本把客户端设为游戏手柄界面。主客户端退出会影响整个会话 | 仅一次性会话覆盖启动命令。主窗口由 Aurora 持有，应用崩溃、手柄退出还原和默认会话恢复分开验证 |
+| 建立库与选择程序 | 已有安装清单描述游戏、目录和本地选项。Linux 版与 Windows 版进入不同执行环境。[Proton](https://github.com/ValveSoftware/Proton)提供 Wine 和配套组件，[兼容说明](https://partner.steamgames.com/doc/steamdeck/proton)记录适用范围 | [linux::plan 和 Plan::command](../crates/client/src/launch.rs)核对可执行文件、显式选择、兼容工具架构和运行环境。先检查缺文件、缺工具、挂载失效。不能把这些错误误报为需要完整 Steam |
+| 启动前 | [Steam Cloud](https://partner.steamgames.com/doc/features/cloud)描述会话前后同步。Auto-Cloud 文件规则和游戏主动调用的 Remote Storage 是两条不同路径 | [session.rs](../crates/client/src/session.rs) 的 launch_cloud! 先看账号、运行方式、游戏云配置和禁用状态，再由 [cloud::sync](../crates/client/src/cloud.rs)判定差异。需实测已禁用、离线重连、文件冲突、用户取消以及两种系统下的路径匹配 |
+| 创建进程 | [Gamescope 的 GetAppIdFromPid](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/Utils/Process.cpp#L666-L804)优先识别进程的 cgroup 名称，再查父进程链。单独设置环境变量不能保证合成器识别 | 仅在 Aurora 主会话为有明确 ID 的游戏创建用户级临时 scope。保留启动参数、环境、工作目录和进程组。游戏和其子进程共享分组，桌面、无 ID 启动和系统工具不受影响 |
+| 游戏出图 | [窗口归属](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L6043-L6086)由 PID 等线索判断。[主窗口标记](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L5818-L5864)与 [769 的含义](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L1319-L1323)说明怎样识别游戏模式主界面 | 仅作历史对照。最终会话由 eframe 取得并验证原生 Wayland 句柄，不设置 Gamescope 属性，也不依据窗口标题标记游戏 |
+| 窗口切换 | [选择逻辑](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L4357-L4428)区分指定窗口和候选应用。[候选窗口列表](https://github.com/ValveSoftware/gamescope/blob/3.17.0/src/steamcompmgr.cpp#L5183-L5208)按窗口、应用、进程三元组发布。焦点请求不代表焦点已经转移 | 本机只有主 Xwayland 根窗口返回候选列表，当前主界面为 769。新会话改由 KWin 管理活动窗口，核实窗口、游戏 ID 和进程归属。启动器交给主程序、子窗口、多显示器、崩溃退出均需另测 |
+| 调菜单 | Gamescope 独立处理覆盖窗口和输入焦点。[Steamworks Overlay](https://partner.steamgames.com/doc/features/overlay)还允许游戏收到界面激活通知。通知能让游戏自行暂停，系统菜单弹出不保证暂停 | [游戏内绘制](../apps/desktop/src/overlay.rs)和[大屏主菜单](../apps/desktop/src/bigpicture/mod.rs)是不同入口。需分别实现菜单绘制、手柄路由、游戏恢复、界面激活通知。ARM64 Vulkan 层也不能直接视为 x86 图形路径可用 |
+| 结束游戏 | 进程退出、分组清空、窗口关闭和云上传完成可以发生在不同时间。[动态云同步](https://partner.steamgames.com/doc/features/cloud#dynamic_cloud_sync)还要求游戏适配休眠期间的变化 | GameStopped 触发返回和重新扫描，退出同步由 session.rs 处理。单独验收崩溃、启动器先退出、子进程残留、存档占用和跨设备冲突。不能因首个窗口关闭就上传或清理无关进程 |
+
+## 两类实机样本
+
+1. 可移动存储上的 Linux x86-64 游戏带有 libsteam_api.so，系统有 FEX。机身的 Windows 游戏带有 Unity、Steamworks.NET 标记和 steam_api64.dll，已有独立 Proton 前缀。历史记录里两者均有控制器和云同步事件，Windows 样本另有 Proton 记录。文件存在不能证明游戏要求启动客户端或启用云存档。
+2. 在当前 Aurora 会话之外的 SSH 子进程中，使用 [systemd-run 用户 scope](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)与无窗口测试命令。命令读取自身 cgroup，确认旧基线分组名称匹配、带美元符号和中文的参数原样传入、当前目录和环境保留、独立进程组有效。命令退出后临时单元被回收。没有运行游戏，未验证真实游戏窗口的焦点。新会话采用 Aurora 自己的分组名称，不依赖旧版名称识别规则。
+3. 在旧版会话观察到一组前缀编号为 0 的 Proton 初始化进程，wineboot 持续占满一个核心。经确认无游戏运行且取得用户同意后，只结束该组并复核退出。环境中有 Aurora 启动变量，原父进程已退出，不能据此断定是谁触发初始化。检验每种启动方式时都要检查脱离父进程的后代。
+
+## Steamworks 调用与使用许可
+
+Aurora 用 Rust 实现可观察的交互行为。界面、输入状态、合成器和系统会话管理可以通过已有开源组件的公开接口实现。涉及 Valve 服务、专有二进制或游戏要求的授权时，按具体功能单独核对。
+
+| 请求 | 公开资料能确认的行为 | 实现边界与需要说明的差异 |
+| --- | --- | --- |
+| 游戏初始化 | [Steamworks API 概览](https://partner.steamgames.com/doc/sdk/api)说明 SteamAPI_Init 的成功条件。游戏也可调用 SteamAPI_RestartAppIfNecessary 尝试重新启动 | 游戏携带的 SDK、Aurora 自有实现、官方库、无界面宿主和官方客户端界面分开记录。禁止自动打开官方界面。游戏自主要求重启的路径也须实测 |
+| 成就和统计 | [Valve 的统计说明](https://partner.steamgames.com/doc/features/achievements)区分本地状态、提交和成功回调 | 显示已有成就、游戏上报、服务端确认是三个验收点。仅有缓存不能当成已上传。不得伪造服务端确认 |
+| 输入和键盘 | 公开手柄动作和键盘 API 有明确的状态、事件与回调时序 | 先以本地合成事件验证 Rust 逻辑，再核对目标架构实际接入情况。参见[输入研究](odin3-input-research.zh-CN.md)、[键盘研究](odin3-keyboard-research.zh-CN.md)和[快捷菜单与 Decky](odin3-decky-research.zh-CN.md) |
+| 登录、库、下载、好友及在线状态 | [Web API 条款](https://steamcommunity.com/dev/apiterms)和[接口说明](https://partner.steamgames.com/doc/webapi_overview)授权范围限于对应的 API 和条件。SDK [分发文件说明](https://partner.steamgames.com/doc/sdk)也只说明对应 SDK 文件 | 不能将 Web API 范围扩大到客户端通信协议。现有 Aurora 代码或可用的本机文件不能替代授权证据。已有功能按实际服务和调用方式逐项复核 |
+
+[Steam 订户协议第 2.G 节](https://store.steampowered.com/subscriber_agreement/#2)对专有软件的复制、逆向、修改以及网络功能的通信协议仿真和重定向设有限制。核对时须考虑协议例外、适用法律、另行授权和具体用途。编程语言本身不能决定许可，公开文档也没有给出对所有客户端接口重写或加载官方库的通用授权。
+
+每项需要 Steamworks 的功能应留下记录，说明实际触发条件、可复现证据、公开来源、允许范围、Rust 可实现部分、仍受限部分、候选官方组件及其联网、资源和退出行为。证据不明确时标为待确认，不自动推定禁止，也不据此自动加载。必须使用官方组件时先说明依据，确认该使用方式允许且符合用户决定。官方界面每次另行确认，未确认时保持当前会话。

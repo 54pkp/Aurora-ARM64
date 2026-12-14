@@ -130,7 +130,7 @@ mod tests {
         let mut bad = fixture();
         bad["settings"]["preset"] = json!("unsupported");
         assert!(matches!(Snapshot::decode(bad), Err(Failure::Invalid)));
-        bad["settings"]["preset"] = json!("auto");
+        let mut bad = fixture();
         bad["settings"]["core_max"] = json!(255);
         assert!(matches!(Snapshot::decode(bad), Err(Failure::Invalid)));
         assert!(matches!(Snapshot::decode(Value::Null), Err(Failure::Invalid)));

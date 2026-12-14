@@ -1,0 +1,41 @@
+# Odin 3 的原生 Wayland 游戏会话
+
+2026-12-15。选择掌机系统提供的 **KWin Wayland 独立会话**。实体屏幕由 KWin 的 DRM/KMS 后端直接管理，Aurora 是主界面。会话不启动 Gamescope 或 Plasma 桌面。游戏优先使用自身支持的窗口系统，旧游戏通过 Xwayland 进入同一个合成器。
+
+## 选择依据
+
+- 设备已安装 Armada 打包的 KWin 6.8.4、Cage 0.3.1、wlroots 0.20.2、Xwayland 24.1.15 和 Mesa 26.3.1。KWin 具有可直接调用的 DRM、虚拟输出、Xwayland 及跟随主客户端退出的运行选项。实机已用帮助命令核实，对应的公开实现见 [main_wayland.cpp](https://github.com/KDE/kwin/blob/master/src/main_wayland.cpp)。
+- [Cage](https://github.com/cage-kiosk/cage)专注单个最大化应用。本任务还要同时管理启动器、游戏、确认框、触屏键盘和快捷菜单。[Smithay](https://github.com/Smithay/smithay)支持用 Rust 构建合成器，但选用它需要自行完成输出管理、窗口策略、输入、热插拔和休眠恢复。KWin 已在本机提供成熟基础，Rust 开发集中在 Aurora 的游戏会话、菜单和交互。
+- [Xwayland](https://wayland.freedesktop.org/docs/html/ch05.html)让 X11 客户端兼容 Wayland 桌面。分别检查主界面和每个游戏。会话变量或出现 Xwayland 进程均不足以判断某个窗口的类型。
+- [直接扫描输出](https://zamundaaa.github.io/wayland/2021/12/14/about-gaming-on-wayland.html)有机会减少合成开销。旋转、缩放、颜色处理、缓冲区格式和叠加层都可能使某一帧必须合成。选用 KWin 不代表延迟或功耗已经优于旧会话。
+
+另见 [Denial 0.7.1 的兼容性评估](odin3-denial.zh-CN.md)。它有 Fedora 44 ARM64 包，直出值得对照测试。官方外壳依赖 Flutter，当前不纳入默认会话。
+
+## 本机显示证据
+
+| 观察位置 | 结果 | 意义 |
+| --- | --- | --- |
+| 只读 DRM 连接器信息 | msm_dpu 驱动的 DSI-1 内屏，物理方向 1080×1920，时序为 120.000 Hz 和 60.000 Hz，首选 120 Hz | 两种模式均应可选。横屏目标为 1920×1080。触控四角、方向和横竖屏恢复需要实测 |
+| 现有 Plasma 的输出配置 | 旋转 270°，缩放 1.35，刷新率 120 Hz，VRR 策略为 Never，HDR 和宽色域关闭 | 仅代表桌面的配置。首次独立会话可复用本机输出方向和模式，需核对游戏实际缓冲尺寸，不能把逻辑尺寸当成渲染分辨率 |
+| DRM 只读接口 | EDID 长度为 0。本次只读查询未返回 VRR、HDR 或色彩空间属性 | 不能据此断言面板物理上不支持，也不能宣布 HDR 或 VRR 可用。继续核对 KWin 的实际输出能力、系统补丁和外接屏幕 |
+| KWin 上游 [DRM 输出实现](https://github.com/KDE/kwin/blob/master/src/backends/drm/drm_output.cpp) | 检查连接器能力、色彩与 HDR 元数据等条件 | 分别验证软件色调映射、原生 HDR、自动 HDR、实际输出及还原。不得为了通过测试覆盖原配置 |
+
+## 三种验证环境
+
+1. **开发环境**　[ARM64 工作流](../.github/workflows/linux-arm64.yml)分别检查旧式 X11 桌面窗口和 Weston 无头 Wayland 窗口。Wayland 测试没有 DISPLAY，使用临时 HOME 和运行目录。Rust [验证窗口句柄](../apps/desktop/src/odin_session.rs)，只接受 RawWindowHandle::Wayland。测试覆盖启动，不能替代 KWin 或硬件测试。
+2. **掌机虚拟屏幕**　单独授权后，使用私有 HOME、运行目录、会话总线和软件渲染。不给予真实账号、游戏库、控制器、物理输出、系统服务或外部网络访问。检查 KWin 虚拟输出、原生窗口、提交画面、退出和清理。与原前台会话分开。
+3. **实体屏幕**　先确认无游戏和后台任务，取得本次会话切换同意后，通过独立登录会话从空闲 seat 启动。禁止在已有桌面内嵌套或抢占 DRM。验证 KWin、Aurora 和输入监护进程的启动、退出、异常处理及回退。安装包只提供入口，不写显示管理器或系统默认会话。
+
+[启动脚本](../packaging/odin3/start-aurora-wayland)提供实体和隔离虚拟两种入口。专用 KWin 配置目录与已有 Plasma 配置分开，实体首次启动仅复制已有输出配置。启动 [Aurora](../packaging/odin3/launch-aurora) 前还原原用户配置目录，继续使用原账户与设置。只有实体入口启用 [Rust 手柄监护进程](../apps/desktop/src/odin_controller.rs)，临时目标失效时不得覆盖新设备配置。关闭或切换主会话前要先保存游戏进度。
+
+## 掌机虚拟输出记录
+
+2026-12-15 在隔离环境单独运行掌机自带的 KWin，临时用户目录、私有 D-Bus、软件渲染，没有挂载真实输入设备或 DRM 节点。wayland-info 确认输出为 1920×1080、60 Hz，并有 wp_presentation、zwlr_layer_shell_v1、xdg_activation_v1、wp_fifo_manager_v1、wp_color_manager_v1、wp_fractional_scale_manager_v1 和 wp_tearing_control_manager_v1 等接口。子程序正常退出后，KWin 返回 0，原会话进程和焦点保持不变。该测试没有运行新版 Aurora，不代表 W02 已完成。虚拟输出没有硬件路径，不用来评判显式同步、直出、色彩管理效果或实体屏幕刷新率。
+
+## 必须独立验收的环节
+
+- **窗口与输入**　游戏分组供跟踪后代进程使用。应用 ID 和进程组不授予抢焦点权限。需要在真实 KWin 下检查激活令牌、游戏子窗口、焦点回退、手柄事件是否穿透菜单，以及 Guide、快捷键和输入法是否在后台可用。
+- **呈现**　比较同一游戏、相同渲染分辨率、刷新率、电源状态和热稳定条件。分别记录无菜单、开菜单、关菜单、开启补帧和关闭补帧。若合成器提供 [wp_presentation](https://wayland.app/protocols/presentation-time)，按提交与呈现反馈计算帧间隔 P50、P95、P99、丢弃次数和跨刷新周期次数。60 Hz 与 120 Hz 每周期约为 16.67 ms 和 8.33 ms。显示反馈、游戏内部帧时间和输入到屏幕延迟分开报告。
+- **显示与功耗**　记录直接扫描输出、显式同步、撕裂控制、可变刷新、分数缩放、HDR 和功耗的实际支持与启用情况。菜单、键盘、游戏和后台空闲分开测。保持原自动 HDR 和独立游戏设置。
+- **插件**　[迁移审计](odin3-decky-research.zh-CN.md)指出 LSFG 的专用输出表面与部分时序逻辑依赖 Gamescope；需要独立的 Wayland/Vulkan 适配。须实测实际输出尺寸、重复帧、输入坐标和时序，不能把能打开配置页当作已兼容。
+- **恢复**　只退出本次创建的进程，不按名称批量结束用户的程序。游戏、桌面配置、存档、SD 卡和固件保持不变。保留旧启动包供回退。原会话只作对照和恢复，最终方案不依赖 Gamescope。

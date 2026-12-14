@@ -39,9 +39,11 @@ The ARM64 package uses the system SDL3 library for controllers. On X11 it requir
 
 ### Odin 3 standalone session
 
+The dedicated session uses KWin's Wayland compositor without a Plasma desktop. The shell checks its actual Wayland window handle. Xwayland is available for older games. See the [Wayland design and validation notes](docs/odin3-wayland.zh-CN.md) before testing. No display manager or default session is changed by the build.
+
 This ARM64 fork omits `steamhost` and disables its discovery, including for upgrades. Aurora handles its own sign-in and library. An explicit per-launch decision is required before handing a game to the official client. The upstream descriptions of default host behaviour below apply to other builds.
 
-Run `./launch-aurora --lang=zh-CN` for the Simplified Chinese handheld UI. The Odin session helper only runs when Gamescope explicitly selects that launcher as its main client. It uses the system X11 utilities and InputPlumber. It leaves the default session unchanged. The offline Pinyin data and its notices are in `apps/desktop/src/bigpicture/pinyin/`.
+Run `./launch-aurora` for the Simplified Chinese handheld UI within an existing desktop. Only a dedicated physical Wayland session starts the Rust InputPlumber guard. The offline Pinyin data and its notices are in `apps/desktop/src/bigpicture/pinyin/`.
 
 See the [Odin 3 test plan and feature status](docs/odin3-game-mode.zh-CN.md) for verified behaviour, pending tests and known limitations.
 
