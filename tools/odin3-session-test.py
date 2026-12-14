@@ -64,10 +64,15 @@ def ticks(pid):
 
 def menu_cycle(args, info, log, app):
     require(Path("/tmp/run/aurora-menu-probe").is_socket(), "no private menu input")
-    (display,) = [p for p in runtime.glob("wayland-*") if p.is_socket()]
+    (display,) = [
+        p
+        for p in runtime.glob("aurora-odin-0" if args.name == "kwin" else "wayland-*")
+        if p.is_socket()
+    ]
     original = len(trace(log))
     info["stages"] = []
     info["ack_ms"] = []
+    edges = []
 
     def get_probe():
         return trace(log)[original:]
@@ -95,6 +100,7 @@ def menu_cycle(args, info, log, app):
         def press(key, label):
             prev = len(get_probe())
             started = time.monotonic()
+            edges.append((label, time.monotonic_ns()))
             test.send(key.encode())
             while time.monotonic() - started < 1.65:
                 if ("aurora-layer-probe: " + label + "\n") in get_probe()[prev:]:
@@ -125,6 +131,24 @@ def menu_cycle(args, info, log, app):
         time.sleep(0.24)
         info["resources"].append(resources())
     raw = get_probe()
+    # Compare only CLOCK_MONOTONIC times in this namespace. A presentation
+    # feedback for a non-empty menu is not a measurement of panel response.
+    for stat, tag in [("client_ms", "ui"), ("present_ms", "present")]:
+        found = [
+            (name, int(ns))
+            for name, ns in re.findall(rf"aurora-layer-{tag}: ([a-z]+) (\d+)", raw)
+        ]
+        times = []
+        for i, (name, start) in enumerate(edges):
+            end = edges[i + 1][1] if i + 1 < len(edges) else time.monotonic_ns()
+            if name == "closed" and tag == "present":
+                continue
+            at = next(
+                (ns for label, ns in found if name == label and start <= ns < end), None
+            )
+            times.append(round((at - start) / 1e6, 2) if at is not None else None)
+        if found:
+            info[stat] = times
     info["layers"] = [
         len(re.findall(r"zwlr_layer_shell_v1[#@]\d+\.get_layer_surface\(", raw)),
         len(re.findall(r"zwlr_layer_surface_v1[#@]\d+\.ack_configure\(", raw)),
@@ -143,7 +167,11 @@ def menu_cycle(args, info, log, app):
 
 
 def game_transition(args, info, sock, app, log):
-    (display,) = [p for p in runtime.glob("wayland-*") if p.is_socket()]
+    (display,) = [
+        p
+        for p in runtime.glob("aurora-odin-0" if args.name == "kwin" else "wayland-*")
+        if p.is_socket()
+    ]
     offset = len(trace(log))
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as debug:
         game = subprocess.Popen(
@@ -212,10 +240,104 @@ def game_transition(args, info, sock, app, log):
                 game.wait(2)
 
 
+def kwin_session(args, probe):
+    names = probe["processes"]
+    blocked = prohibited - {"kwin_wayland"} | {"sway"}
+    info = {"name": "kwin", "game": args.game, "menu": args.menu}
+    ok = False
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as output:
+        server = subprocess.Popen(
+            [str(root / "start-aurora-wayland"), "--virtual"],
+            env=dict(
+                os.environ,
+                WAYLAND_DEBUG="client",
+                AURORA_MENU_PROBE="1" if args.menu else "0",
+            ),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        game = None
+        try:
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline and server.poll() is None:
+                running = names()
+                require(
+                    not blocked.intersection(running.values()), "unexpected service"
+                )
+                apps = [
+                    p
+                    for p, n in running.items()
+                    if n == "aurora" and proc(p, "exe").resolve() == root / "aurora"
+                ]
+                m = probe["metrics"](trace(log))
+                if (
+                    len(apps) == 1
+                    and m["native"]
+                    and m["full_size_dmabuf"]
+                    and m["full_size_frame_callbacks"] >= 2
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("KWin virtual output did not map")
+            (app,) = apps
+            info.update(native=True, dmabuf=True)
+            if args.game:
+                game = subprocess.Popen(
+                    ["/app/odin3-present", "60", "420" if args.menu else "120", "15"],
+                    env=dict(os.environ, WAYLAND_DISPLAY="aurora-odin-0"),
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.65)
+                require(game.poll() is None, "early game exit")
+            if args.menu:
+                menu_cycle(args, info, log, app)
+            if game:
+                rc = game.wait(8)
+                data = json.loads(trace(output) or "{}")
+                info["game_presented"] = data.get("measured", {}).get("presented", 0)
+                info["game_status"] = data.get("error", rc)
+                require(rc == 0 and info["game_presented"], "KWin presentation failed")
+            require(
+                server.poll() is None and names().get(app) == "aurora",
+                "launcher missing",
+            )
+            ok = True
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+            info["failure"] = str(e)[:100]
+            info["details"] = [
+                s[:130]
+                for s in trace(log).splitlines()
+                if s.startswith(("aurora-layer", "thread "))
+            ][-6:]
+            info["result"] = trace(output)[:100]
+        finally:
+            if game and game.poll() is None:
+                game.terminate()
+                game.wait(2)
+            for pid, name in names().items():
+                if name == "aurora" and proc(pid, "exe").resolve() == root / "aurora":
+                    os.kill(pid, 15)
+            try:
+                info["exit"] = server.wait(4)
+            except subprocess.TimeoutExpired:
+                server.terminate()
+                server.wait(2)
+                ok = False
+            info["clean"] = not ({"aurora", "kwin_wayland"} | blocked).intersection(
+                names().values()
+            )
+            print(json.dumps(info, sort_keys=True))
+    return 0 if ok and info["clean"] else 1
+
+
 def run(args, probe):
     if Path(__file__) != Path("/session.py"):
         raise SystemExit("Run via the private compositor matrix")
     probe["check_isolation"]()
+    if args.name == "kwin":
+        return kwin_session(args, probe)
     names = probe["processes"]
     cmd = [str(root / "start-aurora-sway"), "--virtual"]
     if args.hz == 60:

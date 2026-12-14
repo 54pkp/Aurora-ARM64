@@ -42,7 +42,7 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
     }
     let socket = UnixDatagram::bind("/tmp/run/aurora-menu-probe").ok()?;
     let (send, recv) = mpsc::sync_channel(8);
-    let main = ctx.clone();
+    let main = odin_layer::Wake::new(ctx);
     std::thread::Builder::new()
         .name("menu-test".into())
         .spawn(move || {
@@ -59,7 +59,7 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
                 if send.send(key).is_err() {
                     break;
                 }
-                main.request_repaint_of(ViewportId::ROOT);
+                main.request();
             }
         })
         .ok()?;
@@ -83,6 +83,7 @@ struct Drawer {
 
 impl Drawer {
     fn open(main: &Context, app: &SteamApp, press: Press) -> std::io::Result<Self> {
+        let started = Instant::now();
         let host = Host::open(main.clone())?;
         let ctx = Context::default();
         let t = &app.prefs.theme;
@@ -115,7 +116,7 @@ impl Drawer {
             keys: vec![press],
             menu: None,
             quick: None,
-            started: Instant::now(),
+            started,
             last_label: None,
         })
     }
@@ -183,10 +184,15 @@ impl Drawer {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
             for (press, keyboard) in presses {
+                let opened = if bp.menu.is_none() && bp.quick_access.is_none() {
+                    0.0
+                } else {
+                    now
+                };
                 match press {
-                    Press::Guide | Press::Start if bp.menu.is_none() => bp.open_menu(now),
+                    Press::Guide | Press::Start if bp.menu.is_none() => bp.open_menu(opened),
                     Press::QuickAccess if bp.quick_access.is_none() => {
-                        bp.open_quick_access(ui.ctx(), quick_access::Section::System, now)
+                        bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened)
                     }
                     _ if bp.menu.is_some() => {
                         // Guide toggles this in-game layer. Never exit Big
@@ -241,6 +247,15 @@ impl Drawer {
             })
         };
         if probe && self.last_label != label {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: the pointer refers to writable timespec storage.
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+                eprintln!(
+                    "aurora-layer-ui: {} {}",
+                    label.unwrap_or("closed"),
+                    i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)
+                );
+            }
             eprintln!("aurora-layer-probe: {}", label.unwrap_or("closed"));
         }
         self.last_label = label;
@@ -258,9 +273,28 @@ impl Drawer {
         }
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        // Skip the completely transparent bootstrap frame when the opening
+        // animation has not reached the visible part of the screen yet.
+        let probe_label = if probe
+            && primitives.iter().any(|item| match &item.primitive {
+                egui::epaint::Primitive::Mesh(m) => m.vertices.iter().any(|v| {
+                    v.color.a() > 220
+                        && v.pos.x >= 0.0
+                        && v.pos.x < screen.width()
+                        && v.pos.y >= 0.0
+                        && v.pos.y < screen.height()
+                        && item.clip_rect.contains(v.pos)
+                }),
+                _ => false,
+            }) {
+            label
+        } else {
+            None
+        };
         self.slot = false;
         self.host.submit(odin_layer::Frame {
             primitives,
+            probe_label,
             ppp,
             textures: out.textures_delta,
         })

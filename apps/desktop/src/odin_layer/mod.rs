@@ -17,6 +17,7 @@ use wayland_client::{
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_callback, wl_compositor, wl_registry, wl_surface},
 };
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self as layer, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
@@ -24,10 +25,31 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+pub(crate) struct Wake {
+    main: egui::Context,
+    logic: Option<eframe::LogicWake>,
+}
+
+impl Wake {
+    pub fn new(main: &egui::Context) -> Self {
+        Self {
+            main: main.clone(),
+            logic: eframe::LogicWake::for_context(main),
+        }
+    }
+
+    pub fn request(&self) {
+        if !self.logic.as_ref().is_some_and(eframe::LogicWake::request) {
+            self.main.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
 pub(crate) struct Frame {
     pub ppp: f32,
     pub primitives: Vec<egui::ClippedPrimitive>,
     pub textures: egui::TexturesDelta,
+    pub probe_label: Option<&'static str>,
 }
 
 pub(crate) enum Message {
@@ -52,9 +74,10 @@ impl Host {
         // buffering and preserves every textures_delta, including frees.
         let state = State {
             sender,
-            repaint,
+            repaint: Wake::new(&repaint),
             closed: false,
             size: None,
+            clock_id: None,
             seat: Default::default(),
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
@@ -81,16 +104,17 @@ impl Drop for Host {
 
 struct State {
     sender: Sender<Message>,
-    repaint: egui::Context,
+    repaint: Wake,
     closed: bool,
     size: Option<[u32; 2]>,
+    clock_id: Option<u32>,
     seat: seat::Input,
 }
 
 impl State {
     fn send(&self, message: Message) {
         if self.sender.send(message).is_ok() {
-            self.repaint.request_repaint_of(egui::ViewportId::ROOT);
+            self.repaint.request();
         }
     }
 }
@@ -150,6 +174,45 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
     }
 }
 
+impl Dispatch<wp_presentation::WpPresentation, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            s.clock_id = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> for State {
+    fn event(
+        s: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        label: &&'static str,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation_feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            ..
+        } = event
+            && s.clock_id == Some(libc::CLOCK_MONOTONIC as u32)
+        {
+            let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+            let nanos = Duration::new(secs, tv_nsec).as_nanos();
+            eprintln!("aurora-layer-present: {label} {nanos}");
+        }
+    }
+}
+
 fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> Result<()> {
     use std::io::Read;
     let conn = Connection::connect_to_env()?;
@@ -167,11 +230,17 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> R
     // The first commit must be empty. No EGL surface until configure/ack.
     surface.commit();
     let mut renderer = None;
+    let mut presentation = None;
     let started = std::time::Instant::now();
     loop {
         queue.dispatch_pending(state)?;
         if state.closed {
             break;
+        }
+        if renderer.is_none()
+            && let Some(size) = state.size
+        {
+            renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
         }
         queue.flush()?;
         let Some(guard) = queue.prepare_read() else { continue };
@@ -223,6 +292,15 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> R
                 renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
             }
             surface.frame(&q, ());
+            // Only the isolated test drawer supplies a label. Normal sessions
+            // incur no feedback objects, per-frame logging or capture.
+            if let Some(label) = frame.probe_label {
+                let feedback: &mut Option<wp_presentation::WpPresentation> =
+                    presentation.get_or_insert_with(|| globals.bind(&q, 1..=1, ()).ok());
+                if let Some(p) = feedback {
+                    p.feedback(&surface, &q, label);
+                }
+            }
             renderer.as_mut().unwrap().paint(frame, size)?;
         }
     }

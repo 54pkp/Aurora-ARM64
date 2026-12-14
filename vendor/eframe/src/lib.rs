@@ -190,6 +190,9 @@ pub use web::{WebLogger, WebRunner};
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 mod native;
 
+#[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+pub use native::winit_integration::LogicWake;
+
 #[cfg(target_os = "macos")]
 pub use native::macos::WindowChromeMetrics;
 

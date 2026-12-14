@@ -409,6 +409,8 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         profiling::function_scope!(match &event {
+            #[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+            UserEvent::RequestLogic(_) => "UserEvent::RequestLogic",
             UserEvent::RequestRepaint { .. } => "UserEvent::RequestRepaint",
             #[cfg(feature = "accesskit")]
             UserEvent::AccessKitActionRequest(_) => "UserEvent::AccessKitActionRequest",
@@ -416,6 +418,18 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
+                #[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+                UserEvent::RequestLogic(queued) => {
+                    queued.store(false, std::sync::atomic::Ordering::Release);
+                    let root = egui::ViewportId::ROOT;
+                    if let Some(window_id) = self.winit_app.window_id_from_viewport_id(root) {
+                        self.winit_app.run_ui_and_paint(event_loop, window_id, PassMode::LogicOnly)
+                    } else if self.winit_app.is_detached(root) {
+                        self.winit_app.run_detached(event_loop, root)
+                    } else {
+                        Ok(EventResult::Wait)
+                    }
+                }
                 UserEvent::RequestRepaint {
                     when,
                     cumulative_pass_nr,

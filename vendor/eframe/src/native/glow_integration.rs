@@ -432,6 +432,8 @@ impl<'app> GlowWinitApp<'app> {
         );
 
         {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            super::winit_integration::LogicWake::install(&integration.egui_ctx, Arc::clone(&self.repaint_proxy));
             let event_loop_proxy = Arc::clone(&self.repaint_proxy);
             integration
                 .egui_ctx

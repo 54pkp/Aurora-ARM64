@@ -51,26 +51,28 @@ def outer(args):
                 scratch,
                 "/evidence",
             ]
-        for src, dest in [
+        launcher = (
+            "start-aurora-wayland" if args.name == "kwin" else "start-aurora-sway"
+        )
+        extra = [
             (
                 Path(__file__).with_name("odin3-session-test.py").resolve(),
                 "/session.py",
             ),
-            (
-                aurora / "start-aurora-sway",
-                "/app/Aurora-Linux-aarch64/start-aurora-sway",
-            ),
-            (root / "Sway-Odin3-aarch64", "/app/Aurora-Linux-aarch64/libexec/sway"),
-        ] + (
-            [
+            (aurora / launcher, "/app/Aurora-Linux-aarch64/" + launcher),
+        ]
+        if args.name.startswith("sway"):
+            extra.append(
+                (root / "Sway-Odin3-aarch64", "/app/Aurora-Linux-aarch64/libexec/sway")
+            )
+        if args.lab != "stock":
+            extra.append(
                 (
                     root / "Odin3-Sway-Rotation-Lab",
                     "/app/Aurora-Linux-aarch64/libexec/sway-rotation",
-                ),
-            ]
-            if args.lab != "stock"
-            else []
-        ):
+                )
+            )
+        for src, dest in extra:
             if src.is_symlink() or not src.exists() or src.resolve() != src:
                 raise SystemExit("Invalid session test package")
             cmd += ["--ro-bind", str(src), dest]
@@ -647,8 +649,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.lab != "stock" and not args.name.startswith("sway"):
         parser.error("Private rotation builds apply to Sway only")
-    if args.test == "session" and not args.name.startswith("sway"):
-        parser.error("Session test requires Sway")
+    if args.test == "session" and args.name not in ("kwin", "sway", "sway-vk"):
+        parser.error("Session test requires Sway or KWin")
+    if args.name == "kwin" and (args.stop != "supervisor" or args.screens):
+        parser.error("KWin tests use client termination and do not use grim")
     if args.screens and not args.menu:
         parser.error("Screens are only captured from an isolated menu test")
     if args.test != "session" and (args.stop != "supervisor" or args.game or args.menu):

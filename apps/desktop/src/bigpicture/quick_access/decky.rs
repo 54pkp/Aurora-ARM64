@@ -168,8 +168,11 @@ impl Panel {
         }
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
-        let version = installed.version.as_deref().unwrap_or_else(|| t!("Unknown"));
-        rows.heading(&t!("Decky Loader {version}", version = version));
+        if let Some(version) = installed.version.as_deref() {
+            rows.heading(&t!("Decky Loader {version}", version = version));
+        } else {
+            rows.heading("Decky Loader");
+        }
         if let Err(reason) = snapshot.runtime {
             rows.note(error_text(reason));
         }
@@ -185,7 +188,9 @@ impl Panel {
             rows.note(t!("Showing the first 256 plugins."));
         }
         let count = installed.plugins.len();
-        let value = if snapshot.runtime.is_ok() {
+        let value = if installed.unavailable {
+            t!("Unknown").to_owned()
+        } else if snapshot.runtime.is_ok() {
             let loaded = installed.plugins.iter().filter(|p| p.status == Status::Loaded).count();
             t!("{n} installed · {loaded} loaded", n = count, loaded = loaded)
         } else {

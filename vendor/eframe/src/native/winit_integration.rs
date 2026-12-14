@@ -72,9 +72,52 @@ pub fn create_egui_context(storage: Option<&dyn crate::Storage>) -> egui::Contex
     egui_ctx
 }
 
-/// The custom even `eframe` uses with the [`winit`] event loop.
+/// Wakes the root logic for a separate Wayland surface without asking the
+/// compositor to redraw an obscured launcher. Multiple notifications in
+/// flight are coalesced. This handle owns no timer or additional thread.
+#[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub struct LogicWake {
+    proxy: Arc<egui::mutex::Mutex<winit::event_loop::EventLoopProxy<UserEvent>>>,
+    queued: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+impl LogicWake {
+    fn id() -> egui::Id {
+        egui::Id::unique("eframe-private-logic-wake")
+    }
+
+    pub(crate) fn install(ctx: &egui::Context, proxy: Arc<egui::mutex::Mutex<winit::event_loop::EventLoopProxy<UserEvent>>>) {
+        let wake = Self { proxy, queued: Arc::default() };
+        ctx.data_mut(|data| data.insert_temp(Self::id(), wake));
+    }
+
+    /// The owning event loop's wake handle, if supported by this backend.
+    pub fn for_context(ctx: &egui::Context) -> Option<Self> {
+        ctx.data(|data| data.get_temp(Self::id()))
+    }
+
+    /// Request at most one pending logic pass. Returns false on shutdown.
+    pub fn request(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.queued.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        if self.proxy.lock().send_event(UserEvent::RequestLogic(self.queued.clone())).is_err() {
+            self.queued.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+}
+
+/// The custom event `eframe` uses with the [`winit`] event loop.
 #[derive(Debug)]
 pub enum UserEvent {
+    /// Run root logic without swapping the root EGL surface.
+    #[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+    RequestLogic(Arc<std::sync::atomic::AtomicBool>),
     /// A repaint is requested.
     RequestRepaint {
         /// What to repaint.

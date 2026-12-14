@@ -54,6 +54,7 @@ python3 tools/odin3-wayland-probe.py /path/to/unpacked/Aurora-Linux-aarch64
 | --- | --- |
 | [c1d9f2d](https://github.com/54pkp/Aurora-ARM64/actions/runs/49371346591) 的演示应用和虚拟屏幕 | SHA-256 `bf619fa7307abdb29674d7a448fbe3bbcf8958c7ae17152fa70078f888b9c9f4`。157 个测试通过，1 个忽略。掌机上 6 组分别覆盖 Sway 原版、私有库关闭和开启旋转试验，GLES2 和 Vulkan，60 和 120 Hz。各次均有 1920×1080 DMA-BUF、原生全屏及焦点。分别向管理进程、客户端和合成器发送 SIGTERM，各 2 组，均清理完毕。管理进程每次 1.1 秒空闲观察中 CPU tick 增量均为 0，不代表整个会话的开销 |
 | c1d9f2d 再开全屏测试客户端 | 两种渲染器都复现游戏失去全屏。测试客户端已经收到 1920×1080，随后捕捉到启动器额外的 set_fullscreen 请求。旧逻辑在失去全屏后会间隔 500 毫秒再次要求全屏。新增 [Sway IPC](https://github.com/swaywm/sway/blob/1.12/sway/sway-ipc.7.scd) 关闭事件恢复策略，回归要求同时验证第二窗口持续呈现及关闭后的返回 |
+| [4a39331](https://github.com/54pkp/Aurora-ARM64/actions/runs/49373741198) 双窗口回归 | SHA-256 `8f9b13afd928384a4ac7a4f8f36d5ca06315aca3f03dd7b39238e8df036b228b`。159 个测试通过，1 个忽略。为下列前 6 条命令分别增加 `--game`。5 组 120 Hz 各收到 240 帧，1 组 60 Hz 收到 120 帧。6 次均观察到 Aurora 失去全屏和焦点，探针取得全屏和焦点，探针退出后 Aurora 恢复全屏和焦点。退出会话无测试进程残留。虚拟屏回调数不能推算真实帧率、延迟或直出 |
 
 在已核对的解包根目录使用[测试工具](../tools/odin3-session-test.py)。测试窗口使用 [EGL 呈现探针](../tools/odin3-present.c)，不启动实际游戏。按 [Sway 的窗口匹配规则](https://github.com/swaywm/sway/blob/1.12/sway/sway.5.scd)区分平铺和浮动窗口。生产环境仍需覆盖非全屏游戏、启动器、多窗口、对话框、外屏和 Xwayland。
 
@@ -66,6 +67,31 @@ python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120 --lab ena
 python3 tools/odin3-wayland-matrix.py "$testdir" sway-vk session --hz 120 --lab enabled
 python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120 --game
 ```
+
+### 游戏内菜单与直出的关系
+
+在 [layer-shell](https://wayland.app/protocols/wlr-layer-shell-unstable-v1) 上按需创建独立的透明图层，先空提交，收到 configure 后应答并创建 EGL 窗口。主界面和游戏无需共享渲染上下文。关闭时必须销毁窗口、图层和连接。菜单在场时允许合成，关闭后由合成器和 DRM 共同决定是否能再次直出。在物理会话中，另查平面与 [wp_presentation](https://wayland.app/protocols/presentation-time) 的对应关系。虚拟屏没有面板响应时间。
+
+[d16fd57](https://github.com/54pkp/Aurora-ARM64/actions/runs/49375171475) 的测试包 SHA-256 为 `69286c3f2ce80575095bc99008f85abcc033c1a4237a437263e1fd0b87dc9195`。161 项通过，1 项忽略。掌机隔离会话中，测试输入依次打开主菜单、系统、Decky、关闭、系统、性能、关闭。实测 6 组 Sway、2 组 KWin 均创建及销毁两次，启动器文件描述符数回到原值，第二轮关闭的线程数与第一轮关闭一致。隔离画面中简体中文和半透明背景可见。没有连接实际 Decky、手柄、账号或实体面板。KWin 下没有通过 Sway IPC 确认焦点。
+
+| 合成器 | 并行探针 | 已呈现 / 测量帧数 | 首次打开 / 再开，毫秒 |
+| --- | --- | ---: | ---: |
+| Sway GLES2，120 Hz | 不取图 | 838 / 840 | 49.3 / 49.3 |
+| Sway Vulkan，120 Hz | 不取图 | 840 / 840 | 49.1 / 49.4 |
+| Sway GLES2，60 Hz，反向 | 不取图 | 419 / 420 | 49.0 / 49.2 |
+| Sway Vulkan，120 Hz，实验开 | 不取图 | 840 / 840 | 49.1 / 49.5 |
+| Sway GLES2，120 Hz | 取 4 幅画面 | 834 / 840 | 49.2 / 49.4 |
+| KWin，60 Hz | 不取图 | 420 / 420 | 40.4 / 16.4 |
+
+上述打开时间仅为发送模拟指令至测试程序发现 UI 状态标志的时间，受 8 毫秒采样步长影响。取图可能干扰合成。单次结果不能判断物理延迟、是否直出或谁更快。另两组不带测试窗口。新探针将测试程序观察值、主线程处理时刻和含可见内容的首帧呈现时刻分开，只有同源单调时钟才计算时间差。
+
+```sh
+python3 tools/odin3-wayland-matrix.py "$testdir" kwin session --menu --game
+python3 tools/odin3-wayland-matrix.py "$testdir" sway session --hz 120 --menu --game
+python3 tools/odin3-wayland-matrix.py "$testdir" sway-vk session --hz 120 --menu --game
+```
+
+`--screens` 仅允许在 Sway 隔离菜单用例下附加，要求根目录提供已校验的 Fedora ARM64 grim。只截取隔离虚拟输出并导出至新建临时目录。示例画面与原始跟踪不提交仓库。
 
 ## 必须独立验收的环节
 
