@@ -160,6 +160,25 @@ impl QuickAccess {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn preview_action(&mut self, action:&str) -> bool {
+        if self.section != Section::Decky || self.closing.is_some() || self.pending.press || self.pending.dir.is_some() {
+            return false;
+        }
+        let (item, dir) = match (self.decky.sample_label(),action) {
+            (Some("stale"),"edit") => ("sgsr-edit",None),
+            (Some("edit"),"adjust") => ("scale_mode",Some(Dir::Right)),
+            (Some("modified"),"review") => ("lsfg-review",None),
+            _ => return false,
+        };
+        let focus = &mut self.sections[self.section.index()].focus;
+        focus.current = Some(qa_id(item));
+        focus.by_pointer = false;
+        self.pending.dir = dir;
+        self.pending.press = dir.is_none();
+        true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn decky_label(&self) -> &'static str {
         self.decky.sample_label().unwrap_or("decky")
     }
@@ -341,7 +360,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         Section::Friends => friend_rows(&mut rows, bp, f),
         #[cfg(target_os = "linux")]
         Section::Decky => {
-            decky_nav = drawer.decky.show(&mut rows, f, bp.playback);
+            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, step);
             false
         }
     };

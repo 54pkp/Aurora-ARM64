@@ -413,6 +413,13 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         (b"prev", "decky"),
                         (b"lsfg", "lsfg"),
                         (None, "stale"),
+                        (b"edit", "edit"),
+                        (b"adjust", "modified"),
+                        (b"review", "review"),
+                        (b"back", "modified"),
+                        (b"back", "stale"),
+                        (b"edit", "edit"),
+                        (b"back", "stale"),
                         (b"back", "decky"),
                         (b"back", "closed"),
                     ]

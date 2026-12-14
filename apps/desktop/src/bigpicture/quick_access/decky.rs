@@ -35,6 +35,7 @@ struct Snapshot {
 
 pub(super) enum Navigation {
     Open(usize),
+    Focus(&'static str),
     Back,
 }
 
@@ -149,7 +150,7 @@ impl Panel {
         self.pending = None;
     }
 
-    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>, target: crate::bigpicture::Playback) -> Option<Navigation> {
+    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>, target: crate::bigpicture::Playback, step: super::Step) -> Option<Navigation> {
         self.collect();
         if self.snapshot.is_none() && self.pending.is_none() && rows.active {
             self.start(f, rows.ui.ctx().clone());
@@ -163,7 +164,7 @@ impl Panel {
                 return self.npu.show(rows, f, plugin);
             }
             if Route::of(&plugin.name) == Route::Lsfg {
-                return self.lsfg.show(rows, f, plugin, target);
+                return self.lsfg.show(rows, f, plugin, target, step);
             }
             return details(rows, plugin, snapshot.runtime);
         }
@@ -238,6 +239,10 @@ impl Panel {
                 self.detail = Some((i, std::mem::take(section)));
                 section.focus.current = Some(qa_id("decky-back"));
             }
+            Navigation::Focus(key) => {
+                *section = SectionState::default();
+                section.focus.current = Some(qa_id(key));
+            }
             Navigation::Back => {
                 self.back(section);
             }
@@ -245,6 +250,10 @@ impl Panel {
     }
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
+        if let Some(key) = self.lsfg.back() {
+            self.navigate(Navigation::Focus(key), section);
+            return true;
+        }
         if let Some((_, list)) = self.detail.take() {
             self.npu.leave();
             self.lsfg.leave();

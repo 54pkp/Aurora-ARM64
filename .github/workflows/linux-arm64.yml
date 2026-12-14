@@ -25,7 +25,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check isolated presentation accounting and packaging guards
-        run: python3 tools/test_odin3_scanout.py
+        run: |
+          python3 tools/test_odin3_scanout.py
+          python3 -B tools/test_odin3_lsfg.py Contract
       - name: Install native build and display dependencies
         run: |
           sudo apt-get update

@@ -1,7 +1,8 @@
 //! Strict view of schema 3 saved profiles and the layer's per-game reports.
 //! This path never imports the plugin, migrates files or polls the device.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Digest;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -42,6 +43,23 @@ const SECTIONS: [&[&str]; 3] = [
     &["cpu_boost_enabled", "thermal_target_c", "steam_tamer_enabled"],
 ];
 
+pub(super) const MODELS: &[&str] = &[
+    "r38_h1",
+    "motion_contour",
+    "r22_hinge",
+    "r20_narrow",
+    "phase_line_balanced",
+    "phase_line_quality",
+    "phase_line_fast",
+    "thin_center",
+    "thin_visibility",
+    "aperture",
+    "joint",
+    "subpixel",
+    "visibility",
+    "pyramid",
+    "r1",
+];
 const OVERRIDES: [&str; 3] = ["override_lsfg", "override_sgsr", "override_opt"];
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -52,7 +70,7 @@ pub(super) enum Issue {
     Version,
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub(super) struct Profile {
     pub fg_enabled: bool,
     pub fg_backend: String,
@@ -84,8 +102,15 @@ pub(super) struct Selected {
     pub inferred: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Revision {
+    pub base: String,
+    pub game: Option<String>,
+}
+
 #[derive(Debug)]
 pub(super) struct Snapshot {
+    pub revision: Option<Revision>,
     pub global: Result<Profile, Issue>,
     pub game: Option<Result<Selected, Issue>>,
     pub sample: Option<Sample>,
@@ -146,23 +171,7 @@ fn parse(raw: &Value) -> Result<Profile, Issue> {
     }
     let p: Profile = serde_json::from_value(raw.clone()).map_err(|_| Issue::Invalid)?;
     if !matches!(p.fg_backend.as_str(), "lsfg" | "odin")
-        || !matches!(
-            p.odin_model.as_str(),
-            "r1" | "pyramid"
-                | "visibility"
-                | "subpixel"
-                | "joint"
-                | "aperture"
-                | "thin_visibility"
-                | "thin_center"
-                | "phase_line_fast"
-                | "phase_line_quality"
-                | "phase_line_balanced"
-                | "r20_narrow"
-                | "r22_hinge"
-                | "r38_h1"
-                | "motion_contour"
-        )
+        || !MODELS.contains(&p.odin_model.as_str())
         || !matches!(p.scale_mode.as_str(), "auto" | "540p" | "720p" | "810p" | "900p" | "off")
         || !matches!(p.pipeline_order.as_str(), "pre_fg" | "post_fg")
         || !(2..=4).contains(&p.multiplier)
@@ -232,7 +241,7 @@ fn select(base: &Value, saved: Option<&Value>) -> Result<Selected, Issue> {
 // Open each component relative to an already-open directory. Do not
 // traverse symlinks, block on a FIFO, read another user's report or load
 // files of unbounded size.
-fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime), Issue> {
+fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime, String), Issue> {
     let mut file = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_PATH | libc::O_CLOEXEC)
@@ -271,6 +280,7 @@ fn read(root: &Path, parts: &[&str]) -> Result<(Value, SystemTime), Issue> {
     Ok((
         serde_json::from_slice(&buffer).map_err(|_| Issue::Invalid)?,
         meta.modified().map_err(map_io)?,
+        format!("{:x}", sha2::Sha256::digest(&buffer)),
     ))
 }
 
@@ -308,7 +318,7 @@ fn telemetry(home: &Path, runtime: Option<&Path>, id: u32) -> Option<Sample> {
     // Prefer the user's cache, followed by their own runtime. Never read
     // status-active or another title's log, even if it is newer.
     let candidate = |root: &Path, parts: &[&str]| {
-        let (value, modified) = read(root, parts).ok()?;
+        let (value, modified, _) = read(root, parts).ok()?;
         report(id, value, modified, SystemTime::now())
     };
     candidate(home, &[".cache", "lsfg-vk-sgsr", "live", &filename])
@@ -325,25 +335,41 @@ pub(super) fn snapshot(id: Option<u32>) -> Result<Snapshot, Issue> {
     let home = dirs.home_dir();
     let id = id.filter(|x| *x != 0);
     let sample = id.and_then(|id| telemetry(home, dirs.runtime_dir(), id));
-    let (global, game) = profiles(home, id);
-    Ok(Snapshot { global, game, sample })
+    let (global, game, revision) = profiles(home, id);
+    Ok(Snapshot {
+        global,
+        game,
+        sample,
+        revision,
+    })
 }
 
-fn profiles(home: &Path, id: Option<u32>) -> (Result<Profile, Issue>, Option<Result<Selected, Issue>>) {
-    let raw = read(home, &[".config", "lsfg-vk-sgsr", "global.json"]).map(|v| v.0);
-    let global = raw.as_ref().map_err(|e| *e).and_then(parse);
-    let game = if let (Ok(base), Ok(_), Some(id)) = (&raw, &global, id.filter(|id| *id != 0)) {
-        Some(
-            match read(home, &[".config", "lsfg-vk-sgsr", "profiles", &format!("{id}.json")]) {
-                Ok((stored, _)) => select(base, Some(&stored)),
-                Err(Issue::Missing) => select(base, None),
+type Profiles = (Result<Profile, Issue>, Option<Result<Selected, Issue>>, Option<Revision>);
+
+// Keep the digest of the very bytes rendered in the drawer. Rereading here
+// could allow a stale edit to overwrite a change made between the two reads.
+fn profiles(home: &Path, id: Option<u32>) -> Profiles {
+    let (base, _, hash) = match read(home, &[".config", "lsfg-vk-sgsr", "global.json"]) {
+        Ok(file) => file,
+        Err(issue) => return (Err(issue), None, None),
+    };
+    let global = parse(&base);
+    if global.is_err() {
+        return (global, None, None);
+    }
+    let mut revision = Revision { base: hash, game: None };
+    let game =
+        id.filter(|id| *id != 0).map(
+            |id| match read(home, &[".config", "lsfg-vk-sgsr", "profiles", &format!("{id}.json")]) {
+                Ok((stored, _, digest)) => {
+                    revision.game = Some(digest);
+                    select(&base, Some(&stored))
+                }
+                Err(Issue::Missing) => select(&base, None),
                 Err(e) => Err(e),
             },
-        )
-    } else {
-        None
-    };
-    (global, game)
+        );
+    (global, game, Some(revision))
 }
 
 #[cfg(test)]
@@ -454,6 +480,11 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), saved);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
         assert_eq!(profiles(&dir, Some(42)).1.unwrap().unwrap().overrides, [false; 3]);
+        let revision = profiles(&dir, Some(42)).2.unwrap();
+        assert_eq!(revision.game, None);
+        assert_eq!(revision.base, format!("{:x}", sha2::Sha256::digest(&saved)));
+        fs::write(folder.join("42.json"), &saved).unwrap();
+        assert_eq!(profiles(&dir, Some(42)).2.unwrap().game, Some(revision.base));
         symlink(&file, folder.join("1.json")).unwrap();
         assert_eq!(profiles(&dir, Some(1)).1.unwrap().unwrap_err(), Issue::Unreadable);
         fs::write(folder.join("2.json"), vec![b' '; MAX_BYTES as usize + 1]).unwrap();

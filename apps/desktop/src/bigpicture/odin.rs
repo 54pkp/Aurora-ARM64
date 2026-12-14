@@ -35,11 +35,12 @@ impl GameMenu {
 enum ProbeEvent {
     Key(Press),
     LsfgFixture,
+    Preview(&'static str),
 }
 
 // A small, one-way test port inside the disposable demo namespace only.
-// The only synthetic activation allowed is the main menu’s focused Home
-// row. No general confirm, text, account access, network, or system bus.
+// Only Home and allowlisted no-write preview controls can be activated.
+// No general confirm, text, account access, network, or system bus.
 fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     use std::{env, os::unix::net::UnixDatagram, path::Path};
     if !["AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"]
@@ -63,7 +64,13 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
         .spawn(move || {
             let mut buf = [0; 16];
             while let Ok(len) = socket.recv(&mut buf) {
-                let key = if fixture && &buf[..len] == b"lsfg" {
+                let key = if fixture && matches!(&buf[..len], b"edit" | b"adjust" | b"review") {
+                    ProbeEvent::Preview(match &buf[..len] {
+                        b"edit" => "edit",
+                        b"adjust" => "adjust",
+                        _ => "review",
+                    })
+                } else if fixture && &buf[..len] == b"lsfg" {
                     ProbeEvent::LsfgFixture
                 } else {
                     ProbeEvent::Key(match &buf[..len] {
@@ -425,6 +432,16 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         for event in keys.try_iter() {
             match event {
                 ProbeEvent::Key(key) => buttons.push(key),
+                ProbeEvent::Preview(action) => {
+                    if let Some(drawer) = &mut state.drawer
+                        && !drawer.closing
+                        && drawer.lsfg_fixture
+                        && drawer.keys.is_empty()
+                        && drawer.sheet.quick_access.as_mut().is_some_and(|q| q.preview_action(action))
+                    {
+                        drawer.dirty = true;
+                    }
+                }
                 ProbeEvent::LsfgFixture => {
                     if let Some(drawer) = &mut state.drawer
                         && drawer.last_label == Some("decky")

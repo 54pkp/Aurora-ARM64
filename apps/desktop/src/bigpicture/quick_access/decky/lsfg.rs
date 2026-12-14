@@ -1,6 +1,13 @@
-//! Read-only view of LSFG-VK + SGSR. Opening the plugin's legacy panel
+//! Native LSFG-VK + SGSR settings. Opening the plugin's legacy panel
 //! runs maintenance and can migrate settings, so never use it for a read.
+mod editor;
 mod model;
+mod save;
+
+use super::super::Step;
+use super::inventory::Status;
+use editor::{Action, Editor, Section};
+use save::Outcome;
 
 use self::model::{Issue, Profile, Sample, Snapshot};
 use super::inventory::Plugin;
@@ -23,20 +30,37 @@ pub(super) struct Panel {
     result: Option<Read>,
     global: bool,
     expanded: Option<usize>,
+    editor: Option<Editor>,
+    saving: Option<Receiver<Outcome>>,
+    notice: Option<Outcome>,
 }
 
 impl Panel {
     #[cfg(target_arch = "aarch64")]
     pub(super) fn sample_label(&self) -> Option<&'static str> {
+        if let Some(editor) = &self.editor {
+            return Some(editor.label());
+        }
         let Ok(Snapshot {
             sample: Some(s),
             global: Ok(_),
             game: Some(Ok(_)),
+            ..
         }) = self.result.as_ref()?
         else {
             return None;
         };
         Some(if Instant::now() < s.expires { "lsfg" } else { "stale" })
+    }
+
+    pub(super) fn back(&mut self) -> Option<&'static str> {
+        let edit = self.editor.as_mut()?;
+        if let Some(focus) = edit.back() {
+            return Some(focus);
+        }
+        let focus = edit.section.button();
+        self.editor = None;
+        Some(focus)
     }
 
     pub(super) fn leave(&mut self) {
@@ -79,12 +103,45 @@ impl Panel {
         f: &Frame<'_>,
         plugin: &Plugin,
         target: Playback,
+        step: Step,
     ) -> Option<Navigation> {
         if target != self.target {
             self.leave();
             self.target = target;
         }
         self.collect();
+        let preview = f.app.demo
+            && target == Playback::Steam(999901)
+            && plugin.status == Status::Unknown
+            && std::env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1")
+            && std::env::var("HOME").as_deref() == Ok("/tmp/home");
+        let writable = super::dedicated_session()
+            && !f.app.demo
+            && plugin.status == Status::Loaded
+            && plugin.api_version == Some(1)
+            && plugin.version.as_deref() == Some(VERSION)
+            && plugin.loaded_version.as_deref() == Some(VERSION)
+            && (target == Playback::Idle || target.profile().is_some_and(|id| id != 0));
+        if let Some(editor) = self.editor.as_mut() {
+            if !writable && !preview {
+                self.editor = None;
+                self.notice = Some(Outcome::Unverified);
+                return Some(Navigation::Focus("decky-back"));
+            }
+            return match editor.show(rows, step, preview)? {
+                Action::Back => Some(Navigation::Back),
+                Action::Focus(key) => Some(Navigation::Focus(key)),
+                Action::Submit(request) if writable && rows.active => {
+                    self.saving = Some(save::start(f, rows.ui.ctx().clone(), request));
+                    self.editor = None;
+                    self.result = None;
+                    self.notice = None;
+                    self.expanded = None;
+                    Some(Navigation::Focus("decky-back"))
+                }
+                Action::Submit(_) => None,
+            };
+        }
         if rows.button(qa_id("decky-back"), icons::BACK, t!("Back to plugins"), "", false) {
             return Some(Navigation::Back);
         }
@@ -96,6 +153,20 @@ impl Panel {
             rows.note(t!("This plugin version has not been verified. Settings were left untouched."));
             return None;
         }
+        if let Some(rx) = self.saving.as_ref() {
+            self.notice = Some(match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Outcome::Partial,
+                Err(TryRecvError::Empty) => {
+                    rows.note(t!("Saving settings…"));
+                    return None;
+                }
+            });
+            self.saving = None;
+        }
+        if let Some(outcome) = self.notice {
+            rows.note(outcome.text());
+        }
         if self.pending.is_none() && self.result.is_none() && rows.active {
             self.refresh(f, rows.ui.ctx().clone());
         }
@@ -103,9 +174,11 @@ impl Panel {
             rows.note(t!("Reading local settings…"));
             return None;
         }
-        rows.note(t!(
-            "Read only. Refresh for a new sample. Saved settings may differ from the running game."
-        ));
+        rows.note(if writable {
+            t!("Saved settings can differ from the running game. Refresh to sample again.")
+        } else {
+            t!("Read only. Refresh for a new sample. Saved settings may differ from the running game.")
+        });
         if target == Playback::Multiple {
             rows.note(t!("Several games are running. Only global settings are shown."));
         } else if let Playback::Shortcut { profile: None, .. } = target {
@@ -125,6 +198,8 @@ impl Panel {
                 false,
             ) {
                 self.global = !self.global;
+                self.expanded = None;
+                self.notice = None;
                 rows.ui.ctx().request_repaint();
             }
         }
@@ -135,6 +210,29 @@ impl Panel {
                     telemetry(rows, data.sample.as_ref());
                 }
                 let selected = if !self.global { data.game.as_ref() } else { None };
+                if (writable || preview)
+                    && let (Ok(global), Some(revision)) = (&data.global, &data.revision)
+                {
+                    let scope = match selected {
+                        Some(Ok(game)) => target
+                            .profile()
+                            .filter(|id| *id != 0)
+                            .map(|id| (id, &game.profile, game.overrides)),
+                        Some(Err(_)) => None,
+                        None if self.global || target == Playback::Idle => Some((0, global, [false; 3])),
+                        None => None,
+                    };
+                    if let Some((id, profile, flags)) = scope {
+                        for (index, section) in [Section::Frames, Section::Upscale].into_iter().enumerate() {
+                            let from = if flags[index] { t!("Per-game") } else { t!("Global") };
+                            if rows.button(qa_id(section.button()), icons::SLIDERS, section.title(), from, false) {
+                                self.editor = Editor::new(section, id, flags[index], revision, global, profile);
+                                self.notice = None;
+                                return Some(Navigation::Focus("lsfg-cancel"));
+                            }
+                        }
+                    }
+                }
                 match (&data.global, selected) {
                     (Err(issue), _) | (_, Some(Err(issue))) => rows.note(message(*issue)),
                     (Ok(_), Some(Ok(game))) => {
@@ -150,6 +248,7 @@ impl Panel {
         }
         rows.gap(12.0);
         if rows.button(qa_id("lsfg-refresh"), icons::REFRESH, t!("Refresh"), "", false) {
+            self.notice = None;
             self.refresh(f, rows.ui.ctx().clone());
             rows.ui.ctx().request_repaint();
         }
