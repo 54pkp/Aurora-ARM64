@@ -1362,7 +1362,13 @@ fn headless_host_available() -> bool {
 }
 
 /// Valve's engine library in the Steam folder, which the host loads.
-const ENGINE_LIB: &str = if cfg!(windows) { "steamclient64.dll" } else { "linux64/steamclient.so" };
+const ENGINE_LIB: &str = if cfg!(windows) {
+    "steamclient64.dll"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linuxarm64/steamclient.so"
+} else {
+    "linux64/steamclient.so"
+};
 
 /// The official client is open, so a second global instance can't start.
 fn official_steam_open() -> bool {
@@ -1587,6 +1593,9 @@ pub(crate) fn run_through_host_cancellable(
     let root = local::find_steam_root().ok_or("no Steam install found for the headless host")?;
 
     let mut cmd = Command::new(&bin);
+    // glibc reads this path at process startup, before steamhost calls dlopen.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    cmd.env("LD_LIBRARY_PATH", format!("{0}/steamrtarm64:{0}/lib/aarch64-linux-gnu:{0}", root.display()));
     // Valve's switches for no assert minidumps, crash dialog or monitor, and
     // -nofriendsui: otherwise the engine leaves sending our persona to the
     // web Friends UI (steamwebhelper), which the host doesn't run, so Steam

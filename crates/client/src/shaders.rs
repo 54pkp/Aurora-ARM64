@@ -135,7 +135,8 @@ fn done_file(app_id: model::AppId) -> PathBuf {
 }
 
 fn replayer() -> Option<PathBuf> {
-    Some(local::find_steam_root()?.join("ubuntu12_64").join("fossilize_replay")).filter(|p| p.is_file())
+    let runtime = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { "steamrtarm64" } else { "ubuntu12_64" };
+    Some(local::find_steam_root()?.join(runtime).join("fossilize_replay")).filter(|p| p.is_file())
 }
 
 /// The game's shaders, if there are some to compile before it starts.

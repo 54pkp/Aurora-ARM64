@@ -1,0 +1,87 @@
+name: Linux ARM64
+
+on:
+  push:
+    branches: [codex/linux-arm64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build and display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev \
+            libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
+            dbus-x11 xauth x11-utils xvfb
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Compile Aurora and Linux helpers
+        run: cargo build --release --locked -p aurora -p steamhost -p vk_overlay -p html_shim -p html_helper
+      - name: Verify native binaries and package
+        run: |
+          name=Aurora-Linux-aarch64
+          mkdir -p "dist/$name"
+          for binary in aurora steamhost libVkLayer_aurora_overlay.so libaurora_htmlsurface.so aurora-html-helper; do
+            file="target/release/$binary"
+            readelf -h "$file" | grep -E 'Machine: +AArch64$'
+            ldd "$file" > "$RUNNER_TEMP/dependencies.txt"
+            if grep 'not found' "$RUNNER_TEMP/dependencies.txt"; then exit 1; fi
+            cp "$file" "dist/$name/"
+          done
+          cp LICENSE README.md "dist/$name/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aurora-Linux-aarch64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Verify the demo window without a Steam account
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash -eu <<'EOF'
+          dist/Aurora-Linux-aarch64/aurora --separate --demo --no-local --no-auto-login --steam-deck=window &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            sleep 1
+            kill -0 "$pid"
+            if xwininfo -root -tree | grep -i 'Aurora'; then
+              sleep 3
+              kill -0 "$pid"
+              exit 0
+            fi
+          done
+          xwininfo -root -tree
+          exit 1
+          EOF
+      - name: Run platform-neutral tests
+        run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper

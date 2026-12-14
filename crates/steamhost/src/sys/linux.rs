@@ -1,4 +1,4 @@
-//! Linux: Valve's `linux64/steamclient.so`, loaded with `dlopen`, and its
+//! Linux: Valve's native `steamclient.so`, loaded with `dlopen`, and its
 //! Itanium RTTI class names.
 
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -13,7 +13,7 @@ pub const UTILS_CLASS: &str = "15IClientUtilsMap";
 pub struct Lib(*mut c_void);
 
 impl Lib {
-    /// Loads `<root>/linux64/steamclient.so` with Steam's usual environment.
+    /// Loads the native Steam SDK library with Steam's usual environment.
     /// Must run before any other thread starts (it sets env vars).
     pub fn open(root: &Path) -> Result<Lib, String> {
         if let Some(pid) = steam_running() {
@@ -26,7 +26,8 @@ impl Lib {
     }
 
     pub fn dlopen(root: &Path) -> Result<Lib, String> {
-        let so = root.join("linux64/steamclient.so");
+        let sdk = if cfg!(target_arch = "aarch64") { "linuxarm64" } else { "linux64" };
+        let so = root.join(sdk).join("steamclient.so");
         let c = CString::new(so.to_string_lossy().as_bytes()).unwrap();
         // SAFETY: plain dlopen of a path we built.
         let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -60,19 +61,26 @@ pub const NO_DUMPS: &str = "/dev/null/steamhost-no-dumps";
 /// Must run before any other thread starts.
 pub fn steam_env(root: &Path) -> Result<std::path::PathBuf, String> {
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-    // Same list steam.sh uses, so helpers like gldriverquery find their libs.
-    let rt = root.join("ubuntu12_32/steam-runtime/run.sh");
-    let rt_paths = std::process::Command::new(&rt)
-        .arg("--print-steam-runtime-library-paths")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default();
-    let mut ld = format!("{0}/ubuntu12_64:{0}/ubuntu12_32:{0}", root.display());
-    if !rt_paths.is_empty() {
-        ld = format!("{ld}:{rt_paths}");
-    }
+    // ARM Steam ships native runtime libraries instead of the x86 run.sh.
+    let (rt_paths, ld) = if cfg!(target_arch = "aarch64") {
+        let paths = format!("{0}/steamrtarm64:{0}/lib/aarch64-linux-gnu", root.display());
+        let ld = format!("{paths}:{}", root.display());
+        (paths, ld)
+    } else {
+        let rt = root.join("ubuntu12_32/steam-runtime/run.sh");
+        let paths = std::process::Command::new(&rt)
+            .arg("--print-steam-runtime-library-paths")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let mut ld = format!("{0}/ubuntu12_64:{0}/ubuntu12_32:{0}", root.display());
+        if !paths.is_empty() {
+            ld = format!("{ld}:{paths}");
+        }
+        (paths, ld)
+    };
     // SAFETY: single-threaded at this point (called first thing from main).
     unsafe {
         std::env::set_var("SteamPath", &root);
