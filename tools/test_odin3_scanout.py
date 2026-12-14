@@ -227,6 +227,118 @@ class Trial(unittest.TestCase):
             self.assertFalse(state["direct"])
             self.assertEqual(state["transitions"], 2)
 
+    def test_flip_diagnostics_cannot_be_enabled_for_stock_or_virtual(self):
+        for args in (
+            ["--panel"],
+            ["--rehearse", "--lab", "on"],
+            ["--headless", "--lab", "off"],
+        ):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(os, "geteuid", return_value=1000, create=True),
+                mock.patch("sys.argv", ["probe", ".", "sway", "--flips", *args]),
+                self.assertRaisesRegex(RuntimeError, "flip correlation"),
+            ):
+                scan["main"]()
+
+    def test_match_unique_hardware_completions_in_time_and_sequence(self):
+        parse = scan["parse_flips"]
+        join = scan["join_flips"]
+        # The same sequence counter can occur on different outputs and can
+        # wrap. FB identifiers alone are reused and aren't evidence.
+        raw = "".join(
+            f"[drm.c:42] Odin flip {i} {i * 10000000} 257 68 {10 + i % 3} 8\n"
+            for i in range(1, 6)
+        )
+        raw += "Odin flip 1 10000000 14 68 99 8\n"
+        keys = [[i, i * 10000000] for i in range(1, 6)]
+        flips = parse(raw)
+        readings = [
+            {
+                "planes": [
+                    {
+                        "panel_crtc": 257,
+                        "crtc": 257,
+                        "plane": 68,
+                        "type": "primary",
+                        "stable": True,
+                        "fb": 10 + i % 3,
+                        "t_ns": i * 10000000 + 1000,
+                        "rotation_mask": 8,
+                    }
+                ]
+            }
+            for i in range(1, 5)
+        ]
+        result = join(readings, keys, flips, 100)
+        self.assertEqual(result["state"], "aligned")
+        self.assertEqual(
+            join(readings, keys + [[2, 68000000]], flips, 100)["state"], "conflicting"
+        )
+        self.assertEqual(
+            join(readings, keys + [[27, 20000000]], flips, 100)["state"], "conflicting"
+        )
+        self.assertEqual(
+            (result["matched"], result["snapshots"], result["framebuffers"]), (5, 4, 3)
+        )
+        self.assertEqual(join(readings, keys, {}, 100)["state"], "incomplete")
+        self.assertEqual(
+            join(readings, keys + keys[:1], flips, 100)["state"], "conflicting"
+        )
+        self.assertEqual(
+            join(readings, keys, parse(raw + raw), 100)["state"], "conflicting"
+        )
+        self.assertEqual(
+            join(readings, keys[:-1] + [[5, 50000001]], flips, 100)["state"],
+            "incomplete",
+        )
+        self.assertEqual(
+            join(readings, keys, parse(raw.replace(" 68 11 8", " 89 11 8")), 100)[
+                "state"
+            ],
+            "conflicting",
+        )
+        self.assertEqual(
+            join(readings, keys, parse(raw.replace(" 68 11 8", " 68 11 2")), 100)[
+                "state"
+            ],
+            "conflicting",
+        )
+        readings[0]["planes"][0]["fb"] = 12
+        self.assertEqual(join(readings, keys, flips, 100)["state"], "aligned")
+        readings[0]["planes"][0]["fb"] = 10
+        self.assertEqual(join(readings, keys, flips, 100)["state"], "unconfirmed")
+        readings[0]["planes"][0]["panel_crtc"] = 14
+        self.assertEqual(join(readings, keys, flips, 100)["state"], "incomplete")
+        self.assertEqual(
+            parse(
+                "TEST_ONLY 6 2000000 257 68 11 8\nOdin flip 0 10000000 257 68 11 8\nOdin flip 1 123 257 68 11 8\n"
+            ),
+            {},
+        )
+
+    @mock.patch.object(time, "CLOCK_MONOTONIC", 1, create=True)
+    def test_flip_join_is_optional_and_cannot_upgrade_a_failing_phase(self):
+        data = sample()
+        data["columns"].append("sequence")
+        for i, row in enumerate(data["frames"]):
+            row.append(i + 1)
+        edges = [950000000, 1050000000, 2900000000, 3000000000]
+        result = scan["summarize"](data, edges, collect_keys=True)
+        for stage in scan["PHASES"]:
+            phase = result["phases"][stage]
+            self.assertEqual(len(phase["_feedback"]), phase["presented"])
+        self.assertNotIn("_feedback", scan["summarize"](data, edges)["phases"]["menu"])
+        trial = {
+            "scope": "panel",
+            "report": result,
+            "observations": {p: [] for p in scan["PHASES"]},
+        }
+        self.assertEqual(
+            scan["evidence"](trial, {})["physical"]["menu"]["verdict"], "no-zero-copy"
+        )
+        self.assertIsNone(scan["evidence"]({"scope": "virtual"}, {})["physical"])
+
     def test_phase_separation(self):
         report = self.measure(sample())
         full, menu, resumed = report["phases"].values()

@@ -62,15 +62,20 @@
  static bool init_plane(struct wlr_drm_backend *drm,
  		struct wlr_drm_plane *p, const drmModePlane *drm_plane) {
  	uint32_t id = drm_plane->plane_id;
-@@ -175,6 +205,7 @@
+@@ -175,6 +205,12 @@
  	p->id = id;
  	p->props = props;
  	p->initial_crtc_id = drm_plane->crtc_id;
 +	p->odin_rotations = odin_plane_rotations(drm, p);
++	const char *trace = getenv("WLR_ODIN_TRACE_FLIPS");
++	if (trace && strcmp(trace, "1") == 0 && p->type == DRM_PLANE_TYPE_PRIMARY &&
++			drm->iface == &atomic_iface && !drm->parent) {
++		p->odin_trace_left = 4096;
++	}
  
  	for (size_t i = 0; i < drm_plane->count_formats; ++i) {
  		// Force a LINEAR layout for the cursor if the driver doesn't support
-@@ -419,6 +450,28 @@
+@@ -419,6 +455,28 @@
  	assert(wlr_output_is_drm(wlr_output));
  	struct wlr_drm_connector *conn = wl_container_of(wlr_output, conn, output);
  	return conn;
@@ -99,7 +104,7 @@
  }
  
  static void layer_handle_addon_destroy(struct wlr_addon *addon) {
-@@ -578,6 +631,15 @@
+@@ -578,6 +636,15 @@
  		crtc->primary->queued_release_point = 0;
  	}
  
@@ -115,7 +120,7 @@
  	crtc->primary->viewport = state->primary_viewport;
  	if (crtc->cursor != NULL) {
  		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
-@@ -796,6 +858,8 @@
+@@ -796,6 +863,8 @@
  
  	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
  	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
@@ -124,7 +129,7 @@
  
  	return true;
  }
-@@ -839,6 +903,13 @@
+@@ -839,6 +908,13 @@
  	const struct wlr_output_state *state = conn_state->base;
  	struct wlr_drm_connector *conn = conn_state->connector;
  	struct wlr_output *output = &conn->output;
@@ -138,7 +143,7 @@
  
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
-@@ -1004,6 +1075,13 @@
+@@ -1004,6 +1080,13 @@
  	}
  
  	ok = drm_commit(drm, &pending_dev, flags, test_only);
@@ -152,9 +157,25 @@
  
  out:
  	drm_connector_state_finish(&pending);
+@@ -2079,6 +2162,15 @@
+ 		.refresh = mhz_to_nsec(conn->refresh),
+ 		.flags = present_flags,
+ 	};
++	// Match the physical completion event to wp_presentation. The KMS
++	// backend alone cannot tell whether the client bypassed composition.
++	if (plane->odin_trace_left && plane->current_fb && present_event.presented) {
++		uint64_t ns = (uint64_t)tv_sec * 1000000000 + (uint64_t)tv_usec * 1000;
++		wlr_drm_conn_log(conn, WLR_DEBUG, "Odin flip %u %"PRIu64" %u %"PRIu32
++			" %"PRIu32" %"PRIu32, seq, ns, crtc_id, plane->id,
++			plane->current_fb->id, plane->viewport.odin_rotation);
++		plane->odin_trace_left--;
++	}
+ 	wlr_output_send_present(&conn->output, &present_event);
+ 
+ 	if (drm->session->active) {
 --- a/include/backend/drm/drm.h
 +++ b/include/backend/drm/drm.h
-@@ -16,11 +16,13 @@
+@@ -16,11 +16,14 @@
  #include "backend/drm/renderer.h"
  
  struct wlr_drm_viewport {
@@ -165,6 +186,7 @@
  
  struct wlr_drm_plane {
 +	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
++	unsigned odin_trace_left; // Per-plane cap, only in the private probe
  	uint32_t type;
  	uint32_t id;
  

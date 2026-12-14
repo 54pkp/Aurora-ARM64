@@ -90,7 +90,7 @@ def zero_runs(rows, threshold):
     return longest, first
 
 
-def summarize(data, edges):
+def summarize(data, edges, *, collect_keys=False):
     require(
         data.get("ok") and data["fullscreen"] and data["size"] == [1920, 1080],
         "not native fullscreen",
@@ -159,6 +159,10 @@ def summarize(data, edges):
             "latency_ms": percentiles([r["submit_to_present_ns"] for r in shown]),
             "refresh_ns": sorted({r["refresh_ns"] for r in shown}),
         }
+        if collect_keys:
+            result["phases"][name]["_feedback"] = [
+                [r["sequence"], r["present_ns"]] for r in shown
+            ]
     eligible = [
         r for r in rows if r["state"] == "presented" and r["submit_ns"] >= closed
     ]
@@ -633,7 +637,9 @@ def client(args):
         phase("resumed")
         require(game.wait(timeout=5) == 0, "test surface failed")
         out.seek(0)
-        result = summarize(json.load(out), [start, opened, close_sent, closed])
+        result = summarize(
+            json.load(out), [start, opened, close_sent, closed], collect_keys=args.flips
+        )
         print(json.dumps({"result": result}), flush=True)
 
 
@@ -715,6 +721,7 @@ def switches(args):
         + (["--pages"] if args.pages else [])
         + (["--screens"] if args.screens else [])
         + (["--lsfg"] if args.lsfg else [])
+        + (["--flips"] if args.flips else [])
     )
 
 
@@ -785,6 +792,8 @@ def compositor(args, root, env):
         if args.lab == "on":
             env["WLR_ODIN_SCANOUT_ROTATION"] = "1"
     if physical:
+        if args.flips:
+            env["WLR_ODIN_TRACE_FLIPS"] = "1"
         env.update(
             WLR_BACKENDS="drm,libinput",
             WLR_LIBINPUT_NO_DEVICES="1",
@@ -913,7 +922,108 @@ def panel_sample(rows, buffer, transform, window):
     )
 
 
-def evidence(result):
+def parse_flips(raw):
+    """Index the lab's page-flip completions, never a submitted TEST_ONLY."""
+    flips = {}
+    # Key by both fields carried by wp_presentation; sequence wraps and
+    # different CRTCs can have identical counters. Refuse duplicate records.
+    for line in raw.splitlines():
+        match = re.search(
+            r"\bOdin flip (\d{1,10}) (\d{1,20}) (\d{1,10}) (\d{1,10}) (\d{1,10}) (\d{1,10})\s*$",
+            line,
+        )
+        if not match:
+            continue
+        seq, at, crtc, plane, fb, request = map(int, match.groups())
+        if not (
+            0 < seq < 2**32
+            and 0 < at < 2**63
+            and at % 1000 == 0
+            and all(0 < n < 2**32 for n in (crtc, plane, fb))
+            and request in (0, 2, 8)
+        ):
+            continue
+        key = (crtc, seq, at)
+        flips[key] = None if key in flips else (plane, fb, request)
+    return flips
+
+
+def join_flips(records, feedback, flips, hz):
+    """Corroborate kernel completion metadata without claiming ownership.
+
+    DRM plane attributes can reflect the next queued frame. Check against
+    the nearest adjacent flip on either side within one and a half periods.
+    The actual Wayland-to-DRM join on (sequence, timestamp) is always exact.
+    """
+    controllers = {p.get("panel_crtc") for rec in records for p in rec["planes"]}
+    if len(controllers) != 1 or not all(controllers) or not feedback:
+        return {"state": "incomplete"}
+    (crtc,) = controllers
+    frames = []
+    duplicate = 0
+    seen_seq = set()
+    seen_time = set()
+    for seq, at in feedback:
+        key = (crtc, seq, at)
+        if seq in seen_seq or at in seen_time or (key in flips and flips[key] is None):
+            duplicate += 1
+        elif key in flips:
+            frames.append((at, *flips[key]))
+        seen_seq.add(seq)
+        seen_time.add(at)
+    ids = {p for _, p, _, _ in frames}
+    buffers = {fb for _, _, fb, _ in frames}
+    rotations = {req for *_, req in frames}
+    snapshots = 0
+    if len(ids) == 1:
+        (plane,) = ids
+        for rec in records:
+            selected = [
+                p
+                for p in rec["planes"]
+                if p.get("crtc") == crtc
+                and p.get("plane") == plane
+                and p.get("type") == "primary"
+            ]
+            if len(selected) != 1 or not selected[0].get("stable"):
+                continue
+            p = selected[0]
+            stamp = p["t_ns"]
+            prev = next((f for f in reversed(frames) if f[0] <= stamp), None)
+            nxt = next((f for f in frames if f[0] > stamp), None)
+            if (
+                prev
+                and stamp <= frames[-1][0]
+                and any(
+                    f
+                    and abs(stamp - f[0]) * hz <= 1500000000
+                    and f[2] == p.get("fb")
+                    and (f[3] or 1) == p.get("rotation_mask")
+                    for f in (prev, nxt)
+                )
+            ):
+                snapshots += 1
+    if duplicate or len(ids) > 1 or len(rotations) > 1:
+        state = "conflicting"
+    elif len(frames) != len(feedback) or len(records) < 3 or len(buffers) < 2:
+        state = "incomplete"
+    elif snapshots != len(records):
+        state = "unconfirmed"
+    else:
+        state = "aligned"
+    return {
+        "state": state,
+        "matched": len(frames),
+        "expected": len(feedback),
+        "duplicate": duplicate,
+        "snapshots": snapshots,
+        "planes": sorted(ids),
+        "framebuffers": len(buffers),
+        "requested_rotation": sorted(rotations),
+    }
+
+
+def evidence(result, flips=None):
     """Report agreement among independent indicators, never a guessed pass."""
     if result["scope"] != "panel":
         return {"scope": "virtual", "physical": None}
@@ -964,7 +1074,13 @@ def evidence(result):
             verdict = "primary-consistent"
         else:
             verdict = "insufficient"
+        trace = None
+        if flips is not None:
+            trace = join_flips(records, phase.get("_feedback", []), flips, report["hz"])
+            if verdict == "primary-consistent" and trace["state"] != "aligned":
+                verdict = "trace-" + trace["state"]
         stages[stage] = {
+            **({"flip_trace": trace} if trace is not None else {}),
             "verdict": verdict,
             "samples": types,
             "framebuffers": len(fbs),
@@ -1090,7 +1206,9 @@ def execute(args):
             if "report" not in result:
                 print(json.dumps({"failed": result["log_counts"]}), file=sys.stderr)
     if not args.stress:
-        result["scanout"] = evidence(result)
+        result["scanout"] = evidence(result, parse_flips(raw) if args.flips else None)
+        for p in result["report"]["phases"].values():
+            p.pop("_feedback", None)
     print(json.dumps(result), flush=True)
 
 
@@ -1118,6 +1236,7 @@ def check_panel(args):
                 "LD_PRELOAD",
                 "LD_LIBRARY_PATH",
                 "WLR_ODIN_SCANOUT_ROTATION",
+                "WLR_ODIN_TRACE_FLIPS",
             )
         ),
         "not a free, clean session",
@@ -1202,11 +1321,28 @@ def main():
         action="store_true",
         help="verify the native plugin panel with virtual data",
     )
+    p.add_argument(
+        "--flips",
+        action="store_true",
+        help="match DRM completions, only for the private Sway panel lab",
+    )
     group = p.add_mutually_exclusive_group(required=True)
     for name in ("rehearse", "panel", "client", "headless"):
         group.add_argument("--" + name, action="store_true")
     args = p.parse_args()
     require(os.geteuid() != 0, "run unprivileged")
+    require(
+        not args.flips
+        or (
+            (args.panel or args.client)
+            and args.lab != "stock"
+            and args.compositor.startswith("sway")
+            and not args.stress
+            and not args.pages
+            and not args.lsfg
+        ),
+        "flip correlation needs an isolated Sway panel lab",
+    )
     args.pages |= args.lsfg
     require(
         not args.screens

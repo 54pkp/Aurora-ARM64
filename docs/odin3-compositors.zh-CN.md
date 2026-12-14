@@ -112,6 +112,14 @@ python3 tools/odin3-scanout-test.py "$testdir" --rehearse kwin --hz 60
 - `primary-consistent` 需要整个阶段已呈现帧均有零拷贝、硬件时钟和硬件完成标记，满足连续帧数、无超时，且至少三组样本由同一内屏主平面覆盖全部输出，观察到至少两个不同的缓冲编号，方向、源区、目标区和格式匹配。其他叠加平面、对应日志明确关停直出或实验旋转失败时不能作此判断。硬件光标单独处理。
 - wlroots 的[场景日志](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/types/scene/wlr_scene.c#L2441-2470)仅在决策切换时打印。未收到日志保留未知。方向分为横向客户端缓冲交给 KMS 旋转、客户端已预旋转两类。记录结果代表各项信号吻合，无法仅从内核帧缓冲编号反推出所属进程，仍需检查四角方向、HDR 和触摸对应关系。独立物理测试前不选定最终合成器。虚拟输出统一记录为 `physical: null`。
 
+### 用翻页完成事件核对每帧
+
+只对独立实验包的实体测试额外传入 `--flips`。工具在专用 Sway 进程内设置 `WLR_ODIN_TRACE_FLIPS=1`。虚拟会话、KWin、系统 Sway 和没有指定实验库的测试不能打开这个选项。正常使用不记录每帧。实验库单个主平面至多记录 4096 条，临时日志在测试结束后关闭，只输出统计结果。带逐帧日志的结果用于验证链路，性能对照需要关掉逐帧日志另测。
+
+1. wlroots 0.20.2 在 [DRM 翻页回调](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/backend/drm/drm.c#L2009-2082)中将排队的缓冲设为当前帧，准备呈现序号和时间戳。[Wayland 呈现反馈](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/types/wlr_presentation_time.c#L244-303)沿用这些值，并在合成路径清除零拷贝位。记录已完成翻页的控制器、主平面、缓冲编号、请求的旋转、序号和纳秒时间。提交意图或单独的 TEST_ONLY 不算完成。
+2. 按内屏控制器、序号和单调时间戳精确配对。拒绝缺项、序号为零、重复的序号或时间、试验期间更换控制器或主平面。要求同阶段至少两个缓冲编号。DRM 属性查询可能提前看到已排队的下一个缓冲，因此只读快照与相邻的上一次或下一次反馈对照，限制在 1.5 个刷新周期以内，并逐一核对编号和旋转。这个容差不用于反馈和完成事件之间的配对。
+3. `flip_trace.state=aligned` 仅说明两种记录与只读快照一致。多主平面、叠加平面、无零拷贝位、合成器报告矛盾等仍按原条件判定。当显式要求对齐时，缺少证据会使结论从 `primary-consistent` 降为无法确认。没有匹配时不据此断言必然发生拷贝。Windows 合成数据只验证判断逻辑，尚未采集候选会话的实体翻页。
+
 ## 复测入口
 
 [隔离脚本](../tools/odin3-wayland-matrix.py)使用[共用的 Bubblewrap 隔离检查](../tools/odin3-wayland-probe.py)。工作目录仅放已校验的测试文件。将 Aurora-Linux-aarch64、Sway-Odin3-aarch64、可选 Odin3-Sway-Rotation-Lab 按归档目录解开，将 [odin3-present](../tools/odin3-present.c) 可执行文件放在同一级。可选的 Fedora 44 已验签 RPM 解至 fedora/usr。客户端只使用演示数据。每行是单独一次测试。
