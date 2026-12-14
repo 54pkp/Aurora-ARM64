@@ -181,6 +181,36 @@ pub(crate) struct ChatLayoutCache {
     pub total: f32,
 }
 
+/// Profile targets come only from Aurora's own launches. Do not pick the
+/// newest process when a game, shortcut or second launch might still run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Playback {
+    #[default]
+    Idle,
+    Steam(AppId),
+    Shortcut { serial: u64, profile: Option<AppId> },
+    Multiple,
+}
+
+impl Playback {
+    fn resolve(steam: Option<AppId>, shortcuts: &[crate::builtin::library::RunningShortcut]) -> Self {
+        match (steam.filter(|id| *id != 0), shortcuts) {
+            (None, []) => Self::Idle,
+            (Some(id), []) => Self::Steam(id),
+            (None, [one]) => Self::Shortcut { serial: one.launch_id, profile: one.app_id.filter(|id| *id != 0) },
+            _ => Self::Multiple,
+        }
+    }
+
+    fn profile(self) -> Option<AppId> {
+        match self {
+            Self::Steam(id) => Some(id),
+            Self::Shortcut { profile, .. } => profile,
+            Self::Multiple | Self::Idle => None,
+        }
+    }
+}
+
 /// Game overlays navigate in a separate Big Picture state. The launcher
 /// underneath the game keeps its own page stack, focus, scroll and keyboard.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
@@ -194,6 +224,7 @@ enum PictureSurface {
 #[derive(Default)]
 pub struct BigPicture {
     surface: PictureSurface,
+    playback: Playback,
     pub active: bool,
     pub(crate) deck_preview: bool,
     /// `--bigpicture=window`: stay in a window (previews, testing).
@@ -713,8 +744,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         viewport.focused.unwrap_or(i.raw.focused) && viewport.minimized != Some(true)
     });
     // A game launched by Aurora owns Guide while the client is in the background.
-    let playing = app.state.playing.is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shortcuts = if app.bigpicture.active && !app.demo && !app.exiting {
+        screens::with_library(app, &mut vec![], |library, _| library.running_shortcuts()).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
+    bp.playback = Playback::resolve(app.state.playing, &shortcuts);
+    let playing = bp.playback != Playback::Idle;
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
     for event in rx.try_iter() {
@@ -1937,6 +1977,24 @@ pub(crate) fn glyph_for(p: Press, pad: bool) -> (&'static str, bool) {
 #[cfg(test)]
 mod guide_tests {
     use super::*;
+
+    #[test]
+    fn launched_shortcuts_keep_their_own_profiles_and_never_resolve_an_ambiguous_target() {
+        use crate::builtin::library::RunningShortcut;
+        let one = RunningShortcut { launch_id: 7, pid: 1234, app_id: Some(3_000_000_123) };
+        let two = RunningShortcut { launch_id: 8, ..one };
+        assert_eq!(Playback::resolve(None, &[]), Playback::Idle);
+        assert_eq!(Playback::resolve(Some(70300), &[]).profile(), Some(70300));
+        assert_ne!(Playback::resolve(None, &[one]), Playback::resolve(None, &[two]));
+        assert_eq!(Playback::resolve(None, &[one]).profile(), one.app_id);
+        for selection in [Playback::resolve(None, &[one, two]), Playback::resolve(Some(70300), &[one])] {
+            assert_eq!(selection, Playback::Multiple);
+            assert!(selection.profile().is_none());
+        }
+        let unknown = Playback::resolve(None, &[RunningShortcut { app_id: Some(0), ..one }]);
+        assert!(unknown.profile().is_none());
+        assert_ne!(unknown, Playback::Idle);
+    }
 
     #[test]
     fn game_drawer_navigation_has_an_independent_root_and_back_path() {

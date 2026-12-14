@@ -318,11 +318,23 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                     (b"back", "closed"),
                 ],
             ]
-            for route in routes:
-                for key, label in route:
+            for index, route in enumerate(routes):
+                for step, (key, label) in enumerate(route):
                     delta = send(key, label)
                     result["navigation"].append([label, round(delta / 1e6, 3)])
                     time.sleep(0.34)
+                    if args.screens and index == 0:
+                        subprocess.run(
+                            [
+                                "/app/grim",
+                                "-o",
+                                "HEADLESS-1",
+                                f"/evidence/{label}{step}.png",
+                            ],
+                            check=True,
+                            timeout=2,
+                            capture_output=True,
+                        )
                 ready(released, 1)
                 result["cycles"].append(inspect_process(app.pid)[0])
             live()
@@ -503,6 +515,16 @@ def sandbox(root, args, display=None):
         "DISABLE_LSFG_SGSR": "1",
         "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
     }
+    if args.screens:
+        require(
+            not display and args.rehearse and args.pages,
+            "screens require a private virtual rehearsal",
+        )
+        grim = root / "grim"
+        require(grim.is_file() and not grim.is_symlink(), "missing test capture tool")
+        evidence = tempfile.mkdtemp(prefix="menu-probe-", dir=root)
+        print(Path(evidence).name, file=sys.stderr, flush=True)
+        cmd += ["--ro-bind", str(grim), "/app/grim", "--bind", evidence, "/evidence"]
     if display:
         cmd += [
             "--dir",
@@ -542,6 +564,7 @@ def switches(args):
         + (["--stress"] if args.stress else [])
         + (["--instant"] if args.instant else [])
         + (["--pages"] if args.pages else [])
+        + (["--screens"] if args.screens else [])
     )
 
 
@@ -866,11 +889,21 @@ def main():
         action="store_true",
         help="exercise in-game pages on a stationary virtual surface",
     )
+    p.add_argument(
+        "--screens",
+        action="store_true",
+        help="record isolated demo page images in a fresh test directory",
+    )
     group = p.add_mutually_exclusive_group(required=True)
     for name in ("rehearse", "panel", "client", "headless"):
         group.add_argument("--" + name, action="store_true")
     args = p.parse_args()
     require(os.geteuid() != 0, "run unprivileged")
+    require(
+        not args.screens
+        or (args.pages and not args.panel and args.compositor != "kwin"),
+        "page captures require virtual Sway",
+    )
     args.stress |= args.pages
     require(not (args.panel and args.stress), "stress trials must be virtual")
     if args.compositor == "kwin":

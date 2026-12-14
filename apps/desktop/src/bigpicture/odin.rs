@@ -2,7 +2,7 @@
 //! background UI. The Wayland/EGL worker owns neither Steam state nor inputs
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
-use super::{BigPicture, Device, Frame, Page, PictureSurface, Press, SteamApp, Tab, input, menu, quick_access};
+use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, quick_access};
 use crate::odin_layer::{self, Host, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
@@ -17,7 +17,7 @@ mod plumber;
 pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<Press>>,
     enabled: bool,
-    game: Option<model::AppId>,
+    game: Playback,
     controller: Option<bridge::Bridge>,
     drawer: Option<Drawer>,
 }
@@ -206,6 +206,7 @@ impl Drawer {
         let bp = &mut *self.sheet;
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
+        bp.playback = root.playback;
         let mut transitioned = false;
         let mut out = self.ctx.run_ui(raw, |ui| {
             transitioned = false;
@@ -370,17 +371,26 @@ impl Drawer {
 }
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
-    let playing = app.state.playing;
+    let playing = app.bigpicture.playback;
     let active = app.bigpicture.active && !app.demo && !app.exiting;
     let state = &mut app.bigpicture.odin;
     let probe = state.test.is_some() && app.demo;
-    let target = if state.enabled && active { playing } else { None };
+    let target = if state.enabled && active { playing } else { Playback::Idle };
     let mut failed = false;
     if state.game != target {
-        state.drawer = None;
-        state.controller = None;
+        // The input guard owns the entire play session, not an individual
+        // app id. Keep it alive during a hand-off so two profile restores
+        // cannot race. Discard a stale drawer before showing another title.
+        if let Some(drawer) = &mut state.drawer {
+            drawer.closing = true;
+            drawer.host.close();
+        }
         state.game = target;
-        if target.is_some() {
+        if target == Playback::Idle {
+            if state.drawer.is_none() {
+                state.controller = None;
+            }
+        } else if state.controller.is_none() {
             match bridge::Bridge::start(main) {
                 Ok(bridge) => state.controller = Some(bridge),
                 Err(e) => {
@@ -448,7 +458,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 drawer.keys.push(key);
                 drawer.dirty = true;
             }
-        } else if matches!(key, Press::Guide | Press::QuickAccess) {
+        } else if (probe || target != Playback::Idle) && matches!(key, Press::Guide | Press::QuickAccess) {
             match Drawer::open(main, app, key) {
                 Ok(drawer) => layer.drawer = Some(drawer),
                 Err(e) => {
@@ -474,6 +484,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         {
             bridge.notify(plumber::MAPPED);
         }
+    }
+    if target == Playback::Idle && layer.drawer.is_none() {
+        layer.controller = None;
     }
     bp.odin = layer;
     app.bigpicture = bp;

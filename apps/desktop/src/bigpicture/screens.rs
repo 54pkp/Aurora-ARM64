@@ -252,7 +252,7 @@ fn game_button(in_game: bool, playing: Option<AppId>, id: AppId, action: MainAct
     }
     if playing == Some(id) || action == MainAction::Running {
         GameButton::Resume
-    } else if action == MainAction::Play && playing.is_some() {
+    } else if action == MainAction::Play {
         GameButton::CurrentGameMenu
     } else {
         GameButton::Normal
@@ -264,6 +264,7 @@ fn overlay_primary_button_does_not_stop_or_replace_the_current_game() {
     assert_eq!(game_button(true, Some(42), 42, MainAction::Running), GameButton::Resume);
     assert_eq!(game_button(true, Some(42), 42, MainAction::Play), GameButton::Resume);
     assert_eq!(game_button(true, Some(42), 7, MainAction::Play), GameButton::CurrentGameMenu);
+    assert_eq!(game_button(true, None, 7, MainAction::Play), GameButton::CurrentGameMenu);
     assert_eq!(game_button(true, Some(42), 7, MainAction::Install), GameButton::Normal);
     assert_eq!(game_button(false, Some(42), 42, MainAction::Running), GameButton::Normal);
 }

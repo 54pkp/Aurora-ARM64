@@ -194,8 +194,20 @@ pub(super) fn games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
     }
     for row in rows {
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-        let (icon, status) = if row.running { (icons::CONTROLLER, t!("Running")) } else { (icons::PLAY, t!("Play")) };
-        if compact_row(bp, ui, f, row.key, rect, icon, &row.name, status).activated && !row.running {
+        let (icon, status) = match (bp.in_game(), row.running) {
+            (true, true) => (icons::PLAY, t!("Return to game")),
+            (true, false) => (icons::LIST, t!("Current game menu")),
+            (false, true) => (icons::CONTROLLER, t!("Running")),
+            (false, false) => (icons::PLAY, t!("Play")),
+        };
+        let clicked = compact_row(bp, ui, f, row.key, rect, icon, &row.name, status).activated;
+        if clicked && bp.in_game() {
+            if row.running {
+                bp.leave(ui.ctx());
+            } else {
+                bp.open_menu(f.now);
+            }
+        } else if clicked && !row.running {
             with_library(f.app, f.actions, |lib, ctx| {
                 if let Err(error) = lib.launch_shortcut(row.key, ui.ctx()) {
                     ctx.toast(error);

@@ -2526,11 +2526,17 @@ impl Library {
         };
         let running = self.running_shortcuts.clone();
         running.lock().unwrap().insert(key, launch);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let wake = crate::odin_layer::Wake::new(ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        wake.request();
         let ctx = ctx.clone();
         ctx.request_repaint();
         std::thread::spawn(move || {
             wait_for_shortcut(child);
             running.lock().unwrap().remove(&key);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            wake.request();
             ctx.request_repaint();
         });
         Ok(())
