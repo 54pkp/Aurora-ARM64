@@ -171,7 +171,11 @@ impl Gate {
     }
 
     pub fn ack(&mut self) {
-        self.awaiting = None;
+        // A late acknowledgement of the last handled press cannot cancel
+        // the release deadline for a key-up that may never arrive.
+        if !self.draining {
+            self.awaiting = None;
+        }
     }
 
     pub fn closed(&mut self, now: Instant) -> Step {
@@ -182,6 +186,8 @@ impl Gate {
             return self.release();
         }
         self.repeat = None;
+        self.opening = None;
+        self.escape = None;
         self.visible = false;
         self.draining = true;
         self.awaiting = Some(now + Duration::from_millis(850));
@@ -243,6 +249,18 @@ mod tests {
         assert_eq!(g.event("ui_guide", 0.0, t), Step::Key(Key::Guide));
         g.mapped();
         assert_eq!(g.deadline(), None);
+    }
+    #[test]
+    fn stale_ack_cannot_leave_the_controller_diverted() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        open(&mut gate, now);
+        assert_eq!(gate.event("ui_back", 1.0, now), Step::Key(Key::East));
+        assert_eq!(gate.closed(now), Step::Ignore);
+        gate.ack();
+        gate.mapped();
+        assert_eq!(gate.due(now + Duration::from_millis(850)), Step::Release);
+        assert_eq!(gate.deadline(), None);
     }
     #[test]
     fn guide_a_is_one_quick_without_confirm_or_second_guide() {

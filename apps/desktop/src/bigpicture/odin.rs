@@ -81,6 +81,7 @@ struct Drawer {
     slot: bool,
     submitted: bool,
     mapped: bool,
+    closing: bool,
     dirty: bool,
     next: Arc<Mutex<Option<Instant>>>,
     events: Vec<egui::Event>,
@@ -122,6 +123,7 @@ impl Drawer {
             slot: false,
             submitted: false,
             mapped: false,
+            closing: false,
             dirty: true,
             next,
             events: vec![],
@@ -157,6 +159,9 @@ impl Drawer {
     fn draw(&mut self, main: &Context, bp: &mut BigPicture, app: &mut SteamApp, actions: &mut Vec<Action>, probe: bool) -> bool {
         if !self.receive() {
             return false;
+        }
+        if self.closing {
+            return true;
         }
         let Some([w, h]) = self.size else { return true };
         if !self.slot {
@@ -275,7 +280,9 @@ impl Drawer {
         }
         self.last_label = label;
         if label.is_none() {
-            return false;
+            self.closing = true;
+            self.host.close();
+            return true;
         }
         if let Some(vp) = out.viewport_output.get(&ViewportId::ROOT)
             && vp.repaint_delay < Duration::from_secs(3600)
@@ -308,12 +315,16 @@ impl Drawer {
         };
         self.slot = false;
         self.submitted = true;
-        self.host.submit(odin_layer::Frame {
+        if !self.host.submit(odin_layer::Frame {
             primitives,
             probe_label,
             ppp,
             textures: out.textures_delta,
-        })
+        }) {
+            self.closing = true;
+            self.host.close();
+        }
+        true
     }
 }
 
@@ -384,8 +395,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut actions = vec![];
     for key in buttons {
         if let Some(drawer) = &mut layer.drawer {
-            drawer.keys.push(key);
-            drawer.dirty = true;
+            if !drawer.closing {
+                drawer.keys.push(key);
+                drawer.dirty = true;
+            }
         } else if matches!(key, Press::Guide | Press::QuickAccess) {
             match Drawer::open(main, app, key) {
                 Ok(drawer) => layer.drawer = Some(drawer),
@@ -407,6 +420,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         } else if !was_mapped
             && drawer.mapped
+            && !drawer.closing
             && let Some(bridge) = &mut layer.controller
         {
             bridge.notify(plumber::MAPPED);

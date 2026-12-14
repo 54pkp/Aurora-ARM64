@@ -63,7 +63,7 @@ pub(crate) fn guard() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let channel = tokio::net::UnixStream::from_std(channel)?;
+            let mut channel = tokio::net::UnixStream::from_std(channel)?;
             if channel.peer_cred()?.pid() != Some(parent as i32) {
                 return Err("unverified control socket".into());
             }
@@ -75,6 +75,7 @@ pub(crate) fn guard() -> Result<()> {
                 Lease::new(zbus::Connection::system().await?, &tag).await
             })
             .await??;
+            timeout(Duration::from_secs(3), lease.handshake(&mut channel, &tag)).await??;
             let result = tokio::select! {
                 result=lease.run(channel)=>result,
                 _=term.recv()=>Ok(()),
@@ -104,18 +105,39 @@ impl Bridge {
             match cmd.spawn() {
                 Ok(mut process) => {
                     drop(cmd);
+                    let mut receipt = match plumber::Receipt::accept(&mut receiver) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            eprintln!("aurora-menu-input: {e}");
+                            let _ = receiver.shutdown(std::net::Shutdown::Write);
+                            None
+                        }
+                    };
                     let mut buf = [0];
+                    let mut sending = true;
                     while receiver.read_exact(&mut buf).is_ok() {
+                        if receipt.as_mut().is_some_and(|r| r.update(buf[0])) || !sending {
+                            continue;
+                        }
                         let Some(key) = decode(buf[0]) else {
                             continue;
                         };
                         if tx.try_send(Event::Press(key)).is_err() {
-                            let _ = receiver.shutdown(std::net::Shutdown::Both);
-                            break;
+                            // Keep draining ownership notifications, even if
+                            // the UI has gone away during an in-flight write.
+                            sending = false;
+                            let _ = receiver.shutdown(std::net::Shutdown::Write);
+                            continue;
                         }
                         wake.request();
                     }
-                    let _ = process.wait();
+                    if process.wait().is_ok_and(|status| !status.success())
+                        && let Some(receipt) = receipt
+                    {
+                        if let Err(e) = receipt.rescue() {
+                            eprintln!("aurora-menu-input: emergency restore: {e}");
+                        }
+                    }
                 }
                 Err(e) => eprintln!("aurora-menu-input: {e}"),
             }
@@ -129,14 +151,14 @@ impl Bridge {
     pub fn notify(&mut self, command: u8) {
         debug_assert!(matches!(command, plumber::MAPPED | plumber::ACK | plumber::CLOSED));
         if self.socket.write_all(&[command]).is_err() {
-            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+            let _ = self.socket.shutdown(std::net::Shutdown::Write);
         }
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        let _ = self.socket.shutdown(std::net::Shutdown::Write);
     }
 }
 

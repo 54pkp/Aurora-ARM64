@@ -93,12 +93,18 @@ impl Host {
     pub fn submit(&mut self, frame: Frame) -> bool {
         self.frames.try_send(frame).is_ok() && self.wake.write_all(&[1]).is_ok()
     }
+
+    // Keep the receiver alive until the worker has released the EGL surface,
+    // flushed the destruction requests and dropped its Wayland connection.
+    pub fn close(&self) {
+        let _ = self.wake.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
         // Wake the worker even when frame delivery has stopped (output off).
-        let _ = self.wake.shutdown(std::net::Shutdown::Both);
+        self.close();
     }
 }
 

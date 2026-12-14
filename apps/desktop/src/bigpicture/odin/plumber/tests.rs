@@ -138,6 +138,7 @@ async fn session_routes_after_capture_and_restores_on_parent_disconnect() {
         wait_for(&device, |m| m.path.is_empty()).await;
         signal(&server, "ui_guide", 1.0).await;
         signal(&server, "ui_guide", 0.0).await;
+        assert_eq!(app.read_u8().await.unwrap(), TAKING);
         assert_eq!(app.read_u8().await.unwrap(), Key::Guide as u8);
         assert_eq!(device.0.lock().unwrap().mode, ON);
         app.write_u8(MAPPED).await.unwrap();
@@ -146,8 +147,10 @@ async fn session_routes_after_capture_and_restores_on_parent_disconnect() {
         app.write_u8(CLOSED).await.unwrap();
         signal(&server, "ui_back", 0.0).await;
         wait_for(&device, |m| m.mode == 0).await;
+        assert_eq!(app.read_u8().await.unwrap(), RELEASED);
         signal(&server, "ui_quick", 1.0).await;
         signal(&server, "ui_quick", 0.0).await;
+        assert_eq!(app.read_u8().await.unwrap(), TAKING);
         assert_eq!(app.read_u8().await.unwrap(), Key::Quick as u8);
         app.shutdown().await.unwrap();
     };
@@ -176,7 +179,7 @@ async fn reject_an_existing_owner_and_leave_replaced_profiles_alone() {
     device.0.lock().unwrap().mode = 0;
     lease.arm().await.unwrap();
     device.0.lock().unwrap().yaml = "replacement".into();
-    assert!(lease.capture(true).await.is_err());
+    assert!(lease.capture(true, None).await.is_err());
     assert!(lease.restore().await.is_err());
     let s = device.0.lock().unwrap();
     assert_eq!(s.yaml, "replacement");
@@ -188,7 +191,88 @@ async fn refuse_to_write_when_the_service_loses_its_well_known_name() {
     let (_daemon, server, mut lease, device) = setup().await.unwrap();
     lease.arm().await.unwrap();
     server.release_name(BUS).await.unwrap();
-    assert!(lease.capture(true).await.is_err());
+    assert!(lease.capture(true, None).await.is_err());
     assert!(lease.restore().await.is_err());
     assert_eq!(device.0.lock().unwrap().writes, ["temporary"]);
+}
+
+#[tokio::test]
+async fn standby_restores_a_killed_guard_only_after_the_receipt_handshake() {
+    let (_daemon, _server, mut lease, device) = setup().await.unwrap();
+    let stock = digest(MOCK_MAP.as_bytes());
+    let (mut guard, reader) = UnixStream::pair().unwrap();
+    let mut reader = reader.into_std().unwrap();
+    reader.set_nonblocking(false).unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let expected = stock.clone();
+    let thread = tokio::task::spawn_blocking(move || {
+        let mut receipt = Receipt::read(&mut reader, &expected).unwrap();
+        let mut intent = [0; 1];
+        std::io::Read::read_exact(&mut reader, &mut intent).unwrap();
+        assert!(receipt.update(intent[0]));
+        receipt
+    });
+    assert!(lease.receipt("ffffffffffffffffffffffff").is_err());
+    lease.handshake(&mut guard, TAG).await.unwrap();
+    assert!(device.0.lock().unwrap().writes.is_empty());
+    lease.arm().await.unwrap();
+    lease.capture(true, Some(&mut guard)).await.unwrap();
+    let bus = lease.bus.clone();
+    drop(lease);
+    drop(guard);
+    let receipt = thread.await.unwrap();
+    receipt.recover(bus, &stock).await.unwrap();
+    let s = device.0.lock().unwrap();
+    assert_eq!(s.path, PATH);
+    assert_eq!(s.mode, 0);
+    assert_eq!(s.writes, ["temporary", "mode 3", "mode 0", "original"]);
+}
+
+#[tokio::test]
+async fn another_interceptor_and_another_profile_are_never_claimed_by_rescue() {
+    let (_daemon, _server, mut lease, device) = setup().await.unwrap();
+    let stock = digest(MOCK_MAP.as_bytes());
+    lease.arm().await.unwrap();
+    let mut receipt = lease.receipt(TAG).unwrap();
+    assert!(!receipt.update(CLOSED));
+    assert!(receipt.update(TAKING));
+    assert!(receipt.update(RELEASED));
+    device.0.lock().unwrap().mode = ON;
+    assert!(receipt.recover(lease.bus.clone(), &stock).await.is_err());
+    let mut receipt = lease.receipt(TAG).unwrap();
+    receipt.update(TAKING);
+    device.0.lock().unwrap().yaml = temporary(MOCK_MAP, "ffffffffffffffffffffffff").unwrap();
+    assert!(receipt.recover(lease.bus.clone(), &stock).await.is_err());
+    let s = device.0.lock().unwrap();
+    assert_eq!(s.mode, ON);
+    assert_eq!(s.writes, ["temporary"]);
+}
+
+#[tokio::test]
+async fn rescue_preserves_the_controllers_restored_by_the_session_guard() {
+    let (_daemon, _server, mut lease, device) = setup().await.unwrap();
+    lease.arm().await.unwrap();
+    lease.capture(true, None).await.unwrap();
+    let mut receipt = lease.receipt(TAG).unwrap();
+    receipt.original.targets.push(format!("{PAD}-previous-xb360"));
+    assert!(receipt.update(TAKING));
+    receipt
+        .recover(lease.bus.clone(), &digest(MOCK_MAP.as_bytes()))
+        .await
+        .unwrap();
+    let s = device.0.lock().unwrap();
+    assert_eq!(s.mode, 0);
+    assert_eq!(s.writes, ["temporary", "mode 3", "mode 0", "original"]);
+}
+
+#[tokio::test]
+async fn truncated_and_unacknowledged_receipts_do_not_arm_the_device() {
+    let (_daemon, _server, lease, device) = setup().await.unwrap();
+    let (mut guard, mut app) = UnixStream::pair().unwrap();
+    app.write_u8(CLOSED).await.unwrap();
+    assert!(lease.handshake(&mut guard, TAG).await.is_err());
+    assert!(device.0.lock().unwrap().writes.is_empty());
+    for bytes in [vec![0, 0], vec![255, 255], vec![0, 10, b'{']] {
+        assert!(Receipt::accept(&mut std::io::Cursor::new(bytes)).is_err());
+    }
 }

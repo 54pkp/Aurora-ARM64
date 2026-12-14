@@ -21,6 +21,15 @@
 - [大屏输入](../apps/desktop/src/bigpicture/input.rs)在单独松开 Guide 时发菜单事件，Guide + A 或独立 misc 键发快捷菜单，Guide + X 发键盘事件。[handle_pad_press](../apps/desktop/src/bigpicture/mod.rs) 在窗口失焦且游戏运行时忽略 Guide。窗口内快捷键能用，仍须单独验证游戏内唤起。
 - [input_config.rs](../crates/client/src/input_config.rs) 的 `inspect_local` 与 `binding_document` 读取布局。[动作实现](../crates/steamclient/src/input.rs)基线中的 `activate_set` 切换时未清空旧层，`activate_layer` 仅改指定句柄。`Bindings::active` 以整个 source 合并，局部覆盖待测。该 crate 的单测通过也不能证明 ARM64 游戏已接入动作 API，须核对[构建产物](../.github/workflows/linux-arm64.yml)和实际启动路径。
 
+## 游戏内按钮恢复
+
+`347a2b1` 开始在 ARM64 对专用菜单进程做私有 D-Bus 测试。接管需独立 Odin 会话、Wayland、非演示、显式开启 `AURORA_MENU_CONTROLLER=1` 和游戏正在运行，默认关闭。模拟测试不连接系统总线。
+
+- 只支持已核对的 InputPlumber 0.83.0 设备、默认文件和活动 YAML 摘要。只把 Guide 和 QuickAccess 追加到内存副本。保留原映射和虚拟目标。
+- 菜单内临时接管手柄，等图层退出和按钮松开后归还。四秒未响应或长按 Guide 三秒触发恢复。关闭后漏掉松键最多等待 850 毫秒。
+- GUI 通过匿名套接字保留本次服务实例和映射凭据，双方确认后才允许写入。GUI 退出由监护进程恢复，监护进程被强杀由 GUI 读取线程重新核验并恢复。不改写目标列表。服务换主、配置被外部接管或未取得拦截权时不强制覆盖。
+- 两进程同时被强杀、总线中断、休眠唤醒、摇杆方向、双发和游戏实际收到的输入仍须实测。
+
 ## KWin 原生会话的接管边界
 
 本机 0.83.0 的设备能力表含独立 Guide 与 QuickAccess。只读查询当前配置时有八条映射，其中 QuickAccess2 映射为截图，Keyboard 映射为 Guide 加 North，未发现对独立 QuickAccess 的重新映射。只核对了配置和信号类型，未采集实体按键。

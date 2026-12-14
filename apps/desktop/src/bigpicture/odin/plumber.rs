@@ -71,7 +71,7 @@ async fn proxy<'a>(bus: &Connection, unique: &'a str) -> Result<Proxy<'a>> {
         .await?)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 struct State {
     name: String,
     targets: Vec<String>,
@@ -113,6 +113,89 @@ impl State {
     }
 }
 
+// The reader in the GUI process keeps a bounded in-memory receipt. No
+// additional bus, task or polling is needed unless the guard dies first.
+// The worker may not alter anything until the reader has stored this receipt.
+pub(super) const PREPARED: u8 = 204;
+pub(super) const TAKING: u8 = 205;
+pub(super) const RELEASED: u8 = 206;
+const MAX_RECEIPT: usize = 8192;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Receipt {
+    unique: String,
+    original: State,
+    tag: String,
+    #[serde(skip)]
+    owns_mode: bool,
+}
+
+impl Receipt {
+    pub(super) fn accept(socket: &mut (impl std::io::Read + std::io::Write)) -> Result<Self> {
+        Self::read(socket, STOCK_MAP)
+    }
+
+    fn read(socket: &mut (impl std::io::Read + std::io::Write), stock: &str) -> Result<Self> {
+        let mut header = [0; 2];
+        socket.read_exact(&mut header)?;
+        let len = usize::from(u16::from_be_bytes(header));
+        if !(1..=MAX_RECEIPT).contains(&len) {
+            return Err("bad controller receipt length".into());
+        }
+        let mut bytes = vec![0; len];
+        socket.read_exact(&mut bytes)?;
+        let receipt: Self = serde_json::from_slice(&bytes)?;
+        receipt.validate(stock)?;
+        socket.write_all(&[PREPARED])?;
+        Ok(receipt)
+    }
+
+    fn validate(&self, stock: &str) -> Result<()> {
+        if !self.unique.starts_with(':') || !self.original.eligible(stock) {
+            return Err("bad controller receipt".into());
+        }
+        temporary(&self.original.yaml, &self.tag)?;
+        Ok(())
+    }
+
+    pub(super) fn update(&mut self, code: u8) -> bool {
+        match code {
+            TAKING => self.owns_mode = true,
+            RELEASED => self.owns_mode = false,
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn rescue(self) -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                timeout(Duration::from_secs(4), async move {
+                    self.recover(Connection::system().await?, STOCK_MAP).await
+                })
+                .await?
+            })
+    }
+
+    async fn recover(self, bus: Connection, stock: &str) -> Result<()> {
+        self.validate(stock)?;
+        let active = temporary(&self.original.yaml, &self.tag)?;
+        let mut lease = Lease {
+            bus,
+            active,
+            unique: self.unique,
+            original: self.original,
+            attempted: true,
+            owns_mode: self.owns_mode,
+            #[cfg(test)]
+            mock: stock != STOCK_MAP,
+        };
+        lease.restore().await
+    }
+}
+
 pub(super) struct Lease {
     bus: Connection,
     unique: String,
@@ -149,6 +232,29 @@ impl Lease {
             mock: stock != STOCK_MAP,
         })
     }
+    fn receipt(&self, tag: &str) -> Result<Receipt> {
+        if self.active != temporary(&self.original.yaml, tag)? {
+            return Err("controller receipt mismatch".into());
+        }
+        Ok(Receipt {
+            unique: self.unique.clone(),
+            original: self.original.clone(),
+            tag: tag.into(),
+            owns_mode: false,
+        })
+    }
+    pub(super) async fn handshake(&self, socket: &mut UnixStream, tag: &str) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.receipt(tag)?)?;
+        if bytes.len() > MAX_RECEIPT {
+            return Err("oversized controller receipt".into());
+        }
+        socket.write_u16(u16::try_from(bytes.len())?).await?;
+        socket.write_all(&bytes).await?;
+        if socket.read_u8().await? != PREPARED {
+            return Err("reader not ready".into());
+        }
+        Ok(())
+    }
     fn verified_file(&self) -> bool {
         #[cfg(test)]
         if self.mock {
@@ -156,11 +262,18 @@ impl Lease {
         }
         stock_disk()
     }
-    async fn current(&self) -> Result<State> {
+    async fn identified(&self) -> Result<State> {
         if self.unique != owner(&self.bus).await? {
             return Err("InputPlumber instance changed".into());
         }
         let state = State::read(&proxy(&self.bus, &self.unique).await?).await?;
+        if self.original.name != state.name || self.original.dbus != state.dbus {
+            return Err("controller identity changed".into());
+        }
+        Ok(state)
+    }
+    async fn current(&self) -> Result<State> {
+        let state = self.identified().await?;
         if !self.original.same_device(&state) {
             return Err("controller targets changed".into());
         }
@@ -189,12 +302,17 @@ impl Lease {
         }
         Err("temporary button mapping not confirmed".into())
     }
-    async fn capture(&mut self, on: bool) -> Result<()> {
-        let s = self.current().await?;
+    async fn capture(&mut self, on: bool, channel: Option<&mut UnixStream>) -> Result<()> {
+        let s = if on { self.current().await? } else { self.identified().await? };
         if !self.owns(&s) || s.mode != if on { 0 } else { ON } {
             return Err("input ownership changed".into());
         }
         let desired = if on { ON } else { 0 };
+        // If killed during the property write the GUI must know which mode
+        // we could have acquired. Announce only after checking the old mode.
+        if on && let Some(socket) = channel {
+            socket.write_u8(TAKING).await?;
+        }
         self.owns_mode = true; // A timed-out write can still have taken effect.
         let p = proxy(&self.bus, &self.unique).await?;
         p.set_property("InterceptMode", desired).await?;
@@ -214,7 +332,11 @@ impl Lease {
             if round != 0 {
                 sleep(Duration::from_millis(60)).await;
             }
-            let s = self.current().await?;
+            // The session guard may have removed its xb360 target first.
+            // Neither the stock profile nor our copy declares target_devices.
+            // Never write a target list during recovery. Still pin the daemon,
+            // composite device, D-Bus target and exact per-game profile.
+            let s = self.identified().await?;
             if self.original_map(&s) {
                 if round < 2 && !requested {
                     continue;
@@ -230,7 +352,7 @@ impl Lease {
                 return Err("mapping replaced externally, skipping restore".into());
             }
             if self.owns_mode && s.mode == ON {
-                self.capture(false).await?;
+                self.capture(false, None).await?;
             } else if s.mode != 0 {
                 return Err("another interceptor is active".into());
             }
@@ -240,7 +362,7 @@ impl Lease {
             if !self.verified_file() {
                 return Err("system profile changed during use".into());
             }
-            let check = self.current().await?;
+            let check = self.identified().await?;
             if !self.owns(&check) || check.mode != 0 {
                 continue;
             }
@@ -287,8 +409,11 @@ impl Lease {
             };
             match step {
                 Step::Ignore => {}
-                Step::Acquire => timeout(Duration::from_secs(1), self.capture(true)).await??,
-                Step::Release => timeout(Duration::from_secs(1), self.capture(false)).await??,
+                Step::Acquire => timeout(Duration::from_secs(1), self.capture(true, Some(&mut channel))).await??,
+                Step::Release => {
+                    timeout(Duration::from_secs(1), self.capture(false, None)).await??;
+                    timeout(Duration::from_secs(1), channel.write_u8(RELEASED)).await??;
+                }
                 Step::Key(key) => timeout(Duration::from_secs(1), channel.write_u8(key as u8)).await??,
                 Step::Abort => return Err("menu did not respond or emergency return requested".into()),
             }
