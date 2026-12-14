@@ -87,6 +87,9 @@ pub struct Prefs {
     /// Linux: a Proton forced for single games (their Manage menu).
     #[serde(default)]
     pub proton_per_app: std::collections::BTreeMap<model::AppId, String>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(default)]
+    pub odin_display_per_app: std::collections::BTreeMap<model::AppId, client::odin_display::Choice>,
     /// Games whose first-launch anti-cheat warning was accepted.
     pub anti_cheat_acknowledged: BTreeSet<model::AppId>,
     /// Linux: compile a game's shaders before it starts (Settings > Downloads).
@@ -175,6 +178,8 @@ impl Default for Prefs {
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            odin_display_per_app: Default::default(),
             anti_cheat_acknowledged: BTreeSet::new(),
             precompile_shaders: true,
             gameplay_downloads: false,
@@ -417,6 +422,8 @@ impl SteamApp {
         }));
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        client::odin_display::load(prefs.odin_display_per_app.clone());
         client::set_anti_cheat_acknowledged(prefs.anti_cheat_acknowledged.clone());
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
@@ -902,6 +909,10 @@ impl SteamApp {
         }
         self.prefs.proton_override = client::proton_override();
         self.prefs.proton_per_app = client::app_protons();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.prefs.odin_display_per_app = client::odin_display::save();
+        }
         self.prefs.gameplay_downloads = client::gameplay_downloads();
         self.prefs.controller = client::controller_settings();
         self.prefs.controller_bindings = client::app_bindings();

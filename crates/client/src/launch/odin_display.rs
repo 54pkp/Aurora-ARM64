@@ -1,0 +1,406 @@
+//! Per-title selection for the standalone Odin Wayland login.
+//! Never change Proton, WINEPREFIX, the desktop or a user's FEX profile.
+//! Xwayland remains available for tools without a native display driver.
+use super::{UserOptions, linux};
+use model::{AppId, OwnedApp};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+};
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    #[default]
+    PreferWayland,
+    Xwayland,
+    #[serde(other)]
+    Unchanged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Support {
+    ProtonWayland,
+    ProtonLegacy,
+    InputRequested,
+    TranslatedSdl,
+    Custom,
+    Other,
+}
+
+static PREFERENCES: Mutex<BTreeMap<AppId, Choice>> = Mutex::new(BTreeMap::new());
+
+pub fn load(values: BTreeMap<AppId, Choice>) {
+    *PREFERENCES.lock().unwrap() = values
+        .into_iter()
+        .filter(|&(id, c)| id != 0 && c != Choice::default())
+        .collect();
+}
+
+pub fn save() -> BTreeMap<AppId, Choice> {
+    PREFERENCES.lock().unwrap().clone()
+}
+
+pub fn choice(id: AppId) -> Choice {
+    PREFERENCES.lock().unwrap().get(&id).copied().unwrap_or_default()
+}
+
+pub fn set(id: AppId, value: Choice) {
+    if id == 0 {
+        return;
+    }
+    let mut values = PREFERENCES.lock().unwrap();
+    let prev = if value == Choice::default() {
+        values.remove(&id)
+    } else {
+        values.insert(id, value)
+    };
+    drop(values);
+    if prev.unwrap_or_default() != value {
+        crate::preferences_changed()
+    }
+}
+
+const FEX_PROFILE: &str = "libexec/odin3-fex-wayland.json";
+const FEX_BYTES: &[u8] = include_bytes!("../../../../packaging/odin3/libexec/odin3-fex-wayland.json");
+
+fn file_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    // Never block on special files. A non-standard layout is not a reason
+    // to change a title's launch variables.
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut v = Vec::new();
+    fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut v).ok()?;
+    (v.len() <= limit as usize).then_some(v)
+}
+
+fn contains(v: &[u8], marker: &[u8]) -> bool {
+    // Most probes are a few kilobytes. This happens only on page open or
+    // launch, never inside a continuously rendered frame.
+    v.windows(marker.len()).any(|w| w == marker)
+}
+
+fn proton_support(dir: &Path, bits: Option<bool>) -> Support {
+    let pe = match bits {
+        Some(true) => "x86_64-windows",
+        Some(false) => "i386-windows",
+        None => return Support::ProtonLegacy,
+    };
+    let wine = dir.join("files/lib/wine");
+    if dir.join("files/bin-arm64/wine").is_file()
+        && wine.join("aarch64-unix/winewayland.so").is_file()
+        && wine.join(pe).join("winewayland.drv").is_file()
+        && file_bytes(&dir.join("proton"), 2 * 1024 * 1024).is_some_and(|v| {
+            contains(&v, b"PROTON_ENABLE_WAYLAND")
+                && (contains(&v, b"WINE_GRAPHICS_DRIVER")
+                    || (contains(&v, b"winewayland.drv") && contains(&v, b"winex11.drv") && contains(&v, b"WAYLAND_DISPLAY")))
+        })
+    {
+        Support::ProtonWayland
+    } else {
+        Support::ProtonLegacy
+    }
+}
+
+fn x64_elf(path: &Path) -> bool {
+    let mut header = [0; 20];
+    path.is_file()
+        && fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
+        && &header[..7] == b"\x7fELF\x02\x01\x01"
+        && header[18..20] == [62, 0]
+}
+
+fn bundled_sdl(exe: &Path) -> bool {
+    let Some(base) = exe.parent() else { return false };
+    if !x64_elf(exe) {
+        return false;
+    }
+    let Ok(base) = base.canonicalize() else { return false };
+    // Require the actual bundled library to advertise both display paths.
+    // Do not infer a driver from a game name or the presence of FEX alone.
+    ["lib64", "lib", ""].iter().any(|dir| {
+        let Ok(p) = base.join(dir).join("libSDL2-2.0.so.0").canonicalize() else {
+            return false;
+        };
+        p.starts_with(&base)
+            && x64_elf(&p)
+            && file_bytes(&p, 16 * 1024 * 1024).is_some_and(|bytes| {
+                contains(&bytes, b"libwayland-client.so.0")
+                    && contains(&bytes, b"SDL_VIDEODRIVER")
+                    && contains(&bytes, b"libX11.so.6")
+            })
+    })
+}
+
+fn fex_profile() -> Option<PathBuf> {
+    let path = env::current_exe().ok()?.parent()?.join(FEX_PROFILE);
+    (!path.is_symlink() && file_bytes(&path, 256).as_deref() == Some(FEX_BYTES)).then_some(path)
+}
+
+fn customized(id: AppId, exe: &Path) -> bool {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return true;
+    };
+    let xdg = env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    [
+        home.join(".fex-emu"),
+        xdg.join("fex-emu"),
+        PathBuf::from("/usr/share/fex-emu"),
+    ]
+    .iter()
+    .any(|p| {
+        let dir = p.join("AppConfig");
+        dir.join(format!("{name}.json")).exists() || dir.join(format!("Steam_{id}_{name}.json")).exists()
+    })
+}
+
+fn inspect(id: AppId, plan: &linux::Plan, install_dir: &Path, controller: u8) -> Support {
+    let exe = plan.exe(install_dir);
+    if let Some(dir) = plan.proton_dir() {
+        let driver = proton_support(dir, super::pe_is_64bit(&exe));
+        // Both GE and CachyOS can disable their own Steam Input integration
+        // when enabling the native driver. Keep the player's input route.
+        if driver == Support::ProtonWayland && super::needs_aurora_input_route(id, controller) {
+            return Support::InputRequested;
+        }
+        return driver;
+    }
+    if !Path::new("/usr/bin/FEX").is_file() || fex_profile().is_none() || !bundled_sdl(&exe) {
+        return Support::Other;
+    }
+    if customized(id, &exe) {
+        Support::Custom
+    } else {
+        Support::TranslatedSdl
+    }
+}
+
+pub fn support(app: &OwnedApp, dir: &Path) -> Support {
+    linux::plan(app, dir)
+        .map(|p| inspect(app.app_id, &p, dir, 0))
+        .unwrap_or(Support::Other)
+}
+
+fn configure(cmd: &mut Command, route: Choice, what: Support, profile: Option<&Path>, reserved: impl Fn(&str) -> bool) {
+    if route == Choice::Unchanged {
+        return;
+    }
+    let native = route == Choice::PreferWayland;
+    match what {
+        Support::TranslatedSdl => {
+            if [
+                "SDL_VIDEODRIVER",
+                "SDL_VIDEO_DRIVER",
+                "FEX_APP_CONFIG",
+                "FEX_APP_CONFIG_LOCATION",
+            ]
+            .iter()
+            .any(|k| reserved(k))
+            {
+                return;
+            }
+            if native {
+                let Some(profile) = profile else { return };
+                cmd.env("FEX_APP_CONFIG", profile);
+            }
+            let video = if native { "wayland" } else { "x11" };
+            cmd.env("SDL_VIDEODRIVER", video).env("SDL_VIDEO_DRIVER", video);
+        }
+        Support::ProtonWayland => {
+            if [
+                "PROTON_ENABLE_WAYLAND",
+                "PROTON_USE_WAYLAND",
+                "PROTON_NO_STEAMINPUT",
+                "WINE_GRAPHICS_DRIVER",
+                "WAYLANDDRV_PRIMARY_MONITOR",
+            ]
+            .iter()
+            .any(|k| reserved(k))
+            {
+                return;
+            }
+            if native {
+                cmd.env("PROTON_ENABLE_WAYLAND", "1");
+                if !reserved("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER") {
+                    cmd.env("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER", "1");
+                }
+            } else {
+                cmd.env("PROTON_ENABLE_WAYLAND", "0")
+                    .env("PROTON_USE_WAYLAND", "0")
+                    .env("WINE_GRAPHICS_DRIVER", "x11");
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
+    let route = choice(app.app_id);
+    if app.app_id == 0
+        || route == Choice::Unchanged
+        || env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
+        || env::var_os("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty())
+        || env::var_os("AURORA_WAYLAND_PROBE").is_some()
+        || env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || (route == Choice::Xwayland && env::var_os("DISPLAY").is_none_or(|s| s.is_empty()))
+    {
+        return;
+    }
+    let what = inspect(app.app_id, plan, dir, controller);
+    let profile = (what == Support::TranslatedSdl).then(fex_profile).flatten();
+    let set: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
+    configure(cmd, route, what, profile.as_deref(), |key| {
+        set.iter().any(|k| k == key)
+            || env::var_os(key).is_some()
+            || opts.env.iter().any(|(k, _)| k == key)
+            || opts
+                .wrapper
+                .iter()
+                .any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn config(choice: Choice, support: Support, profile: Option<&Path>, reserved: &[&str]) -> BTreeMap<String, String> {
+        let mut c = Command::new("/not-run");
+        configure(&mut c, choice, support, profile, |k| reserved.contains(&k));
+        c.get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn sdl_profile_only_reaches_the_matching_wayland_process() {
+        let profile = Path::new("/example with spaces/图形.json");
+        let s = Support::TranslatedSdl;
+        let values = config(Choice::PreferWayland, s, Some(profile), &[]);
+        assert_eq!(values.len(), 3);
+        assert_eq!(values["SDL_VIDEODRIVER"], "wayland");
+        assert_eq!(values["SDL_VIDEO_DRIVER"], "wayland");
+        assert_eq!(values["FEX_APP_CONFIG"], profile.to_str().unwrap());
+        let json: serde_json::Value = serde_json::from_slice(FEX_BYTES).unwrap();
+        assert_eq!(json, serde_json::json!({"ThunksDB":{"drm":0,"GL":0}}));
+        assert!(config(Choice::PreferWayland, s, None, &[]).is_empty());
+        for flag in [
+            "FEX_APP_CONFIG",
+            "FEX_APP_CONFIG_LOCATION",
+            "SDL_VIDEODRIVER",
+            "SDL_VIDEO_DRIVER",
+        ] {
+            assert!(config(Choice::PreferWayland, s, Some(profile), &[flag]).is_empty());
+        }
+        let x = config(Choice::Xwayland, s, Some(profile), &[]);
+        assert_eq!(x.len(), 2);
+        assert_eq!(x["SDL_VIDEODRIVER"], "x11");
+        assert!(!x.contains_key("FEX_APP_CONFIG"));
+    }
+
+    #[test]
+    fn explicit_options_have_priority_and_tools_do_not_change() {
+        let s = Support::ProtonWayland;
+        let auto = Choice::PreferWayland;
+        let values = config(auto, s, None, &[]);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values["PROTON_ENABLE_WAYLAND"], "1");
+        assert_eq!(values["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"], "1");
+        assert_eq!(config(auto, s, None, &["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"]).len(), 1);
+        for flag in [
+            "WINE_GRAPHICS_DRIVER",
+            "PROTON_USE_WAYLAND",
+            "PROTON_ENABLE_WAYLAND",
+            "WAYLANDDRV_PRIMARY_MONITOR",
+        ] {
+            assert!(config(auto, s, None, &[flag]).is_empty());
+            assert!(config(Choice::Xwayland, s, None, &[flag]).is_empty());
+        }
+        let x = config(Choice::Xwayland, s, None, &[]);
+        assert_eq!(x["WINE_GRAPHICS_DRIVER"], "x11");
+        assert_eq!(x["PROTON_ENABLE_WAYLAND"], "0");
+        for route in [Choice::PreferWayland, Choice::Xwayland, Choice::Unchanged] {
+            for support in [
+                Support::Custom,
+                Support::ProtonLegacy,
+                Support::InputRequested,
+                Support::Other,
+            ] {
+                assert!(config(route, support, Some(Path::new("/test")), &[]).is_empty());
+            }
+        }
+        assert!(config(Choice::Unchanged, s, None, &[]).is_empty());
+    }
+
+    #[test]
+    fn future_or_obsolete_preferences_keep_the_game_defaults() {
+        let map: BTreeMap<u32, Choice> =
+            serde_json::from_str(r#"{"700":"xwayland","701":"future","702":"prefer_wayland","703":"unchanged"}"#).unwrap();
+        assert_eq!(map[&700], Choice::Xwayland);
+        assert_eq!(map[&701], Choice::Unchanged);
+        assert_eq!(map[&702], Choice::default());
+        assert_eq!(map[&703], Choice::Unchanged);
+        assert_eq!(map, serde_json::from_slice(&serde_json::to_vec(&map).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn incomplete_or_wrong_architecture_proton_driver_keeps_its_original_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        };
+        write("files/bin-arm64/wine", b"");
+        write("proton", b"PROTON_ENABLE_WAYLAND WINE_GRAPHICS_DRIVER");
+        write("files/lib/wine/aarch64-unix/winewayland.so", b"");
+        assert_eq!(proton_support(dir, Some(true)), Support::ProtonLegacy);
+        write("files/lib/wine/x86_64-windows/winewayland.drv", b"");
+        assert_eq!(proton_support(dir, Some(false)), Support::ProtonLegacy);
+        assert_eq!(proton_support(dir, None), Support::ProtonLegacy);
+        assert_eq!(proton_support(dir, Some(true)), Support::ProtonWayland);
+        write("proton", b"PROTON_ENABLE_WAYLAND WAYLAND_DISPLAY winex11.drv winewayland.drv");
+        assert_eq!(proton_support(dir, Some(true)), Support::ProtonWayland);
+        write("proton", b"only x11");
+        assert_eq!(proton_support(dir, Some(true)), Support::ProtonLegacy);
+    }
+
+    #[test]
+    fn require_a_matching_bundled_x86_sdl_with_both_backends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Example 测试");
+        let exe = dir.join("sample");
+        let sdl = dir.join("lib64/libSDL2-2.0.so.0");
+        fs::create_dir_all(sdl.parent().unwrap()).unwrap();
+        let mut sample = vec![0; 20];
+        sample[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        sample[18] = 62;
+        fs::write(&exe, &sample).unwrap();
+        fs::write(&sdl, &sample).unwrap();
+        assert!(!bundled_sdl(&exe));
+        sample.extend_from_slice(b"libwayland-client.so.0\0SDL_VIDEODRIVER\0libX11.so.6\0");
+        fs::write(&sdl, &sample).unwrap();
+        assert!(bundled_sdl(&exe));
+        let other = tmp.path().join("outside");
+        fs::rename(&sdl, &other).unwrap();
+        symlink(&other, &sdl).unwrap();
+        assert!(!bundled_sdl(&exe));
+        sample[18] = 183;
+        fs::write(&exe, &sample).unwrap();
+        assert!(!x64_elf(&exe));
+    }
+}

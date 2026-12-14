@@ -493,7 +493,7 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
 pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::parse(&args.user);
-    let mut cmd = command(app, install_dir, &opts, &connect)?;
+    let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
     if STANDALONE_ARM {
         apply_sdl_controller_env(&mut cmd, false);
         cmd.env_remove("AURORA_ODIN_SESSION");
@@ -569,7 +569,7 @@ fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool)
 pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str, pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::parse(&args.user);
-    let mut cmd = command(app, install_dir, &opts, &connect)?;
+    let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
     let id = app.app_id.to_string();
     let overlay_on = app_overlay_enabled(app.app_id);
     cmd.env(crate::ipc::protocol::ENV_IPC, ipc_env)
@@ -752,10 +752,13 @@ fn odin_scoped_command(cmd: Command, app_id: Option<AppId>, owner: u32) -> Comma
 
 /// The game's own command plus the player's arguments; their variables and
 /// wrapper come last, with `UserOptions::wrap`.
-fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[String]) -> Result<Command, String> {
+fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[String], _controller: u8) -> Result<Command, String> {
     #[cfg(not(windows))]
     {
-        let mut cmd = linux::plan(app, install_dir)?.command(app, install_dir);
+        let plan = linux::plan(app, install_dir)?;
+        let mut cmd = plan.command(app, install_dir);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        odin_display::apply(&mut cmd, app, install_dir, &plan, opts, _controller);
         cmd.args(&opts.args).args(connect);
         return Ok(cmd);
     }
@@ -1858,7 +1861,7 @@ fn spawn_for_host(
     ignore_physical_pads: bool,
 ) -> Result<Child, String> {
     let opts = UserOptions::parse(user_args);
-    let mut cmd = command(app, install_dir, &opts, connect)?;
+    let mut cmd = command(app, install_dir, &opts, connect, 0)?;
     let id = app.app_id.to_string();
     cmd.env("SteamOverlayGameId", &id)
         .env("SteamClientLaunch", "1")
@@ -2802,6 +2805,9 @@ pub(crate) fn in_prefix(app: &OwnedApp, install_dir: &Path, program: &str, args:
 #[path = "launch_colon.rs"]
 mod colon;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod odin_display;
+
 #[cfg(not(windows))]
 mod linux {
     use super::{normalize, split_args};
@@ -3105,6 +3111,11 @@ mod linux {
                 .env("SteamAppId", app.app_id.to_string())
                 .current_dir(install_dir);
             Some(cmd)
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(super) fn proton_dir(&self) -> Option<&Path> {
+            self.tool.as_ref().map(|tool| tool.dir.as_path())
         }
 
         pub fn exe(&self, install_dir: &Path) -> PathBuf {
@@ -4404,7 +4415,7 @@ mod dry_run {
             ..Default::default()
         };
         println!("mode: {:?}", super::mode(&app, &dir));
-        let cmd = super::command(&app, &dir, &super::UserOptions::default(), &[]).expect("a command");
+        let cmd = super::command(&app, &dir, &super::UserOptions::default(), &[], 0).expect("a command");
         println!("program: {}", cmd.get_program().to_string_lossy());
         println!("args: {:?}", cmd.get_args().collect::<Vec<_>>());
         println!("cwd: {:?}", cmd.get_current_dir());

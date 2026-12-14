@@ -1203,10 +1203,70 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let hit = compact_row(bp, ui, f, row, rect, icon, &label, status);
         if hit.activated && !selected {
             client::set_app_proton(id, choice.map(String::from));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                bp.odin_display_cache = None;
+            }
         }
         y += 60.0 * s;
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    display_preference(bp, ui, f, id, &mut y);
     y - top + 24.0 * s
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mut f32) {
+    use client::odin_display::{self as display, Choice, Support};
+    let Some(game) = f.app.local.games.iter().find(|game| game.app_id == id) else { return };
+    let Some(app) = f.app.state.apps.as_ref().and_then(|games| games.get(&id)) else { return };
+    let supported = match bp.odin_display_cache {
+        Some((key, support)) if key == id => support,
+        _ => {
+            let support = display::support(app, &game.install_dir);
+            bp.odin_display_cache = Some((id, support));
+            support
+        }
+    };
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).min(950.0 * s);
+    *y += 16.0 * s;
+    heading(ui, f, y, t!("Game display"));
+    let note = match supported {
+        Support::ProtonWayland => t!("This Proton build has a Wayland driver. Display changes apply on the next launch."),
+        Support::ProtonLegacy => t!("No compatible Wayland driver was found for this Proton build. The current tool stays selected."),
+        Support::InputRequested => t!("This Proton build may disable Steam Input on Wayland. Your controller settings take priority."),
+        Support::TranslatedSdl => t!("This SDL game can request Wayland through FEX. Only this launch uses the graphics profile."),
+        Support::Custom => t!("Your custom FEX profile takes priority. Aurora will leave it unchanged."),
+        Support::Other => t!("No verified display override for this game. Its launch settings stay unchanged."),
+    };
+    let text = paint::wrapped(ui.painter(), pos2(left, *y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
+    *y = text.bottom() + 18.0 * s;
+    let choice = display::choice(id);
+    if !matches!(supported, Support::ProtonWayland | Support::TranslatedSdl) && choice == Choice::default() {
+        return;
+    }
+    for (mode, label) in [
+        (Choice::PreferWayland, t!("Prefer native Wayland")),
+        (Choice::Xwayland, t!("Use Xwayland (X11)")),
+        (Choice::Unchanged, t!("Keep the game's display settings")),
+    ] {
+        if !matches!(supported, Support::ProtonWayland | Support::TranslatedSdl) && mode != Choice::default() {
+            continue;
+        }
+        let selected = mode == choice;
+        let row = Id::unique(("odin-game-display", id, mode));
+        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, 52.0 * s));
+        let icon = if selected { icons::CHECK } else { icons::GEAR };
+        let hit = compact_row(bp, ui, f, row, rect, icon, label, if selected { t!("Selected") } else { "" });
+        if hit.activated && !selected {
+            display::set(id, mode);
+        }
+        *y += 60.0 * s;
+    }
+    let tip = t!("Manual launch variables take priority. Choosing Wayland does not guarantee direct scanout.");
+    *y = paint::wrapped(ui.painter(), pos2(left, *y), tip, w::font(18.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 8.0 * s;
 }
 
 fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {

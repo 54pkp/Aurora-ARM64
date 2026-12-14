@@ -53,6 +53,16 @@ python3 tools/odin3-compat-test.py "$testdir" proton wayland --tool "$arm64_ge"
 python3 tools/odin3-compat-test.py "$testdir" proton x11 --tool "$arm64_proton" --vulkan
 ```
 
+### 逐游戏显示选择和双接口复测
+
+在大屏游戏页的“兼容性”中选择显示方式。默认优先请求原生 Wayland。只有识别到所选工具或游戏自带的驱动时才会增加参数。可以选择 Xwayland 或“沿用游戏显示设置”恢复不添加参数的行为。Aurora 不会因此切换 Proton、重建前缀或写回 Steam。自定义环境变量、启动选项中的变量和已有的逐游戏 FEX 配置优先。页面每次进入和更改兼容工具后重新检查，启动时再核对一次。功能限于专用 Odin Wayland 登录。
+
+- Linux 路径只考虑带有两个显示后端的 x86-64 SDL2 游戏。打包的 `libexec/odin3-fex-wayland.json` 内容须与可执行文件预期完全一致。只在子进程中设置 `FEX_APP_CONFIG` 与 SDL 视频驱动，不写用户配置。遇到脚本、未识别的程序、缺少文件或手动配置时沿用原设置。
+- Windows 路径先核对 ARM64 工具、对应位数的 Wine 模块和启动脚本的 Wayland 支持。GE-Proton11-7-aarch64 和系统的 CachyOS 11.0 ARM64 支持这条路径，二者启用后可能关闭工具自身的 Steam Input。检测到 Aurora 需要手柄转译时不追加显示变量。当前检查只说明驱动具备相应入口，不能证明输入、HDR 和硬件直出。
+- 系统目录内的 CachyOS 工具支持原生 Wayland，现有 Windows 样本的逐游戏映射与前缀版本都与它一致。样例没有使用该前缀。直接调用 Proton 的沙箱测试尚不覆盖完整 Steam Linux Runtime 容器、游戏内 SDK 或发行商登录。
+
+增加 `--coexist` 模拟同时开放两种显示接口，保留运行工具默认输入选项。先做 4 组单接口、8 组双接口，再轮换追加 20 组。共 32 组，31 组通过。其中双接口下 CachyOS + Wayland + Sway Vulkan 有 1 次在 180 次呈现后销毁交换链异常，退出码 3，窗口未及时回收。原组合合计 5 / 6，CachyOS + Wayland + Sway GLES2 为 6 / 6，GE + Wayland + Sway Vulkan 为 6 / 6。样例在临时命名空间结束后均未留下进程。保留失败记录和两个渲染器。Wayland 组的 Wine 日志包含 BT.2100、scRGB 和输入法协议警告，不能把 SDR 通过等同于 HDR 或中文输入通过。
+
 ## Steamworks 调用与使用许可
 
 Aurora 用 Rust 实现可观察的交互行为。界面、输入状态、合成器和系统会话管理可以通过已有开源组件的公开接口实现。涉及 Valve 服务、专有二进制或游戏要求的授权时，按具体功能单独核对。

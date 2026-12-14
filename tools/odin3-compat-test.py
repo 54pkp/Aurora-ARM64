@@ -88,6 +88,8 @@ exec dbus-run-session -- /usr/bin/python3 /app/run.py /app --inside "$@"
         cmd += ["--debug"]
     if args.no_xalia:
         cmd += ["--no-xalia"]
+    if args.coexist:
+        cmd += ["--coexist"]
     if args.fex_override:
         cmd += ["--fex-override", args.fex_override]
     return subprocess.run(cmd, timeout=55, check=False).returncode
@@ -168,7 +170,6 @@ def environment(args):
         STEAM_COMPAT_INSTALL_PATH=str(BIN),
         STEAM_COMPAT_DATA_PATH="/tmp/compatdata/900000001",
         STEAM_COMPAT_LIBRARY_PATHS="/tmp",
-        PROTON_NO_STEAMINPUT="1",
         PROTON_USE_ARM64="1",
         DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER="1",
         PROTON_DISABLE_NVAPI="1",
@@ -188,6 +189,8 @@ def environment(args):
             shutil.copy2(component, TOOL / "proton")
         else:
             (TOOL / component.name).symlink_to(component)
+    if not args.coexist:
+        env["PROTON_NO_STEAMINPUT"] = "1"
     if args.no_xalia:
         env["PROTON_USE_XALIA"] = "0"
     if args.runtime == "proton":
@@ -249,7 +252,7 @@ def ready(sway, args):
             )
             require(pid == sway.pid and uid == os.getuid(), "wrong display owner")
     os.environ.update(WAYLAND_DISPLAY=way, SWAYSOCK=ipc)
-    if args.display == "x11":
+    if args.display == "x11" or args.coexist:
         require(re.fullmatch(r":\d+", x), "missing private Xwayland")
         os.environ["DISPLAY"] = x
         subprocess.run(
@@ -282,7 +285,7 @@ def inside(args):
     config = RUNTIME / "sway.conf"
     config.write_text(
         "xwayland "
-        + ("disable" if args.display == "wayland" else "enable")
+        + ("disable" if args.display == "wayland" and not args.coexist else "enable")
         + "\nswaybg_command -\ndefault_border none\nfor_window [tiling] fullscreen enable\noutput HEADLESS-1 mode 1080x1920@120Hz transform 90 scale 1\n"
         + r"""exec /bin/sh /tmp/run/announce
 """
@@ -302,6 +305,7 @@ mv /tmp/run/ready.tmp /tmp/run/ready
     info = {
         "runtime": args.runtime,
         "display": args.display,
+        "coexist": args.coexist,
         "renderer": env["WLR_RENDERER"],
     }
     with (
@@ -381,7 +385,7 @@ mv /tmp/run/ready.tmp /tmp/run/ready
                     line.startswith(("d3d11 presented=180", "sdl submitted=180"))
                     for line in info["sample"]
                 )
-                and (args.display == "x11" or "Xwayland" not in procs)
+                and (args.display == "x11" or args.coexist or "Xwayland" not in procs)
                 and (
                     any("Adreno" in x for x in info["sample"])
                     or "turnip" in read(err).lower()
@@ -393,6 +397,19 @@ mv /tmp/run/ready.tmp /tmp/run/ready
                 k: raw.lower().count(k)
                 for k in ("dxvk", "turnip", "llvmpipe", "adreno", "failed", "error")
                 if k in raw.lower()
+            }
+            info["graphics_warnings"] = {
+                term: raw.lower().count(term)
+                for term in (
+                    "windows_bt2100",
+                    "windows_scrgb",
+                    "text_input_manager",
+                    "icon_manager",
+                    "device lost",
+                    "failed to present",
+                    "failed to create a swapchain",
+                )
+                if term in raw.lower()
             }
             if args.debug:
                 info["runtime_trace"] = [
@@ -434,6 +451,11 @@ def main():
     p.add_argument("--inside", action="store_true")
     p.add_argument("--debug", action="store_true")
     p.add_argument("--no-xalia", action="store_true")
+    p.add_argument(
+        "--coexist",
+        action="store_true",
+        help="expose private X11 and Wayland sockets together, with the runtime input defaults",
+    )
     args = p.parse_args()
     return inside(args) if args.inside else outer(args)
 

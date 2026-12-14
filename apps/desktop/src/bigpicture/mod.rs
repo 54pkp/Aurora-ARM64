@@ -232,6 +232,8 @@ pub struct BigPicture {
     pub(crate) install_plan_cache: Option<(AppId, &'static str, crate::builtin::library::InstallPlan)>,
     #[cfg(target_os = "linux")]
     pub(crate) compat_cache: Option<(AppId, Option<(bool, bool)>, Option<String>, Vec<(String, String)>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) odin_display_cache: Option<(AppId, client::odin_display::Support)>,
     pub(crate) manage: manage::ManageState,
     pub(crate) profile: profile::ProfileState,
     /// A trailer was playing (stopped when its page closes).
@@ -582,6 +584,10 @@ impl BigPicture {
         #[cfg(target_os = "linux")]
         if matches!(page, Page::Compatibility(_)) {
             self.compat_cache = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                self.odin_display_cache = None;
+            }
         }
         if matches!(page, Page::GameManage(_)) {
             self.manage.app_id = None;

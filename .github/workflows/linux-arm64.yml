@@ -57,6 +57,7 @@ jobs:
           cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
           mkdir -p "dist/$name/libexec"
           mv "dist/$name/aurora-html-helper" "dist/$name/libexec/"
+          install -m 644 packaging/odin3/libexec/odin3-fex-wayland.json "dist/$name/libexec/"
           install -m 755 packaging/odin3/start-aurora-wayland packaging/odin3/start-aurora-sway packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
           sh -n "dist/$name/start-aurora-sway"
           sh -n "dist/$name/start-aurora-wayland"
@@ -126,7 +127,7 @@ jobs:
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
-          cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_prefers_ launch_host_policy_ proton_architecture_ odin_scope_
+          cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_prefers_ launch_host_policy_ proton_architecture_ odin_scope_ odin_display::
           cargo test --release --locked -p steamclient --lib -- input::tests::action_set_
           cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut links::arm_desktop::tests odin_controller:: odin_sway:: odin_layer::
       - uses: actions/upload-artifact@v7

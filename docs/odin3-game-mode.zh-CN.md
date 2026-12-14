@@ -82,6 +82,7 @@
 | W14 | 开发中 | 手柄接管、热键和异常退出恢复 | [手柄恢复](odin3-input-research.zh-CN.md#游戏内按钮恢复)在私有总线验证。默认关闭，须另测实体输入和异常退出 |
 | W15 | 开发中 | 原生直出、菜单合成和关闭后回到直出 | [11 轮三阶段演练](odin3-compositors.zh-CN.md#三阶段直出核验)只验证虚拟屏测量链，实体平面与功耗待测 |
 | W16 | 实机已验证 | 隔离的 Linux SDL 和 Windows D3D11 图形样例 | [FEX 和 Proton 对照](odin3-launch-research.zh-CN.md#翻译层图形样例)验证 18 次 GUI 启动和两条 SDL 窗口路径。控制台多窗口争抢焦点仍有缺口，正式游戏另测 |
+| W17 | 开发中 | 每个游戏的原生 Wayland 偏好、Xwayland、保留游戏设置 | [双接口复测](odin3-launch-research.zh-CN.md#逐游戏显示选择和双接口复测)有一次交换链清理异常。需验收大屏设置保存与重启、输入转译、正式游戏及 HDR |
 
 ## 账号、离线与中文体验
 

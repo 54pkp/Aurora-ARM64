@@ -16,6 +16,8 @@ pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
 pub use launch::STANDALONE_ARM;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use launch::odin_display;
 mod launch;
 #[cfg(not(windows))]
 pub mod shaders;
