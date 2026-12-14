@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/odin3-present.yml
       - tools/odin3-present.c
+      - tools/odin3-planes.c
       - tools/build-odin3-present.sh
   workflow_dispatch:
 
@@ -23,7 +24,10 @@ jobs:
       - name: Build native Wayland probe and check launch guards
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc pkg-config libwayland-dev wayland-protocols libegl-dev libgles-dev
+          sudo apt-get install -y --no-install-recommends gcc pkg-config libwayland-dev wayland-protocols libegl-dev libgles-dev libdrm-dev
+          cc -std=c11 -Wall -Wextra -Werror -O2 tools/odin3-planes.c -o odin3-planes $(pkg-config --cflags --libs libdrm)
+          readelf -h odin3-planes | grep -E 'Machine: +AArch64$'
+          sha256sum odin3-planes > odin3-planes.sha256
           sh tools/build-odin3-present.sh odin3-present
           readelf -h odin3-present | grep -E 'Machine: +AArch64$'
           if ./odin3-present 60 > test.out; then exit 1; fi
@@ -35,4 +39,6 @@ jobs:
           path: |
             odin3-present
             odin3-present.sha256
+            odin3-planes
+            odin3-planes.sha256
           if-no-files-found: error

@@ -21,6 +21,17 @@
 - [大屏输入](../apps/desktop/src/bigpicture/input.rs)在单独松开 Guide 时发菜单事件，Guide + A 或独立 misc 键发快捷菜单，Guide + X 发键盘事件。[handle_pad_press](../apps/desktop/src/bigpicture/mod.rs) 在窗口失焦且游戏运行时忽略 Guide。窗口内快捷键能用，仍须单独验证游戏内唤起。
 - [input_config.rs](../crates/client/src/input_config.rs) 的 `inspect_local` 与 `binding_document` 读取布局。[动作实现](../crates/steamclient/src/input.rs)基线中的 `activate_set` 切换时未清空旧层，`activate_layer` 仅改指定句柄。`Bindings::active` 以整个 source 合并，局部覆盖待测。该 crate 的单测通过也不能证明 ARM64 游戏已接入动作 API，须核对[构建产物](../.github/workflows/linux-arm64.yml)和实际启动路径。
 
+## KWin 原生会话的接管边界
+
+本机 0.83.0 的设备能力表含独立 Guide 与 QuickAccess。只读查询当前配置时有八条映射，其中 QuickAccess2 映射为截图，Keyboard 映射为 Guide 加 North，未发现对独立 QuickAccess 的重新映射。只核对了配置和信号类型，未采集实体按键。
+
+| 阶段 | 上游实现 | 在 Aurora 中需要验证的行为 |
+| --- | --- | --- |
+| 设备翻译 | [handle_event](https://github.com/ShadowBlip/InputPlumber/blob/v0.83.0/src/input/composite_device/mod.rs#L952-L1018)先处理设备配置，再决定是否拦截；[write_event](https://github.com/ShadowBlip/InputPlumber/blob/v0.83.0/src/input/composite_device/mod.rs#L1121-L1156)把 D-Bus 事件定向到 D-Bus 目标 | 要在虚拟设备输出前处理专用按键。先用隔离配置测试，不能静默替换其他按键、截图、背键或用户自定义规则 |
+| 手柄输出 | [Xbox 目标](https://github.com/ShadowBlip/InputPlumber/blob/v0.83.0/src/input/target/xpad.rs#L242-L268)把 QuickAccess 排成 Guide、South 和相应释放事件；[D-Bus 动作](https://github.com/ShadowBlip/InputPlumber/blob/v0.83.0/src/input/event/dbus.rs#L186-L199)可独立表示 Guide、Quick 和 Quick2 | SDL 已看到组合键时，游戏可能已经收到确认键。不能把菜单弹出当成输入接管成功。对照菜单和游戏两个接收端，逐次记录误触和未释放的按键数量 |
+| 拦截模式 | [单键及组合激活逻辑](https://github.com/ShadowBlip/InputPlumber/blob/v0.83.0/src/input/composite_device/mod.rs#L1983-L2108)对多个触发键按组合处理，激活后要管理拦截模式的恢复 | Guide 与 QuickAccess 分开。先验证后端可用，再考虑临时切换模式。进程崩溃、断开或菜单显示失败时必须限时归还。禁止把两键列表当成任选其一 |
+| 呈现与焦点 | [XDG 激活协议](https://wayland.app/protocols/xdg-activation-v1)要求合成器决定激活请求是否有效；[Layer Shell](https://wayland.app/protocols/wlr-layer-shell-unstable-v1)可选择覆盖层与键盘交互 | 现有 Wayland Activator 使用托盘提供的令牌。手柄按钮不会自动提供托盘令牌。先验证独立覆盖层显示和撤销，再验证窗口焦点和手柄归属各自恢复。不能靠假造用户激活或反复置顶 |
+
 ## Rust 复现与验收方向
 
 1. 用每手柄独立的动作集和有序层栈处理切换。新增的 `cargo test --locked -p steamclient --lib -- input::tests::action_set_` 覆盖多手柄、广播、重复启用、移除再启用、跨集清空及输出边界。对真实游戏另测动作来源、图标、震动和本地多人。

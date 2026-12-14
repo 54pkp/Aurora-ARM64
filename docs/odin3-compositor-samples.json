@@ -1,0 +1,2502 @@
+{
+  "device": "Odin 3 (Armada), Adreno 830, kernel 7.2.6, Mesa 26.3.1",
+  "scope": "Isolated virtual outputs. No KMS. Not a measure of physical display latency, power or game FPS.",
+  "aurora": "3c0a67450357240cc9190a578d27d1859b5adc91",
+  "sway_build": "69b7de7759195fe72a66a22e9503d96529d704dc",
+  "microbench": "8767469b6b57e7b3d17ecc4a05313d0658fffa66",
+  "transform_probe": "143c21d3b28088aa1fdd74c5d53b7451a9435125",
+  "units": {
+    "ready_ms": "process spawn to wayland-info, socket polled at 40 ms",
+    "ready_ui_ms": "Aurora spawn to two observed full-buffer frame callbacks (20 ms poll)",
+    "pss_kib": "compositor main process PSS during Aurora demo, KiB",
+    "elapsed": "seconds, including microbench startup, warmup and drain",
+    "pss": "compositor PSS after the test client exited, KiB",
+    "cpu": "compositor CPU % of one core from ticks across elapsed, coarse",
+    "long": "presented interval greater than 1.5 periods",
+    "interval": "ms, nearest rank p50/p95/p99",
+    "submit_to_present": "ms p50/p95/p99 on virtual backend clock, NOT comparable across compositors",
+    "swap": "ms, p50/p95/p99",
+    "late": "ms, p50/p95/p99",
+    "feedback_delay": "ms, p50/p95/p99",
+    "reported_ns": "protocol refresh periods (0 = unspecified)",
+    "wl_transform": "0 normal, 1 CCW 90, 3 CCW 270",
+    "flags": "p presentation, l layer shell, a activation, c color manager, h FIFO, s explicit sync, d DMA-BUF, t tearing control, i text input v3, f fractional scale, g foreign toplevel list, v viewporter, x xdg-shell"
+  },
+  "demo_60Hz": [
+    [
+      {
+        "name": "kwin",
+        "ready_ms": 287.7,
+        "flags": "plachsdtifvx",
+        "gpu": true,
+        "ready_ui_ms": 173.1,
+        "dma": true,
+        "native": true,
+        "pss_kib": 174687,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "sway",
+        "ready_ms": 85.4,
+        "flags": "plasdtifgvx",
+        "gpu": true,
+        "ready_ui_ms": 149.6,
+        "dma": true,
+        "native": true,
+        "pss_kib": 57086,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "sway-vk",
+        "ready_ms": 82.4,
+        "flags": "placsdtifgvx",
+        "gpu": true,
+        "ready_ui_ms": 128.6,
+        "dma": true,
+        "native": true,
+        "pss_kib": 44533,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "cage",
+        "ready_ms": 88.6,
+        "flags": "pdvx",
+        "gpu": true,
+        "ready_ui_ms": 126.1,
+        "dma": true,
+        "native": true,
+        "pss_kib": 48827,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "cage-vk",
+        "ready_ms": 93,
+        "flags": "pdvx",
+        "gpu": true,
+        "ready_ui_ms": 126.7,
+        "dma": true,
+        "native": true,
+        "pss_kib": 36795,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "weston",
+        "ready_ms": 82.5,
+        "flags": "phdtvx",
+        "gpu": true,
+        "ready_ui_ms": 169.3,
+        "dma": true,
+        "native": true,
+        "pss_kib": 56771,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "weston-vk",
+        "ready_ms": 82.6,
+        "flags": "phdtvx",
+        "gpu": true,
+        "ready_ui_ms": 168,
+        "dma": true,
+        "native": true,
+        "pss_kib": 40932,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "wayfire",
+        "ready_ms": 85.2,
+        "flags": "pldfvx",
+        "gpu": true,
+        "ready_ui_ms": 169.7,
+        "dma": true,
+        "native": true,
+        "pss_kib": 56060,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      }
+    ],
+    [
+      {
+        "name": "wayfire",
+        "ready_ms": 85.4,
+        "flags": "pldfvx",
+        "gpu": true,
+        "ready_ui_ms": 148.6,
+        "dma": true,
+        "native": true,
+        "pss_kib": 56188,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "weston-vk",
+        "ready_ms": 42.3,
+        "flags": "phdtvx",
+        "gpu": true,
+        "ready_ui_ms": 149.3,
+        "dma": true,
+        "native": true,
+        "pss_kib": 41220,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "weston",
+        "ready_ms": 42.3,
+        "flags": "phdtvx",
+        "gpu": true,
+        "ready_ui_ms": 146,
+        "dma": true,
+        "native": true,
+        "pss_kib": 52339,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "cage-vk",
+        "ready_ms": 95.5,
+        "flags": "pdvx",
+        "gpu": true,
+        "ready_ui_ms": 127.6,
+        "dma": true,
+        "native": true,
+        "pss_kib": 36791,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "cage",
+        "ready_ms": 88.3,
+        "flags": "pdvx",
+        "gpu": true,
+        "ready_ui_ms": 145.4,
+        "dma": true,
+        "native": true,
+        "pss_kib": 50595,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "sway-vk",
+        "ready_ms": 89.9,
+        "flags": "placsdtifgvx",
+        "gpu": true,
+        "ready_ui_ms": 129.2,
+        "dma": true,
+        "native": true,
+        "pss_kib": 44901,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "sway",
+        "ready_ms": 82.7,
+        "flags": "plasdtifgvx",
+        "gpu": true,
+        "ready_ui_ms": 129.8,
+        "dma": true,
+        "native": true,
+        "pss_kib": 59030,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "kwin",
+        "ready_ms": 267.1,
+        "flags": "plachsdtifvx",
+        "gpu": true,
+        "ready_ui_ms": 170.6,
+        "dma": true,
+        "native": true,
+        "pss_kib": 174499,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      }
+    ],
+    [
+      {
+        "name": "cage",
+        "ready_ms": 88.3,
+        "flags": "pdvx",
+        "gpu": true,
+        "ready_ui_ms": 128.7,
+        "dma": true,
+        "native": true,
+        "pss_kib": 50459,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "cage-vk",
+        "ready_ms": 74.8,
+        "flags": "pdvx",
+        "gpu": true,
+        "ready_ui_ms": 126.4,
+        "dma": true,
+        "native": true,
+        "pss_kib": 36951,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "weston",
+        "ready_ms": 82.7,
+        "flags": "phdtvx",
+        "gpu": true,
+        "ready_ui_ms": 165.8,
+        "dma": true,
+        "native": true,
+        "pss_kib": 52419,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "weston-vk",
+        "ready_ms": 82.6,
+        "flags": "phdtvx",
+        "gpu": true,
+        "ready_ui_ms": 168.3,
+        "dma": true,
+        "native": true,
+        "pss_kib": 40952,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "wayfire",
+        "ready_ms": 85.5,
+        "flags": "pldfvx",
+        "gpu": true,
+        "ready_ui_ms": 167.3,
+        "dma": true,
+        "native": true,
+        "pss_kib": 53568,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "kwin",
+        "ready_ms": 1218.4,
+        "flags": "plachsdtifvx",
+        "gpu": true,
+        "ready_ui_ms": 175.8,
+        "dma": true,
+        "native": true,
+        "pss_kib": 172923,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "sway",
+        "ready_ms": 87,
+        "flags": "plasdtifgvx",
+        "gpu": true,
+        "ready_ui_ms": 127.8,
+        "dma": true,
+        "native": true,
+        "pss_kib": 58966,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      },
+      {
+        "name": "sway-vk",
+        "ready_ms": 98.4,
+        "flags": "placsdtifgvx",
+        "gpu": true,
+        "ready_ui_ms": 128.7,
+        "dma": true,
+        "native": true,
+        "pss_kib": 43097,
+        "app_gpu": true,
+        "unexpected": [],
+        "stopped": true
+      }
+    ]
+  ],
+  "paced_60Hz": [
+    [
+      {
+        "name": "kwin",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.575,
+        "cpu": 2.24,
+        "pss": 175944,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 180,
+        "hw_completion": 180,
+        "vsync": 180,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          10.566,
+          10.568,
+          10.57
+        ],
+        "late": [
+          0.016,
+          0.045,
+          0.069
+        ],
+        "swap": [
+          0.042,
+          0.048,
+          0.061
+        ],
+        "feedback_delay": [
+          10.967,
+          16.116,
+          17.75
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "sway",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.549,
+        "cpu": 0.56,
+        "pss": 57811,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.666,
+          16.714,
+          16.77
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.102,
+          0.113,
+          0.191
+        ],
+        "late": [
+          0.042,
+          0.047,
+          0.061
+        ],
+        "swap": [
+          0.043,
+          0.048,
+          0.068
+        ],
+        "feedback_delay": [
+          0.144,
+          0.154,
+          0.248
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "sway-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.547,
+        "cpu": 0.28,
+        "pss": 45948,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.666,
+          16.699,
+          16.723
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.097,
+          0.101,
+          0.113
+        ],
+        "late": [
+          0.042,
+          0.054,
+          0.07
+        ],
+        "swap": [
+          0.044,
+          0.048,
+          0.056
+        ],
+        "feedback_delay": [
+          0.139,
+          0.143,
+          0.152
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "cage",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.552,
+        "cpu": 0.56,
+        "pss": 52205,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.666,
+          16.708,
+          16.727
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.103,
+          0.11,
+          0.131
+        ],
+        "late": [
+          0.042,
+          0.045,
+          0.074
+        ],
+        "swap": [
+          0.043,
+          0.047,
+          0.061
+        ],
+        "feedback_delay": [
+          0.143,
+          0.149,
+          0.159
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "cage-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.546,
+        "cpu": 0,
+        "pss": 38105,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.666,
+          16.697,
+          16.709
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.09,
+          0.094,
+          0.107
+        ],
+        "late": [
+          0.041,
+          0.046,
+          0.061
+        ],
+        "swap": [
+          0.041,
+          0.045,
+          0.061
+        ],
+        "feedback_delay": [
+          0.131,
+          0.135,
+          0.143
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "weston",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.562,
+        "cpu": 0.84,
+        "pss": 55851,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          16.68,
+          16.732,
+          16.739
+        ],
+        "late": [
+          0.041,
+          0.049,
+          0.07
+        ],
+        "swap": [
+          0.043,
+          0.047,
+          0.069
+        ],
+        "feedback_delay": [
+          16.797,
+          16.867,
+          16.895
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "weston-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.566,
+        "cpu": 0.56,
+        "pss": 39132,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          16.737,
+          16.775,
+          16.795
+        ],
+        "late": [
+          0.041,
+          0.046,
+          0.08
+        ],
+        "swap": [
+          0.042,
+          0.048,
+          0.075
+        ],
+        "feedback_delay": [
+          16.834,
+          16.896,
+          16.927
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "wayfire",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.559,
+        "cpu": 0.28,
+        "pss": 57463,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.038,
+          16.067,
+          32.08
+        ],
+        "long": 7,
+        "nonpositive": 0,
+        "submit_to_present": [
+          8.297,
+          15.406,
+          16.048
+        ],
+        "late": [
+          0.014,
+          0.046,
+          0.051
+        ],
+        "swap": [
+          0.04,
+          0.048,
+          0.06
+        ],
+        "feedback_delay": [
+          8.34,
+          15.423,
+          16.085
+        ],
+        "reported_ns": [
+          0
+        ]
+      }
+    ],
+    [
+      {
+        "name": "wayfire",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.562,
+        "cpu": 0.56,
+        "pss": 57624,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.013,
+          16.066,
+          32.079
+        ],
+        "long": 7,
+        "nonpositive": 0,
+        "submit_to_present": [
+          8.373,
+          15.284,
+          15.994
+        ],
+        "late": [
+          0.017,
+          0.055,
+          0.085
+        ],
+        "swap": [
+          0.043,
+          0.048,
+          0.087
+        ],
+        "feedback_delay": [
+          8.418,
+          15.329,
+          16.041
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "weston-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.565,
+        "cpu": 0.56,
+        "pss": 39452,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          16.743,
+          16.781,
+          16.801
+        ],
+        "late": [
+          0.042,
+          0.048,
+          0.075
+        ],
+        "swap": [
+          0.042,
+          0.045,
+          0.069
+        ],
+        "feedback_delay": [
+          16.84,
+          16.902,
+          16.949
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "weston",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.559,
+        "cpu": 0.56,
+        "pss": 55555,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          16.692,
+          16.715,
+          16.719
+        ],
+        "late": [
+          0.041,
+          0.046,
+          0.069
+        ],
+        "swap": [
+          0.04,
+          0.047,
+          0.087
+        ],
+        "feedback_delay": [
+          16.796,
+          16.844,
+          16.97
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "cage-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.547,
+        "cpu": 0.28,
+        "pss": 36041,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.698,
+          16.724
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.095,
+          0.101,
+          0.128
+        ],
+        "late": [
+          0.041,
+          0.045,
+          0.047
+        ],
+        "swap": [
+          0.044,
+          0.047,
+          0.065
+        ],
+        "feedback_delay": [
+          0.135,
+          0.14,
+          0.157
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "cage",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.546,
+        "cpu": 0.56,
+        "pss": 50280,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.699,
+          16.725
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.103,
+          0.115,
+          0.118
+        ],
+        "late": [
+          0.041,
+          0.045,
+          0.07
+        ],
+        "swap": [
+          0.042,
+          0.047,
+          0.067
+        ],
+        "feedback_delay": [
+          0.143,
+          0.154,
+          0.16
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "sway-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.546,
+        "cpu": 0,
+        "pss": 45812,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.699,
+          16.726
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.085,
+          0.097,
+          0.151
+        ],
+        "late": [
+          0.037,
+          0.045,
+          0.067
+        ],
+        "swap": [
+          0.036,
+          0.043,
+          0.07
+        ],
+        "feedback_delay": [
+          0.122,
+          0.145,
+          0.212
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "sway",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.545,
+        "cpu": 0.56,
+        "pss": 54146,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.666,
+          16.701,
+          16.728
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.103,
+          0.109,
+          0.132
+        ],
+        "late": [
+          0.042,
+          0.046,
+          0.069
+        ],
+        "swap": [
+          0.042,
+          0.047,
+          0.062
+        ],
+        "feedback_delay": [
+          0.144,
+          0.15,
+          0.174
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "kwin",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.587,
+        "cpu": 1.67,
+        "pss": 170184,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 180,
+        "hw_completion": 180,
+        "vsync": 180,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          25.877,
+          25.88,
+          25.88
+        ],
+        "late": [
+          0.017,
+          0.045,
+          0.052
+        ],
+        "swap": [
+          0.042,
+          0.046,
+          0.053
+        ],
+        "feedback_delay": [
+          26.309,
+          28.192,
+          28.729
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      }
+    ],
+    [
+      {
+        "name": "cage",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.549,
+        "cpu": 0.56,
+        "pss": 52340,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.666,
+          17.039,
+          18.858
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.101,
+          2.007,
+          2.38
+        ],
+        "late": [
+          0.042,
+          0.059,
+          1.799
+        ],
+        "swap": [
+          0.043,
+          0.052,
+          0.202
+        ],
+        "feedback_delay": [
+          0.143,
+          2.06,
+          2.424
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "cage-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.549,
+        "cpu": 0,
+        "pss": 37933,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.665,
+          16.716,
+          16.73
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.096,
+          0.108,
+          0.143
+        ],
+        "late": [
+          0.041,
+          0.045,
+          0.063
+        ],
+        "swap": [
+          0.045,
+          0.055,
+          0.061
+        ],
+        "feedback_delay": [
+          0.136,
+          0.15,
+          0.171
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "weston",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.564,
+        "cpu": 0.56,
+        "pss": 53827,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          16.695,
+          16.739,
+          16.747
+        ],
+        "late": [
+          0.04,
+          0.045,
+          0.074
+        ],
+        "swap": [
+          0.035,
+          0.046,
+          0.079
+        ],
+        "feedback_delay": [
+          16.798,
+          16.862,
+          17.069
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "weston-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.566,
+        "cpu": 0.56,
+        "pss": 39440,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          18.462,
+          18.52,
+          18.53
+        ],
+        "late": [
+          0.015,
+          0.046,
+          0.078
+        ],
+        "swap": [
+          0.043,
+          0.052,
+          0.073
+        ],
+        "feedback_delay": [
+          18.594,
+          18.664,
+          18.685
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "wayfire",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.56,
+        "cpu": 0.28,
+        "pss": 57224,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.039,
+          16.052,
+          32.082
+        ],
+        "long": 7,
+        "nonpositive": 0,
+        "submit_to_present": [
+          8.296,
+          15.285,
+          15.935
+        ],
+        "late": [
+          0.017,
+          0.047,
+          0.05
+        ],
+        "swap": [
+          0.044,
+          0.052,
+          0.063
+        ],
+        "feedback_delay": [
+          8.339,
+          15.317,
+          15.978
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "kwin",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.585,
+        "cpu": 2.23,
+        "pss": 176204,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 180,
+        "hw_completion": 180,
+        "vsync": 180,
+        "interval": [
+          16.667,
+          16.667,
+          16.667
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          21.541,
+          21.543,
+          21.544
+        ],
+        "late": [
+          0.016,
+          0.083,
+          0.088
+        ],
+        "swap": [
+          0.042,
+          0.053,
+          0.087
+        ],
+        "feedback_delay": [
+          21.972,
+          23.67,
+          24.298
+        ],
+        "reported_ns": [
+          16666666
+        ]
+      },
+      {
+        "name": "sway",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.544,
+        "cpu": 0.28,
+        "pss": 58314,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.703,
+          16.734
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.103,
+          0.119,
+          0.156
+        ],
+        "late": [
+          0.016,
+          0.045,
+          0.068
+        ],
+        "swap": [
+          0.041,
+          0.051,
+          0.069
+        ],
+        "feedback_delay": [
+          0.144,
+          0.152,
+          0.197
+        ],
+        "reported_ns": [
+          0
+        ]
+      },
+      {
+        "name": "sway-vk",
+        "hz": 60,
+        "rot": false,
+        "gpu": true,
+        "elapsed": 3.547,
+        "cpu": 0.28,
+        "pss": 46068,
+        "unexpected": [],
+        "status": "ok",
+        "submitted": 180,
+        "presented": 180,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "hw_clock": 0,
+        "hw_completion": 0,
+        "vsync": 0,
+        "interval": [
+          16.667,
+          16.699,
+          16.741
+        ],
+        "long": 0,
+        "nonpositive": 0,
+        "submit_to_present": [
+          0.095,
+          0.101,
+          0.127
+        ],
+        "late": [
+          0.042,
+          0.05,
+          0.063
+        ],
+        "swap": [
+          0.043,
+          0.047,
+          0.057
+        ],
+        "feedback_delay": [
+          0.136,
+          0.142,
+          0.17
+        ],
+        "reported_ns": [
+          0
+        ]
+      }
+    ]
+  ],
+  "matched_rotation_120Hz": [
+    {
+      "name": "weston",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.555,
+      "cpu": 1.41,
+      "pss": 53904,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.333,
+        8.333
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        10.669,
+        10.716,
+        10.719
+      ],
+      "late": [
+        0.019,
+        0.046,
+        0.074
+      ],
+      "swap": [
+        0.042,
+        0.048,
+        1.152
+      ],
+      "feedback_delay": [
+        10.812,
+        10.867,
+        10.891
+      ],
+      "reported_ns": [
+        8333333
+      ]
+    },
+    {
+      "name": "weston-vk",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.557,
+      "cpu": 1.12,
+      "pss": 40065,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.333,
+        8.333
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        12.97,
+        13.01,
+        13.013
+      ],
+      "late": [
+        0.014,
+        0.052,
+        0.071
+      ],
+      "swap": [
+        0.04,
+        0.043,
+        0.048
+      ],
+      "feedback_delay": [
+        13.103,
+        13.155,
+        13.16
+      ],
+      "reported_ns": [
+        8333333
+      ]
+    },
+    {
+      "name": "sway",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.547,
+      "cpu": 0.56,
+      "pss": 57996,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.373,
+        8.408
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.099,
+        0.115,
+        0.876
+      ],
+      "late": [
+        0.04,
+        0.046,
+        0.06
+      ],
+      "swap": [
+        0.037,
+        0.046,
+        0.051
+      ],
+      "feedback_delay": [
+        0.14,
+        0.158,
+        0.889
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway-vk",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.547,
+      "cpu": 0.56,
+      "pss": 45993,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.38,
+        8.642
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.095,
+        0.135,
+        1.872
+      ],
+      "late": [
+        0.042,
+        0.049,
+        0.069
+      ],
+      "swap": [
+        0.045,
+        0.052,
+        0.063
+      ],
+      "feedback_delay": [
+        0.136,
+        0.166,
+        1.884
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "weston-vk",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.555,
+      "cpu": 0.56,
+      "pss": 38705,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.333,
+        8.333
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        10.848,
+        10.899,
+        10.902
+      ],
+      "late": [
+        0.016,
+        0.045,
+        0.069
+      ],
+      "swap": [
+        0.041,
+        0.045,
+        0.056
+      ],
+      "feedback_delay": [
+        10.968,
+        11.036,
+        11.048
+      ],
+      "reported_ns": [
+        8333333
+      ]
+    },
+    {
+      "name": "weston",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.558,
+      "cpu": 1.41,
+      "pss": 51996,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.333,
+        8.333
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        10.576,
+        10.611,
+        10.616
+      ],
+      "late": [
+        0.015,
+        0.046,
+        0.071
+      ],
+      "swap": [
+        0.042,
+        0.083,
+        1.494
+      ],
+      "feedback_delay": [
+        10.709,
+        10.765,
+        10.796
+      ],
+      "reported_ns": [
+        8333333
+      ]
+    },
+    {
+      "name": "sway-vk",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.545,
+      "cpu": 1.41,
+      "pss": 46029,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.375,
+        8.433
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.151,
+        0.173,
+        0.293
+      ],
+      "late": [
+        0.042,
+        0.046,
+        0.068
+      ],
+      "swap": [
+        0.043,
+        0.049,
+        0.062
+      ],
+      "feedback_delay": [
+        0.178,
+        0.215,
+        0.336
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway",
+      "hz": 120,
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.55,
+      "cpu": 1.41,
+      "pss": 60364,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.374,
+        8.391
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.162,
+        0.18,
+        0.21
+      ],
+      "late": [
+        0.015,
+        0.045,
+        0.069
+      ],
+      "swap": [
+        0.043,
+        0.051,
+        0.088
+      ],
+      "feedback_delay": [
+        0.184,
+        0.217,
+        0.252
+      ],
+      "reported_ns": [
+        0
+      ]
+    }
+  ],
+  "lab_commit": "302ebe85739dd428512d848ae8ad3e526f326d35",
+  "lab_smoke": [
+    {
+      "name": "sway",
+      "lab": "disabled",
+      "ready_ms": 83.2,
+      "flags": "plasdtifgvx",
+      "gpu": true,
+      "ready_ui_ms": 152.7,
+      "dma": true,
+      "native": true,
+      "pss_kib": 58548,
+      "app_gpu": true,
+      "unexpected": [],
+      "stopped": true
+    },
+    {
+      "name": "sway-vk",
+      "lab": "enabled",
+      "ready_ms": 92.3,
+      "flags": "placsdtifgvx",
+      "gpu": true,
+      "ready_ui_ms": 129.8,
+      "dma": true,
+      "native": true,
+      "pss_kib": 43178,
+      "app_gpu": true,
+      "unexpected": [],
+      "stopped": true
+    },
+    {
+      "name": "sway",
+      "lab": "enabled",
+      "ready_ms": 82.7,
+      "flags": "plasdtifgvx",
+      "gpu": true,
+      "ready_ui_ms": 128.9,
+      "dma": true,
+      "native": true,
+      "pss_kib": 54818,
+      "app_gpu": true,
+      "unexpected": [],
+      "stopped": true
+    },
+    {
+      "name": "sway-vk",
+      "lab": "disabled",
+      "ready_ms": 74.9,
+      "flags": "placsdtifgvx",
+      "gpu": true,
+      "ready_ui_ms": 128.6,
+      "dma": true,
+      "native": true,
+      "pss_kib": 43198,
+      "app_gpu": true,
+      "unexpected": [],
+      "stopped": true
+    },
+    {
+      "name": "sway",
+      "hz": 120,
+      "lab": "disabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.546,
+      "cpu": 1.41,
+      "pss": 58440,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.391,
+        8.427
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.159,
+        0.177,
+        0.198
+      ],
+      "late": [
+        0.041,
+        0.051,
+        0.089
+      ],
+      "swap": [
+        0.043,
+        0.046,
+        0.056
+      ],
+      "feedback_delay": [
+        0.192,
+        0.214,
+        0.24
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway",
+      "hz": 120,
+      "lab": "disabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.545,
+      "cpu": 0.56,
+      "pss": 53528,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.381,
+        8.417
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.1,
+        0.109,
+        0.136
+      ],
+      "late": [
+        0.019,
+        0.045,
+        0.065
+      ],
+      "swap": [
+        0.043,
+        0.049,
+        0.066
+      ],
+      "feedback_delay": [
+        0.117,
+        0.153,
+        0.184
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway-vk",
+      "hz": 120,
+      "lab": "disabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.542,
+      "cpu": 1.41,
+      "pss": 46025,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.332,
+        8.387,
+        9.746
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.146,
+        0.861,
+        1.587
+      ],
+      "late": [
+        0.039,
+        0.046,
+        0.064
+      ],
+      "swap": [
+        0.042,
+        0.052,
+        1.464
+      ],
+      "feedback_delay": [
+        0.17,
+        0.871,
+        1.615
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway-vk",
+      "hz": 120,
+      "lab": "disabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.537,
+      "cpu": 0.57,
+      "pss": 45545,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.369,
+        8.715
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.092,
+        0.107,
+        0.467
+      ],
+      "late": [
+        0.016,
+        0.045,
+        0.051
+      ],
+      "swap": [
+        0.042,
+        0.047,
+        0.402
+      ],
+      "feedback_delay": [
+        0.105,
+        0.153,
+        0.497
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway",
+      "hz": 120,
+      "lab": "enabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.55,
+      "cpu": 1.41,
+      "pss": 60160,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.374,
+        8.522
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.137,
+        0.233,
+        2.888
+      ],
+      "late": [
+        0.038,
+        0.052,
+        0.081
+      ],
+      "swap": [
+        0.044,
+        0.053,
+        0.078
+      ],
+      "feedback_delay": [
+        0.171,
+        0.312,
+        2.927
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway",
+      "hz": 120,
+      "lab": "enabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.55,
+      "cpu": 0.85,
+      "pss": 58016,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.366,
+        8.415
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.098,
+        0.109,
+        0.141
+      ],
+      "late": [
+        0.041,
+        0.046,
+        0.06
+      ],
+      "swap": [
+        0.044,
+        0.048,
+        0.062
+      ],
+      "feedback_delay": [
+        0.113,
+        0.151,
+        0.19
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway-vk",
+      "hz": 120,
+      "lab": "enabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.552,
+      "cpu": 0.84,
+      "pss": 46013,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "interval": [
+        8.333,
+        8.38,
+        8.419
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.15,
+        0.172,
+        0.732
+      ],
+      "late": [
+        0.041,
+        0.047,
+        0.068
+      ],
+      "swap": [
+        0.043,
+        0.048,
+        0.058
+      ],
+      "feedback_delay": [
+        0.172,
+        0.208,
+        0.772
+      ],
+      "reported_ns": [
+        0
+      ]
+    },
+    {
+      "name": "sway-vk",
+      "hz": 120,
+      "lab": "enabled",
+      "rot": true,
+      "gpu": true,
+      "elapsed": 3.545,
+      "cpu": 0.28,
+      "pss": 45613,
+      "unexpected": [],
+      "status": "ok",
+      "submitted": 360,
+      "presented": 360,
+      "discarded": 0,
+      "timed_out": 0,
+      "missed_slots": 0,
+      "zero_copy": 0,
+      "hw_clock": 0,
+      "hw_completion": 0,
+      "vsync": 0,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 1,
+      "interval": [
+        8.333,
+        8.373,
+        8.846
+      ],
+      "long": 0,
+      "nonpositive": 0,
+      "submit_to_present": [
+        0.091,
+        0.426,
+        2.193
+      ],
+      "late": [
+        0.026,
+        0.045,
+        0.069
+      ],
+      "swap": [
+        0.042,
+        0.047,
+        0.089
+      ],
+      "feedback_delay": [
+        0.131,
+        0.485,
+        2.24
+      ],
+      "reported_ns": [
+        0
+      ]
+    }
+  ]
+}

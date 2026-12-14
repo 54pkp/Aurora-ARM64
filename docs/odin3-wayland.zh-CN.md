@@ -1,6 +1,6 @@
 # Odin 3 的原生 Wayland 游戏会话
 
-2026-12-15。选择掌机系统提供的 **KWin Wayland 独立会话**。实体屏幕由 KWin 的 DRM/KMS 后端直接管理，Aurora 是主界面。会话不启动 Gamescope 或 Plasma 桌面。游戏优先使用自身支持的窗口系统，旧游戏通过 Xwayland 进入同一个合成器。
+2026-12-15。当前以掌机已有的 **KWin Wayland 独立会话**为基线，优先验证 Sway。最终依据[同机对照](odin3-compositors.zh-CN.md)选择，先验收原生直出和功能完整性。目标由独立合成器通过 DRM/KMS 管理实体屏幕，Aurora 是主界面。会话不启动 Gamescope 或 Plasma 桌面。游戏优先使用自身支持的窗口系统，旧游戏通过 Xwayland 进入同一个合成器。
 
 ## 选择依据
 
@@ -23,14 +23,26 @@
 ## 三种验证环境
 
 1. **开发环境**　[ARM64 工作流](../.github/workflows/linux-arm64.yml)分别检查旧式 X11 桌面窗口和 Weston 无头 Wayland 窗口。Wayland 测试没有 DISPLAY，使用临时 HOME 和运行目录。Rust [验证窗口句柄](../apps/desktop/src/odin_session.rs)，只接受 RawWindowHandle::Wayland。测试覆盖启动，不能替代 KWin 或硬件测试。
-2. **掌机虚拟屏幕**　单独授权后，使用私有 HOME、运行目录、会话总线和软件渲染。不给予真实账号、游戏库、控制器、物理输出、系统服务或外部网络访问。检查 KWin 虚拟输出、原生窗口、提交画面、退出和清理。与原前台会话分开。
+2. **掌机虚拟屏幕**　单独授权后，使用私有 HOME、运行目录、会话总线和只允许渲染的 GPU 节点。不给予真实账号、游戏库、控制器、物理输出、系统服务或外部网络访问。检查 KWin 虚拟输出、原生窗口、提交画面、退出和清理。与原前台会话分开。
 3. **实体屏幕**　先确认无游戏和后台任务，取得本次会话切换同意后，通过独立登录会话从空闲 seat 启动。禁止在已有桌面内嵌套或抢占 DRM。验证 KWin、Aurora 和输入监护进程的启动、退出、异常处理及回退。安装包只提供入口，不写显示管理器或系统默认会话。
 
 [启动脚本](../packaging/odin3/start-aurora-wayland)提供实体和隔离虚拟两种入口。专用 KWin 配置目录与已有 Plasma 配置分开，实体首次启动仅复制已有输出配置。启动 [Aurora](../packaging/odin3/launch-aurora) 前还原原用户配置目录，继续使用原账户与设置。只有实体入口启用 [Rust 手柄监护进程](../apps/desktop/src/odin_controller.rs)，临时目标失效时不得覆盖新设备配置。关闭或切换主会话前要先保存游戏进度。
 
 ## 掌机虚拟输出记录
 
-2026-12-15 在隔离环境单独运行掌机自带的 KWin，临时用户目录、私有 D-Bus、软件渲染，没有挂载真实输入设备或 DRM 节点。wayland-info 确认输出为 1920×1080、60 Hz，并有 wp_presentation、zwlr_layer_shell_v1、xdg_activation_v1、wp_fifo_manager_v1、wp_color_manager_v1、wp_fractional_scale_manager_v1 和 wp_tearing_control_manager_v1 等接口。子程序正常退出后，KWin 返回 0，原会话进程和焦点保持不变。该测试没有运行新版 Aurora，不代表 W02 已完成。虚拟输出没有硬件路径，不用来评判显式同步、直出、色彩管理效果或实体屏幕刷新率。
+2026-12-15 在隔离环境单独运行掌机自带的 KWin，临时用户目录、私有 D-Bus、软件渲染，没有挂载真实输入设备或 DRM 节点。wayland-info 确认输出为 1920×1080、60 Hz，并有 wp_presentation、zwlr_layer_shell_v1、xdg_activation_v1、wp_fifo_manager_v1、wp_color_manager_v1、wp_fractional_scale_manager_v1 和 wp_tearing_control_manager_v1 等接口。子程序正常退出后，KWin 返回 0，原会话进程和焦点保持不变。这次仅枚举协议，后续发现完全隐藏 GPU 时 KWin 报告合成未启用，测试窗口只有初始 560×400 缓冲区。仅成功连接、收到 configure 或标题正确不足以证明持续全屏显示。
+
+随后仅向命名空间开放 /dev/dri/renderD128，并保留私有用户目录和会话总线。3c0a674 通过 KWin 虚拟入口收到 11 次对应已提交 1920×1080 缓冲区的帧回调。测试结束时向独立命名空间内该客户端发送 SIGTERM，KWin 跟随退出，返回值为 255，无遗留进程。此项覆盖客户端异常退出，尚未覆盖正常注销。单独去除虚拟入口对客户端的软件渲染限制后，KWin 报告使用 Adreno 830 的 OpenGL ES 3.2，Aurora 提交全屏 DMA-BUF 并观察到 64 次全尺寸回调。两次回调数只用于确认有后续帧，采样时长不同。原前台进程和窗口焦点保持不变。
+
+### 复现虚拟屏幕测试
+
+[隔离测试工具](../tools/odin3-wayland-probe.py)用于已核对来源和校验值的解包目录。它在独立的 Bubblewrap 命名空间创建临时 HOME、运行目录和会话总线。只挂载该包的三个可执行文件和可选的 Sway 工具。禁用物理输入、真实网络、自动登录和显示控制节点，允许 GPU 渲染。会话内临时保存 Wayland 协议跟踪，仅打印窗口类型、尺寸、缓冲区计数和进程清理结果。测试进程收到 SIGTERM 后检查合成器是否退出。这个退出路径和用户正常注销分开验证。
+
+```sh
+python3 tools/odin3-wayland-probe.py /path/to/unpacked/Aurora-Linux-aarch64
+```
+
+[同机对照工具](../tools/odin3-wayland-matrix.py)分别验证每个合成器的功能和呈现反馈，记录方式和启动参数见[对照说明](odin3-compositors.zh-CN.md)。测试不使用系统默认会话，不启动游戏，不需要改动手柄配置。请勿直接在真实用户环境手动设置隔离标志来运行虚拟入口。
 
 ## 必须独立验收的环节
 

@@ -1,0 +1,94 @@
+# Odin 3 上的 Wayland 游戏合成器对照
+
+2026-12-15。目标是 Aurora 独立游戏会话。先验证原生直出和游戏模式功能，再比帧时间及输入延迟，接近时比较能耗。保留 KWin 作对照，优先验证 Sway。没有找到同一台 Odin 3、同一画质和同一游戏场景足以直接选出赢家的公开对照。当前数据来自这台掌机的隔离测试。
+
+## 决定直出的关键条件
+
+1. 内屏 DSI-1 的时序是 1080×1920，60 或 120 Hz。游戏一般提供 1920×1080 横向图像。既要核实是否创建了原生 Wayland 窗口，也要追踪实际游戏缓冲区有没有直接交给扫描输出平面。客户端使用 DMA-BUF、全屏、GPU 渲染或者帧数达到刷新率均不足以证明直出。
+2. [Armada 的内核改动](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/packages/kernel/patches/0066-drm-msm-dpu-enable-inline-rotation.patch#L4-L21)给特定 VIG 平面开放 90°/270°，要求支持的 UBWC 格式和不超过 1088 的旋转前高度。1080 满足高度条件。线性缓冲区、格式或 modifier 不匹配仍可能失败。本机只读查询发现主平面公布四个方向，观察时的旋转掩码为 8。它只描述当时的会话，仍要检查具体程序的缓冲区。
+3. [KWin 6.8.4](https://github.com/KDE/kwin/blob/v6.8.4/src/compositor.cpp#L487-L537)计算相对变换，[检查硬件平面](https://github.com/KDE/kwin/blob/v6.8.4/src/backends/drm/drm_egl_layer.cpp#L125-L135)并[提交旋转属性](https://github.com/KDE/kwin/blob/v6.8.4/src/backends/drm/drm_pipeline.cpp#L261-L279)。驱动导入、主平面能力、色彩、裁剪和实际提交都可能阻止直出。它是本次应保留的原版对照。
+4. [Sway 1.12](https://github.com/swaywm/sway/blob/1.12/sway/desktop/output.c#L270-L295)使用 wlroots 场景。核对了 [0.20.2 源码](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/types/scene/wlr_scene.c#L2091-2102)，客户端缓冲区变换与输出变换不相等时，在到达 KMS 测试前就排除直出。[默认 atomic 路径](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/backend/drm/atomic.c#L452-476)也没有给这类帧提交旋转属性。普通游戏即使全屏也可能持续合成。预旋转的客户端有机会满足该条件，旧游戏和 Xwayland 仍需另一条路径。
+5. 开菜单会改变可见表面数。要测菜单弹出时是否改为合成、菜单收回后多少帧恢复直出。协议支持 layer-shell 只说明能请求覆盖层，不能保证物理叠加平面可用。
+6. [Armada 的自动 HDR](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/packages/gamescope/patches/0038-drm-add-direct-auto-hdr.patch#L4-L19)另有逆色调映射、3D LUT 与合成回退。[Sway 1.12 的 Vulkan HDR10](https://github.com/swaywm/sway/releases/tag/1.12)和 KWin 的颜色管理均不足以证明原有效果已复现。LSFG、超分、自动 HDR、原生 HDR 和无特效五种情况应分别核对。
+
+## 同机数据
+
+[逐轮摘要和单位](odin3-compositor-samples.json)记录合成器进程、计时条件、回调、丢弃数和协议标志。测试环境是 ARM64、Armada、内核 7.2.6、Adreno 830、Mesa 26.3.1。仅向子环境提供 renderD128，未开放真实 KMS、输入、用户目录、网络、系统总线或登录数据。当前真实会话始终保留。Sway 由 [Fedora 44 ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49363810458)配合掌机的 wlroots 0.20.2。Fedora 44 [默认 Sway 1.11 依赖 0.19](https://packages.fedoraproject.org/pkgs/sway/sway/fedora-44.html)，没有替换系统库。
+
+### 1920×1080 虚拟输出，60 Hz
+
+每个组合进行三轮，次序为正序、倒序、轮换。每轮在新命名空间独立运行两个任务。第一项运行 [Aurora 3c0a674](https://github.com/54pkp/Aurora-ARM64/actions/runs/49360909026) 简中演示页，检查原生句柄、DMA-BUF 和至少两次全尺寸帧回调。第二项运行[单独的 EGL 测试程序](https://github.com/54pkp/Aurora-ARM64/actions/runs/49365111354)，每轮预热 30 帧后按绝对时间提交 180 帧。所有组合均收到 540/540 次呈现报告，没有丢弃或超时。
+
+| 合成器及渲染器 | 主进程 PSS，MiB | Aurora 两次全尺寸回调，ms | 合成器 CPU，单核 % | 帧间隔 P95，ms | P99，ms | 超过 25 ms 的间隔总数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KWin 6.8.4 GLES | 170.4 | 173.1 | 2.23 | 16.667 | 16.667 | 0 |
+| Sway 1.12 GLES | 57.6 | 129.8 | 0.56 | 16.703 | 16.734 | 0 |
+| Sway 1.12 Vulkan | 43.5 | 128.7 | 0.28 | 16.699 | 16.726 | 0 |
+| Cage 0.3.1 GLES | 49.3 | 128.7 | 0.56 | 16.708 | 16.727 | 0 |
+| Cage 0.3.1 Vulkan | 35.9 | 126.7 | 低于分辨率 | 16.698 | 16.724 | 0 |
+| Weston 15.0.2 GL | 51.2 | 165.8 | 0.56 | 16.667 | 16.667 | 0 |
+| Weston 15.0.2 Vulkan | 40.0 | 168.0 | 0.56 | 16.667 | 16.667 | 0 |
+| Wayfire 0.10.1 GLES | 54.7 | 167.3 | 0.28 | 16.066 | 32.080 | 21 |
+
+除超限总数外取三轮中位数，分位数先逐轮按最近秩计算。PSS 为看到两次全尺寸回调后再等 650 ms 读取的合成器主进程比例内存，不含 Aurora，不代表整机内存。启动观测含约 20 ms 轮询粒度，未计入合成器自身启动。CPU 为微测试启动至退出的主进程时间差除以墙钟时间，含预热，约 0.28 个百分点的计量粒度，极低值不应细分。
+
+**虚拟时钟不等价。** KWin 和 Weston 的帧间隔会出现整齐的 16.667 ms。Sway 与 Cage 报告的刷新周期为 0，代表未指定。KWin 的虚拟后端即使没有 KMS 也能报告硬件时钟和完成标志。各后端的反馈时机不同，不能横向解释为实屏输入延迟。Wayfire 每轮出现 7 次长间隔，需要单独复查。Sway 的内存优势成立于此次负载，不能据此推算游戏增帧。
+
+### 旋转虚拟输出，120 Hz
+
+[第二版探针](https://github.com/54pkp/Aurora-ARM64/actions/runs/49365658596)在同一绘制通道直接生成两种方向的缓冲区。输出时序 1080×1920，逻辑窗口 1920×1080。Sway 的 [transform 270 按顺时针解析](https://github.com/swaywm/sway/blob/1.12/sway/commands/output/transform.c#L49-L55)，对应 Wayland 的逆时针 90°。Weston 需用 rotate-90 才能统一方向。下表仅列统一后复测的同一轮，每格预热 60 帧，正式 360 帧。
+
+| 合成器 | 横屏缓冲 P99，ms | 预旋转缓冲 P99，ms | 呈现反馈 | 零拷贝标志 |
+| --- | ---: | ---: | ---: | ---: |
+| Sway GLES | 8.391 | 8.408 | 720/720 | 0 |
+| Sway Vulkan | 8.433 | 8.642 | 720/720 | 0 |
+| Weston GL | 8.333 | 8.333 | 720/720 | 0 |
+| Weston Vulkan | 8.333 | 8.333 | 720/720 | 0 |
+
+八组均无超时、丢弃、跳过提交时隙或超过 12.5 ms 的间隔。预旋转组实际缓冲区为 1080×1920，协议方向值为 1，普通组为 1920×1080、方向值 0。该对照没有改变任何游戏。KWin 的默认虚拟输出只确认了 60 Hz，未把 120 次每秒的提交冒充 120 Hz 输出。所有虚拟屏测试的 ZERO_COPY 计数都是 0，不能据此认定真实屏幕无法直出。
+
+## 功能差异与候选范围
+
+| 候选 | 本次证据 | 仍需解决 |
+| --- | --- | --- |
+| KWin 6.8.4 | 隔离输出开放 layer-shell、激活、显式同步、颜色管理、FIFO、撕裂控制、分数缩放及文本输入 v3 | 验证旋转直出、菜单和键盘焦点、实际帧时间与功耗 |
+| Sway 1.12 | 两条路径均有 layer-shell、激活、显式同步、撕裂控制、分数缩放和文本输入。仅 Vulkan 组公布了颜色管理，wlroots 运行日志将其标为实验性 | 普通横屏直出受限，见下方试验。默认使用原设置，[max_render_time](https://github.com/swaywm/sway/blob/1.12/sway/sway-output.5.scd#L135-L165)过短可能造成迟帧，需要按实际画面验证 |
+| Weston 15.0.2 | 两种渲染器均确认 Adreno 830，能模拟旋转和不同刷新率。虚拟 kiosk 模式未发现 layer-shell、激活、文本输入 v3 | [kiosk-shell](https://wayland.pages.freedesktop.org/weston/toc/kiosk-shell.html)窗口策略需要改造。上游 [16.0.2 的平面分配](https://github.com/wayland-mirror/weston/blob/16.0.2/libweston/backend-drm/state-propose.c#L1664-L1719)不作本机实测结果 |
+| Cage 0.3.1 | [单应用](https://github.com/cage-kiosk/cage)对照，内存最低。当前测试未发现 layer-shell、激活、颜色管理、文本输入 v3 | 多窗口、快捷菜单和独立键盘缺少相同入口 |
+| Wayfire 0.10.1 | 使用发行版配套的独立 wlroots 0.19.3，能以精简插件配置显示全屏窗口，有 layer-shell | 60 Hz 长间隔规律重复，未确认实际屏幕是否重现 |
+| Niri 26.04、COSMIC Comp 1.12.0 | 发行版直接启动时均要求获取会话，改用隔离 Weston 作为宿主。两个嵌套窗口均提交全尺寸 DMA-BUF。复测分别取得 45、28 次全尺寸回调，COSMIC 另有 4 条 EGL_BAD_SURFACE | 嵌套数据只作功能记录，不与独立模式排序。[Niri 的正式入口](https://github.com/niri-wm/niri/blob/87b894424e1e190517690de099542679a0eddb97/src/main.rs#L202-L210)及 [COSMIC 后端选择](https://github.com/pop-os/cosmic-comp/blob/e98f65924e5f03aae96977748e83a3fc5834a4e0/src/backend/mod.rs#L25-L45) |
+| [Denial 0.7.1](odin3-denial.zh-CN.md) | 官方 Fedora ARM 包可用，已核对包内文件清单，只有需要 KMS 的主程序，缺少嵌套测试程序 | 当前外壳依赖 Flutter，未实测 |
+| [Jay](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/gfx_api.rs#L1558-L1568)、[Hyprland](https://github.com/hyprwm/Hyprland/blob/main/src/output/Monitor.cpp#L2002-L2031) | 所查版本均对变换不匹配的客户端限制直出。Fedora 44 当前官方 ARM 软件源没有这两个主包 | [Jay 无头路径](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/backends/headless.rs#L137-L182)依赖可枚举的 card 信息，[Aquamarine 无头后端](https://github.com/hyprwm/aquamarine/blob/9d7b551719e11646bc3238f33e701c347ff3db6c/src/backend/Headless.cpp#L133-L139)缺少独立 DRM fd。未实测，不能判为性能落后 |
+| [gamecomp](https://github.com/Ericky14/gamecomp/blob/8ab9d57477b26b8d7ef9a84a36b52fc84a102fe2/README.md#L62-L80)、[Ferriscope](https://github.com/hgaiser/ferriscope/blob/v0.5.1/README.md#L7-L48)、[Mir](https://github.com/canonical/mir/blob/v2.32.0/src/platforms/atomic-kms/server/kms/display_buffer.cpp#L121-L208) | 上游资料分别涉及专用 DRM 游戏窗口、无头串流及嵌入式合成 | 叠加和触摸、实体输出、硬件旋转各有缺口，尚无同机性能数据 |
+
+协议有无只指本轮后端、配置与版本。没有发现协议时，仍可另行开发进程内界面或专用窗口策略。没有测到的功能不记为通过，也不把缺少测试的项目打零分。
+
+## 实验性硬件旋转
+
+[私有 wlroots 实验补丁](../packaging/odin3/experiments/wlroots-0.20.2-rotation.patch)和 [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49366757327)与系统安装分开。该归档来自固定版本 Sway 和 wlroots，二者须配套加载。只在试验进程启用 `WLR_ODIN_SCANOUT_ROTATION=1`。本机默认库保持不变。
+
+- 只尝试单 GPU、atomic、主平面、全屏单层、不透明、无裁剪、无缩放的 90°/270° 变换。保留原有色彩、同步和 DMA-BUF 检查。检查可写的旋转位，包括能复位到 ROTATE_0。多 GPU、libliftoff、旧式提交或不满足条件时回原路径。
+- 使用 0.20.2 内部状态的第 29、30 位携带逐帧方向，不改公开结构大小。升级前必须核对位分配，并复查状态复制及回退。普通合成接替时请求清除平面旋转。试提交失败时回合成。试提交通过但正式提交失败时，尝试停用当前主平面的实验并请求下一帧。
+- 虚拟输出没有 KMS，开关实验变量只检验非 DRM 路径未被破坏。实体测试还须覆盖主平面方向、四角、撕裂、同步、颜色、菜单恢复、外屏热插拔、休眠恢复和提交失败后的复位。若异常，停用变量并切回原版 Sway 或 KWin。不得覆盖系统 libwlroots。
+- 实体直出至少交叉核对实际游戏表面、合成器决定、[wp_presentation](https://wayland.app/protocols/presentation-time) 的 ZERO_COPY 和活动平面、FB、格式、modifier、源目标矩形及旋转值。0x2、0x8、0x1 分别是 DRM 逆时针 90°、270°、0° 的属性掩码。主平面方向本身不证明扫描的是游戏原缓冲区。若证据冲突或缺失，结果保持未确认。
+- 关闭屏幕捕获与会强制合成的外部叠层，先测普通横屏缓冲和预旋转对照，再测真实游戏。每种条件至少区分主界面、原生 Wayland、Xwayland、Proton、菜单开合与画质增强开关。锁定显示时序、亮度、功耗档位、电量和热条件。实体测量同时记录 P95/P99、长帧、丢帧、输入至亮屏、焦耳每帧以及恢复用时。端到端延迟需额外物理测量。
+
+### 试验构建回归
+
+掌机在独立命名空间从 302ebe8 的包启动，核对合成器进程加载了专用 libwlroots，未修改 /usr。开关试验变量各运行一轮 GLES 和 Vulkan 的 Aurora 演示界面，共 4 项成功。开关两种状态与两种渲染器、两种缓冲方向组合的 8 组 120 Hz 虚拟测试，各 360 帧全部收到反馈，零超时、零丢弃、零跳过提交时隙、零拷贝标志共 0 次。**这验证了虚拟后端的回退行为，真实 DRM 分支未执行。** 临时目录已清理，原前台进程、焦点和系统库不变。
+
+[只读平面工具](../tools/odin3-planes.c)面向已启动的 Odin 3 实体显示会话。它只报告活动平面的元数据，不映射或读取像素。打开只读描述符，仅为这个描述符启用 atomic 属性查询。两次读取的帧缓冲或方向有变化时标记 stable=false。没有显式 modifier 时返回 null，不推断为线性。对照 [Linux DRM UAPI](https://docs.kernel.org/gpu/drm-uapi.html) 和 [旋转位定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_blend.c#L264-L285)。不能靠一次采样判断持续直出。
+
+## 复测入口
+
+[隔离脚本](../tools/odin3-wayland-matrix.py)使用[共用的 Bubblewrap 隔离检查](../tools/odin3-wayland-probe.py)。工作目录仅放已校验的测试文件。将 Aurora-Linux-aarch64、Sway-Odin3-aarch64、可选 Odin3-Sway-Rotation-Lab 按归档目录解开，将 [odin3-present](../tools/odin3-present.c) 可执行文件放在同一级。可选的 Fedora 44 已验签 RPM 解至 fedora/usr。客户端只使用演示数据。每行是单独一次测试。
+
+```sh
+python3 tools/odin3-wayland-matrix.py "$testdir" kwin ui
+python3 tools/odin3-wayland-matrix.py "$testdir" sway present
+python3 tools/odin3-wayland-matrix.py "$testdir" sway-vk present --rotate --hz 120 --pre-rotate
+python3 tools/odin3-wayland-matrix.py "$testdir" weston present --rotate --hz 120
+python3 tools/odin3-wayland-matrix.py "$testdir" niri nested
+python3 tools/odin3-wayland-matrix.py "$testdir" sway present --rotate --hz 120 --lab disabled
+python3 tools/odin3-wayland-matrix.py "$testdir" sway present --rotate --hz 120 --lab enabled
+```
