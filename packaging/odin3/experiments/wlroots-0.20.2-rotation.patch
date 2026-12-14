@@ -1,0 +1,285 @@
+--- a/backend/drm/atomic.c
++++ b/backend/drm/atomic.c
+@@ -518,6 +518,13 @@
+ 	}
+ 	atomic_add(atom, crtc->id, crtc->props.mode_id, state->mode_id);
+ 	atomic_add(atom, crtc->id, crtc->props.active, active);
++	// KMS retains plane properties. Preserve rotation on cursor-only updates
++	// and reset it on the first ordinary buffer or when disabling the plane.
++	uint32_t rotation = active ? state->primary_viewport.odin_rotation : 0;
++	if (rotation || crtc->primary->viewport.odin_rotation) {
++		atomic_add(atom, crtc->primary->id, crtc->primary->props.rotation,
++			rotation ? rotation : DRM_MODE_ROTATE_0);
++	}
+ 	if (active) {
+ 		if (crtc->props.gamma_lut != 0) {
+ 			atomic_add(atom, crtc->id, crtc->props.gamma_lut, state->gamma_lut);
+--- a/backend/drm/drm.c
++++ b/backend/drm/drm.c
+@@ -46,7 +46,7 @@
+ 	WLR_OUTPUT_STATE_IMAGE_DESCRIPTION;
+ 
+ static const uint32_t SUPPORTED_OUTPUT_STATE =
+-	WLR_OUTPUT_STATE_BACKEND_OPTIONAL | COMMIT_OUTPUT_STATE;
++	WLR_OUTPUT_STATE_BACKEND_OPTIONAL | COMMIT_OUTPUT_STATE | OUTPUT_ODIN_ROTATION;
+ 
+ bool check_drm_features(struct wlr_drm_backend *drm) {
+ 	if (drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &drm->cursor_width)) {
+@@ -157,6 +157,36 @@
+ 	return true;
+ }
+ 
++static uint32_t odin_plane_rotations(struct wlr_drm_backend *drm,
++		const struct wlr_drm_plane *plane) {
++	const char *enabled = getenv("WLR_ODIN_SCANOUT_ROTATION");
++	if (!enabled || strcmp(enabled, "1") != 0 || drm->iface != &atomic_iface ||
++			drm->parent || plane->type != DRM_PLANE_TYPE_PRIMARY ||
++			!plane->props.rotation) {
++		return 0;
++	}
++
++	drmModePropertyRes *prop = drmModeGetProperty(drm->fd, plane->props.rotation);
++	if (!prop) {
++		return 0;
++	}
++	uint32_t supported = 0;
++	if (drmModeGetPropertyType(prop) == DRM_MODE_PROP_BITMASK &&
++			!(prop->flags & DRM_MODE_PROP_IMMUTABLE)) {
++		// A bitmask property's enumerated values are bit indices.
++		for (int i = 0; i < prop->count_enums; i++) {
++			if (prop->enums[i].value < 32) {
++				supported |= 1u << prop->enums[i].value;
++			}
++		}
++	}
++	drmModeFreeProperty(prop);
++	if (!(supported & DRM_MODE_ROTATE_0)) {
++		return 0; // Must be able to return to ordinary composition.
++	}
++	return supported & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270);
++}
++
+ static bool init_plane(struct wlr_drm_backend *drm,
+ 		struct wlr_drm_plane *p, const drmModePlane *drm_plane) {
+ 	uint32_t id = drm_plane->plane_id;
+@@ -175,6 +205,7 @@
+ 	p->id = id;
+ 	p->props = props;
+ 	p->initial_crtc_id = drm_plane->crtc_id;
++	p->odin_rotations = odin_plane_rotations(drm, p);
+ 
+ 	for (size_t i = 0; i < drm_plane->count_formats; ++i) {
+ 		// Force a LINEAR layout for the cursor if the driver doesn't support
+@@ -419,6 +450,28 @@
+ 	assert(wlr_output_is_drm(wlr_output));
+ 	struct wlr_drm_connector *conn = wl_container_of(wlr_output, conn, output);
+ 	return conn;
++}
++
++static uint32_t odin_drm_rotation(uint32_t flag) {
++	switch (flag) {
++	case OUTPUT_ODIN_ROTATE_90:
++		return DRM_MODE_ROTATE_90;
++	case OUTPUT_ODIN_ROTATE_270:
++		return DRM_MODE_ROTATE_270;
++	default:
++		return 0;
++	}
++}
++
++bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag) {
++	if (!wlr_output_is_drm(output)) {
++		return false;
++	}
++	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
++	return conn->backend->iface == &atomic_iface && !conn->backend->parent &&
++		!conn->backend->mgpu_renderer.wlr_rend && conn->crtc &&
++		conn->crtc->primary && conn->crtc->primary->props.rotation &&
++		(conn->crtc->primary->odin_rotations & odin_drm_rotation(flag));
+ }
+ 
+ static void layer_handle_addon_destroy(struct wlr_addon *addon) {
+@@ -578,6 +631,15 @@
+ 		crtc->primary->queued_release_point = 0;
+ 	}
+ 
++	if (crtc->primary->viewport.odin_rotation != state->primary_viewport.odin_rotation) {
++		wlr_drm_conn_log(conn, WLR_INFO, "Odin primary %"PRIu32
++			" committed rotation mask 0x%"PRIx32" (%dx%d -> %dx%d)",
++			crtc->primary->id, state->primary_viewport.odin_rotation ?
++				state->primary_viewport.odin_rotation : DRM_MODE_ROTATE_0,
++			(int)state->primary_viewport.src_box.width,
++			(int)state->primary_viewport.src_box.height,
++			state->primary_viewport.dst_box.width, state->primary_viewport.dst_box.height);
++	}
+ 	crtc->primary->viewport = state->primary_viewport;
+ 	if (crtc->cursor != NULL) {
+ 		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
+@@ -796,6 +858,8 @@
+ 
+ 	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
+ 	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
++	state->primary_viewport.odin_rotation =
++		odin_drm_rotation(state->base->committed & OUTPUT_ODIN_ROTATION);
+ 
+ 	return true;
+ }
+@@ -839,6 +903,13 @@
+ 	const struct wlr_output_state *state = conn_state->base;
+ 	struct wlr_drm_connector *conn = conn_state->connector;
+ 	struct wlr_output *output = &conn->output;
++
++	// Recheck on both TEST_ONLY and commit, before the multi-GPU test shortcut.
++	uint32_t rotation = state->committed & OUTPUT_ODIN_ROTATION;
++	if (rotation && (!(state->committed & WLR_OUTPUT_STATE_BUFFER) ||
++			!drm_output_can_rotate_odin(output, rotation))) {
++		return false;
++	}
+ 
+ 	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
+ 	if (unsupported != 0) {
+@@ -1004,6 +1075,13 @@
+ 	}
+ 
+ 	ok = drm_commit(drm, &pending_dev, flags, test_only);
++	if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {
++		// A real commit can still fail after a successful test. Retry once
++		// through the normal scene renderer on the next frame.
++		conn->crtc->primary->odin_rotations = 0;
++		wlr_drm_conn_log(conn, WLR_ERROR, "Disabling Odin rotation after failed commit");
++		wlr_output_schedule_frame(&conn->output);
++	}
+ 
+ out:
+ 	drm_connector_state_finish(&pending);
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -16,11 +16,13 @@
+ #include "backend/drm/renderer.h"
+ 
+ struct wlr_drm_viewport {
++	uint32_t odin_rotation; // DRM_MODE_ROTATE_* or zero for ordinary frames
+ 	struct wlr_fbox src_box;
+ 	struct wlr_box dst_box;
+ };
+ 
+ struct wlr_drm_plane {
++	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
+ 	uint32_t type;
+ 	uint32_t id;
+ 
+--- a/include/types/wlr_output.h
++++ b/include/types/wlr_output.h
+@@ -3,6 +3,14 @@
+ 
+ #include <wlr/render/drm_format_set.h>
+ #include <wlr/types/wlr_output.h>
++
++// Private per-buffer flags in wlr_output_state.committed (wlroots 0.20.2).
++// Never change the public struct layout or overload the output transform.
++#define OUTPUT_ODIN_ROTATE_90 (1u << 29)
++#define OUTPUT_ODIN_ROTATE_270 (1u << 30)
++#define OUTPUT_ODIN_ROTATION (OUTPUT_ODIN_ROTATE_90 | OUTPUT_ODIN_ROTATE_270)
++
++bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag);
+ 
+ void output_pending_resolution(struct wlr_output *output,
+ 	const struct wlr_output_state *state, int *width, int *height);
+--- a/types/output/state.c
++++ b/types/output/state.c
+@@ -79,6 +79,7 @@
+ 
+ void wlr_output_state_set_buffer(struct wlr_output_state *state,
+ 		struct wlr_buffer *buffer) {
++	state->committed &= ~OUTPUT_ODIN_ROTATION;
+ 	state->committed |= WLR_OUTPUT_STATE_BUFFER;
+ 	wlr_buffer_unlock(state->buffer);
+ 	state->buffer = wlr_buffer_lock(buffer);
+@@ -144,7 +145,7 @@
+ bool wlr_output_state_copy(struct wlr_output_state *dst,
+ 		const struct wlr_output_state *src) {
+ 	struct wlr_output_state copy = *src;
+-	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER |
++	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION |
+ 		WLR_OUTPUT_STATE_DAMAGE |
+ 		WLR_OUTPUT_STATE_WAIT_TIMELINE |
+ 		WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
+@@ -161,6 +162,7 @@
+ 
+ 	if (src->committed & WLR_OUTPUT_STATE_BUFFER) {
+ 		wlr_output_state_set_buffer(&copy, src->buffer);
++		copy.committed |= src->committed & OUTPUT_ODIN_ROTATION;
+ 		copy.buffer_src_box = src->buffer_src_box;
+ 		copy.buffer_dst_box = src->buffer_dst_box;
+ 	}
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -2097,8 +2097,46 @@
+ 		.height = default_height,
+ 	};
+ 
++	uint32_t odin_rotation = 0;
+ 	if (buffer->transform != data->transform) {
++#if WLR_HAS_DRM_BACKEND
++		// Match the normal texture path. Both wl_output and KMS describe
++		// image rotations counter-clockwise, not the inverse box mapping.
++		enum wl_output_transform relative = wlr_output_transform_compose(
++			wlr_output_transform_invert(buffer->transform), data->transform);
++		if (relative == WL_OUTPUT_TRANSFORM_90) {
++			odin_rotation = OUTPUT_ODIN_ROTATE_90;
++		} else if (relative == WL_OUTPUT_TRANSFORM_270) {
++			odin_rotation = OUTPUT_ODIN_ROTATE_270;
++		} else {
++			return SCANOUT_INELIGIBLE;
++		}
++		if (!drm_output_can_rotate_odin(scene_output->output, odin_rotation) ||
++				buffer->transform >= WL_OUTPUT_TRANSFORM_FLIPPED ||
++				data->transform >= WL_OUTPUT_TRANSFORM_FLIPPED ||
++				state->allow_reconfiguration || (state->committed & WLR_OUTPUT_STATE_LAYERS) ||
++				buffer->opacity != 1.0f) {
++			return SCANOUT_INELIGIBLE;
++		}
++
++		// The crop is in raw buffer coordinates, even for pre-rotated clients.
++		struct wlr_fbox full = {
++			.width = buffer->buffer->width,
++			.height = buffer->buffer->height,
++		};
++		if (!wlr_fbox_empty(&buffer->src_box) && !wlr_fbox_equal(&buffer->src_box, &full)) {
++			return SCANOUT_INELIGIBLE;
++		}
++		int width, height;
++		scene_node_get_size(node, &width, &height);
++		pixman_box32_t rect = { 0, 0, width, height };
++		if (!buffer->buffer_is_opaque &&
++				pixman_region32_contains_rectangle(&buffer->opaque_region, &rect) != PIXMAN_REGION_IN) {
++			return SCANOUT_INELIGIBLE;
++		}
++#else
+ 		return SCANOUT_INELIGIBLE;
++#endif
+ 	}
+ 
+ 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
+@@ -2153,6 +2191,21 @@
+ 	}
+ 
+ 	wlr_output_state_set_buffer(&pending, wlr_buffer);
++	if (odin_rotation) {
++		// transform_output_box already produced the physical KMS rectangle.
++		// Only accept native, pixel-for-pixel fullscreen quarter turns.
++		const struct wlr_box *dst = &pending.buffer_dst_box;
++		if (dst->x || dst->y || dst->width != scene_output->output->width ||
++				dst->height != scene_output->output->height ||
++				dst->width != wlr_buffer->height || dst->height != wlr_buffer->width) {
++			wlr_output_state_finish(&pending);
++			return SCANOUT_INELIGIBLE;
++		}
++		pending.buffer_src_box = (struct wlr_fbox){0};
++		pending.committed |= odin_rotation;
++		// Output-space damage is not in this buffer's coordinate system.
++		pending.committed &= ~WLR_OUTPUT_STATE_DAMAGE;
++	}
+ 	if (buffer->wait_timeline != NULL) {
+ 		wlr_output_state_set_wait_timeline(&pending, buffer->wait_timeline, buffer->wait_point);
+ 	}

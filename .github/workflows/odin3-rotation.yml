@@ -1,0 +1,79 @@
+name: Odin Sway rotation experiment
+
+on:
+  push:
+    branches: [codex/linux-arm64]
+    paths:
+      - .github/workflows/odin3-rotation.yml
+      - packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-build:
+    runs-on: ubuntu-24.04-arm
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 20
+    env:
+      SWAY_REV: 88869399f421d9180dd8b6ed0b5a1f4a3585d252
+      SWAY_SHA: ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676
+      WLR_SHA: 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build a matched private wlroots and Sway pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          dnf -y --setopt=install_weak_deps=False install \
+            gcc meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
+            wayland-devel wayland-protocols-devel libxkbcommon-devel \
+            json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
+            libinput-devel libxcb-devel libdrm-devel systemd-devel xcb-util-wm-devel \
+            mesa-libgbm-devel libglvnd-devel glslang vulkan-loader-devel vulkan-headers \
+            'pkgconfig(libdisplay-info)' 'pkgconfig(libseat)' 'pkgconfig(hwdata)' \
+            'pkgconfig(libliftoff)' 'pkgconfig(lcms2)' 'pkgconfig(xwayland)' \
+            'pkgconfig(xcb-renderutil)'
+          curl -fsSL --retry 3 "https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz" -o wlr.tar.gz
+          echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
+          tar -xzf wlr.tar.gz
+          patch --batch --fuzz=0 -p1 -d wlroots-0.20.2 < packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
+          prefix="$PWD/private"
+          meson setup wlr-build wlroots-0.20.2 --buildtype=release --wrap-mode=nofallback \
+            --prefix="$prefix" --libdir=lib64 -Dexamples=false -Dxwayland=enabled \
+            -Drenderers=gles2,vulkan -Dbackends=drm,libinput,x11 -Dcolor-management=enabled
+          meson compile -C wlr-build
+          meson install -C wlr-build --no-rebuild
+          export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig"
+          test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
+          curl -fsSL --retry 3 "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          echo "$SWAY_SHA  sway.tar.gz" | sha256sum -c -
+          tar -xzf sway.tar.gz
+          meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
+            --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
+          meson compile -C sway-build
+          meson install -C sway-build --no-rebuild
+          name=Odin3-Sway-Rotation-Lab
+          mkdir "$name"
+          cp "sway-$SWAY_REV/LICENSE" "$name/SWAY-LICENSE"
+          cp wlroots-0.20.2/LICENSE "$name/WLROOTS-LICENSE"
+          cp -L "$prefix/lib64/libwlroots-0.20.so" "$prefix/bin/sway" "$prefix/bin/swaymsg" "$name/"
+          export LD_LIBRARY_PATH="$PWD/$name"
+          readelf -h "$name/libwlroots-0.20.so" | grep -E 'Machine: +AArch64$'
+          ldd "$name/sway" > dependencies
+          grep -F "libwlroots-0.20.so => $PWD/$name/" dependencies
+          if grep 'not found' dependencies; then exit 1; fi
+          "$name/sway" --version | grep -F '1.12'
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Sway-Rotation-Lab
+          path: |
+            Odin3-Sway-Rotation-Lab.tar.gz
+            Odin3-Sway-Rotation-Lab.tar.gz.sha256
+          if-no-files-found: error
