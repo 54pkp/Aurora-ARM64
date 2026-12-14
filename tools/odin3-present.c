@@ -5,6 +5,9 @@
  *   AURORA_ISOLATED_PROBE=1 ./odin3-present 120 180 30
  * An explicitly approved physical test can set AURORA_ALLOW_PHYSICAL_PROBE=1
  * instead. The environment declares the test type, it does not create a sandbox.
+ * AURORA_PROBE_PRE_ROTATE=1 selects a second, single-output control. It draws
+ * directly into a portrait buffer using the transform announced by wl_output.
+ * This does not change the behavior of an unmodified game.
  *
  * "submit" is immediately before eglSwapBuffers, which commits the surface.
  * wp_presentation reports compositor presentation, not photons or input latency.
@@ -58,6 +61,10 @@ static bool configured, fullscreen, pending_fullscreen;
 static int pending_width, pending_height;
 static clockid_t presentation_clock;
 static bool got_clock;
+static bool pre_rotate;
+static int output_count, output_transform = -1, buffer_transform;
+static uint32_t output_id;
+static int buffer_w = WIDTH, buffer_h = HEIGHT;
 
 static _Noreturn void fail(const char *message)
 {
@@ -96,14 +103,40 @@ static void clock_id(void *data, struct wp_presentation *p, uint32_t id)
     got_clock = true;
 }
 
+static void geometry(void *data, struct wl_output *out, int32_t x, int32_t y,
+                     int32_t w, int32_t h, int32_t subpixel, const char *make,
+                     const char *model, int32_t transform)
+{
+    (void)data; (void)out; (void)x; (void)y; (void)w; (void)h;
+    (void)subpixel; (void)make; (void)model;
+    if (surface && output_transform != transform)
+        fail("output_transform_changed");
+    output_transform = transform;
+}
+
+static void mode(void *data, struct wl_output *out, uint32_t flags, int32_t w,
+                 int32_t h, int32_t refresh)
+{
+    (void)data; (void)out; (void)flags; (void)w; (void)h; (void)refresh;
+}
+
 static void global(void *data, struct wl_registry *registry, uint32_t id,
                    const char *name, uint32_t version)
 {
-    (void)data; (void)version;
+    (void)data;
+    static const struct wl_output_listener outputs = { .geometry = geometry, .mode = mode };
     static const struct xdg_wm_base_listener wm_events = { .ping = ping };
     static const struct wp_presentation_listener clock_events = { .clock_id = clock_id };
     if (!compositor && !strcmp(name, wl_compositor_interface.name)) {
-        compositor = wl_registry_bind(registry, id, &wl_compositor_interface, 1);
+        compositor = wl_registry_bind(registry, id, &wl_compositor_interface,
+                                      version >= 2 ? 2 : 1);
+    } else if (pre_rotate && !strcmp(name, wl_output_interface.name)) {
+        if (++output_count != 1)
+            fail("pre_rotation_requires_one_output");
+        output_id = id;
+        struct wl_output *out = wl_registry_bind(registry, id, &wl_output_interface, 1);
+        if (!out || wl_output_add_listener(out, &outputs, NULL) < 0)
+            fail("output_bind");
     } else if (!wm && !strcmp(name, xdg_wm_base_interface.name)) {
         wm = wl_registry_bind(registry, id, &xdg_wm_base_interface, 1);
         if (!wm || xdg_wm_base_add_listener(wm, &wm_events, NULL) < 0)
@@ -117,7 +150,9 @@ static void global(void *data, struct wl_registry *registry, uint32_t id,
 
 static void removed(void *data, struct wl_registry *registry, uint32_t id)
 {
-    (void)data; (void)registry; (void)id;
+    (void)data; (void)registry;
+    if (pre_rotate && output_count && id == output_id)
+        fail("output_removed");
 }
 
 static void top_configure(void *data, struct xdg_toplevel *top, int32_t w,
@@ -261,6 +296,16 @@ static void setup_wayland(void)
     surface = wl_compositor_create_surface(compositor);
     if (!surface)
         fail("surface_create");
+    if (pre_rotate) {
+        if (wl_surface_get_version(surface) < WL_SURFACE_SET_BUFFER_TRANSFORM_SINCE_VERSION ||
+            (output_transform != WL_OUTPUT_TRANSFORM_90 &&
+             output_transform != WL_OUTPUT_TRANSFORM_270))
+            fail("expected_rotated_panel");
+        buffer_w = HEIGHT;
+        buffer_h = WIDTH;
+        buffer_transform = output_transform;
+        wl_surface_set_buffer_transform(surface, buffer_transform);
+    }
     struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm, surface);
     if (!xdg || xdg_surface_add_listener(xdg, &surface_events, NULL) < 0)
         fail("xdg_surface");
@@ -323,7 +368,7 @@ static void setup_egl(void)
         fail("egl_config");
     const EGLint attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     EGLContext context = eglCreateContext(egl, config, EGL_NO_CONTEXT, attrs);
-    window = wl_egl_window_create(surface, WIDTH, HEIGHT);
+    window = wl_egl_window_create(surface, buffer_w, buffer_h);
     if (context == EGL_NO_CONTEXT || !window)
         fail("egl_context_or_window");
     drawable = eglCreatePlatformWindowSurface(egl, config, window, NULL);
@@ -332,15 +377,15 @@ static void setup_egl(void)
         fail("egl_drawable");
     EGLint w, h;
     if (!eglQuerySurface(egl, drawable, EGL_WIDTH, &w) ||
-        !eglQuerySurface(egl, drawable, EGL_HEIGHT, &h) || w != WIDTH || h != HEIGHT)
+        !eglQuerySurface(egl, drawable, EGL_HEIGHT, &h) || w != buffer_w || h != buffer_h)
         fail("egl_wrong_extent");
 
     GLuint program = glCreateProgram();
     glAttachShader(program, compile(GL_VERTEX_SHADER,
         "attribute vec2 position; void main(){gl_Position=vec4(position,0.,1.);}"));
     glAttachShader(program, compile(GL_FRAGMENT_SHADER,
-        "precision mediump float; uniform float phase; void main(){"
-        "vec2 p=gl_FragCoord.xy/vec2(1920.,1080.);"
+        "precision mediump float; uniform float phase; uniform mat3 uv; void main(){"
+        "vec2 p=(uv*vec3(gl_FragCoord.xy,1.)).xy;"
         "gl_FragColor=vec4(0.12+p.x*0.23,0.18+p.y*0.30,"
         "0.28+0.22*abs(phase*2.-1.),1.);}"));
     glBindAttribLocation(program, 0, "position");
@@ -351,8 +396,16 @@ static void setup_egl(void)
         fail("shader_link");
     glUseProgram(program);
     phase = glGetUniformLocation(program, "phase");
+    /* Inverse mapping in bottom-left GL coordinates, column-major. */
+    const GLfloat x = 1.f / buffer_w, y = 1.f / buffer_h;
+    const GLfloat normal[] = { x,0,0, 0,y,0, 0,0,1 };
+    const GLfloat ccw[] = { 0,-x,0, y,0,0, 0,1,1 };
+    const GLfloat cw[] = { 0,x,0, -y,0,0, 1,0,1 };
+    glUniformMatrix3fv(glGetUniformLocation(program, "uv"), 1, GL_FALSE,
+        buffer_transform == WL_OUTPUT_TRANSFORM_90 ? ccw :
+        buffer_transform == WL_OUTPUT_TRANSFORM_270 ? cw : normal);
     static const GLfloat triangle[] = { -1, -1, 3, -1, -1, 3 };
-    glViewport(0, 0, WIDTH, HEIGHT);
+    glViewport(0, 0, buffer_w, buffer_h);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, triangle);
     glEnableVertexAttribArray(0);
     /* Some compositors grant fullscreen only after mapping the first buffer.
@@ -419,10 +472,11 @@ static int report(const struct sample *samples, int hz, int n, int warmup, bool 
 {
     printf("{\"protocol\":\"wp_presentation\",\"scope\":\"%s\","
            "\"size\":[%d,%d],\"fullscreen\":true,\"hz\":%d,\"clock_id\":%d,"
+           "\"buffer\":[%d,%d],\"wl_transform\":%d,"
            "\"rgb_bits\":[%d,%d,%d],\"swap_interval_request\":0,\"swap_interval_min\":%d,"
            "\"submit_point\":\"before_eglSwapBuffers\",\"warmup\":",
            isolated ? "isolated" : "physical_opt_in", WIDTH, HEIGHT, hz,
-           (int)presentation_clock, red, green, blue, interval_min);
+           (int)presentation_clock, buffer_w, buffer_h, buffer_transform, red, green, blue, interval_min);
     totals(samples, warmup, 0);
     printf(",\"measured\":");
     int shown = totals(samples + warmup, n, warmup ? samples[warmup-1].slot + 1 : 0);
@@ -493,6 +547,7 @@ int main(int argc, char **argv)
     int n = argc > 2 ? number(argv[2], 1, 7200) : 180;
     int warmup = argc > 3 ? number(argv[3], 0, 1200) : 30;
     bool isolated = enabled("AURORA_ISOLATED_PROBE");
+    pre_rotate = enabled("AURORA_PROBE_PRE_ROTATE");
     const char *socket_name = getenv("WAYLAND_DISPLAY");
     if ((!isolated && !enabled("AURORA_ALLOW_PHYSICAL_PROBE")) ||
         !socket_name || !*socket_name || getenv("WAYLAND_SOCKET"))
