@@ -6,6 +6,51 @@ use std::io::{self, Read};
 use std::process::Stdio;
 use std::time::Duration;
 
+mod lut;
+
+// These entry points consume no account settings and never open DRM.
+// The binary is a pair of colorop DATA payloads, not a calibration file.
+pub(super) fn model() -> super::Result<()> {
+    use lut::{Method, Tables};
+    let mut results = serde_json::Map::new();
+    for (name, method) in [("uniform", Method::Uniform), ("neutral", Method::Neutral)] {
+        let table = Tables::build(100., 650., method).ok_or("bad panel model")?;
+        let s = table.stats();
+        results.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "bytes":table.bytes().len(),
+                "gray_levels":4097, "gray_error":s.gray, "gray_tint":s.tint, "reversals":s.reversal,
+                "colors":s.colors,"max_rgb_error":s.max_rgb,"worst_rgb":s.worst,"p99_rgb_error":s.p99
+            }),
+        );
+    }
+    let data = serde_json::json!({
+        "scope":"model","physical":null,"encoding":"native_gamma22",
+        "peak_nits":650,"white_nits":100,"entries":[lut::IGC,lut::EDGE.pow(3)],
+        "precision_assumption":[12,10],"methods":results
+    });
+    println!("{data}");
+    Ok(())
+}
+
+pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
+    use std::io::{IsTerminal, Write};
+    let kind = match method.to_str() {
+        Some("uniform") => lut::Method::Uniform,
+        Some("neutral") => lut::Method::Neutral,
+        _ => return Err("expected uniform or neutral".into()),
+    };
+    let mut out = io::stdout().lock();
+    if out.is_terminal() {
+        return Err("binary tables require a file or pipe".into());
+    }
+    let table = lut::Tables::build(100., 650., kind).ok_or("bad panel model")?;
+    out.write_all(&table.bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
 const MAX_BYTES: usize = 256 * 1024;
 const IMMUTABLE: u32 = 4;
 const BLOB: u32 = 16;

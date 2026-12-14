@@ -325,9 +325,27 @@ fn span_gap(a: egui::Rangef, b: egui::Rangef) -> f32 {
 pub struct Scroller {
     pub pos: f32,
     pub target: f32,
+    drawer_anchor: Option<(Id, bool)>,
 }
 
 impl Scroller {
+    /// Labels and asynchronous status rows can move the selected button
+    /// after a controller press. Follow it until the user scrolls manually.
+    /// Remember that choice even after the wheel or stick returns to rest.
+    pub fn follow_drawer(&mut self, focus: &Focus, viewport: Rect, manual: bool) {
+        let (Some(id), Some((rect, Place::Page))) = (focus.current, focus.focused()) else {
+            self.drawer_anchor = None;
+            return;
+        };
+        let tracking = !manual && !focus.by_pointer
+            && (focus.moved || self.drawer_anchor.is_none_or(|(previous, enabled)| previous != id || enabled));
+        self.drawer_anchor = Some((id, tracking));
+        if tracking && viewport.height() > 0.0 {
+            let top = rect.top() - viewport.top() + self.pos;
+            self.reveal(top, top + rect.height().min(viewport.height()), viewport.height(), 10.0);
+        }
+    }
+
     /// Bring `start..end` (content coordinates) into a view of `view` length,
     /// keeping `margin` of room around it.
     pub fn reveal(&mut self, start: f32, end: f32, view: f32, margin: f32) {
@@ -376,6 +394,32 @@ pub fn since(ui: &Ui, start: f64, secs: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawer_keeps_a_button_visible_when_status_arrives() {
+        let mut scroll = Scroller::default();
+        let id = Id::unique("color");
+        let view = Rect::from_min_size(egui::pos2(0., 100.), egui::vec2(300., 200.));
+        let mut focus = Focus { current: Some(id), ..Default::default() };
+        focus.items.push(Item {id, rect: Rect::from_min_size(egui::pos2(0., 230.), egui::vec2(200., 50.)), place: Place::Page});
+        scroll.follow_drawer(&focus, view, false);
+        assert_eq!(scroll.target, 0.);
+        focus.items[0].rect = focus.items[0].rect.translate(egui::vec2(0., 160.));
+        scroll.follow_drawer(&focus, view, false);
+        assert_eq!(scroll.target, 150.);
+        // Manual wheel or stick input deliberately scrolls past this item.
+        scroll.target = 12.;
+        scroll.follow_drawer(&focus, view, true);
+        scroll.follow_drawer(&focus, view, false);
+        assert_eq!(scroll.target, 12.);
+        focus.moved = true;
+        scroll.follow_drawer(&focus, view, false);
+        assert_eq!(scroll.target, 150.);
+        focus.by_pointer = true;
+        scroll.target = 3.;
+        scroll.follow_drawer(&focus, view, false);
+        assert_eq!(scroll.target, 3.);
+    }
 
     #[test]
     fn page_ring_tracks_the_drawn_bounds_and_respects_the_footer() {

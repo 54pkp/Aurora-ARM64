@@ -130,6 +130,8 @@ jobs:
           cat "$HOME/weston.log" "$HOME/probe.log"
           exit 1
           EOF
+      - name: Verify offline Odin color tables without DRM or a session
+        run: python3 -I -B tools/odin3-color-test.py dist/Aurora-Linux-aarch64/aurora
       - name: Run platform-neutral tests
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64

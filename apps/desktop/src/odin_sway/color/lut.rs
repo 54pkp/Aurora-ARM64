@@ -1,0 +1,367 @@
+//! Offline SDR inverse tone mapping model for the Odin 3 ICNA3520.
+//! No display I/O. Inputs already use the panel's native primaries with
+//! Gamma 2.2, the default wide-gamut mapping. A different gamut, white
+//! point, transfer function, or an HDR game needs a different transform.
+//!
+//! See ITU-R BT.2446-1, Method A, and the profile links in
+//! docs/odin3-compositors.zh-CN.md. RGB values are normalized to the
+//! output peak. The black level is not a request to lift digital black.
+
+const GAMMA: f64 = 2.2;
+pub(super) const EDGE: usize = 17;
+pub(super) const IGC: usize = 257;
+type Rgb = [f64; 3];
+
+#[derive(Clone, Copy)]
+struct Curve {
+    sdr_range: f64,
+    hdr_range: f64,
+}
+
+impl Curve {
+    fn new(white: f64, peak: f64) -> Option<Self> {
+        if !(1.0..=1000.0).contains(&white) || !(white..=10_000.0).contains(&peak) {
+            return None;
+        }
+        let span = |nits: f64| 32.0 * (nits / 10_000.).powf(1.0 / 2.4);
+        Some(Self {
+            sdr_range: span(white),
+            hdr_range: span(peak),
+        })
+    }
+
+    // Invert the three segments of the neutral BT.2446 A compression.
+    // The tabulated knots are rounded. Keep gaps at the join flat to
+    // avoid a reversal near the shoulders of the curve.
+    fn expand(self, linear: f64) -> f64 {
+        if linear <= 0.0 {
+            return 0.;
+        }
+        if linear >= 1.0 {
+            return 1.;
+        }
+        let c = (self.sdr_range * linear.powf(1.0 / 2.4)).ln_1p() / self.sdr_range.ln_1p();
+        const LO: f64 = 0.7399;
+        const HI: f64 = 0.9909;
+        let code = if c <= 1.077 * LO {
+            c / 1.077
+        } else if c >= 0.5 * (1. + HI) {
+            2. * c - 1.
+        } else {
+            let d = 2.7811_f64.powi(2) - 4. * 1.151 * (0.6302 + c);
+            (2. * (0.6302 + c) / (2.7811 + d.sqrt())).clamp(LO, HI)
+        };
+        ((code * self.hdr_range.ln_1p()).exp_m1() / self.hdr_range).powf(2.4)
+    }
+
+    fn channel(self, x: f64) -> f64 {
+        self.expand(x.powf(GAMMA)).powf(GAMMA.recip())
+    }
+
+    fn map(self, rgb: Rgb) -> Rgb {
+        // One gain for all three linear components avoids introducing a
+        // different hue for channels below the peak. Using the same gamma
+        // on both ends allows that gain to be expressed in encoded space.
+        let max = rgb.into_iter().fold(0.0, f64::max);
+        if max == 0.0 {
+            return [0.; 3];
+        }
+        // Divide first so every peak channel stays exactly one on the flat joins.
+        let peak = self.channel(max);
+        rgb.map(|x| (x / max).clamp(0., 1.) * peak)
+    }
+
+    fn inverse(self, encoded: f64) -> f64 {
+        if encoded == 0. || encoded == 1. {
+            return encoded;
+        }
+        let (mut a, mut b) = (0., 1.);
+        for _ in 0..48 {
+            let mid = 0.5 * (a + b);
+            if self.channel(mid) < encoded {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        (a + b) * 0.5
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Method {
+    Uniform,
+    Neutral,
+}
+
+// One Linux drm_color_lut32 element. The fourth word must be zero.
+// Use a 16-bit intermediate for parity with the existing table upload.
+type Entry = [u32; 4];
+fn entry(rgb: Rgb) -> Entry {
+    let [r, g, b] = rgb.map(|v| (v.clamp(0., 1.) * 65535.).round() as u32 * 0x10001);
+    [r, g, b, 0]
+}
+
+pub(super) struct Tables {
+    curve: Curve,
+    shaper: Vec<Entry>,
+    cube: Vec<Entry>,
+}
+
+impl Tables {
+    pub(super) fn build(white: f64, peak: f64, method: Method) -> Option<Self> {
+        let curve = Curve::new(white, peak)?;
+        let shaper = (0..IGC)
+            .map(|index| {
+                let x = index as f64 / (IGC - 1) as f64;
+                let code = match method {
+                    Method::Uniform => x,
+                    Method::Neutral => curve.channel(x),
+                };
+                entry([code; 3])
+            })
+            .collect();
+        let knots: [f64; EDGE] = std::array::from_fn(|i| {
+            let x = i as f64 / (EDGE - 1) as f64;
+            match method {
+                Method::Uniform => x,
+                Method::Neutral => curve.inverse(x),
+            }
+        });
+        let mut cube = Vec::with_capacity(EDGE.pow(3));
+        // Linux UAPI order is red innermost, then green, then blue.
+        for blue in knots {
+            for green in knots {
+                for red in knots {
+                    cube.push(entry(curve.map([red, green, blue])));
+                }
+            }
+        }
+        Some(Self { curve, shaper, cube })
+    }
+
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        self.shaper
+            .iter()
+            .chain(&self.cube)
+            .flatten()
+            .flat_map(|n| n.to_le_bytes())
+            .collect()
+    }
+}
+
+// These are arithmetic precision assumptions for the simulation. They
+// say nothing about panel bit depth or the real output luminance.
+fn quantized(v: u32, bits: u32) -> f64 {
+    let mask = (1u64 << bits) - 1;
+    let top = u64::from(u32::MAX);
+    ((u64::from(v) * mask + top / 2) / top) as f64 / (mask as f64)
+}
+
+fn split(code: f64, n: usize) -> (usize, f64) {
+    let scaled = code.clamp(0., 1.) * (n - 1) as f64;
+    let i = (scaled as usize).min(n - 2);
+    (i, scaled - i as f64)
+}
+
+impl Tables {
+    fn evaluate(&self, rgb: Rgb) -> Rgb {
+        let mut index = 0;
+        let mut order = [(0., 0); 3];
+        for (c, stride) in [1, EDGE, EDGE * EDGE].into_iter().enumerate() {
+            let (i, t) = split(rgb[c], IGC);
+            let low = quantized(self.shaper[i][c], 12);
+            let high = quantized(self.shaper[i + 1][c], 12);
+            let (cell, w) = split(low + t * (high - low), EDGE);
+            index += stride * cell;
+            order[c] = (w, stride);
+        }
+        // The sorted fractions determine the path from the little to the
+        // opposite corner. The four non-negative weights sum to one.
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let mut result = [0.; 3];
+        let mut weight = 1.;
+        for (next, stride) in order.into_iter().chain([(0., 0)]) {
+            for (c, v) in result.iter_mut().enumerate() {
+                *v += (weight - next) * quantized(self.cube[index][c], 10);
+            }
+            index += stride;
+            weight = next;
+        }
+        result
+    }
+
+    pub(super) fn stats(&self) -> Stats {
+        let mut stats = Stats::default();
+        let mut prev = 0.;
+        for i in 0..=4096 {
+            let x = i as f64 / 4096.;
+            let got = self.evaluate([x; 3]);
+            let expected = self.curve.channel(x);
+            stats.gray = stats.gray.max((got[0] - expected).abs());
+            stats.reversal += usize::from(got[0] + 1e-12 < prev);
+            stats.tint = stats.tint.max((got[0] - got[1]).abs()).max((got[0] - got[2]).abs());
+            prev = got[0];
+        }
+        // Use a grid offset from the actual LUT knots, including the
+        // endpoints. The error unit is a fraction of encoded full scale.
+        let mut errors = Vec::with_capacity(34usize.pow(3));
+        for r in 0..34 {
+            for g in 0..34 {
+                for b in 0..34 {
+                    let input = [r, g, b].map(|v| f64::from(v) / 33.);
+                    let reference = self.curve.map(input);
+                    let output = self.evaluate(input);
+                    let err = output.iter().zip(reference).map(|(x, y)| (x - y).abs()).fold(0., f64::max);
+                    errors.push(err);
+                    if err > stats.max_rgb {
+                        stats.max_rgb = err;
+                        stats.worst = input;
+                    }
+                }
+            }
+        }
+        errors.sort_unstable_by(f64::total_cmp);
+        stats.colors = errors.len();
+        stats.p99 = errors[(errors.len() * 99).div_ceil(100) - 1];
+        stats
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Stats {
+    pub gray: f64,
+    pub tint: f64,
+    pub reversal: usize,
+    pub colors: usize,
+    pub max_rgb: f64,
+    pub worst: Rgb,
+    pub p99: f64,
+}
+
+/// Full RGB8 sweep for offline verification only. The model is symmetric
+/// but exercise each channel permutation to catch ordering errors.
+#[cfg(test)]
+fn sweep_rgb8(table: &Tables) -> ([u64; 5], f64, [u8; 3]) {
+    let color: [f64; 256] = std::array::from_fn(|i| i as f64 / 255.);
+    let gain: [f64; 256] = std::array::from_fn(|i| {
+        if i == 0 {
+            0.
+        } else {
+            table.curve.channel(color[i]) / color[i]
+        }
+    });
+    let mut bins = [0u64; 5];
+    let mut largest = 0.0;
+    let mut at = [0; 3];
+    for r in 0..=255 {
+        for g in 0..=255 {
+            for b in 0..=255 {
+                let input = [color[r], color[g], color[b]];
+                let got = table.evaluate(input);
+                let scale = gain[r.max(g).max(b)];
+                let delta = got
+                    .iter()
+                    .zip(input)
+                    .map(|(got, original)| (got - original * scale).abs())
+                    .fold(0., f64::max);
+                if delta > largest {
+                    largest = delta;
+                    at = [r as u8, g as u8, b as u8];
+                }
+                bins[((delta * 1023.) as usize).min(4)] += 1;
+            }
+        }
+    }
+    (bins, largest, at)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_rgb_peak_preserves_ratios_and_no_gray_reversal() {
+        for peak in [250., 650., 1000.] {
+            let c = Curve::new(100., peak).unwrap();
+            let mut last = 0.;
+            for step in 0..=65536 {
+                let v = step as f64 / 65536.;
+                let out = c.map([v / 3., v, v * 0.75]);
+                assert!((out[0] * 3. - out[1]).abs() < 1e-11);
+                assert!((out[2] - out[1] * 0.75).abs() < 1e-11);
+                assert!(
+                    out[1].is_finite() && out[1] >= last && out[1] <= 1.,
+                    "peak={peak} v={v} prior={last:.18} current={:.18}",
+                    out[1]
+                );
+                last = out[1];
+            }
+            assert_eq!(last, 1.);
+        }
+        for (w, p) in [(0., 650.), (f64::NAN, 650.), (800., 200.), (100., f64::INFINITY)] {
+            assert!(Curve::new(w, p).is_none());
+        }
+    }
+
+    #[test]
+    fn knots_endpoints_and_drm_order() {
+        for method in [Method::Uniform, Method::Neutral] {
+            let t = Tables::build(100., 650., method).unwrap();
+            assert_eq!(t.bytes().len(), (IGC + EDGE.pow(3)) * 16);
+            assert_eq!(t.shaper[0], [0; 4]);
+            assert_eq!(t.shaper[256], [u32::MAX, u32::MAX, u32::MAX, 0]);
+            assert!(t.shaper.windows(2).all(|p| p[0][0] <= p[1][0]));
+            assert!(t.cube.iter().all(|p| p[3] == 0));
+            for (i, stride) in [1, EDGE, EDGE * EDGE].into_iter().enumerate() {
+                let mut single = [0; 4];
+                single[i] = u32::MAX;
+                assert_eq!(t.cube[stride * (EDGE - 1)], single);
+            }
+            let s = t.stats();
+            assert_eq!(s.colors, 39304);
+            assert_eq!((s.tint, s.reversal), (0.0, 0));
+            assert!(s.max_rgb < 0.0052);
+            if matches!(method, Method::Neutral) {
+                assert!(s.gray < 0.0011 && s.max_rgb < 0.0017);
+            }
+        }
+    }
+
+    #[test]
+    fn reference_at_many_sdr_and_panel_levels() {
+        // Check the analytic inverse against the forward BT.2446 curve.
+        // The original ten-thousand-nit normalization uses a 2.4 gamma.
+        for (white, peak) in [(80., 250.), (100., 650.), (203., 1000.), (500., 1200.)] {
+            let c = Curve::new(white, peak).unwrap();
+            for k in 0..4097 {
+                let v = k as f64 / 4096.;
+                let coded = (c.sdr_range * v.powf(1. / 2.4)).ln_1p() / c.sdr_range.ln_1p();
+                let y = (c.hdr_range * c.expand(v).powf(1. / 2.4)).ln_1p() / c.hdr_range.ln_1p();
+                let fwd = if y <= 0.7399 {
+                    1.077 * y
+                } else if y < 0.9909 {
+                    (-1.151 * y + 2.7811) * y - 0.6302
+                } else {
+                    0.5 * y + 0.5
+                };
+                let at_join = (y - 0.7399).abs() < 1e-12 || (y - 0.9909).abs() < 1e-12;
+                assert!((fwd - coded).abs() < if at_join { 0.00055 } else { 1e-10 });
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "exhaustive sweep runs in release CI")]
+    fn all_sdr_codes_on_reference_panel() {
+        for method in [Method::Uniform, Method::Neutral] {
+            let table = Tables::build(100., 650., method).unwrap();
+            let (bins, largest, at) = sweep_rgb8(&table);
+            println!("{method:?} worst {largest:.9} at {at:?} bins {bins:?}");
+            assert_eq!(bins.iter().sum::<u64>(), 1 << 24);
+            assert!(largest < 0.006);
+            if matches!(method, Method::Neutral) {
+                assert!(largest < 0.003);
+            }
+        }
+    }
+}

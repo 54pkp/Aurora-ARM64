@@ -34,6 +34,9 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
                 .block_on(supervise(settings))
         })()),
         "--odin-color-check" if args.len() == 1 => Some(color::replay()),
+        "--odin-color-model" if args.len() == 1 => Some(color::model()),
+        "--odin-color-tables" if args.len() == 2 => Some(color::stream(&args[1])),
+        "--odin-color-check" | "--odin-color-model" | "--odin-color-tables" => Some(Err("invalid color diagnostic arguments".into())),
         HELPER => Some(notify()),
         _ => None,
     }

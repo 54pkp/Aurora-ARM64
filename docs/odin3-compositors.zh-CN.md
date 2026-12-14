@@ -152,3 +152,18 @@ python3 tools/odin3-wayland-matrix.py "$testdir" sway present --rotate --hz 120 
 在专用会话里打开快捷菜单 → 性能 → 检测内屏硬件，只有按下按钮才执行。也可使用包内 `libexec/odin3-planes --color-caps`，把输出送入 `aurora --odin-color-check` 离线解析。解析失败、缺少管线或驱动不支持时不声称可用。虚拟演示只从临时只读样本回放。关闭面板可停止尚在进行的查询，无需恢复显示设置。
 
 [Armada 的逐平面实现](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/packages/gamescope/patches/0021-drm-per-plane-color-management-through-msm-plane-color-pipelines.patch)使用一维表再接三维表。wlroots 0.20.2 的 [原子输出实现](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/backend/drm/atomic.c)没有这套绑定。仍需核实游戏单独调色、菜单不受影响、原生 HDR 不重复转换、外屏和预旋转、无法分配硬件资源时的合成以及退出后释放。此处保持现有自动 HDR 和整机设置不变。
+
+5dc91b0 的 ARM64 包内工具与独立工作流的 SHA-256 一致。第四次在掌机读取的元数据与前述三次相同。离线解析返回主平面 3、叠加平面 5、AR24 与 XR24 可旋转主平面均为 3。禁止接口和反转两个色彩操作的顺序均得到零个匹配。缺少完整性标记或超过 256 KiB 时拒绝报告。5 组虚拟菜单回放完成，另一次检查图片发现结果展开后按钮会移出视区，后续跟踪手柄焦点时保留用户主动滚动的位置。
+
+### 自动 HDR 离线模型
+
+[独立 Rust 实现](../apps/desktop/src/odin_sway/color/lut.rs)按 [BT.2446-1 方法 A](https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2446-1-2021-PDF-E.pdf)的中性曲线做逆变换，参照 [Armada 变换位置和精度假设](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/packages/gamescope/patches/0037-color-add-auto-hdr-inverse-tone-mapping.patch)、[P3 判断](https://github.com/armada-os/armada/blob/55f73167ee8a856f6cb5e05561151ee3fb2d82b9/packages/gamescope/patches/0019-color-p3-red-is-wide-gamut.patch)和 [SDR 色域选择](https://github.com/OpenGamingCollective/gamescope/blob/3.17.0-ogc1/src/color_helpers.cpp#L846-L866)。本轮只覆盖已按面板原生色域解释的 Gamma 2.2 画面，SDR 参考白 100 尼特，目标峰值 650 尼特，增益 1。两端使用相同的色域和白点。对线性 RGB 最大分量计算增益，三个通道共用。原生 HDR、外接屏、改变色域、白平衡、增益和混合编码另测。
+
+`aurora --odin-color-model` 离线运行 4097 阶灰轴和 34³ 彩色网格。采用 257 点一维线性插值，随后 17³ 四面体插值。模拟量化分别为 12 和 10 位，不能推断屏幕的真实位深。Release 测试另外穷举全部 16,777,216 个 RGB8 输入。下表误差是输出编码值相对浮点计算的最大绝对偏差，按满量程百分比表示，不是人眼色差或亮度误差。
+
+| 采样方式 | 灰轴最大误差 | 34³ 网格 P99 | RGB8 穷举最大误差 | RGB8 至少偏差 2 个 10 位码值的输入数 |
+| --- | ---: | ---: | ---: | ---: |
+| 均匀 | 0.499% | 0.499% | 0.498% | 3,663,165 |
+| 一维表匹配中性曲线 | 0.104% | 0.150% | 0.169% | 0 |
+
+两种方式灰阶均无反向或偏色。第二种将逆变换放进一维表，在三维表构造时反推每个采样点的输入，恢复通道比例。二者均生成 82,720 字节的小端 Linux drm_color_lut32 数据，先一维表，随后红色变化最快的三维表。可用 `--odin-color-tables uniform` 或 `--odin-color-tables neutral` 向管道输出。[独立验证脚本](../tools/odin3-color-test.py)核对输入边界、字节数、顺序、保留字、单色轴和中性节点。以上命令均不连接显示服务器或创建显示配置。实际色彩、是否保持直出与菜单分层必须另有证据。

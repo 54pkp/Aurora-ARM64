@@ -573,16 +573,13 @@ pub(super) fn scroll_body(
     active: bool,
 ) {
     if active {
-        if ui.rect_contains_pointer(viewport.intersect(ui.clip_rect())) {
-            scroll.target -= ui.input(|i| i.smooth_scroll_delta.y);
-        }
-        scroll.target += stick;
-        if focus.moved
-            && let Some((rect, Place::Page)) = focus.focused()
-        {
-            let top = rect.top() - viewport.top() + scroll.pos;
-            scroll.reveal(top, top + rect.height(), viewport.height(), 10.0);
-        }
+        let wheel = if ui.rect_contains_pointer(viewport.intersect(ui.clip_rect())) {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
+        scroll.target += stick - wheel;
+        scroll.follow_drawer(focus, viewport, wheel != 0.0 || stick != 0.0);
     }
     scroll.clamp(height, viewport.height());
     let pos = scroll.pos;
