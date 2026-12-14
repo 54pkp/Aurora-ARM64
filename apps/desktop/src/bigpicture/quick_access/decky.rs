@@ -1,8 +1,9 @@
-//! Native Decky browser for the primary Odin Gamescope session.
+//! Native Decky browser for the dedicated Odin session.
 //! Local installation and Loader state are separate facts.
 
 mod inventory;
 mod loader;
+mod lsfg;
 mod npu;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
@@ -24,6 +25,7 @@ pub(super) struct Panel {
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, SectionState)>,
     npu: npu::Panel,
+    lsfg: lsfg::Panel,
 }
 
 struct Snapshot {
@@ -108,6 +110,7 @@ impl Drop for Panel {
 impl Panel {
     pub(super) fn cancel(&mut self) {
         self.npu.cancel_read();
+        self.lsfg.leave();
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
         }
@@ -146,7 +149,7 @@ impl Panel {
         self.pending = None;
     }
 
-    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>) -> Option<Navigation> {
+    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>, target: crate::bigpicture::Playback) -> Option<Navigation> {
         self.collect();
         if self.snapshot.is_none() && self.pending.is_none() && rows.active {
             self.start(f, rows.ui.ctx().clone());
@@ -158,6 +161,9 @@ impl Panel {
             };
             if Route::of(&plugin.name) == Route::Npu {
                 return self.npu.show(rows, f, plugin);
+            }
+            if Route::of(&plugin.name) == Route::Lsfg {
+                return self.lsfg.show(rows, f, plugin, target);
             }
             return details(rows, plugin, snapshot.runtime);
         }
@@ -209,6 +215,23 @@ impl Panel {
         None
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn open_demo_lsfg(&mut self, section: &mut SectionState) -> bool {
+        if self.detail.is_some() || !self.snapshot.as_ref().is_some_and(|s| {
+            matches!(s.local.plugins.as_slice(), [item] if item.name == "LSFG-VK + SGSR" && item.status == Status::Unknown)
+        }) {
+            return false;
+        }
+        self.navigate(Navigation::Open(0), section);
+        true
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn sample_label(&self) -> Option<&'static str> {
+        self.detail.as_ref()?;
+        self.lsfg.sample_label()
+    }
+
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
             Navigation::Open(i) => {
@@ -224,6 +247,7 @@ impl Panel {
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
         if let Some((_, list)) = self.detail.take() {
             self.npu.leave();
+            self.lsfg.leave();
             *section = list;
             true
         } else {

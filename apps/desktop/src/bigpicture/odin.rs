@@ -15,7 +15,7 @@ mod plumber;
 
 #[derive(Default)]
 pub(super) struct GameMenu {
-    test: Option<mpsc::Receiver<Press>>,
+    test: Option<mpsc::Receiver<ProbeEvent>>,
     enabled: bool,
     game: Playback,
     controller: Option<bridge::Bridge>,
@@ -32,10 +32,15 @@ impl GameMenu {
     }
 }
 
+enum ProbeEvent {
+    Key(Press),
+    LsfgFixture,
+}
+
 // A small, one-way test port inside the disposable demo namespace only.
 // The only synthetic activation allowed is the main menu’s focused Home
 // row. No general confirm, text, account access, network, or system bus.
-fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
+fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     use std::{env, os::unix::net::UnixDatagram, path::Path};
     if !["AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"]
         .iter()
@@ -49,6 +54,7 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
     {
         return None;
     }
+    let fixture = env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home");
     let socket = UnixDatagram::bind("/tmp/run/aurora-menu-probe").ok()?;
     let (send, recv) = mpsc::sync_channel(8);
     let main = odin_layer::Wake::new(ctx);
@@ -57,14 +63,18 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<Press>> {
         .spawn(move || {
             let mut buf = [0; 16];
             while let Ok(len) = socket.recv(&mut buf) {
-                let key = match &buf[..len] {
-                    b"guide" => Press::Guide,
-                    b"home" => Press::A,
-                    b"quick" => Press::QuickAccess,
-                    b"back" => Press::B,
-                    b"next" => Press::Rb,
-                    b"prev" => Press::Lb,
-                    _ => continue,
+                let key = if fixture && &buf[..len] == b"lsfg" {
+                    ProbeEvent::LsfgFixture
+                } else {
+                    ProbeEvent::Key(match &buf[..len] {
+                        b"guide" => Press::Guide,
+                        b"home" => Press::A,
+                        b"quick" => Press::QuickAccess,
+                        b"back" => Press::B,
+                        b"next" => Press::Rb,
+                        b"prev" => Press::Lb,
+                        _ => continue,
+                    })
                 };
                 if send.send(key).is_err() {
                     break;
@@ -89,6 +99,7 @@ struct Drawer {
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     sheet: Box<BigPicture>,
+    lsfg_fixture: bool,
     started: Instant,
     last_label: Option<&'static str>,
 }
@@ -130,6 +141,7 @@ impl Drawer {
             events: vec![],
             keys: vec![press],
             sheet: Box::new(BigPicture::game_drawer()),
+            lsfg_fixture: false,
             started,
             last_label: None,
         })
@@ -206,7 +218,11 @@ impl Drawer {
         let bp = &mut *self.sheet;
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
-        bp.playback = root.playback;
+        bp.playback = if probe && self.lsfg_fixture {
+            Playback::Steam(999901)
+        } else {
+            root.playback
+        };
         let mut transitioned = false;
         let mut out = self.ctx.run_ui(raw, |ui| {
             transitioned = false;
@@ -290,6 +306,7 @@ impl Drawer {
                 quick_access::Section::Performance => "performance",
                 quick_access::Section::Notifications => "notifications",
                 quick_access::Section::Friends => "friends",
+                quick_access::Section::Decky if probe => drawer.decky_label(),
                 quick_access::Section::Decky => "decky",
             })
         } else if bp.surface == PictureSurface::Pages {
@@ -405,7 +422,24 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     let mut buttons = vec![];
     if probe && let Some(keys) = &state.test {
-        buttons.extend(keys.try_iter());
+        for event in keys.try_iter() {
+            match event {
+                ProbeEvent::Key(key) => buttons.push(key),
+                ProbeEvent::LsfgFixture => {
+                    if let Some(drawer) = &mut state.drawer
+                        && drawer.last_label == Some("decky")
+                        && drawer
+                            .sheet
+                            .quick_access
+                            .as_mut()
+                            .is_some_and(quick_access::QuickAccess::open_demo_lsfg)
+                    {
+                        drawer.lsfg_fixture = true;
+                        drawer.dirty = true;
+                    }
+                }
+            }
+        }
     }
     if let Some(bridge) = &mut state.controller {
         loop {

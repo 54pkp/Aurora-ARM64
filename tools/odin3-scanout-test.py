@@ -220,6 +220,91 @@ def utilization(before, after):
     }
 
 
+def lsfg_fixture():
+    """Synthetic per-game and global profiles, never a real Decky install."""
+    sandbox_check()
+    home = Path("/tmp/home")
+    plugin = home / "homebrew/plugins/lsfg-vk-sgsr"
+    config = home / ".config/lsfg-vk-sgsr"
+    live = home / ".cache/lsfg-vk-sgsr/live"
+    for path in (plugin, config / "profiles", live):
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+    profiles = {
+        plugin / "plugin.json": {
+            "name": "LSFG-VK + SGSR",
+            "api_version": 1,
+            "flags": ["root"],
+        },
+        plugin / "package.json": {"version": "1.0.4-motion862.research.2"},
+        config / "global.json": {
+            "schema_version": 3,
+            "fg_enabled": True,
+            "multiplier": 2,
+            "fg_backend": "lsfg",
+            "odin_model": "r38_h1",
+            "performance_mode": True,
+            "fp16_enabled": True,
+            "flow_scale": 0.75,
+            "passthrough_only": False,
+            "uncapped_present": False,
+            "smooth_divisor_pacing": False,
+            "low_latency_pacing": False,
+            "phase_fifo_pacing": False,
+            "sgsr_enabled": True,
+            "sgsr_sharpness": 2.0,
+            "sgsr_edge_dir": True,
+            "scale_mode": "720p",
+            "pipeline_order": "post_fg",
+            "vela_override_sgsr": False,
+            "cpu_boost_enabled": True,
+            "thermal_target_c": 95,
+            "steam_tamer_enabled": True,
+        },
+        config / "profiles/999901.json": {
+            "schema_version": 3,
+            "override_lsfg": True,
+            "override_sgsr": False,
+            "override_opt": False,
+            "multiplier": 3,
+            "scale_mode": "900p",
+            "cpu_boost_enabled": False,
+        },
+        live / "status-999901.json": {
+            "app_id": "999901",
+            "native_fps": 39.8,
+            "output_fps": 119.4,
+            "output_frametime_p95_ms": 8.67,
+            "render_width": 1280,
+            "render_height": 720,
+            "output_width": 1920,
+            "output_height": 1080,
+            "fg_active": True,
+            "sgsr_active": True,
+            "passthrough_active": False,
+            "vela_detected": False,
+            "vela_yielded_sgsr": False,
+        },
+    }
+    for path, value in profiles.items():
+        with path.open("x") as out:
+            json.dump(value, out)
+
+    def state():
+        return {
+            path: (path.stat().st_mtime_ns, path.read_bytes())
+            for root in (plugin, config, live)
+            for path in root.rglob("*")
+            if path.is_file()
+        }
+
+    before = state()
+
+    def check():
+        require(state() == before, "the read-only panel changed a fixture")
+
+    return check
+
+
 def stress_trial(args, app, pad, log, out, game_log, env):
     """Hold one real opaque EGL surface over the demo, with no render loop."""
     server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
@@ -248,7 +333,8 @@ def stress_trial(args, app, pad, log, out, game_log, env):
         live()
         cursor = os.fstat(log.fileno()).st_size
         start = time.monotonic_ns()
-        pad.send(key)
+        if key:
+            pad.send(key)
         prefix = "ui" if label == "closed" else "present"
         pattern = re.compile(rf"aurora-layer-{prefix}: {label} (\d+)\n".encode("ascii"))
 
@@ -260,7 +346,7 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 return int(at[1])
 
         try:
-            at = ready(matched, 1.5)
+            at = ready(matched, 5.5 if not key else 1.5)
         except RuntimeError as error:
             trace = os.pread(log.fileno(), 2**18, cursor)
             labels = re.findall(rb"aurora-layer-probe: ([a-z]+)", trace)
@@ -318,6 +404,19 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                     (b"back", "closed"),
                 ],
             ]
+            check = None
+            if args.lsfg:
+                check = lsfg_fixture()
+                routes = [
+                    [
+                        (b"quick", "system"),
+                        (b"prev", "decky"),
+                        (b"lsfg", "lsfg"),
+                        (None, "stale"),
+                        (b"back", "decky"),
+                        (b"back", "closed"),
+                    ]
+                ]
             for index, route in enumerate(routes):
                 for step, (key, label) in enumerate(route):
                     delta = send(key, label)
@@ -337,6 +436,9 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         )
                 ready(released, 1)
                 result["cycles"].append(inspect_process(app.pid)[0])
+            if check:
+                check()
+                result["fixtures_unchanged"] = True
             live()
             print(json.dumps({"result": result}), flush=True)
             return
@@ -400,7 +502,10 @@ def client(args):
             running(
                 [PACKAGE / "launch-aurora"],
                 env=dict(
-                    os.environ, AURORA_MENU_PROBE="1", AURORA_WAYLAND_SESSION="probe"
+                    os.environ,
+                    AURORA_MENU_PROBE="1",
+                    AURORA_WAYLAND_SESSION="probe",
+                    AURORA_LSFG_FIXTURE=str(int(args.lsfg)),
                 ),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -565,6 +670,7 @@ def switches(args):
         + (["--instant"] if args.instant else [])
         + (["--pages"] if args.pages else [])
         + (["--screens"] if args.screens else [])
+        + (["--lsfg"] if args.lsfg else [])
     )
 
 
@@ -894,11 +1000,17 @@ def main():
         action="store_true",
         help="record isolated demo page images in a fresh test directory",
     )
+    p.add_argument(
+        "--lsfg",
+        action="store_true",
+        help="verify the native plugin panel with virtual data",
+    )
     group = p.add_mutually_exclusive_group(required=True)
     for name in ("rehearse", "panel", "client", "headless"):
         group.add_argument("--" + name, action="store_true")
     args = p.parse_args()
     require(os.geteuid() != 0, "run unprivileged")
+    args.pages |= args.lsfg
     require(
         not args.screens
         or (args.pages and not args.panel and args.compositor != "kwin"),

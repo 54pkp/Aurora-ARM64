@@ -77,12 +77,14 @@ class Trial(unittest.TestCase):
             scan["utilization"](new, old)
 
     def test_stress_not_on_panel(self):
-        with (
-            mock.patch.object(os, "geteuid", return_value=1000, create=True),
-            mock.patch("sys.argv", ["probe", ".", "sway", "--panel", "--stress"]),
-            self.assertRaisesRegex(RuntimeError, "must be virtual"),
-        ):
-            scan["main"]()
+        for option in ("--stress", "--pages", "--lsfg", "--screens"):
+            with (
+                self.subTest(option=option),
+                mock.patch.object(os, "geteuid", return_value=1000, create=True),
+                mock.patch("sys.argv", ["probe", ".", "sway", "--panel", option]),
+                self.assertRaisesRegex(RuntimeError, "virtual"),
+            ):
+                scan["main"]()
 
     def measure(self, data):
         with mock.patch.object(time, "CLOCK_MONOTONIC", 1, create=True):

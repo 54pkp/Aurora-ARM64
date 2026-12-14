@@ -154,6 +154,16 @@ impl QuickAccess {
         self.stop.0 = None;
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn open_demo_lsfg(&mut self) -> bool {
+        self.section == Section::Decky && self.closing.is_none() && self.decky.open_demo_lsfg(&mut self.sections[self.section.index()])
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn decky_label(&self) -> &'static str {
+        self.decky.sample_label().unwrap_or("decky")
+    }
+
     fn select(&mut self, section: Section) {
         if self.section != section {
             #[cfg(target_os = "linux")]
@@ -331,7 +341,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         Section::Friends => friend_rows(&mut rows, bp, f),
         #[cfg(target_os = "linux")]
         Section::Decky => {
-            decky_nav = drawer.decky.show(&mut rows, f);
+            decky_nav = drawer.decky.show(&mut rows, f, bp.playback);
             false
         }
     };
