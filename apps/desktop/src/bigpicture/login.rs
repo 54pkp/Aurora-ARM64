@@ -124,6 +124,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         return;
     }
 
+    // Never compose account names, passwords or Guard codes into candidates.
+    bp.osk.allow_pinyin(false);
     let phase = app.state.phase.clone();
     let splash = crate::login::wants_splash(app) && app.ask_language.is_none();
     let show_form = crate::login::shows_form(app);

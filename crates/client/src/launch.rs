@@ -2526,7 +2526,7 @@ pub fn set_prefer_official(on: bool) {
     }
 }
 
-fn prefer_official() -> bool {
+pub(crate) fn prefer_official() -> bool {
     PREFER_OFFICIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 

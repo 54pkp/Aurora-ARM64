@@ -14,10 +14,12 @@ mod manage;
 mod menu;
 mod osk;
 mod paint;
+mod pinyin;
 mod profile;
 pub(crate) mod quick_access;
 mod screens;
 mod settings;
+mod shortcuts;
 pub(crate) mod system;
 
 use crate::app::SteamApp;
@@ -140,6 +142,7 @@ impl LibrarySort {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum LibraryFilter {
     Installed,
+    NonSteam,
     Favorites,
     RunsHere,
     All,
@@ -219,6 +222,7 @@ pub struct BigPicture {
     pub(crate) library_search_open: bool,
     pub(crate) library_cache_rev: u64,
     pub(crate) library_cache: Option<LibraryCache>,
+    shortcut_picker: Option<shortcuts::Picker>,
     /// The install screen's choices: (game, library folder, desktop shortcut).
     install: Option<(AppId, std::path::PathBuf, bool, &'static str)>,
     pub(crate) install_plan_cache: Option<(AppId, &'static str, crate::builtin::library::InstallPlan)>,
@@ -443,6 +447,7 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        shortcuts::close_picker(self);
         if let Some(uri) = self.game_backdrop.take() {
             ctx.forget_image(&uri);
         }
@@ -541,6 +546,7 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        shortcuts::close_picker(self);
         self.chat_keys = false;
         self.library_search_open = false;
         self.search_osk_open = matches!(self.page(), Page::Search);
@@ -590,6 +596,9 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        if shortcuts::close_picker(self) {
+            return;
+        }
         if !self.stack.is_empty() {
             self.remember();
             self.stack.pop();
@@ -841,6 +850,7 @@ impl BigPicture {
         let lib_typing = page == Page::Tab(Tab::Library) && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
         let typing = (page == Page::Search || chat || lib_typing || prof_typing) && !drawer_open && !self.launch_dialog;
+        self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
         let osk_active = self.osk_open() && !drawer_open && !self.launch_dialog;
         let mut submit = false;
 

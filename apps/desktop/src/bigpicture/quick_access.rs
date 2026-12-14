@@ -17,9 +17,19 @@ use std::cmp::Reverse;
 use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
+#[cfg(target_os = "linux")]
+mod decky;
+
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
-const SECTIONS: [Section; 4] = [Section::System, Section::Performance, Section::Notifications, Section::Friends];
+const SECTIONS: &[Section] = &[
+    Section::System,
+    Section::Performance,
+    Section::Notifications,
+    Section::Friends,
+    #[cfg(target_os = "linux")]
+    Section::Decky,
+];
 const STATUSES: [PersonaState; 5] =
     [PersonaState::Online, PersonaState::Away, PersonaState::Busy, PersonaState::Invisible, PersonaState::Offline];
 
@@ -30,6 +40,8 @@ pub enum Section {
     Performance,
     Notifications,
     Friends,
+    #[cfg(target_os = "linux")]
+    Decky,
 }
 
 impl Section {
@@ -39,6 +51,8 @@ impl Section {
             Self::Performance => 1,
             Self::Notifications => 2,
             Self::Friends => 3,
+            #[cfg(target_os = "linux")]
+            Self::Decky => 4,
         }
     }
 
@@ -48,6 +62,8 @@ impl Section {
             Self::Performance => t!("Performance"),
             Self::Notifications => t!("Notifications"),
             Self::Friends => t!("Friends"),
+            #[cfg(target_os = "linux")]
+            Self::Decky => t!("Decky"),
         }
     }
 
@@ -57,6 +73,8 @@ impl Section {
             Self::Performance => icons::CHART_BAR,
             Self::Notifications => icons::BELL,
             Self::Friends => icons::USERS,
+            #[cfg(target_os = "linux")]
+            Self::Decky => icons::PUZZLE,
         }
     }
 }
@@ -95,7 +113,10 @@ impl StopConfirmation {
 
 pub struct QuickAccess {
     pub section: Section,
+    tabs: &'static [Section],
     sections: [SectionState; SECTIONS.len()],
+    #[cfg(target_os = "linux")]
+    decky: decky::Panel,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -104,9 +125,16 @@ pub struct QuickAccess {
 
 impl QuickAccess {
     pub fn new(now: f64, section: Section) -> Self {
+        #[cfg(target_os = "linux")]
+        let tabs = if decky::dedicated_session() { SECTIONS } else { &SECTIONS[..Section::Decky.index()] };
+        #[cfg(not(target_os = "linux"))]
+        let tabs = SECTIONS;
         Self {
-            section,
+            section: if tabs.contains(&section) { section } else { Section::System },
+            tabs,
             sections: Default::default(),
+            #[cfg(target_os = "linux")]
+            decky: decky::Panel::default(),
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -119,6 +147,8 @@ impl QuickAccess {
     }
 
     pub fn close(&mut self, now: f64) {
+        #[cfg(target_os = "linux")]
+        self.decky.cancel();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -126,6 +156,10 @@ impl QuickAccess {
 
     fn select(&mut self, section: Section) {
         if self.section != section {
+            #[cfg(target_os = "linux")]
+            if self.section == Section::Decky {
+                self.decky.cancel();
+            }
             self.section = section;
             self.pending = PendingInput::default();
             self.stop.0 = None;
@@ -136,9 +170,9 @@ impl QuickAccess {
         let previous = self.section;
         let current = self.sections[previous.index()].focus.current;
         let index = previous.index() as i32 + delta;
-        let count = SECTIONS.len() as i32;
+        let count = self.tabs.len() as i32;
         let next = if wrap { index.rem_euclid(count) } else { index.clamp(0, count - 1) };
-        self.select(SECTIONS[next as usize]);
+        self.select(self.tabs[next as usize]);
         if self.section != previous && current.is_some_and(is_qa_tab) {
             let focus = &mut self.sections[self.section.index()].focus;
             focus.current = Some(qa_tab_id(self.section));
@@ -162,6 +196,11 @@ impl QuickAccess {
                 Press::Scroll(delta) => self.pending.stick += f32::from(*delta),
                 Press::Lb => self.step_section(-1, true),
                 Press::Rb => self.step_section(1, true),
+                #[cfg(target_os = "linux")]
+                Press::B if self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
+                    self.pending = PendingInput::default();
+                    return;
+                }
                 Press::B | Press::QuickAccess => {
                     self.close(now);
                     return;
@@ -224,7 +263,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     section.focus.begin_drawer(ui, nav, active && input.press, |id| is_qa_tab(id) && id != available_tab, false);
     let mut header_ui = clipped_child(ui, panel, panel.intersect(screen));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-    let (header_close, tab_clicked) = draw_header(drawer.section, &mut section.focus, &mut header_ui, f, panel, tabs, active, pad_mode);
+    let (header_close, tab_clicked) = draw_header(drawer.tabs, drawer.section, &mut section.focus, &mut header_ui, f, panel, tabs, active, pad_mode);
     let active = active && !header_close && tab_clicked.is_none();
 
     let playing = f.app.state.playing;
@@ -285,11 +324,18 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref());
         rows.active &= !close;
     }
+    #[cfg(target_os = "linux")]
+    let mut decky_nav = None;
     close |= match drawer.section {
         Section::System => system_rows(&mut rows, bp, f, step),
         Section::Performance => performance_rows(&mut rows, bp, f, step),
         Section::Notifications => notification_rows(&mut rows, bp, f),
         Section::Friends => friend_rows(&mut rows, bp, f),
+        #[cfg(target_os = "linux")]
+        Section::Decky => {
+            decky_nav = drawer.decky.show(&mut rows, f);
+            false
+        }
     };
     let height = rows.y - top + 16.0 * s;
     section.focus.end(&[], Id::NULL);
@@ -307,6 +353,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     );
     // The focus painter uses the row's clip, including for the pinned banner.
     section.focus.paint_ring(ui, &theme, s, 12.0 * s, body_clip);
+    #[cfg(target_os = "linux")]
+    if let Some(nav) = decky_nav {
+        drawer.decky.navigate(nav, section);
+        ui.ctx().request_repaint();
+    }
     if !bp.active {
         return;
     }
@@ -324,7 +375,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
 }
 
 fn draw_header(
-    section: Section, focus: &mut Focus, ui: &mut Ui, f: &Frame<'_>, panel: Rect, tabs: Rect, active: bool, pad_mode: bool,
+    sections: &[Section], section: Section, focus: &mut Focus, ui: &mut Ui, f: &Frame<'_>, panel: Rect, tabs: Rect, active: bool, pad_mode: bool,
 ) -> (bool, Option<Section>) {
     let s = f.s;
     let p = ui.painter().with_clip_rect(panel);
@@ -365,9 +416,9 @@ fn draw_header(
     let right_badge = paint::glyph(&p, &f.t, tabs.right_center() - vec2(right_width, 0.0), right, false, badge_scale, 0.0);
     let gap = (8.0 * s).min(tabs.width() * 0.025);
     let start = left_badge.right() + gap;
-    let stride = (right_badge.left() - gap - start).max(0.0) / SECTIONS.len() as f32;
+    let stride = (right_badge.left() - gap - start).max(0.0) / sections.len() as f32;
     let mut clicked = None;
-    for tab in SECTIONS {
+    for &tab in sections {
         let rect = Rect::from_min_size(
             pos2(start + tab.index() as f32 * stride, tabs.top()),
             vec2((stride - gap * 0.5).max(0.0), tabs.height()),
@@ -928,12 +979,37 @@ mod tests {
     #[test]
     fn bumpers_cycle_in_both_directions_and_wrap() {
         let mut drawer = QuickAccess::new(0.0, Section::default());
+        drawer.tabs = &SECTIONS[..4];
         drawer.input(&[(Press::Lb, false)], 1.0);
         assert_eq!(drawer.section, Section::Friends);
         drawer.input(&[(Press::Rb, false)], 2.0);
         assert_eq!(drawer.section, Section::System);
         drawer.input(&[(Press::Rb, false)], 3.0);
         assert_eq!(drawer.section, Section::Performance);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decky_back_restores_the_selected_plugin_and_scroll_before_closing() {
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.tabs = SECTIONS;
+        drawer.input(&[(Press::Lb, false)], 1.0);
+        assert_eq!(drawer.section, Section::Decky);
+        let state = &mut drawer.sections[Section::Decky.index()];
+        let plugin = Id::unique(("bp-qa-decky", "Vela"));
+        state.focus.current = Some(plugin);
+        state.scroll.pos = 145.0;
+        drawer.decky.navigate(decky::Navigation::Open(8), state);
+        assert_eq!(state.focus.current, Some(qa_id("decky-back")));
+        assert_eq!(state.scroll.pos, 0.0);
+        drawer.input(&[(Press::B, false), (Press::A, false)], 2.0);
+        assert!(drawer.closing.is_none());
+        assert!(!drawer.pending.press);
+        let state = &drawer.sections[Section::Decky.index()];
+        assert_eq!(state.focus.current, Some(plugin));
+        assert_eq!(state.scroll.pos, 145.0);
+        drawer.input(&[(Press::B, false)], 3.0);
+        assert!(drawer.closing.is_some());
     }
 
     #[test]

@@ -493,8 +493,53 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
     lock
 }
 
+/// Keep the launch data in the session. The UI can only answer an existing request.
+struct PendingHandoff {
+    id: u64,
+    dir: std::path::PathBuf,
+    args: crate::LaunchArgs,
+    reason: String,
+    by_preference: bool,
+}
+
+#[derive(Default)]
+struct Handoffs(HashMap<AppId, PendingHandoff>);
+
+impl Handoffs {
+    fn request(&mut self, app_id: AppId, dir: &std::path::Path, args: &crate::LaunchArgs, reason: &str, by_preference: bool) -> Option<Event> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let std::collections::hash_map::Entry::Vacant(slot) = self.0.entry(app_id) else { return None };
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot.insert(PendingHandoff { id, dir: dir.to_owned(), args: args.clone(), reason: reason.into(), by_preference });
+        Some(Event::SteamHandoffRequested { app_id, request_id: id, reason: reason.into(), by_preference })
+    }
+
+    fn answer(&mut self, app_id: AppId, id: u64, allow: bool) -> Option<PendingHandoff> {
+        if self.0.get(&app_id)?.id != id { return None; }
+        self.0.remove(&app_id).filter(|_| allow)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steam_handoff_is_per_game_per_launch_and_single_use() {
+    let mut q = Handoffs::default();
+    let request = |q: &mut Handoffs| q.request(42, std::path::Path::new("/games"), &crate::LaunchArgs::default(), "Steam DRM", false);
+    let Some(Event::SteamHandoffRequested { request_id: first, .. }) = request(&mut q) else { panic!() };
+    assert!(request(&mut q).is_none());
+    assert!(q.answer(7, first, true).is_none());
+    assert!(q.answer(42, first, false).is_none());
+    assert!(q.answer(42, first, true).is_none());
+    let Some(Event::SteamHandoffRequested { request_id: second, .. }) = request(&mut q) else { panic!() };
+    assert_ne!(first, second);
+    assert!(q.answer(42, first, true).is_none());
+    assert_eq!(q.answer(42, second, true).unwrap().reason, "Steam DRM");
+    assert!(q.answer(42, second, true).is_none());
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
+    handoffs: Handoffs,
     conn: Connection,
     me: SteamId,
     account: String,
@@ -683,6 +728,7 @@ async fn online(
         pad_users: HashSet::new(),
         vpad_users: HashMap::new(),
         official: HashMap::new(),
+        handoffs: Handoffs::default(),
         drm_relaunch: Default::default(),
         country: String::new(),
         wallet_currency: None,
@@ -771,7 +817,9 @@ async fn online(
             } else {
             // Steam's download and shader settings as chosen in Aurora,
             // before anything of Steam's starts for this game.
-            if !st.shader_jobs.contains_key(&app_id) && !st.running.contains_key(&app_id) {
+            if !st.shader_jobs.contains_key(&app_id) && !st.running.contains_key(&app_id)
+                && !matches!(mode, Some(crate::LaunchMode::OfficialSteam { .. }))
+            {
                 launch::apply_steam_prefs();
             }
             // First launch: the game's install script (registry keys,
@@ -839,13 +887,13 @@ async fn online(
                         });
                     }
                     None => {
-                        let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx);
+                        let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None);
                     }
                 }
             }
             #[cfg(windows)]
             {
-                let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx);
+                let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None);
             }
             }
             }
@@ -1084,6 +1132,18 @@ async fn online(
                         } else { Err("Steam is offline".into()) };
                         sink(Event::ControllerLayoutDownloaded { key, result });
                     });
+                }
+                Some(Command::ResolveSteamHandoff { app_id, request_id, allow }) => {
+                    let Some(request) = st.handoffs.answer(app_id, request_id, allow) else { continue };
+                    if st.verifying.contains_key(&app_id)
+                        || st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
+                        || st.shader_jobs.contains_key(&app_id)
+                        || storage_busy(storage, app_id)
+                    {
+                        sink(Event::StoreError("This game is being updated, verified, or moved. You can play when that finishes.".into()));
+                        continue;
+                    }
+                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference)));
                 }
                 Some(Command::LaunchWithoutCloud { app_id, install_dir, args }) => {
                     if !st.running.contains_key(&app_id) {
@@ -1873,7 +1933,7 @@ async fn online(
             Some((app_id, dir, args)) = launch_rx.recv() => launch_now!(app_id, dir, args),
             Some((app_id, dir, args)) = sh_rx.recv() => {
                 st.shader_jobs.remove(&app_id);
-                let _ = st.launch(app_id, &dir, &args, sink, &exit_tx);
+                let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None);
             }
             Some((app_id, dir, args)) = ws_rx.recv() => launch_cloud!(app_id, dir, args),
             Some((app_id, report)) = vf_rx.recv() => {
@@ -3253,6 +3313,7 @@ impl Online {
         args: &crate::LaunchArgs,
         sink: &Sink,
         exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>,
+        accepted_route: Option<(&str, bool)>,
     ) -> Result<(), Error> {
         if let Err(e) = launch::safe_connect_args(&args.connect) {
             sink(Event::Error(e));
@@ -3267,6 +3328,23 @@ impl Online {
             return Ok(());
         }
         let mode = self.game_launch_mode(app, dir, args.controller);
+        // The route may have changed during preparation or while the dialog was
+        // open. Never launch a different route based on a stale confirmation.
+        if let crate::LaunchMode::OfficialSteam { anti_cheat } = &mode {
+            let preference = launch::prefer_official();
+            if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && accepted_route != Some((anti_cheat.as_str(), preference))
+            {
+                if let Some(event) = self.handoffs.request(app_id, dir, args, anti_cheat, preference) {
+                    sink(event);
+                }
+                return Ok(());
+            }
+            launch::apply_steam_prefs();
+        } else if accepted_route.is_some() {
+            sink(Event::Error("Launch method changed. Please press Play again.".into()));
+            return Ok(());
+        }
         // The available Steam route can change during shader compilation.
         if launch::needs_anti_cheat_warning(app, dir, &mode) {
             sink(Event::AntiCheatWarning { app_id, install_dir: dir.to_path_buf(), args: args.clone(), skip_cloud: true });

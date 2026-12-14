@@ -52,6 +52,7 @@ jobs:
           done
           cp LICENSE README.md "dist/$name/"
           cp assets/icon-256.png "dist/$name/icon.png"
+          cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -83,7 +84,7 @@ jobs:
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
-          cargo test --release --locked -p client --lib non_steam_
+          cargo test --release --locked -p client --lib -- non_steam_ steam_handoff_
           cargo test --release --locked -p aurora --bin aurora -- bigpicture:: legacy_shortcuts_match_by_options_and_preserve_existing_metadata
       - uses: actions/upload-artifact@v7
         with:

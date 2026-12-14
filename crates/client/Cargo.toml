@@ -35,6 +35,8 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 local.workspace = true
 
 [dev-dependencies]
+# Attachment tests encode GIFs even when testing client without the UI package.
+image = { workspace = true, features = ["gif"] }
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]

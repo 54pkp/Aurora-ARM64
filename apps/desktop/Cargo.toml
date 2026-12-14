@@ -49,6 +49,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 winresource = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 eframe = { workspace = true, features = ["wayland", "x11"] }
 # mallopt / malloc_trim (main.rs: memory given back to the system).
 libc = "0.2"

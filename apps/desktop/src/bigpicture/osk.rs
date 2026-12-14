@@ -31,6 +31,9 @@ struct HoldState {
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
     pub cyrillic: bool,
+    chinese_layout: bool,
+    pinyin_enabled: bool,
+    pinyin: super::pinyin::Pinyin,
     pub shift: bool,
     pub caps: bool,
     pub symbols: bool,
@@ -62,6 +65,9 @@ impl Default for OskState {
     fn default() -> Self {
         Self {
             cyrillic: false,
+            chinese_layout: false,
+            pinyin_enabled: false,
+            pinyin: Default::default(),
             shift: false,
             caps: false,
             symbols: false,
@@ -91,6 +97,26 @@ impl Default for OskState {
 }
 
 impl OskState {
+    pub(super) fn allow_pinyin(&mut self, allowed: bool) {
+        if allowed != self.chinese_layout {
+            self.chinese_layout = allowed;
+            self.pinyin_enabled = allowed;
+            self.cyrillic = false;
+            self.pinyin.clear();
+        }
+    }
+
+    fn switch_layout(&mut self) {
+        self.pinyin.clear();
+        (self.pinyin_enabled, self.cyrillic) = if self.pinyin_enabled {
+            (false, false)
+        } else if self.cyrillic {
+            (self.chinese_layout, false)
+        } else {
+            (false, true)
+        };
+    }
+
     pub fn rows(&self) -> [&'static str; 4] {
         if self.symbols {
             KEYS_SYM
@@ -111,6 +137,7 @@ impl OskState {
     pub fn sync_target(&mut self, target_id: Id, text: &str) {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
+            self.pinyin.clear();
             self.active_target = Some(target_id);
             self.caret = len;
             self.selected_all = false;
@@ -177,6 +204,7 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.pinyin.clear();
         self.focus.current = None;
         self.pad_clicks.clear();
         self.last_hovered_key = [None; 2];
@@ -774,6 +802,7 @@ pub fn project_trackpad_pos(grid_rect: Rect, pad_idx: usize, x: f32, y: f32) -> 
 #[derive(Clone, Copy)]
 enum KeyOp {
     Action(OverlayAction),
+    Candidate(usize),
     ToggleShift,
     ToggleCaps,
     ToggleLang,
@@ -841,11 +870,12 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
     let gap = (6.0 * s).clamp(4.0, 9.0);
     let pad_y = (12.0 * s).clamp(8.0, 16.0);
     let key_h = (height * 0.08).clamp((38.0 * s).max(32.0), (78.0 * s).max(46.0));
-    let master_h = if state.master_bar { (key_h * 0.72).clamp(28.0, 50.0) } else { 0.0 };
+    let extra_rows = usize::from(state.master_bar) + usize::from(state.pinyin_enabled);
+    let master_h = if extra_rows > 0 { (key_h * 0.72).clamp(28.0, 50.0) } else { 0.0 };
     let total_h = pad_y * 2.0
         + 5.0 * key_h
         + 4.0 * gap
-        + if state.master_bar { master_h + gap * 1.2 } else { 0.0 };
+        + extra_rows as f32 * (master_h + gap * 1.2);
     let fit = (height * 0.55 / total_h).min(1.0);
     (total_h * fit, key_h * fit, master_h * fit, gap * fit, pad_y * fit)
 }
@@ -864,6 +894,48 @@ fn key_legends<'a>(base: &'a str, shifted: &'a str, shift: bool, caps: bool) -> 
         (shifted, base)
     } else {
         (base, shifted)
+    }
+}
+
+fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAction>) {
+    if let Some(word) = state.pinyin.commit(index) {
+        out.extend(word.chars().map(OverlayAction::Char));
+    } else if index == 0 {
+        // An unmatched sequence can still be entered literally.
+        out.extend(state.pinyin.preedit().chars().map(OverlayAction::Char));
+        state.pinyin.clear();
+    }
+}
+
+/// Only committed text goes to the edit field, search service or chat.
+fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
+    use OverlayAction::*;
+    if !state.pinyin_enabled || state.ctrl || state.alt {
+        state.pinyin.clear();
+        out.push(action);
+        return;
+    }
+    let pending = !state.pinyin.is_empty();
+    match action {
+        Char(c) if c.is_ascii_lowercase() || (pending && c == '\'') => {
+            state.pinyin.push(c);
+        }
+        Backspace if pending => { state.pinyin.backspace(); }
+        CaretLeft | PageUp if pending => { state.pinyin.prev_page(); }
+        CaretRight | PageDown if pending => { state.pinyin.next_page(); }
+        Char(' ') | Submit if pending => commit_candidate(state, 0, out),
+        Char(c @ '1'..='5') if pending => commit_candidate(state, (c as u8 - b'1') as usize, out),
+        Escape | Hide if pending => state.pinyin.clear(),
+        Char(c) if pending => {
+            while !state.pinyin.is_empty() {
+                commit_candidate(state, 0, out);
+            }
+            out.push(Char(c));
+        }
+        _ => {
+            state.pinyin.clear();
+            out.push(action);
+        }
     }
 }
 
@@ -886,6 +958,11 @@ pub fn draw_overlay(
         state.caps = !state.caps;
     }
     if input.back {
+        if !state.pinyin.is_empty() {
+            state.pinyin.clear();
+            ui.ctx().request_repaint();
+            return Vec::new();
+        }
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
@@ -970,6 +1047,43 @@ fn draw_panel(
     let mut pointer_down_cap: Option<Id> = None;
     let mut y = keys_top;
 
+    // Reserve a stable row even before typing, so key locations don't jump.
+    if state.pinyin_enabled {
+        let cells = row_rects(grid_left, y, grid_w, master_h, gap, &[2.2, 0.76, 1.35, 1.35, 1.35, 1.35, 1.35, 0.76]);
+        let raw = state.pinyin.preedit();
+        let page = if raw.is_empty() {
+            "拼音  ·  v = ü".to_owned()
+        } else {
+            let tail = &raw[raw.char_indices().rev().nth(13).map_or(0, |(i, _)| i)..];
+            let count = state.pinyin.page_count();
+            if count == 0 { tail.to_owned() } else { format!("{tail}  {}/{}", state.pinyin.page(), count) }
+        };
+        p.with_clip_rect(cells[0]).text(cells[0].center(), Align2::CENTER_CENTER, page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), t.text);
+        if raw.is_empty() {
+            let guide = cells[1].union(cells[7]);
+            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, "Y 选首词    LB / RB 翻页    X 退格    B 取消拼音", w::font((17.0 * s).clamp(11.0, 22.0)), t.text_dim);
+        } else {
+            for i in 1..8 {
+                let (label, op, style) = match i {
+                    1 if state.pinyin.page() > 1 => ("LB ‹", KeyOp::Action(OverlayAction::PageUp), CapStyle::Utility),
+                    7 if state.pinyin.page() < state.pinyin.page_count() => ("› RB", KeyOp::Action(OverlayAction::PageDown), CapStyle::Utility),
+                    2..=6 => {
+                        let Some(&word) = state.pinyin.candidates().get(i - 2) else { continue };
+                        (word, KeyOp::Candidate(i - 2), if i == 2 { CapStyle::ActiveModifier } else { CapStyle::Char })
+                    }
+                    _ => continue,
+                };
+                let id = Id::unique(("bp-osk-pinyin", i));
+                let rect = cells[i];
+                let (hit, down) = paint_key_cap(state, &panel_ui, t, s, panel, id, rect, label, None, None, style, now);
+                if hit { op_triggered = Some((id, op)); }
+                if down { pointer_down_cap = Some(id); }
+                caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None });
+            }
+        }
+        y += master_h + gap * 1.2;
+    }
+
     // Optional Master-Keyboard utility / F1..F12 bar.
     if state.master_bar {
         paint_master_row(
@@ -991,6 +1105,8 @@ fn draw_panel(
     }
 
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
+    let pinyin_enabled = state.pinyin_enabled;
+    let chinese_layout = state.chinese_layout;
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
@@ -1134,10 +1250,10 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 1usize)),
         x4[1],
-        if cyrillic { "RU" } else { "EN" },
-        Some(if cyrillic { "EN" } else { "RU" }),
+        if pinyin_enabled { "拼音" } else if cyrillic { "RU" } else { "EN" },
+        Some(if cyrillic && chinese_layout { "中" } else if cyrillic || pinyin_enabled { "EN" } else { "RU" }),
         None,
-        if cyrillic { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+        if cyrillic || pinyin_enabled { CapStyle::ActiveModifier } else { CapStyle::Modifier },
         KeyOp::ToggleLang,
         None,
         None,
@@ -1405,15 +1521,20 @@ fn draw_panel(
     state.focus.end(&[home_id], home_id);
     state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
 
-    let mut actions: Vec<_> = shortcut.into_iter().collect();
+    let mut actions = Vec::new();
+    if let Some(action) = shortcut {
+        compose(state, action, &mut actions);
+        ui.ctx().request_repaint();
+    }
     for (id, op) in operations {
         ui.ctx().request_repaint();
         state.key_pop = Some((id, now));
         match op {
-            KeyOp::Action(action) => actions.push(action),
+            KeyOp::Action(action) => compose(state, action, &mut actions),
+            KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
             KeyOp::ToggleShift => state.shift = !state.shift,
             KeyOp::ToggleCaps => state.caps = !state.caps,
-            KeyOp::ToggleLang => state.cyrillic = !state.cyrillic,
+            KeyOp::ToggleLang => state.switch_layout(),
             KeyOp::ToggleMasterBar => {
                 state.master_bar = !state.master_bar;
                 state.reveal_pending = true;
@@ -1614,6 +1735,64 @@ fn paint_key_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handheld_pinyin_commits_without_sending_and_never_composes_guard_codes() {
+        use OverlayAction::*;
+        let mut state = OskState::default();
+        state.allow_pinyin(true);
+        let mut actions = Vec::new();
+        for ch in "nihao".chars() {
+            compose(&mut state, Char(ch), &mut actions);
+        }
+        assert!(actions.is_empty());
+        assert!(state.pinyin.candidates().contains(&"你好"));
+        let slot = state.pinyin.candidates().iter().position(|&s| s == "你好").unwrap();
+        commit_candidate(&mut state, slot, &mut actions);
+        assert_eq!(actions, [Char('你'), Char('好')]);
+        actions.clear();
+        compose(&mut state, Char('n'), &mut actions);
+        compose(&mut state, Char('i'), &mut actions);
+        compose(&mut state, Backspace, &mut actions);
+        assert_eq!(state.pinyin.preedit(), "n");
+        compose(&mut state, Escape, &mut actions);
+        assert!(state.pinyin.is_empty() && actions.is_empty());
+        compose(&mut state, Char('m'), &mut actions);
+        state.sync_target(Id::unique("another-field"), "");
+        assert!(state.pinyin.is_empty());
+        compose(&mut state, Char('n'), &mut actions);
+        state.allow_pinyin(false);
+        compose(&mut state, Char('a'), &mut actions);
+        compose(&mut state, Char('1'), &mut actions);
+        assert!(state.pinyin.is_empty());
+        assert_eq!(actions, [Char('a'), Char('1')]);
+    }
+
+    #[test]
+    fn pinyin_pages_do_not_move_the_caret_or_submit_search() {
+        use OverlayAction::*;
+        let mut state = OskState::default();
+        state.allow_pinyin(true);
+        let mut actions = Vec::new();
+        for ch in "shi".chars() {
+            compose(&mut state, Char(ch), &mut actions);
+        }
+        assert!(state.pinyin.page_count() > 1);
+        compose(&mut state, CaretRight, &mut actions);
+        assert_eq!(state.pinyin.page(), 2);
+        compose(&mut state, CaretLeft, &mut actions);
+        assert_eq!(state.pinyin.page(), 1);
+        assert!(actions.is_empty());
+        compose(&mut state, Submit, &mut actions);
+        assert!(!actions.is_empty() && !actions.contains(&Submit));
+        assert!(state.pinyin.is_empty());
+        state.switch_layout();
+        assert!(!state.pinyin_enabled && !state.cyrillic);
+        state.switch_layout();
+        assert!(state.cyrillic);
+        state.switch_layout();
+        assert!(state.pinyin_enabled && !state.cyrillic);
+    }
 
     #[test]
     fn osk_layers_have_four_non_empty_rows() {

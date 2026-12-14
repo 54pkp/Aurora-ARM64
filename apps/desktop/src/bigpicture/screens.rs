@@ -70,6 +70,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
 /// What X does on this page, for the hints.
 pub fn x_hint(bp: &BigPicture) -> Option<String> {
     match bp.page() {
+        Page::Tab(Tab::Library) if bp.shortcut_picker.is_some() => Some(t!("Filter").into()),
         Page::Tab(Tab::Library) => Some(t!("Change filter").into()),
         Page::Game(_) => Some(t!("Favorite").into()),
         Page::Install(_) => Some(t!("Desktop shortcut").into()),
@@ -81,6 +82,8 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
 /// What Y does on this page, for the hints.
 pub fn y_hint(bp: &BigPicture) -> Option<String> {
     match bp.page() {
+        Page::Tab(Tab::Library) if bp.shortcut_picker.is_some() => Some(t!("Import").into()),
+        Page::Tab(Tab::Library) if bp.library_filter == Some(super::LibraryFilter::NonSteam) => Some(t!("Import from Steam").into()),
         Page::Tab(Tab::Library) => Some(t!("Sort").into()),
         Page::Game(_) => Some(t!("Manage").into()),
         Page::ProfileGames(_) => Some(t!("Sort").into()),
@@ -662,8 +665,63 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
     });
 }
 
+pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y: f32) -> f32 {
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let right = f.view.right() - f.pad;
+    // Inline local library filter box (typing uses the bottom overlay OSK).
+    if bp.library_search_open || !bp.library_query.is_empty() {
+        let field_w = (right - left).min(960.0 * s);
+        let field = Rect::from_min_size(pos2(left, y), vec2(field_w, 72.0 * s));
+        if bp.library_search_open {
+            bp.osk.field_rect = Some(field);
+        }
+        let hit = bp.focus.item(ui, Id::unique("bp-lib-filter-box"), field, ui.clip_rect(), Place::Page);
+        let p = ui.painter().clone();
+        p.rect_filled(field, paint::radius(36.0 * s), Color32::from_black_alpha(125));
+        p.rect_stroke(field, paint::radius(36.0 * s), egui::Stroke::new(2.0 * s, f.t.accent.gamma_multiply(if bp.library_search_open { 0.85 } else { 0.45 })), egui::StrokeKind::Inside);
+        p.text(pos2(field.left() + 30.0 * s, field.center().y), Align2::LEFT_CENTER, icons::SEARCH, w::font(26.0 * s), f.t.text_dim);
+        let inner = Rect::from_min_max(pos2(field.left() + 72.0 * s, field.top() + 10.0 * s), pos2(field.right() - 28.0 * s, field.bottom() - 10.0 * s));
+        super::osk::paint_single_line_field(
+            &p,
+            inner,
+            &bp.library_query,
+            t!("Filter your library…"),
+            w::font_semibold(26.0 * s),
+            &f.t,
+            f.now,
+            bp.library_search_open,
+            if bp.library_search_open { bp.osk.caret } else { bp.library_query.chars().count() },
+            bp.library_search_open && bp.osk.selected_all,
+        );
+        if hit.focused {
+            bp.focus.ring_around(field, 36.0 * s);
+        }
+        if hit.activated || (hit.focused && f.x) {
+            bp.library_search_open = true;
+            bp.osk.reset_focus();
+        }
+        y += 88.0 * s;
+    }
+
+    // LT / RT fast-jump through large libraries.
+    if !bp.library_search_open {
+        let jump = f.view.height() * 0.85;
+        if f.lt {
+            bp.scroller("page").target -= jump;
+        }
+        if f.rt {
+            bp.scroller("page").target += jump;
+        }
+    }
+    y
+}
+
 fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use super::LibraryFilter;
+    if bp.shortcut_picker.is_some() {
+        return super::shortcuts::picker(bp, ui, f, top);
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
@@ -714,6 +772,8 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         chips.push((LibraryFilter::RunsHere, Some(os_icon), t!("Runs here ({n})", n = n_runs)));
     }
     chips.push((LibraryFilter::All, None, t!("All ({n})", n = total_games)));
+    let non_steam = with_library(f.app, f.actions, |lib, _| lib.shortcut_count()).unwrap_or_default();
+    chips.push((LibraryFilter::NonSteam, Some(icons::CONTROLLER), t!("Non-Steam ({n})", n = non_steam)));
     for (cname, count) in &collection_chips {
         chips.push((LibraryFilter::Collection(cname.clone()), Some(icons::TAG), format!("{cname} ({count})")));
     }
@@ -732,7 +792,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             let next = chips[(idx + 1) % chips.len()].0.clone();
             bp.library_filter = Some(next);
         }
-        if f.y {
+        if f.y && current != LibraryFilter::NonSteam {
             bp.library_sort = bp.library_sort.next();
         }
     }
@@ -759,14 +819,22 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             LibraryFilter::Favorites => Id::unique("bp-lib-filter-favorites"),
             LibraryFilter::RunsHere => Id::unique("bp-lib-filter-runs"),
             LibraryFilter::All => Id::unique("bp-lib-filter-all"),
+            LibraryFilter::NonSteam => Id::unique("bp-lib-filter-shortcuts"),
             LibraryFilter::Collection(name) => Id::unique(("bp-lib-filter-col", name)),
         };
         if place_chip(bp, ui, f, chip_id, *icon, label, if on { Kind::Primary } else { Kind::Secondary }, &mut x, &mut y) {
             bp.library_filter = Some(value.clone());
         }
     }
-    let sort_label = format!("{}", bp.library_sort.label());
-    if place_chip(bp, ui, f, Id::unique("bp-lib-sort"), Some(icons::SORT), &sort_label, Kind::Secondary, &mut x, &mut y) {
+    let sort_label = bp.library_sort.label();
+    if current == LibraryFilter::NonSteam {
+        let hit = place_chip(bp, ui, f, super::shortcuts::import_id(), Some(icons::DOWNLOAD), t!("Import from Steam"), Kind::Primary, &mut x, &mut y);
+        if hit || (f.y && !bp.library_search_open) {
+            super::shortcuts::open_picker(bp, f);
+            ui.ctx().request_repaint();
+            return y - top + 100.0 * s;
+        }
+    } else if place_chip(bp, ui, f, Id::unique("bp-lib-sort"), Some(icons::SORT), sort_label, Kind::Secondary, &mut x, &mut y) {
         bp.library_sort = bp.library_sort.next();
     }
     let search_label = if bp.library_query.trim().is_empty() {
@@ -792,54 +860,13 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
     }
     y += 72.0 * s + 24.0 * s;
 
-    // Inline local library filter box (typing uses the bottom overlay OSK).
-    if bp.library_search_open || !bp.library_query.is_empty() {
-        let field_w = (right - left).min(960.0 * s);
-        let field = Rect::from_min_size(pos2(left, y), vec2(field_w, 72.0 * s));
-        if bp.library_search_open {
-            bp.osk.field_rect = Some(field);
-        }
-        let hit = bp.focus.item(ui, Id::unique("bp-lib-filter-box"), field, ui.clip_rect(), Place::Page);
-        let p = ui.painter().clone();
-        p.rect_filled(field, paint::radius(36.0 * s), Color32::from_black_alpha(125));
-        p.rect_stroke(field, paint::radius(36.0 * s), egui::Stroke::new(2.0 * s, f.t.accent.gamma_multiply(if bp.library_search_open { 0.85 } else { 0.45 })), egui::StrokeKind::Inside);
-        p.text(pos2(field.left() + 30.0 * s, field.center().y), Align2::LEFT_CENTER, icons::SEARCH, w::font(26.0 * s), f.t.text_dim);
-        let inner = Rect::from_min_max(pos2(field.left() + 72.0 * s, field.top() + 10.0 * s), pos2(field.right() - 28.0 * s, field.bottom() - 10.0 * s));
-        super::osk::paint_single_line_field(
-            &p,
-            inner,
-            &bp.library_query,
-            t!("Filter your library…"),
-            w::font_semibold(26.0 * s),
-            &f.t,
-            f.now,
-            bp.library_search_open,
-            if bp.library_search_open { bp.osk.caret } else { bp.library_query.chars().count() },
-            bp.library_search_open && bp.osk.selected_all,
-        );
-        if hit.focused {
-            bp.focus.ring_around(field, 36.0 * s);
-        }
-        if hit.activated || (hit.focused && f.x) {
-            bp.library_search_open = true;
-            bp.osk.reset_focus();
-        }
-        y += 88.0 * s;
-    }
-
-    // LT / RT fast-jump through large libraries.
-    if !bp.library_search_open {
-        let jump = f.view.height() * 0.85;
-        if f.lt {
-            bp.scroller("page").target -= jump;
-        }
-        if f.rt {
-            bp.scroller("page").target += jump;
-        }
-    }
+    y = library_search_box(bp, ui, f, y);
 
     let q_lower = bp.library_query.trim().to_lowercase();
     let active_filter = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
+    if active_filter == LibraryFilter::NonSteam {
+        return super::shortcuts::games(bp, ui, f, top, y, &q_lower);
+    }
     let filtered: Vec<(AppId, String, bool, bool, bool, u64, u64)> = {
         let cache = bp.library_cache.as_ref().unwrap();
         let col_set = match &active_filter {
@@ -854,6 +881,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
                 LibraryFilter::Favorites => g.favorite,
                 LibraryFilter::RunsHere => g.runs,
                 LibraryFilter::All => true,
+                LibraryFilter::NonSteam => false,
                 LibraryFilter::Collection(_) => col_set.is_some_and(|s| s.contains(&g.id)),
             })
             .filter(|g| q_lower.is_empty() || g.name.to_lowercase().contains(&q_lower))

@@ -212,6 +212,13 @@ pub struct Toast {
     pub until: f64,
 }
 
+struct SteamHandoffNotice {
+    app_id: model::AppId,
+    request_id: u64,
+    reason: String,
+    by_preference: bool,
+}
+
 struct AntiCheatNotice {
     app_id: model::AppId,
     install_dir: PathBuf,
@@ -273,6 +280,7 @@ pub struct SteamApp {
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
+    steam_handoffs: VecDeque<SteamHandoffNotice>,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -485,6 +493,7 @@ impl SteamApp {
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
+            steam_handoffs: VecDeque::new(),
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -599,6 +608,7 @@ impl SteamApp {
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
+                    self.steam_handoffs.clear();
                     if !self.bigpicture.system.is_steam_deck() {
                         self.bigpicture.leave(ctx);
                     }
@@ -632,6 +642,11 @@ impl SteamApp {
                         self.friends_window.chat = None;
                         self.friends_window.group_ui.chat_id = None;
                     }
+                }
+                Event::SteamHandoffRequested { app_id, request_id, reason, by_preference } => {
+                    self.steam_handoffs.push_back(SteamHandoffNotice {
+                        app_id: *app_id, request_id: *request_id, reason: reason.clone(), by_preference: *by_preference,
+                    });
                 }
                 Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud } => {
                     if !self.prefs.anti_cheat_acknowledged.contains(app_id)
@@ -1002,6 +1017,47 @@ impl SteamApp {
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
     }
 
+    fn steam_handoff_notice(&mut self, ctx: &egui::Context) {
+        use i18n::t;
+        use ui::widgets as w;
+        let Some(notice) = self.steam_handoffs.front() else { return };
+        let SteamHandoffNotice { app_id, request_id, .. } = *notice;
+        let title = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
+            .unwrap_or_else(|| t!("App {id}", id = app_id));
+        let message = if notice.by_preference {
+            t!("Your launch preference selects the official Steam client for {game}.", game = title)
+        } else if notice.reason == client::STEAM_DRM {
+            t!("{game} requires Steam DRM and the windowless Steam host is unavailable.", game = title)
+        } else if notice.reason == "Steam for Linux" {
+            t!("Aurora could not find a compatible Linux or Proton launch method for {game}.", game = title)
+        } else {
+            t!("{game} uses {system}. Its current launch method requires the official Steam client.", game = title, system = notice.reason)
+        };
+        let theme = &self.prefs.theme;
+        let mut allow = false;
+        let mut cancel = false;
+        let modal = w::modal(ctx, egui::Id::new(("confirm-steam-handoff", request_id))).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(w::text_bold(t!("Open the official Steam client?"), 20.0, theme.text));
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(w::text(message, 16.0, theme.text_dim)).wrap());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let back = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                w::autofocus(&back, true);
+                cancel = back.clicked();
+                allow = w::button(ui, theme, None, t!("Open Steam this time"), w::Kind::Primary, w::Size::Md).clicked();
+            });
+        });
+        if !allow && !cancel && !modal.should_close() { return; }
+        self.steam_handoffs.pop_front();
+        let allow = allow && !cancel;
+        if !allow && self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
+            self.launch_popup = None;
+        }
+        self.client.send(Command::ResolveSteamHandoff { app_id, request_id, allow });
+    }
+
     fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
         use i18n::t;
         use ui::{icons, widgets as w};
@@ -1340,7 +1396,8 @@ impl eframe::App for SteamApp {
             return;
         }
         self.handle_links(ctx, frame, &mut actions);
-        if !self.anti_cheat_notices.is_empty() && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
+        if (!self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty())
+            && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
             self.show_window(ctx, frame, None);
         }
         if frame.is_window_attached() || self.tray.available() {
@@ -1521,7 +1578,7 @@ impl eframe::App for SteamApp {
         let launch_dialog = signed_in_now && self.registry.with_ext::<crate::builtin::library::Library, _>(
             "library", env, |lib, _| lib.launch_dialog_pending(),
         ).unwrap_or(false);
-        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty();
+        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty();
         self.bigpicture.launch_dialog = launch_dialog;
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
@@ -1782,7 +1839,11 @@ impl eframe::App for SteamApp {
         };
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
-            self.anti_cheat_notice(&ctx);
+            if self.anti_cheat_notices.is_empty() {
+                self.steam_handoff_notice(&ctx);
+            } else {
+                self.anti_cheat_notice(&ctx);
+            }
         }
         let env = Env {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,

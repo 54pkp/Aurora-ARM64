@@ -153,11 +153,21 @@ struct CustomGame {
 }
 
 impl CustomGame {
+    fn key(&self) -> egui::Id {
+        egui::Id::unique(("aurora-shortcut", &self.exe, &self.args, &self.start_dir, self.steam_app_id))
+    }
+
     fn matches_shortcut(&self, s: &local::shortcuts::Shortcut) -> bool {
         self.exe.trim().trim_matches('"') == s.exe
             && self.args.trim() == s.launch_options
             && self.steam_app_id.is_none_or(|id| id == s.app_id)
             && (self.start_dir.is_empty() || self.start_dir == s.start_dir)
+    }
+
+    fn already_imported(&self, s: &local::shortcuts::Shortcut) -> bool {
+        // A renamed or edited shortcut with the same Steam ID is still the
+        // user's existing entry. Never overwrite it or create a second copy.
+        (s.app_id != 0 && self.steam_app_id == Some(s.app_id)) || self.matches_shortcut(s)
     }
 
     fn fill_shortcut_metadata(&mut self, shortcuts: &[local::shortcuts::Shortcut]) {
@@ -173,6 +183,34 @@ impl CustomGame {
         if self.start_dir.is_empty() {
             self.start_dir.clone_from(&s.start_dir);
         }
+    }
+}
+
+/// A process Aurora actually launched. A shortcut ID is not a store app ID.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunningShortcut {
+    pub(crate) launch_id: u64,
+    pub(crate) pid: u32,
+    pub(crate) app_id: Option<u32>,
+}
+
+pub(crate) struct ShortcutRow {
+    pub(crate) key: egui::Id,
+    pub(crate) name: String,
+    pub(crate) running: bool,
+}
+
+fn wait_for_shortcut(mut child: std::process::Child) {
+    #[cfg(target_os = "linux")]
+    let pgid = child.id() as i32;
+    if child.wait().is_err() {
+        return;
+    }
+    // The launcher can exit before the game. Linux launches this command in
+    // its own process group. Signal 0 checks membership without sending input.
+    #[cfg(target_os = "linux")]
+    while pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -314,11 +352,12 @@ pub struct Library {
     soundtracks_only: bool,
     news_view: bool,
     custom: Vec<CustomGame>,
+    running_shortcuts: Arc<Mutex<HashMap<egui::Id, RunningShortcut>>>,
     /// Index into `custom` when a non-Steam game is open.
     custom_selected: Option<usize>,
     adding: Option<CustomGame>,
     /// Steam's non-Steam games being picked for import (shortcut, ticked).
-    importing: Option<Vec<(local::shortcuts::Shortcut, bool)>>,
+    importing: Option<(SteamId, Vec<(local::shortcuts::Shortcut, bool)>)>,
     selected: Option<AppId>,
     search: String,
     filter: Filter,
@@ -388,7 +427,7 @@ pub struct Library {
     /// Sidebar grouped by recent activity instead of the theme's grouping.
     recent_order: bool,
     /// Checked `shortcuts.vdf` for missing IDs and start directories of legacy entries.
-    shortcuts_backfilled: bool,
+    shortcuts_backfilled: Option<SteamId>,
 }
 
 impl Extension for Library {
@@ -687,14 +726,12 @@ impl Extension for Library {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Import"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        let picks: Vec<_> = self.steam_shortcuts(ctx).into_iter().filter(|(s, new)| *new && !s.hidden).map(|(s, _)| s).collect();
-                        let n = picks.len();
-                        self.import_shortcuts(picks);
-                        ctx.toast(if n == 0 { t!("No new non-Steam games in Steam").to_string() } else { t!("Imported {n} non-Steam games from Steam", n = n).to_string() });
+                        self.begin_shortcut_import(ctx);
                     }
                 });
             });
         });
+        self.import_dialog(ui, &t, ctx);
         if !cfg!(windows) {
             let before = self.through_steam;
             super::settings::switch(ui, &t, t!("Start games through the official Steam client"), t!("Aurora uses the windowless Steam host by default. Turn this on for games that need the official Steam client."), &mut self.through_steam);
@@ -738,6 +775,8 @@ impl Extension for Library {
         self.favorites = saved.favorites;
         self.hidden = saved.hidden;
         self.custom = saved.custom;
+        self.shortcuts_backfilled = None;
+        self.importing = None;
         self.collections = saved.collections;
         self.hide_collections = saved.hide_collections;
         self.collapsed_groups = saved.collapsed_groups;
@@ -2011,8 +2050,7 @@ impl Library {
         if add {
             let mut g = self.adding.take().unwrap();
             if g.steam_app_id.is_none() && !ctx.local.steam_root.as_os_str().is_empty() {
-                let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
-                g.fill_shortcut_metadata(&local::shortcuts::load(&ctx.local.steam_root, account));
+                g.fill_shortcut_metadata(&Self::account_shortcuts(ctx));
             }
             ctx.toast(t!("{name} was added to your library", name = g.name));
             self.custom.push(g);
@@ -2022,29 +2060,44 @@ impl Library {
             self.adding = None;
         } else if import {
             self.adding = None;
-            self.importing = Some(self.steam_shortcuts(ctx).into_iter().map(|(s, new)| {
-                let tick = new && !s.hidden;
-                ((s, new), tick)
-            }).map(|((s, _), tick)| (s, tick)).collect());
+            self.begin_shortcut_import(ctx);
         }
     }
 
     /// Steam's non-Steam games for this account, each with whether it's
     /// new here (not in Aurora's list yet).
-    fn steam_shortcuts(&self, ctx: &Ctx) -> Vec<(local::shortcuts::Shortcut, bool)> {
+    fn begin_shortcut_import(&mut self, ctx: &mut Ctx) {
+        if ctx.state.steam_id == 0 {
+            ctx.toast(t!("Sign in to import your Steam shortcuts."));
+            return;
+        }
+        self.importing = Some((ctx.state.steam_id, Self::account_shortcuts(ctx).into_iter().map(|s| (s, false)).collect()));
+    }
+
+    fn account_shortcuts(ctx: &Ctx) -> Vec<local::shortcuts::Shortcut> {
         let root = &ctx.local.steam_root;
-        if root.as_os_str().is_empty() {
+        let id = ctx.state.steam_id as u32;
+        // The generic local reader falls back to other accounts if this file is absent.
+        if id == 0 || root.as_os_str().is_empty() {
             return Vec::new();
         }
-        let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
-        local::shortcuts::load(root, account).into_iter().map(|s| {
-            let new = !self.custom.iter().any(|c| c.matches_shortcut(&s));
+        let file = root.join("userdata").join(id.to_string()).join("config/shortcuts.vdf");
+        std::fs::read(file).map(|bytes| local::shortcuts::parse(&bytes)).unwrap_or_default()
+    }
+
+    pub(crate) fn steam_shortcuts(&self, ctx: &Ctx) -> Vec<(local::shortcuts::Shortcut, bool)> {
+        Self::account_shortcuts(ctx).into_iter().map(|s| {
+            let new = !self.custom.iter().any(|c| c.already_imported(&s));
             (s, new)
         }).collect()
     }
 
-    fn import_shortcuts(&mut self, picks: Vec<local::shortcuts::Shortcut>) {
+    pub(crate) fn import_shortcuts(&mut self, picks: Vec<local::shortcuts::Shortcut>) -> usize {
+        let before = self.custom.len();
         for s in picks {
+            if self.custom.iter().any(|c| c.already_imported(&s)) {
+                continue;
+            }
             self.custom.push(CustomGame {
                 name: s.display_name(),
                 exe: s.exe,
@@ -2053,11 +2106,17 @@ impl Library {
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
             });
         }
+        self.custom.len() - before
     }
 
     /// Pick which of Steam's non-Steam games to bring in.
     fn import_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let Some(list) = &mut self.importing else { return };
+        let Some((owner, list)) = &mut self.importing else { return };
+        if *owner != ctx.state.steam_id {
+            self.importing = None;
+            return;
+        }
+        let available = |s: &local::shortcuts::Shortcut| !self.custom.iter().any(|c| c.already_imported(s));
         let mut close = false;
         let mut go = false;
         ui::widgets::modal(ui.ctx(), egui::Id::unique("import-shortcuts")).show(ui.ctx(), |ui| {
@@ -2067,10 +2126,17 @@ impl Library {
             ui.add_space(8.0);
             if list.is_empty() {
                 ui.label(w::text(t!("Steam has no non-Steam games for this account."), 13.0, t.text_faint));
+            } else if list.iter().any(|(s, _)| available(s)) {
+                let mut all = list.iter().all(|(s, on)| *on || !available(s));
+                if w::check(ui, t, &mut all, t!("Select all")).changed() {
+                    for (s, tick) in list.iter_mut() {
+                        *tick = all && available(s);
+                    }
+                }
             }
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for (s, tick) in list.iter_mut() {
-                    let new = !self.custom.iter().any(|c| c.exe.trim().trim_matches('"') == s.exe && c.args.trim() == s.launch_options);
+                    let new = available(s);
                     ui.add_enabled_ui(new, |ui| {
                         ui.horizontal(|ui| {
                             let mut on = *tick && new;
@@ -2099,9 +2165,8 @@ impl Library {
             });
         });
         if go {
-            let picks: Vec<_> = self.importing.take().unwrap_or_default().into_iter().filter(|(_, tick)| *tick).map(|(s, _)| s).collect();
-            let n = picks.len();
-            self.import_shortcuts(picks);
+            let (_, picks) = self.importing.take().unwrap_or_default();
+            let n = self.import_shortcuts(picks.into_iter().filter(|(_, tick)| *tick).map(|(s, _)| s).collect());
             ctx.toast(t!("Imported {n} non-Steam games from Steam", n = n));
         } else if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.importing = None;
@@ -2406,15 +2471,64 @@ impl Library {
         }
     }
 
-    fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        if !self.shortcuts_backfilled && !ctx.local.steam_root.as_os_str().is_empty() && self.custom.iter().any(|g| g.steam_app_id.is_none() || g.start_dir.is_empty()) {
-            let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
-            let shortcuts = local::shortcuts::load(&ctx.local.steam_root, account);
+    fn backfill_shortcuts(&mut self, ctx: &Ctx) {
+        if self.shortcuts_backfilled != Some(ctx.state.steam_id) && !ctx.local.steam_root.as_os_str().is_empty() && self.custom.iter().any(|g| g.steam_app_id.is_none() || g.start_dir.is_empty()) {
+            let shortcuts = Self::account_shortcuts(ctx);
             for c in &mut self.custom {
                 c.fill_shortcut_metadata(&shortcuts);
             }
-            self.shortcuts_backfilled = true;
+            self.shortcuts_backfilled = Some(ctx.state.steam_id);
         }
+    }
+
+    pub(crate) fn shortcut_count(&self) -> usize {
+        self.custom.len()
+    }
+
+    pub(crate) fn shortcut_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
+        self.backfill_shortcuts(ctx);
+        let running = self.running_shortcuts.lock().unwrap();
+        self.custom.iter().map(|g| {
+            let key = g.key();
+            ShortcutRow { key, name: g.name.clone(), running: running.contains_key(&key) }
+        }).collect()
+    }
+
+    pub(crate) fn running_shortcuts(&self) -> Vec<RunningShortcut> {
+        let mut launches: Vec<_> = self.running_shortcuts.lock().unwrap().values().copied().collect();
+        launches.sort_by_key(|launch| launch.launch_id);
+        launches
+    }
+
+    pub(crate) fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context) -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let game = self.custom.iter().find(|g| g.key() == key).ok_or_else(|| t!("No matching games").to_string())?;
+        if self.running_shortcuts.lock().unwrap().contains_key(&key) {
+            return Err(t!("Running").to_string());
+        }
+        let Some(child) = client::spawn_non_steam(&game.exe, &game.args, game.steam_app_id, &game.start_dir)? else {
+            return Ok(()); // Windows shell launches can have no process handle.
+        };
+        let launch = RunningShortcut {
+            launch_id: SERIAL.fetch_add(1, Ordering::Relaxed),
+            pid: child.id(),
+            app_id: game.steam_app_id.filter(|&id| id != 0),
+        };
+        let running = self.running_shortcuts.clone();
+        running.lock().unwrap().insert(key, launch);
+        let ctx = ctx.clone();
+        ctx.request_repaint();
+        std::thread::spawn(move || {
+            wait_for_shortcut(child);
+            running.lock().unwrap().remove(&key);
+            ctx.request_repaint();
+        });
+        Ok(())
+    }
+
+    fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        self.backfill_shortcuts(ctx);
         let Some(g) = self.custom.get(i).cloned() else {
             self.custom_selected = None;
             return;
@@ -2427,16 +2541,12 @@ impl Library {
             ui.label(w::text(&g.exe, 13.0, t.text_faint).monospace());
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg).clicked() {
-                    // Windows programs run with Proton on Linux; shortcuts and
-                    // admin-only programs go through the shell on Windows.
-                    match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id, &g.start_dir) {
-                        Ok(Some(mut child)) => {
-                            std::thread::spawn(move || child.wait());
-                        }
-                        Ok(None) => {}
-                        Err(e) => ctx.toast(e),
-                    }
+                let running = self.running_shortcuts.lock().unwrap().contains_key(&g.key());
+                let label = if running { t!("Running") } else { t!("Play") };
+                if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
+                    && !running && let Err(e) = self.launch_shortcut(g.key(), ui.ctx())
+                {
+                    ctx.toast(e);
                 }
                 if let Some(dir) = std::path::Path::new(g.exe.trim().trim_matches('"')).parent() {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Browse local files"), w::Kind::Secondary, w::Size::Lg).clicked() {
@@ -2449,7 +2559,7 @@ impl Library {
                         local::open_folder(&pfx);
                     }
                 }
-                if w::button(ui, t, Some(icons::TRASH), t!("Remove from library"), w::Kind::Danger, w::Size::Lg).clicked() {
+                if ui.add_enabled_ui(!running, |ui| w::button(ui, t, Some(icons::TRASH), t!("Remove from library"), w::Kind::Danger, w::Size::Lg)).inner.clicked() {
                     remove = true;
                 }
             });
@@ -5361,6 +5471,48 @@ impl crate::theme_renderer::LibraryHost for Library {
 #[cfg(test)]
 mod themed_library_tests {
     use super::*;
+
+    #[test]
+    fn importing_shortcuts_keeps_existing_entries_and_distinct_profiles() {
+        let mut library = Library::default();
+        let first = local::shortcuts::Shortcut {
+            name: "First".into(), exe: "/games/shared".into(), start_dir: "/games/a".into(),
+            launch_options: "--start".into(), app_id: 0x9000_1000, ..Default::default()
+        };
+        let second = local::shortcuts::Shortcut {
+            name: "Second".into(), start_dir: "/games/b".into(), app_id: 0x9000_1001, ..first.clone()
+        };
+        assert_eq!(library.import_shortcuts(vec![first.clone()]), 1);
+        assert_eq!(library.import_shortcuts(vec![first, second.clone(), second]), 1);
+        let saved: Saved = serde_json::from_str(&library.save().unwrap()).unwrap();
+        assert_eq!(saved.custom.len(), 2);
+        assert_eq!(saved.custom[0].name, "First");
+        assert_eq!(saved.custom[1].start_dir, "/games/b");
+        assert_eq!(saved.custom[1].steam_app_id, Some(0x9000_1001));
+        assert_ne!(saved.custom[0].key(), saved.custom[1].key());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shortcut_launch_tracks_pid_and_releases_it_after_exit() {
+        let mut library = Library::default();
+        let ctx = egui::Context::default();
+        library.custom.push(CustomGame {
+            exe: "/bin/sleep".into(), args: "1".into(), steam_app_id: Some(0x9000_1234), ..Default::default()
+        });
+        let key = library.custom[0].key();
+        library.launch_shortcut(key, &ctx).unwrap();
+        let launches = library.running_shortcuts();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].app_id, Some(0x9000_1234));
+        assert!(launches[0].pid > 1 && launches[0].launch_id > 0);
+        assert!(library.launch_shortcut(key, &ctx).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !library.running_shortcuts().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(library.running_shortcuts().is_empty());
+    }
 
     #[test]
     fn legacy_shortcuts_match_by_options_and_preserve_existing_metadata() {

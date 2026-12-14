@@ -124,6 +124,8 @@ pub enum Command {
     Launch { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
     /// Start a game without the Steam Cloud check (after a conflict, "play anyway").
     LaunchWithoutCloud { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
+    /// Answer exactly one pending handoff. No remembered consent.
+    ResolveSteamHandoff { app_id: AppId, request_id: u64, allow: bool },
     /// Stop compiling a game's shaders and start it now.
     SkipShaderCompile { app_id: AppId },
     /// Where Steam keeps `userdata`, and games with Steam Cloud turned off.
@@ -409,6 +411,7 @@ impl std::fmt::Debug for Command {
             Command::SetPersonaState(s) => f.debug_tuple("SetPersonaState").field(s).finish(),
             Command::Launch { app_id, install_dir, args } => f.debug_struct("Launch").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
+            Command::ResolveSteamHandoff { app_id, request_id, allow } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
             Command::SkipShaderCompile { app_id } => f.debug_struct("SkipShaderCompile").field("app_id", app_id).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
@@ -614,6 +617,7 @@ pub enum Event {
     GameOverlay { app_id: AppId, dialog: String, target: String },
     /// Launch paused before a detected anti-cheat game uses the headless host.
     AntiCheatWarning { app_id: AppId, install_dir: PathBuf, args: LaunchArgs, skip_cloud: bool },
+    SteamHandoffRequested { app_id: AppId, request_id: u64, reason: String, by_preference: bool },
     /// How a game is being started.
     LaunchMode { app_id: AppId, mode: LaunchMode },
     /// A game's shaders are compiling before it starts (`done` of `total`
