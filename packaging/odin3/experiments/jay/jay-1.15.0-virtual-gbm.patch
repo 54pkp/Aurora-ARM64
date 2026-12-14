@@ -1,0 +1,29 @@
+--- a/src/video/allocator.rs
++++ b/src/video/allocator.rs
+@@ -1 +1,4 @@
++#[path = "odin3_gbm.rs"]
++mod odin3_gbm;
++
+ use crate::backend::DrmDeviceId;
+@@ -23,2 +26,4 @@
+ pub enum AllocatorError {
++    #[error("Virtual GBM experiment: {0}")]
++    LabGbm(&'static str),
+     #[error("Could not create the allocator")]
+@@ -41,2 +46,3 @@
+     buffer_name: CString,
++    virtual_gbm: bool,
+ }
+@@ -57,2 +63,3 @@
+             dev,
++            virtual_gbm: odin3_gbm::requested(fd.raw())?,
+             alloc: dmabuf_allocator::Allocator::new(fd.raw())
+@@ -110,2 +117,8 @@
+     ) -> Result<Rc<DmaBuf>, AllocatorError> {
++        if self.virtual_gbm {
++            if usage.contains(BO_USE_SCANOUT) || usage.contains(BO_USE_IMPLICIT_INTEROP) {
++                return Err(AllocatorError::LabGbm("no scanout or inter-device sharing"));
++            }
++            return odin3_gbm::allocate(dma_buf_ids, width, height, format, modifiers);
++        }
+         let implicit_interop = usage.contains(BO_USE_IMPLICIT_INTEROP).and(self.dev);

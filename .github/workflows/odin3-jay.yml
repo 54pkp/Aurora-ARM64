@@ -5,6 +5,7 @@ on:
     branches: [codex/linux-arm64]
     paths:
       - .github/workflows/odin3-jay.yml
+      - packaging/odin3/experiments/jay/**
   workflow_dispatch:
 
 permissions:
@@ -23,11 +24,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
+          sparse-checkout: packaging/odin3/experiments/jay
+      - uses: actions/checkout@v7
+        with:
+          path: upstream
           repository: mahkoh/jay
           ref: ${{ env.JAY_REV }}
           persist-credentials: false
       - name: Build unmodified pinned upstream with locked dependencies
         shell: bash
+        working-directory: upstream
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$JAY_REV"
@@ -53,9 +60,29 @@ jobs:
             sha256sum jay > jay.sha256
             sha256sum source.tar.gz LICENSE > sources.sha256
           )
+      - name: Build separate virtual-only GBM comparison from the same checkout
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab=../packaging/odin3/experiments/jay
+          echo 'f61de8d4ec35a47cda337e5a1b2e92315d043d643818e9f767fda6e7e3bd43ef  src/video/allocator.rs' | sha256sum -c -
+          git apply --check "$lab/jay-1.15.0-virtual-gbm.patch"
+          git apply "$lab/jay-1.15.0-virtual-gbm.patch"
+          cp "$lab/odin3_gbm.rs" src/video/
+          cargo +stable build --locked --release --bin jay
+          install -m 755 target/release/jay output/jay-virtual
+          readelf -h output/jay-virtual | grep -E 'Machine: +AArch64$'
+          readelf -d output/jay-virtual | grep libgbm
+          cp "$lab/odin3_gbm.rs" "$lab/jay-1.15.0-virtual-gbm.patch" output/
+          cd output
+          sha256sum jay-virtual > jay-virtual.sha256
+          sha256sum odin3_gbm.rs jay-1.15.0-virtual-gbm.patch >> sources.sha256
+          sha256sum -c jay.sha256
+          ./jay-virtual --help > virtual-help.txt
       - uses: actions/upload-artifact@v7
         with:
           name: odin3-jay-arm64
-          path: output
+          path: upstream/output
           if-no-files-found: error
           retention-days: 3

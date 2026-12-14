@@ -24,6 +24,8 @@ v0.7.1 的[启动参数检查](https://github.com/denialwm/denial/blob/v0.7.1/co
 
 核对 Fedora 44 AArch64 仓库的 filelists 元数据，SHA-256 为 25cd663bfce166d1a11a1e819e76abb01740c934faa1f6b6979d0c5ceaead61f。该版包没有提供源码中的 [denial-nested](https://github.com/denialwm/denial/blob/b71fe87a53f8fdc8cec63164e7ea28a9a3faf182/compositor/src/main.rs#L94) 可执行文件。现有 deniald 需要 KMS，不能放进当前仅有渲染节点的测试组。
 
+进一步核对了[构建特性](https://github.com/denialwm/denial/blob/b71fe87a53f8fdc8cec63164e7ea28a9a3faf182/compositor/Cargo.toml#L63-L71)和[两个二进制目标](https://github.com/denialwm/denial/blob/b71fe87a53f8fdc8cec63164e7ea28a9a3faf182/compositor/Cargo.toml#L145-L152)。可以单独编译 denial-nested，无需为它引入 Flutter。[事件循环](https://github.com/denialwm/denial/blob/b71fe87a53f8fdc8cec63164e7ea28a9a3faf182/compositor/src/main.rs#L94-L157)使用 Winit 创建一个窗口，切换预设拓扑，随后[绘制拓扑图](https://github.com/denialwm/denial/blob/b71fe87a53f8fdc8cec63164e7ea28a9a3faf182/compositor/src/main.rs#L176-L221)。它没有建立可承载 Aurora 客户端的 Wayland 服务。即使跑通该样例也无法对照全屏游戏、菜单合成和直出。后续考察实际 deniald，保留独立的实体测试条件。
+
 ## 对照测试的判据
 
 1. 独立验证包来源、签名及所需动态库。先用隔离测试数据，确认真正运行的后端。嵌套窗口不能替代 DRM/KMS 实测。
