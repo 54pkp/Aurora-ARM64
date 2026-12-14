@@ -36,6 +36,30 @@ def outer(args):
         if src.is_symlink() or not src.is_file():
             raise SystemExit("Missing regular file: " + src.name)
         cmd += ["--ro-bind", str(src), dest]
+    if args.test == "session":
+        for src, dest in [
+            (
+                Path(__file__).with_name("odin3-session-test.py").resolve(),
+                "/session.py",
+            ),
+            (
+                aurora / "start-aurora-sway",
+                "/app/Aurora-Linux-aarch64/start-aurora-sway",
+            ),
+            (root / "Sway-Odin3-aarch64", "/app/Aurora-Linux-aarch64/libexec/sway"),
+        ] + (
+            [
+                (
+                    root / "Odin3-Sway-Rotation-Lab",
+                    "/app/Aurora-Linux-aarch64/libexec/sway-rotation",
+                ),
+            ]
+            if args.lab != "stock"
+            else []
+        ):
+            if src.is_symlink() or not src.exists() or src.resolve() != src:
+                raise SystemExit("Invalid session test package")
+            cmd += ["--ro-bind", str(src), dest]
     for name in [
         "odin3-present",
         "Sway-Odin3-aarch64",
@@ -99,6 +123,10 @@ exec dbus-run-session -- /usr/bin/python3 /matrix.py "$@"
         cmd += ["--rotate"]
     if args.pre_rotate:
         cmd += ["--pre-rotate"]
+    if args.stop != "supervisor":
+        cmd += ["--stop", args.stop]
+    if args.game:
+        cmd += ["--game"]
     return subprocess.run(cmd, timeout=32, check=False).returncode
 
 
@@ -585,18 +613,28 @@ if __name__ == "__main__":
             "cosmic",
         ],
     )
-    parser.add_argument("test", choices=["ui", "present", "nested"])
+    parser.add_argument("test", choices=["ui", "present", "nested", "session"])
+    parser.add_argument(
+        "--stop", choices=["supervisor", "client", "compositor"], default="supervisor"
+    )
     parser.add_argument("--hz", type=int, choices=[60, 120], default=60)
     parser.add_argument("--rotate", action="store_true")
     parser.add_argument("--pre-rotate", action="store_true")
+    parser.add_argument("--game", action="store_true")
     parser.add_argument(
         "--lab", choices=["stock", "enabled", "disabled"], default="stock"
     )
     args = parser.parse_args()
     if args.lab != "stock" and not args.name.startswith("sway"):
         parser.error("Private rotation builds apply to Sway only")
-    if args.test != "present" and (args.hz != 60 or args.rotate or args.pre_rotate):
-        parser.error("Only the presentation test accepts display overrides")
+    if args.test == "session" and not args.name.startswith("sway"):
+        parser.error("Session test requires Sway")
+    if args.test != "session" and (args.stop != "supervisor" or args.game):
+        parser.error("Stop and game overrides apply to session tests only")
+    if args.test != "present" and (
+        args.test != "session" and (args.hz != 60 or args.rotate) or args.pre_rotate
+    ):
+        parser.error("Invalid display overrides for this test")
     if args.pre_rotate and not args.rotate:
         parser.error("Pre-rotation requires --rotate")
     if (args.test == "nested") != (args.name in ("niri", "cosmic")):
@@ -611,6 +649,8 @@ if __name__ == "__main__":
     probe["check_isolation"]()
     metrics = probe["metrics"]
     with ExitStack() as files:
+        if args.test == "session":
+            sys.exit(runpy.run_path("/session.py")["run"](args, probe))
         if args.pre_rotate:
             os.environ["AURORA_PROBE_PRE_ROTATE"] = "1"
         if args.test == "ui":

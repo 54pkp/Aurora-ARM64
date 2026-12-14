@@ -802,6 +802,19 @@ impl BigPicture {
         if toggle_fullscreen {
             self.toggle_fullscreen(ctx);
         }
+        // A second fullscreen request on Sway revokes the game's fullscreen
+        // state. Only request once. The session restores us on game close.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.windowed && std::env::var_os("AURORA_ODIN_SESSION").is_some() {
+            if ctx.input(|i| i.viewport().fullscreen) == Some(true) && !self.fullscreen_asked.is_finite() {
+                self.fullscreen_asked = now;
+            }
+            if self.fullscreen_asked.is_finite()
+                && (std::env::var_os("AURORA_SWAY_PID").is_some() || !ctx.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)))
+            {
+                return;
+            }
+        }
         // Fullscreen, and again if something resized the window meanwhile
         // (signing in sets the normal window size).
         if !self.windowed && ctx.input(|i| i.viewport().fullscreen) != Some(true) {

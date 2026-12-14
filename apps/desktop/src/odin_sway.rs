@@ -13,6 +13,9 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
+#[path = "odin_sway/ipc.rs"]
+mod ipc;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELPER: &str = "--odin-sway-ready";
 const HANDSHAKE: &str = "AURORA_SWAY_HANDSHAKE";
@@ -116,6 +119,7 @@ impl Settings {
                  default_floating_border none\n\
                  focus_follows_mouse no\n\
                  focus_on_window_activation focus\n\
+                 for_window [tiling] fullscreen enable\n\
                  seat * hide_cursor 3000\n\
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
@@ -289,6 +293,7 @@ async fn supervise(settings: Settings) -> Result<()> {
             _ = intr.recv() => return Ok(()),
             _ = hup.recv() => return Ok(()),
         };
+        let events = timeout(Duration::from_secs(3), ipc::Events::connect(&displays.ipc, pid)).await??;
         let mut client = Command::new(root.join("launch-aurora"));
         client
             .current_dir(root)
@@ -304,10 +309,12 @@ async fn supervise(settings: Settings) -> Result<()> {
             client.env("DISPLAY", x11);
         }
         let mut app = spawn(&mut client)?;
+        let app_pid = app.id().ok_or("no Aurora pid")?;
         eprintln!("aurora-sway: display ownership verified");
         let outcome = tokio::select! {
             v = app.wait() => finished("Aurora", v?),
             v = sway.wait() => Err(format!("Sway ended before Aurora: {}", v?).into()),
+            _ = events.follow(app_pid) => unreachable!(),
             _ = term.recv() => Ok(()),
             _ = intr.recv() => Ok(()),
             _ = hup.recv() => Ok(()),
