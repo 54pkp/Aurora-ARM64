@@ -62,6 +62,47 @@ def ticks(pid):
     return int(parts[11]) + int(parts[12])
 
 
+def idle_measure(args, info, app, server):
+    if not args.idle:
+        return
+    require(
+        0 < args.idle <= 300 and not (args.menu or args.game),
+        "invalid stationarity window",
+    )
+
+    def read(pid):
+        stat = {
+            k: int(v.split()[0])
+            for k, v in (
+                line.split(":", 1)
+                for line in proc(pid, "smaps_rollup").read_text().splitlines()
+                if ":" in line
+            )
+            if k in ("Pss", "Rss", "Pss_Anon", "Anonymous", "SwapPss")
+        }
+        stat.update(
+            ticks=ticks(pid),
+            fds=len(list(proc(pid, "fd").iterdir())),
+            threads=len(list(proc(pid, "task").iterdir())),
+        )
+        return stat
+
+    # No input callbacks, menu open events, or redraw requests from this test.
+    origin = time.monotonic()
+    series = []
+    for second in range(0, args.idle + 1, 5):
+        if second:
+            time.sleep(max(0, origin + second - time.monotonic()))
+        series.append(
+            {
+                "s": round(time.monotonic() - origin, 3),
+                "ui": read(app),
+                "server": read(server),
+            }
+        )
+    info.update(idle=series, tick_hz=os.sysconf("SC_CLK_TCK"))
+
+
 def menu_cycle(args, info, log, app):
     require(Path("/tmp/run/aurora-menu-probe").is_socket(), "no private menu input")
     (display,) = [
@@ -305,6 +346,7 @@ def kwin_session(args, probe):
             verify_shell_graphics(server.pid, shell_environment(args))
             verify_shell_graphics(app, shell_environment(args))
             info.update(native=True, dmabuf=True, shell_graphics_isolated=True)
+            idle_measure(args, info, app, server.pid)
             if args.game:
                 game = subprocess.Popen(
                     ["/app/odin3-present", "60", "420" if args.menu else "120", "15"],
@@ -495,6 +537,7 @@ def run(args, probe):
                     supervisor_idle_ticks=ticks(parent.pid) - before,
                 )
                 require(parent.poll() is None, "supervisor exited early")
+                idle_measure(args, info, app, server)
                 if args.game:
                     game_transition(args, info, sock, app, log)
                 elif args.menu:

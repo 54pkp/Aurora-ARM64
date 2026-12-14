@@ -2895,3 +2895,5 @@
 "Use global settings for this section" = "Utiliser les réglages globaux ici"
 "Use global values for this whole section. Other sections stay as they are." = "Toute cette section reprendra les valeurs globales. Les autres resteront inchangées."
 "Vela can take priority over SGSR." = "Vela peut avoir priorité sur SGSR."
+"Layer output FPS" = "IPS de la couche"
+"Generated frames · {actual} of {expected} expected" = "Images générées · {actual} sur {expected} prévues"

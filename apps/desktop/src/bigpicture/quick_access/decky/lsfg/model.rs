@@ -131,6 +131,8 @@ pub(super) struct Report {
     pub vela_detected: bool,
     pub vela_yielded_sgsr: bool,
     pub output_frametime_p95_ms: f64,
+    pub actual_gen_frames: Option<u64>,
+    pub expected_gen_frames: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -446,6 +448,12 @@ mod tests {
         let s = report(70300, raw.clone(), now, now).unwrap();
         assert_eq!(s.report.native_fps, 30.2);
         assert_eq!(s.report.output_fps, 60.4);
+        assert!(s.report.actual_gen_frames.is_none());
+        let mut counted = raw.clone();
+        counted["actual_gen_frames"] = json!(173);
+        counted["expected_gen_frames"] = json!(174);
+        let counts = report(70300, counted, now, now).unwrap().report;
+        assert_eq!(counts.actual_gen_frames.zip(counts.expected_gen_frames), Some((173, 174)));
         assert!(report(553420, raw.clone(), now, now).is_none());
         assert!(report(70300, raw.clone(), now - FRESH, now).is_none());
         assert!(report(70300, raw.clone(), now + FRESH, now).is_none());

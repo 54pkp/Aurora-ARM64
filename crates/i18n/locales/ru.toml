@@ -3004,3 +3004,5 @@
 "Use global settings for this section" = "Применить общие настройки раздела"
 "Use global values for this whole section. Other sections stay as they are." = "Весь раздел вернётся к общим значениям. Другие разделы не изменятся."
 "Vela can take priority over SGSR." = "Vela может иметь приоритет над SGSR."
+"Layer output FPS" = "FPS слоя"
+"Generated frames · {actual} of {expected} expected" = "Сгенерировано кадров · {actual} из {expected} ожидаемых"

@@ -2865,3 +2865,5 @@
 "Use global settings for this section" = "本组恢复为全局设置"
 "Use global values for this whole section. Other sections stay as they are." = "本组将全部改用全局值，其他组保持原样。"
 "Vela can take priority over SGSR." = "Vela 运行时可能优先于 SGSR。"
+"Layer output FPS" = "图层输出帧率"
+"Generated frames · {actual} of {expected} expected" = "已生成 {actual} 帧，预计 {expected} 帧"

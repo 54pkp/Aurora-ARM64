@@ -307,6 +307,8 @@ def lsfg_fixture():
         live / "status-999901.json": {
             "app_id": "999901",
             "native_fps": 39.8,
+            "actual_gen_frames": 198,
+            "expected_gen_frames": 200,
             "output_fps": 119.4,
             "output_frametime_p95_ms": 8.67,
             "render_width": 1280,

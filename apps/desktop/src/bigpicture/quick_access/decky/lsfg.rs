@@ -281,7 +281,7 @@ fn telemetry(rows: &mut DrawerRows<'_>, sample: Option<&Sample>) {
     let s = rows.s;
     let area = rows.next_rect(94.0);
     let width = area.width() * 0.5;
-    for (i, (title, value)) in [(t!("Native FPS"), d.native_fps), (t!("Output FPS"), d.output_fps)]
+    for (i, (title, value)) in [(t!("Native FPS"), d.native_fps), (t!("Layer output FPS"), d.output_fps)]
         .into_iter()
         .enumerate()
     {
@@ -324,6 +324,15 @@ fn telemetry(rows: &mut DrawerRows<'_>, sample: Option<&Sample>) {
         toggle_value(d.sgsr_active),
         toggle_value(d.vela_detected)
     ));
+    if d.fg_active
+        && let (Some(actual), Some(expected)) = (d.actual_gen_frames, d.expected_gen_frames)
+    {
+        rows.note(&t!(
+            "Generated frames · {actual} of {expected} expected",
+            actual = actual,
+            expected = expected
+        ));
+    }
     if d.passthrough_active {
         rows.note(t!("Pass-through is active."));
     }

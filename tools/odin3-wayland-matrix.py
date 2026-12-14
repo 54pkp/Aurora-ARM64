@@ -148,7 +148,9 @@ exec dbus-run-session -- /usr/bin/python3 /matrix.py "$@"
         cmd += ["--menu"]
     if args.screens:
         cmd += ["--screens"]
-    return subprocess.run(cmd, timeout=32, check=False).returncode
+    if args.idle:
+        cmd += ["--idle", str(args.idle)]
+    return subprocess.run(cmd, timeout=32 + args.idle, check=False).returncode
 
 
 runtime = Path("/tmp/run")
@@ -641,6 +643,7 @@ if __name__ == "__main__":
     parser.add_argument("--hz", type=int, choices=[60, 120], default=60)
     parser.add_argument("--rotate", action="store_true")
     parser.add_argument("--pre-rotate", action="store_true")
+    parser.add_argument("--idle", type=int, choices=[0, 30, 60, 120, 300], default=0)
     parser.add_argument("--game", action="store_true")
     parser.add_argument("--menu", action="store_true")
     parser.add_argument("--screens", action="store_true")
@@ -648,6 +651,8 @@ if __name__ == "__main__":
         "--lab", choices=["stock", "enabled", "disabled"], default="stock"
     )
     args = parser.parse_args()
+    if args.idle and (args.test != "session" or args.game or args.menu or args.screens):
+        parser.error("Select an idle session without interaction")
     if args.lab != "stock" and not args.name.startswith("sway"):
         parser.error("Private rotation builds apply to Sway only")
     if args.test == "session" and args.name not in ("kwin", "sway", "sway-vk"):
