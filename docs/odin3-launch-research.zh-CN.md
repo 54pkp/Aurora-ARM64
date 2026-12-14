@@ -1,6 +1,6 @@
 # 从点击游玩到返回游戏库
 
-2026-12-15。先研究 Armada Linux 现有 Gamescope 会话作为基线。最终实现采用[独立 KWin Wayland 会话](odin3-wayland.zh-CN.md)，不依赖 Gamescope。每次扩展功能先确定公开行为和可观察事实，记录本机差异，再写 Rust 并在隔离环境复现，最后做实机对照。[验收清单](odin3-game-mode.zh-CN.md)区分实现、CI 通过和实机通过。
+2026-12-15。先研究 Armada Linux 现有 Gamescope 会话作为基线。最终实现采用[独立 Wayland 会话](odin3-wayland.zh-CN.md)，不依赖 Gamescope。每次扩展功能先确定公开行为和可观察事实，记录本机差异，再写 Rust 并在隔离环境复现，最后做实机对照。[验收清单](odin3-game-mode.zh-CN.md)区分实现、CI 通过和实机通过。
 
 ## 证据边界
 
@@ -26,6 +26,32 @@
 1. 可移动存储上的 Linux x86-64 游戏带有 libsteam_api.so，系统有 FEX。机身的 Windows 游戏带有 Unity、Steamworks.NET 标记和 steam_api64.dll，已有独立 Proton 前缀。历史记录里两者均有控制器和云同步事件，Windows 样本另有 Proton 记录。文件存在不能证明游戏要求启动客户端或启用云存档。
 2. 在当前 Aurora 会话之外的 SSH 子进程中，使用 [systemd-run 用户 scope](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)与无窗口测试命令。命令读取自身 cgroup，确认旧基线分组名称匹配、带美元符号和中文的参数原样传入、当前目录和环境保留、独立进程组有效。命令退出后临时单元被回收。没有运行游戏，未验证真实游戏窗口的焦点。新会话采用 Aurora 自己的分组名称，不依赖旧版名称识别规则。
 3. 在旧版会话观察到一组前缀编号为 0 的 Proton 初始化进程，wineboot 持续占满一个核心。经确认无游戏运行且取得用户同意后，只结束该组并复核退出。环境中有 Aurora 启动变量，原父进程已退出，不能据此断定是谁触发初始化。检验每种启动方式时都要检查脱离父进程的后代。
+
+## 翻译层图形样例
+
+2026-12-15。在 Odin 3 上使用同一份[自制图形样例源码](../tools/odin3-translation-sample.c)，[沙箱入口](../tools/odin3-compat-test.py)只开放渲染节点、只读 CPU 拓扑、系统文件和指定的独立运行工具。独立临时目录、空前缀、无网络、无系统总线、无游戏目录、无用户输入。Wayland 组禁用 Xwayland。用 Sway IPC 按样例窗口标题核对窗口类型、焦点和尺寸，退出后再检查窗口数。启动到首次采样的时间含前缀初始化，每 120 毫秒观察一次，只用于诊断。
+
+| Win64 GUI 样例 | Sway GLES2 | Sway Vulkan | 观察到的驱动 |
+| --- | --- | --- | --- |
+| GE-Proton11-7-aarch64，Wayland | 3 / 3 | 3 / 3 | winewayland，xdg_shell |
+| GE-Proton11-7-aarch64，X11 | 3 / 3 | 3 / 3 | winex11，Xwayland |
+| Proton 11.0 ARM64，X11 | 3 / 3 | 3 / 3 | winex11，Xwayland |
+
+每轮 180 次 D3D11 Present 返回成功，均观察到样例窗口获焦和全屏 1920×1080。合计 3240 次提交，不能换算成面板实际帧率。日志确认 DXVK 和 Turnip。部分兼容组件另有警告或错误，未据此认定 HDR、输入或其他模块正常。Proton 11.0 ARM64 和 Experimental ARM64 在这台机器上的包仅找到 winex11。GE 包具备两个驱动。没有变更任何真实前缀、兼容工具设置或系统配置。
+
+- 沙箱缺少 CPU 拓扑时两个 ARM64EC 启动都报 `c000001d`，唯独补上只读 CPU 信息即可进入样例。Proton 自带的 Wine 启动程序与独立的官方客户端分开统计。测试没有挂载官方客户端、账号和用户库。
+- 将 Windows 样例编译成 console 子系统时，会有额外窗口偶尔抢占 Sway 焦点，不能按“任意窗口全屏”判为通过。换成与待测游戏一致的 GUI 子系统后上述 18 轮均只有样例窗口。保留多窗口问题，后续核查启动器和游戏弹框。裸 Wine 没有 DXVK 的对照在这台设备上未能创建 D3D11 设备。
+- Linux x86-64 测试用 FEX 自动转译和来宾系统的 SDL2。默认 X11 可用。原生 Wayland 首次报 `drmGetDeviceFromDevId` 缺失，来宾和宿主 libdrm 均有该符号，FEX 转发库里没有。仅关闭 drm 转发曾在退出时崩溃。用[进程级 FEX_APP_CONFIG](https://github.com/FEX-Emu/FEX/blob/main/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp#L194-L234)只在样例进程关闭 drm 与 GL 转发后，Sway GLES2 和 Vulkan 均收到 1920×1080 原生画面，SDL 报 Adreno 830，正常提交 180 帧并退出。游戏自带的 SDL 仍须实测。
+
+用 Zig 0.15.2 编译。在存有 Aurora 整包目录和辅助脚本的私有目录中运行。用 Windows PowerShell 传递带逗号的选项时保留单引号。仅测试自己信任的本地工具包。
+
+```sh
+zig cc -O2 -s -Wall -Wextra -Werror -target x86_64-linux-gnu tools/odin3-translation-sample.c -ldl -o odin3-sample
+zig cc -O2 -s -Wall -Wextra -Werror -target x86_64-windows-gnu tools/odin3-translation-sample.c '-Wl,--subsystem,windows' -ld3d11 -luser32 -o odin3-sample.exe
+python3 tools/odin3-compat-test.py "$testdir" fex wayland --fex-override drm,GL
+python3 tools/odin3-compat-test.py "$testdir" proton wayland --tool "$arm64_ge"
+python3 tools/odin3-compat-test.py "$testdir" proton x11 --tool "$arm64_proton" --vulkan
+```
 
 ## Steamworks 调用与使用许可
 

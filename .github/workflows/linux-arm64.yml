@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Check isolated presentation accounting and packaging guards
+        run: python3 tools/test_odin3_scanout.py
       - name: Install native build and display dependencies
         run: |
           sudo apt-get update

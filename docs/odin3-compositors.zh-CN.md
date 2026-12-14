@@ -85,6 +85,21 @@
 
 这说明本机驱动及当前显示链路能够处理这种压缩格式和硬件旋转，尚不清楚缓冲区来自游戏还是合成器。不能把此次观察记作 Sway 或 KWin 的直出结果。原会话使用的 DRM 270° 与 Sway 配置字符串中的数值没有直接对应关系。首次独立实屏应先用不对称的四角图案、触摸坐标和属性快照确认方向，再比较常规合成和旋转直出。
 
+## 三阶段直出核验
+
+[私有打包工具](../tools/odin3-bundle.py)对每份输入核对 SHA-256。取新客户端、标准 Sway、可选实验 Sway 和旧整包中的 WebKit 子树，略过 RPM 调试索引。保留许可证且不覆盖已有文件。整包解包目录为 Aurora。软件包只供本地试验。
+
+[三阶段测试](../tools/odin3-scanout-test.py)用全屏测试窗口和实际的 Aurora 演示菜单。以同源单调时间分开统计主窗口独占、菜单稳定呈现、菜单销毁后三段。剔除动画过渡区，独立计数丢弃帧。首个零拷贝恢复时间只计入销毁后新提交的帧。按 [Wayland 协议](https://wayland.app/protocols/presentation-time)的 zero_copy 标志判断单次更新有无复制。硬件叠加层也能给出这个标志，必须同时对比平面角色、尺寸、旋转和合成器决策。单凭虚拟屏、帧率、硬件时钟或全屏标志均无法证明物理直出。
+
+`deb59c1` 整包在掌机虚拟显示器完成 11 组演练，含 KWin 60 Hz、Sway 两个渲染器的 60 / 120 Hz、预旋转、实验补丁开与关。5700 次提交有 5694 次呈现、6 次丢弃、0 次超时，虚拟零拷贝为 0。额外以两个独立沙箱演练 KWin 和 Sway 各一次，仅向演示客户端挂载本次合成器的显示套接字。两个测试均正常退出。实体屏启用前必须从独立登录取得空闲席位。测试工具不会停止现有会话。
+
+```sh
+python3 tools/test_odin3_scanout.py
+python3 tools/odin3-scanout-test.py "$testdir" --rehearse sway --hz 120
+python3 tools/odin3-scanout-test.py "$testdir" --rehearse sway-vk --hz 120 --pre-rotate
+python3 tools/odin3-scanout-test.py "$testdir" --rehearse kwin --hz 60
+```
+
 ## 复测入口
 
 [隔离脚本](../tools/odin3-wayland-matrix.py)使用[共用的 Bubblewrap 隔离检查](../tools/odin3-wayland-probe.py)。工作目录仅放已校验的测试文件。将 Aurora-Linux-aarch64、Sway-Odin3-aarch64、可选 Odin3-Sway-Rotation-Lab 按归档目录解开，将 [odin3-present](../tools/odin3-present.c) 可执行文件放在同一级。可选的 Fedora 44 已验签 RPM 解至 fedora/usr。客户端只使用演示数据。每行是单独一次测试。

@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Three-phase, opt-in Aurora presentation trial for Odin 3.
+
+An isolated rehearsal uses no KMS, input, live home, network or real display.
+A physical run needs an *already free* seat, a fresh disposable session bus,
+and an explicit opt-in. Nothing here ends an existing session or installs a
+compositor. Only the disposable compositor receives the physical seat.
+"""
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import re
+import runpy
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+PACKAGE = Path("/app/Aurora")
+RUNTIME = Path("/tmp/run")
+PANEL = Path("/sys/class/drm/card1-DSI-1")
+CONTROL = "aurora-menu-probe"
+ZERO_COPY = 0x8  # wp_presentation_feedback.kind.zero_copy
+PHASES = ("full", "menu", "resumed")
+
+
+def require(test, message):
+    if not test:
+        raise RuntimeError(message)
+
+
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=2)
+
+
+@contextlib.contextmanager
+def running(cmd, **kw):
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **kw)
+    try:
+        yield child
+    finally:
+        stop(child)
+
+
+def percentiles(ns):
+    # Nearest rank. Keep null for missing or unsupported clock comparisons.
+    values = sorted(x for x in ns if x is not None)
+    return [
+        round(values[math.ceil(len(values) * q / 100) - 1] / 1e6, 3) if values else None
+        for q in (50, 95, 99)
+    ]
+
+
+def summarize(data, edges):
+    require(
+        data.get("ok") and data["fullscreen"] and data["size"] == [1920, 1080],
+        "not native fullscreen",
+    )
+    require(
+        data["clock_id"] == time.CLOCK_MONOTONIC,
+        "need monotonic presentation timestamps",
+    )
+    cols = data["columns"]
+    require(
+        len(cols) == len(set(cols))
+        and all(len(r) == len(cols) for r in data["frames"]),
+        "invalid frame schema",
+    )
+    rows = [{k: r[i] for i, k in enumerate(cols)} for r in data["frames"]]
+    require(
+        len(rows) == data["measured"]["submitted"] and rows, "incomplete measurements"
+    )
+    label, opened, close_sent, closed = edges
+    require(label <= opened < close_sent <= closed, "inconsistent transition order")
+    # Leave margin around animation and destruction. Group by commit so that
+    # discarded buffers, which have no presentation timestamp, stay countable.
+    bounds = [
+        (0, label - 100_000_000),
+        (opened + 350_000_000, close_sent - 100_000_000),
+        (closed + 250_000_000, 2**63),
+    ]
+    result = {
+        k: data[k]
+        for k in (
+            "size",
+            "hz",
+            "buffer",
+            "wl_transform",
+            "measured",
+            "swap_interval_min",
+            "rgb_bits",
+        )
+    }
+    result["opening_ms"] = round((opened - label) / 1e6, 3)
+    result["teardown_ms"] = round((closed - close_sent) / 1e6, 3)
+    result["phases"] = {}
+    for idx, (start, end) in enumerate(bounds):
+        name = PHASES[idx]
+        commits = [r for r in rows if start <= r["submit_ns"] < end]
+        shown = [r for r in commits if r["state"] == "presented"]
+        require(len(shown) >= data["hz"] // 4, "insufficient feedback in " + name)
+        intervals = [
+            r["present_ns"] - shown[i - 1]["present_ns"]
+            for i, r in enumerate(shown)
+            if i
+        ]
+        require(all(t >= 0 for t in intervals), "nonmonotonic display clock")
+        result["phases"][name] = {
+            "submitted": len(commits),
+            "presented": len(shown),
+            "discarded": sum(r["state"] == "discarded" for r in commits),
+            "zero": sum(bool(r["flags"] & ZERO_COPY) for r in shown),
+            "hardware": sum((r["flags"] & 6) == 6 for r in shown),
+            "long": sum(t > 1.5e9 / data["hz"] for t in intervals),
+            "interval_ms": percentiles(intervals),
+            "latency_ms": percentiles([r["submit_to_present_ns"] for r in shown]),
+            "refresh_ns": sorted({r["refresh_ns"] for r in shown}),
+        }
+    eligible = [
+        r for r in rows if r["state"] == "presented" and r["submit_ns"] >= closed
+    ]
+    restored = next((r["present_ns"] for r in eligible if r["flags"] & ZERO_COPY), None)
+    result["first_zero_after_close_ms"] = (
+        None if restored is None else round((restored - closed) / 1e6, 3)
+    )
+    return result
+
+
+def ready(check, seconds=3):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.012)
+    raise RuntimeError("timed out waiting for " + check.__name__)
+
+
+def sandbox_check():
+    require(
+        os.environ.get("XDG_RUNTIME_DIR") == str(RUNTIME)
+        and Path.home() == Path("/tmp/home")
+        and not Path("/run/dbus/system_bus_socket").exists()
+        and not Path("/dev/input").exists()
+        and not list(Path("/dev/dri").glob("card*"))
+        and os.environ.get("AURORA_ISOLATED_PROBE") == "1",
+        "disposable client environment required",
+    )
+
+
+def client(args):
+    sandbox_check()
+    display = os.environ["WAYLAND_DISPLAY"]
+    require(
+        Path(display).name == display and (RUNTIME / display).is_socket(),
+        "private display required",
+    )
+    ctrl = RUNTIME / CONTROL
+    require(not ctrl.exists(), "stale test socket")
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(tempfile.TemporaryFile())
+        game_log = stack.enter_context(tempfile.TemporaryFile())
+        out = stack.enter_context(tempfile.TemporaryFile())
+        app = stack.enter_context(
+            running(
+                [PACKAGE / "launch-aurora"],
+                env=dict(
+                    os.environ, AURORA_MENU_PROBE="1", AURORA_WAYLAND_SESSION="probe"
+                ),
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+            )
+        )
+
+        def text():
+            return os.pread(log.fileno(), 512 * 1024, 0).decode("utf8", "replace")
+
+        def menu_ready():
+            require(app.poll() is None, "demo exited")
+            return ctrl.is_socket()
+
+        ready(menu_ready, 6)
+        time.sleep(0.55)
+        pad = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        pad.settimeout(1)
+        pad.connect(str(ctrl))
+        env = dict(os.environ, AURORA_PROBE_PRE_ROTATE=str(int(args.pre_rotate)))
+        game = stack.enter_context(
+            running(
+                [
+                    "/app/odin3-present",
+                    str(args.hz),
+                    str(5 * args.hz),
+                    str(args.hz // 4),
+                ],
+                env=env,
+                stdout=out,
+                stderr=game_log,
+            )
+        )
+
+        def healthy():
+            if game.poll() is not None:
+                message = os.pread(out.fileno(), 200, 0).decode("ascii", "replace")
+                match = re.search(r'"error":"([a-z0-9_]+)"', message)
+                raise RuntimeError(
+                    "test surface exited: "
+                    + (match[1] if match else str(game.returncode))
+                )
+            require(app.poll() is None, "demo ended during measurement")
+
+        def phase(name):
+            healthy()
+            print(json.dumps({"phase": name}), flush=True)
+
+        time.sleep(0.96)
+        phase("full")
+        time.sleep(0.66)
+        start = time.monotonic_ns()
+        pad.send(b"guide")
+
+        def first_menu():
+            healthy()
+            match = re.search(r"aurora-layer-present: guide (\d+)", text())
+            return int(match[1]) if match else None
+
+        opened = ready(first_menu, 1)
+        time.sleep(0.58)
+        phase("menu")
+        time.sleep(0.74)
+        close_sent = time.monotonic_ns()
+        pad.send(b"back")
+
+        def layer_gone():
+            healthy()
+            if "aurora-layer-probe: closed\n" not in text():
+                return False
+            for p in Path("/proc", str(app.pid), "task").glob("*/comm"):
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    if p.read_text().strip() == "odin-layer":
+                        return False
+            return True
+
+        ready(layer_gone, 1)
+        closed = time.monotonic_ns()
+        time.sleep(0.52)
+        phase("resumed")
+        require(game.wait(timeout=5) == 0, "test surface failed")
+        out.seek(0)
+        result = summarize(json.load(out), [start, opened, close_sent, closed])
+        print(json.dumps({"result": result}), flush=True)
+
+
+def sandbox(root, args, display=None):
+    # In a rehearsal, both sides live in this namespace. On a panel run only
+    # bind the private compositor socket. No login profiles, other display
+    # sockets, gamepads, KMS, system D-Bus or network reach the test client.
+    tools = runpy.run_path(str(SCRIPT.with_name("odin3-wayland-probe.py")))
+    cmd = tools["isolation"]()
+    for f, dest in [
+        (SCRIPT, "/app/test.py"),
+        (root / "Aurora", "/app/Aurora"),
+        (root / "odin3-present", "/app/odin3-present"),
+    ]:
+        require(f.resolve(strict=True) == f, "invalid test artifact")
+        cmd += ["--ro-bind", str(f), dest]
+    env = {
+        "HOME": "/tmp/home",
+        "XDG_RUNTIME_DIR": str(RUNTIME),
+        "XDG_CONFIG_HOME": "/tmp/home/.config",
+        "USER": "probe",
+        "LC_ALL": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "XDG_SESSION_TYPE": "wayland",
+        "AURORA_ISOLATED_PROBE": "1",
+        "KWIN_RENDER_NODES": "/dev/dri/renderD128",
+        "QT_QPA_PLATFORM": "wayland",
+        "DISABLE_LSFG_SGSR": "1",
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+    }
+    if display:
+        cmd += [
+            "--dir",
+            str(RUNTIME),
+            "--ro-bind",
+            str(display),
+            str(RUNTIME / "wayland-0"),
+        ]
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+    for k, v in env.items():
+        cmd += ["--setenv", k, v]
+    boot = """set -eu
+umask 077
+mkdir -p /tmp/run /tmp/home/.config /tmp/work /var/tmp /var/lib/dbus
+dbus-uuidgen --ensure=/etc/machine-id
+echo "probe:x:$(id -u):$(id -g)::/tmp/home:/bin/sh" > /etc/passwd
+echo "probe:x:$(id -g):" > /etc/group
+cd /tmp/work
+exec dbus-run-session -- /usr/bin/python3 /app/test.py "$@"
+"""
+    return cmd + [
+        "/bin/sh",
+        "-c",
+        boot,
+        "probe",
+        "/app",
+        "--client" if display else "--headless",
+        *switches(args),
+    ]
+
+
+def switches(args):
+    return (
+        [args.compositor, "--hz", str(args.hz)]
+        + (["--pre-rotate"] if args.pre_rotate else [])
+        + ["--lab", args.lab]
+    )
+
+
+def panel_brightness():
+    (path,) = Path("/sys/class/backlight").glob("*/brightness")
+    raw = int(path.read_text())
+    maximum = int((path.parent / "max_brightness").read_text())
+    require(0 < raw <= maximum, "expected a lit panel")
+    return raw / maximum
+
+
+def seed_kwin(original, target, hz, brightness):
+    require(
+        original.is_file()
+        and not original.is_symlink()
+        and original.stat().st_size < 256 * 1024,
+        "missing trusted KWin output snapshot",
+    )
+    data = json.loads(original.read_bytes())
+    (outputs,) = [group["data"] for group in data if group["name"] == "outputs"]
+    (selected,) = [x for x in outputs if x.get("connectorName") == "DSI-1"]
+    mode = selected["mode"]
+    require(
+        [mode["width"], mode["height"]] == [1080, 1920]
+        and selected["transform"] in ("Rotated270", "Rotated90"),
+        "unexpected panel output",
+    )
+    selected["scale"] = 1.0
+    selected["autoRotation"] = "Never"
+    mode["refreshRate"] = hz * 1000
+    # Do not apply a stale desktop brightness when starting a temporary session.
+    require(0 < brightness <= 1, "invalid panel brightness")
+    selected["brightness"] = brightness
+    with target.open("x", encoding="utf8") as f:
+        json.dump(data, f)
+
+
+def compositor(args, root, env):
+    physical = args.panel
+    config = Path(env["XDG_CONFIG_HOME"])
+    if args.compositor == "kwin":
+        if physical:
+            seed_kwin(
+                root / "kwin-panel.json",
+                config / "kwinoutputconfig.json",
+                args.hz,
+                panel_brightness(),
+            )
+        return [
+            "/usr/bin/kwin_wayland",
+            *(
+                ["--drm"]
+                if physical
+                else ["--virtual", "--width", "1920", "--height", "1080"]
+            ),
+            "--no-lockscreen",
+            "--no-global-shortcuts",
+            "--no-kactivities",
+            "--socket",
+            "wayland-kwin-test",
+        ]
+    lib = root / "Aurora/libexec" / ("sway" if args.lab == "stock" else "sway-rotation")
+    env["WLR_RENDERER"] = "vulkan" if args.compositor == "sway-vk" else "gles2"
+    env["WLR_XWAYLAND"] = "/nonexistent"
+    if args.lab != "stock":
+        require((lib / "libwlroots-0.20.so").is_file(), "missing lab library")
+        env["LD_LIBRARY_PATH"] = str(lib)
+        if args.lab == "on":
+            env["WLR_ODIN_SCANOUT_ROTATION"] = "1"
+    if physical:
+        env.update(
+            WLR_BACKENDS="drm,libinput",
+            WLR_LIBINPUT_NO_DEVICES="1",
+            WLR_DRM_DEVICES="/dev/dri/card1",
+            LIBSEAT_BACKEND="seatd",
+        )
+    else:
+        env.update(
+            WLR_BACKENDS="headless",
+            WLR_RENDER_DRM_DEVICE="/dev/dri/renderD128",
+            WLR_HEADLESS_OUTPUTS="1",
+        )
+    p = config / "sway-test.conf"
+    conn = "DSI-1" if physical else "HEADLESS-1"
+    with p.open("x", encoding="utf8") as f:
+        f.write(
+            "xwayland disable\nswaybg_command -\ndefault_border none\ndefault_floating_border none\nfocus_follows_mouse no\n"
+        )
+        f.write(
+            "for_window [tiling] fullscreen enable\nseat * hide_cursor 10\ninput * events disabled\n"
+        )
+        f.write(f"output {conn} mode 1080x1920@{args.hz}Hz transform 90 scale 1\n")
+    return [lib / "sway", "-d", "-c", p]
+
+
+def verified_socket(runtime, proc):
+    require(proc.poll() is None, "compositor exited")
+    for p in runtime.glob("wayland-*"):
+        if p.is_symlink() or not p.is_socket() or p.stat().st_uid != os.geteuid():
+            continue
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(0.6)
+            try:
+                peer.connect(str(p))
+            except (FileNotFoundError, ConnectionRefusedError):
+                continue
+            pid, uid, _ = struct.unpack(
+                "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            require(
+                pid == proc.pid and uid == os.geteuid(), "unexpected compositor owner"
+            )
+            return p
+    return None
+
+
+def planes(root):
+    for _ in range(3):
+        p = subprocess.run(
+            [root / "odin3-planes"], timeout=1, check=False, capture_output=True
+        )
+        if p.returncode == 0:
+            rows = [json.loads(r) for r in p.stdout.splitlines()]
+            if rows and all(r["stable"] for r in rows):
+                return rows
+        time.sleep(0.025)
+    return []
+
+
+def resources(pid):
+    base = Path("/proc", str(pid))
+    fields = (base / "stat").read_text().rsplit(")", 1)[1].split()
+    pss = next(
+        int(l.split()[1])
+        for l in (base / "smaps_rollup").read_text().splitlines()
+        if l.startswith("Pss:")
+    )
+    return {
+        "time_ns": time.monotonic_ns(),
+        "ticks": int(fields[11]) + int(fields[12]),
+        "pss_kb": pss,
+    }
+
+
+def execute(args):
+    if not args.panel:
+        sandbox_check()
+    root = args.root.resolve(strict=True)
+    env = os.environ.copy()
+    runtime = Path(env["XDG_RUNTIME_DIR"])
+    require(not list(runtime.glob("wayland-*")), "display socket already present")
+    server_env = env.copy()
+    launch = compositor(args, root, server_env)
+    result = {
+        "scope": "panel" if args.panel else "virtual",
+        "name": args.compositor,
+        "lab": args.lab,
+        "pre_rotate": args.pre_rotate,
+        "planes": {},
+        "resources": {},
+        "tick_hz": os.sysconf("SC_CLK_TCK"),
+    }
+    with tempfile.TemporaryFile() as log:
+        try:
+            with running(launch, env=server_env, stderr=log, stdout=log) as server:
+
+                def display_ready():
+                    return verified_socket(runtime, server)
+
+                display = ready(display_ready, 7)
+                time.sleep(0.4)
+                if args.panel:
+                    cmd = sandbox(root, args, display)
+                else:
+                    cmd = [
+                        "/usr/bin/python3",
+                        SCRIPT,
+                        "/app",
+                        "--client",
+                        *switches(args),
+                    ]
+                    env["WAYLAND_DISPLAY"] = display.name
+                with running(cmd, env=env, stdout=subprocess.PIPE, text=True) as guest:
+                    for line in guest.stdout:
+                        message = json.loads(line)
+                        if "phase" in message:
+                            stage = message["phase"]
+                            require(
+                                stage in PHASES and stage not in result["resources"],
+                                "unexpected phase",
+                            )
+                            if args.panel:
+                                result["planes"][stage] = planes(root)
+                            result["resources"][stage] = resources(server.pid)
+                        else:
+                            result["report"] = message["result"]
+                    require(
+                        guest.wait(timeout=2) == 0
+                        and "report" in result
+                        and tuple(result["resources"]) == PHASES,
+                        "client trial failed",
+                    )
+        finally:
+            raw = os.pread(log.fileno(), 8 * 1024 * 1024, 0).decode(errors="replace")
+            result["log_counts"] = {
+                term: raw.lower().count(term)
+                for term in (
+                    "direct scan-out",
+                    "direct scanout",
+                    "scanning out",
+                    "atomic commit failed",
+                    "test-only",
+                    "llvmpipe",
+                    "failed to open seat",
+                    "permission denied",
+                    "failed to open device",
+                )
+            }
+            if "report" not in result:
+                print(json.dumps({"failed": result["log_counts"]}), file=sys.stderr)
+    print(json.dumps(result), flush=True)
+
+
+def check_panel(args):
+    require(
+        os.environ.get("AURORA_ALLOW_PHYSICAL_PROBE") == "1"
+        and not os.environ.get("AURORA_ISOLATED_PROBE"),
+        "panel opt-in required",
+    )
+    require(
+        os.environ.get("XDG_SEAT") == "seat0"
+        and os.environ.get("XDG_SESSION_ID")
+        and os.environ.get("XDG_SESSION_TYPE") == "wayland",
+        "dedicated login required",
+    )
+    require(
+        not any(
+            os.environ.get(x)
+            for x in (
+                "WAYLAND_DISPLAY",
+                "DISPLAY",
+                "SWAYSOCK",
+                "WAYLAND_SOCKET",
+                "GAMESCOPE_WAYLAND_DISPLAY",
+                "LD_PRELOAD",
+                "LD_LIBRARY_PATH",
+                "WLR_ODIN_SCANOUT_ROTATION",
+            )
+        ),
+        "not a free, clean session",
+    )
+    root = args.root.resolve(strict=True)
+    home = Path.home()
+    require(
+        root.is_dir()
+        and root.stat().st_uid == os.getuid()
+        and not root.stat().st_mode & 0o077,
+        "private staging directory required",
+    )
+    require(
+        home.resolve(strict=True).parent == root
+        and home.name.startswith("panel-")
+        and Path(os.environ["XDG_RUNTIME_DIR"]) == home / "run"
+        and Path(os.environ["XDG_CONFIG_HOME"]) == home / "config"
+        and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:")
+        and not Path("/run/user", str(os.getuid()), "bus").as_posix()
+        in os.environ["DBUS_SESSION_BUS_ADDRESS"],
+        "temporary home and private bus required",
+    )
+    require(
+        [
+            p.parent.name
+            for p in Path("/sys/class/drm").glob("card*-*/status")
+            if p.read_text().strip() == "connected"
+        ]
+        == [PANEL.name],
+        "requires only the known internal panel",
+    )
+    for proc in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            name = proc.read_text().strip()
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+        require(
+            name
+            not in {
+                "gamescope",
+                "gamescope-wl",
+                "kwin_wayland",
+                "sway",
+                "aurora",
+                "steam",
+                "steamwebhelper",
+                "steamhost",
+            },
+            "existing display or client active",
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("compositor", choices=["kwin", "sway", "sway-vk"])
+    p.add_argument("--lab", choices=("stock", "on", "off"), default="stock")
+    p.add_argument("--hz", type=int, choices=[60, 120], default=120)
+    p.add_argument("--pre-rotate", action="store_true")
+    group = p.add_mutually_exclusive_group(required=True)
+    for name in ("rehearse", "panel", "client", "headless"):
+        group.add_argument("--" + name, action="store_true")
+    args = p.parse_args()
+    require(os.geteuid() != 0, "run unprivileged")
+    if args.compositor == "kwin":
+        require(
+            args.lab == "stock" and (args.panel or args.client or args.hz == 60),
+            "KWin virtual clock requires 60 Hz",
+        )
+    if args.rehearse:
+        return subprocess.run(
+            sandbox(args.root.resolve(strict=True), args), check=False, timeout=30
+        ).returncode
+
+    def interrupt(signum, frame):
+        raise RuntimeError("trial was interrupted")
+
+    for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    signal.alarm(22)
+    if args.client:
+        client(args)
+    else:
+        if args.panel:
+            check_panel(args)
+        execute(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
