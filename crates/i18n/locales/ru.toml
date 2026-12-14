@@ -2878,3 +2878,4 @@
 "{n} installed" = "Установлено: {n}"
 "{n} installed · {loaded} loaded" = "Установлено: {n} · Загружено: {loaded}"
 "Deselect all" = "Снять выделение"
+"Keep game language" = "Сохранить язык игры"

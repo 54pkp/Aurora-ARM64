@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# The base package can also use an existing system WebKitGTK 4.1.
+if [ ! -d "$base/webkit/usr" ]; then
+  exec "$base/libexec/aurora-html-helper" "$@"
+fi
+exec /usr/bin/bwrap --dev-bind / / --tmpfs /usr/libexec \
+  --ro-bind "$base/webkit/usr/libexec/webkit2gtk-4.1" /usr/libexec/webkit2gtk-4.1 \
+  --setenv WEBKIT_INJECTED_BUNDLE_PATH "$base/webkit/usr/lib64/webkit2gtk-4.1/injected-bundle" \
+  --setenv LD_LIBRARY_PATH "$base/webkit/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  -- "$base/libexec/aurora-html-helper" "$@"

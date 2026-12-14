@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+cd "$base"
+# Only when Gamescope selected Aurora as its primary client for this session.
+unset AURORA_ODIN_SESSION
+CLIENTCMD=${CLIENTCMD:-}
+if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] && [ "${CLIENTCMD%% *}" = "$base/launch-aurora" ] && ! pgrep -x steam >/dev/null 2>&1; then
+  export AURORA_ODIN_SESSION=1
+  /usr/bin/python3 "$base/libexec/odin-session.py" "$$" &
+fi
+exec "$base/aurora" --steam-deck "$@"

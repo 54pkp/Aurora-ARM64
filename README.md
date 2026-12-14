@@ -35,7 +35,15 @@ cd Aurora-Linux-aarch64
 ./aurora --separate --demo --no-local --no-auto-login --steam-deck=window
 ```
 
-The ARM64 package uses the system SDL3 library for controllers. On X11 it requires `libxkbcommon-x11.so.0`. The optional in-game HTML helper uses WebKitGTK 4.1 or 4.0. The build tests cover the demo UI. Steam sign-in, Proton and game launches on ARM64 need separate validation.
+The ARM64 package uses the system SDL3 library for controllers. On X11 it requires `libxkbcommon-x11.so.0`. The optional in-game HTML helper uses WebKitGTK 4.1 or 4.0. The build tests cover the demo UI, Chinese input, launcher policies and controller navigation. Real games require separate on-device validation.
+
+### Odin 3 standalone session
+
+This ARM64 fork omits `steamhost` and disables its discovery, including for upgrades. Aurora handles its own sign-in and library. An explicit per-launch decision is required before handing a game to the official client. The upstream descriptions of default host behaviour below apply to other builds.
+
+Run `./launch-aurora --lang=zh-CN` for the Simplified Chinese handheld UI. The Odin session helper only runs when Gamescope explicitly selects that launcher as its main client. It uses the system X11 utilities and InputPlumber. It leaves the default session unchanged. The offline Pinyin data and its notices are in `apps/desktop/src/bigpicture/pinyin/`.
+
+See the [Odin 3 test plan and feature status](docs/odin3-game-mode.zh-CN.md) for verified behaviour, pending tests and known limitations.
 
 ## Upstream overview
 

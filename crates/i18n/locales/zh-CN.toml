@@ -2739,3 +2739,4 @@
 "{n} installed" = "已安装 {n} 个"
 "{n} installed · {loaded} loaded" = "已安装 {n} 个 · 已加载 {loaded} 个"
 "Deselect all" = "取消全选"
+"Keep game language" = "保留游戏语言"

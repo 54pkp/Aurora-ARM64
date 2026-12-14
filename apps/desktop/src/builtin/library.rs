@@ -42,11 +42,20 @@ struct GameSettings {
     #[serde(default = "yes")]
     overlay_on: bool,
     private: bool,
-    /// Download language ("" = interface language).
+    /// Empty keeps the installed game's language, independent of the UI locale.
     language: String,
     notes: String,
     /// Steam Cloud turned off for this game (on by default, like Steam).
     cloud_off: bool,
+}
+
+fn game_download_language(explicit: &str, installed: Option<&InstalledGame>) -> String {
+    if !explicit.is_empty() {
+        return explicit.to_owned();
+    }
+    installed.and_then(|game| client::ipc::manifest_info(game.app_id, &game.install_dir).0)
+        .or_else(client::ipc::steam_ui_language)
+        .unwrap_or_else(|| "english".to_owned())
 }
 
 impl Default for GameSettings {
@@ -732,7 +741,7 @@ impl Extension for Library {
             });
         });
         self.import_dialog(ui, &t, ctx);
-        if !cfg!(windows) {
+        if !cfg!(windows) && !client::STANDALONE_ARM {
             let before = self.through_steam;
             super::settings::switch(ui, &t, t!("Start games through the official Steam client"), t!("Aurora uses the windowless Steam host by default. Turn this on for games that need the official Steam client."), &mut self.through_steam);
             if self.through_steam != before {
@@ -783,7 +792,7 @@ impl Extension for Library {
         self.recent_order = saved.recent_order;
         self.collections_base = saved.collections_base;
         self.through_steam = saved.through_steam;
-        client::launch_through_steam(self.through_steam);
+        client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
         self.sync_overlay_overrides();
         self.shortcut_after_install = saved.pending_shortcuts;
@@ -3160,7 +3169,7 @@ impl Library {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
-        let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
+        let language = game_download_language(&s.language, ctx.local.games.iter().find(|g| g.app_id == id));
         ctx.send(Command::Install(client::download::InstallRequest {
             app_id: id,
             library,
@@ -3760,7 +3769,8 @@ impl Library {
     /// the one-time notice about the background Steam instance first.
     fn launch_or_notice(&mut self, ctx: &mut Ctx, id: AppId, install_dir: PathBuf, args: client::LaunchArgs) {
         let is_drm = ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| is_steam_drm(&client::launch_mode_cached(o, &install_dir)));
-        let acked = self.flags.as_ref().is_some_and(|f| f.lock().unwrap().drm_host_ack);
+        // ARM has a per-launch handoff dialog instead of a remembered blanket approval.
+        let acked = client::STANDALONE_ARM || self.flags.as_ref().is_some_and(|f| f.lock().unwrap().drm_host_ack);
         if is_drm && !acked {
             self.dialog = Some(Dialog::DrmNotice { id, install_dir, args });
         } else {
@@ -5483,10 +5493,13 @@ mod themed_library_tests {
             name: "Second".into(), start_dir: "/games/b".into(), app_id: 0x9000_1001, ..first.clone()
         };
         assert_eq!(library.import_shortcuts(vec![first.clone()]), 1);
+        let edited = local::shortcuts::Shortcut { name: "Edited".into(), start_dir: "/other".into(), ..first.clone() };
+        assert_eq!(library.import_shortcuts(vec![edited]), 0);
         assert_eq!(library.import_shortcuts(vec![first, second.clone(), second]), 1);
         let saved: Saved = serde_json::from_str(&library.save().unwrap()).unwrap();
         assert_eq!(saved.custom.len(), 2);
         assert_eq!(saved.custom[0].name, "First");
+        assert_eq!(saved.custom[0].start_dir, "/games/a");
         assert_eq!(saved.custom[1].start_dir, "/games/b");
         assert_eq!(saved.custom[1].steam_app_id, Some(0x9000_1001));
         assert_ne!(saved.custom[0].key(), saved.custom[1].key());

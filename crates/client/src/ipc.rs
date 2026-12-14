@@ -1364,10 +1364,28 @@ pub fn manifest_info(app_id: AppId, install_dir: &std::path::Path) -> (Option<St
     let Ok(kv) = vdf::parse(&text) else { return (None, String::new(), 0) };
     let Some(state) = kv.obj("AppState") else { return (None, String::new(), 0) };
     let user = state.obj("UserConfig");
-    let language = user.and_then(|u| u.str("language")).or(state.obj("MountedConfig").and_then(|m| m.str("language"))).filter(|l| !l.is_empty()).map(String::from);
+    let language = [user, state.obj("MountedConfig")].into_iter().flatten()
+        .filter_map(|config| config.str("language"))
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(String::from);
     let beta = user.and_then(|u| u.str("BetaKey")).unwrap_or_default().to_string();
     let beta = if beta == "public" { String::new() } else { beta };
     (language, beta, state.u64("buildid").unwrap_or(0) as u32)
+}
+
+#[test]
+fn game_language_prefers_user_then_mounted_and_never_rewrites_the_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("steamapps/common/game");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = tmp.path().join("steamapps/appmanifest_42.acf");
+    for (user, expected) in [("japanese", "japanese"), ("", "german")] {
+        let input = format!(r#""AppState" {{ "UserConfig" {{ "language" "{user}" }} "MountedConfig" {{ "language" "german" }} }}"#);
+        std::fs::write(&manifest, &input).unwrap();
+        assert_eq!(manifest_info(42, &dir).0.as_deref(), Some(expected));
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), input);
+    }
 }
 
 /// Steam's own UI language setting, if the official client is installed.

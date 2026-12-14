@@ -15,6 +15,7 @@ pub mod hub;
 pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
+pub use launch::STANDALONE_ARM;
 mod launch;
 #[cfg(not(windows))]
 pub mod shaders;

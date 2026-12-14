@@ -380,6 +380,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     s.while_playing,
                     dl(|d| d.while_playing = !d.while_playing),
                 ),
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 toggle(
                     "dl-steam-gameplay",
                     t!("Allow downloads during gameplay"),

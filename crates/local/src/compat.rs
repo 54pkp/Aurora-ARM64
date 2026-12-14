@@ -6,8 +6,16 @@
 use model::AppId;
 use std::path::{Path, PathBuf};
 
+const PROTON_EXPERIMENTAL: AppId = 1_493_710;
+const PROTON_EXPERIMENTAL_ARM64: AppId = 4_427_310;
+const PROTON_11: AppId = 4_628_710;
+const PROTON_11_ARM64: AppId = 4_628_740;
+const STEAMRT4_ARM64: AppId = 4_185_400;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompatTool {
+    /// Original Proton appmanifest ID. Custom registrations have no app ID.
+    pub app_id: Option<AppId>,
     /// Internal name, as in config.vdf's CompatToolMapping (`proton_11`,
     /// `GE-Proton10-34`, `proton-cachyos-native`).
     pub name: String,
@@ -24,6 +32,20 @@ impl CompatTool {
     pub fn script(&self) -> PathBuf {
         self.dir.join("proton")
     }
+
+    fn arm64(&self) -> bool {
+        match self.app_id {
+            Some(PROTON_EXPERIMENTAL_ARM64 | PROTON_11_ARM64) => return true,
+            Some(PROTON_EXPERIMENTAL | PROTON_11) => return false,
+            _ => {}
+        }
+        self.runtime_app == Some(STEAMRT4_ARM64)
+            || [&self.name, &self.display].iter().any(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("arm64") || s.contains("aarch64")
+            })
+            || self.dir.join("files/bin-arm64/wine").is_file()
+    }
 }
 
 fn read_vdf(path: &Path) -> Option<vdf::Obj> {
@@ -38,6 +60,14 @@ fn runtime_of(dir: &Path) -> Option<AppId> {
 /// Every installed tool: Valve's Proton apps in the Steam libraries, then
 /// custom tools in `compatibilitytools.d` (the user's and the system's).
 pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
+    compat_tools_in(root, [
+        root.join("compatibilitytools.d"),
+        PathBuf::from("/usr/share/steam/compatibilitytools.d"),
+        PathBuf::from("/usr/local/share/steam/compatibilitytools.d"),
+    ])
+}
+
+fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
     let mut out = Vec::new();
     for lib in crate::library_folders(root).unwrap_or_default() {
         let apps = lib.join("steamapps");
@@ -50,17 +80,36 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
             let Some(m) = read_vdf(&e.path()) else { continue };
             let Some(state) = m.obj("AppState") else { continue };
             let name = state.str("name").unwrap_or_default();
-            let Some(internal) = valve_internal_name(name) else { continue };
+            let app_id = state.u64("appid").and_then(|id| AppId::try_from(id).ok())
+                .or_else(|| file.strip_prefix("appmanifest_")?.strip_suffix(".acf")?.parse().ok());
+            let internal = match app_id {
+                Some(PROTON_EXPERIMENTAL | PROTON_EXPERIMENTAL_ARM64) => "proton_experimental".to_string(),
+                Some(PROTON_11 | PROTON_11_ARM64) => "proton_11".to_string(),
+                _ => match valve_internal_name(name) {
+                    Some(n) => n,
+                    None => continue,
+                },
+            };
             let Some(installdir) = state.str("installdir").filter(|s| crate::is_valid_folder_name(s)) else { continue };
             let dir = apps.join("common").join(installdir);
             if dir.join("proton").is_file() {
-                out.push(CompatTool { name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir });
+                let mut tool = CompatTool { app_id, name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir };
+                // Steam's ARM keys use two different separators. Keep the x86
+                // keys intact so explicit selections survive a second install.
+                if tool.arm64() {
+                    if tool.name == "proton_experimental" {
+                        tool.name = "proton-experimental-arm64".into();
+                    } else {
+                        tool.name.push_str("-arm64");
+                    }
+                    if !tool.display.to_ascii_lowercase().contains("arm64") {
+                        tool.display.push_str(" (ARM64)");
+                    }
+                }
+                out.push(tool);
             }
         }
     }
-    let mut dirs = vec![root.join("compatibilitytools.d")];
-    dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
-    dirs.push(PathBuf::from("/usr/local/share/steam/compatibilitytools.d"));
     for base in dirs {
         let Ok(entries) = std::fs::read_dir(&base) else { continue };
         for e in entries.flatten() {
@@ -80,7 +129,7 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
                 if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name == name) {
                     continue;
                 }
-                out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
+                out.push(CompatTool { app_id: None, name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
             }
         }
     }
@@ -131,17 +180,37 @@ pub fn forced_tool(root: &Path, app: AppId) -> bool {
 /// default, else the best installed Proton (Experimental, then the newest).
 pub fn tool_for(root: &Path, app: AppId) -> Option<CompatTool> {
     let tools = compat_tools(root);
-    if let Some((name, _)) = mapped_tool(root, app) {
-        if let Some(t) = tools.iter().find(|t| t.name.eq_ignore_ascii_case(&name)) {
-            return Some(t.clone());
-        }
+    let mapped = mapped_tool(root, app);
+    select_tool(tools, mapped.as_ref().map(|(name, _)| name.as_str()), cfg!(target_arch = "aarch64"))
+}
+
+/// Look up the exact registration first, including a user's custom tool.
+pub fn named_tool(root: &Path, name: &str) -> Option<CompatTool> {
+    find_tool(&compat_tools(root), name).cloned()
+}
+
+fn find_tool<'a>(tools: &'a [CompatTool], name: &str) -> Option<&'a CompatTool> {
+    tools.iter().find(|t| t.name.eq_ignore_ascii_case(name)).or_else(|| {
+        // Older Armada versions registered Proton 11 separately under this key.
+        let id = if name.eq_ignore_ascii_case("proton11_arm64") { PROTON_11_ARM64 } else { name.parse().ok()? };
+        tools.iter().find(|t| t.app_id == Some(id))
+    })
+}
+
+fn select_tool(tools: Vec<CompatTool>, mapped: Option<&str>, arm64: bool) -> Option<CompatTool> {
+    if let Some(t) = mapped.and_then(|name| find_tool(&tools, name)) {
+        return Some(t.clone());
     }
-    let rank = |t: &CompatTool| -> (u8, u32) {
-        if t.name == "proton_experimental" {
-            return (2, 0);
+    // Only the automatic choice prefers the host architecture. Otherwise an
+    // x86 Experimental install could outrank even a native stable release.
+    let rank = |t: &CompatTool| {
+        let native = t.arm64() == arm64;
+        if matches!(t.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
+            return (native, 2, 0);
         }
-        let n = t.name.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
-        (u8::from(n > 0), n)
+        let name = t.name.strip_suffix("-arm64").unwrap_or(&t.name);
+        let n: u32 = name.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
+        (native, u8::from(n > 0), n)
     };
     tools.into_iter().max_by_key(rank)
 }
@@ -208,6 +277,63 @@ mod tests {
         assert_eq!(valve_internal_name("Proton 3.16").as_deref(), Some("proton_316"));
         assert_eq!(valve_internal_name("Proton EasyAntiCheat Runtime"), None);
         assert_eq!(valve_internal_name("Steam Linux Runtime 3.0 (sniper)"), None);
+    }
+
+    #[test]
+    fn proton_architecture_and_explicit_mappings() {
+        let root = std::env::temp_dir().join(format!("aurora-proton-arch-{}-{:?}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        let apps = root.join("steamapps");
+        // Identical display names, as seen when the architecture suffix is
+        // absent. Both ARM and x86 versions must remain separately selectable.
+        for (id, name, runtime) in [
+            (1493710, "Proton Experimental", 4183110),
+            (4427310, "Proton Experimental", 4185400),
+            (4628710, "Proton 11.0", 4183110),
+            (4628740, "Proton 11.0", 4185400),
+            (1234567, "Proton 12.0", 4185400),
+        ] {
+            let dir = apps.join("common").join(id.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("proton"), b"").unwrap();
+            std::fs::write(dir.join("toolmanifest.vdf"), format!(r#""manifest" {{ "require_tool_appid" "{runtime}" }}"#)).unwrap();
+            std::fs::write(
+                apps.join(format!("appmanifest_{id}.acf")),
+                format!(r#""AppState" {{ "appid" "{id}" "name" "{name}" "installdir" "{id}" }}"#),
+            ).unwrap();
+        }
+        let custom = root.join("compatibilitytools.d").join("cachyos");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("proton"), b"").unwrap();
+        std::fs::write(custom.join("toolmanifest.vdf"), r#""manifest" { "require_tool_appid" "4185400" }"#).unwrap();
+        std::fs::write(
+            custom.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "proton-cachyos-11.0-arm64" { "install_path" "." } } }"#,
+        ).unwrap();
+
+        let mut tools = compat_tools_in(&root, [root.join("compatibilitytools.d")]);
+        assert_eq!(tools.len(), 6);
+        for _ in 0..2 {
+            assert_eq!(select_tool(tools.clone(), None, true).unwrap().app_id, Some(4427310));
+            assert_eq!(select_tool(tools.clone(), None, false).unwrap().app_id, Some(1493710));
+            for (key, id, runtime) in [
+                ("proton_11", 4628710, 4183110),
+                ("proton_11-arm64", 4628740, 4185400),
+                ("proton11_arm64", 4628740, 4185400),
+                ("proton_experimental", 1493710, 4183110),
+                ("proton-experimental-arm64", 4427310, 4185400),
+                ("4427310", 4427310, 4185400),
+                ("proton_12-arm64", 1234567, 4185400),
+            ] {
+                let picked = select_tool(tools.clone(), Some(key), runtime != 4185400).unwrap();
+                assert_eq!((picked.app_id, picked.runtime_app), (Some(id), Some(runtime)), "{key}");
+            }
+            let picked = select_tool(tools.clone(), Some("proton-cachyos-11.0-arm64"), false).unwrap();
+            assert_eq!((picked.app_id, picked.dir), (None, custom.clone()));
+            tools.reverse();
+        }
+        tools.retain(|t| !matches!(t.app_id, Some(4427310 | 1234567)));
+        assert_eq!(select_tool(tools, None, true).unwrap().app_id, Some(4628740));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

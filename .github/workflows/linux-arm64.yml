@@ -38,23 +38,32 @@ jobs:
         with:
           cache-on-failure: true
       - name: Compile Aurora and Linux helpers
-        run: cargo build --release --locked -p aurora -p steamhost -p vk_overlay -p html_shim -p html_helper
+        run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
       - name: Verify native binaries and package
         run: |
           name=Aurora-Linux-aarch64
           mkdir -p "dist/$name"
-          for binary in aurora steamhost libVkLayer_aurora_overlay.so libaurora_htmlsurface.so aurora-html-helper; do
+          for binary in aurora libVkLayer_aurora_overlay.so libaurora_htmlsurface.so aurora-html-helper; do
             file="target/release/$binary"
             readelf -h "$file" | grep -E 'Machine: +AArch64$'
             ldd "$file" > "$RUNNER_TEMP/dependencies.txt"
-            if grep 'not found' "$RUNNER_TEMP/dependencies.txt"; then exit 1; fi
+            if grep -E 'not found|steamclient\.so|steamwebhelper' "$RUNNER_TEMP/dependencies.txt"; then exit 1; fi
             cp "$file" "dist/$name/"
           done
           cp LICENSE README.md "dist/$name/"
           cp assets/icon-256.png "dist/$name/icon.png"
           cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
+          mkdir -p "dist/$name/libexec"
+          mv "dist/$name/aurora-html-helper" "dist/$name/libexec/"
+          install -m 755 packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
+          install -m 644 packaging/odin3/libexec/odin-session.py "dist/$name/libexec/"
+          sh -n "dist/$name/launch-aurora"
+          sh -n "dist/$name/aurora-html-helper"
+          python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("packaging/odin3/libexec/odin-session.py").read_text())'
           cd dist
           tar -czf "$name.tar.gz" "$name"
+          tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
+          if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.(so|dll))$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Verify the demo window without a Steam account
         env:
@@ -84,8 +93,8 @@ jobs:
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
-          cargo test --release --locked -p client --lib -- non_steam_ steam_handoff_
-          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: legacy_shortcuts_match_by_options_and_preserve_existing_metadata
+          cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_prefers_ launch_host_policy_ proton_architecture_
+          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut
       - uses: actions/upload-artifact@v7
         with:
           name: Aurora-Linux-aarch64

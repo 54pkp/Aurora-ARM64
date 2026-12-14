@@ -39,6 +39,9 @@ pub(crate) fn mode_for_launch(app: &OwnedApp, install_dir: &Path, controller: u8
 }
 
 pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8, host_ready: bool) -> LaunchMode {
+    // The Linux ARM64 package is a standalone client. Do not let an old
+    // helper left next to an upgraded executable re-enable the Valve host.
+    let host_ready = host_ready && !STANDALONE_ARM;
     #[cfg(not(windows))]
     let force_official = prefer_official();
     #[cfg(windows)]
@@ -483,7 +486,12 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
 pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::parse(&args.user);
-    let mut cmd = finish(app, install_dir, &opts, command(app, install_dir, &opts, &connect)?);
+    let mut cmd = command(app, install_dir, &opts, &connect)?;
+    if STANDALONE_ARM {
+        apply_sdl_controller_env(&mut cmd, false);
+        cmd.env_remove("AURORA_ODIN_SESSION");
+    }
+    let mut cmd = finish(app, install_dir, &opts, cmd);
     #[cfg(target_os = "linux")]
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
@@ -625,6 +633,10 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
             return Err(format!("working directory not found: {}", cwd.display()));
         }
         let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id)?;
+        if STANDALONE_ARM {
+            apply_sdl_controller_env(&mut cmd, false);
+            cmd.env_remove("AURORA_ODIN_SESSION");
+        }
         cmd.current_dir(cwd);
         if let Some(id) = steam_app_id.filter(|&id| id != 0) {
             // Steamworks CGameID for a shortcut: ModID = shortcuts.vdf appid,
@@ -1359,9 +1371,14 @@ fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {
 
 // ------------------------------------------------------------ headless host
 
+pub const STANDALONE_ARM: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
 /// The `steamhost` helper: shipped next to the app, or (in dev) found in the
 /// build output or named by `STEAMHOST_BIN`.
 fn steamhost_bin() -> Option<PathBuf> {
+    if STANDALONE_ARM {
+        return None;
+    }
     if let Some(p) = std::env::var_os("STEAMHOST_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
@@ -1423,6 +1440,9 @@ static SETTINGS_CACHE: Mutex<Option<(std::time::Instant, Vec<(SteamSetting, Opti
 
 /// One of Steam's own settings, `None` without a Steam install.
 pub fn steam_setting(s: SteamSetting) -> Option<bool> {
+    if STANDALONE_ARM {
+        return None;
+    }
     let mut cache = SETTINGS_CACHE.lock().unwrap();
     if cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2)) {
         let root = local::find_steam_root();
@@ -1434,6 +1454,9 @@ pub fn steam_setting(s: SteamSetting) -> Option<bool> {
 
 /// Change one of Steam's own settings (only while Steam isn't running).
 pub fn set_steam_setting(s: SteamSetting, on: bool) -> Result<(), String> {
+    if STANDALONE_ARM {
+        return Err("The standalone client does not change Steam preferences.".to_owned());
+    }
     if let Some(why) = steam_settings_locked() {
         return Err(why.into());
     }
@@ -1465,7 +1488,9 @@ pub fn gameplay_downloads() -> bool {
 /// the game runs). Shader pre-caching (the downloads) is left as it is.
 /// Skipped while Steam is running, since it would overwrite the file.
 pub fn apply_steam_prefs() {
-    if steam_settings_locked().is_some() {
+    // Launching through Aurora must not copy download, shader or library
+    // preferences into the user's separate official client installation.
+    if STANDALONE_ARM || steam_settings_locked().is_some() {
         return;
     }
     let Some(root) = local::find_steam_root() else { return };
@@ -2803,7 +2828,7 @@ mod linux {
         let own = choice
             .clone()
             .filter(|c| c != super::NATIVE && c != super::DEFAULT_PROTON)
-            .and_then(|name| root.as_deref().and_then(|r| compat::compat_tools(r).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name))));
+            .and_then(|name| root.as_deref().and_then(|r| compat::named_tool(r, &name)));
         let forced = !want_native
             && (choice.as_deref() == Some(super::DEFAULT_PROTON) || own.is_some() || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id)));
         // A Linux build, unless the player forced a compatibility tool.
@@ -2819,7 +2844,7 @@ mod linux {
         // The player's choice for this game wins, then their global choice in
         // Aurora, then Steam's mapping, then the best installed Proton.
         let tool = own
-            .or_else(|| super::proton_override().and_then(|name| compat::compat_tools(&root).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name))))
+            .or_else(|| super::proton_override().and_then(|name| compat::named_tool(&root, &name)))
             .or_else(|| compat::tool_for(&root, app.app_id))
             .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
         if !install_dir.join(normalize(&windows.executable)).exists() {
@@ -2863,7 +2888,7 @@ mod linux {
             let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
             let tool = super::proton_override()
-                .and_then(|name| compat::compat_tools(&root).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name)))
+                .and_then(|name| compat::named_tool(&root, &name))
                 .or_else(|| compat::tool_for(&root, id))
                 .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
@@ -2911,6 +2936,35 @@ mod linux {
             }
             None => Command::new(tool.script()),
         }
+    }
+
+    #[test]
+    fn proton_architecture_runtime_command() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-proton-command-{}-{nonce}", std::process::id()));
+        let apps = root.join("steamapps");
+        for (runtime, name) in [(4183110, "SteamLinuxRuntime_4"), (4185400, "SteamLinuxRuntime_4-arm64")] {
+            let dir = apps.join("common").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("_v2-entry-point"), b"").unwrap();
+            std::fs::write(
+                apps.join(format!("appmanifest_{runtime}.acf")),
+                format!(r#""AppState" {{ "appid" "{runtime}" "installdir" "{name}" }}"#),
+            ).unwrap();
+        }
+        let tool = CompatTool {
+            app_id: Some(4628740),
+            name: "proton_11-arm64".into(),
+            display: "Proton 11.0 (ARM64)".into(),
+            dir: apps.join("common/Proton 11.0 (ARM64)"),
+            runtime_app: Some(4185400),
+        };
+        // Inspect the command only. No executable or real prefix is needed.
+        let cmd = proton_base(&tool, &root);
+        assert_eq!(cmd.get_program(), apps.join("common/SteamLinuxRuntime_4-arm64/_v2-entry-point").as_os_str());
+        assert_eq!(cmd.get_args().last(), Some(tool.script().as_os_str()));
+        assert!(!apps.join("compatdata").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Our steamclient DLL for a Proton game (matching its bitness), unless
@@ -3547,7 +3601,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_headless_for_regular_and_anti_cheat_games() {
+    fn launch_host_policy_matches_the_target_architecture() {
         let dir = std::env::temp_dir().join(format!("aurora-headless-default-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (executable, os) = if cfg!(windows) { ("game.exe", "windows") } else { ("game", "linux") };
@@ -3566,8 +3620,15 @@ mod tests {
         let protected = mode_with_host(&app, &dir, 2, true);
         let fallback = mode_with_host(&app, &dir, 2, false);
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(regular, LaunchMode::HeadlessHost { steam_drm: false });
-        assert_eq!(protected, LaunchMode::HeadlessHost { steam_drm: false });
+        if STANDALONE_ARM {
+            assert!(steamhost_bin().is_none());
+            assert!(!headless_host_available());
+            assert!(matches!(regular, LaunchMode::NoSteam { .. }));
+            assert_eq!(protected, fallback);
+        } else {
+            assert_eq!(regular, LaunchMode::HeadlessHost { steam_drm: false });
+            assert_eq!(protected, LaunchMode::HeadlessHost { steam_drm: false });
+        }
         assert_eq!(fallback, LaunchMode::OfficialSteam { anti_cheat: "Valve Anti-Cheat".into() });
     }
 

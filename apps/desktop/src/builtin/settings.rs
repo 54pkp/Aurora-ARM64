@@ -490,6 +490,18 @@ fn downloads(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
 /// compiling shaders before a game starts.
 fn steam_download_settings(ui: &mut Ui, t: &Theme) {
     use client::SteamSetting as S;
+    if client::STANDALONE_ARM {
+        #[cfg(target_os = "linux")]
+        {
+            let mut on = client::shaders::precompile();
+            switch(ui, t, t!("Compile shaders before a game starts"),
+                t!("Compile missing Vulkan shaders on launch instead of running Steam's background shader worker."), &mut on);
+            if on != client::shaders::precompile() {
+                client::shaders::set_precompile(on);
+            }
+        }
+        return;
+    }
     ui.add_space(18.0);
     ui.label(w::text_semibold(t!("While playing"), 15.0, t.text));
     ui.add_space(6.0);
