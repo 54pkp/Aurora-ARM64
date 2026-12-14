@@ -24,6 +24,21 @@
 
 # Aurora
 
+## Linux ARM64 fork
+
+Download the `Aurora-Linux-aarch64` artifact from a successful [ARM64 build](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml). Extract the artifact, then run these commands on Linux ARM64 to preview the handheld UI with demo data.
+
+```sh
+sha256sum -c Aurora-Linux-aarch64.tar.gz.sha256
+tar -xzf Aurora-Linux-aarch64.tar.gz
+cd Aurora-Linux-aarch64
+./aurora --separate --demo --no-local --no-auto-login --steam-deck=window
+```
+
+The ARM64 package uses the system SDL3 library for controllers. On X11 it requires `libxkbcommon-x11.so.0`. The optional in-game HTML helper uses WebKitGTK 4.1 or 4.0. The build tests cover the demo UI. Steam sign-in, Proton and game launches on ARM64 need separate validation.
+
+## Upstream overview
+
 **A fast, lightweight native Steam client for Linux and Windows, written in Rust.**
 
 No embedded Chromium, no fleet of `steamwebhelper` processes. Aurora draws your
