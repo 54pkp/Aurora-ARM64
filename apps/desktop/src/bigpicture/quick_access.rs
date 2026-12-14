@@ -290,6 +290,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     let width = (660.0 * s).min(screen.width() * 0.90);
+    if bp.surface == super::PictureSurface::Drawer
+        && super::menu::retracted(drawer.closing.is_some(), e, width, ui.ctx().pixels_per_point())
+    {
+        ui.ctx().request_repaint();
+        return;
+    }
     let (panel, outside) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
     if outside && drawer.closing.is_none() {
         drawer.close(now);

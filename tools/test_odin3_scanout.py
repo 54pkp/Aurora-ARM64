@@ -100,6 +100,31 @@ class Trial(unittest.TestCase):
                 data, [1_000_000_000, 1_050_000_000, 2_600_000_000, 3_000_000_000]
             )
 
+    def test_release_marks_do_not_count_resource_teardown_as_visible_time(self):
+        measure = scan["release_metrics"]
+        trace = "aurora-layer-ui: closed 1001000\naurora-layer-release: unmap 1201000\naurora-layer-release: destroy 3201000\n"
+        self.assertIsNone(measure("", 1000, 4001000))
+        self.assertIsNone(measure("aurora-layer-ui: closed 1001000", 1000, 4001000))
+        self.assertEqual(
+            measure(trace, 1000, 4001000),
+            {
+                "back_to_ui_ms": 1,
+                "back_to_unmap_flush_ms": 1.2,
+                "egl_and_destroy_ms": 2,
+                "exit_and_poll_ms": 0.8,
+            },
+        )
+        for invalid in (
+            trace * 2,
+            trace.replace("unmap", "bad"),
+            trace.replace("1201000", "3202000"),
+            trace.replace("3201000", "4201000"),
+            trace.replace("1001000", "999"),
+            trace.partition("\n")[2],
+        ):
+            with self.assertRaises(RuntimeError):
+                measure(invalid, 1000, 4001000)
+
     def test_long_gap_is_submit_span_plus_wait_change(self):
         row = self.measure(sample())["phases"]["menu"]
         info = row["spacing"]
@@ -512,6 +537,54 @@ width: 1080 px, height: 1920 px, refresh: 120.000 Hz,
             mode = json.loads((Path(d) / "nested").read_bytes())[0]["data"][0]["mode"]
             self.assertEqual(mode["basic"]["refreshRate"], 60000)
             self.assertNotIn("refreshRate", mode)
+
+    def test_jay_virtual_cannot_be_used_as_a_panel_or_change_other_backends(self):
+        for args in (
+            ["jay-virtual", "--panel", "--jay-sha256", "a" * 64],
+            ["jay-virtual", "--rehearse"],
+            ["jay-virtual", "--rehearse", "--jay-sha256", "a" * 64, "--lab", "on"],
+            ["kwin", "--rehearse", "--jay-sha256", "a" * 64],
+        ):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(os, "geteuid", return_value=1000, create=True),
+                mock.patch("sys.argv", ["trial", "private", *args]),
+                self.assertRaisesRegex(RuntimeError, "Jay"),
+            ):
+                scan["main"]()
+        with tempfile.TemporaryDirectory() as d:
+            destination = Path(d)
+            (destination / "jay-virtual").write_bytes(b"invalid artifact")
+            cmd = []
+            with self.assertRaisesRegex(RuntimeError, "unexpected Jay lab artifact"):
+                scan["bind_jay"](cmd, destination, "0" * 64)
+            self.assertEqual(cmd, [])
+
+    def test_jay_checks_parent_and_both_commands(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(os, "readlink", return_value="/app/jay-virtual") as link,
+        ):
+            proc = Path(d)
+            for pid in ("10", "11"):
+                (proc / pid).mkdir()
+                (proc / pid / "cmdline").write_bytes(
+                    b"/app/jay-virtual\0run\0--backends\0headless\0"
+                )
+            (proc / "11" / "status").write_text("Name:\tjay\nPPid:\t10\n")
+            self.assertTrue(scan["jay_child"](10, 11, proc))
+            self.assertFalse(scan["jay_child"](9, 11, proc))
+            link.return_value = "/app/something-else"
+            self.assertFalse(scan["jay_child"](10, 11, proc))
+            link.return_value = "/app/jay-virtual"
+            (proc / "11" / "cmdline").write_bytes(
+                b"/app/jay-virtual\0run\0--backends\0metal\0"
+            )
+            self.assertFalse(scan["jay_child"](10, 11, proc))
+        self.assertEqual(
+            scan["evidence"]({"scope": "virtual", "report": {"zero_copy": 120}}),
+            {"scope": "virtual", "physical": None},
+        )
 
     def test_running_desktop_is_never_a_test_seat(self):
         with mock.patch.dict(os.environ, {}, clear=True):

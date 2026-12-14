@@ -73,7 +73,7 @@ def check_virtual_mode(output, hz, rotate=True):
         or f"output_transform: {rotation}," not in output
         or "logical_width: 1920, logical_height: 1080" not in output
     ):
-        raise RuntimeError(f"unexpected virtual KWin mode: {current}")
+        raise RuntimeError(f"unexpected virtual display mode: {current}")
     return {"width": w, "height": h, "hz": hz, "rotation": 270 if rotate else 0}
 
 

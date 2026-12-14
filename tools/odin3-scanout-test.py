@@ -9,6 +9,7 @@ compositor. Only the disposable compositor receives the physical seat.
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -132,6 +133,27 @@ def spacing(commits, hz):
         ),
         "long_events": events[:16],
         "long_truncated": len(events) > 16,
+    }
+
+
+def release_metrics(log, sent, observed):
+    """Separate surface release from object teardown and test polling."""
+    stages = re.findall(r"aurora-layer-release: (\w+) (\d+)", log)
+    if not stages:  # Control or old client without the probe.
+        return None
+    ui = re.findall(r"aurora-layer-ui: closed (\d+)", log)
+    require(
+        len(ui) == 1 and [s for s, _ in stages] == ["unmap", "destroy"],
+        "missing or duplicate release marker",
+    )
+    close = int(ui[0])
+    unmap, destroy = (int(value) for _, value in stages)
+    require(sent <= close <= unmap <= destroy <= observed, "inconsistent release order")
+    return {
+        "back_to_ui_ms": round((close - sent) / 1e6, 3),
+        "back_to_unmap_flush_ms": round((unmap - sent) / 1e6, 3),
+        "egl_and_destroy_ms": round((destroy - unmap) / 1e6, 3),
+        "exit_and_poll_ms": round((observed - destroy) / 1e6, 3),
     }
 
 
@@ -726,6 +748,9 @@ def client(args):
             "unexpected Guide presentation",
         )
         result["guide_present_ns"] = stamps
+        result["release"] = release_metrics(text(), close_sent, closed)
+        if args.control:
+            require(result["release"] is None, "unexpected control layer release")
         result["idle_repaints"] = {
             "submitted": text().count("aurora-layer-idle: submit "),
             "unchanged": text().count("aurora-layer-idle: unchanged "),
@@ -744,12 +769,103 @@ def client(args):
         print(json.dumps({"result": result}), flush=True)
 
 
+def bind_jay(cmd, root, digest):
+    """Expose card identity to Jay's enumeration, never the primary device."""
+    binary = root / "jay-virtual"
+    require(
+        binary.resolve(strict=True) == binary
+        and binary.is_file()
+        and binary.stat().st_size <= 96 * 1024**2
+        and hashlib.sha256(binary.read_bytes()).hexdigest() == digest,
+        "unexpected Jay lab artifact",
+    )
+    card = Path("/sys/class/drm/card1")
+    render = Path("/sys/class/drm/renderD128")
+    node = card.resolve(strict=True)
+    require(
+        node.name == "card1"
+        and node.parent == render.resolve(strict=True).parent
+        and (node / "dev").read_text().strip() == "226:1",
+        "unexpected virtual device metadata",
+    )
+    cmd.extend(
+        [
+            "--ro-bind",
+            str(binary),
+            "/app/jay-virtual",
+            "--symlink",
+            str(node),
+            str(card),
+            "--symlink",
+            str(node),
+            "/sys/dev/char/226:1",
+            "--dir",
+            "/sys/bus/drm/devices",
+        ]
+    )
+
+
+def start_jay(config, env):
+    sandbox_check()
+    require(
+        list(Path("/dev/dri").iterdir()) == [Path("/dev/dri/renderD128")],
+        "lab needs only a render node",
+    )
+    dest = config / "jay"
+    dest.mkdir()
+    with (dest / "config.toml").open("x") as file:
+        # Jay allows one fullscreen window per workspace. Keep the
+        # disposable launcher available on its own workspace so the
+        # subsequent test client can acquire true fullscreen.
+        file.write(
+            "[xwayland]\nenabled=false\n\n[[windows]]\n"
+            'match.app-id = "SteamInRust"\nmatch.fullscreen = true\n'
+            'action = {type = "move-to-workspace", name = "home"}\n'
+        )
+    env["JAY_ODIN_VIRTUAL_GBM"] = "1"
+    return ["/app/jay-virtual", "run", "--backends", "headless"]
+
+
+def configure_jay(display, hz):
+    env = dict(os.environ, WAYLAND_DISPLAY=display)
+    binary = "/app/jay-virtual"
+    output = ["output", "VO-odin"]
+    for flags in (
+        ["virtual-output", "create", "odin"],
+        [*output, "enable"],
+        [*output, "mode", "1080", "1920", str(hz)],
+        [*output, "transform", "rotate-270"],
+    ):
+        done = subprocess.run(
+            [binary, "randr", *flags],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        require(
+            not done.returncode and not done.stderr.strip(),
+            "Jay virtual output: " + done.stderr[-256:],
+        )
+    files = list((Path.home() / ".local/share/jay/logs/jay").glob("jay-*.txt"))
+    require(
+        len(files) == 1
+        and "Odin virtual GBM enabled on renderD128"
+        in files[0].read_text(errors="replace"),
+        "no render-only adapter",
+    )
+
+
 def sandbox(root, args, display=None):
     # In a rehearsal, both sides live in this namespace. On a panel run only
     # bind the private compositor socket. No login profiles, other display
     # sockets, gamepads, KMS, system D-Bus or network reach the test client.
     tools = runpy.run_path(str(SCRIPT.with_name("odin3-wayland-probe.py")))
     cmd = tools["isolation"]()
+    if args.compositor == "jay-virtual":
+        require(not display and args.rehearse, "Jay only supports a private rehearsal")
+        bind_jay(cmd, root, args.jay_sha256)
     for f, dest in [
         (SCRIPT, "/app/test.py"),
         (SCRIPT.with_name("odin3-wayland-probe.py"), "/app/odin3-wayland-probe.py"),
@@ -827,6 +943,7 @@ def switches(args):
         [args.compositor, "--hz", str(args.hz)]
         + (["--pre-rotate"] if args.pre_rotate else [])
         + (["--rgba8"] if args.rgba8 else [])
+        + (["--jay-sha256", args.jay_sha256] if args.jay_sha256 else [])
         + ["--lab", args.lab]
         + (["--stress"] if args.stress else [])
         + (["--instant"] if args.instant else [])
@@ -882,6 +999,9 @@ def virtual_tools():
 def compositor(args, root, env):
     physical = args.panel
     config = Path(env["XDG_CONFIG_HOME"])
+    if args.compositor == "jay-virtual":
+        require(not physical, "Jay experiment is virtual only")
+        return start_jay(config, env)
     if args.compositor == "kwin":
         if physical:
             seed_kwin(
@@ -944,9 +1064,24 @@ def compositor(args, root, env):
     return [lib / "sway", "-d", "-c", p]
 
 
-def verified_socket(runtime, proc):
+def jay_child(parent, pid, proc_root=Path("/proc")):
+    """Jay forks its Wayland server. Verify the direct parent and both images."""
+    server = proc_root / str(pid)
+    owner = proc_root / str(parent)
+    expected = b"/app/jay-virtual\0run\0--backends\0headless\0"
+    return f"PPid:\t{parent}" in (server / "status").read_text().splitlines() and all(
+        Path(os.readlink(p / "exe")) == Path("/app/jay-virtual")
+        and (p / "cmdline").read_bytes() == expected
+        for p in (owner, server)
+    )
+
+
+def verified_socket(runtime, proc, *, jay=False):
     require(proc.poll() is None, "compositor exited")
     for p in runtime.glob("wayland-*"):
+        # Jay also creates a private .jay control socket.
+        if p.name.endswith(".jay"):
+            continue
         if p.is_symlink() or not p.is_socket() or p.stat().st_uid != os.geteuid():
             continue
         with socket.socket(socket.AF_UNIX) as peer:
@@ -959,9 +1094,11 @@ def verified_socket(runtime, proc):
                 "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             )
             require(
-                pid == proc.pid and uid == os.geteuid(), "unexpected compositor owner"
+                uid == os.geteuid()
+                and (jay_child(proc.pid, pid) if jay else pid == proc.pid),
+                "unexpected compositor owner",
             )
-            return p
+            return (p, pid) if jay else p
     return None
 
 
@@ -1255,11 +1392,13 @@ def execute(args):
     with tempfile.TemporaryFile() as log:
         try:
             with running(launch, env=server_env, stderr=log, stdout=log) as server:
+                jay = args.compositor == "jay-virtual"
 
                 def display_ready():
-                    return verified_socket(runtime, server)
+                    return verified_socket(runtime, server, jay=jay)
 
-                display = ready(display_ready, 7)
+                connection = ready(display_ready, 7)
+                display, render_pid = connection if jay else (connection, server.pid)
                 time.sleep(0.4)
                 if args.panel:
                     cmd = sandbox(root, args, display)
@@ -1272,12 +1411,15 @@ def execute(args):
                         *switches(args),
                     ]
                     env["WAYLAND_DISPLAY"] = display.name
-                    if args.compositor == "kwin":
+                    if args.compositor == "jay-virtual":
+                        configure_jay(display.name, args.hz)
+                        result["jay_sha256"] = args.jay_sha256
+                    if args.compositor in ("kwin", "jay-virtual"):
                         result["output"] = virtual_tools()["read_virtual_mode"](
                             display.name, args.hz
                         )
                     if args.stress:
-                        env["AURORA_STRESS_COMPOSITOR"] = str(server.pid)
+                        env["AURORA_STRESS_COMPOSITOR"] = str(render_pid)
                 with running(cmd, env=env, stdout=subprocess.PIPE, text=True) as guest:
                     for line in guest.stdout:
                         message = json.loads(line)
@@ -1287,7 +1429,7 @@ def execute(args):
                                 stage in PHASES and stage not in result["resources"],
                                 "unexpected phase",
                             )
-                            result["resources"][stage] = resources(server.pid)
+                            result["resources"][stage] = resources(render_pid)
                             if args.panel:
                                 initial = time.monotonic()
                                 records = result["observations"][stage] = []
@@ -1339,7 +1481,7 @@ def execute(args):
     if not args.stress:
         result["scanout"] = evidence(result, parse_flips(raw) if args.flips else None)
         for p in result["report"]["phases"].values():
-            if not args.panel and args.compositor == "kwin":
+            if not args.panel and args.compositor in ("kwin", "jay-virtual"):
                 virtual_tools()["check_virtual_feedback"](p["refresh_ns"], args.hz)
             p.pop("_feedback", None)
     print(json.dumps(result), flush=True)
@@ -1425,7 +1567,10 @@ def check_panel(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    p.add_argument("compositor", choices=["kwin", "sway", "sway-vk"])
+    p.add_argument("compositor", choices=["kwin", "sway", "sway-vk", "jay-virtual"])
+    p.add_argument(
+        "--jay-sha256", help="expected jay-virtual digest, for isolated Jay only"
+    )
     p.add_argument("--lab", choices=("stock", "on", "off"), default="stock")
     p.add_argument("--hz", type=int, choices=[60, 120], default=120)
     p.add_argument("--pre-rotate", action="store_true")
@@ -1517,6 +1662,16 @@ def main():
     args.stress |= args.pages
     require(not (args.rgba8 and args.stress), "RGBA trials require timed presentation")
     require(not (args.panel and args.stress), "stress trials must be virtual")
+    if args.compositor == "jay-virtual":
+        require(
+            not args.panel
+            and args.lab == "stock"
+            and not args.screens
+            and re.fullmatch("[0-9a-f]{64}", args.jay_sha256 or ""),
+            "Jay requires isolated virtual trials and a trusted digest",
+        )
+    else:
+        require(args.jay_sha256 is None, "unexpected Jay digest")
     if args.compositor == "kwin":
         require(
             args.lab == "stock",

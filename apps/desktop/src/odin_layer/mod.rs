@@ -236,6 +236,7 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> R
     // The first commit must be empty. No EGL surface until configure/ack.
     surface.commit();
     let mut renderer = None;
+    let mut has_buffer = false;
     let mut presentation = None;
     let started = std::time::Instant::now();
     loop {
@@ -308,6 +309,19 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> R
                 }
             }
             renderer.as_mut().unwrap().paint(frame, size)?;
+            has_buffer = true;
+        }
+    }
+    // Remove the full-output layer before blocking in EGL teardown. A
+    // null-buffer commit unmaps a layer surface without destroying the
+    // native window that EGL still owns. The controller gate still waits
+    // for Message::Closed after EGL and the connection have been released.
+    if has_buffer && !state.closed {
+        surface.attach(None, 0, 0);
+        surface.commit();
+        conn.flush()?;
+        if presentation.is_some() {
+            mark_teardown("unmap");
         }
     }
     drop(renderer);
@@ -317,5 +331,19 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> R
         shell.destroy();
     }
     conn.flush()?;
+    if presentation.is_some() {
+        mark_teardown("destroy");
+    }
     Ok(())
+}
+
+// A probe label is available only on disposable, signed-out test surfaces.
+// These timestamps bound client work. They do not imply KMS completion.
+fn mark_teardown(stage: &str) {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts refers to writable timespec storage.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        let ns = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
+        eprintln!("aurora-layer-release: {stage} {ns}");
+    }
 }

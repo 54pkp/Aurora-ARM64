@@ -134,6 +134,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     let width = (560.0 * s).min(screen.width() * 0.92);
+    if bp.surface == super::PictureSurface::Drawer
+        && retracted(menu.closing.is_some(), e, width, ui.ctx().pixels_per_point())
+    {
+        ui.ctx().request_repaint();
+        return;
+    }
     let (panel, outside) = drawer_panel(ui, &t, screen, width, s, e, "bp-menu");
 
     if outside && menu.closing.is_none() {
@@ -540,6 +546,17 @@ fn drawer_extent(now: f64, opened: f64, closing: Option<f64>, secs: f32) -> f32 
     open * closing.map_or(1.0, |at| 1.0 - ease((now - at) as f32 / secs))
 }
 
+// The in-game layer covers the entire output. Stop keeping it mapped for
+// the tail of a cubic slide once no panel pixel centre is covered and both
+// the scrim (u8 alpha) and the shadow are gone. Leave the opening intact.
+pub(super) fn retracted(closing: bool, extent: f32, width: f32, ppp: f32) -> bool {
+    closing
+        && (0.0..1.0 / 150.0).contains(&extent)
+        && width > 0.0
+        && ppp > 0.0
+        && extent * width * ppp < 0.5
+}
+
 pub(super) fn drawer_panel(ui: &Ui, t: &Theme, screen: Rect, width: f32, s: f32, e: f32, key: &str) -> (Rect, bool) {
     let panel = Rect::from_min_size(pos2(screen.right() - width * e, screen.top()), vec2(width, screen.height()));
     let outside = Rect::from_min_max(screen.min, pos2(panel.left(), screen.bottom()));
@@ -731,6 +748,22 @@ impl DrawerRows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_layer_respects_physical_pixels_and_transparency() {
+        assert!(!retracted(false, 0.0, 560.0, 1.0));
+        assert!(!retracted(true, 0.01, 20.0, 1.0));
+        assert!(!retracted(true, 0.001, 500.0, 1.0));
+        assert!(!retracted(true, 0.0005, 500.0, 2.0));
+        assert!(retracted(true, 0.0005, 500.0, 1.0));
+        assert!(!retracted(true, f32::NAN, 500.0, 1.0));
+        assert!(!retracted(true, 0.0001, 500.0, 0.0));
+        for (width, secs) in [(560.0, 0.28), (660.0, 0.24)] {
+            let close = |elapsed| drawer_extent(1.0 + elapsed, 0.0, Some(1.0), secs);
+            assert!(!retracted(true, close(f64::from(secs) * 0.88), width, 1.0));
+            assert!(retracted(true, close(f64::from(secs) * 0.92), width, 1.0));
+        }
+    }
 
     #[test]
     fn instant_drawers_open_fully_and_release_on_the_close_event() {
