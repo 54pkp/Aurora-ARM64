@@ -288,6 +288,9 @@ def shell_environment(args):
         os.environ, WAYLAND_DEBUG="client", AURORA_MENU_PROBE="1" if args.menu else "0"
     )
     env.pop("AURORA_ODIN_GAME_LSFG", None)
+    # Model the inherited Armada login without changing the system session.
+    env["ENABLE_GAMESCOPE_WSI"] = "1"
+    env.pop("DISABLE_GAMESCOPE_WSI", None)
     if args.name == "kwin" or args.hz == 120:
         env.pop("DISABLE_LSFG_SGSR", None)
     else:
@@ -299,7 +302,9 @@ def verify_shell_graphics(pid, env):
     items = proc(pid, "environ").read_bytes().split(b"\0")
     saved = "set:" + env["DISABLE_LSFG_SGSR"] if "DISABLE_LSFG_SGSR" in env else "unset"
     require(
-        b"DISABLE_LSFG_SGSR=1" in items
+        b"DISABLE_GAMESCOPE_WSI=1" in items
+        and not any(item.startswith(b"ENABLE_GAMESCOPE_WSI=") for item in items)
+        and b"DISABLE_LSFG_SGSR=1" in items
         and ("AURORA_ODIN_GAME_LSFG=" + saved).encode() in items
         and "libVkLayer_LSFG_SGSR.so" not in proc(pid, "maps").read_text(),
         "session effects isolation failed",

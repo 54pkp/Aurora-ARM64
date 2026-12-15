@@ -6,3 +6,9 @@ else
   export AURORA_ODIN_GAME_LSFG=unset
 fi
 export DISABLE_LSFG_SGSR=1
+
+# Armada's login script exports this before it sources the session entry,
+# even when that entry execs a standalone KWin or Sway compositor. The
+# Gamescope layer rejects normal Wayland swapchains in Proton's Vulkan path.
+unset ENABLE_GAMESCOPE_WSI
+export DISABLE_GAMESCOPE_WSI=1
