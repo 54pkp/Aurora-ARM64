@@ -279,8 +279,10 @@ class Trial:
         app = self.spawn("aurora", [AURORA + "/launch-aurora"], env)
         while app.poll() is None and server.poll() is None and time.monotonic() - start < 5:
             time.sleep(0.02)
-            m = self.probe["metrics"](prefix(self.logs["aurora"]).decode(errors="replace"))
-            if m["native"] and m["full_size_dmabuf"] and m["full_size_frame_callbacks"] >= 2:
+            trace = prefix(self.logs["aurora"]).decode(errors="replace")
+            m = self.probe["metrics"](trace)
+            if (m["native"] and m["full_size_dmabuf"] and m["full_size_frame_callbacks"] >= 2
+                    and self.analysis.dma_callbacks(trace) >= 2):
                 break
         else:
             raise Failure("full_size_callbacks_missing")
@@ -291,10 +293,13 @@ class Trial:
         self.stage = "ui_steady"
         time.sleep(1.65 if self.args.test == "nested" else 0.65)
         self.cut(self.stage)
-        m = self.probe["metrics"](prefix(self.logs["aurora"]).decode(errors="replace"))
+        trace = prefix(self.logs["aurora"]).decode(errors="replace")
+        m = self.probe["metrics"](trace)
         self.out.update(full_size_callbacks=m["full_size_frame_callbacks"],
+                        dma_callbacks=self.analysis.dma_callbacks(trace),
                         app_gpu=self.matrix["gpu"](app.pid), pss_kib=stats(server.pid)[1])
         require(app.poll() is None and self.out["app_gpu"], "app_exit_or_no_render_fd")
+        require(self.out["dma_callbacks"] >= 2, "dma_surface_lost")
 
     def present(self, server, env):
         self.stage = "present"

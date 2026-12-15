@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from statistics import median
 
-from stages import summarize_stage
+from stages import dma_callbacks, summarize_stage
 from timing import analyze_intervals
 
 

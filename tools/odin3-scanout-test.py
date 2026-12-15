@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_right
+from collections import Counter
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
@@ -66,14 +68,14 @@ def percentiles(ns):
     ]
 
 
-def zero_runs(rows, threshold):
+def zero_runs(rows, threshold, *, paced_hz=None):
     """Count consecutive *submissions*, including discards and timeouts.
 
     A long gap records a pacing issue separately. Never infer direct scanout
     just from two consecutive samples sharing the same presentation time.
     """
     streak = longest = 0
-    first = start = previous = None
+    first = start = previous = last_slot = None
     for r in rows:
         if r["state"] != "presented" or not r["flags"] & ZERO_COPY:
             streak = 0
@@ -81,6 +83,11 @@ def zero_runs(rows, threshold):
         timestamp = r["present_ns"]
         if previous is not None and timestamp <= previous:
             streak = 0
+        if paced_hz is not None:
+            if streak and (r["slot"] != last_slot + 1
+                           or (timestamp - previous) * paced_hz > 1_500_000_000):
+                streak = 0
+            last_slot = r["slot"]
         if not streak:
             start = timestamp
         previous = timestamp
@@ -157,7 +164,7 @@ def release_metrics(log, sent, observed):
     }
 
 
-def summarize(data, edges, *, collect_keys=False):
+def summarize(data, edges, *, collect_keys=False, control=False):
     require(
         data.get("ok") and data["fullscreen"] and data["size"] == [1920, 1080],
         "not native fullscreen",
@@ -176,6 +183,22 @@ def summarize(data, edges, *, collect_keys=False):
     require(
         len(rows) == data["measured"]["submitted"] and rows, "incomplete measurements"
     )
+    require(data["hz"] in (60, 120), "unsupported submission rate")
+    require(all(a["submit_ns"] < b["submit_ns"] for a, b in zip(rows, rows[1:])),
+            "nonmonotonic submission clock")
+    require(all(r["state"] in ("presented", "discarded", "timeout") for r in rows),
+            "invalid feedback state")
+    displayed = [r for r in rows if r["state"] == "presented"]
+    require(all(r["present_ns"] >= r["submit_ns"]
+                and r["submit_to_present_ns"] == r["present_ns"] - r["submit_ns"]
+                for r in displayed), "invalid presentation delay")
+    require(all(a["present_ns"] < b["present_ns"] for a, b in zip(displayed, displayed[1:])),
+            "nonmonotonic display clock")
+    slots = "slot" in cols
+    if slots:
+        require(all(type(r["slot"]) is int and r["slot"] >= 0 for r in rows)
+                and all(a["slot"] < b["slot"] for a, b in zip(rows, rows[1:])),
+                "invalid submission slots")
     label, opened, close_sent, closed = edges
     require(label <= opened < close_sent <= closed, "inconsistent transition order")
     # Leave margin around animation and destruction. Group by commit so that
@@ -213,7 +236,6 @@ def summarize(data, edges, *, collect_keys=False):
             for i, r in enumerate(shown)
             if i
         ]
-        require(all(t >= 0 for t in intervals), "nonmonotonic display clock")
         result["phases"][name] = {
             "submitted": len(commits),
             "window_ns": [shown[0]["present_ns"], shown[-1]["present_ns"]],
@@ -223,7 +245,7 @@ def summarize(data, edges, *, collect_keys=False):
             "discarded": sum(r["state"] == "discarded" for r in commits),
             "zero": sum(bool(r["flags"] & ZERO_COPY) for r in shown),
             "hardware": sum((r["flags"] & 6) == 6 for r in shown),
-            "long": sum(t > 1.5e9 / data["hz"] for t in intervals),
+            "long": sum(t * data["hz"] > 1_500_000_000 for t in intervals),
             "interval_ms": percentiles(intervals),
             "spacing": spacing(commits, data["hz"]),
             "latency_ms": percentiles([r["submit_to_present_ns"] for r in shown]),
@@ -233,16 +255,41 @@ def summarize(data, edges, *, collect_keys=False):
             result["phases"][name]["_feedback"] = [
                 [r["sequence"], r["present_ns"]] for r in shown
             ]
-    eligible = [
-        r for r in rows if r["state"] == "presented" and r["submit_ns"] >= closed
-    ]
+    # Include transitions and gaps crossing stable-window boundaries exactly once.
+    hz = data["hz"]
+    gaps = [b["present_ns"] - a["present_ns"] for a, b in zip(displayed, displayed[1:])]
+    long = [gap for gap in gaps if gap * hz > 1_500_000_000]
+    result["pacing"] = {
+        "intervals": len(gaps),
+        "long": len(long),
+        "long_outside_stable": len(long) - sum(p["long"] for p in result["phases"].values()),
+        "long_duration_ns": sum(long),
+        "long_excess_ms": round((sum(long) * hz - len(long) * 1_000_000_000) / hz / 1e6, 3),
+        "missed_slots_between": rows[-1]["slot"] - rows[0]["slot"] + 1 - len(rows)
+        if slots else None,
+    }
+    result["paced_zero_after_close_ms"] = None
+    result["zero_copy_interruption"] = None
+    if control:
+        result.update(control_no_menu=True, opening_ms=None, teardown_ms=None,
+                      first_zero_after_close_ms=None, sustained_zero_after_close_ms=None)
+        return result
+    full, menu = (result["phases"][key] for key in ("full", "menu"))
+    # A post-close zero-copy timestamp alone does not demonstrate an interruption.
+    if (full["zero"] == full["submitted"] and menu["presented"] == menu["submitted"]
+            and menu["zero"] in (0, menu["presented"])):
+        result["zero_copy_interruption"] = menu["zero"] == 0
+    post = [r for r in rows if r["submit_ns"] >= closed]
+    if slots:
+        _, paced = zero_runs(post, result["streak_frames"], paced_hz=hz)
+        if paced is not None:
+            result["paced_zero_after_close_ms"] = round((paced - closed) / 1e6, 3)
+    eligible = [r for r in post if r["state"] == "presented"]
     restored = next((r["present_ns"] for r in eligible if r["flags"] & ZERO_COPY), None)
     result["first_zero_after_close_ms"] = (
         None if restored is None else round((restored - closed) / 1e6, 3)
     )
-    _, steady = zero_runs(
-        [r for r in rows if r["submit_ns"] >= closed], result["streak_frames"]
-    )
+    _, steady = zero_runs(post, result["streak_frames"])
     result["sustained_zero_after_close_ms"] = (
         None if steady is None else round((steady - closed) / 1e6, 3)
     )
@@ -1077,7 +1124,8 @@ def client(args):
         require(game.wait(timeout=5) == 0, "test surface failed")
         out.seek(0)
         result = summarize(
-            json.load(out), [start, opened, close_sent, closed], collect_keys=args.flips
+            json.load(out), [start, opened, close_sent, closed],
+            collect_keys=args.flips, control=args.control,
         )
         if args.rgba8:
             require(
@@ -1109,9 +1157,6 @@ def client(args):
                 )
             ),
         }
-        if args.control:
-            result["opening_ms"] = result["teardown_ms"] = None
-            result["control_no_menu"] = True
         print(json.dumps({"result": result}), flush=True)
 
 
@@ -1572,13 +1617,20 @@ def join_flips(records, feedback, flips, hz):
     if len(controllers) != 1 or not all(controllers) or not feedback:
         return {"state": "incomplete"}
     (crtc,) = controllers
+    # Snapshot neighbours must come from the entire panel timeline. A flip
+    # without client feedback still separates two client presentations.
+    timeline = sorted((at, seq) for controller, seq, at in flips if controller == crtc)
+    times = [at for at, _ in timeline]
+    by_time = Counter(times)
+    by_seq = Counter(seq for _, seq in timeline)
     frames = []
     duplicate = 0
     seen_seq = set()
     seen_time = set()
     for seq, at in feedback:
         key = (crtc, seq, at)
-        if seq in seen_seq or at in seen_time or (key in flips and flips[key] is None):
+        if (seq in seen_seq or at in seen_time or by_seq[seq] > 1 or by_time[at] > 1
+                or (key in flips and flips[key] is None)):
             duplicate += 1
         elif key in flips:
             frames.append((at, *flips[key]))
@@ -1590,6 +1642,7 @@ def join_flips(records, feedback, flips, hz):
     snapshots = 0
     if len(ids) == 1:
         (plane,) = ids
+        matched = {f[0]: f for f in frames}
         for rec in records:
             selected = [
                 p
@@ -1602,11 +1655,11 @@ def join_flips(records, feedback, flips, hz):
                 continue
             p = selected[0]
             stamp = p["t_ns"]
-            prev = next((f for f in reversed(frames) if f[0] <= stamp), None)
-            nxt = next((f for f in frames if f[0] > stamp), None)
+            pos = bisect_right(times, stamp)
+            prev = matched.get(times[pos - 1]) if pos else None
+            nxt = matched.get(times[pos]) if pos < len(times) else None
             if (
-                prev
-                and stamp <= frames[-1][0]
+                frames[0][0] <= stamp <= frames[-1][0]
                 and any(
                     f
                     and abs(stamp - f[0]) * hz <= 1500000000
@@ -1616,7 +1669,8 @@ def join_flips(records, feedback, flips, hz):
                 )
             ):
                 snapshots += 1
-    if duplicate or len(ids) > 1 or len(rotations) > 1:
+    if (duplicate or len(ids) > 1 or len(rotations) > 1
+            or any(b[0] <= a[0] for a, b in zip(frames, frames[1:]))):
         state = "conflicting"
     elif len(frames) != len(feedback) or len(records) < 3 or len(buffers) < 2:
         state = "incomplete"
@@ -1690,6 +1744,8 @@ def evidence(result, flips=None):
         trace = None
         if flips is not None:
             trace = join_flips(records, phase.get("_feedback", []), flips, report["hz"])
+            if trace["state"] == "aligned" and trace["expected"] != phase["presented"]:
+                trace["state"] = "incomplete"
             if verdict == "primary-consistent" and trace["state"] != "aligned":
                 verdict = "trace-" + trace["state"]
         stages[stage] = {

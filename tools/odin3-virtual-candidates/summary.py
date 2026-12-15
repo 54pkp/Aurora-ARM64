@@ -49,7 +49,8 @@ def quantiles(series):
     if not series:
         return None
     ordered = sorted(series)
-    return [round(ordered[math.ceil(q * len(series) / 100) - 1] / 1e6, 6)
+    # An even sample can have a half-nanosecond median absolute deviation.
+    return [round(ordered[math.ceil(q * len(series) / 100) - 1] / 1e6, 7)
             for q in (50, 95, 99)]
 
 
@@ -61,6 +62,10 @@ def declared(row):
         out[key] = (series if isinstance(series, list) and len(series) == 3
                     and all(number(x) is not None for x in series)
                     and sorted(series) == series else None)
+    if out["presented"] == 0:
+        out["latency_ms"] = None
+    if out["presented"] in (0, 1):
+        out["interval_ms"] = out["long"] = None
     return out
 
 
@@ -86,7 +91,8 @@ def frames(row, hz):
         slot, submit = integer(item["slot"]), integer(item["submit_offset_ns"])
         check(slot is not None and submit is not None)
         check(type(item["late_ns"]) is int and integer(item["swap_ns"]) is not None)
-        check(type(item["feedback_delay_ns"]) is int or item["state"] == "timeout")
+        wait = item["feedback_delay_ns"]
+        check(wait is None if item["state"] == "timeout" else integer(wait) is not None)
         if i == 0:
             first_slot = slot
             check(submit == 0)
@@ -188,6 +194,8 @@ def analyze(row, line, key, fault):
     issues = []
     result = dict(line=line, status=status, issues=issues, verified=False, metrics=None,
                   round=integer(row.get("round")), observed_hz=None)
+    if "round" in row and result["round"] is None:
+        issues.append("轮号非法")
     if status != "ok":
         issues.append("状态非成功")
     if row.get("failed_at") in ("startup", "ui_startup", "ui_steady", "post_check", "present",
@@ -228,6 +236,9 @@ def analyze(row, line, key, fault):
         result["ready_ui_ms"] = number(row.get("ready_ui_ms"))
         result["diagnostic_ui_ms"] = number(row.get("diagnostic_ui_ms"))
         result["callbacks"] = integer(row.get("full_size_callbacks"))
+        result["dma_callbacks"] = integer(row.get("dma_callbacks"))
+        if not 2 <= (result["dma_callbacks"] or 0) <= (result["callbacks"] or 0):
+            issues.append("DMA-BUF 提交回调未关联或不足")
         if (not all(row.get(k) is True for k in ("native", "dma", "app_gpu"))
                 or (result["callbacks"] or 0) < 2):
             issues.append("客户端全尺寸回调未确认")
@@ -287,10 +298,13 @@ def analyze(row, line, key, fault):
             issues.append("反馈标记缺失或超出呈现数")
             break
     refresh = data["refresh_ns"]
+    # Reuse the collector's one-nanosecond tolerance, before rounding to milliseconds.
+    approx = any(abs(t * hz - 1_000_000_000) > hz for t in refresh)
+    expected = "approximate" if approx else "matched"
     unspecified = refresh == [0] and row.get("feedback_clock") == "unspecified"
     if (not refresh or row.get("reported_ns") != refresh or (not unspecified and (
             any(abs(t * hz - 1_000_000_000) > 10_000_000 for t in refresh)
-            or row.get("feedback_clock") not in ("matched", "approximate")))):
+            or row.get("feedback_clock") != expected))):
         issues.append("反馈周期未知或与目标不符")
     if not issues:
         result["verified"] = not unspecified
@@ -355,9 +369,10 @@ def summarize(streams):
                     run.pop("conditions")
                     run["verified"] = False
                 seen.add(sequence)
-            if run["round"] is not None:
-                variant = digest([row.get(k) for k in ("rgb_bits", "alpha_bits", "clock_id",
-                                                       "swap_interval_min", "warmup", "renderer")])
+            # Excluded traces cannot invalidate an eligible run. Use the exact pool key,
+            # including the reported clock, to keep observations and timed runs separate.
+            if "conditions" in run and run["round"] is not None:
+                variant = digest(run["conditions"])
                 prior = rounds.setdefault((key, variant, run["round"]), run)
                 if prior is not run:
                     for item in (prior, run):
@@ -401,7 +416,7 @@ def show(value):
     if isinstance(value, list):
         return "/".join(show(x) for x in value)
     if isinstance(value, float):
-        return f"{value:.6f}".rstrip("0").rstrip(".")
+        return f"{value:.8f}".rstrip("0").rstrip(".")
     return str(value)
 
 

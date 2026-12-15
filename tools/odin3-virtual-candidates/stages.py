@@ -60,7 +60,7 @@ _ERRORS = _patterns({
 _SIGNALS = _patterns({
     "native_wayland": r"\bAurora: native Wayland viewport confirmed\b",
     "adreno": r"\badreno\b",
-    "software_renderer": r"\b(?:llvmpipe|lavapipe|softpipe|swrast)\b",
+    "software_renderer": r"\b(?:llvmpipe|lavapipe|softpipe|swiftshader|swrast(?:_dri)?)\b",
     "winit": r"\bwinit\b",
     "egl_version": r"\bEGL version:\s*\d+\.\d+",
     "error_level": r"(?:^|\s|\[)(?:ERROR|FATAL)(?:\s|:|\]|$)",
@@ -69,7 +69,7 @@ _SIGNALS = _patterns({
 
 # Treat a Wayland debug record as an event. Never classify its arguments
 # (titles, input, registry strings, etc.) as log messages.
-_PROTOCOL = re.compile(r"\b([a-z][a-z0-9_]*)[#@]\d+\.([a-z_]+)\(", re.ASCII)
+_PROTOCOL = re.compile(r"\b([a-z][a-z0-9_]*)[#@](\d+)\.([a-z_]+)\(", re.ASCII)
 _EVENTS = {
     ("wl_surface", "frame"): "frame_request",
     ("wl_surface", "commit"): "surface_commit",
@@ -84,7 +84,7 @@ _DMA = re.compile(r"new id wl_buffer[#@]\d+,\s*1920,\s*1080,")
 
 
 def _event(match, line, errors, signals):
-    obj, method = match.groups()
+    obj, _, method = match.groups()
     if (obj, method) == ("wl_display", "error"):
         errors["wayland_protocol"] += 1
     elif (obj, method) == ("wl_surface", "attach"):
@@ -95,6 +95,47 @@ def _event(match, line, errors, signals):
             signals["dmabuf_1080p_request"] += 1
     elif key := _EVENTS.get((obj, method)):
         signals[key] += 1
+
+
+def dma_callbacks(trace):
+    """Completed 1080p DMA-BUF commits on one still-mapped surface, not pixels."""
+    buffers = set()
+    pending, frames, mapped, waiting = {}, {}, {}, {}
+    for line in trace.splitlines():
+        # Only the first protocol method is an event. Titles may contain trace-like text.
+        event = _PROTOCOL.search(line)
+        if not event:
+            continue
+        obj, ident, method = event.groups()
+        args = line[event.end():]
+        if obj == "zwp_linux_buffer_params_v1" and method == "create_immed":
+            if buf := re.match(r"new id wl_buffer[#@](\d+),\s*1920,\s*1080,", args):
+                buffers.add(buf[1])
+        elif obj == "wl_buffer" and method == "destroy":
+            buffers.discard(ident)
+        elif obj == "wl_surface":
+            if method == "attach":
+                buf = re.match(r"wl_buffer[#@](\d+),", args)
+                pending[ident] = bool(buf and buf[1] in buffers)
+            elif method == "frame":
+                if cb := re.match(r"new id wl_callback[#@](\d+)", args):
+                    frames[ident] = cb[1]
+            elif method == "destroy":
+                mapped.pop(ident, None)
+                frames.pop(ident, None)
+                pending.pop(ident, None)
+            elif method == "commit":
+                cb = frames.pop(ident, None)
+                dma = pending.pop(ident, None)
+                if dma is False:  # null or non-DMA attachment replaces the previous mapping
+                    mapped.pop(ident, None)
+                elif dma and cb:
+                    # A late done on a destroyed mapping cannot increment a reused ID.
+                    waiting[cb] = mapped.setdefault(ident, [0])
+        elif obj == "wl_callback" and method == "done" and ident in waiting:
+            counter = waiting.pop(ident)
+            counter[0] += 1
+    return max((counter[0] for counter in mapped.values()), default=0)
 
 
 def summarize_stage(log: str) -> dict:

@@ -472,6 +472,127 @@ class Trial(unittest.TestCase):
         )
         self.assertIsNone(scan["evidence"]({"scope": "virtual"}, {})["physical"])
 
+    def test_flip_snapshot_cannot_skip_an_unmatched_panel_flip(self):
+        # At 42 ms the most recent panel flip is #5, not client frame #4.
+        stamps = [i * 8_333_000 for i in range(1, 9)]
+        keys = [[i, t] for i, t in enumerate(stamps, 1) if i != 5]
+        raw = "".join(f"Odin flip {i} {t} 257 68 {10+i} 8\n"
+                      for i, t in enumerate(stamps, 1))
+        rows = [
+            {"planes": [dict(panel_crtc=257, crtc=257, plane=68, type="primary",
+                             stable=True, fb=10+i, t_ns=stamps[i-1]+1000, rotation_mask=8)]}
+            for i in (2, 5, 7)
+        ]
+
+        def state(more=""):
+            return scan["join_flips"](rows, keys, scan["parse_flips"](raw + more), 120)["state"]
+
+        middle = rows[1]["planes"][0]
+        middle["fb"] = 14
+        self.assertEqual(state(), "unconfirmed")
+        middle["fb"] = 16  # adjacent next client frame is still allowed
+        self.assertEqual(state(), "aligned")
+        self.assertEqual(state("Odin flip 2 17000000 257 68 99 8\n"), "conflicting")
+        self.assertEqual(state("Odin flip 20 16666000 257 68 99 8\n"), "conflicting")
+        self.assertEqual(state("Odin flip 2 16666000 258 68 99 8\n"), "aligned")
+
+    def test_partial_feedback_never_proves_all_presentations(self):
+        keys = [[n, n * 16_666_000] for n in range(1, 17)]
+        flips = {(7, n, t): (68, 10+n%2, 8) for n, t in keys}
+        records = [dict(scene=None, planes=[dict(
+            crtc=7, panel_crtc=7, plane=68, type="primary", stable=True, fb=10+n%2,
+            t_ns=t, buffer=[1920, 1080], source_xywh=[0, 0, 1920, 1080],
+            origin=[0, 0], destination=[1080, 1920], fourcc="XR24", rotation_mask=8,
+        )]) for n, t in keys[:3]]
+        phase = dict(window_ns=[keys[0][1], keys[-1][1]], zero=16, presented=16,
+                     longest_zero=16, hardware=16, timed_out=0, _feedback=keys)
+        report = dict(hz=60, buffer=[1920, 1080], wl_transform=0, streak_frames=15,
+                      phases=dict.fromkeys(scan["PHASES"], phase))
+        trial = dict(scope="panel", report=report,
+                     observations=dict.fromkeys(scan["PHASES"], records))
+
+        def verdict():
+            return scan["evidence"](trial, flips)["physical"]["full"]["verdict"]
+
+        self.assertEqual(verdict(), "primary-consistent")
+        phase["_feedback"] = keys[:-1]
+        self.assertEqual(verdict(), "trace-incomplete")
+
+    def test_pacing_covers_transition_and_distinguishes_slots(self):
+        for hz in (60, 120):
+            data = sample()
+            data["columns"].append("slot")
+            rows = []
+            for i in range(5 * hz):
+                slot = i + int(i > 3 * hz)
+                at = slot * 1_000_000_000 // hz
+                rows.append([at, "presented", at + 2_000_000, 2_000_000,
+                             1_000_000_000 // hz, 15 if i < hz or i >= 3*hz else 7, slot])
+            data.update(hz=hz, frames=rows, measured={"submitted": len(rows)})
+            report = self.measure(data)
+            self.assertIs(report["zero_copy_interruption"], True)
+            info = report["pacing"]
+            self.assertEqual(info["intervals"], len(rows) - 1)
+            self.assertEqual((info["long"], info["long_outside_stable"]), (1, 1))
+            self.assertEqual(info["missed_slots_between"], 1)
+            self.assertEqual(info["long_duration_ns"], 2_000_000_000 // hz)
+            self.assertEqual(info["long_excess_ms"], round(1000 / hz, 3))
+            self.assertEqual(report["first_zero_after_close_ms"], 2)
+            self.assertEqual(report["sustained_zero_after_close_ms"], 2)
+            self.assertEqual(report["paced_zero_after_close_ms"], round(2 + 2000 / hz, 3))
+            self.assertEqual(sum(p["discarded"] for p in report["phases"].values()), 0)
+
+    def test_unrecorded_slots_are_not_assumed_gapless(self):
+        report = self.measure(sample())
+        self.assertIsNone(report["zero_copy_interruption"])
+        self.assertIsNone(report["paced_zero_after_close_ms"])
+        self.assertIsNone(report["pacing"]["missed_slots_between"])
+        self.assertEqual(report["pacing"]["long_outside_stable"], 0)
+        self.assertEqual(report["pacing"]["long"], 1)
+
+    def test_zero_pacing_threshold_is_strict(self):
+        for hz in (60, 120):
+            limit = 1_500_000_000 // hz
+            for extra in (-1, 0, 1):
+                rows = [dict(state="presented", flags=15, slot=i, present_ns=t)
+                        for i, t in enumerate((1, 1+limit+extra))]
+                _, start = scan["zero_runs"](rows, 2, paced_hz=hz)
+                self.assertEqual(start, None if extra > 0 else 1)
+
+            # A missed submission slot is independently sufficient to break
+            # the paced streak even when the observed gap is below threshold.
+            rows = [dict(state="presented", flags=15, slot=s, present_ns=1 + i*10**9//hz)
+                    for i, s in enumerate((1, 3, 4))]
+            self.assertEqual(scan["zero_runs"](rows, 2), (3, 1))
+            self.assertEqual(scan["zero_runs"](rows, 2, paced_hz=hz), (2, 1 + 10**9//hz))
+
+    @mock.patch.object(time, "CLOCK_MONOTONIC", 1, create=True)
+    def test_control_never_claims_menu_recovery(self):
+        data = sample()
+        for row in data["frames"]:
+            if row[1] == "presented":
+                row[5] = 15
+        edges = [10**9, 10**9, 2_700_000_000, 3_000_000_000]
+        report = scan["summarize"](data, edges, control=True)
+        self.assertTrue(report["control_no_menu"])
+        self.assertIsNone(report["zero_copy_interruption"])
+        for row in data["frames"]:
+            if row[1] == "discarded":
+                row[1:] = ["presented", row[0]+2_000_000, 2_000_000, 16_666_667, 15]
+        self.assertIs(self.measure(data)["zero_copy_interruption"], False)
+        for field in ("opening_ms", "teardown_ms", "first_zero_after_close_ms",
+                      "sustained_zero_after_close_ms", "paced_zero_after_close_ms"):
+            self.assertIsNone(report[field])
+        self.assertGreater(report["phases"]["resumed"]["zero"], 0)
+
+    def test_invalid_clock_cannot_create_recovery(self):
+        for index in (180, 240):
+            data = sample()
+            row = data["frames"][index]
+            row[2:4] = [row[0] - 1, -1]
+            with self.assertRaises(RuntimeError):
+                self.measure(data)
+
     def test_phase_separation(self):
         report = self.measure(sample())
         full, menu, resumed = report["phases"].values()
