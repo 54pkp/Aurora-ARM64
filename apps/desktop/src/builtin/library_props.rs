@@ -857,8 +857,9 @@ impl Library {
             ui.label(w::text(t!("This game isn't installed."), 14.0, t.text_dim));
             return;
         };
+        let ready = super::super::hub::workshop_ready(ctx.state, app);
         let items = local::manage::workshop_items(g);
-        let total: u64 = items.iter().map(|i| i.size).sum();
+        let total: u64 = items.iter().map(|i| i.size).fold(0, u64::saturating_add);
         ui.horizontal(|ui| {
             ui.label(w::text_semibold(t!("{n} items · {size}", n = items.len(), size = ui::bytes(total)), 15.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -876,12 +877,12 @@ impl Library {
         });
         ui.add_space(8.0);
         if items.is_empty() {
-            ui.label(w::text(t!("You're not subscribed to any Workshop items for this game."), 13.5, t.text_faint));
+            ui.label(w::text(t!("No local Workshop records for this game."), 13.5, t.text_faint));
             return;
         }
         // Titles and previews from Steam (one request for all items).
         let need_fetch = self.props.as_ref().is_some_and(|p| p.workshop.is_none());
-        if need_fetch {
+        if need_fetch && ready {
             let slot = Arc::new(Mutex::new(None));
             if let (Some(rt), Some(ectx)) = (&self.rt, &self.egui) {
                 let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
@@ -943,10 +944,10 @@ impl Library {
                     }
                 }
                 let n = props.ws_selected.len();
-                let size: u64 = items.iter().filter(|i| props.ws_selected.contains(&i.id)).map(|i| i.size).sum();
+                let size: u64 = items.iter().filter(|i| props.ws_selected.contains(&i.id)).map(|i| i.size).fold(0, u64::saturating_add);
                 ui.label(w::text(t!("{n} selected · {size}", n = n, size = ui::bytes(size)), 13.0, t.text_dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(n > 0, |ui| {
+                    ui.add_enabled_ui(ready && n > 0, |ui| {
                         if w::button(ui, t, Some(icons::TRASH), &t!("Unsubscribe selected ({n})", n = n), w::Kind::Danger, w::Size::Sm).clicked() {
                             props.ws_confirm = true;
                         }
@@ -955,7 +956,6 @@ impl Library {
             });
         }
         ui.add_space(8.0);
-        let mut removed: Vec<u64> = Vec::new();
         for item in &shown {
             let info = remote.iter().find(|r| r.id == item.id);
             let picked = props.ws_selected.contains(&item.id);
@@ -984,10 +984,8 @@ impl Library {
                     });
                     if !props.ws_selecting {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Sm).on_hover_text(t!("Remove it from this game and delete its files")).clicked() {
+                            if ready && item.id != 0 && w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Sm).on_hover_text(t!("Unsubscribe and keep local files")).clicked() {
                                 ctx.send(Command::UnsubscribeWorkshop { app_id: app, file_id: item.id });
-                                let _ = local::manage::delete_workshop_files(item);
-                                removed.push(item.id);
                             }
                             if w::icon_button(ui, t, icons::FOLDER, t!("Open folder"), false, 0).clicked() {
                                 local::open_folder(&item.folder);
@@ -1018,7 +1016,7 @@ impl Library {
             ui::widgets::modal(ui.ctx(), egui::Id::unique(("ws-confirm", app))).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
                 ui.label(w::text_bold(t!("Unsubscribe from {n} items?", n = n), 17.0, t.text));
-                ui.add(egui::Label::new(w::text(t!("They'll be removed from this game and their files deleted. You can subscribe again later from the Workshop."), 13.0, t.text_dim)).wrap());
+                ui.add(egui::Label::new(w::text(t!("Local files will be kept. Other accounts may use them."), 13.0, t.text_dim)).wrap());
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Md).clicked() {
@@ -1030,10 +1028,12 @@ impl Library {
                 });
             });
             if go {
-                for item in items.iter().filter(|i| props.ws_selected.contains(&i.id)) {
-                    ctx.send(Command::UnsubscribeWorkshop { app_id: app, file_id: item.id });
-                    let _ = local::manage::delete_workshop_files(item);
-                    removed.push(item.id);
+                if ready {
+                    for &file_id in &props.ws_selected {
+                        if file_id != 0 && items.iter().any(|item| item.id == file_id) {
+                            ctx.send(Command::UnsubscribeWorkshop { app_id: app, file_id });
+                        }
+                    }
                 }
                 props.ws_selected.clear();
                 props.ws_selecting = false;
@@ -1041,11 +1041,6 @@ impl Library {
             if go || cancel {
                 props.ws_confirm = false;
             }
-        }
-        match removed.len() {
-            0 => {}
-            1 => ctx.toast(t!("Unsubscribed from item {id}", id = removed[0])),
-            n => ctx.toast(t!("Unsubscribed from {n} items", n = n)),
         }
     }
 

@@ -5,7 +5,6 @@ use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
 use model::{AppId, WorkshopEntry, art};
-use std::collections::HashSet;
 use ui::{Theme, icons, widgets as w};
 
 /// Sort orders, as Steam's Workshop offers them (EPublishedFileQueryType).
@@ -44,7 +43,6 @@ pub struct Workshop {
     loading: bool,
     items: Vec<WorkshopEntry>,
     total: u64,
-    subscribed: HashSet<u64>,
     /// Trending period in days.
     period: u32,
     /// The game's own tag groups (from its Workshop page), and picked tags.
@@ -109,7 +107,7 @@ impl Extension for Workshop {
                         many => ctx.toast(t!("{n} Workshop items downloaded", n = many.len())),
                     }
                     for (_, title, why) in &r.failed {
-                        ctx.toast(t!("Couldn't download {title}: {why}", title = title, why = why));
+                        ctx.toast(t!("Couldn't download {title}: {why}", title = title, why = i18n::tr_dyn(why)));
                     }
                 }
                 Err(e) => ctx.toast(t!("Couldn't check Workshop items: {e}", e = e)),
@@ -117,9 +115,8 @@ impl Extension for Workshop {
             Event::WorkshopTags { app_id, result } if Some(*app_id) == self.app => {
                 self.categories = Some(result.clone());
             }
-            Event::WorkshopSubscribed { file_id, result } => match result {
+            Event::WorkshopSubscribed { result, .. } => match result {
                 Ok(()) => {
-                    self.subscribed.insert(*file_id);
                     ctx.toast(t!("Subscribed. Downloading it if the game is installed…"));
                 }
                 Err(e) => ctx.toast(e.clone()),
@@ -140,12 +137,6 @@ impl Extension for Workshop {
         if self.tags_requested != Some(app) {
             self.tags_requested = Some(app);
             ctx.send(Command::LoadWorkshopTags { app_id: app, language: i18n::language().steam_name().into() });
-        }
-        // Items already installed count as subscribed.
-        if let Some(g) = ctx.local.games.iter().find(|g| g.app_id == app) {
-            for i in local::manage::workshop_items(g) {
-                self.subscribed.insert(i.id);
-            }
         }
         let name = ctx.state.app_name(app).map(String::from).unwrap_or_default();
 
@@ -175,7 +166,7 @@ impl Extension for Workshop {
                                 changed |= self.tag_menu(ui, &t, i, cat);
                             }
                         }
-                        w::toggle_chip(ui, &t, t!("Hide items I have"), &mut self.hide_subscribed);
+                        w::toggle_chip(ui, &t, t!("Hide subscriptions confirmed this session"), &mut self.hide_subscribed);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         let r = w::search(ui, &t, &mut self.search, t!("Search the Workshop"), search_w);
@@ -236,7 +227,7 @@ impl Extension for Workshop {
                 let card_w = 220.0;
                 let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
                 let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-                let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || !self.subscribed.contains(&i.id)).cloned().collect();
+                let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::subscribed(i.id) != Some(true)).cloned().collect();
                 for row in items.chunks(cols) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -299,9 +290,10 @@ impl Workshop {
             ui.horizontal(|ui| {
                 ui.label(w::text(ui::bytes(it.size), 11.5, t.text_faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.subscribed.contains(&it.id) {
+                    if super::hub::subscribed(it.id) == Some(true) {
                         w::pill(ui, t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
-                    } else if w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked() {
+                    } else if it.id != 0 && super::hub::workshop_ready(ctx.state, app)
+                        && w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked() {
                         ctx.send(Command::WorkshopSubscribe { app_id: app, file_id: it.id });
                     }
                 });

@@ -1785,7 +1785,7 @@ fn achievements_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     let mut toasts = Vec::new();
     ov_window(app, ctx, t, Win::Achievements, &t!("Achievements"), pos, vec2(600.0, 620.0), |app, ui| {
         let (cmds, acts, open) = {
-            let mut io = crate::builtin::hub::Io::new(&app.state, &app.local, true);
+            let mut io = crate::builtin::hub::Io::new(&app.state, true);
             app.overlay.achievements.show(ui, t, &mut io);
             (io.cmds, io.actions, io.open)
         };
@@ -1838,7 +1838,7 @@ fn community_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions:
     let size = vec2(980.0, (ctx.content_rect().height() - STRIP - 80.0).clamp(400.0, 820.0));
     ov_window(app, ctx, t, Win::Community, &title, pos, size, |app, ui| {
         let (cmds, acts, open) = {
-            let mut io = crate::builtin::hub::Io::new(&app.state, &app.local, true);
+            let mut io = crate::builtin::hub::Io::new(&app.state, true);
             app.overlay.community.show(ui, t, &mut io);
             (io.cmds, io.actions, io.open)
         };

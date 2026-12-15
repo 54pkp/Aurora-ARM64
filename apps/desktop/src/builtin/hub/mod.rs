@@ -258,6 +258,10 @@ pub fn route(url: &str) -> Option<View> {
 /// item page share them).
 static SUBSCRIBED: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
 
+pub(crate) fn workshop_ready(state: &State, app: AppId) -> bool {
+    app != 0 && state.steam_id != 0 && state.online() && state.account != "demo"
+}
+
 pub fn set_subscribed(id: u64, on: bool) {
     SUBSCRIBED.lock().unwrap().get_or_insert_with(Default::default).insert(id, on);
 }
@@ -270,7 +274,6 @@ pub fn subscribed(id: u64) -> Option<bool> {
 /// pages to open are collected and handed over afterwards.
 pub struct Io<'a> {
     pub state: &'a State,
-    pub local: &'a local::LocalState,
     pub cmds: Vec<Command>,
     pub actions: Vec<Action>,
     pub open: Vec<View>,
@@ -279,8 +282,8 @@ pub struct Io<'a> {
 }
 
 impl<'a> Io<'a> {
-    pub fn new(state: &'a State, local: &'a local::LocalState, overlay: bool) -> Self {
-        Self { state, local, cmds: Vec::new(), actions: Vec::new(), open: Vec::new(), overlay }
+    pub fn new(state: &'a State, overlay: bool) -> Self {
+        Self { state, cmds: Vec::new(), actions: Vec::new(), open: Vec::new(), overlay }
     }
     fn send(&mut self, c: Command) {
         self.cmds.push(c);
@@ -630,6 +633,9 @@ impl Extension for Hub {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. } | Event::LoginFailed(_)) {
+            *SUBSCRIBED.lock().unwrap() = None;
+        }
         if super::community_home::viewer_changed(&mut self.owner, event) {
             self.view = HubView::default();
         }
@@ -638,7 +644,7 @@ impl Extension for Hub {
             Event::WorkshopUnsubscribed { file_id, result } => match result {
                 Ok(()) => {
                     set_subscribed(*file_id, false);
-                    ctx.toast(t!("Unsubscribed. Steam will remove it from the game."));
+                    ctx.toast(t!("Unsubscribed. Local files were kept."));
                 }
                 Err(e) => ctx.toast(e.clone()),
             },
@@ -655,7 +661,7 @@ impl Extension for Hub {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         let (cmds, actions, open) = {
-            let mut io = Io::new(ctx.state, ctx.local, false);
+            let mut io = Io::new(ctx.state, false);
             self.view.show(ui, &t, &mut io);
             (io.cmds, io.actions, io.open)
         };
@@ -747,8 +753,7 @@ mod tests {
     fn image_prefix_link_cannot_open_lightbox() {
         let mut hv = HubView::default();
         let state = client::State::default();
-        let local_state = local::LocalState::default();
-        let mut io = Io::new(&state, &local_state, false);
+        let mut io = Io::new(&state, false);
         hv.follow(&mut io, rich::Click::Link("image:file://attacker/share/a.png".into()));
         assert_eq!(hv.lightbox, None);
         hv.follow(&mut io, rich::Click::Image("file://attacker/share/a.png".into()));

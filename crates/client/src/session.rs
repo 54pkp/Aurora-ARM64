@@ -50,6 +50,38 @@ fn download_action(command: &Command) -> bool {
         | Command::RestoreGame { .. } | Command::CancelRestore)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn workshop_change(command: &Command) -> bool {
+    matches!(command, Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. } | Command::SyncWorkshop { .. })
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn workshop_commands_and_replies_are_bound_to_the_connection() {
+    let inbox = CloudInbox::default();
+    for command in [
+        Command::WorkshopSubscribe { app_id: 42, file_id: 7 },
+        Command::UnsubscribeWorkshop { app_id: 42, file_id: 7 },
+        Command::SyncWorkshop { app_id: 42 },
+    ] {
+        let old = Queued::new(command, &inbox);
+        assert!(workshop_change(&old.command) && old.issued > 0 && old.issued < crate::download::held::ticket());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out: Sink = std::sync::Arc::new(move |event| { tx.send(event).unwrap(); });
+    let before = login_events::LoginEvents::new(&out);
+    let worker = before.events.clone();
+    drop(before);
+    let after = login_events::LoginEvents::new(&out);
+    assert!(!std::sync::Arc::ptr_eq(&worker, &after.events));
+    worker(Event::WorkshopSubscribed { file_id: 7, result: Ok(()) });
+    worker(Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+    worker(Event::WorkshopSync { app_id: 42, result: Err("old".into()) });
+    (after.events)(Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
+    assert!(matches!(rx.try_recv(), Ok(Event::WorkshopSubscribed { file_id: 8, .. })));
+    assert!(rx.try_recv().is_err());
+}
+
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn download_commands_are_bound_to_their_original_login() {
@@ -92,7 +124,7 @@ impl Queued {
             _ => 0,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let issued = if download_action(&command) || family_request(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
+        let issued = if download_action(&command) || workshop_change(&command) || family_request(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
             crate::download::held::ticket()
         } else if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
         Self {
@@ -1008,6 +1040,10 @@ struct Online {
     web: crate::market::WebCache,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_epoch: Option<(u64, login_events::LoginEvents)>,
+    // A reconnect can retain the login and app while replacing the connection.
+    workshop_events: std::sync::Arc<login_events::LoginEvents>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    workshop_since: u64,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1178,6 +1214,9 @@ async fn online(
         web: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
+        workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        workshop_since: download_login,
         family_events: login_events::LoginEvents::new(sink),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
@@ -1219,7 +1258,7 @@ async fn online(
     // Launches that waited for a prefix or install script.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
     // Launches that waited for Workshop downloads (Steam Cloud comes next).
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs)>();
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs, Sink)>();
     // Launches that waited for their shaders to compile.
     let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
     // Verifications that ended.
@@ -1514,6 +1553,9 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(ref cmd) if workshop_change(cmd)
+                    && (issued <= st.workshop_since || st.link != Link::Online || st.me == 0) => continue,
                 // A success may already have crossed the login boundary
                 // when the picker sends Cancel or another explicit selection.
                 Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginSaved { .. }
@@ -1675,7 +1717,7 @@ async fn online(
                             Some(library) => {
                                 let (conn, sink, tx, turn, me, cell, opts) = (
                                     st.conn.clone(),
-                                    sink.clone(),
+                                    st.workshop_events.events.clone(),
                                     ws_tx.clone(),
                                     st.cloud_turn,
                                     st.me,
@@ -1687,14 +1729,14 @@ async fn online(
                                     if !matches!(&result, Ok(r) if r.downloaded.is_empty() && r.failed.is_empty()) {
                                         sink(Event::WorkshopSync { app_id, result });
                                     }
-                                    let _ = tx.send((turn, app_id, install_dir, args));
+                                    let _ = tx.send((turn, app_id, install_dir, args, sink));
                                 });
                             }
                             None => launch_cloud!(app_id, install_dir, args),
                         }
                     }
                 }
-                Some(Command::SyncWorkshop { app_id }) => st.sync_workshop(app_id, Vec::new(), sink),
+                Some(Command::SyncWorkshop { app_id }) => st.sync_workshop(app_id, Vec::new(), &st.workshop_events.events),
                 Some(Command::InspectInputConfig { key, install_dir }) => {
                     if key.account != model::account_id(st.me) {
                         continue;
@@ -2541,11 +2583,11 @@ async fn online(
                         p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, sink),
+                Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, &st.workshop_events.events),
                 Some(Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags }) => {
                     st.workshop_query(request_id, app_id, query_type, page, search, days, tags, sink)
                 }
-                Some(Command::WorkshopSubscribe { app_id, file_id }) => st.workshop_subscribe(app_id, file_id, sink),
+                Some(Command::WorkshopSubscribe { app_id, file_id }) => st.workshop_subscribe(app_id, file_id, &st.workshop_events.events),
                 Some(Command::LoadWorkshopTags { app_id, language }) => {
                     let sink = sink.clone();
                     tokio::spawn(async move {
@@ -2726,9 +2768,13 @@ async fn online(
                 st.shader_jobs.remove(&app_id);
                 let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None).await;
             }
-            Some((turn, app_id, dir, args)) = ws_rx.recv() => {
+            Some((turn, app_id, dir, args, source)) = ws_rx.recv() => {
                 if turn == st.cloud_turn {
-                    launch_cloud!(app_id, dir, args);
+                    if std::sync::Arc::ptr_eq(&source, &st.workshop_events.events) {
+                        launch_cloud!(app_id, dir, args);
+                    } else if st.pending_play.is_empty() && !st.running.contains_key(&app_id) {
+                        sink(Event::Error("Offline".into()));
+                    }
                 }
             }
             Some(result) = cloud_rx.recv() => {
@@ -3700,6 +3746,7 @@ impl Online {
     }
 
     fn workshop_subscribe(&self, app_id: AppId, file_id: u64, sink: &Sink) {
+        let source = std::sync::Arc::downgrade(&self.workshop_events);
         let (conn, sink, me, cell, root, opts) = (
             self.conn.clone(),
             sink.clone(),
@@ -3718,7 +3765,7 @@ impl Online {
             let ok = r.is_ok();
             sink(Event::WorkshopSubscribed { file_id, result: r.map(|_| ()).map_err(|e| e.to_string()) });
             // Like Steam: an installed game gets the item right away.
-            if ok {
+            if ok && source.strong_count() != 0 {
                 sync_installed(conn, me, cell, root, app_id, vec![file_id], opts, sink).await;
             }
         });
@@ -5213,6 +5260,7 @@ impl Online {
         self.wallet_currency = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
+        self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.family_events = login_events::LoginEvents::new(sink);
         self.cart = Default::default();
         self.inventory_writes = Default::default();
@@ -5270,7 +5318,10 @@ impl Online {
         self.auto_cloud.reconnect();
         self.cloud_reviews.clear();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.family_since = crate::download::held::ticket(); }
+        {
+            self.family_since = crate::download::held::ticket();
+            self.workshop_since = crate::download::held::ticket();
+        }
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }

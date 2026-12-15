@@ -550,6 +550,11 @@ impl Extension for Library {
                 self.storage_dialog = None;
                 if let Some(props) = &mut self.props {
                     props.storage_dialog = None;
+                    props.ws_selected.clear();
+                    props.ws_confirm = false;
+                    props.ws_selecting = false;
+                    props.ws_search.clear();
+                    props.workshop = None;
                 }
                 self.reports.clear();
                 self.switch_collections(None);

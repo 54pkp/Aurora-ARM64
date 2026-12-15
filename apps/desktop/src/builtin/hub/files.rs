@@ -705,22 +705,19 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if workshop {
-            let installed = io.local.games.iter().find(|g| g.app_id == e.app_id).map(|g| local::manage::workshop_items(g)).unwrap_or_default();
-            let local_item = installed.iter().find(|i| i.id == e.id).cloned();
-            let on = super::subscribed(e.id).unwrap_or(it.subscribed || local_item.is_some());
+            // A shared installation is not evidence about this account.
+            let on = super::subscribed(e.id).unwrap_or(it.subscribed);
+            let ready = e.id != 0 && super::workshop_ready(io.state, e.app_id);
             if on {
                 ui.horizontal(|ui| {
                     w::pill(ui, &t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Sm).on_hover_text(t!("Remove it from this game and delete its files")).clicked() {
+                        if ready && w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Sm).on_hover_text(t!("Unsubscribe and keep local files")).clicked() {
                             io.send(Command::UnsubscribeWorkshop { app_id: e.app_id, file_id: e.id });
-                            if let Some(li) = &local_item {
-                                let _ = local::manage::delete_workshop_files(li);
-                            }
                         }
                     });
                 });
-            } else {
+            } else if ready {
                 let r = ui.add_sized(vec2(ui.available_width(), 40.0), egui::Button::new(w::text_semibold(format!("{}  {}", icons::PLUS, t!("Subscribe")), 15.0, t.on_accent)).fill(t.play));
                 if r.on_hover_text(t!("Steam downloads it with the game")).clicked() {
                     io.send(Command::WorkshopSubscribe { app_id: e.app_id, file_id: e.id });

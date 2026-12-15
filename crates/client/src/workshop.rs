@@ -75,6 +75,34 @@ pub async fn subscribed(conn: &Connection, me: SteamId, app: AppId) -> Result<Ve
     Ok(ids)
 }
 
+// Consume each requested id once. Never let an unrelated detail choose a path.
+fn take_detail(
+    pending: &mut std::collections::BTreeSet<u64>,
+    app: AppId,
+    id: u64,
+    consumer: AppId,
+    banned: bool,
+    success: bool,
+) -> Option<bool> {
+    if id == 0 || !pending.remove(&id) {
+        return None;
+    }
+    Some(success && app != 0 && app == consumer && !banned)
+}
+
+#[test]
+fn workshop_details_must_belong_to_the_requested_game() {
+    let mut pending = [7, 8, 9, 10, 11].into();
+    assert_eq!(take_detail(&mut pending, 42, 0, 42, false, true), None);
+    assert_eq!(take_detail(&mut pending, 42, 99, 42, false, true), None);
+    assert_eq!(take_detail(&mut pending, 42, 7, 42, false, true), Some(true));
+    assert_eq!(take_detail(&mut pending, 42, 7, 42, false, true), None);
+    assert_eq!(take_detail(&mut pending, 42, 8, 43, false, true), Some(false));
+    assert_eq!(take_detail(&mut pending, 42, 9, 42, true, true), Some(false));
+    assert_eq!(take_detail(&mut pending, 42, 10, 42, false, false), Some(false));
+    assert_eq!(pending, [11].into());
+}
+
 /// Download (or update) `items`, or every subscribed item when `items` is
 /// empty. Items already installed at the current version are skipped.
 pub async fn sync(
@@ -91,13 +119,25 @@ pub async fn sync(
     if ids.is_empty() {
         return Ok(report);
     }
+    let mut pending: std::collections::BTreeSet<_> = ids.iter().copied().filter(|id| *id != 0).collect();
+    if pending.is_empty() {
+        return Ok(report);
+    }
     let req = CPublishedFileGetDetailsRequest { publishedfileids: ids, includechildren: Some(true), ..Default::default() };
     let details: CPublishedFileGetDetailsResponse = conn.call("PublishedFile.GetDetails#1", &req).await.map_err(|e| e.to_string())?;
     let ws = library.join("steamapps").join("workshop");
     let mut record = Record::load(&ws, app);
     let mut cdn: Option<Arc<depot::Cdn>> = None;
-    for d in details.publishedfiledetails.iter().filter(|d| d.result() == 1) {
+    for d in &details.publishedfiledetails {
         let id = d.publishedfileid();
+        match take_detail(&mut pending, app, id, d.consumer_appid(), d.banned(), d.result() == 1) {
+            None => continue,
+            Some(false) => {
+                report.failed.push((id, id.to_string(), "Workshop item unavailable for this game".into()));
+                continue;
+            }
+            Some(true) => {}
+        }
         let title = d.title().to_string();
         let manifest = d.hcontent_file();
         let dir = match depot::install::resolve_inside(&ws, &format!("content/{app}/{id}")) {
@@ -148,6 +188,9 @@ pub async fn sync(
                 report.failed.push((id, title, e));
             }
         }
+    }
+    for id in pending {
+        report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
     }
     Ok(report)
 }
