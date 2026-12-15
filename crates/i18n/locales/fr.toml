@@ -2981,4 +2981,4 @@
 "This window does not support Wayland text input." = "Cette fenêtre ne prend pas en charge la saisie de texte Wayland."
 "Another input method is already active." = "Une autre méthode de saisie est déjà active."
 "Use the game keyboard for this protected field." = "Utilisez le clavier du jeu pour ce champ protégé."
-"The window changed. No text was inserted." = "La fenêtre a changé. Aucun texte n’a été inséré."
+"No text was inserted. Check the active field and try again." = "Aucun texte inséré. Vérifiez le champ actif et réessayez."

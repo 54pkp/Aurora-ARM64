@@ -446,6 +446,42 @@ def check_keyboard_privacy(home, log):
     return files
 
 
+def native_focus(tree, pid):
+    """Measure the fullscreen game window independently of text-input leave."""
+
+    def views(node):
+        if node.get("pid") == pid:
+            yield node
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            yield from views(child)
+
+    matches = list(views(tree))
+    if len(matches) != 1:
+        return False
+    v = matches[0]
+    return (
+        v.get("focused") is True
+        and v.get("fullscreen_mode") in (1, 2)
+        and v.get("visible") is True
+        and v.get("shell") == "xdg_shell"
+        and v.get("app_id") == "org.aurora.Odin3Present"
+    )
+
+
+def check_focus(pid):
+    (ipc,) = RUNTIME.glob("sway-ipc.*.sock")
+    require(ipc.is_socket() and not ipc.is_symlink(), "invalid private Sway socket")
+    tree = json.loads(
+        subprocess.check_output(
+            [PACKAGE / "libexec/sway/swaymsg", "-s", str(ipc), "-r", "-t", "get_tree"],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+    )
+    require(native_focus(tree, pid), "focused native fullscreen game required")
+    return True
+
+
 def stress_trial(args, app, pad, log, out, game_log, env):
     """Hold one real opaque EGL surface over the demo, with no render loop."""
     server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
@@ -536,6 +572,7 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 AURORA_PROBE_HOLD="1",
                 AURORA_PROBE_TEXT=str(int(bool(args.text) and args.text != "absent")),
                 AURORA_PROBE_PROTECTED=str(int(args.text == "protected")),
+                AURORA_PROBE_TEXT_LATE=str(int(args.late_field)),
             ),
             stdout=out,
             stderr=game_log,
@@ -575,6 +612,7 @@ def stress_trial(args, app, pad, log, out, game_log, env):
             ]
             check = None
             if args.text:
+                check_focus(game.pid)
                 # The only game and replacement are fixed, disposable sinks.
                 # The socket carries stage names, never button IDs or text.
                 if args.text in ("absent", "protected"):
@@ -713,6 +751,8 @@ def stress_trial(args, app, pad, log, out, game_log, env):
             for index, route in enumerate(routes):
                 for step, (key, label) in enumerate(route):
                     delta = send(key, label)
+                    if args.text and label != "closed":
+                        check_focus(game.pid)
                     result["navigation"].append([label, round(delta / 1e6, 3)])
                     time.sleep(0.34)
                     if (
@@ -758,7 +798,8 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 def complete():
                     live()
                     return (args.text != "submit" or b"accepted" in events(out)) and (
-                        args.text != "change" or b"entered" in events(other)
+                        args.text != "change"
+                        or b'"stationary":true' in os.pread(other.fileno(), 4096, 0)
                     )
 
                 ready(complete, 2)
@@ -772,18 +813,25 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                     primary.count(b"entered") >= int(args.text != "absent"),
                     "input did not focus",
                 )
+                # Sway sends text-input-v3.leave when the input method goes
+                # away even if keyboard focus never changed. Assert the tree.
+                final = alternate if args.text == "change" else game
+                check_focus(final.pid)
                 require(
-                    (b"left" in primary) == (args.text == "change"),
-                    "unexpected game focus change",
+                    args.text != "change" or b"left" in primary,
+                    "original field still enabled",
                 )
                 require(
                     b"accepted" not in secondary, "draft reached replacement window"
                 )
                 result["text"] = {
                     "case": args.text,
+                    "late": args.late_field,
                     "accepted": primary.count(b"accepted"),
-                    "focus_lost": b"left" in primary,
-                    "second_focused": b"entered" in secondary,
+                    "field_left": b"left" in primary,
+                    "second_entered": b"entered" in secondary,
+                    "second_focused": final is alternate,
+                    "focus_verified": True,
                 }
             if args.pinyin or args.text:
                 require(
@@ -1192,6 +1240,7 @@ def switches(args):
         + (["--language"] if args.language else [])
         + (["--pinyin"] if args.pinyin else [])
         + (["--text", args.text] if args.text else [])
+        + (["--late-field"] if args.late_field else [])
         + (["--flips"] if args.flips else [])
         + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
         + (["--control"] if args.control else [])
@@ -1594,13 +1643,17 @@ def evidence(result, flips=None):
     return {"scope": "panel", "physical": stages}
 
 
-def resources(pid):
-    base = Path("/proc", str(pid))
+def resources(pid, proc=Path("/proc")):
+    base = proc / str(pid)
     fields = (base / "stat").read_text().rsplit(")", 1)[1].split()
+    # KWin may hold DRM scheduling capabilities and deny even its parent's
+    # smaps_rollup read. This optional metric must not abort KMS sampling.
+    try:
+        smaps = (base / "smaps_rollup").read_text()
+    except PermissionError:
+        smaps = ""
     pss = next(
-        int(l.split()[1])
-        for l in (base / "smaps_rollup").read_text().splitlines()
-        if l.startswith("Pss:")
+        (int(l.split()[1]) for l in smaps.splitlines() if l.startswith("Pss:")), None
     )
     return {
         "time_ns": time.monotonic_ns(),
@@ -1857,6 +1910,11 @@ def main():
         help="verify the native plugin panel with virtual data",
     )
     p.add_argument(
+        "--late-field",
+        action="store_true",
+        help="register the first text input after game focus",
+    )
+    p.add_argument(
         "--text",
         choices=("submit", "cancel", "change", "protected", "absent"),
         help="private Sway text-input-v3 window, no keystrokes or clipboard",
@@ -1897,6 +1955,10 @@ def main():
             and not args.lsfg
         ),
         "flip correlation needs an isolated Sway panel lab",
+    )
+    require(
+        not args.late_field or (args.text and args.text != "absent" and not args.panel),
+        "late field registration needs a virtual text exercise",
     )
     if args.text:
         require(

@@ -398,6 +398,8 @@ static void setup_wayland(void)
         buffer_transform = output_transform;
         wl_surface_set_buffer_transform(surface, buffer_transform);
     }
+    if (text_probe && !enabled("AURORA_PROBE_TEXT_LATE"))
+        text_start();
     struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm, surface);
     if (!xdg || xdg_surface_add_listener(xdg, &surface_events, NULL) < 0)
         fail("xdg_surface");
@@ -702,7 +704,7 @@ int main(int argc, char **argv)
     if (isolated && enabled("AURORA_PROBE_HOLD")) {
         if (samples[n + warmup - 1].state != PRESENTED)
             fail("no_static_frame");
-        if (text_probe)
+        if (text_probe && enabled("AURORA_PROBE_TEXT_LATE"))
             text_start();
         alarm(46);
         puts("{\"stationary\":true,\"fullscreen\":true}");

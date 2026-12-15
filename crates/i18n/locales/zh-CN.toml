@@ -2951,4 +2951,4 @@
 "This window does not support Wayland text input." = "此窗口不支持 Wayland 文字输入。"
 "Another input method is already active." = "其他输入法正在运行。"
 "Use the game keyboard for this protected field." = "此输入框受保护，请使用游戏自带的键盘。"
-"The window changed. No text was inserted." = "窗口已变化，未插入文字。"
+"No text was inserted. Check the active field and try again." = "未插入文字，请确认输入框已选中后重试。"

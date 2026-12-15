@@ -28,6 +28,7 @@ pub(super) struct Session {
     blocked: bool,
     serial: u32,
     expecting_done: bool,
+    synchronized: bool,
 }
 
 impl Session {
@@ -99,6 +100,86 @@ impl Session {
         method.commit(self.serial);
         self.revoke(Status::Lost);
         true
+    }
+}
+
+struct Barrier;
+
+impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, Barrier> for State {
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_callback::WlCallback,
+        _: wayland_client::protocol::wl_callback::Event,
+        _: &Barrier,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(session) = &mut state.text {
+            session.synchronized = true;
+        }
+    }
+}
+
+/// Drain changes to keyboard focus and the current field before the single
+/// commit. Never block on a suspended display or ignore a cancelled drawer.
+pub(super) fn synchronize(
+    conn: &Connection,
+    queue: &mut wayland_client::EventQueue<State>,
+    state: &mut State,
+    wake: &std::os::unix::net::UnixStream,
+) -> super::Result<bool> {
+    use std::{
+        io,
+        os::fd::{AsFd, AsRawFd},
+        time::{Duration, Instant},
+    };
+    if !state
+        .text
+        .as_ref()
+        .is_some_and(|t| t.state == Status::Active && !t.synchronized)
+    {
+        return Ok(false);
+    }
+    conn.display().sync(&queue.handle(), Barrier);
+    queue.flush()?;
+    let deadline = Instant::now() + Duration::from_millis(320);
+    loop {
+        queue.dispatch_pending(state)?;
+        let Some(session) = state.text.as_ref() else {
+            return Ok(false);
+        };
+        if state.closed || session.state != Status::Active || Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let complete = session.synchronized;
+        let Some(guard) = queue.prepare_read() else { continue };
+        let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = if complete {
+            0
+        } else {
+            deadline.saturating_duration_since(Instant::now()).as_millis() as i32
+        };
+        // SAFETY: both live descriptors are borrowed for this call. poll
+        // only writes revents in this two-entry stack allocation.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.into());
+        }
+        if ready == 0 {
+            return Ok(complete);
+        }
+        if fds[1].revents != 0 || fds[0].revents != libc::POLLIN {
+            return Ok(false);
+        }
+        guard.read()?;
     }
 }
 

@@ -92,6 +92,50 @@ class Trial(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "keyboard sample"):
                     check(Path(root), b"ok")
 
+    def test_optional_pss_does_not_discard_panel_feedback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = Path(temp)
+            base = proc / "47"
+            base.mkdir()
+            (base / "stat").write_text(
+                "47 (example ) (compositor) S " + "0 " * 10 + "9 12 0 0\n"
+            )
+            (base / "smaps_rollup").write_text("Pss: 4321 kB\n")
+            self.assertEqual(scan["resources"](47, proc)["pss_kb"], 4321)
+            with mock.patch.object(
+                Path,
+                "read_text",
+                side_effect=[(base / "stat").read_text(), PermissionError()],
+            ):
+                usage = scan["resources"](47, proc)
+            self.assertIsNone(usage["pss_kb"])
+            self.assertEqual(usage["ticks"], 21)
+            with self.assertRaises(FileNotFoundError):
+                scan["resources"](48, proc)
+
+    def test_keyboard_window_focus_is_separate_from_field_focus(self):
+        match = scan["native_focus"]
+        client = {
+            "pid": 33,
+            "app_id": "org.aurora.Odin3Present",
+            "shell": "xdg_shell",
+            "focused": True,
+            "fullscreen_mode": 1,
+            "visible": True,
+        }
+        self.assertTrue(match({"nodes": [client]}, 33))
+        self.assertFalse(match({"nodes": [client], "floating_nodes": [client]}, 33))
+        for k, v in {
+            "pid": 44,
+            "app_id": "other",
+            "shell": "xwayland",
+            "focused": False,
+            "fullscreen_mode": 0,
+            "visible": False,
+        }.items():
+            with self.subTest(k=k):
+                self.assertFalse(match({"nodes": [{**client, k: v}]}, 33))
+
     def test_stress_not_on_panel(self):
         for option in (
             "--stress",
@@ -103,6 +147,7 @@ class Trial(unittest.TestCase):
             "--language",
             "--pinyin",
             "--text=submit",
+            "--late-field",
             "--virtual-hz=60",
         ):
             with (

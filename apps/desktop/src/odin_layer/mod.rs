@@ -59,6 +59,7 @@ pub(crate) enum Message {
     Ready,
     Input(egui::Event),
     Text(text::Status),
+    NotInserted,
     Closed,
 }
 
@@ -330,13 +331,17 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
                 Err(_) => break,
                 Ok(Work::Render(frame)) => frame,
                 Ok(Work::Commit(value)) => {
-                    if let Some(target) = &target && target.unchanged() {
-                        // Drain pending focus/deactivation events first, then
-                        // use the input method's current done serial exactly once.
-                        queue.roundtrip(state)?;
-                        if !state.closed && state.text.as_mut().is_some_and(|t| t.commit(value)) {
-                            conn.flush()?;
-                        }
+                    // A compositor that stops dispatching must not keep
+                    // the pad captured. The barrier monitors cancellation
+                    // and never waits indefinitely for a display.sync.
+                    if target.as_ref().is_some_and(Guard::unchanged)
+                        && text::synchronize(&conn, &mut queue, state, &wake)?
+                        && !state.closed
+                        && state.text.as_mut().is_some_and(|t| t.commit(value))
+                    {
+                        conn.flush()?;
+                    } else {
+                        state.send(Message::NotInserted);
                     }
                     break;
                 }

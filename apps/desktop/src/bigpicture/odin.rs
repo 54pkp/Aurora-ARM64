@@ -188,7 +188,7 @@ impl Drawer {
         })
     }
 
-    fn receive(&mut self) -> bool {
+    fn receive(&mut self, main: &Context, app: &mut SteamApp) -> bool {
         loop {
             match self.host.events.try_recv() {
                 Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => return false,
@@ -201,6 +201,13 @@ impl Drawer {
                 Ok(Message::Ready) => {
                     self.slot = true;
                     self.mapped |= self.submitted;
+                }
+                Ok(Message::NotInserted) => {
+                    app.toast(
+                        main.input(|i| i.time),
+                        i18n::t!("Game keyboard"),
+                        i18n::t!("No text was inserted. Check the active field and try again."),
+                    );
                 }
                 Ok(Message::Text(status)) => {
                     if let Some(editor) = &mut self.editor {
@@ -224,7 +231,7 @@ impl Drawer {
         actions: &mut Vec<Action>,
         probe: bool,
     ) -> bool {
-        if !self.receive() {
+        if !self.receive(main, app) {
             return false;
         }
         if self.closing {

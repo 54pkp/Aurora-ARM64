@@ -3090,4 +3090,4 @@
 "This window does not support Wayland text input." = "Это окно не поддерживает ввод текста Wayland."
 "Another input method is already active." = "Уже используется другой метод ввода."
 "Use the game keyboard for this protected field." = "Для этого защищённого поля используйте клавиатуру самой игры."
-"The window changed. No text was inserted." = "Окно изменилось. Текст не вставлен."
+"No text was inserted. Check the active field and try again." = "Текст не вставлен. Проверьте активное поле и повторите попытку."

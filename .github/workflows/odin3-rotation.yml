@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/odin3-rotation.yml
       - packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
+      - packaging/odin3/experiments/sway-1.12-text-input.patch
   workflow_dispatch:
 
 permissions:
@@ -53,6 +54,7 @@ jobs:
           curl -fsSL --retry 3 "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
           echo "$SWAY_SHA  sway.tar.gz" | sha256sum -c -
           tar -xzf sway.tar.gz
+          patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < packaging/odin3/experiments/sway-1.12-text-input.patch
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build

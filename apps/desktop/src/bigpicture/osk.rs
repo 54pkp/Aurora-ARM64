@@ -1140,7 +1140,12 @@ fn draw_panel(
         p.with_clip_rect(cells[0]).text(cells[0].center(), Align2::CENTER_CENTER, page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), t.text);
         if raw.is_empty() {
             let guide = cells[1].union(cells[7]);
-            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, "Y 选首词    LB / RB 翻页    X 退格    B 取消拼音", w::font((17.0 * s).clamp(11.0, 22.0)), t.text_dim);
+            let hint = if state.game_draft {
+                "Y 空格    LB / RB 移动光标    X 退格    B 取消    R2 插入文字"
+            } else {
+                "Y 空格    LB / RB 移动光标    X 退格    B 隐藏键盘"
+            };
+            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), t.text_dim);
         } else {
             for i in 1..8 {
                 let (label, op, style) = match i {
@@ -1240,7 +1245,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 1usize, 0usize)),
         x1[0],
-        if draft { "End" } else if shift { "⇧ Tab" } else { "Tab" },
+        if draft && chinese_layout { "行尾" } else if draft { "End" } else if shift { "⇧ Tab" } else { "Tab" },
         None,
         None,
         if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier },
@@ -1268,7 +1273,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 2usize, 0usize)),
         x2[0],
-        "Caps",
+        if chinese_layout { "大写锁定" } else { "Caps" },
         None,
         Some("L3"),
         if caps_lock { CapStyle::ActiveModifier } else { CapStyle::Modifier },
@@ -1321,7 +1326,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
         x4[0],
-        if draft { "Home" } else { "Fn" },
+        if draft && chinese_layout { "行首" } else if draft { "Home" } else { "Fn" },
         None,
         None,
         if master_bar { CapStyle::ActiveModifier } else { CapStyle::Utility },
@@ -1354,7 +1359,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 3usize)),
         x4[3],
-        "◀",
+        if composing { "上页" } else { "◀" },
         None,
         Some("LB"),
         CapStyle::Modifier,
@@ -1365,7 +1370,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 4usize)),
         x4[4],
-        "▶",
+        if composing { "下页" } else { "▶" },
         None,
         Some("RB"),
         CapStyle::Modifier,
