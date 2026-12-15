@@ -346,6 +346,7 @@ pub struct SteamApp {
     pub client: Client,
     events: mpsc::Receiver<Event>,
     pub state: State,
+    content_language: &'static str,
     pub local: LocalState,
     local_tx: mpsc::Sender<LocalState>,
     local_rx: mpsc::Receiver<LocalState>,
@@ -413,6 +414,52 @@ pub struct SteamApp {
     last_hot_reload_check: f64,
     native_appearance: Option<themes::native::NativeAppearanceWatcher>,
     applied_native_artwork: Option<Arc<ui::native_style::NativeControlArtwork>>,
+}
+
+// Only localized read results are filtered. Never drop mutation receipts or unlock events.
+fn content_reply_matches(event: &Event, current: &str) -> bool {
+    use client::hub::Response;
+    match event {
+        Event::Achievements { language, .. }
+        | Event::Hub(Response::Item { language, .. }
+            | Response::Guide { language, .. }
+            | Response::UserFileGames { language, .. }
+            | Response::Achievements { language, .. }) => language == current,
+        _ => true,
+    }
+}
+
+fn clear_localized_reads(state: &mut State) {
+    state.achievement_list.clear();
+    state.achievement_refresh_failed.clear();
+    state.hub.items.clear();
+    state.hub.guides.clear();
+    state.hub.user_file_games.clear();
+    state.hub.achievements.clear();
+}
+
+#[test]
+fn content_language_filters_late_read_replies_only() {
+    use client::hub::Response;
+    let mut s = State::default();
+    let list = |lang: &str| Event::Achievements {
+        app_id: 7, language: lang.into(), result: Ok(Vec::new()),
+    };
+    let guide = |lang: &str| Event::Hub(Response::Guide {
+        file_id: 9, language: lang.into(), result: Err(lang.into()),
+    });
+    s.apply(&list("french"));
+    s.apply(&guide("french"));
+    assert!(s.achievement_list.contains_key(&7) && s.hub.guides.contains_key(&9));
+    clear_localized_reads(&mut s);
+    assert!(!s.achievement_list.contains_key(&7) && !s.hub.guides.contains_key(&9));
+    for e in [guide("schinese"), list("schinese"), guide("french"), list("french")] {
+        if content_reply_matches(&e, "schinese") { s.apply(&e); }
+    }
+    assert!(matches!(s.hub.guides.get(&9), Some(Err(reason)) if reason == "schinese"));
+    assert!(s.achievement_list.contains_key(&7));
+    assert!(!content_reply_matches(&list("french"), "schinese"));
+    assert!(content_reply_matches(&Event::Hub(Response::Voted { file_id: 9, up: true, result: Ok(()) }), "schinese"));
 }
 
 impl SteamApp {
@@ -606,6 +653,7 @@ impl SteamApp {
             client,
             events,
             state: State::default(),
+            content_language: i18n::language().steam_name(),
             local,
             local_tx,
             local_rx,
@@ -747,6 +795,12 @@ impl SteamApp {
     }
 
     pub(crate) fn drain_events(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let language = i18n::language().steam_name();
+        if self.content_language != language {
+            self.content_language = language;
+            clear_localized_reads(&mut self.state);
+            self.bigpicture.reset_achievement_requests();
+        }
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
         }
@@ -754,6 +808,7 @@ impl SteamApp {
         let popups = self.refresh_popups();
         self.toasts.retain(|t| t.until > now);
         while let Ok(e) = self.events.try_recv() {
+            if !content_reply_matches(&e, language) { continue; }
             // A previous saved login can fail after Cancel or a newer
             // selection. Drop it before offline_ui can reopen that account.
             if matches!(&e, Event::ConnectionError { account, .. } if !self.login.awaiting_saved(account)) {

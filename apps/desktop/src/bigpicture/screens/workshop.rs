@@ -56,7 +56,7 @@ impl History {
     pub(crate) fn event(&mut self, event: &Event) {
         if self.owner == 0 { return; }
         match event {
-            Event::Hub(Response::Item { file_id, result: Ok(item) }) => {
+            Event::Hub(Response::Item { file_id, result: Ok(item), .. }) => {
                 let e = &item.entry;
                 if *file_id == 0 || *file_id != e.id || e.app_id == 0 || item.file_type != 0 { return; }
                 if item.banned || e.mature || e.spoiler {
@@ -183,7 +183,7 @@ mod tests {
     }
 
     fn detail() -> Event {
-        Event::Hub(Response::Item { file_id: 7, result: Ok(Item {
+        Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
             entry: file(7, 11), subscribed: true,
             required: vec![file(7,11), file(0,11), file(8,11), file(8,11), file(9,12)],
             ..Default::default()

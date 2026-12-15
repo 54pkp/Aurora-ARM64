@@ -15,110 +15,252 @@ const SHOWN: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct Suggest {
-    /// The text and when it last changed.
-    typed: String,
-    since: f64,
-    /// The text asked about, and Steam's answer.
-    asked: Option<(String, Shared<Vec<Item>>)>,
-    /// The last answer that arrived (shown while a newer one loads).
-    last: Option<(String, Vec<Item>)>,
-    /// The store's own search box: the dropdown is open, this row is picked.
     pub open: bool,
     pub sel: Option<usize>,
+    field: Option<egui::Id>,
+    // TextEdit can put uncommitted IME text directly in its String.
+    preedit: Option<String>,
+    typed: String,
+    since: f64,
+    slot: Option<Shared<Vec<Item>>>,
+    shown: Vec<u32>,
+    pressed: Option<usize>,
+    rated: Vec<u32>,
+}
+
+impl Suggest {
+    pub(super) fn close(&mut self, text: &mut String) {
+        if let Some(original) = self.preedit.take() {
+            *text = original;
+        }
+        self.open = false;
+        self.sel = None;
+        self.field = None;
+        self.pressed = None;
+    }
+
+    // Each request owns a separate slot. Dropping it also rejects a late
+    // answer after A -> B -> A, even when B was shorter than the debounce.
+    fn prepare(&mut self, query: &str, now: f64, online: bool) -> bool {
+        let q = if online && query.chars().nth(1).is_some() { query } else { "" };
+        if self.typed != q {
+            self.typed = q.to_owned();
+            self.since = now;
+            self.slot = None;
+            self.sel = None;
+            self.shown.clear();
+            self.pressed = None;
+            self.rated.clear();
+        }
+        !q.is_empty() && self.slot.is_none() && now - self.since >= PAUSE
+    }
+
+    fn rows_changed(&mut self, ids: impl Iterator<Item = u32> + Clone) -> bool {
+        if self.shown.iter().copied().eq(ids.clone()) {
+            return false;
+        }
+        self.shown.clear();
+        self.shown.extend(ids);
+        self.sel = None;
+        self.pressed = None;
+        true
+    }
+
+    fn pointer_pick(&mut self, clicked: Option<usize>, pressed: Option<usize>, same_frame: bool, stable: bool) -> Option<usize> {
+        let valid = stable && (self.pressed == clicked || same_frame);
+        self.pressed = if stable { pressed } else { None };
+        if valid { clicked } else { None }
+    }
+
+    fn ime(&mut self, events: &[egui::Event], before: &str) -> bool {
+        let mut block = self.preedit.is_some();
+        for event in events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    if !text.is_empty() {
+                        self.preedit.get_or_insert_with(|| before.to_owned());
+                    } else {
+                        self.preedit = None;
+                    }
+                    block = true;
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    self.preedit = None;
+                    block = true;
+                }
+                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => block = true,
+                _ => {}
+            }
+        }
+        if block {
+            self.sel = None;
+            self.pressed = None;
+        }
+        block
+    }
 }
 
 impl Store {
-    /// Games matching `query` (what's ready so far: `None` before the
-    /// first answer). Asks Steam once typing has paused; content the user
-    /// chose to hide is left out.
-    pub(crate) fn suggestions_for(&mut self, ctx: &Ctx, query: &str, now: f64) -> Option<Vec<Item>> {
-        let q = query.trim();
-        if q.chars().count() < 2 || !self.sync_locale(ctx) {
+    // None means pending. Errors stay terminal until the query changes.
+    fn suggestions_for(&mut self, q: &str, now: f64) -> Option<Result<Vec<Item>, ()>> {
+        if self.suggest.prepare(q, now, true) {
+            let (api, qq) = (self.api.clone(), q.to_owned());
+            self.suggest.slot = Some(self.fetch(async move { api.search(&qq).await }));
+        }
+        let Some(slot) = self.suggest.slot.clone() else {
+            let delay = (PAUSE - (now - self.suggest.since)).clamp(0.0, PAUSE);
+            self.egui.request_repaint_after(std::time::Duration::from_secs_f64(delay + 0.02));
             return None;
-        }
-        if self.suggest.typed != q {
-            self.suggest.typed = q.to_string();
-            self.suggest.since = now;
-        }
-        if now - self.suggest.since >= PAUSE && self.suggest.asked.as_ref().is_none_or(|(a, _)| a != q) {
-            let (api, qq) = (self.api.clone(), q.to_string());
-            let slot = self.fetch(async move { api.search(&qq).await });
-            self.suggest.asked = Some((q.to_string(), slot));
-        } else if now - self.suggest.since < PAUSE {
-            self.egui.request_repaint_after(std::time::Duration::from_secs_f64(PAUSE - (now - self.suggest.since) + 0.02));
-        }
-        if let Some((a, slot)) = &self.suggest.asked {
-            if let Load::Ready(v) = &*slot.lock().unwrap() {
-                self.suggest.last = Some((a.clone(), v.clone()));
+        };
+        let result = slot.lock().unwrap();
+        let items = match &*result {
+            Load::Loading => return None,
+            Load::Failed(_) => return Some(Err(())),
+            Load::Ready(items) => items,
+        };
+        let mut shown = Vec::new();
+        let mut checked = 0;
+        for item in items {
+            let id = item.app_id;
+            if id == 0 {
+                continue;
+            }
+            // Keep the existing descriptor budget. Never expose unknown art
+            // under a filter, or requeue the same missing rating every frame.
+            let allowed = if self.hidden.is_empty() {
+                Some(true)
+            } else if self.suggest.rated.contains(&id) && !self.ratings.lock().unwrap().contains_key(&id) {
+                None
+            } else {
+                let allowed = self.safe(id);
+                if allowed.is_none() {
+                    self.suggest.rated.push(id);
+                }
+                allowed
+            };
+            if allowed == Some(false) {
+                continue;
+            }
+            if allowed == Some(true) {
+                shown.push(item.clone());
+            }
+            checked += 1;
+            if checked == SHOWN {
+                break;
             }
         }
-        let (_, items) = self.suggest.last.clone()?;
-        let shown: Vec<Item> = items.into_iter().filter(|i| self.safe(i.app_id) != Some(false)).take(SHOWN).collect();
-        self.flush_ratings();
-        Some(shown)
+        // Store::page flushes pending ratings once after drawing.
+        if shown.is_empty() && checked > 0 {
+            return if !self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
+                None
+            } else {
+                Some(Err(()))
+            };
+        }
+        Some(Ok(shown))
     }
 
-    /// Still waiting for Steam about `query`.
-    pub(crate) fn suggestions_loading(&self, query: &str) -> bool {
-        let q = query.trim();
-        self.suggest.last.as_ref().is_none_or(|(a, _)| a != q) && q.chars().count() >= 2
-    }
-
-    /// The store's search box in the subnav bar, with its suggestion dropdown.
     pub(super) fn search_box(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, width: f32) {
         let now = ui.input(|i| i.time);
-        let q = self.bar_query.trim().to_string();
-        let items = if self.suggest.open { self.suggestions_for(ctx, &q, now).unwrap_or_default() } else { Vec::new() };
-        // The rows: the games, then "See all results".
-        let rows = items.len() + 1;
-        // Up and down move through the rows while the field has focus
-        // (consumed before TextEdit handles the arrow keys).
-        if self.suggest.open && q.chars().count() >= 2 {
-            let (down, up) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)));
+        let focused = ui.input(|i| i.focused) && self.suggest.field.is_some_and(|id| ui.memory(|m| m.has_focus(id)));
+        let online = ctx.state.online();
+        let before = self.bar_query.clone();
+        let ime = focused && ui.input(|i| self.suggest.ime(&i.events, &before));
+        let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        if ime {
+            key(egui::Key::Enter);
+        }
+        let arrows = focused && self.suggest.open && online && !ime && before.trim().chars().nth(1).is_some();
+        let down = arrows && key(egui::Key::ArrowDown);
+        let up = arrows && key(egui::Key::ArrowUp);
+        let r = w::search(ui, t, &mut self.bar_query, t!("Search the store"), width);
+        let ime = ime || (!focused && (r.has_focus() || r.lost_focus()) && ui.input(|i| self.suggest.ime(&i.events, &before)));
+        self.suggest.field = Some(r.id);
+        let changed = self.bar_query != before;
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
+        if escape || (!r.has_focus() && !r.lost_focus() && self.suggest.pressed.is_none()) {
+            self.suggest.close(&mut self.bar_query);
+            return;
+        }
+        if changed || r.gained_focus() {
+            self.suggest.sel = None;
+            self.suggest.open = true;
+        }
+        if ime || self.suggest.preedit.is_some() {
+            if !r.has_focus() {
+                self.suggest.close(&mut self.bar_query);
+            } else if self.suggest.preedit.is_none() {
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if !self.suggest.open {
+            return;
+        }
+        let q = self.bar_query.trim().to_owned();
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if !online || q.chars().nth(1).is_none() {
+            self.suggest.prepare("", now, false);
+            if !online && !q.is_empty() {
+                if r.has_focus() {
+                    egui::Area::new(egui::Id::unique("offline-store-search"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(r.rect.left_bottom())
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_max_width(width);
+                                ui.label(w::text(t!("Offline. Connect to search the store."), 13.0, t.text));
+                            });
+                        });
+                }
+                if enter {
+                    ctx.toast(t!("Offline. Connect to search the store."));
+                }
+            } else if enter && !q.is_empty() {
+                self.start_search(q);
+            }
+            return;
+        }
+        let prior = self.suggest.sel;
+        if enter && (changed || prior.is_none()) {
+            self.start_search(q);
+            return;
+        }
+        let answer = self.suggestions_for(&q, now);
+        let (items, status) = match answer {
+            None => (Vec::new(), t!("Searching…")),
+            Some(Err(())) => (Vec::new(), t!("Search failed")),
+            Some(Ok(rows)) => (rows, t!("No games match.")),
+        };
+        let drift = self.suggest.rows_changed(items.iter().map(|item| item.app_id));
+        if !changed && !drift {
             if down {
-                self.suggest.sel = Some(next_row(self.suggest.sel, rows));
+                self.suggest.sel = Some(next_row(self.suggest.sel, items.len() + 1));
             }
             if up {
                 self.suggest.sel = prev_row(self.suggest.sel);
             }
         }
-        let before = self.bar_query.clone();
-        let r = w::search(ui, t, &mut self.bar_query, t!("Search the store"), width);
-        if self.bar_query != before {
-            self.suggest.sel = None;
-            self.suggest.open = true;
+        if enter && (drift || prior.is_some_and(|n| n > items.len())) {
+            r.request_focus();
+            return;
         }
-        if r.gained_focus() {
-            self.suggest.open = true;
-        }
-        let mut pick: Option<usize> = None;
-        if r.lost_focus() {
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                pick = Some(self.suggest.sel.unwrap_or(rows - 1));
-            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.suggest.open = false;
+        let pick = if enter {
+            Some(self.suggest.sel.unwrap_or(items.len()))
+        } else {
+            let (clicked, pressed) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, status, &mut self.suggest.sel);
+            self.suggest
+                .pointer_pick(clicked, pressed, ui.input(|i| i.pointer.primary_pressed()), !drift && !changed)
+        };
+        if let Some(index) = pick {
+            if let Some(item) = items.get(index) {
+                self.bar_query.clear();
+                self.open(View::App(item.app_id));
+            } else if index == items.len() {
+                self.start_search(q);
             }
-        }
-        if self.suggest.open && q.chars().count() >= 2 {
-            let loading = self.suggestions_loading(&q);
-            let (clicked, outside) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, loading, &mut self.suggest.sel);
-            if clicked.is_some() {
-                pick = clicked;
-            } else if outside && !r.has_focus() {
-                self.suggest.open = false;
-            }
-        }
-        let q = self.bar_query.trim().to_string();
-        if let Some(i) = pick.filter(|_| !q.is_empty()) {
-            self.suggest.open = false;
-            self.suggest.sel = None;
-            match items.get(i) {
-                Some(item) => {
-                    self.bar_query.clear();
-                    self.open(View::App(item.app_id));
-                }
-                None => self.start_search(q),
-            }
+        } else if !r.has_focus() && self.suggest.pressed.is_none() {
+            self.suggest.close(&mut self.bar_query);
         }
     }
 }
@@ -133,13 +275,14 @@ pub(crate) fn prev_row(sel: Option<usize>) -> Option<usize> {
 
 /// The dropdown under the Store search box (`anchor`): one row per game, then
 /// "See all results for …". Kept inside the window. Returns a clicked row and
-/// whether the pointer clicked outside the dropdown and search box.
-pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, items: &[Item], loading: bool, sel: &mut Option<usize>) -> (Option<usize>, bool) {
+/// the pressed row so a release cannot activate a replacement suggestion.
+fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, items: &[Item], status: &str, sel: &mut Option<usize>) -> (Option<usize>, Option<usize>) {
     let screen = ctx.content_rect();
     let width = anchor.width().max(380.0).min((screen.width() - 16.0).max(200.0));
     let x = anchor.left().min(screen.right() - width - 8.0).max(screen.left() + 8.0);
     let mut clicked = None;
-    let area = egui::Area::new(egui::Id::new("store-suggestions"))
+    let mut pressed = None;
+    egui::Area::new(egui::Id::unique("store-suggestions"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(x, anchor.bottom() + 6.0))
         .show(ctx, |ui| {
@@ -153,10 +296,9 @@ pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, que
                     ui.set_width(width);
                     w::menu_spacing(ui);
                     if items.is_empty() {
-                        let text = if loading { t!("Searching…") } else { t!("No games match.") };
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            ui.label(w::text(text, 12.5, t.text_faint));
+                            ui.label(w::text(status, 12.5, t.text_faint));
                         });
                         ui.add_space(4.0);
                     }
@@ -165,6 +307,7 @@ pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, que
                         if r.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
                             *sel = Some(i);
                         }
+                        if r.is_pointer_button_down_on() { pressed = Some(i); }
                         if r.clicked() {
                             clicked = Some(i);
                         }
@@ -174,13 +317,13 @@ pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, que
                     if r.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
                         *sel = Some(all);
                     }
+                    if r.is_pointer_button_down_on() { pressed = Some(all); }
                     if r.clicked() {
                         clicked = Some(all);
                     }
                 });
         });
-    let outside = ctx.input(|i| i.pointer.any_click()) && !area.response.hovered() && !ctx.pointer_hover_pos().is_some_and(|p| anchor.contains(p));
-    (clicked, outside)
+    (clicked, pressed)
 }
 
 /// One suggested game: small header capsule, truncated title, and price on the right.
@@ -233,5 +376,79 @@ mod tests {
         assert_eq!(prev_row(None), None);
         assert_eq!(prev_row(Some(0)), None);
         assert_eq!(prev_row(Some(2)), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn old_slot_does_not_revive_after_refining_or_returning() {
+        let mut s = Suggest::default();
+        assert!(!s.prepare("海风", 0.0, true));
+        assert!(!s.prepare("海风", 0.29, true));
+        assert!(s.prepare("海风", 0.31, true));
+        let old: Shared<Vec<Item>> = std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
+        s.slot = Some(old.clone());
+        assert!(!s.prepare("海风", 1.0, true));
+        assert!(!s.prepare("海风岛", 1.1, true));
+        assert!(!s.prepare("海风", 1.2, true));
+        *old.lock().unwrap() = Load::Ready(vec![]);
+        assert!(s.slot.is_none());
+        assert!(s.prepare("海风", 1.51, true));
+        assert!(!s.prepare("海", 1.52, true));
+        assert!(!s.prepare("海风", 2.0, false));
+        assert!(!s.prepare("海风", 8.0, false));
+        assert!(!s.prepare("海风", 8.1, true));
+    }
+
+    #[test]
+    fn ime_holds_across_idle_frames_and_commit() {
+        let mut s = Suggest {
+            open: true,
+            sel: Some(1),
+            ..Suggest::default()
+        };
+        let pre = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "hai".into(),
+            active_range_chars: None,
+        });
+        assert!(s.ime(&[pre.clone()], "蓝"));
+        assert!(s.ime(&[], "蓝hai"));
+        assert!(s.sel.is_none());
+        let mut text = String::from("蓝hai");
+        s.close(&mut text);
+        assert_eq!(text, "蓝");
+        assert!(s.ime(&[pre], "蓝"));
+        assert!(s.ime(&[egui::Event::Ime(egui::ImeEvent::Commit("海".into()))], "蓝hai"));
+        assert!(!s.ime(&[], "蓝海"));
+        let mut text = String::from("蓝海");
+        s.close(&mut text);
+        assert_eq!(text, "蓝海");
+    }
+
+    #[test]
+    fn changing_ids_disarms_the_same_row_even_with_equal_titles() {
+        let mut s = Suggest::default();
+        assert!(s.rows_changed([7, 9].into_iter()));
+        s.sel = Some(0);
+        s.pressed = Some(0);
+        assert!(!s.rows_changed([7, 9].into_iter()));
+        assert_eq!(s.sel, Some(0));
+        assert!(s.rows_changed([9, 7].into_iter()));
+        assert!(s.sel.is_none() && s.pressed.is_none());
+        s.sel = Some(2);
+        assert!(s.rows_changed([].into_iter()));
+        assert!(s.sel.is_none());
+    }
+    #[test]
+    fn press_release_requires_the_same_unchanged_row() {
+        let mut s = Suggest::default();
+        assert_eq!(s.pointer_pick(None, Some(2), true, true), None);
+        assert_eq!(s.pointer_pick(Some(2), None, false, true), Some(2));
+        assert_eq!(s.pointer_pick(None, Some(2), true, true), None);
+        assert_eq!(s.pointer_pick(Some(0), None, false, true), None);
+        assert_eq!(s.pointer_pick(Some(1), None, true, false), None);
+        assert_eq!(s.pointer_pick(Some(1), None, true, true), Some(1));
     }
 }

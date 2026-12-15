@@ -320,6 +320,7 @@ impl Default for ListState {
 pub struct HubView {
     /// Open views; the last one shows.
     pub stack: Vec<View>,
+    language: &'static str,
     asked: HashMap<String, std::time::Instant>,
     lists: HashMap<(AppId, HubTab), ListState>,
     /// Page shown per forum / thread.
@@ -409,6 +410,12 @@ impl HubView {
 
     /// Draw the current view, filling `ui`.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, io: &mut Io) {
+        let language = i18n::language().steam_name();
+        if self.language != language {
+            self.language = language;
+            self.asked.clear();
+            self.scroll_to = None;
+        }
         let Some(view) = self.stack.last().cloned() else {
             w::empty(ui, t, icons::USERS, t!("Community"), t!("Open a game's community hub from its library page."));
             return;
@@ -693,9 +700,9 @@ impl Extension for Hub {
 /// Requests for the `Files` list of a hub tab.
 fn file_query(app: AppId, kind: FileKind, l: &ListState, per_page: u32, page: u32, lang: String) -> FileQuery {
     let mut tags: Vec<String> = l.tags.iter().cloned().collect();
-    if l.my_language && kind == FileKind::Guides {
-        let mut name = i18n::language().steam_name().to_string();
-        name[..1].make_ascii_uppercase();
+    if l.my_language && kind == FileKind::Guides && !lang.is_empty() {
+        let mut name = lang.clone();
+        if let Some(first) = name.get_mut(..1) { first.make_ascii_uppercase(); }
         tags.push(name);
     }
     FileQuery {

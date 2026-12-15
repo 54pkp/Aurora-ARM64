@@ -1117,8 +1117,8 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
     }
     ui.add_space(12.0);
     let page = hv.pages.get(&page_key).copied().unwrap_or(1);
-    let key = hub::user_files_key(user, kind, filter, page);
     let lang = io.lang();
+    let key = hub::localized_user_files_key(user, kind, filter, page, &lang);
     let req = || Request::UserFiles { steam_id: user, kind, filter, page, language: lang.clone() };
     let have = io.state.hub.files.contains_key(&key);
     hv.ask(io, key.clone(), have, req);

@@ -54,7 +54,7 @@ mod tests {
         let other = reads.begin(8, "french", false, &sink);
         let _poll = reads.begin(8, "french", true, &sink);
         let refresh = reads.begin(7, "schinese", false, &sink);
-        let reply = |app_id| Event::Achievements { app_id, result: Ok(Vec::new()) };
+        let reply = |app_id| Event::Achievements { app_id, language: "english".into(), result: Ok(Vec::new()) };
         old(reply(7));
         refresh(reply(8));
         other(reply(8));

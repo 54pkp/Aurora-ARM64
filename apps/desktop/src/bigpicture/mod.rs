@@ -543,6 +543,11 @@ impl BigPicture {
         self.profile.on_event(event, client, my_id, actions);
     }
 
+
+    pub(crate) fn reset_achievement_requests(&mut self) {
+        self.asked.clear();
+    }
+
     fn bind_chat_account(&mut self, owner: SteamId) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.bind(owner);

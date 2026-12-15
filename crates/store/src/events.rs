@@ -74,13 +74,47 @@ pub struct WorkshopItem {
     pub subscriptions: u64,
 }
 
+// ELanguage index in localized image arrays and ordered language list for the URL cache key.
+fn event_locale(language: &str) -> (usize, &'static str) {
+    match language {
+        "french" => (2, "2_0"),
+        "spanish" => (5, "5_0"),
+        "schinese" => (6, "6_0"),
+        "russian" => (8, "8_0"),
+        _ => (0, "0"),
+    }
+}
+
+fn event_image(list: &[Option<String>], language: usize) -> Option<&str> {
+    let at = |index: usize| list.get(index)?.as_deref().filter(|s| !s.trim().is_empty());
+    at(language).or_else(|| at(0)).or_else(|| list.iter().flatten().map(String::as_str).find(|s| !s.trim().is_empty()))
+}
+
+#[test]
+fn news_locale_prefers_interface_then_english_and_handles_sparse_images() {
+    for (language, index, query) in [
+        ("english", 0, "0"), ("french", 2, "2_0"), ("spanish", 5, "5_0"),
+        ("schinese", 6, "6_0"), ("russian", 8, "8_0"), ("unknown", 0, "0"),
+    ] {
+        assert_eq!(event_locale(language), (index, query));
+    }
+    let mut list = vec![None; 7];
+    list[0] = Some("en".into());
+    list[2] = Some("fr".into());
+    list[6] = Some("zh".into());
+    assert_eq!(event_image(&list, 6), Some("zh"));
+    assert_eq!(event_image(&list, 8), Some("en"));
+    list[6] = Some(" ".into());
+    assert_eq!(event_image(&list, 6), Some("en"));
+    list[0] = None;
+    assert_eq!(event_image(&list, 6), Some("fr"));
+    assert_eq!(event_image(&[], 6), None);
+}
+
 impl StoreClient {
     /// Recent update posts for a game, newest first.
     pub async fn events(&self, app: AppId, count: u32) -> Result<Vec<GameEvent>> {
-        let lang = match self.language.as_str() {
-            "russian" => "8_0",
-            _ => "0",
-        };
+        let (index, lang) = event_locale(&self.language);
         // Saved for an hour: news doesn't change that often.
         let req = self
             .http
@@ -93,7 +127,7 @@ impl StoreClient {
             .into_iter()
             .filter_map(|e| serde_json::from_value::<RawEvent>(e).ok())
             .filter(|e| e.hidden == 0)
-            .map(GameEvent::from)
+            .map(|e| GameEvent::localized(e, index))
             .collect())
     }
 
@@ -129,12 +163,12 @@ impl StoreClient {
     }
 }
 
-impl From<RawEvent> for GameEvent {
-    fn from(e: RawEvent) -> Self {
+impl GameEvent {
+    fn localized(e: RawEvent, language: usize) -> Self {
         let clan = e.announcement_body.clanid;
         let json: RawEventJson = serde_json::from_str(&e.jsondata).unwrap_or_default();
         let image = |list: &[Option<String>]| {
-            list.iter().flatten().find(|s| !s.is_empty()).map(|s| format!("{CLAN_IMAGES}/{clan}/{s}"))
+            event_image(list, language).map(|s| format!("{CLAN_IMAGES}/{clan}/{s}"))
         };
         let body = parse_bbcode(&e.announcement_body.body);
         let summary = body

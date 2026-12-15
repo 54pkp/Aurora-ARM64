@@ -395,6 +395,7 @@ pub struct Library {
     reports: HashMap<AppId, VerifyReport>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
+    news_language: &'static str,
     /// Games whose news and player counts are kept (above the 10 "What's new" reads).
     recent: super::RecentApps,
     /// People playing each game right now: (last asked, count).

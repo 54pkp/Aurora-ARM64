@@ -405,7 +405,7 @@ pub enum Command {
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Browse a game's Workshop. `query_type` is Steam's
     /// EPublishedFileQueryType (0 top rated, 1 newest, 3 trending, 9 most subscribed, 12 text search).
-    WorkshopQuery { request_id: u64, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String> },
+    WorkshopQuery { request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String> },
     WorkshopSubscribe { app_id: AppId, file_id: u64 },
     /// Check an installed game's files against Steam's manifests, shown on
     /// the Downloads page like Steam's "Verify integrity of game files".
@@ -447,7 +447,7 @@ pub enum Command {
     QueryControllerLayouts { key: LayoutRequest, cursor: Option<CommunityCursor> },
     DownloadControllerLayout { key: LayoutRequest, id: u64 },
     /// The game's own Workshop tag groups (for filters).
-    LoadWorkshopTags { app_id: AppId, language: String },
+    LoadWorkshopTags { app_id: AppId, language: String, request_id: u64 },
     LoadWishlist { ticket: Arc<()> },
     WishlistAdd { app_id: AppId, ticket: Arc<()> },
     WishlistRemove { app_id: AppId, ticket: Arc<()> },
@@ -623,7 +623,7 @@ impl std::fmt::Debug for Command {
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
-            Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
+            Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags, .. } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::VerifyGame { game, steam_root, .. } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
@@ -638,7 +638,7 @@ impl std::fmt::Debug for Command {
             Command::InspectInputConfig { key, .. } => f.debug_tuple("InspectInputConfig").field(key).finish(),
             Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
             Command::DownloadControllerLayout { key, id } => f.debug_tuple("DownloadControllerLayout").field(key).field(id).finish(),
-            Command::LoadWorkshopTags { app_id, language } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),
+            Command::LoadWorkshopTags { app_id, language, .. } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),
             Command::LoadWishlist { .. } => f.write_str("LoadWishlist"),
             Command::WishlistAdd { app_id, .. } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
             Command::WishlistRemove { app_id, .. } => f.debug_struct("WishlistRemove").field("app_id", app_id).finish(),
@@ -835,7 +835,7 @@ pub enum Event {
     PlayerGames { steam_id: SteamId, result: Result<Vec<model::PlayerGame>, String> },
     /// Your achievement progress: (game, unlocked, total).
     AchievementProgress(Vec<(AppId, u32, u32)>),
-    Achievements { app_id: AppId, result: Result<Vec<model::Achievement>, String> },
+    Achievements { app_id: AppId, language: String, result: Result<Vec<model::Achievement>, String> },
     AchievementUnlocks { app_id: AppId, since: u64, achievements: Vec<(u32, model::Achievement)> },
     GameAchievementsUnlocked { app_id: AppId, achievements: Vec<model::Achievement> },
     /// Result of [`Command::ActivateKey`]: `Ok(items)` or `Err(reason)`.
@@ -868,7 +868,7 @@ pub enum Event {
     ControllerLayoutDownloaded { key: LayoutRequest, result: Result<BindingChoice, String> },
     ControllerLayoutRoute { app_id: AppId, enabled: bool },
     ControllerLayoutApplied { app_id: AppId, source: String },
-    WorkshopTags { app_id: AppId, result: Result<Vec<model::WorkshopTagCategory>, String> },
+    WorkshopTags { app_id: AppId, request_id: u64, result: Result<Vec<model::WorkshopTagCategory>, String> },
     /// (app id, date added)
     Wishlist(Vec<(AppId, u64)>),
     WishlistStatus(WishlistStatus),

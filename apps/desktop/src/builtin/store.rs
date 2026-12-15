@@ -60,7 +60,7 @@ pub struct Store {
     /// A game's reviews (read, or write your own).
     reviews: Option<super::reviews::ReviewWindow>,
     /// The personal picks were asked for (once per sign-in).
-    recs_asked: bool,
+    recs_language: Option<&'static str>,
     /// Personal shelves built from the picks: (picks they came from, shelves).
     recs: Option<(model::StoreRecommendations, Shared<Arc<[Section]>>)>,
     /// A view opened inside the store, to record in Back/Forward history.
@@ -162,7 +162,7 @@ impl Store {
     pub fn new(rt: tokio::runtime::Handle, egui: egui::Context) -> Self {
         Self {
             reviews: None,
-            recs_asked: false,
+            recs_language: None,
             recs: None,
             rt,
             egui,
@@ -391,6 +391,7 @@ impl Store {
         self.tv_search = None;
         self.search = None;
         let open = self.suggest.open;
+        self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
         self.suggest.open = open;
         self.tags = None;
@@ -452,7 +453,8 @@ impl Store {
         self.cart_popup = None;
         self.trailer = None;
         self.micro = Default::default();
-        self.suggest.open = false;
+        self.suggest.close(&mut self.bar_query);
+        self.suggest = Default::default();
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
             self.shot_centered = None;
@@ -653,6 +655,10 @@ impl Extension for Store {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
+            self.suggest.close(&mut self.bar_query);
+            self.suggest = Default::default();
+        }
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
         }
@@ -708,7 +714,7 @@ impl Extension for Store {
             self.suggest = Default::default();
             self.reset_locale_cache();
             // A new account: its own picks and discovery queue.
-            self.recs_asked = false;
+            self.recs_language = None;
             self.recs = None;
             self.discovery = None;
             self.discovery_wait = false;
@@ -823,6 +829,8 @@ impl Extension for Store {
             });
         }
         if !self.sync_locale(ctx) {
+            self.suggest.close(&mut self.bar_query);
+            self.suggest = Default::default();
             // Don't load prices in the wrong currency while sign-in finishes.
             ui.label(w::text(t!("Waiting for your store region. Prices will appear when Steam provides it."), 15.0, t.text));
             if w::button(ui, &t, Some(icons::BACK), t!("Back to Library"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -1129,7 +1137,7 @@ impl Store {
         }
         if !spotlight.is_empty() {
             if let Some((s, _)) = personal.first() {
-                ui.label(w::text_bold(&s.title, 20.0, t.text));
+                ui.label(w::text_bold(&self.shelf_title(s), 20.0, t.text));
                 ui.add_space(8.0);
             }
             self.carousel(ui, t, &spotlight);
@@ -1144,9 +1152,10 @@ impl Store {
     /// Ask for the personal picks once signed in, and turn them into
     /// shelves of store cards when they arrive.
     fn personal(&mut self, ctx: &mut Ctx) {
-        if !self.recs_asked && ctx.state.online() {
-            self.recs_asked = true;
-            ctx.send(client::Command::LoadStoreRecommendations { language: i18n::language().steam_name().to_string() });
+        if self.recs_language.is_none() && ctx.state.online() {
+            let language = i18n::language().steam_name();
+            self.recs_language = Some(language);
+            ctx.send(client::Command::LoadStoreRecommendations { language: language.into() });
         }
         let Some(recs) = ctx.state.store_recs.clone() else { return };
         if self.recs.as_ref().is_some_and(|(r, _)| *r == recs) {
@@ -1189,6 +1198,20 @@ impl Store {
             Ok(Arc::from(out))
         });
         self.recs = Some((recs, shelves));
+    }
+
+    // Reuse the recommendation IDs across languages, not the original tag names.
+    // Do not rebuild discovery queues just to translate a shelf heading.
+    fn shelf_title(&mut self, section: &Section) -> String {
+        if self.recs_language != Some(self.locale.1.as_str())
+            && let Some(id) = section.id.strip_prefix("you-tag-").and_then(|s| s.parse::<u32>().ok())
+        {
+            return match self.tag_name(id).filter(|s| !s.trim().is_empty()) {
+                Some(tag) => t!("Top picks in {tag}", tag = tag),
+                None => t!("Recommended for you").into(),
+            };
+        }
+        section.title.clone()
     }
 
     fn personal_sections(&self) -> Option<Arc<[Section]>> {
@@ -1319,7 +1342,7 @@ impl Store {
         let page = self.shelf_page.get(&s.id).copied().unwrap_or(0).min(pages.saturating_sub(1));
         let mut see_all = false;
         ui.horizontal(|ui| {
-            ui.label(w::text_bold(&s.title, 20.0, t.text));
+            ui.label(w::text_bold(&self.shelf_title(s), 20.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(page + 1 < pages, |ui| {
                     if w::icon_button(ui, t, icons::CARET_RIGHT, t!("Next"), false, 0).clicked() {
@@ -2211,6 +2234,26 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn recommendation_tags_follow_current_locale_without_rebuilding_queues() {
+        let (_rt, mut store) = offline_store();
+        store.recs_language = Some("french");
+        let section = super::Section { id: "you-tag-42".into(), title: "old-label".into(), items: vec![] };
+        store.locale.1 = "french".into();
+        assert_eq!(store.shelf_title(&section), "old-label");
+        let old = super::Shared::new(std::sync::Mutex::new(super::Load::Loading));
+        store.tags = Some(old.clone());
+        store.reset_locale_cache();
+        store.locale.1 = "schinese".into();
+        let current = super::Shared::new(std::sync::Mutex::new(super::Load::Loading));
+        store.tags = Some(current.clone());
+        *old.lock().unwrap() = super::Load::Ready([(42, "old-label".into())].into());
+        assert_ne!(store.shelf_title(&section), "old-label");
+        *current.lock().unwrap() = super::Load::Ready([(42, "new-label".into())].into());
+        assert!(store.shelf_title(&section).contains("new-label"));
+        assert_eq!(store.recs_language, Some("french"));
     }
 
     #[test]

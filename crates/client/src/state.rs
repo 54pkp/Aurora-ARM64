@@ -525,7 +525,7 @@ impl State {
             Event::PlayerGames { steam_id, result } => {
                 self.player_games.insert(*steam_id, result.clone());
             }
-            Event::Achievements { app_id, result } => {
+            Event::Achievements { app_id, result, .. } => {
                 if result.is_err() && matches!(self.achievement_list.get(app_id), Some(Ok(_))) {
                     self.achievement_refresh_failed.insert(*app_id);
                     return;
@@ -1798,18 +1798,18 @@ mod group_tests {
         let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
         state.apply(&login(1));
         let row = model::Achievement { unlocked: true, global_percent: 12.5, ..Default::default() };
-        state.apply(&Event::Achievements { app_id: 7, result: Ok(vec![row]) });
+        state.apply(&Event::Achievements { app_id: 7, language: "english".into(), result: Ok(vec![row]) });
         state.apply(&Event::AchievementProgress(vec![(7, 0, 1), (8, 1, 3), (9, 4, 2)]));
-        state.apply(&Event::Achievements { app_id: 7, result: Err("fixture".into()) });
+        state.apply(&Event::Achievements { app_id: 7, language: "english".into(), result: Err("fixture".into()) });
         assert!(state.achievement_refresh_failed.contains(&7));
         assert_eq!(state.achievements[&7], (1, 1));
         assert_eq!(state.achievements[&8], (1, 3));
         assert!(!state.achievements.contains_key(&9));
         assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows[0].global_percent == 12.5));
-        state.apply(&Event::Achievements { app_id: 7, result: Ok(Vec::new()) });
+        state.apply(&Event::Achievements { app_id: 7, language: "english".into(), result: Ok(Vec::new()) });
         assert_eq!(state.achievements[&7], (0, 0));
         assert!(state.achievement_refresh_failed.is_empty());
-        state.apply(&Event::Achievements { app_id: 7, result: Err("fixture".into()) });
+        state.apply(&Event::Achievements { app_id: 7, language: "english".into(), result: Err("fixture".into()) });
         state.apply(&login(2));
         assert!(state.achievement_refresh_failed.is_empty());
         assert!(!state.achievement_list.contains_key(&7));
@@ -1848,7 +1848,7 @@ mod group_tests {
         let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
         state.apply(&login(1));
         state.apply(&Event::Hub(crate::hub::Response::Activity { start: 0, result: Ok(Default::default()) }));
-        state.apply(&Event::Hub(crate::hub::Response::Guide { file_id: 4, result: Err("private".into()) }));
+        state.apply(&Event::Hub(crate::hub::Response::Guide { file_id: 4, language: "english".into(), result: Err("private".into()) }));
         state.apply(&Event::Comments { steam_id: 7, result: Err("private".into()) });
         state.apply(&login(1));
         assert!(state.hub.activity.contains_key(&0) && state.hub.guides.contains_key(&4));

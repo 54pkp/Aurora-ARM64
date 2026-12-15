@@ -47,7 +47,8 @@ pub struct Workshop {
     period: u32,
     /// The game's own tag groups (from its Workshop page), and picked tags.
     categories: Option<Result<Vec<model::WorkshopTagCategory>, String>>,
-    tags_requested: Option<AppId>,
+    language: &'static str,
+    tags_requested: Option<u64>,
     tags: std::collections::BTreeSet<String>,
     hide_subscribed: bool,
     /// Search text inside the open tag dropdown (dropdown index, text).
@@ -55,6 +56,22 @@ pub struct Workshop {
 }
 
 impl Workshop {
+    fn bind_language(&mut self, language: &'static str) -> bool {
+        if self.language == language && self.tags_requested.is_some() { return false; }
+        self.language = language;
+        self.items.clear();
+        self.total = 0;
+        self.page = 1;
+        self.categories = None;
+        self.tag_search = Default::default();
+        self.tags_requested = None;
+        true
+    }
+
+    fn accepts_tags(&self, app: AppId, request: u64) -> bool {
+        self.app == Some(app) && self.tags_requested == Some(request)
+    }
+
     fn query(&mut self, ctx: &Ctx) {
         let Some(app) = self.app else { return };
         self.request += 1;
@@ -62,7 +79,7 @@ impl Workshop {
         let (q, days) = self.tab.query();
         let days = if self.tab == Tab::Trending && self.period > 0 { self.period } else { days };
         let tags = self.tags.iter().cloned().collect();
-        ctx.send(Command::WorkshopQuery { request_id: self.request, app_id: app, query_type: q, page: self.page.max(1), search: self.submitted.clone(), days, tags });
+        ctx.send(Command::WorkshopQuery { request_id: self.request, language: self.language.into(), app_id: app, query_type: q, page: self.page.max(1), search: self.submitted.clone(), days, tags });
     }
 }
 
@@ -86,6 +103,7 @@ impl Extension for Workshop {
             self.search.clear();
             self.submitted.clear();
             self.categories = None;
+            self.tags_requested = None;
             self.tags.clear();
         }
     }
@@ -112,7 +130,7 @@ impl Extension for Workshop {
                 }
                 Err(e) => ctx.toast(t!("Couldn't check Workshop items: {e}", e = e)),
             },
-            Event::WorkshopTags { app_id, result } if Some(*app_id) == self.app => {
+            Event::WorkshopTags { app_id, request_id, result } if self.accepts_tags(*app_id, *request_id) => {
                 self.categories = Some(result.clone());
             }
             Event::WorkshopSubscribed { result, .. } => match result {
@@ -131,12 +149,11 @@ impl Extension for Workshop {
             w::empty(ui, &t, icons::CUBE, t!("Workshop"), t!("Open a game's Workshop from its library page."));
             return;
         };
-        if self.items.is_empty() && !self.loading {
+        // A completed empty page is still a result. Query once per app/language.
+        if self.bind_language(i18n::language().steam_name()) {
             self.query(ctx);
-        }
-        if self.tags_requested != Some(app) {
-            self.tags_requested = Some(app);
-            ctx.send(Command::LoadWorkshopTags { app_id: app, language: i18n::language().steam_name().into() });
+            self.tags_requested = Some(self.request);
+            ctx.send(Command::LoadWorkshopTags { app_id: app, language: self.language.into(), request_id: self.request });
         }
         let name = ctx.state.app_name(app).map(String::from).unwrap_or_default();
 
@@ -431,4 +448,23 @@ fn small_chip(ui: &mut Ui, t: &Theme, label: &str) -> egui::Response {
     p.rect_filled(rect, CornerRadius::same(12), t.accent.gamma_multiply(0.14 + 0.08 * hover));
     p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, w::mix(t.accent, t.text, 0.3 * hover));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Remove"))
+}
+
+#[test]
+fn workshop_language_ignores_old_tags_and_does_not_poll_empty_pages() {
+    let mut view = Workshop { app: Some(7), ..Default::default() };
+    assert!(view.bind_language("french"));
+    view.tags_requested = Some(1);
+    assert!(!view.bind_language("french"));
+    view.categories = Some(Ok(vec![]));
+    view.total = 9;
+    assert!(view.bind_language("schinese"));
+    assert!(view.categories.is_none() && view.total == 0);
+    view.tags_requested = Some(2);
+    assert!(!view.accepts_tags(7, 1));
+    assert!(!view.accepts_tags(8, 2));
+    assert!(view.accepts_tags(7, 2));
+    assert!(view.bind_language("french"));
+    view.tags_requested = Some(3);
+    assert!(!view.accepts_tags(7, 1));
 }

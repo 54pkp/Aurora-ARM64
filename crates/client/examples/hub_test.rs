@@ -77,11 +77,11 @@ fn main() {
                     }
                     Err(e) => println!("files {key}: ERROR {e}"),
                 },
-                Response::Item { file_id, result } => match result {
+                Response::Item { file_id, result, .. } => match result {
                     Ok(i) => println!("item {file_id}: {:?} type {} previews {} required {} notes {}/{} vote {:?} tags {:?} desc {} chars", i.entry.title, i.file_type, i.previews.len(), i.required.len(), i.change_notes.len(), i.change_total, i.my_vote, i.entry.tags, i.description.len()),
                     Err(e) => println!("item {file_id}: ERROR {e}"),
                 },
-                Response::Guide { file_id, result } => match result {
+                Response::Guide { file_id, result, .. } => match result {
                     Ok(g) => println!("guide {file_id}: {:?} by {:?}, {} sections, overview {} chars", g.title, g.authors, g.sections.len(), g.overview.len()),
                     Err(e) => println!("guide {file_id}: ERROR {e}"),
                 },

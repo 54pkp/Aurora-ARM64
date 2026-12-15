@@ -451,6 +451,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             result: Ok(vec![model::PlayerGame { app_id: 1145360, name: "Hades".into(), playtime_minutes: 2_710, playtime_2weeks: 185, last_played: Some(now - 3600), icon: None }]),
         },
         Event::Achievements {
+            language: i18n::language().steam_name().into(),
             app_id: 1145360,
             result: Ok([
                 ("Escaped Tartarus", "Clear Tartarus for the first time.", true, now - 3600, 92.1),
@@ -490,6 +491,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
     // Human Fall Flat's Workshop tag groups, for the Workshop filters.
     let cat = |name: &str, single: bool, tags: &[&str]| model::WorkshopTagCategory { name: name.into(), single, tags: tags.iter().map(|t| (t.to_string(), t.to_string())).collect() };
     out.push(Event::WorkshopTags {
+        request_id: 0,
         app_id: 477160,
         result: Ok(vec![
             cat("", false, &["Human's Finest", "Levels", "Lobbies", "Model", "Aug's Selection", "Monthly Throwback", "New Selection"]),

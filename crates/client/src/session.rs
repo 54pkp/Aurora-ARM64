@@ -2618,15 +2618,15 @@ async fn online(
                     }
                 }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, &st.workshop_events.events),
-                Some(Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags }) => {
-                    st.workshop_query(request_id, app_id, query_type, page, search, days, tags, sink)
+                Some(Command::WorkshopQuery { request_id, language, app_id, query_type, page, search, days, tags }) => {
+                    st.workshop_query(request_id, language, app_id, query_type, page, search, days, tags, sink)
                 }
                 Some(Command::WorkshopSubscribe { app_id, file_id }) => st.workshop_subscribe(app_id, file_id, &st.workshop_events.events),
-                Some(Command::LoadWorkshopTags { app_id, language }) => {
+                Some(Command::LoadWorkshopTags { app_id, language, request_id }) => {
                     let sink = sink.clone();
                     tokio::spawn(async move {
                         let result = crate::social::workshop_tags(app_id, &language).await;
-                        sink(Event::WorkshopTags { app_id, result });
+                        sink(Event::WorkshopTags { app_id, request_id, result });
                     });
                 }
                 Some(Command::LoadWishlist { ticket }) => st.start_wishlist(ticket, WishAction::Load, sink),
@@ -3743,7 +3743,7 @@ impl Online {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn workshop_query(&self, request_id: u64, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
+    fn workshop_query(&self, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
         let (conn, sink) = (self.conn.clone(), sink.clone());
         tokio::spawn(async move {
             let req = CPublishedFileQueryFilesRequest {
@@ -3758,6 +3758,7 @@ impl Online {
                 return_short_description: Some(true),
                 return_vote_data: Some(true),
                 return_tags: Some(true),
+                language: Some(crate::hub::language_id(&language)),
                 requiredtags: tags,
                 match_all_tags: Some(true),
                 ..Default::default()
@@ -4235,7 +4236,7 @@ impl Online {
     fn load_achievements(&self, app_id: AppId, language: String, watch: Option<(u64, Vec<u32>)>, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
-            let schema_request = CPlayerGetGameAchievementsRequest { appid: Some(app_id), language: Some(language), hash_only: Some(false) };
+            let schema_request = CPlayerGetGameAchievementsRequest { appid: Some(app_id), language: Some(language.clone()), hash_only: Some(false) };
             let user_request = CPlayerGetUserAchievementsRequest { steamid: Some(me), appid: Some(app_id) };
             let get_schema = conn.call::<_, CPlayerGetGameAchievementsResponse>("Player.GetGameAchievements#1", &schema_request);
             let get_unlocks = async {
@@ -4291,7 +4292,7 @@ impl Online {
                     Ok(list)
                 }
             };
-            sink(Event::Achievements { app_id, result });
+            sink(Event::Achievements { app_id, language, result });
         });
     }
 

@@ -77,8 +77,9 @@ pub fn events() -> Vec<Event> {
     // A guide with sections.
     let mut g = guides[0].clone();
     g.tags = vec!["Gameplay Basics".into(), "Walkthroughs".into(), "English".into()];
-    out.push(Event::Hub(Response::Item { file_id: 2001, result: Ok(Item { entry: g, app_name: "Hades".into(), description: "Everything a new player needs for the first clear.".into(), file_type: 9, my_vote: Some(true), ..Default::default() }) }));
+    out.push(Event::Hub(Response::Item { language: lang.clone(), file_id: 2001, result: Ok(Item { entry: g, app_name: "Hades".into(), description: "Everything a new player needs for the first clear.".into(), file_type: 9, my_vote: Some(true), ..Default::default() }) }));
     out.push(Event::Hub(Response::Guide {
+        language: lang.clone(),
         file_id: 2001,
         result: Ok(Guide {
             title: "Your first escape: a calm walkthrough".into(),
@@ -98,6 +99,7 @@ pub fn events() -> Vec<Event> {
     item.views = 182_440;
     let required = vec![entry(1002, STARDEW, "Content Patcher", art::header(STARDEW), friend(2), 9_000, 40, "", now), entry(1003, STARDEW, "SMAPI Helpers", art::capsule(STARDEW), friend(3), 4_100, 22, "", now)];
     out.push(Event::Hub(Response::Item {
+        language: lang.clone(),
         file_id: 1001,
         result: Ok(Item {
             entry: item,
@@ -174,6 +176,7 @@ pub fn events() -> Vec<Event> {
 
     // Ferris' achievements, to compare with yours (the names match the demo's own list).
     out.push(Event::Hub(Response::Achievements {
+        language: lang.clone(),
         steam_id: friend(0),
         app_id: HADES,
         result: Ok([("Escaped Tartarus", true, now - 86_400 * 20), ("Is There No Escape?", true, now - 86_400 * 9), ("Friends Forever", true, now - 86_400 * 2), ("Secret", false, 0)]

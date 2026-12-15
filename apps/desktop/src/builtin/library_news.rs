@@ -33,8 +33,21 @@ pub fn date(unix: u64) -> String {
 }
 
 impl Library {
+    fn bind_news_language(&mut self, language: &'static str) {
+        if self.news_language == language { return; }
+        if !self.news_language.is_empty() {
+            // A row number in a different localized feed may identify a different post.
+            self.reader = None;
+        }
+        self.news_language = language;
+        // Old workers retain only their detached slot, including after A -> B -> A.
+        self.events.clear();
+    }
+
     /// A game's news (shared, not copied: the page asks every frame).
     pub(super) fn events(&mut self, id: AppId) -> Option<Arc<Vec<GameEvent>>> {
+        let language = i18n::language().steam_name();
+        self.bind_news_language(language);
         if let Some(old) = self.recent.touch(id) {
             self.events.remove(&old);
             self.players.remove(&old);
@@ -43,7 +56,7 @@ impl Library {
             let slot: EventsSlot = Arc::new(Mutex::new(None));
             if let (Some(rt), Some(ctx)) = (&self.rt, &self.egui) {
                 let (out, ctx) = (slot.clone(), ctx.clone());
-                let api = store::StoreClient::new("us", i18n::language().steam_name());
+                let api = store::StoreClient::new("us", language);
                 rt.spawn(async move {
                     let items = api.events(id, 12).await.unwrap_or_else(|e| {
                         tracing::warn!("events for {id}: {e}");
@@ -219,4 +232,25 @@ impl Library {
             r.index = (index as i32 + step).max(0) as usize;
         }
     }
+}
+
+#[test]
+fn news_locale_switch_retires_pending_slots_and_reader() {
+    let mut lib = Library::default();
+    lib.bind_news_language("french");
+    let old = EventsSlot::default();
+    lib.events.insert(3, old.clone());
+    lib.reader = Some(Reader { app: 3, index: 1 });
+    lib.bind_news_language("french");
+    assert!(lib.reader.is_some() && Arc::ptr_eq(&lib.events[&3], &old));
+    lib.bind_news_language("schinese");
+    assert!(lib.reader.is_none() && lib.events.is_empty());
+    let zh = EventsSlot::default();
+    lib.events.insert(3, zh.clone());
+    *old.lock().unwrap() = Some(Arc::new(vec![]));
+    assert!(lib.events[&3].lock().unwrap().is_none());
+    lib.bind_news_language("french");
+    lib.events.insert(3, EventsSlot::default());
+    *zh.lock().unwrap() = Some(Arc::new(vec![]));
+    assert!(lib.events[&3].lock().unwrap().is_none());
 }

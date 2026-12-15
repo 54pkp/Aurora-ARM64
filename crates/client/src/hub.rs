@@ -33,7 +33,7 @@ pub enum Request {
     Files(FileQuery),
     /// A page of what someone shared (their screenshots, Workshop items…)
     /// or favorited, for one game or all, in the order asked for.
-    /// Answered as [`Response::Files`] with [`user_files_key`].
+    /// Answered as [`Response::Files`] with [`localized_user_files_key`].
     UserFiles { steam_id: SteamId, kind: FileKind, filter: UserFilter, page: u32, language: String },
     /// The games someone has shared files of (Steam's "All games" menu on
     /// their screenshots page), read from that page.
@@ -68,15 +68,15 @@ pub enum Request {
 
 #[derive(Debug, Clone)]
 pub enum Response {
-    Item { file_id: u64, result: Result<Item, String> },
+    Item { file_id: u64, language: String, result: Result<Item, String> },
     Files { key: String, result: Result<FilePage, String> },
-    UserFileGames { steam_id: SteamId, kind: FileKind, result: Result<Vec<(AppId, String)>, String> },
-    Guide { file_id: u64, result: Result<Guide, String> },
+    UserFileGames { steam_id: SteamId, kind: FileKind, language: String, result: Result<Vec<(AppId, String)>, String> },
+    Guide { file_id: u64, language: String, result: Result<Guide, String> },
     FileComments { file_id: u64, result: Result<model::Comments, String> },
     Topics { key: String, result: Result<TopicPage, String> },
     Thread { key: String, result: Result<Thread, String> },
     News { app_id: AppId, result: Result<Vec<News>, String> },
-    Achievements { steam_id: SteamId, app_id: AppId, result: Result<Vec<model::Achievement>, String> },
+    Achievements { steam_id: SteamId, app_id: AppId, language: String, result: Result<Vec<model::Achievement>, String> },
     Voted { file_id: u64, up: bool, result: Result<(), String> },
     Favorited { file_id: u64, add: bool, result: Result<(), String> },
     Activity { start: u64, result: Result<crate::feed::Feed, String> },
@@ -331,6 +331,10 @@ pub struct News {
     pub external: bool,
 }
 
+pub fn localized_user_files_key(steam_id: SteamId, kind: FileKind, filter: UserFilter, page: u32, language: &str) -> String {
+    format!("{}/{}", user_files_key(steam_id, kind, filter, page), language)
+}
+
 pub fn user_files_key(steam_id: SteamId, kind: FileKind, filter: UserFilter, page: u32) -> String {
     format!("user{steam_id}/{kind:?}/{}/{}/{:?}#{page}", filter.app_id, filter.favorites, filter.sort)
 }
@@ -398,16 +402,16 @@ pub struct Cache {
 impl Cache {
     pub fn apply(&mut self, r: &Response) {
         match r {
-            Response::Item { file_id, result } => {
+            Response::Item { file_id, result, .. } => {
                 self.items.insert(*file_id, result.clone());
             }
             Response::Files { key, result } => {
                 self.files.insert(key.clone(), result.clone());
             }
-            Response::UserFileGames { steam_id, kind, result } => {
+            Response::UserFileGames { steam_id, kind, result, .. } => {
                 self.user_file_games.insert((*steam_id, *kind), result.clone());
             }
-            Response::Guide { file_id, result } => {
+            Response::Guide { file_id, result, .. } => {
                 self.guides.insert(*file_id, result.clone());
             }
             Response::FileComments { file_id, result } => {
@@ -422,7 +426,7 @@ impl Cache {
             Response::News { app_id, result } => {
                 self.news.insert(*app_id, result.clone());
             }
-            Response::Achievements { steam_id, app_id, result } => {
+            Response::Achievements { steam_id, app_id, result, .. } => {
                 self.achievements.insert((*steam_id, *app_id), result.clone());
             }
             Response::Voted { file_id, up, result: Ok(()) } => {
@@ -545,7 +549,7 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
                 ids.extend(i.required.iter().map(|r| r.creator));
                 want_personas(&conn, ids);
             }
-            out(Response::Item { file_id, result });
+            out(Response::Item { file_id, result, language });
         }
         Request::Files(q) => {
             let key = q.key();
@@ -557,10 +561,10 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
         }
         Request::UserFileGames { steam_id, kind, language } => {
             let result = crate::market::page(&web_or_anon, &user_files_url(steam_id, kind, &language)).await.map(|b| parse_user_file_games(&b));
-            out(Response::UserFileGames { steam_id, kind, result });
+            out(Response::UserFileGames { steam_id, kind, result, language });
         }
         Request::UserFiles { steam_id, kind, filter, page, language } => {
-            let key = user_files_key(steam_id, kind, filter, page);
+            let key = localized_user_files_key(steam_id, kind, filter, page, &language);
             let req = CPublishedFileGetUserFilesRequest {
                 steamid: Some(steam_id),
                 appid: Some(filter.app_id),
@@ -587,7 +591,7 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
         Request::Guide { file_id, language } => {
             let url = guide_url(file_id, &language);
             let result = crate::market::page(&web_or_anon, &url).await.and_then(|b| parse_guide(&b));
-            out(Response::Guide { file_id, result });
+            out(Response::Guide { file_id, result, language });
         }
         Request::FileComments { file_id, creator, start } => {
             let result = file_comments(&web_or_anon, file_id, creator, start).await;
@@ -614,7 +618,7 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
         }
         Request::Achievements { steam_id, app_id, language } => {
             let result = achievements(&conn, steam_id, app_id, &language).await;
-            out(Response::Achievements { steam_id, app_id, result });
+            out(Response::Achievements { steam_id, app_id, result, language });
         }
         Request::Vote { file_id, up } => {
             let r: Result<CPublishedFileVoteResponse, _> = conn.call("PublishedFile.Vote#1", &CPublishedFileVoteRequest { publishedfileid: Some(file_id), vote_up: Some(up) }).await;
