@@ -62,6 +62,54 @@ impl Row {
     }
 }
 
+// Keep forward-compatible JSON on its owner, never in Queue::unknown.
+// Otherwise enabling updates or acknowledging one build would resurrect it
+// on the next restart. None is the single app-wide hold. Several distinct
+// payloads can describe one hold, but cannot themselves authorize retries.
+#[derive(Clone, Default)]
+struct SkipMetadata(BTreeMap<Option<Release>, Vec<Arc<Value>>>);
+
+impl std::fmt::Debug for SkipMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkipMetadata").field("groups", &self.0.len()).finish()
+    }
+}
+
+impl SkipMetadata {
+    fn keep(&mut self, release: Option<Release>, item: Value) {
+        // Plain typed rows are reproduced from the bounded release list.
+        if release.is_some() && item.as_object().is_some_and(|o| o.len() == 2)
+            && item.get("release").and_then(Value::as_object).is_some_and(|o| o.len() == 2)
+        {
+            return;
+        }
+        self.0.entry(release).or_default().push(Arc::new(item));
+    }
+
+    // Preserve the first occurrence and avoid scanning an unbounded list
+    // for every old or future-format marker in a local queue.
+    fn dedup(&mut self) {
+        for rows in self.0.values_mut().filter(|rows| rows.len() > 1) {
+            let mut seen = std::collections::HashSet::new();
+            rows.retain(|row| seen.insert(row.clone()));
+        }
+    }
+
+    fn forget(&mut self, release: Release) {
+        self.0.remove(&Some(release));
+    }
+
+    fn write(&self, list: &mut Vec<Value>, id: AppId, release: Option<&Release>) {
+        if let Some(rows) = self.0.get(&release.cloned()) {
+            list.extend(rows.iter().map(|v| (**v).clone()));
+        } else if let Some(tag) = release {
+            list.push(serde_json::json!({"skip_auto": id, "release": tag}));
+        } else {
+            list.push(serde_json::json!({"skip_auto": id}));
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Skipped {
     pub app_id: AppId,
@@ -71,6 +119,7 @@ pub struct Skipped {
     pub ticket: u64,
     pub commit_failed: bool,
     prompt: Option<u64>,
+    metadata: SkipMetadata,
 }
 
 impl Skipped {
@@ -166,11 +215,15 @@ impl Queue {
         let mut item = self.dismissed.remove(&app_id).unwrap_or(Skipped {
             app_id, row_id, releases: Vec::new(), unknown: false, ticket: row_id,
             commit_failed: false, prompt: None,
+            metadata: SkipMetadata::default(),
         });
         match release {
             Some(tag) => {
                 item.releases.retain(|r| r != &tag);
-                if item.releases.len() == RELEASES_PER_APP { item.releases.remove(0); }
+                if item.releases.len() == RELEASES_PER_APP {
+                    let evicted = item.releases.remove(0);
+                    item.metadata.forget(evicted);
+                }
                 item.releases.push(tag);
             }
             None => item.unknown = true,
@@ -247,6 +300,7 @@ impl Queue {
             return;
         }
         mark.releases.retain(|r| r != done);
+        mark.metadata.forget(done.clone());
         if mark.releases.is_empty() && !mark.unknown {
             self.dismissed.remove(&id);
         } else {
@@ -326,13 +380,21 @@ impl Queue {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut state = Self::default();
         for item in serde_json::from_slice::<Vec<Value>>(bytes).ok()? {
-            if let Some(id) = item.get("skip_auto").and_then(Value::as_u64).and_then(|id| AppId::try_from(id).ok()) {
-                if item.get("app_id").is_none() {
-                    let release = item.get("release").and_then(|v| serde_json::from_value::<Release>(v.clone()).ok())
-                        .filter(|r| r.valid_for(&r.branch));
-                    state.suppress(id, release);
+            if let Some(marker) = item.get("skip_auto") {
+                let Some(id) = marker.as_u64().and_then(|v| AppId::try_from(v).ok()) else {
+                    // Even a malformed marker must not fall through to InstallRequest.
+                    state.damaged = true;
+                    state.unknown.push(item);
                     continue;
-                }
+                };
+                // A positional array also deserializes into a Rust struct. Only
+                // the named object form is a known release on disk.
+                let release = item.get("release").filter(|v| v.is_object())
+                    .and_then(|v| <Release as serde::Deserialize>::deserialize(v).ok())
+                    .filter(|r| item.get("app_id").is_none() && r.valid_for(&r.branch));
+                state.suppress(id, release.clone());
+                state.dismissed.get_mut(&id)?.metadata.keep(release, item);
+                continue;
             }
             let request = serde_json::from_value::<InstallRequest>(item.clone()).or_else(|e| {
                 // Old or unreadable identity: keep the request, never guess
@@ -358,6 +420,9 @@ impl Queue {
                     .unwrap_or_else(|| StorageError::ConfirmationRequired.to_string())),
             };
             state.hold(req, reason);
+        }
+        for mark in state.dismissed.values_mut() {
+            mark.metadata.dedup();
         }
         Some(state)
     }
@@ -393,9 +458,9 @@ impl Queue {
             list.push(item);
         }
         for skip in self.skipped() {
-            if skip.unknown { list.push(serde_json::json!({"skip_auto": skip.app_id})); }
+            if skip.unknown { skip.metadata.write(&mut list, skip.app_id, None); }
             for release in &skip.releases {
-                list.push(serde_json::json!({"skip_auto": skip.app_id, "release": release}));
+                skip.metadata.write(&mut list, skip.app_id, Some(release));
             }
         }
         list.extend_from_slice(&self.unknown);
@@ -623,6 +688,134 @@ mod tests {
         let mut q = live();
         q.suppress(17, Some(release(build)));
         q
+    }
+
+    fn skip_metadata(rows: Value) -> Queue {
+        let mut q = Queue::load(Ok(serde_json::to_vec(&rows).unwrap()));
+        assert!(!q.unreadable);
+        q.catalog_ready = true;
+        q
+    }
+
+    fn encoded_markers(q: &Queue) -> Vec<Value> {
+        serde_json::from_slice(&q.encode(None, false, &VecDeque::new()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn skip_metadata_roundtrips_and_unknown_release_never_narrows() {
+        let typed = serde_json::json!({"skip_auto":17,"release":{"branch":"public","build_id":u64::MAX,"future":42},"other":[true,null]});
+        let old = serde_json::json!({"skip_auto":17,"future":{"label":"opaque-value"}});
+        let opaque = serde_json::json!({"skip_auto":17,"release":{"build":"unknown","retry":123}});
+        let input = serde_json::json!([typed,old,opaque,old]);
+        let mut q = skip_metadata(input);
+        assert_eq!(q.dismissed[&17].releases, [release(u64::MAX)]);
+        assert!(!format!("{:?}", q.dismissed[&17]).contains("opaque-value"));
+        for _ in 0..3 {
+            assert!(q.skip_auto(17, Some(&release(55))));
+            let next = app("public", 55);
+            let mut req = request("public");
+            q.pin(&mut req, Some(&next));
+            assert!(!q.dispatch(&mut req, &next));
+            let rows = encoded_markers(&q);
+            assert_eq!(rows, [old.clone(), opaque.clone(), typed.clone()]);
+            q = skip_metadata(Value::Array(rows));
+        }
+    }
+
+    #[test]
+    fn skip_metadata_unrecognized_release_shapes_stay_blocked() {
+        for raw in [
+            serde_json::json!(["public",12]), serde_json::json!(null),
+            serde_json::json!({"branch":" public","build_id":12}),
+            serde_json::json!({"branch":"public","build_id":0}),
+            serde_json::json!({"branch":"public","build_id":"12"}),
+        ] {
+            let row = serde_json::json!({"skip_auto":17,"release":raw});
+            let q = skip_metadata(serde_json::json!([row]));
+            assert!(q.dismissed[&17].releases.is_empty());
+            assert!(q.skip_auto(17, Some(&release(13))));
+            assert_eq!(encoded_markers(&q), [row]);
+        }
+    }
+
+    #[test]
+    fn skip_metadata_only_confirmed_enable_clears_owned_rows() {
+        let other = serde_json::json!({"skip_auto":18,"extension":1});
+        let mut q = skip_metadata(serde_json::json!([
+            {"skip_auto":17,"future":true}, {"skip_auto":17,"release":"opaque"},
+            {"skip_auto":17,"release":{"branch":"public","build_id":12},"note":1}, other,
+            {"other_future_record":9}
+        ]));
+        let original = encoded_markers(&q);
+        let ticket = q.dismissed[&17].ticket;
+        assert!(!action(&mut q, ticket, 0, Action::AskEnable));
+        assert!(!action(&mut q, ticket, 0, Action::Enable));
+        assert_eq!(encoded_markers(&q), original);
+        let confirmed = q.dismissed[&17].ticket;
+        assert!(action(&mut q, confirmed, 0, Action::Enable));
+        let q = restart(&q, &VecDeque::new());
+        assert!(!q.has_skip(17) && q.has_skip(18));
+        assert_eq!(encoded_markers(&q), [other, serde_json::json!({"other_future_record":9})]);
+    }
+
+    #[test]
+    fn skip_metadata_manual_success_clears_only_the_acknowledged_release() {
+        let newer = serde_json::json!({"skip_auto":17,"release":{"branch":"public","build_id":13},"future":"keep"});
+        let mut q = skip_metadata(serde_json::json!([
+            {"skip_auto":17,"release":{"branch":"public","build_id":12,"extended":true}},
+            {"skip_auto":17,"release":{"branch":"public","build_id":12},"another":1}, newer
+        ]));
+        assert!(!q.skip_auto(17, Some(&release(14))));
+        let chosen = app("public", 12);
+        let mut req = request("public");
+        assert!(q.admit_manual(&mut req, Some(&chosen)) && q.dispatch(&mut req, &chosen));
+        q.dismiss(&req);
+        q.finish(17, Some(&req), true);
+        assert_eq!(encoded_markers(&q).len(), 3);
+        assert!(q.admit_manual(&mut req, Some(&chosen)) && q.dispatch(&mut req, &chosen));
+        q.finish(17, Some(&req), true);
+        let mut q = restart(&q, &VecDeque::new());
+        q.catalog_ready = true;
+        assert!(!q.skip_auto(17, Some(&release(12))) && q.skip_auto(17, Some(&release(13))));
+        assert_eq!(encoded_markers(&q), [newer]);
+    }
+
+    #[test]
+    fn skip_metadata_eviction_and_readdition_do_not_revive_old_fields() {
+        let mut rows = vec![serde_json::json!({"skip_auto":17,"release":["future"]})];
+        for build in 1..=32 {
+            let row = serde_json::json!({"skip_auto":17,"release":{"branch":"public","build_id":build},"revision":build});
+            rows.extend([row.clone(), row]);
+        }
+        let mut q = skip_metadata(Value::Array(rows));
+        assert_eq!(q.dismissed[&17].releases.len(), RELEASES_PER_APP);
+        assert_eq!(encoded_markers(&q).len(), RELEASES_PER_APP + 1);
+        q.suppress(17, Some(release(1)));
+        let q = restart(&q, &VecDeque::new());
+        let rows = encoded_markers(&q);
+        assert_eq!(rows.len(), RELEASES_PER_APP + 1);
+        assert_eq!(rows.last().unwrap(), &serde_json::json!({"skip_auto":17,"release":release(1)}));
+        assert!(rows.iter().all(|m| m.get("revision").is_none_or(|v| v.as_u64().unwrap() > 25)));
+        assert!(q.dismissed[&17].unknown);
+    }
+
+    #[test]
+    fn skip_metadata_cannot_restore_a_job_from_a_mixed_or_malformed_marker() {
+        for marker in [serde_json::json!(17), serde_json::json!("unknown")] {
+            let mut row = serde_json::to_value(request("public")).unwrap();
+            row["skip_auto"] = marker.clone();
+            row["release"] = serde_json::json!(release(11));
+            let mut q = skip_metadata(serde_json::json!([row]));
+            let mut pending = VecDeque::new();
+            q.restore(&mut pending, |_| true);
+            assert!(q.rows.is_empty() && pending.is_empty());
+            assert_eq!(encoded_markers(&q), [row]);
+            if marker.is_number() {
+                assert!(q.skip_auto(17, Some(&release(12))));
+            } else {
+                assert!(q.damaged);
+            }
+        }
     }
 
     #[test]
