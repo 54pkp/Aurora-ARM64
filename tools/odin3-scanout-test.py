@@ -271,6 +271,7 @@ def summarize(data, edges, *, collect_keys=False, control=False):
             "hardware": sum((r["flags"] & 6) == 6 for r in shown),
             "long": sum(t * data["hz"] > 1_500_000_000 for t in intervals),
             "interval_ms": percentiles(intervals),
+            "max_interval_ms": round(max(intervals) / 1e6, 3),
             "spacing": spacing(commits, data["hz"]),
             "latency_ms": percentiles([r["submit_to_present_ns"] for r in shown]),
             "refresh_ns": sorted({r["refresh_ns"] for r in shown}),
@@ -285,6 +286,12 @@ def summarize(data, edges, *, collect_keys=False, control=False):
     long = [gap for gap in gaps if gap * hz > 1_500_000_000]
     result["pacing"] = {
         "intervals": len(gaps),
+        "interval_ms": percentiles(gaps),
+        "max_interval_ms": round(max(gaps) / 1e6, 3),
+        "discarded_outside_stable": counts["discarded"]
+        - sum(p["discarded"] for p in result["phases"].values()),
+        "timed_out_outside_stable": counts["timed_out"]
+        - sum(p["timed_out"] for p in result["phases"].values()),
         "long": len(long),
         "long_outside_stable": len(long) - sum(p["long"] for p in result["phases"].values()),
         "long_duration_ns": sum(long),
@@ -292,6 +299,8 @@ def summarize(data, edges, *, collect_keys=False, control=False):
         "missed_slots_between": rows[-1]["slot"] - rows[0]["slot"] + 1 - len(rows)
         if slots else None,
     }
+    result["first_zero_by_present_after_close_ms"] = None
+    result["first_inflight_zero_after_close_ms"] = None
     result["paced_zero_after_close_ms"] = None
     result["zero_copy_interruption"] = None
     if control:
@@ -303,6 +312,17 @@ def summarize(data, edges, *, collect_keys=False, control=False):
     if (full["zero"] == full["submitted"] and menu["presented"] == menu["submitted"]
             and menu["zero"] in (0, menu["presented"])):
         result["zero_copy_interruption"] = menu["zero"] == 0
+    # This anchor uses presentation time. An earlier pre-swap timestamp
+    # does not imply the compositor had already accepted the buffer.
+    first = next((r for r in displayed
+                  if r["present_ns"] >= closed and r["flags"] & ZERO_COPY), None)
+    if first is not None:
+        delay = round((first["present_ns"] - closed) / 1e6, 3)
+        result["first_zero_by_present_after_close_ms"] = delay
+        # Both timestamp series increase, so any such sample comes first.
+        if first["submit_ns"] < closed:
+            result["first_inflight_zero_after_close_ms"] = delay
+    # The original recovery metrics still require a post-observation submit.
     post = [r for r in rows if r["submit_ns"] >= closed]
     if slots:
         _, paced = zero_runs(post, result["streak_frames"], paced_hz=hz)

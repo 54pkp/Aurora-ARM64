@@ -542,11 +542,50 @@ class Trial(unittest.TestCase):
             self.assertEqual(report["paced_zero_after_close_ms"], round(2 + 2000 / hz, 3))
             self.assertEqual(sum(p["discarded"] for p in report["phases"].values()), 0)
 
+    def test_feedback_straddling_close_and_transition_losses(self):
+        data = sample()
+        # An earlier submission is shown after closure, ahead of row 180.
+        data["frames"][179] = [2_999_000_000, "presented", 3_001_000_000,
+                               2_000_000, 16_666_667, 15]
+        # The gap from 149 to 152 straddles the menu's stable end at 2.5 s.
+        data["frames"][150][1:] = ["discarded", None, None, None, None]
+        data["frames"][151][1:] = ["timeout", None, None, None, None]
+        report = self.measure(data)
+        self.assertEqual(report["first_zero_by_present_after_close_ms"], 1)
+        self.assertEqual(report["first_inflight_zero_after_close_ms"], 1)
+        self.assertEqual(report["first_zero_after_close_ms"], 2)
+        self.assertEqual(report["sustained_zero_after_close_ms"], 2)
+        pace = report["pacing"]
+        self.assertEqual((pace["long"], pace["long_outside_stable"]), (3, 2))
+        self.assertEqual(pace["discarded_outside_stable"], 1)
+        self.assertEqual(pace["timed_out_outside_stable"], 1)
+        self.assertEqual(pace["max_interval_ms"], 50)
+        menu = report["phases"]["menu"]
+        self.assertEqual((menu["discarded"], menu["timed_out"]), (1, 0))
+        self.assertEqual(menu["max_interval_ms"], 33.333)
+        shown = [row[2] for row in data["frames"] if row[1] == "presented"]
+        self.assertEqual(pace["interval_ms"],
+                         scan["percentiles"]([b-a for a, b in zip(shown, shown[1:])]))
+
+    def test_inflight_zero_alone_never_proves_a_new_submission(self):
+        data = sample()
+        data["frames"][179] = [2_998_000_000, "presented", 3_000_000_000,
+                               2_000_000, 16_666_667, 15]
+        for row in data["frames"][180:]:
+            row[5] = 7
+        report = self.measure(data)
+        self.assertEqual(report["first_zero_by_present_after_close_ms"], 0)
+        self.assertEqual(report["first_inflight_zero_after_close_ms"], 0)
+        self.assertIsNone(report["first_zero_after_close_ms"])
+        self.assertIsNone(report["sustained_zero_after_close_ms"])
+
     def test_unrecorded_slots_are_not_assumed_gapless(self):
         report = self.measure(sample())
         self.assertIsNone(report["zero_copy_interruption"])
         self.assertIsNone(report["paced_zero_after_close_ms"])
         self.assertIsNone(report["pacing"]["missed_slots_between"])
+        self.assertEqual(report["first_zero_by_present_after_close_ms"], 2)
+        self.assertIsNone(report["first_inflight_zero_after_close_ms"])
         self.assertEqual(report["pacing"]["long_outside_stable"], 0)
         self.assertEqual(report["pacing"]["long"], 1)
 
@@ -576,6 +615,8 @@ class Trial(unittest.TestCase):
         report = scan["summarize"](data, edges, control=True)
         self.assertTrue(report["control_no_menu"])
         self.assertIsNone(report["zero_copy_interruption"])
+        self.assertIsNone(report["first_zero_by_present_after_close_ms"])
+        self.assertIsNone(report["first_inflight_zero_after_close_ms"])
         for row in data["frames"]:
             if row[1] == "discarded":
                 row[1:] = ["presented", row[0]+2_000_000, 2_000_000, 16_666_667, 15]
