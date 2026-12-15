@@ -685,9 +685,7 @@ impl Extension for Library {
                     self.deferred_update = None;
                 }
                 self.cloud_hold = None;
-                self.family_loading = false;
-                self.preferred_copy = None;
-                self.pending_preferred_copy = None;
+                self.retire_family_requests();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.switch_collections((ctx.state.account != "demo").then_some(*steam_id));
@@ -713,9 +711,11 @@ impl Extension for Library {
                     self.auto_queued.clear();
                     self.deferred_update = None;
                 }
-                self.family_loading = false;
-                self.preferred_copy = None;
-                self.pending_preferred_copy = None;
+                self.retire_family_requests();
+            }
+            client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
+            | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) => {
+                self.retire_family_requests();
             }
             client::Event::Family { steam_id, .. } if ctx.state.steam_id == *steam_id => {
                 self.family_loading = false;
@@ -5557,8 +5557,7 @@ impl Library {
         match done {
             Some(true) => {
                 if let Some(lender) = pick.filter(|_| pick != current && !pending) {
-                    self.preferred_copy_request_id = self.preferred_copy_request_id.wrapping_add(1);
-                    let request_id = self.preferred_copy_request_id;
+                    let request_id = self.next_preferred_copy_id();
                     self.pending_preferred_copy = Some(request_id);
                     self.preferred_copy = Some((app_id, pick));
                     ctx.send(Command::SetPreferredLender { request_id, family_id, app_id, lender });
@@ -5569,6 +5568,18 @@ impl Library {
             Some(false) => self.preferred_copy = None,
             None => self.preferred_copy = Some((app_id, pick)),
         }
+    }
+
+    fn retire_family_requests(&mut self) {
+        self.family_loading = false;
+        self.preferred_copy = None;
+        self.pending_preferred_copy = None;
+    }
+
+    // Big Picture reserves the high bit. Never reset on a link change.
+    fn next_preferred_copy_id(&mut self) -> u64 {
+        self.preferred_copy_request_id = (self.preferred_copy_request_id.wrapping_add(1) & (u64::MAX >> 1)).max(1);
+        self.preferred_copy_request_id
     }
 
     fn load_family(&mut self, ctx: &Ctx) {
@@ -6612,6 +6623,45 @@ mod themed_library_tests {
             }
             assert_eq!(loads, 1, "account {steam_id}");
         }
+    }
+
+    #[test]
+    fn family_preference_disconnect_releases_waiters_without_replaying_a_write() {
+        let mut library = Library::default();
+        let state = client::State { steam_id: 20, ..Default::default() };
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        for link in [client::Link::Reconnecting { attempt: 1, retry_in: 2 }, client::Link::Offline] {
+            let stale = library.next_preferred_copy_id();
+            library.preferred_copy = Some((620, Some(30)));
+            library.pending_preferred_copy = Some(stale);
+            library.family_loading = true;
+            library.on_event(&client::Event::Link(link), &mut ctx);
+            assert!(!library.family_loading && library.pending_preferred_copy.is_none() && library.preferred_copy.is_none());
+            library.on_event(&client::Event::Link(client::Link::Online), &mut ctx);
+            library.load_family(&ctx);
+            library.load_family(&ctx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadFamily { .. })));
+            assert!(commands.try_recv().is_err());
+
+            let fresh = library.next_preferred_copy_id();
+            assert_ne!(stale, fresh);
+            library.pending_preferred_copy = Some(fresh);
+            for request_id in [stale, fresh | (1_u64 << 63)] {
+                library.on_event(&client::Event::PreferredCopyChanged {
+                    request_id, steam_id: 20, family_id: 5, app_id: 620, lender: 30, result: Ok(()),
+                }, &mut ctx);
+            }
+            assert_eq!(library.pending_preferred_copy, Some(fresh));
+        }
+        library.preferred_copy_request_id = u64::MAX >> 1;
+        assert_eq!(library.next_preferred_copy_id(), 1);
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

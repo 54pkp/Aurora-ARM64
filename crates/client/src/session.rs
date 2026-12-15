@@ -37,7 +37,8 @@ fn family_request(command: &Command) -> bool {
     matches!(command, Command::LoadFamily { .. } | Command::CreateFamily { .. }
         | Command::RenameFamily { .. } | Command::InviteToFamily { .. }
         | Command::CancelFamilyInvite { .. } | Command::ResendFamilyInvite { .. }
-        | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. })
+        | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. }
+        | Command::SetPreferredLender { .. })
 }
 
 // Untagged queue actions can wait behind a saved login. A command issued
@@ -101,11 +102,18 @@ fn download_commands_are_bound_to_their_original_login() {
 #[test]
 fn family_commands_are_stamped_before_the_connection_changes() {
     let inbox = CloudInbox::default();
+    let preference = || Queued::new(Command::SetPreferredLender {
+        request_id: 1, family_id: 7, app_id: 620, lender: 30,
+    }, &inbox);
+    let before = preference();
     let old = Queued::new(Command::JoinFamily { family_id: 7, language: String::new() }, &inbox);
     let reconnect = crate::download::held::ticket();
     let new = Queued::new(Command::LoadFamily { language: String::new() }, &inbox);
     assert!(family_request(&old.command) && old.issued < reconnect);
     assert!(family_request(&new.command) && new.issued > reconnect);
+    let after = preference();
+    assert!(family_request(&before.command) && before.issued > 0 && before.issued < reconnect);
+    assert!(family_request(&after.command) && after.issued > reconnect);
 }
 
 // Stamp before enqueueing. A StopGame already waiting in the channel
@@ -2541,9 +2549,10 @@ async fn online(
                     });
                 }
                 Some(Command::SetPreferredLender { request_id, family_id, app_id, lender }) => {
-                    let (conn, sink, steam_id, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, steam_id) = (st.conn.clone(), st.family_events.events.clone(), st.me);
+                    let turn = st.family_events.family_turn(family_gate.clone());
                     tokio::spawn(async move {
-                        let _guard = family_gate.lock().await;
+                        let Some(_guard) = turn.await else { return };
                         let result = crate::account::set_preferred_lender(&conn, family_id, app_id, lender).await;
                         sink(Event::PreferredCopyChanged { request_id, steam_id, family_id, app_id, lender, result });
                     });

@@ -38,6 +38,20 @@ impl LoginEvents {
         });
         Self { live, events, chat }
     }
+
+    // A submitted preference can queue behind a family refresh. Recheck
+    // its original connection after acquiring the async gate. Only the
+    // Tokio guard survives this check, never the synchronous read lock.
+    pub(super) fn family_turn(
+        &self, gate: Arc<tokio::sync::Mutex<()>>,
+    ) -> impl std::future::Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + use<> {
+        let live = self.live.clone();
+        async move {
+            let guard = gate.lock_owned().await;
+            let current = live.read().is_ok_and(|open| *open);
+            current.then_some(guard)
+        }
+    }
 }
 
 impl Drop for LoginEvents {
@@ -103,6 +117,7 @@ fn account_event(event: &Event) -> bool {
             | AccountSecurity(_)
             | Family { .. }
             | FamilyAction(_)
+            | PreferredCopyChanged { .. }
             // Visibility, votes, feeds and mutation receipts belong to this viewer.
             | Hub(_)
             | Profile(_)
@@ -438,6 +453,39 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::History { .. })));
         assert!(matches!(rx.try_recv(), Ok(Event::GroupHistory { .. })));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn family_preference_waiting_for_refresh_expires_even_on_same_account() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |e| { tx.send(e).unwrap(); });
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let refresh = gate.lock().await;
+    let before = LoginEvents::new(&output);
+    let worker = before.events.clone();
+    let waiting = before.family_turn(gate.clone());
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("preference ran during refresh"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(before);
+    let after = LoginEvents::new(&output);
+    drop(refresh);
+    assert!(waiting.await.is_none());
+    let _turn = after.family_turn(gate).await.expect("new explicit request");
+    let receipt = |result| Event::PreferredCopyChanged {
+        request_id: 1, steam_id: 20, family_id: 7, app_id: 620, lender: 30, result,
+    };
+    // Two requests can have exactly the same visible identifiers. The
+    // old transport cannot overwrite a new result with success or error.
+    worker(receipt(Ok(())));
+    worker(receipt(Err("old".into())));
+    (after.events)(receipt(Err("current".into())));
+    assert!(matches!(rx.try_recv(), Ok(Event::PreferredCopyChanged { result: Err(e), .. }) if e == "current"));
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(test)]
