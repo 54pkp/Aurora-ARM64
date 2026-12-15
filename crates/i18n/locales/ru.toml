@@ -3617,3 +3617,5 @@
 "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility." = "Нет доступа к выбранной программе запуска Proton. Проверьте права доступа к диску библиотеки или выберите другую версию в разделе «Совместимость»."
 "The ARM64 Linux loader requested by this game is missing or has no execute bits set. Check the host runtime." = "Нужный игре загрузчик Linux ARM64 отсутствует или не имеет прав на выполнение. Проверьте среду выполнения основной системы."
 "Go online to apply changes" = "Подключитесь к сети для применения изменений"
+"Free space changed. Check the new value and confirm again." = "Объём свободного места изменился. Проверьте новое значение и подтвердите ещё раз."
+"Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept." = "Параметры запуска содержат нулевой символ. Введите параметры этой игры заново и повторите попытку. Ваши настройки сохранены."

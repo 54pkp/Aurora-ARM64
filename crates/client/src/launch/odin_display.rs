@@ -93,9 +93,12 @@ fn proton_support(dir: &Path, bits: Option<bool>) -> Support {
         None => return Support::ProtonLegacy,
     };
     let wine = dir.join("files/lib/wine");
-    if dir.join("files/bin-arm64/wine").is_file()
-        && wine.join("aarch64-unix/winewayland.so").is_file()
-        && wine.join(pe).join("winewayland.drv").is_file()
+    // A partial install may already have the final filenames. Empty files
+    // cannot provide a driver; leave Proton's own display path untouched.
+    let present = |path: PathBuf| path.metadata().is_ok_and(|m| m.is_file() && m.len() != 0);
+    if present(dir.join("files/bin-arm64/wine"))
+        && present(wine.join("aarch64-unix/winewayland.so"))
+        && present(wine.join(pe).join("winewayland.drv"))
         && file_bytes(&dir.join("proton"), 2 * 1024 * 1024).is_some_and(|v| {
             contains(&v, b"PROTON_ENABLE_WAYLAND")
                 && (contains(&v, b"WINE_GRAPHICS_DRIVER")
@@ -143,27 +146,41 @@ fn fex_profile() -> Option<PathBuf> {
     (!path.is_symlink() && file_bytes(&path, 256).as_deref() == Some(FEX_BYTES)).then_some(path)
 }
 
-fn customized(id: AppId, exe: &Path) -> bool {
-    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
-        return true;
-    };
+// A disconnected link or unreadable configuration is not permission to
+// substitute our bundled profile. Only a missing entry permits a new one.
+fn profile_present(result: std::io::Result<()>) -> Option<bool> {
+    match result {
+        Ok(()) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn customized(id: AppId, exe: &Path) -> Option<bool> {
+    for key in ["FEX_APP_CONFIG", "FEX_APP_CONFIG_LOCATION"] {
+        if let Some(value) = env::var_os(key) {
+            return (!value.is_empty()).then_some(true);
+        }
+    }
+    let name = exe.file_name()?.to_str()?;
+    let home = PathBuf::from(env::var_os("HOME")?);
     let xdg = env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    [
-        home.join(".fex-emu"),
-        xdg.join("fex-emu"),
-        PathBuf::from("/usr/share/fex-emu"),
-    ]
-    .iter()
-    .any(|p| {
-        let dir = p.join("AppConfig");
-        dir.join(format!("{name}.json")).exists() || dir.join(format!("Steam_{id}_{name}.json")).exists()
-    })
+    if !home.is_absolute() || !xdg.is_absolute() {
+        return None;
+    }
+    let files = [format!("{name}.json"), format!("Steam_{id}_{name}.json")];
+    for root in [home.join(".fex-emu"), xdg.join("fex-emu"), PathBuf::from("/usr/share/fex-emu")] {
+        let dir = root.join("AppConfig");
+        for file in &files {
+            if profile_present(dir.join(file).symlink_metadata().map(|_| ()))? {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 fn inspect(id: AppId, plan: &linux::Plan, install_dir: &Path, controller: u8) -> Support {
@@ -180,10 +197,10 @@ fn inspect(id: AppId, plan: &linux::Plan, install_dir: &Path, controller: u8) ->
     if !Path::new("/usr/bin/FEX").is_file() || fex_profile().is_none() || !bundled_sdl(&exe) {
         return Support::Other;
     }
-    if customized(id, &exe) {
-        Support::Custom
-    } else {
-        Support::TranslatedSdl
+    match customized(id, &exe) {
+        Some(true) => Support::Custom,
+        Some(false) => Support::TranslatedSdl,
+        None => Support::Other,
     }
 }
 
@@ -277,10 +294,29 @@ pub fn gamescope_display_present() -> bool {
     current_session() == DisplaySession::GamescopeDisplay
 }
 
+// The parent login can be healthy while this game's Launch Options
+// deliberately hide its display. env operands run after UserOptions::wrap.
+fn child_display_disabled(cmd: &Command, opts: &UserOptions, route: Choice) -> bool {
+    let key = match route {
+        Choice::PreferWayland => "WAYLAND_DISPLAY",
+        Choice::Xwayland => "DISPLAY",
+        Choice::Unchanged => return false,
+    };
+    opts.wrapper
+        .iter()
+        .rev()
+        .filter_map(|arg| arg.split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value.is_empty()))
+        .or_else(|| opts.env.iter().rev().find_map(|(name, value)| (name == key).then_some(value.is_empty())))
+        .or_else(|| cmd.get_envs().find_map(|(name, value)| (name == key).then_some(value.is_none_or(|v| v.is_empty()))))
+        .unwrap_or(false)
+}
+
 pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
     let route = choice(app.app_id);
     if app.app_id == 0
         || route == Choice::Unchanged
+        || child_display_disabled(cmd, opts, route)
         || current_session() != DisplaySession::OdinWayland
         || (route == Choice::Xwayland && env::var_os("DISPLAY").is_none_or(|s| s.is_empty()))
     {
@@ -304,6 +340,24 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn explicit_child_display_removal_wins_for_this_launch_only() {
+        let mut cmd = Command::new("/not-run");
+        let wayland = Choice::PreferWayland;
+        let x11 = Choice::Xwayland;
+        let user = UserOptions::parse("WAYLAND_DISPLAY= %command%");
+        assert!(child_display_disabled(&cmd, &user, wayland));
+        assert!(!child_display_disabled(&cmd, &user, x11));
+        let nested = UserOptions::parse("DISPLAY=:1 env -- DISPLAY= %command%");
+        assert!(child_display_disabled(&cmd, &nested, x11));
+        let next = UserOptions::parse("%command% WAYLAND_DISPLAY=");
+        assert!(!child_display_disabled(&cmd, &next, wayland));
+        cmd.env_remove("WAYLAND_DISPLAY");
+        assert!(child_display_disabled(&cmd, &next, wayland));
+        let explicit = UserOptions::parse("WAYLAND_DISPLAY= env WAYLAND_DISPLAY=wayland-2 %command%");
+        assert!(!child_display_disabled(&cmd, &explicit, wayland));
+    }
 
     #[test]
     fn empty_gamescope_marker_in_dedicated_wayland_login_keeps_display_policy() {
@@ -334,6 +388,14 @@ mod tests {
         c.get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_string_lossy().into_owned()))
             .collect()
+    }
+
+    #[test]
+    fn inaccessible_fex_profile_is_not_a_missing_profile() {
+        use std::io::ErrorKind;
+        assert_eq!(profile_present(Ok(())), Some(true));
+        assert_eq!(profile_present(Err(ErrorKind::NotFound.into())), Some(false));
+        assert_eq!(profile_present(Err(ErrorKind::PermissionDenied.into())), None);
     }
 
     #[test]
@@ -416,11 +478,13 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, bytes).unwrap();
         };
-        write("files/bin-arm64/wine", b"");
+        write("files/bin-arm64/wine", b"wine");
         write("proton", b"PROTON_ENABLE_WAYLAND WINE_GRAPHICS_DRIVER");
-        write("files/lib/wine/aarch64-unix/winewayland.so", b"");
+        write("files/lib/wine/aarch64-unix/winewayland.so", b"driver");
         assert_eq!(proton_support(dir, Some(true)), Support::ProtonLegacy);
         write("files/lib/wine/x86_64-windows/winewayland.drv", b"");
+        assert_eq!(proton_support(dir, Some(true)), Support::ProtonLegacy);
+        write("files/lib/wine/x86_64-windows/winewayland.drv", b"driver");
         assert_eq!(proton_support(dir, Some(false)), Support::ProtonLegacy);
         assert_eq!(proton_support(dir, None), Support::ProtonLegacy);
         assert_eq!(proton_support(dir, Some(true)), Support::ProtonWayland);

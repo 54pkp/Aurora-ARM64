@@ -632,11 +632,21 @@ fn load_snapshot(t: &Target) -> Snapshot {
     Snapshot { files, ..snap }
 }
 
-/// A cloud file name with doubled slashes collapsed (`dir//file` -> `dir/file`),
-/// so files stored under the old names match the ones on this PC.
+/// Match the separators used by scan_local and safe_rel_segments. Only use
+/// the normalized key for comparison. Steam operations still need the raw name.
 fn clean_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
+    // Root tokens are case-insensitive, unlike the game's Linux file names.
+    let tail = if let Some((root, tail)) = name.strip_prefix('%').and_then(|s| s.split_once('%')) {
+        out.push('%');
+        out.push_str(&canonical_root(root));
+        out.push('%');
+        tail
+    } else {
+        name
+    };
+    for c in tail.chars() {
+        let c = if c == '\\' { '/' } else { c };
         if c == '/' && out.ends_with('/') {
             continue;
         }
@@ -691,6 +701,24 @@ fn upload_name(key: &str, remote: Option<&RemoteFile>) -> String {
     remote.map_or_else(|| key.to_owned(), |r| r.raw.clone())
 }
 
+// The API scan and SteamCloudDocuments rules enumerate the same directory.
+// Keep the existing spelling, including after a deletion. A different Linux
+// path or two existing remote slots must still be considered independently.
+fn documents_twin(
+    name: &str, path: &Path, local: &BTreeMap<String, PathBuf>, known: impl Fn(&str) -> bool,
+) -> bool {
+    const PREFIX: &str = "%SteamCloudDocuments%";
+    if known(name) { return false; }
+    let other = if let Some(api) = name.strip_prefix(PREFIX) {
+        api.to_owned()
+    } else if !name.starts_with('%') {
+        format!("{PREFIX}{name}")
+    } else {
+        return false;
+    };
+    known(&other) && local.get(&other).is_some_and(|p| p == path)
+}
+
 // Distinct remote roots or separators can resolve to the same local file.
 // Never install the first version and discover the collision on the second.
 fn separate_destinations<'a>(
@@ -742,6 +770,12 @@ fn decide(local: Option<&str>, remote: Option<&str>, last: Option<&str>) -> Plan
         },
         (None, None) => Plan::Skip,
     }
+}
+
+// A list-only check before deletion leaves no last-sync record. A
+// tombstone is still evidence that this is not a brand new local slot.
+fn needs_upload_review(mode: Mode, plan: Plan, shared: bool, tombstone: bool) -> bool {
+    matches!(mode, Mode::Sync | Mode::Upload) && plan == Plan::Upload && (shared || tombstone)
 }
 
 fn hash_local(path: &Path) -> std::io::Result<(String, u64)> {
@@ -989,23 +1023,29 @@ pub(crate) async fn sync_reviewed(
         };
         let r = remote.get(name);
         let plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
-        if plan == Plan::Same && let Some((queued, scope)) = &pending_sync
+        let twin = plan == Plan::Upload && r.is_none() && documents_twin(name, path, &local, |key| {
+            remote.contains_key(key) || unavailable.contains(key) || snap.files.contains_key(key)
+        });
+        if (plan == Plan::Same || twin) && let Some((queued, scope)) = &pending_sync
             && !queued.unreviewed_slot_matches(scope, name, path, local_sha.as_deref(), local_size)
         {
             return ownership::pause(report, ownership::PAUSED);
         }
-        if automatic && unavailable.contains(name) && matches!(plan, Plan::Upload | Plan::Skip) {
+        if automatic && (unavailable.contains(name) && matches!(plan, Plan::Upload | Plan::Skip)
+            || twin && !documents_twin(name, path, &local, |key| remote.contains_key(key)))
+        {
             return ownership::pause(report, ownership::PAUSED);
         }
         if let Err(reason) = check.observe(name, path, local_sha.as_deref(), local_size, r.map(|r| r.sha.as_str()), plan) {
             return ownership::pause(report, reason);
         }
         observed_local |= local_sha.is_some();
-        // An ordinary Sync click is not a choice to upload a shared file.
-        // Reuse the same bound review for both old and changed queue items.
-        let shared_manual_upload = !automatic && matches!(mode, Mode::Sync | Mode::Upload)
-            && plan == Plan::Upload && !path.starts_with(t.remote_dir());
-        let plan = if (manual_pending || shared_manual_upload) && plan != Plan::Same && let Some(local) = &local_sha {
+        // Keep all receipt and ownership checks above, even for aliases.
+        if twin { continue; }
+        let review_upload = !automatic && needs_upload_review(
+            mode, plan, !path.starts_with(t.remote_dir()), unavailable.contains(name) && r.is_none(),
+        );
+        let plan = if (manual_pending || review_upload) && plan != Plan::Same && let Some(local) = &local_sha {
             if r.is_none() {
                 let row = CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: 0, local_size, cloud_size: 0 };
                 if !review.observe_local(&row, path, local, snap.files.get(name)) {
@@ -1053,8 +1093,21 @@ pub(crate) async fn sync_reviewed(
     if revoked(&mut report, valid) || !report.errors.is_empty() {
         return report;
     }
-    if !check.complete() || (manual_pending && !observed_local && matches!(mode, Mode::Sync | Mode::Upload)) {
+    if !check.complete() {
         return ownership::pause(report, ownership::PAUSED);
+    }
+    if manual_pending && !observed_local && matches!(mode, Mode::Sync | Mode::Upload) {
+        // A manual sync can reconcile a verified empty queue with two
+        // empty scans. Never release a hold or interpret a missing slot,
+        // an unreadable root or a remote tombstone as an empty session.
+        let empty = mode == Mode::Sync && keep_local.is_empty() && keep_cloud.is_empty()
+            && local.is_empty() && list.files.is_empty()
+            && t.config.as_ref().is_some_and(|cfg| cfg.save_files.is_empty())
+            && pending_sync.as_ref().is_some_and(|(proof, scope)| proof.confirms_empty(t.steam_id, t.app_id, scope))
+            && crate::offline::retry_cloud_pending(t.steam_id, t.app_id);
+        if !empty {
+            return ownership::pause(report, ownership::PAUSED);
+        }
     }
     if let Err(e) = storage.verify() {
         report.errors.push((String::new(), e));
@@ -1846,6 +1899,36 @@ mod tests {
     }
 
     #[test]
+    fn deleted_documents_slot_cannot_return_under_an_api_alias() {
+        let path = Path::new("remote/slot");
+        let api = "slot";
+        let rule = "%SteamCloudDocuments%slot";
+        let local = BTreeMap::from([(rule.into(), path.to_owned()), (api.into(), path.to_owned())]);
+        for (deleted, missing) in [(api, rule), (rule, api)] {
+            assert!(documents_twin(missing, path, &local, |k| k == deleted));
+            assert!(!documents_twin(deleted, path, &local, |k| k == deleted));
+            assert!(!documents_twin(missing, path, &local, |_| true));
+        }
+    }
+
+    #[test]
+    fn known_documents_slot_does_not_need_a_second_api_entry() {
+        let path = Path::new("remote/slot");
+        let api = "slot";
+        let rule = "%SteamCloudDocuments%slot";
+        let local = BTreeMap::from([(rule.into(), path.to_owned()), (api.into(), path.to_owned())]);
+        let mut remote: HashMap<String, RemoteFile> = HashMap::new();
+        for (known, missing) in [(rule, api), (api, rule)] {
+            remote.clear();
+            remote.insert(known.into(), RemoteFile { raw: known.into(), sha: "a".repeat(40), time: 5, size: 1 });
+            assert!(documents_twin(missing, path, &local, |k| remote.contains_key(k)));
+            assert!(!documents_twin(known, path, &local, |k| remote.contains_key(k)));
+            assert!(!documents_twin(missing, Path::new("remote/Slot"), &local, |k| remote.contains_key(k)));
+            assert!(!documents_twin(missing, path, &BTreeMap::new(), |k| remote.contains_key(k)));
+        }
+    }
+
+    #[test]
     fn ordinary_upload_updates_the_existing_legacy_slot() {
         let old = RemoteFile { raw: "save//slot".into(), sha: "base".into(), time: 3, size: 4 };
         let key = clean_name(&old.raw);
@@ -1855,6 +1938,26 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[&old.raw], "new");
         assert_eq!(upload_name(&key, None), "save/slot");
+    }
+
+    #[test]
+    fn canonical_root_does_not_fold_linux_slot_names() {
+        let on_disk = format!("%{}%Saves/Slot1", canonical_root("GameInstall"));
+        assert_eq!(clean_name("%gameinstall%Saves/Slot1"), on_disk);
+        assert_ne!(clean_name("%GAMEINSTALL%Saves/slot1"), on_disk);
+        assert_eq!(clean_name("%Unknown%Path"), "%Unknown%Path");
+        assert_eq!(clean_name("folder/%gameinstall%Save"), "folder/%gameinstall%Save");
+    }
+
+    #[test]
+    fn windows_cloud_keys_match_the_local_scan_without_renaming_the_remote() {
+        let old = RemoteFile { raw: r"save\slot".into(), sha: "base".into(), time: 3, size: 4 };
+        let local = "save/slot";
+        let remote = BTreeMap::from([(clean_name(&old.raw), old)]);
+        assert_eq!(decide(Some("base"), remote.get(local).map(|r| r.sha.as_str()), None), Plan::Same);
+        assert_eq!(upload_name(local, remote.get(local)), r"save\slot");
+        assert!(safe_rel_segments(&clean_name(r"save\..\other")).is_none());
+        assert!(safe_rel_segments(&clean_name(r"\\share\slot")).is_none());
     }
 
     #[test]
@@ -1972,6 +2075,18 @@ mod tests {
         assert_eq!(rule_dir(r"KnightsEnd\Saved\SaveGames\"), "KnightsEnd/Saved/SaveGames");
         assert_eq!(rule_dir("/Saves/"), "Saves");
         assert_eq!(rule_dir(""), "");
+    }
+
+    #[test]
+    fn deleted_slot_without_snapshot_requires_review() {
+        let plan = decide(Some("local"), None, None);
+        for mode in [Mode::Sync, Mode::Upload] {
+            assert!(needs_upload_review(mode, plan, false, true));
+            assert!(needs_upload_review(mode, plan, true, false));
+            assert!(!needs_upload_review(mode, plan, false, false));
+        }
+        assert!(!needs_upload_review(Mode::Check, plan, false, true));
+        assert_eq!(decide(Some("local"), None, Some("old")), Plan::Skip);
     }
 
     #[test]

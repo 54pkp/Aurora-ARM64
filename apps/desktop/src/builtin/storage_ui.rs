@@ -4,7 +4,9 @@ use client::Command;
 use egui::{Align, Layout, Ui, vec2};
 use extensions::{Action, Ctx};
 use i18n::t;
-use local::manage::{BackupInfo, available_space};
+use local::manage::BackupInfo;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use local::manage::available_space;
 use model::{AppId, InstalledGame, art};
 use std::path::{Path, PathBuf};
 use ui::{Theme, icons, widgets as w};
@@ -26,7 +28,91 @@ impl StorageDialog {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod volumes {
+    use super::*;
+    use super::super::library::install_storage::{self, Picker, Probe};
+    use local::odin_storage::{LibraryId, StorageError};
+
+    // Do not walk up to the parent filesystem for a removed card. An initial
+    // suggestion may use the largest volume, but a refresh never changes it.
+    fn default_volume<'a>(
+        rows: &'a [(PathBuf, Probe)],
+        libraries: &[PathBuf],
+    ) -> Option<&'a (PathBuf, Probe)> {
+        rows.iter()
+            .filter(|(path, probe)| libraries.contains(path) && probe.is_ok())
+            .max_by_key(|(_, probe)| probe.as_ref().ok().map(|(_, space)| space.available))
+    }
+
+    fn pinned_bytes(rows: &[(PathBuf, Probe)], path: &Path, selected: &Result<LibraryId, StorageError>) -> Result<u64, StorageError> {
+        let (_, probe) = rows.iter().find(|(p, _)| p == path).ok_or(StorageError::Unavailable)?;
+        let (id, space) = probe.as_ref().map_err(|e| *e)?;
+        if selected.as_ref().ok() != Some(id) {
+            return Err(StorageError::LibraryChanged);
+        }
+        space.require_peak(Some(0))?;
+        Ok(space.available)
+    }
+
+    // An explicit press is the only live read here. The queued operation
+    // still performs its own checks. Never dispatch from a refresh callback.
+    pub(super) fn confirm(
+        ui: &Ui, ctx: &mut Ctx, picker: &mut Picker, path: &Path, selected: &Result<LibraryId, StorageError>,
+    ) -> bool {
+        let checked = (|| {
+            let rows = picker.rows.get().ok_or(StorageError::SpaceUnknown)?;
+            let shown = pinned_bytes(rows, path, selected)?;
+            let id = selected.as_ref().map_err(|e| *e)?;
+            let live = local::odin_storage::recheck(path, Some(id))?.space();
+            live.require_peak(Some(0))?;
+            Ok::<_, StorageError>(live.available == shown)
+        })();
+        match checked {
+            Ok(true) => return true,
+            Ok(false) => ctx.toast(t!("Free space changed. Check the new value and confirm again.")),
+            Err(error) => ctx.toast(install_storage::message(error)),
+        }
+        let mut choice = path.to_owned();
+        picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut choice, true);
+        false
+    }
+
+    pub(super) fn draw(
+        ui: &mut Ui, t: &Theme, ctx: &Ctx, picker: &mut Picker,
+        libraries: &[PathBuf], dest: &mut Option<PathBuf>, selected: &mut Result<LibraryId, StorageError>,
+    ) -> Option<u64> {
+        let again = w::button(ui, t, Some(icons::DRIVES), t!("Recheck storage"), w::Kind::Ghost, w::Size::Sm).clicked();
+        let mut path = dest.clone().unwrap_or_default();
+        picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut path, again);
+        let Some(rows) = picker.rows.get() else {
+            ui.label(w::text(t!("Checking storage…"), 13.0, t.text_dim));
+            return None;
+        };
+        if dest.is_none() && let Some((root, probe)) = default_volume(rows, libraries) {
+            *dest = Some(root.clone());
+            *selected = probe.as_ref().map(|(id, _)| id.clone()).map_err(|e| *e);
+        }
+        for (root, probe) in rows.iter().filter(|(root, _)| libraries.contains(root)) {
+            let label = format!("{}   ·   {}", root.display(), install_storage::label(probe));
+            if ui.radio(dest.as_ref() == Some(root), label).clicked() {
+                *dest = Some(root.clone());
+                *selected = probe.as_ref().map(|(id, _)| id.clone()).map_err(|e| *e);
+            }
+        }
+        match pinned_bytes(rows, dest.as_deref()?, selected) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                ui.label(w::text(install_storage::message(e), 13.0, t.away));
+                None
+            }
+        }
+    }
+}
+
 pub(super) struct MoveDialog {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    picker: super::library::install_storage::Picker,
     game: InstalledGame,
     name: String,
     libraries: Vec<PathBuf>,
@@ -38,12 +124,19 @@ pub(super) struct MoveDialog {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn move_source_current(game: &InstalledGame, rows: &[InstalledGame]) -> bool {
+fn source_current(game: &InstalledGame, rows: &[InstalledGame]) -> bool {
     let mut copies = rows.iter().filter(|g| g.app_id == game.app_id && g.library == game.library);
     copies.next().is_some_and(|g| {
         g.install_dir == game.install_dir && g.size_on_disk == game.size_on_disk
             && g.last_updated == game.last_updated && g.state == game.state
     }) && copies.next().is_none()
+}
+
+// The move worker tries rename first and checks the full peak (including
+// workshop files) before falling back to copying. Installed bytes alone are
+// not an additional space requirement for a move on the same mount.
+fn move_space_ok(free: Option<u64>, installed: u64, may_rename: bool) -> bool {
+    may_rename || free.is_none_or(|bytes| bytes >= installed)
 }
 
 impl MoveDialog {
@@ -55,11 +148,16 @@ impl MoveDialog {
             .filter(|l| !same_move_library(l, &game.library))
             .cloned()
             .collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let dest: Option<PathBuf> = None;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest = libraries
             .iter()
             .max_by_key(|l| available_space(l).unwrap_or(0))
             .cloned();
         Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            picker: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             source: local::odin_storage::scanned_library(&game.library),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -71,10 +169,7 @@ impl MoveDialog {
 
     fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
         let app = self.game.app_id;
-        let running = ctx.state.playing == Some(app)
-            || (client::STANDALONE_ARM && ctx.state.launching == Some(app));
-        let downloading = is_downloading(ctx, app);
-        let busy = ctx.state.moving.contains_key(&app) || ctx.state.backing_up.contains_key(&app);
+        let blocked = storage_block(ctx.state, app);
         let need = self.game.size_on_disk;
         let mut go = false;
         let mut close = false;
@@ -97,18 +192,19 @@ impl MoveDialog {
             if self.libraries.is_empty() {
                 ui.label(w::text(t!("No other library folders configured yet. Add one below."), 13.0, t.text_faint));
             }
-            let mut picked_dest = self.dest.clone().unwrap_or_default();
-            for lib in &self.libraries {
-                let free = available_space(lib);
-                let label = format!(
-                    "{}   ·   {}",
-                    lib.display(),
-                    t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into()))
-                );
-                if w::radio_value(ui, t, &mut picked_dest, lib.clone(), w::text(label, 13.5, t.text)).changed() {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { self.target = local::odin_storage::scanned_library(&picked_dest); }
-                    self.dest = Some(picked_dest.clone());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let mut picked_dest = self.dest.clone().unwrap_or_default();
+                for lib in &self.libraries {
+                    let free = available_space(lib);
+                    let label = format!(
+                        "{}   ·   {}",
+                        lib.display(),
+                        t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into()))
+                    );
+                    if w::radio_value(ui, t, &mut picked_dest, lib.clone(), w::text(label, 13.5, t.text)).changed() {
+                        self.dest = Some(picked_dest.clone());
+                    }
                 }
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
@@ -140,26 +236,35 @@ impl MoveDialog {
                     }
                 }
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let free = volumes::draw(ui, t, ctx, &mut self.picker, &self.libraries, &mut self.dest, &mut self.target);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let free = self.dest.as_deref().and_then(available_space);
             ui.add_space(8.0);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let may_rename = self.source.as_ref().ok().zip(self.target.as_ref().ok())
+                .is_some_and(|(from, to)| from.mount_point() == to.mount_point());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let may_rename = false;
             if need > 0 {
-                ui.label(w::text(t!("Space required: {size}", size = ui::bytes(need)), 13.0, t.text));
+                let label = if may_rename {
+                    format!("{}  ·  {}", t!("Size on disk"), ui::bytes(need))
+                } else {
+                    t!("Space required: {size}", size = ui::bytes(need))
+                };
+                ui.label(w::text(label, 13.0, t.text));
             }
-            let enough_space = self
-                .dest
-                .as_deref()
-                .and_then(available_space)
-                .is_none_or(|avail| avail >= need);
+            let enough_space = move_space_ok(free, need, may_rename);
             if !enough_space {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
-            if running {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Close the game first.")), 13.0, t.away));
-            } else if downloading {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Wait for the download to finish first.")), 13.0, t.away));
+            if let Some(reason) = blocked {
+                ui.label(w::text(format!("{}  {}", icons::WARNING, reason), 13.0, t.away));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let can = self.dest.is_some() && enough_space && !running && !downloading && !busy;
+                let can = (!client::STANDALONE_ARM || free.is_some())
+                    && self.dest.is_some() && enough_space && blocked.is_none();
                 if ui.add_enabled_ui(can, |ui| w::button(ui, t, Some(icons::DRIVES), t!("Move"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     go = true;
                 }
@@ -171,7 +276,7 @@ impl MoveDialog {
 
         if go && let Some(dest_library) = self.dest.clone() {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !move_source_current(&self.game, &ctx.local.installations)
+            if !source_current(&self.game, &ctx.local.installations)
                 || self.source.is_err()
                 || local::odin_storage::scanned_library(&self.game.library) != self.source
             {
@@ -189,6 +294,10 @@ impl MoveDialog {
                 ctx.toast(t!("This game is already installed in this library folder."));
                 return true;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !volumes::confirm(ui, ctx, &mut self.picker, &dest_library, &self.target) {
+                return true;
+            }
             ctx.send(Command::MoveGame {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 selection: self.source.clone().and_then(|from| {
@@ -203,19 +312,27 @@ impl MoveDialog {
 }
 
 pub(super) struct BackupDialog {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    free: Option<u64>,
     game: InstalledGame,
     name: String,
     folder: Option<PathBuf>,
     target: Option<PathBuf>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    selection: Result<(local::odin_storage::LibraryId, local::odin_storage::BackupFolder), local::odin_storage::StorageError>,
+    source: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    selection: Result<local::odin_storage::BackupFolder, local::odin_storage::StorageError>,
 }
 
 impl BackupDialog {
     pub(super) fn new(game: InstalledGame, name: String) -> Self {
         Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            source: local::odin_storage::scanned_library(&game.library),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             selection: Err(local::odin_storage::StorageError::Unavailable),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            free: None,
             game, name, folder: None, target: None,
         }
     }
@@ -235,10 +352,7 @@ impl BackupDialog {
 
     fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
         let app = self.game.app_id;
-        let running = ctx.state.playing == Some(app)
-            || (client::STANDALONE_ARM && ctx.state.launching == Some(app));
-        let downloading = is_downloading(ctx, app);
-        let busy = ctx.state.moving.contains_key(&app) || ctx.state.backing_up.contains_key(&app);
+        let blocked = storage_block(ctx.state, app);
         let need = self.game.size_on_disk;
         let mut go = false;
         let mut close = false;
@@ -255,10 +369,18 @@ impl BackupDialog {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
-                            use local::odin_storage::{BackupFolder, scanned_library};
-                            self.selection = scanned_library(&self.game.library)
-                                .and_then(|source| Ok((source, BackupFolder::select(&p)?)));
+                            self.free = None;
+                            self.selection = local::odin_storage::BackupFolder::select(&p);
+                            if let Err(error) = &self.selection {
+                                self.target = None;
+                                self.folder = None;
+                                ctx.toast(super::library::install_storage::message(*error));
+                                return;
+                            }
                         }
+                        // Query exactly the selected directory, never the next accessible parent.
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { self.free = fs4::available_space(&p).ok(); }
                         self.target = Some(Self::compute_target(&p, &self.name, app));
                         self.folder = Some(p);
                     }
@@ -277,6 +399,19 @@ impl BackupDialog {
             if need > 0 {
                 ui.label(w::text(t!("Space required: {size}", size = ui::bytes(need)), 13.0, t.text));
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let free = {
+                if let Some(folder) = &self.folder {
+                    if w::button(ui, t, Some(icons::DRIVES), t!("Recheck storage"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        self.free = fs4::available_space(folder).ok();
+                    }
+                    if self.free.is_none() {
+                        ui.label(w::text(t!("Free space is unknown"), 13.0, t.away));
+                    }
+                }
+                self.free
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let free = self.folder.as_deref().and_then(available_space);
             if let Some(avail) = free {
                 ui.label(w::text(t!("Available space: {size}", size = ui::bytes(avail)), 12.5, t.text_dim));
@@ -285,14 +420,13 @@ impl BackupDialog {
             if !enough_space {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
-            if running {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Close the game first.")), 13.0, t.away));
-            } else if downloading {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Wait for the download to finish first.")), 13.0, t.away));
+            if let Some(reason) = blocked {
+                ui.label(w::text(format!("{}  {}", icons::WARNING, reason), 13.0, t.away));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let can = self.target.is_some() && enough_space && !running && !downloading && !busy;
+                let can = self.target.is_some() && enough_space && blocked.is_none()
+                    && (!client::STANDALONE_ARM || free.is_some_and(|bytes| bytes > 0));
                 if ui.add_enabled_ui(can, |ui| w::button(ui, t, Some(icons::PACKAGE), t!("Back up"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     go = true;
                 }
@@ -304,13 +438,32 @@ impl BackupDialog {
 
         if go && let Some(dest_dir) = self.target.clone() {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let selection = match &self.selection {
-                Ok(plan) => plan.clone(),
-                Err(e) => {
+            let selection = match (&self.source, &self.selection) {
+                (Ok(source), Ok(folder)) if source_current(&self.game, &ctx.local.installations)
+                    && local::odin_storage::scanned_library(&self.game.library).as_ref() == Ok(source) =>
+                    (source.clone(), folder.clone()),
+                (Err(e), _) | (_, Err(e)) => {
                     ctx.toast(super::library::install_storage::message(*e));
                     return true;
                 }
+                _ => {
+                    ctx.toast(t!("Storage changed. Select the library again."));
+                    return false;
+                }
             };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let now = self.folder.as_deref().and_then(|folder| fs4::available_space(folder).ok());
+                if now != self.free || now.is_none() {
+                    self.free = now;
+                    ctx.toast(if now.is_some() {
+                        t!("Free space changed. Check the new value and confirm again.")
+                    } else {
+                        t!("Free space is unknown")
+                    });
+                    return true;
+                }
+            }
             ctx.send(Command::BackupGame {
                 game: self.game.clone(), dest_dir,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -323,6 +476,8 @@ impl BackupDialog {
 }
 
 pub(super) struct RestoreDialog {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    picker: super::library::install_storage::Picker,
     backup_dir: Option<PathBuf>,
     inspected: Option<Result<BackupInfo, String>>,
     libraries: Vec<PathBuf>,
@@ -334,11 +489,16 @@ pub(super) struct RestoreDialog {
 impl RestoreDialog {
     pub(super) fn new(ctx: &Ctx) -> Self {
         let libraries = ctx.local.libraries.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let dest_library: Option<PathBuf> = None;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest_library = libraries
             .iter()
             .max_by_key(|l| available_space(l).unwrap_or(0))
             .cloned();
         Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            picker: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             selection: dest_library.as_deref().ok_or(local::odin_storage::StorageError::Unavailable)
                 .and_then(local::odin_storage::scanned_library),
@@ -407,18 +567,19 @@ impl RestoreDialog {
             if self.libraries.is_empty() {
                 ui.label(w::text(t!("No library folders configured yet. Add one below."), 13.0, t.text_faint));
             }
-            let mut picked_lib = self.dest_library.clone().unwrap_or_default();
-            for lib in &self.libraries {
-                let free = available_space(lib);
-                let label = format!(
-                    "{}   ·   {}",
-                    lib.display(),
-                    t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into()))
-                );
-                if w::radio_value(ui, t, &mut picked_lib, lib.clone(), w::text(label, 13.5, t.text)).changed() {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { self.selection = local::odin_storage::scanned_library(&picked_lib); }
-                    self.dest_library = Some(picked_lib.clone());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let mut picked_lib = self.dest_library.clone().unwrap_or_default();
+                for lib in &self.libraries {
+                    let free = available_space(lib);
+                    let label = format!(
+                        "{}   ·   {}",
+                        lib.display(),
+                        t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into()))
+                    );
+                    if w::radio_value(ui, t, &mut picked_lib, lib.clone(), w::text(label, 13.5, t.text)).changed() {
+                        self.dest_library = Some(picked_lib.clone());
+                    }
                 }
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
@@ -447,6 +608,10 @@ impl RestoreDialog {
                 }
             }
 
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let free = volumes::draw(ui, t, ctx, &mut self.picker, &self.libraries, &mut self.dest_library, &mut self.selection);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let free = self.dest_library.as_deref().and_then(available_space);
             let info_ok = self.inspected.as_ref().and_then(|r| r.as_ref().ok());
             let already_installed = info_ok.is_some_and(|info| {
                 self.dest_library.as_ref().is_some_and(|lib| {
@@ -458,12 +623,13 @@ impl RestoreDialog {
                     library_contains_game(rows, info.app_id, lib)
                 })
             });
+            let blocked = info_ok.filter(|_| client::STANDALONE_ARM)
+                .and_then(|info| storage_block(ctx.state, info.app_id));
+            if let Some(reason) = blocked {
+                ui.label(w::text(format!("{}  {}", icons::WARNING, reason), 13.0, t.away));
+            }
             let need = info_ok.map_or(0, |i| i.total_bytes);
-            let enough_space = self
-                .dest_library
-                .as_deref()
-                .and_then(available_space)
-                .is_none_or(|avail| avail >= need);
+            let enough_space = free.is_none_or(|avail| avail >= need);
             if !enough_space {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
@@ -472,7 +638,8 @@ impl RestoreDialog {
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let can = info_ok.is_some() && self.dest_library.is_some() && enough_space && !already_installed && !restoring;
+                let can = (!client::STANDALONE_ARM || free.is_some())
+                    && info_ok.is_some() && self.dest_library.is_some() && enough_space && !already_installed && !restoring && blocked.is_none();
                 if ui.add_enabled_ui(can, |ui| w::button(ui, t, Some(icons::RESTORE), t!("Restore"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     go = true;
                 }
@@ -492,6 +659,10 @@ impl RestoreDialog {
                 }
                 _ => return true,
             };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !volumes::confirm(ui, ctx, &mut self.picker, &dest_library, &self.selection) {
+                return true;
+            }
             ctx.send(Command::RestoreGame {
                 backup_dir, dest_library,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -551,16 +722,32 @@ pub(super) fn restore_progress_card(ui: &mut Ui, t: &Theme, ctx: &Ctx, p: &clien
     });
 }
 
-fn is_downloading(ctx: &Ctx, app_id: AppId) -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if ctx.state.download_held(app_id) || ctx.state.held.worker().is_some_and(|(id, _)| id == app_id) {
-        return true;
+// Rejected commands used to close the dialog and discard a chosen backup.
+fn storage_block(state: &client::State, app: AppId) -> Option<&'static str> {
+    if state.playing == Some(app) || (client::STANDALONE_ARM && state.launching == Some(app)) {
+        return Some(t!("Close the game first."));
     }
-    ctx.state
-        .downloads
-        .get(&app_id)
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if state.download_held(app) {
+            return Some(t!("Review the pending task in Downloads first."));
+        }
+        if state.held.worker().is_some_and(|(id, _)| id == app) {
+            return Some(t!("Wait for the download to finish first."));
+        }
+        if state.cloud_syncing.contains(&app) {
+            return Some(t!("Syncing Steam Cloud…"));
+        }
+        if state.restoring.as_ref().is_some_and(|r| r.app_id == app) {
+            return Some(t!("Busy"));
+        }
+    }
+    if state.download_queue.contains(&app) || state.downloads.get(&app)
         .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-        || ctx.state.download_queue.contains(&app_id)
+    {
+        return Some(t!("Wait for the download to finish first."));
+    }
+    (state.moving.contains_key(&app) || state.backing_up.contains_key(&app)).then(|| t!("Busy"))
 }
 
 fn library_contains_game<'a>(mut rows: impl Iterator<Item = &'a InstalledGame>, app: AppId, root: &Path) -> bool {
@@ -599,6 +786,28 @@ fn move_does_not_substitute_remaining_copy() {
         last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
     };
     let sd = copy("/sd");
-    assert!(move_source_current(&sd, &[copy("/internal"), copy("/sd")]));
-    assert!(!move_source_current(&sd, &[copy("/internal")]));
+    assert!(source_current(&sd, &[copy("/internal"), copy("/sd")]));
+    assert!(!source_current(&sd, &[copy("/internal")]));
+}
+
+#[cfg(test)]
+#[test]
+fn rename_is_not_blocked_by_a_full_copy_estimate() {
+    assert!(move_space_ok(Some(1024), 4096, true));
+    assert!(!move_space_ok(Some(1024), 4096, false));
+    assert!(move_space_ok(Some(4096), 4096, false));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn restore_waits_for_the_matching_game_only() {
+    let mut state = client::State::default();
+    state.cloud_syncing.insert(42);
+    assert!(storage_block(&state, 42).is_some());
+    assert!(storage_block(&state, 7).is_none());
+    state.cloud_syncing.clear();
+    state.download_queue = vec![42];
+    assert!(storage_block(&state, 42).is_some());
+    state.download_queue.clear();
+    assert!(storage_block(&state, 42).is_none());
 }

@@ -3508,3 +3508,5 @@
 "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility." = "No se puede acceder al lanzador de Proton seleccionado. Revisa los permisos de la unidad de la biblioteca o elige otra versión en Compatibilidad."
 "The ARM64 Linux loader requested by this game is missing or has no execute bits set. Check the host runtime." = "El cargador de Linux ARM64 que requiere el juego no existe o no tiene permisos de ejecución. Revisa el entorno del sistema anfitrión."
 "Go online to apply changes" = "Conéctate para aplicar los cambios"
+"Free space changed. Check the new value and confirm again." = "El espacio disponible ha cambiado. Revisa el nuevo valor y vuelve a confirmar."
+"Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept." = "Las opciones de lanzamiento contienen un carácter nulo. Vuelve a escribirlas para este juego e inténtalo de nuevo. Se han conservado tus ajustes."

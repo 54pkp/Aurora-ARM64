@@ -86,6 +86,12 @@ impl Proof {
             })
     }
 
+    // A quota-only title can finish offline without creating any API
+    // files. An empty proof is specific to this login, title and volume.
+    pub(super) fn confirms_empty(&self, owner: u64, app: AppId, scope: &str) -> bool {
+        self.files.is_empty() && self.belongs(owner, app) && self.scope == scope
+    }
+
     // A surviving slot cannot stand in for a missing pending save. Only use
     // paths from the local scan, before remote-only destinations are added.
     pub(super) fn pending_slots_present(&self, local: &BTreeMap<String, std::path::PathBuf>) -> bool {
@@ -279,6 +285,18 @@ mod cloud_ownership {
         let mut next = sample("a");
         next.authorize(&sample("a"), Some(&a)).unwrap();
         assert!(test_plan(next, "a", "f"));
+    }
+
+    #[test]
+    fn empty_queue_proof_must_match_the_account_game_and_volume() {
+        let mut queued = sample("a");
+        let scope = queued.scope.clone();
+        assert!(!queued.confirms_empty(A, 9, &scope));
+        queued.files.clear();
+        assert!(queued.confirms_empty(A, 9, &scope));
+        assert!(!queued.confirms_empty(B, 9, &scope));
+        assert!(!queued.confirms_empty(A, 10, &scope));
+        assert!(!queued.confirms_empty(A, 9, &"d".repeat(40)));
     }
 
     #[test]

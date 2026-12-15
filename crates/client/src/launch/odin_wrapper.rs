@@ -3,6 +3,7 @@
 //! after launch. Never edit the stored options or retry via official Steam.
 use super::{UserOptions, is_env_name};
 
+const INVALID_TEXT: &str = "Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept.";
 const STEAM: &str = "Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept.";
 const UNKNOWN: &str =
     "Aurora cannot verify this launch wrapper. Check Launch Options for commands before %command%. Your settings were kept.";
@@ -39,6 +40,13 @@ fn check(
     trusted: impl Fn(&str) -> bool,
     gamemode_delegates: impl Fn() -> bool,
 ) -> Result<UserOptions, &'static str> {
+    // Reject an unrepresentable argv or environment before preparing
+    // the prefix. Never include the player's option values in the error.
+    if options.args.iter().chain(&options.wrapper).any(|word| word.contains('\0'))
+        || options.env.iter().any(|(_, value)| value.contains('\0'))
+    {
+        return Err(INVALID_TEXT);
+    }
     for (key, value) in &options.env {
         variable(key, value)?;
     }
@@ -85,6 +93,10 @@ fn check(
             return Err(UNAVAILABLE);
         }
     }
+    // odin_scope removes the login marker from Command after wrapping.
+    // A nested env would otherwise put it back in the game. At this point
+    // only validated env operands can be assignments. Keep game args intact.
+    words.retain(|arg| !arg.starts_with("AURORA_ODIN_SESSION="));
     Ok(options)
 }
 
@@ -125,6 +137,19 @@ mod tests {
 
     fn checked(text: &str) -> Result<UserOptions, &'static str> {
         check(UserOptions::parse(text), |_| true, || false)
+    }
+
+    #[test]
+    fn env_cannot_restore_the_login_marker_after_scope_cleanup() {
+        let text = "env -- AURORA_ODIN_SESSION=1 gamemoderun env AURORA_ODIN_SESSION= DISPLAY=:1 %command% AURORA_ODIN_SESSION=1";
+        let original = UserOptions::parse(text);
+        let prepared = checked(text).unwrap();
+        assert_eq!(
+            prepared.wrapper,
+            ["/usr/bin/env", "--", "/usr/bin/gamemoderun", "/usr/bin/env", "DISPLAY=:1"]
+        );
+        assert_eq!(prepared.args, ["AURORA_ODIN_SESSION=1"]);
+        assert_eq!(original.wrapper[2], "AURORA_ODIN_SESSION=1");
     }
 
     #[test]
@@ -222,6 +247,21 @@ mod tests {
         assert_eq!(check_target(&options, "-S".as_ref()), Err(TARGET));
         let options = checked("env KEY=value mangohud %command% steam").unwrap();
         assert_eq!(check_target(&options, "/fixture/a=b/native".as_ref()), Ok(()));
+    }
+
+    #[test]
+    fn invalid_text_stops_preparation_without_echoing_private_values() {
+        for text in [
+            "LABEL=private\0value %command%",
+            "env LABEL=private\0value %command%",
+            "%command% --slot private\0value",
+            "private\0value",
+        ] {
+            let result = check(UserOptions::parse(text), |_| panic!(), || panic!());
+            assert_eq!(result, Err(INVALID_TEXT));
+            assert!(!result.unwrap_err().contains("private"));
+        }
+        assert!(checked(r#"env LABEL="测试 游戏" %command% "" --slot 0"#).is_ok());
     }
 
     #[test]

@@ -96,9 +96,14 @@ pub(super) fn may_project(
     if protected.is_empty() || summary.sdl_mapping_families.len() != summary.sdl_mappings.len() {
         return false;
     }
-    for (line, family) in summary.sdl_mappings.iter().zip(&mut summary.sdl_mapping_families) {
-        if guid(line).is_none_or(|key| protected.contains(&key)) {
-            *family = None;
+    // Inherited devices will never be appended by merge. Remove them
+    // from this private snapshot before apply checks for duplicate GUIDs,
+    // otherwise two variants of a protected pad cancel every other swap.
+    for i in (0..summary.sdl_mappings.len()).rev() {
+        let Some(key) = guid(&summary.sdl_mappings[i]) else { return false };
+        if protected.contains(&key) {
+            summary.sdl_mappings.remove(i);
+            summary.sdl_mapping_families.remove(i);
         }
     }
     summary.sdl_mapping_families.iter().any(Option::is_some)
@@ -405,6 +410,33 @@ mod tests {
         for value in ["", "unrecognized", &format!("{custom}\n{other}")] {
             assert!(!may_project(Some(value.as_ref()), &mut original.clone()));
         }
+    }
+
+    #[test]
+    fn hotplug_conflict_on_inherited_guid_does_not_cancel_another_layout() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, FamilyToggles};
+        let custom = LINE.replace("a:b1", "a:b8");
+        let other = LINE.replacen("0300", "0400", 1);
+        let live = ConnectedPadSummary {
+            total: 3, sdl_active: true, xbox_enabled: 3,
+            sdl_mappings: vec![LINE.into(), other.clone(), LINE.replace("a:b1", "a:b4")],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox); 3],
+            ..Default::default()
+        };
+        let launch = |mode| {
+            let mut snapshot = live.clone();
+            assert!(may_project(Some(custom.as_ref()), &mut snapshot));
+            apply(&mut snapshot, mode, &FamilyToggles::default(), || {
+                let mut doc = LayoutDocument::automatic();
+                doc.set_binding(A, &Output::Pad(B));
+                doc.set_binding(B, &Output::Pad(A));
+                Some(doc)
+            });
+            merge(custom.as_ref(), &snapshot.sdl_mappings).unwrap()
+        };
+        let swapped = other.replace("a:b1,b:b0", "b:b1,a:b0");
+        assert_eq!(launch(1), format!("{custom}\n{swapped}"));
+        assert_eq!(launch(2), format!("{custom}\n{other}"));
     }
 
     #[test]

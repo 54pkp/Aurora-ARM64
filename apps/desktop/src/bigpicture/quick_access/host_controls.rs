@@ -180,7 +180,9 @@ impl Panel {
             if !rows.active || rows.focus.current != Some(item) || controls.pending_audio || controls.switching {
                 self.cancel();
             }
-            if controls.outputs.len() > 1 && !controls.switching && !controls.pending_audio {
+            // Keep the focus target registered during readback. Otherwise
+            // Focus::end moves the controller back to the first status tile.
+            if controls.outputs.len() > 1 {
                 let rect = rows.next_rect(88.0);
                 let hit = rows.tile(item, rect);
                 let s = rows.s;
@@ -190,7 +192,7 @@ impl Panel {
                 // even if the focus ID survives a layout change.
                 if !rows.clip.contains(name_at) {
                     self.cancel();
-                } else if same_output && rows.active {
+                } else if same_output && rows.active && !controls.switching && !controls.pending_audio {
                     let mut delta = if step.item == Some(item) { step.delta } else { 0 };
                     if let Some(pos) =
                         hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos())
@@ -256,9 +258,10 @@ impl Panel {
                 ctx.request_repaint();
             }
             let action = if sys.volume_muted { t!("Unmute") } else { t!("Mute") };
-            if sys.can_set_volume
-                && (!sys.volume_muted || !controls.pending_audio)
+            if (sys.can_set_volume || controls.pending_audio)
                 && rows.button(qa_id("mute"), icon, action, "", false)
+                && sys.can_set_volume
+                && (!sys.volume_muted || !controls.pending_audio)
                 && rows.active
                 && same_mute
                 && Self::directed_at(rows, step, "mute")
@@ -294,6 +297,7 @@ impl Panel {
             ) && same_light
                 && brightness_ready
                 && Self::directed_at(rows, step, "brightness")
+                && let Some(value) = key.level_target(sys.brightness_percent, value, ctx.input(|i| i.pointer.primary_clicked()))
             {
                 bp.system.set_light(key, value, &ctx);
                 ctx.request_repaint();

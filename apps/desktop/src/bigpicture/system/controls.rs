@@ -38,6 +38,28 @@ pub struct Backlight {
     max: u32,
 }
 
+impl Backlight {
+    fn raw_target(&self, percent: u8) -> u32 {
+        ((u64::from(percent.clamp(5, 100)) * u64::from(self.max) + 50) / 100).max(1) as u32
+    }
+
+    // A 5% pad step can round straight back to the same hardware level.
+    // Show the reachable level immediately so repeats can build on it.
+    pub(crate) fn level_target(&self, shown: Option<u8>, requested: u8, absolute: bool) -> Option<u8> {
+        let shown = shown?;
+        if absolute || self.max > 20 {
+            return Some(requested);
+        }
+        let max = u64::from(self.max);
+        if max == 0 || shown == requested {
+            return None;
+        }
+        let raw = (u64::from(shown) * max + 50) / 100;
+        let next = if requested > shown { (raw + 1).min(max) } else { raw.saturating_sub(1).max(1) };
+        (next != raw).then(|| super::scale_brightness_percent(next, max))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Light {
     id: Backlight,
@@ -80,6 +102,7 @@ struct Job {
     read_audio: bool,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
+    light_queued_at: Option<Instant>,
     read_sysfs: bool,
     read_clock: bool,
     queued_at: Option<Instant>,
@@ -190,18 +213,31 @@ fn adjust_audio(
 fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) -> Report {
     let started = Instant::now();
     backend.begin(started + Duration::from_secs(3));
-    let fresh = || running() && job.queued_at.unwrap_or(started).elapsed() < Duration::from_secs(2);
     let mut report = Report::default();
     if let Some((key, pct)) = &job.light {
-        let max = u64::from(key.max);
-        let raw = ((u64::from((*pct).clamp(5, 100)) * max + 50) / 100).max(1) as u32;
+        let queued = job.light_queued_at.or(job.queued_at).unwrap_or(started);
+        let fresh = || running() && queued.elapsed() < Duration::from_secs(2);
+        let raw = key.raw_target(*pct);
         let before = backend.light();
-        let wrote =
-            before.as_ref().is_some_and(|l| l.id == *key && l.writable) && fresh() && backend.set_light(key, raw);
-        report.light = backend.light();
-        report.light_error = !wrote || !report.light.as_ref().is_some_and(|l| l.id == *key && l.raw == raw);
+        if before.as_ref().is_some_and(|l| l.id == *key && l.writable) && fresh() {
+            let wrote = backend.set_light(key, raw);
+            if !running() {
+                return report;
+            }
+            report.light = backend.light();
+            report.light_error = !wrote || !report.light.as_ref().is_some_and(|l| l.id == *key && l.raw == raw);
+        } else {
+            // A second probe could hide the disconnect from complete().
+            report.light = before;
+            report.light_error = true;
+        }
     } else if job.read_sysfs {
         report.light = backend.light();
+    }
+    // Do not start an audio probe from a combined refresh revoked during
+    // the panel operation. The next generation has its own fresh snapshot.
+    if (job.read_sysfs || job.light.is_some()) && !running() {
+        return report;
     }
     if let Some(req) = &job.audio {
         let queued = job.audio_queued_at.or(job.queued_at).unwrap_or(started);
@@ -265,23 +301,48 @@ impl State {
             return;
         }
         if job.read_audio || job.audio.is_some() {
+            // A held step can be queued against an optimistic level while
+            // the earlier read/write is still in flight.
+            let expected = match &job.audio {
+                Some(Request::Levels { volume: Some(v), .. }) => Some(u16::from(*v)),
+                _ => self.report.audio.as_ref().map(|a| a.volume),
+            };
             self.report.audio = report.audio;
             // A disappearing route must revoke queued writes now. A later
             // preflight can see the same sink again after a hotplug cycle.
             let revoked = self.queued.audio.as_ref().is_some_and(|request| {
                 !self.report.audio.as_ref().is_some_and(|a| request.valid_for(a, self.queued.require_muted))
             });
-            if revoked {
+            let changed = expected.zip(self.report.audio.as_ref()).is_some_and(|(v, a)| v != a.volume);
+            let mut discarded = false;
+            if changed && let Some(Request::Levels { volume, .. }) = &mut self.queued.audio {
+                // Keep an explicit mute on the same route, not its stale level.
+                discarded = volume.take().is_some();
+            }
+            if revoked || (discarded && matches!(self.queued.audio, Some(Request::Levels { mute: false, .. }))) {
                 self.queued.audio = None;
                 self.queued.require_muted = false;
                 self.queued.audio_queued_at = None;
             }
-            self.report.audio_error = report.audio_error || revoked;
+            self.report.audio_error = report.audio_error || revoked || discarded;
             self.audio_at = Some(Instant::now());
         }
         if job.read_sysfs || job.light.is_some() {
+            // Compare physical levels: a successful 50% request can read
+            // back as 57% on a seven-step panel.
+            let expected = job.light.as_ref().map(|(key, pct)| key.raw_target(*pct))
+                .or_else(|| self.report.light.as_ref().map(|l| l.raw));
             self.report.light = report.light;
-            self.report.light_error = report.light_error;
+            // A panel may return at the same path before the next preflight.
+            // Once absence or loss of access is observed, retire its old step.
+            let revoked = self.queued.light.as_ref().is_some_and(|(key, _)| {
+                !self.report.light.as_ref().is_some_and(|l| l.id == *key && l.writable && expected == Some(l.raw))
+            });
+            if revoked {
+                self.queued.light = None;
+                self.queued.light_queued_at = None;
+            }
+            self.report.light_error = report.light_error || revoked;
         }
         if job.read_sysfs {
             self.report.health = report.health;
@@ -378,11 +439,13 @@ pub struct SystemMonitor {
     shared: Shared,
     started: bool,
     shown_muted: bool,
+    shown_volume: Option<u8>,
+    shown_brightness: Option<u8>,
 }
 
 impl Default for SystemMonitor {
     fn default() -> Self {
-        Self { shared: Shared::default(), started: false, shown_muted: false }
+        Self { shared: Shared::default(), started: false, shown_muted: false, shown_volume: None, shown_brightness: None }
     }
 }
 
@@ -458,10 +521,14 @@ impl SystemMonitor {
         }
         let was_idle = s.queued.empty();
         let first_audio = s.queued.audio.is_none();
+        let first_light = s.queued.light.is_none();
         f(&mut s);
         // Never inherit the age of a queued read or renew a merged write.
         if first_audio && s.queued.audio.is_some() {
             s.queued.audio_queued_at = Some(Instant::now());
+        }
+        if first_light && s.queued.light.is_some() {
+            s.queued.light_queued_at = Some(Instant::now());
         }
         if !s.queued.empty() || !s.active.empty() {
             if let Some(ctx) = ctx
@@ -514,6 +581,8 @@ impl SystemMonitor {
         status.has_touchscreen = self.has_touchscreen();
         status.display_ppi = self.display_ppi();
         self.shown_muted = status.volume_muted;
+        self.shown_volume = status.volume_percent;
+        self.shown_brightness = status.brightness_percent;
         status
     }
 
@@ -554,12 +623,19 @@ impl SystemMonitor {
 
     pub fn set_levels(&mut self, output: &Output, volume: Option<u8>, mute: bool, ctx: &egui::Context) {
         let shown_muted = self.shown_muted;
+        let shown_volume = self.shown_volume;
         self.update(Some(ctx), |s| {
             if !s.switching()
                 && !matches!(s.queued.audio, Some(Request::Unmute { .. }))
                 && !matches!(s.active.audio, Some(Request::Unmute { .. }))
                 && s.report.audio.as_ref().is_some_and(|a| a.current.target == output.target)
             {
+                // A read may finish between drawing the slider and enqueue.
+                // Compare the effective level, including pending steps.
+                if volume.is_some() && shown_volume.is_some() && s.cached().volume_percent != shown_volume {
+                    s.report.audio_error = true;
+                    return;
+                }
                 // A volume step made while muted must never become an audible
                 // step if the mute fails or an external mixer unmutes first.
                 s.queued.require_muted |= shown_muted || s.report.audio.as_ref().is_some_and(|a| a.muted)
@@ -582,10 +658,46 @@ impl SystemMonitor {
     }
 
     pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
+        let shown = self.shown_brightness;
         self.update(Some(ctx), |s| {
             if s.report.light.as_ref().is_some_and(|l| l.writable && l.id == *key) {
+                if shown.is_some() && s.cached().brightness_percent != shown {
+                    s.report.light_error = true;
+                    return;
+                }
                 s.queued.light = Some((key.clone(), percent.clamp(5, 100)));
             }
         });
     }
+}
+
+#[test]
+fn case_refresh_does_not_transfer_held_steps_to_new_levels() {
+    let panel = Backlight { path: "panel".into(), max: 7 };
+    let target = Target::Pulse { name: "speaker".into(), index: 1 };
+    let sample = |volume, raw| Report {
+        audio: Some(Audio {
+            current: Output { target: target.clone(), label: String::new() },
+            outputs: Vec::new(),
+            volume,
+            muted: false,
+        }),
+        light: Some(Light { id: panel.clone(), raw, writable: true }),
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state.report = sample(80, 1);
+    state.queued.read_audio = true;
+    state.queued.read_sysfs = true;
+    state.next();
+    state.queued.levels(&target, Some(85), false);
+    let next = panel.level_target(Some(14), 19, false).unwrap();
+    assert_eq!(next, 29);
+    state.queued.light = Some((panel.clone(), next));
+    state.complete(sample(10, 5));
+    let status = state.cached();
+    assert!(state.queued.empty());
+    assert!(status.controls.audio_error && status.controls.light_error);
+    assert_eq!(status.volume_percent, Some(10));
+    assert_eq!(status.brightness_percent, Some(71));
 }

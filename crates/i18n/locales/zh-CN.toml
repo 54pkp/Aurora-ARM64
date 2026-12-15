@@ -3478,3 +3478,5 @@
 "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility." = "无法访问所选 Proton 启动器。请检查游戏库所在存储设备的权限，或在“兼容性”中选择其他版本。"
 "The ARM64 Linux loader requested by this game is missing or has no execute bits set. Check the host runtime." = "此游戏需要的 ARM64 Linux 加载器不存在或未设置执行权限。请检查主机运行环境。"
 "Go online to apply changes" = "联网后可应用更改"
+"Free space changed. Check the new value and confirm again." = "可用空间已变化。请核对当前数值后重新确认。"
+"Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept." = "启动选项含有空字符。请重新输入该游戏的启动选项后重试。原设置已保留。"

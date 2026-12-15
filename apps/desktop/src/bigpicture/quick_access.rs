@@ -94,6 +94,8 @@ struct PendingInput {
     dir: Option<Dir>,
     press: bool,
     block_activate: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    cancelled_output: bool,
     stick: f32,
 }
 
@@ -325,7 +327,9 @@ impl QuickAccess {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::B if self.section == Section::System && self.controls.cancel() => {
-                    self.pending = PendingInput { block_activate: true, ..Default::default() };
+                    // The layer dispatches each key separately before one draw.
+                    // A repeat after Back must not recreate the cancelled preview.
+                    self.pending = PendingInput { cancelled_output: true, block_activate: true, ..Default::default() };
                     return;
                 }
                 Press::Move(d) => self.pending.dir = Some(*d),
@@ -395,7 +399,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         let focused = ui.input(|i| i.viewport().focused != Some(false)
             && !i.events.iter().any(|e| matches!(e,egui::Event::WindowFocused(false))));
         if !bp.in_game() { drawer.system_focus(focused); }
-        active && drawer.controls.ready(ui.ctx())
+        active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
     let pad = (32.0 * s).min(width * 0.1);
     let span = Rangef::new(panel.left() + pad, panel.right() - pad);

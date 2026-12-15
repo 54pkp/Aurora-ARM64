@@ -68,6 +68,13 @@ impl Browser {
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
         self.selection = None;
+        // Delete is followed by a Check. Surface a failed result through
+        // the normal retry UI instead of masking it with the submission hint.
+        if self.submitted && !report.errors.is_empty() {
+            self.submitted = false;
+            self.phase = Phase::Failed;
+            return;
+        }
         let mut names = std::collections::HashSet::new();
         self.phase = if !matches!(self.phase, Phase::Checking) {
             Phase::Idle
@@ -129,6 +136,27 @@ mod tests {
         b.open = true;
         b.selection = Some(Selection { names: vec!["prefix//one".into()], label: "one".into(), frame: 4 });
         b
+    }
+
+    #[test]
+    fn failed_delete_check_retires_submission_and_requires_fresh_list() {
+        let mut b = selected();
+        assert!(b.confirm(&sample(), 5).is_some());
+        let mut failure = sample();
+        failure.errors.push((String::new(), "interrupted".into()));
+        failure.app_id = 11;
+        b.finished(&failure);
+        assert!(b.submitted);
+        failure.app_id = 10;
+        let now = Instant::now();
+        b.started(10, now);
+        b.finished(&failure);
+        assert!(b.failed() && !b.submitted && !b.listed(&failure));
+        assert!(b.confirm(&sample(), 6).is_none());
+        b.request(now);
+        b.started(10, now);
+        b.finished(&sample());
+        assert!(b.listed(&sample()) && b.selection.is_none());
     }
 
     #[test]
