@@ -558,6 +558,8 @@ impl Extension for Library {
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
             client::Event::LoggedOut { .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                self.auto_queued.clear();
                 self.cloud_hold = None;
                 self.cloud_checked.clear();
                 self.family_loading = false;
@@ -1357,10 +1359,19 @@ impl Library {
             .filter(|g| g.state == model::InstallState::UpdateRequired)
             .filter(|g| self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1))
             .filter(|g| !ctx.state.downloads.contains_key(&g.app_id) && !ctx.state.download_queue.contains(&g.app_id))
+            .filter(|g| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { !ctx.state.held.skip_auto(g.app_id) }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { let _ = g; true }
+            })
             .filter(|g| self.auto_queued.insert(g.app_id))
             .map(|g| (g.app_id, g.library.clone()))
             .collect();
         for (id, lib) in due {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.queue_install_as(ctx, id, Some(lib), String::new(), None, true);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             self.queue_install(ctx, id, Some(lib));
         }
     }
@@ -3222,15 +3233,21 @@ impl Library {
     }
 
     fn queue_install(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>) {
-        self.queue_install_as(ctx, id, library, String::new(), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None);
+        self.queue_install_as(ctx, id, library, String::new(), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false);
     }
 
     /// `platform`: the build to download ("windows", "linux"; empty keeps
     /// the installed one, else Windows).
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] selection: Option<&install_storage::Picker>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] automatic: bool,
     ) -> bool {
         let s = self.games.get(&id).cloned().unwrap_or_default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if ctx.state.download_held(id) {
+            ctx.toast(t!("Review the pending task in Downloads first."));
+            return false;
+        }
         let installed = ctx.local.games.iter().find(|g| g.app_id == id && library.as_ref().is_none_or(|root| &g.library == root));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (library, target) = {
@@ -3269,7 +3286,7 @@ impl Library {
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
-        ctx.send(Command::Install(client::download::InstallRequest {
+        let request = client::download::InstallRequest {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: Some(target),
             app_id: id,
@@ -3280,7 +3297,13 @@ impl Library {
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
             platform,
-        }));
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if automatic {
+            ctx.send(Command::AutoInstall(request));
+            return true;
+        }
+        ctx.send(Command::Install(request));
         ctx.toast(t!("Added to downloads"));
         true
     }
@@ -6261,7 +6284,7 @@ impl Library {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn install_selected(&mut self, ctx: &mut Ctx, id: AppId, path: PathBuf, shortcut: bool, platform: &str, picker: &install_storage::Picker) -> bool {
-        if !self.queue_install_as(ctx, id, Some(path.clone()), platform.into(), Some(picker)) {
+        if !self.queue_install_as(ctx, id, Some(path.clone()), platform.into(), Some(picker), false) {
             return false;
         }
         if shortcut {
@@ -6465,6 +6488,7 @@ impl Library {
                 .get(&id)
                 .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
                 || ctx.state.download_queue.contains(&id)
+                || ctx.state.download_held(id)
         };
         let games: Vec<InstalledGame> = ctx.local.games.clone();
         let mut out = Vec::new();

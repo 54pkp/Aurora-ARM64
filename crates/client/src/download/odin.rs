@@ -16,6 +16,31 @@ pub struct Target {
 }
 
 impl Target {
+    pub(super) fn restorable(&self) -> bool {
+        self.library.can_restore()
+    }
+
+    pub fn location(&self) -> (&Path, &Path) {
+        (self.library.canonical_root(), self.library.mount_point())
+    }
+
+    /// Refresh only the identity of the original, explicitly reviewed library.
+    /// Never infer a different install mode, directory, or fallback location.
+    pub(super) fn review(request: &InstallRequest) -> Result<Self, StorageError> {
+        let old = request.target.as_ref().ok_or(StorageError::ConfirmationRequired)?;
+        if old.library.root() != request.library {
+            return Err(StorageError::LibraryChanged);
+        }
+        let (library, _) = odin_storage::preview(&request.library, Some(old.library.mount_point()))?;
+        if library.canonical_root() != old.library.canonical_root() || library.mount_point() != old.library.mount_point() {
+            return Err(StorageError::LibraryChanged);
+        }
+        let candidate = Self { library, ..old.clone() };
+        candidate.check(request.app_id)?;
+        Ok(candidate)
+    }
+
+
     pub fn new(library: LibraryId, app: &OwnedApp) -> Result<Self, StorageError> {
         let folder = super::install_folder_name(app).map_err(|_| StorageError::UnsafeDirectory)?;
         let target = Self { library, folder, update: false };

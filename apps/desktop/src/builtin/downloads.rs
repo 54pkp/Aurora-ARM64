@@ -116,6 +116,12 @@ impl Extension for Downloads {
                 self.sent = None;
                 self.region_sent = false;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::LoggedOut { .. } => {
+                self.auto_paused.clear();
+                self.pending_order = None;
+                self.dragging = None;
+            }
             client::Event::Regions(list) => {
                 self.regions = Some(list.clone());
                 self.probing = false;
@@ -159,11 +165,15 @@ impl Extension for Downloads {
                 self.active(ui, &t, ctx);
 
                 // Games already downloading or queued are listed above, not here.
-                let busy = |id: model::AppId| running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id);
+                let busy = |id: model::AppId| ctx.state.download_held(id) || running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id);
                 let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) && !busy(g.app_id)).collect();
                 queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
                 w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
-                if queue.is_empty() {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let clear = ctx.state.held.rows.is_empty() && held_ui::warning(&ctx.state.held).is_none();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let clear = true;
+                if queue.is_empty() && clear {
                     w::card(&t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -309,6 +319,12 @@ impl Downloads {
                         };
                         ui.label(w::text(line, 12.5, t.text_dim));
                         notes(ui, t, d);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if d.paused {
+                            if let Some(reason) = held_ui::pause_error(&ctx.state.held, d.app_id) {
+                                ui.label(w::text(reason, 13.0, t.danger));
+                            }
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::icon_button(ui, t, ui::icons::X, t!("Cancel"), false, 0).clicked() {
@@ -327,8 +343,10 @@ impl Downloads {
             });
             ui.add_space(8.0);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        held_ui::desktop(ui, t, ctx);
         self.queued(ui, t, ctx, &running);
-        let finished: Vec<model::DownloadStatus> = ctx.state.downloads.values().filter(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
+        let finished: Vec<model::DownloadStatus> = ctx.state.downloads.values().filter(|d| !ctx.state.download_held(d.app_id) && matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
         if !finished.is_empty() {
             ui.add_space(12.0);
             w::section(ui, t, t!("Finished this session"), None);
@@ -710,4 +728,102 @@ fn notes(ui: &mut Ui, t: &Theme, d: &model::DownloadStatus) {
         t!("{n} parts of this game were skipped (your license doesn't include them)", n = d.notes.len())
     };
     ui.label(w::text(format!("{}  {text}", ui::icons::INFO), 12.0, t.text_faint)).on_hover_text(d.notes.join("\n"));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod held_ui {
+    use super::*;
+    use crate::builtin::library::install_storage;
+    use client::download::held::{Action, Queue, Reason, Row, Step};
+
+    pub(crate) fn warning(queue: &Queue) -> Option<&'static str> {
+        if queue.unreadable {
+            Some(t!("Cannot read the saved queue. Changes will not be saved."))
+        } else if queue.unsaved {
+            Some(t!("Queue not saved. Canceled downloads may return after restart."))
+        } else if queue.damaged {
+            Some(t!("Some saved entries could not be read. They have been kept."))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn pause_error(queue: &Queue, id: model::AppId) -> Option<String> {
+        let (_, error) = queue.paused.filter(|(app, _)| *app == id)?;
+        Some(format!("{} · {}  {}", t!("Paused"), install_storage::message(error), t!("Resume checks the original drive. Cancel may delete partial files.")))
+    }
+
+    pub(crate) struct View {
+        pub title: String,
+        pub detail: String,
+        pub location: String,
+        pub buttons: Vec<(Action, &'static str)>,
+    }
+
+    pub(crate) fn view(state: &client::State, row: &Row) -> View {
+        let req = &row.request;
+        let title = format!("{}  #{}", state.app_name(req.app_id).unwrap_or_default(), req.app_id);
+        let mut location = req.library.display().to_string();
+        let (detail, buttons) = match &row.step {
+            Step::Review(target) => {
+                let (canonical, mount) = target.location();
+                location = format!("{} → {}   [{}]", location, canonical.join("steamapps/common").join(target.folder()).display(), mount.display());
+                (t!("Check this drive and folder before resuming.").to_string(),
+                    vec![(Action::Back, t!("Back")), (Action::Confirm, t!("Confirm and resume"))])
+            }
+            Step::Removing => (t!("Remove the task and keep its files?").to_string(),
+                vec![(Action::Back, t!("Back")), (Action::Remove, t!("Remove task"))]),
+            Step::Idle => {
+                let reason = match &row.reason {
+                    Reason::Saved => t!("Waiting for the library or automatic downloads").to_string(),
+                    Reason::Paused => t!("Paused").to_string(),
+                    Reason::Legacy => t!("Original location unverified. Remove this task and choose a library again.").to_string(),
+                    Reason::NotReady => t!("Check your connection, game access and pending file operations.").to_string(),
+                    Reason::Storage(text) => install_storage::failure(text),
+                };
+                let mut buttons = Vec::new();
+                if req.target.is_some() { buttons.push((Action::Review, t!("Review location"))); }
+                buttons.push((Action::AskRemove, t!("Remove task")));
+                (reason, buttons)
+            }
+        };
+        let detail = if row.commit_failed {
+            format!("{}  {}", t!("Could not save. The task is still on hold. Try again."), detail)
+        } else { detail };
+        View { title, detail, location, buttons }
+    }
+
+    pub(super) fn desktop(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let held = &ctx.state.held;
+        let mut send = None;
+        if let Some(msg) = warning(held) {
+            ui.label(w::text(msg, 14.0, t.danger));
+            if held.unsaved && !held.unreadable && w::button(ui, t, None, t!("Retry saving"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                send = Some(client::Command::RetryQueueSave);
+            }
+        }
+        if !held.rows.is_empty() {
+            w::section(ui, t, t!("Downloads on hold"), None);
+        }
+        for row in &held.rows {
+            let card = view(ctx.state, row);
+            ui.push_id(("held", row.ticket), |ui| {
+                w::card(t).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(w::text_bold(&card.title, 16.0, t.text));
+                    ui.label(w::text(&card.detail, 14.0, t.text));
+                    ui.label(w::text(&card.location, 13.0, t.text_dim));
+                    ui.horizontal_wrapped(|ui| {
+                        for (action, label) in card.buttons {
+                            if w::button(ui, t, None, label, w::Kind::Ghost, w::Size::Sm).clicked() {
+                                send = Some(client::Command::HeldDownload { ticket: row.ticket, action });
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
+        if let Some(cmd) = send { ctx.send(cmd); }
+    }
 }

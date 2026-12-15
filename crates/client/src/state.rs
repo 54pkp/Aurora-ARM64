@@ -108,6 +108,8 @@ pub struct State {
     pub achievement_list: crate::read_cache::ReadCache<AppId, Result<Vec<model::Achievement>, String>, 64>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub held: crate::download::held::Queue,
     pub wishlist: Option<Vec<(AppId, u64)>>,
     pub cart: Option<Vec<model::CartLine>>,
     pub license_count: usize,
@@ -198,6 +200,13 @@ fn now() -> u64 {
 }
 
 impl State {
+    pub fn download_held(&self, id: AppId) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.held.has(id) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = id; false }
+    }
+
     pub fn apply(&mut self, e: &Event) {
         match e {
             Event::Connecting => {
@@ -215,6 +224,12 @@ impl State {
             }
             Event::LoggedIn { steam_id, account } => {
                 if self.steam_id != *steam_id {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        self.held = Default::default();
+                        self.downloads.clear();
+                        self.download_queue.clear();
+                    }
                     self.family = None;
                     self.family_action = None;
                 }
@@ -785,6 +800,18 @@ impl State {
                 self.downloads.insert(d.app_id, d.clone());
             }
             Event::DownloadQueue(q) => self.download_queue = q.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::HeldDownloads { owner, state } => {
+                if *owner == self.steam_id {
+                    for row in &state.rows {
+                        let id = row.request.app_id;
+                        if self.downloads.get(&id).is_some_and(|d| !d.verifying()) {
+                            self.downloads.remove(&id);
+                        }
+                    }
+                    self.held = state.clone();
+                }
+            }
             Event::VerifyFinished { app_id, .. } => {
                 if self.downloads.get(app_id).is_some_and(|d| d.verifying()) {
                     self.downloads.remove(app_id);

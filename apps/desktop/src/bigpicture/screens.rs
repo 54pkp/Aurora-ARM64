@@ -2626,12 +2626,16 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let width = f.view.width() - 2.0 * f.pad;
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
-    let mut completed: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
+    let mut completed: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !f.app.state.download_held(d.app_id) && matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     completed.sort_by_key(|d| d.app_id);
     let queue = f.app.state.download_queue.clone();
     let updates = with_library(f.app, f.actions, |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
 
-    if active.is_empty() && queue.is_empty() && updates.is_empty() && completed.is_empty() {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let clear = f.app.state.held.rows.is_empty() && crate::builtin::downloads::held_ui::warning(&f.app.state.held).is_none();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let clear = true;
+    if clear && active.is_empty() && queue.is_empty() && updates.is_empty() && completed.is_empty() {
         if empty(bp, ui, f, y, icons::DOWNLOAD, t!("Nothing is downloading"), t!("Games you install or update show up here."), Some((icons::BOOKS, t!("Go to your library")))) == Some(true) {
             bp.switch_tab(Tab::Library, f.now, true);
         }
@@ -2698,7 +2702,59 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         bp.bg_want = bp.bg_want.or(Some(id));
         y += 210.0 * s + 22.0 * s;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if d.paused {
+            if let Some(reason) = crate::builtin::downloads::held_ui::pause_error(&f.app.state.held, id) {
+                y = paint::wrapped(&p, pos2(left, y), &reason, w::font(21.0 * s), f.t.away, width, 4).bottom() + 14.0 * s;
+            }
+        }
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use crate::builtin::downloads::held_ui;
+        let held = &f.app.state.held;
+        if let Some(message) = held_ui::warning(held) {
+            y = paint::wrapped(&p, pos2(left, y), message, w::font(22.0 * s), f.t.away, width, 4).bottom() + 14.0 * s;
+            if held.unsaved && !held.unreadable {
+                let (r, hit) = button(bp, ui, f, Id::unique("bp-save-downloads"), pos2(left, y), 170.0 * s,
+                    Some(icons::REFRESH), t!("Retry saving"), Kind::Secondary, None);
+                if hit.activated { f.app.client.send(Command::RetryQueueSave); }
+                y = r.bottom() + 14.0 * s;
+            }
+        }
+        if !held.rows.is_empty() {
+            heading(ui, f, &mut y, t!("Downloads on hold"));
+        }
+        for (n, row) in held.rows.iter().enumerate() {
+            let card = held_ui::view(&f.app.state, row);
+            paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &card.title, w::font_bold(25.0 * s), f.t.text, width);
+            y += 36.0 * s;
+            y = paint::wrapped(&p, pos2(left, y), &card.detail, w::font(21.0 * s), f.t.away, width, 4).bottom() + 6.0 * s;
+            y = paint::wrapped(&p, pos2(left, y), &card.location, w::font(19.0 * s), f.t.text_dim, width, 256).bottom() + 12.0 * s;
+            // Keep the first button under the controller when the row
+            // changes. Its next step is Back, never destructive confirmation.
+            let first = Id::unique(("bp-held-first", row.row_id));
+            let mut x = left;
+            let mut bottom = y;
+            for (i, (action, label)) in card.buttons.iter().enumerate() {
+                let key = if i == 0 { first } else { Id::unique(("bp-held", row.ticket, i)) };
+                if i == 0 && n == 0 && active.is_empty() { bp.preferred = Some(key); }
+                let wdt = paint::pill_width(ui, false, label, s).max(170.0 * s);
+                if x > left && x + wdt > left + width { x = left; y = bottom + 10.0 * s; }
+                let (rect, hit) = button(bp, ui, f, key, pos2(x, y), wdt, None, label, Kind::Secondary, None);
+                if hit.activated {
+                    if !bp.focus.by_pointer { bp.focus.current = Some(first); }
+                    f.app.client.send(Command::HeldDownload { ticket: row.ticket, action: *action });
+                }
+                x = rect.right() + 14.0 * s;
+                bottom = bottom.max(rect.bottom());
+            }
+            y = bottom + 28.0 * s;
+        }
+    }
+
+
 
     // Queued downloads with controller-friendly Move Up / Move Down / Remove!
     if !queue.is_empty() {

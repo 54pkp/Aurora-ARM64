@@ -341,6 +341,12 @@ pub enum Command {
     ActivateKey { key: String },
     /// Install or update a game (queued; one download runs at a time).
     Install(download::InstallRequest),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    AutoInstall(download::InstallRequest),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    HeldDownload { ticket: u64, action: download::held::Action },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    RetryQueueSave,
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
     CancelDownload { app_id: AppId },
@@ -546,6 +552,12 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::AutoInstall(req) => f.debug_tuple("AutoInstall").field(&req.app_id).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::HeldDownload { ticket, action } => f.debug_tuple("HeldDownload").field(ticket).field(action).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::RetryQueueSave => f.write_str("RetryQueueSave"),
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
@@ -770,6 +782,8 @@ pub enum Event {
     /// Download regions, fastest first.
     Regions(Vec<model::DownloadRegion>),
     DownloadQueue(Vec<AppId>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    HeldDownloads { owner: SteamId, state: download::held::Queue },
     DownloadFinished { app_id: AppId, result: Result<String, String> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },

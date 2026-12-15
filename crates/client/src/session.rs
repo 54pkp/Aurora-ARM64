@@ -41,7 +41,20 @@ impl Queued {
         }
     }
 }
-type Cmds = mpsc::UnboundedReceiver<Queued>;
+struct Cmds {
+    rx: mpsc::UnboundedReceiver<Queued>,
+    auto_downloads: bool,
+}
+
+impl Cmds {
+    async fn recv(&mut self) -> Option<Queued> {
+        let cmd = self.rx.recv().await;
+        if let Some(Queued { command: Command::SetAutoDownloads(on), .. }) = &cmd {
+            self.auto_downloads = *on;
+        }
+        cmd
+    }
+}
 
 // A single FIFO carries both edges. A short game can start and exit before
 // this loop next runs. Separate channels would let exit overtake startup.
@@ -246,7 +259,8 @@ fn handle_storage_command(
     }
 }
 
-pub(super) async fn run(mut cmds: Cmds, sink: Sink) {
+pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink) {
+    let mut cmds = Cmds { rx, auto_downloads: true };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
     let storage: SharedStorageJobs = Default::default();
@@ -623,7 +637,7 @@ struct Online {
     /// The running download's request, kept so it can be saved and resumed.
     active_req: Option<crate::download::InstallRequest>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    held_downloads: Vec<crate::download::InstallRequest>,
+    held: crate::download::held::Queue,
     /// Unfinished downloads from the last run were put back in the queue.
     downloads_restored: bool,
     /// The library came from Steam this session (not just the saved copy
@@ -772,7 +786,7 @@ async fn online(
         queue: Default::default(),
         active_req: None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        held_downloads: Vec::new(),
+        held: Default::default(),
         downloads_restored: false,
         apps_fresh: false,
         verifying: HashMap::new(),
@@ -800,7 +814,7 @@ async fn online(
         persona_state: PersonaState::Online,
         unconnected_play: HashMap::new(),
         auto_paused: false,
-        auto_downloads: true,
+        auto_downloads: !cfg!(all(target_os = "linux", target_arch = "aarch64")) || cmds.auto_downloads,
         cache_dirty: false,
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
@@ -828,6 +842,11 @@ async fn online(
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        st.held = crate::download::held::Queue::load(std::fs::read(st.downloads_path()));
+        if !offline_start { st.publish_held(sink); }
+    }
     if offline_start {
         match offline::load_account(me) {
             Some(cache) => st.start_offline(cache, sink),
@@ -1915,6 +1934,42 @@ async fn online(
                     }
                 }
                 Some(Command::ActivateKey { key }) => st.activate_key(key, sink),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::AutoInstall(req)) => {
+                    let id = req.app_id;
+                    if st.auto_downloads && !storage_busy(storage, id) && !st.held.skip_auto(id)
+                        && !st.active.as_ref().is_some_and(|a| a.0 == id) && !st.queue.iter().any(|r| r.app_id == id)
+                    {
+                        st.queue.push_back(req);
+                        st.pump(sink, &dl_tx);
+                        st.save_downloads(sink);
+                    }
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::RetryQueueSave) => st.save_downloads(sink),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::HeldDownload { ticket, action }) => {
+                    if let Some(row) = st.held.rows.iter().find(|row| row.ticket == ticket) {
+                        let id = row.request.app_id;
+                        let ready = st.link == Link::Online && st.apps_fresh && st.apps.contains_key(&id)
+                            && !storage_busy(storage, id) && !st.running.contains_key(&id)
+                            && !st.verifying.contains_key(&id) && !st.active.as_ref().is_some_and(|a| a.0 == id)
+                            && !st.queue.iter().any(|r| r.app_id == id);
+                        let old = (st.held.clone(), st.queue.clone());
+                        if st.held.resolve(ticket, action, ready, &mut st.queue) {
+                            // Never make a removal disappear or start a worker
+                            // until the new queue has been committed.
+                            if st.persist_held().is_err() {
+                                (st.held, st.queue) = old;
+                                st.held.reject_commit(ticket);
+                            } else {
+                                st.held.unsaved = false;
+                                st.pump(sink, &dl_tx);
+                            }
+                        }
+                        st.publish_held(sink);
+                    }
+                }
                 Some(Command::Install(req)) => {
                     if storage_busy(storage, req.app_id) {
                         sink(Event::DownloadFinished { app_id: req.app_id, result: Err("Wait for the file operation to finish before updating this game.".into()) });
@@ -1923,18 +1978,23 @@ async fn online(
                         let running = st.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
                         if !running && !st.queue.iter().any(|q| q.app_id == req.app_id) {
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                            st.held_downloads.retain(|old| old.app_id != req.app_id);
+                            if !st.held.admit(req.app_id, false) {
+                                st.publish_held(sink);
+                                continue;
+                            }
                             st.queue.push_back(req);
                         }
                         st.pump(sink, &dl_tx);
-                        st.save_downloads();
+                        st.save_downloads(sink);
                     }
                 }
                 Some(Command::PauseDownload { app_id }) => {
                     st.auto_paused = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    st.save_downloads(sink);
                 }
-                Some(Command::ResumeDownload { app_id }) => st.resume_download(app_id),
+                Some(Command::ResumeDownload { app_id }) => st.resume_download(app_id, sink),
                 Some(Command::SetAutoDownloads(on)) => {
                     st.auto_downloads = on;
                     // Turned back on: pick up anything saved and get it going
@@ -1944,19 +2004,22 @@ async fn online(
                     }
                 }
                 Some(Command::CancelDownload { app_id }) => {
-                    st.queue.retain(|q| q.app_id != app_id);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    st.held_downloads.retain(|r| r.app_id != app_id);
+                    if st.queue.iter().any(|q| q.app_id == app_id) || st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
+                        st.held.dismiss(app_id);
+                        if st.held.paused.is_some_and(|(id, _)| id == app_id) { st.held.paused = None; }
+                    }
+                    st.queue.retain(|q| q.app_id != app_id);
                     st.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
                     if st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
                         st.active_req = None;
                     }
-                    st.save_downloads();
+                    st.save_downloads(sink);
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
                 Some(Command::ReorderDownloads(order)) => {
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
-                    st.save_downloads();
+                    st.save_downloads(sink);
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
                 Some(Command::DownloadLimits { limit_kbps, concurrency }) => {
@@ -2096,21 +2159,23 @@ async fn online(
             }
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
             Some((app_id, result)) = dl_rx.recv() => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !st.active.as_ref().is_some_and(|a| a.0 == app_id) { continue; }
                 st.active = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if result.as_ref().is_err_and(|e| e.storage.is_some()) {
-                    // Only a structured storage failure can retain a job. A
-                    // cancelled request has already released active_req.
-                    if let Some(req) = st.active_req.as_ref().filter(|req| req.app_id == app_id) {
-                        st.held_downloads.retain(|old| old.app_id != app_id);
-                        st.held_downloads.push(req.clone());
+                {
+                    st.held.paused = None;
+                    if let Some(reason) = result.as_ref().err().and_then(|e| e.storage) {
+                        if let Some(req) = st.active_req.take().filter(|req| req.app_id == app_id) {
+                            st.held.hold(req, crate::download::held::Reason::Storage(reason.to_string()));
+                        }
                     }
                 }
                 st.active_req = None;
                 st.auto_paused = false;
                 sink(Event::DownloadFinished { app_id, result: result.map_err(|e| e.message) });
                 st.pump(sink, &dl_tx);
-                st.save_downloads();
+                st.save_downloads(sink);
             }
             Some((app_id, dir, args)) = launch_rx.recv() => launch_now!(app_id, dir, args),
             Some((app_id, dir, args)) = sh_rx.recv() => {
@@ -2682,24 +2747,21 @@ impl Online {
         }
     }
 
-    fn resume_download(&self, app_id: AppId) {
-        self.with_progress(app_id, |progress| {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                let checked = self.active_req.as_ref()
-                    .filter(|req| req.app_id == app_id).and_then(|req| req.target.as_ref())
-                    .ok_or(local::odin_storage::StorageError::ConfirmationRequired)
-                    .and_then(|target| target.check(app_id));
-                if let Err(error) = checked {
-                    if let Ok(mut notes) = progress.notes.lock() {
-                        let reason = error.to_string();
-                        if !notes.contains(&reason) { notes.push(reason); }
-                    }
-                    return;
-                }
+    fn resume_download(&mut self, app_id: AppId, _sink: &Sink) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Some(req) = self.active_req.as_ref().filter(|r| r.app_id == app_id) else { return };
+            let result = req.target.as_ref().ok_or(local::odin_storage::StorageError::ConfirmationRequired)
+                .and_then(|t| t.check(app_id));
+            self.held.paused = result.err().map(|e| (app_id, e));
+            if self.held.paused.is_some() {
+                self.save_downloads(_sink);
+                return;
             }
-            progress.paused.store(false, std::sync::atomic::Ordering::Relaxed);
-        });
+        }
+        self.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.save_downloads(_sink);
     }
 
     fn with_progress(&self, app_id: AppId, f: impl FnOnce(&depot::Progress)) {
@@ -2717,6 +2779,13 @@ impl Online {
         if self.active.is_some() || self.link != Link::Online || !self.apps_fresh {
             sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
             return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        while self.queue.front().is_some_and(|r| !self.apps.contains_key(&r.app_id)) {
+            if let Some(req) = self.queue.pop_front() {
+                self.held.hold(req, crate::download::held::Reason::NotReady);
+                self.save_downloads(sink);
+            }
         }
         let next = self.queue.pop_front();
         sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
@@ -2741,7 +2810,9 @@ impl Online {
 
         // Progress ticker: speed over a sliding window, ~2 updates per second.
         let (p2, sink3) = (progress.clone(), sink.clone());
-        tokio::spawn(async move {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let session = done.clone();
+        let _ticker = tokio::spawn(async move {
             // (time, bytes from the network, bytes on disk)
             let mut samples: std::collections::VecDeque<(std::time::Instant, u64, u64)> = Default::default();
             loop {
@@ -2769,6 +2840,8 @@ impl Online {
                 let mut status = crate::download::status(app_id, &p2, speed);
                 status.install_dir = Some(dest.clone());
                 status.disk_speed = disk_speed;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if session.is_closed() { break; }
                 sink3(Event::Download(status));
                 if p2.phase() == depot::Phase::Done || p2.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -2779,6 +2852,11 @@ impl Online {
             let ended = progress.clone();
             let result = crate::download::run_tracked(conn, app, owned, req, cell, host, me, progress).await;
             ended.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                _ticker.abort();
+                let _ = _ticker.await;
+            }
             let msg = result.map(|r| {
                 format!(
                     "{} MB downloaded, {} MB reused, {} files unchanged",
@@ -2800,10 +2878,27 @@ impl Online {
         store::config_dir().join(format!("downloads-{}.json", self.me))
     }
 
-    fn save_downloads(&self) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn publish_held(&self, sink: &Sink) {
+        sink(Event::HeldDownloads { owner: self.me, state: self.held.clone() });
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn persist_held(&self) -> std::io::Result<()> {
+        let paused = !self.auto_paused && self.active.as_ref().is_some_and(|(_, p)| p.paused.load(std::sync::atomic::Ordering::Relaxed));
+        let bytes = self.held.encode(self.active_req.as_ref(), paused, &self.queue)?;
+        store::write_private(&self.downloads_path(), &bytes)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn save_downloads(&mut self, sink: &Sink) {
+        self.held.unsaved = self.persist_held().is_err();
+        self.publish_held(sink);
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    fn save_downloads(&self, _sink: &Sink) {
         let pending = self.active_req.iter().chain(self.queue.iter());
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let pending = pending.chain(self.held_downloads.iter());
         let list: Vec<&crate::download::InstallRequest> = pending.collect();
         let path = self.downloads_path();
         if list.is_empty() {
@@ -2815,6 +2910,17 @@ impl Online {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
+        if !self.auto_downloads || !self.apps_fresh { return; }
+        let apps = &self.apps;
+        let active = self.active.as_ref().map(|a| a.0);
+        self.held.restore(&mut self.queue, |id| apps.contains_key(&id) && active != Some(id));
+        self.pump(sink, done);
+        self.save_downloads(sink);
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
         // With automatic downloads off, don't resume by ourselves on startup;
         // the saved list stays on disk and comes back when they're turned on
@@ -2826,33 +2932,15 @@ impl Online {
         let Ok(text) = std::fs::read_to_string(self.downloads_path()) else { return };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let Ok(list) = serde_json::from_str::<Vec<crate::download::InstallRequest>>(&text) else { return };
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let list = {
-            let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return };
-            items.into_iter().filter_map(|mut item| {
-                match serde_json::from_value::<crate::download::InstallRequest>(item.clone()) {
-                    Ok(req) => Some(req),
-                    Err(error) => {
-                        tracing::warn!("invalid saved download target, requesting confirmation: {error}");
-                        // An unreadable identity may only degrade to a blocked
-                        // request. Do not drop unrelated, well-formed jobs.
-                        item.as_object_mut()?.remove("target");
-                        serde_json::from_value::<crate::download::InstallRequest>(item).ok()
-                    }
-                }
-            }).collect::<Vec<_>>()
-        };
         for req in list {
             let busy = self.active.as_ref().is_some_and(|a| a.0 == req.app_id) || self.queue.iter().any(|q| q.app_id == req.app_id);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let busy = busy || self.held_downloads.iter().any(|q| q.app_id == req.app_id);
             if !busy && self.apps.contains_key(&req.app_id) {
                 tracing::info!("resuming the download of {}", req.app_id);
                 self.queue.push_back(req);
             }
         }
         self.pump(sink, done);
-        self.save_downloads();
+        self.save_downloads(sink);
     }
 
     fn unsubscribe(&self, app_id: AppId, file_id: u64, sink: &Sink) {
@@ -4518,7 +4606,7 @@ impl Online {
         if self.auto_paused {
             self.auto_paused = false;
             if let Some((app_id, _)) = &self.active {
-                self.resume_download(*app_id);
+                self.resume_download(*app_id, sink);
             }
         }
         self.flush_offline(sink);
@@ -4565,6 +4653,8 @@ impl Online {
         sink(Event::Link(Link::Offline));
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         sink(Event::AccountInfo { persona_name: name, country: cache.country });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.publish_held(sink);
         sink(Event::Apps(cache.apps));
         sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
         sink(Event::Personas(self.personas.values().cloned().collect()));

@@ -11,6 +11,8 @@ use std::sync::atomic::Ordering;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod held;
 
 mod failure;
 pub(crate) use failure::Failure;
