@@ -69,6 +69,7 @@ fn account_event(event: &Event) -> bool {
             | LoginFailed(_)
             | ConnectionError { .. }
             | Link(_)
+            | OfflinePlaytime(_)
             | AccountInfo { .. }
             | Wallet { .. }
             | Apps(_)
@@ -236,6 +237,22 @@ mod tests {
             ));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn offline_playtime_is_scoped_to_the_login_not_the_account_number() {
+        let (out, rx) = recorder();
+        let generation = LoginEvents::new(&out);
+        let worker = generation.events.clone();
+        // A transport reconnect keeps the same session.
+        worker(Event::OfflinePlaytime(vec![(7, 90, 60)]));
+        assert!(matches!(rx.try_recv(), Ok(Event::OfflinePlaytime(v)) if v == [(7, 90, 60)]));
+        drop(generation);
+        let current = LoginEvents::new(&out);
+        worker(Event::OfflinePlaytime(vec![(7, 90, 0)]));
+        (current.events)(Event::OfflinePlaytime(vec![(8, 30, 30)]));
+        assert!(matches!(rx.try_recv(), Ok(Event::OfflinePlaytime(v)) if v == [(8, 30, 30)]));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

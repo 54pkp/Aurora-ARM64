@@ -250,6 +250,7 @@ impl State {
                     self.group_member_search.clear();
                     self.notifications = None;
                     self.reset_account_catalog();
+                    self.offline_playtime.clear();
                     self.cloud.clear();
                     self.cloud_syncing.clear();
                     self.cloud_pending.clear();
@@ -1350,6 +1351,18 @@ mod group_tests {
         state.apply(&Event::Wishlist(vec![(19, 0)]));
         state.apply(&Event::WishlistStatus(Status::Ready(Arc::new(()))));
         assert!(state.wishlist_ticket().is_none() && state.wishlist_load(false).is_none());
+    }
+
+    #[test]
+    fn offline_totals_survive_reconnection_but_not_an_identity_change() {
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        state.apply(&login(8));
+        state.apply(&Event::OfflinePlaytime(vec![(17, 42, 15)]));
+        state.apply(&login(8));
+        assert_eq!(state.offline_playtime.get(&17), Some(&(42, 15)));
+        state.apply(&login(9));
+        assert!(state.offline_playtime.is_empty());
     }
 
     #[test]

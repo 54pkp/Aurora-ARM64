@@ -1293,7 +1293,9 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         f.app.login.bp_forget_confirm = None;
         f.app.login.submitted = true;
         f.app.login.signing_in = Some(account.clone());
-        f.app.client.send(Command::LoginSaved { account });
+        f.app.client.send(crate::login::saved_login(
+            account, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline,
+        ));
     } else if add {
         f.app.login.bp_forget_confirm = None;
         f.app.login.adding = true;

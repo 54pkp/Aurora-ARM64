@@ -69,6 +69,16 @@ impl LoginForm {
     }
 }
 
+// Asking which account to use should not force the previous offline user
+// online. A different account never inherits that user's offline choice.
+pub(crate) fn saved_login(account: String, previous: Option<&str>, wants_offline: bool) -> Command {
+    if wants_offline && previous.is_some_and(|name| name.eq_ignore_ascii_case(&account)) {
+        Command::StartOffline { account }
+    } else {
+        Command::LoginSaved { account }
+    }
+}
+
 /// Which window the sign-in needs: the small splash or the sign-in window.
 pub fn wants_splash(app: &SteamApp) -> bool {
     app.state.phase == Phase::Connecting && !shows_form(app)
@@ -295,7 +305,9 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     if let Some(account) = login {
         app.login.submitted = true;
         app.login.signing_in = Some(account.clone());
-        app.client.send(Command::LoginSaved { account });
+        app.client.send(saved_login(
+            account, app.prefs.auto_login.as_deref(), app.prefs.wants_offline,
+        ));
     }
     if let Some(account) = forget {
         client::store::remove(&account);
@@ -613,6 +625,16 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
 mod tests {
     use super::*;
     use crate::bigpicture::login::OskKey;
+
+    #[test]
+    fn saved_picker_keeps_offline_only_for_the_previous_account() {
+        assert!(matches!(saved_login("Alice".into(), Some("alice"), true),
+            Command::StartOffline { account } if account == "Alice"));
+        for (previous, offline) in [(None, true), (Some("Bob"), true), (Some("Alice"), false)] {
+            assert!(matches!(saved_login("Alice".into(), previous, offline),
+                Command::LoginSaved { account } if account == "Alice"));
+        }
+    }
 
     #[test]
     fn tall_window_only_when_form_or_guard_and_osk_visible() {

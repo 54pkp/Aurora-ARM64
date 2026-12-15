@@ -584,7 +584,8 @@ async fn guard_flow(
                     Err(e) => sink(Event::GuardCodeRejected(e.to_string())),
                 },
                 Some(Command::CancelLogin) | None => return Ok(None),
-                Some(c @ (Command::LoginPassword { .. } | Command::LoginSaved { .. } | Command::LoginQr)) => {
+                Some(c @ (Command::LoginPassword { .. } | Command::LoginSaved { .. }
+                    | Command::StartOffline { .. } | Command::LoginQr)) => {
                     *next = Some(c);
                     return Ok(None);
                 }
@@ -775,8 +776,6 @@ struct Online {
     auth: crate::ipc::SharedAuth,
     /// Online, offline mode or reconnecting.
     link: Link,
-    /// The player wants to be online (false after "Go offline").
-    want_online: bool,
     /// The reconnect running now was a "Go online" from offline mode.
     from_offline: bool,
     /// Bumped for every new connection (tells stale checks apart).
@@ -924,7 +923,6 @@ async fn online(
         wallet_currency: None,
         auth: crate::ipc::Auth::new(info.public_ip),
         link: if offline_start { Link::Offline } else { Link::Online },
-        want_online: !offline_start,
         generation: 0,
         last_rx: std::time::Instant::now(),
         probing: false,
@@ -952,11 +950,12 @@ async fn online(
     // Verifications that ended.
     let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, local::manage::VerifyReport)>();
     // Reconnect attempts, and checks of a connection that went quiet.
-    let (rc_tx, mut rc_rx) = mpsc::unbounded_channel::<Result<(Connection, net::connection::Events, Logon), Error>>();
+    // Keep the attempt inside this login: a detached logon can still remove a
+    // saved account on rejection after logout or a subsequent fresh login.
+    let mut reconnecting = None;
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(u64, bool)>();
     let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<()>();
     let mut retry_at: Option<tokio::time::Instant> = None;
-    let mut connecting = false;
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
 
@@ -1245,14 +1244,14 @@ async fn online(
                     return Ok("Logged out".into());
                 }
                 Some(Command::GoOnline) => {
-                    if st.link != Link::Online && !connecting {
+                    if st.link != Link::Online && reconnecting.is_none() {
                         st.from_offline = st.link == Link::Offline;
-                        st.want_online = true;
                         retry_at = Some(tokio::time::Instant::now());
                     }
                 }
                 Some(Command::GoOffline) => {
-                    st.want_online = false;
+                    reconnecting = None;
+                    st.from_offline = false;
                     retry_at = None;
                     if st.link == Link::Online {
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
@@ -2500,9 +2499,8 @@ async fn online(
                     sink(Event::RelaunchForSteamDrm { app_id });
                 }
             }
-            _ = sleep_until(retry_at), if retry_at.is_some() && !connecting => {
+            _ = sleep_until(retry_at), if retry_at.is_some() && reconnecting.is_none() => {
                 retry_at = None;
-                connecting = true;
                 let attempt = match st.link {
                     Link::Reconnecting { attempt, .. } => attempt,
                     _ => 1,
@@ -2510,18 +2508,11 @@ async fn online(
                 st.set_link(Link::Reconnecting { attempt, retry_in: 0 }, sink);
                 let mut acc = store::find(&st.account).unwrap_or_else(|| account.clone());
                 acc.refresh_token = st.refresh_token.clone();
-                let tx = rc_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(reconnect(acc).await);
-                });
+                reconnecting = Some(Box::pin(reconnect(acc)));
             }
-            Some(result) = rc_rx.recv() => {
-                connecting = false;
+            result = wait_reconnect(&mut reconnecting), if reconnecting.is_some() => {
+                reconnecting = None;
                 match result {
-                    // "Go offline" was picked while this attempt ran.
-                    Ok((c, _, _)) if !st.want_online => {
-                        let _ = c.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
-                    }
                     Ok((_, _, info)) if !login_events::same_login(st.me, info.steam_id) => {
                         // Never install a different identity into an existing Online.
                         return Ok("Logged out".into());
@@ -2539,7 +2530,6 @@ async fn online(
                         match st.link {
                             // A "Go online" from offline mode that didn't work: stay offline.
                             Link::Reconnecting { .. } if st.from_offline => {
-                                st.want_online = false;
                                 st.from_offline = false;
                                 st.set_link(Link::Offline, sink);
                                 sink(Event::Error(format!("Couldn't connect to Steam: {e}")));
@@ -2588,6 +2578,39 @@ async fn online(
         }
         let _ = &quiet_tx;
     }
+}
+
+// Losing one select! turn drops only the borrow. Going offline or leaving
+// online() drops the owned future, so a stale attempt cannot run again.
+async fn wait_reconnect<F: std::future::Future>(slot: &mut Option<std::pin::Pin<Box<F>>>) -> F::Output {
+    match slot {
+        Some(attempt) => attempt.await,
+        None => std::future::pending().await,
+    }
+}
+
+#[test]
+fn reconnect_survives_other_commands_but_cancels_with_its_session() {
+    use std::future::{Future, poll_fn};
+    use std::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    let mut slot = Some(Box::pin(poll_fn(|_| {
+        polls += 1;
+        if polls == 1 { Poll::Pending } else { Poll::Ready(17) }
+    })));
+    assert!(std::pin::pin!(wait_reconnect(&mut slot)).poll(&mut cx).is_pending());
+    assert_eq!(std::pin::pin!(wait_reconnect(&mut slot)).poll(&mut cx), Poll::Ready(17));
+    let owner = std::sync::Arc::new(());
+    let held = owner.clone();
+    let mut pending = Some(Box::pin(async move {
+        std::future::pending::<()>().await;
+        drop(held);
+    }));
+    assert!(std::pin::pin!(wait_reconnect(&mut pending)).poll(&mut cx).is_pending());
+    pending = None;
+    assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+    assert!(std::pin::pin!(wait_reconnect(&mut pending)).poll(&mut cx).is_pending());
 }
 
 /// Wait until `at` (forever when `None`; the branch is disabled then anyway).
