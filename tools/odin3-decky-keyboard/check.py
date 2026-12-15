@@ -326,7 +326,7 @@ async def diagnostics(pipe):
     return diagnostic_tags(first)
 
 
-async def run_package(host, expected, report):
+async def run_package(host, expected, report, *, tcg=False):
     report["stage"] = "preflight"
     need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
          and os.getuid() == os.geteuid() != 0, "requires-unprivileged-arm64-linux")
@@ -339,8 +339,16 @@ async def run_package(host, expected, report):
         stderr=asyncio.subprocess.PIPE, limit=MAX_LINE)
     diagnostic = asyncio.create_task(diagnostics(proc.stderr))
     report["webkit"] = "failed"
+    limit = 96 if tcg else 24
+    clock = asyncio.get_running_loop().time
+    start = clock()
     try:
-        await asyncio.wait_for(drive(proc.stdout, proc.stdin, report), 24)
+        await asyncio.wait_for(drive(proc.stdout, proc.stdin, report), limit)
+        if tcg:
+            elapsed = clock() - start
+            report["tcg"] = dict(timeout_s=limit, elapsed_ms=int(elapsed * 1000),
+                                 over_native=elapsed >= 24)
+            need(elapsed < limit, "timeout")
         need(await asyncio.wait_for(proc.wait(), 2) == 0, "renderer-exit")
     finally:
         proc.stdin.close()
@@ -462,11 +470,14 @@ async def main(argv):
     try:
         if argv == ["--self-test"]:
             await simulate(report)
+        elif len(argv) == 5 and argv[0] == "--host" and (
+                argv[2] == "--host-js-sha256" and argv[4] == "--tcg"):
+            await run_package(Path(argv[1]), argv[3], report, tcg=True)
         elif len(argv) in (2, 4) and argv[0] == "--host" and (
                 len(argv) == 2 or argv[2] == "--host-js-sha256"):
             await run_package(Path(argv[1]), argv[3] if len(argv) == 4 else None, report)
         else:
-            raise Failure("use --self-test or --host <libexec/decky> [--host-js-sha256 <digest>]")
+            raise Failure("use --self-test or --host <libexec/decky> [--host-js-sha256 <digest> [--tcg]]")
         report["stage"] = "complete"
     except (Failure, asyncio.TimeoutError, OSError, ValueError, EOFError) as exc:
         status = 2 if report["stage"] in ("arguments", "preflight", "launch") else 1

@@ -3,6 +3,10 @@ name: Linux ARM64
 on:
   push:
     branches: [codex/linux-arm64]
+    # The manual guest has its own packaging and validation workflow.
+    paths-ignore:
+      - '.github/workflows/odin3-decky-webkit.yml'
+      - 'tools/odin3-decky-vm/**'
   workflow_dispatch:
 
 permissions:

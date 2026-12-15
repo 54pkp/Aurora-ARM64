@@ -1,0 +1,29 @@
+#!/bin/bash
+# PID 1 in our temporary QEMU guest only. No NIC, host shares, login or input.
+set -eu
+test "$$" = 1
+test -e /opt/aurora/guest.py
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/null >/dev/console 2>&1
+echo 'AURORA-VM init'
+trap 'echo "AURORA-VM init-error"' ERR
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=0755 tmpfs /run
+mkdir -p /var/tmp /var/lib/dbus /var/cache/fontconfig /home/test
+chmod 1777 /var/tmp
+chown 12121:12121 /home/test
+echo 'qa:x:12121:12121::/home/test:/bin/false' >>/etc/passwd
+echo 'qa:x:12121:' >>/etc/group
+dbus-uuidgen --ensure=/etc/machine-id
+cd /opt/aurora
+# Drop root before launching any test. The product launcher retains its
+# original unshare policy, device allowlist and second WebKit namespace.
+setpriv --reuid 12121 --regid 12121 --clear-groups \
+    env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/home/test \
+    /usr/bin/python3 -I -B guest.py
+echo 'AURORA-VM complete'
+# The parent observes completion on the private serial line and stops QEMU.
+exec /usr/bin/tail -f /dev/null

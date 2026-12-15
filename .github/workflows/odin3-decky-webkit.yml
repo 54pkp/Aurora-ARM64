@@ -3,6 +3,10 @@ name: Odin 3 Decky WebKit
 on:
   workflow_dispatch:
     inputs:
+      fedora_vm:
+        description: Run both checks in a network-free Fedora 44 ARM64 guest
+        type: boolean
+        default: true
       newer_image:
         description: Use Ubuntu 26.04 ARM64 for the private WebKit sandbox
         type: boolean
@@ -13,6 +17,7 @@ permissions:
 
 jobs:
   decky-webkit:
+    if: ${{ !inputs.fedora_vm }}
     runs-on: ${{ inputs.newer_image && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 18
     env:
@@ -97,3 +102,77 @@ jobs:
               if name == "keyboard" and report.get("ok") is not True:
                   raise SystemExit("Keyboard check incomplete")
           PY
+
+  fedora-webkit:
+    if: ${{ inputs.fedora_vm }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check the offline guest and build the release frontend
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(id -u)" -ne 0
+          tool=tools/odin3-decky-vm
+          bash -n "$tool/fedora.sh"
+          bash -n "$tool/init"
+          python3 -I -B "$tool/test_run.py"
+          python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
+          python3 -I -B tools/odin3-decky-keyboard/diagnose.py --self-test
+          cd packaging/odin3/decky
+          npm ci --ignore-scripts --no-audit --no-fund
+          node build.mjs
+          sh stage-host "$RUNNER_TEMP/packaged/libexec/decky"
+      - name: Prepare a Fedora 44 kernel and in-memory root without host mounts
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-arm cpio
+          qemu-system-aarch64 --version
+          image=registry.fedoraproject.org/fedora@sha256:348d4f7da78e2e32ab65e74de059745e9ddbaf853ee557bf47dd4c4d5f9f9fdb
+          work="$RUNNER_TEMP/guest"
+          mkdir -m 700 "$work"
+          docker pull --platform linux/arm64 "$image"
+          id="$(docker create -i --platform linux/arm64 --entrypoint /usr/bin/bash "$image" -s)"
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          docker start -ai "$id" < tools/odin3-decky-vm/fedora.sh
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0
+          docker cp "$id:/vm/kernel" "$work/kernel"
+          docker cp "$id:/vm/root.cpio" "$work/root.cpio"
+          file "$work/kernel"
+          test -s "$work/root.cpio"
+      - name: Compile the native host fixture outside the guest
+        run: |
+          set -euo pipefail
+          tool=tools/odin3-decky-host-check
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch \
+            --locked --manifest-path "$tool/Cargo.toml" --target aarch64-unknown-linux-gnu
+          python3 -I -B "$tool/check.py" --host "$RUNNER_TEMP/packaged/libexec/decky" \
+            --out "$RUNNER_TEMP/check"
+      - name: Boot the offline VM and require blank view, keyboard and all five host cases
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/guest"
+          tool=tools/odin3-decky-vm
+          root="$work/payload/opt/aurora"
+          mkdir -p "$root/host" "$root/keyboard"
+          install -m755 "$tool/init" "$work/payload/init"
+          cp "$tool/guest.py" "$root/"
+          cp tools/odin3-decky-host-check/check.py "$root/host/"
+          cp tools/odin3-decky-keyboard/{check.py,diagnose.py,probe.mjs} "$root/keyboard/"
+          cp -R "$RUNNER_TEMP/packaged" "$RUNNER_TEMP/check/stage" "$root/"
+          sha256sum "$root/packaged/libexec/decky/host.js" | cut -d ' ' -f 1 > "$root/digest"
+          (cd "$root/stage" && sha256sum -c SHA256SUMS)
+          (cd "$work/payload" && find init opt -print0 | cpio --quiet --null -o --owner=0:0 -H newc) >> "$work/root.cpio"
+          timeout --kill-after=10s 13m python3 -u -I -B "$tool/run.py" "$work"

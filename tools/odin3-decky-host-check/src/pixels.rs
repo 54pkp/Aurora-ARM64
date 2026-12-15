@@ -85,7 +85,9 @@ pub async fn wait(slot: &Mutex<Option<ColorImage>>, png: bool) -> Result<Value> 
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(6), wait)
-        .await
-        .map_err(|_| "native frame wait")?
+    let (mut frame, timing) = super::bounded(6, "native frame wait", wait).await?;
+    if let Some(timing) = timing {
+        frame["tcg"] = timing;
+    }
+    Ok(frame)
 }

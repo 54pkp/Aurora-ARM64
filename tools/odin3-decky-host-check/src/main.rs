@@ -72,6 +72,36 @@ mod renderer {
     }
 }
 
+// Only this exact standalone CLI mode can extend the two test-side waits.
+// No flags or environment overrides reach the renderer or private host.
+fn tcg() -> bool {
+    std::env::args().skip(1).eq(["--tcg"])
+}
+
+async fn bounded<T>(
+    native: u64,
+    reason: &'static str,
+    task: impl std::future::Future<Output = Result<T>>,
+) -> Result<(T, Option<Value>)> {
+    let vm = tcg();
+    let limit = Duration::from_secs(if vm { native * 4 } else { native });
+    let start = Instant::now();
+    let result = tokio::time::timeout(limit, task).await.map_err(|_| reason)??;
+    if !vm {
+        return Ok((result, None));
+    }
+    // A long synchronous frame decode can return after Tokio's deadline.
+    let elapsed = start.elapsed();
+    if elapsed >= limit {
+        return Err(reason);
+    }
+    let timing = json!({
+        "timeout_s":limit.as_secs(), "elapsed_ms":elapsed.as_millis(),
+        "over_native":elapsed >= Duration::from_secs(native)
+    });
+    Ok((result, Some(timing)))
+}
+
 async fn tests(png: bool) -> Result<Value> {
     observer::verify()?;
     let mut stale = None;
@@ -79,13 +109,16 @@ async fn tests(png: bool) -> Result<Value> {
     for case in [CLOSED, NORMAL, CALL, SERVICE, CANCEL] {
         eprintln!("running-case={case}");
         let from = Instant::now();
-        let (mut trace, old) = tokio::time::timeout(
-            Duration::from_secs(24),
+        let ((mut trace, old), timing) = bounded(
+            24,
+            "controller watchdog",
             host::exercise(case, stale.take(), png),
         )
         .await
-        .map_err(|_| "controller watchdog")?
         .inspect_err(|reason| eprintln!("case={case}, failure={reason}"))?;
+        if let Some(timing) = timing {
+            trace["tcg"] = timing;
+        }
         stale = old;
         trace["case"] = json!(case);
         trace["elapsed_ms"] = json!(from.elapsed().as_millis());
@@ -102,15 +135,15 @@ fn main() {
         let ok = observer::run().is_ok();
         std::process::exit(i32::from(!ok));
     }
-    if !mode.is_empty() && mode != ["--png"] {
-        eprintln!("usage: odin3-host-check [--png]");
+    if !mode.is_empty() && mode != ["--png"] && !tcg() {
+        eprintln!("usage: odin3-host-check [--png | --tcg]");
         std::process::exit(2)
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    match runtime.block_on(tests(!mode.is_empty())) {
+    match runtime.block_on(tests(mode == ["--png"])) {
         Ok(report) => println!("{report}"),
         Err(reason) => {
             println!("{}", json!({"passed":false,"failure":reason}));
