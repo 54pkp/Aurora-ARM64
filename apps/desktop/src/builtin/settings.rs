@@ -232,7 +232,7 @@ impl Extension for Settings {
                     Section::Notifications => notifications(ui, &t, &self.flags),
                     Section::Library => library(ui, &t, ctx, &self.flags),
                     Section::Downloads => downloads(ui, &t, ctx, &self.flags),
-                    Section::Cloud => cloud(ui, &t, &self.flags),
+                    Section::Cloud => cloud(ui, &t, &self.flags, ctx),
                     Section::Accessibility => accessibility(ui, &t, ctx, &self.flags),
                     Section::Appearance => appearance(ui, &t, ctx, &self.themes, &mut self.confirm_uninstall, &mut self.option_hex_bufs),
                     Section::Plugins => {
@@ -580,11 +580,27 @@ fn steam_download_settings(ui: &mut Ui, t: &Theme) {
     }
 }
 
-fn cloud(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
+fn cloud(ui: &mut Ui, t: &Theme, flags: &SharedFlags, ctx: &mut Ctx) {
     w::page_title(ui, t, t!("Cloud"), Some(t!("Steam Cloud keeps your game data the same on every PC.")));
     let mut f = *flags.lock().unwrap();
     switch(ui, t, t!("Enable Steam Cloud for games that support it"), t!("Each game can also be turned off in its Properties."), &mut f.cloud);
     *flags.lock().unwrap() = f;
+    let rows = crate::offline_ui::pending_save_rows(ctx.state, &ctx.local.games);
+    if rows.is_empty() { return; }
+    ui.add_space(16.0);
+    ui.label(w::text_semibold(t!("Pending cloud saves"), 16.0, t.text));
+    for row in rows {
+        ui.push_id(("pending-save", row.app), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(w::text(&row.label, 14.0, t.text));
+                if let Some(note) = row.note {
+                    ui.label(w::text(note, 13.0, t.text_dim));
+                } else if w::button(ui, t, None, t!("Properties…"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    ctx.navigate("library", Some(format!("props:{}", row.app)));
+                }
+            });
+        });
+    }
 }
 
 fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {

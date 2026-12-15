@@ -5338,9 +5338,19 @@ impl Online {
     /// Offline play time and waiting cloud uploads, for the UI.
     fn send_offline_lists(&self, sink: &Sink) {
         sink(Event::OfflinePlaytime(offline::playtime_totals(&offline::play_sessions(self.me))));
-        match offline::cloud_pending_checked(self.me) {
-            Ok(list) => sink(Event::CloudPending(list.into_iter().map(|p| p.0).collect())),
-            Err(reason) => sink(Event::Error(reason.into())),
+        self.send_pending_saves(sink);
+    }
+
+    fn send_pending_saves(&self, sink: &Sink) {
+        match offline::pending_for_ui(self.me) {
+            Ok((all, apps)) => {
+                sink(Event::CloudPending(all));
+                sink(Event::CloudPendingOwned { owner: self.me, apps });
+            }
+            Err(reason) => {
+                sink(Event::CloudPendingOwned { owner: self.me, apps: Vec::new() });
+                sink(Event::Error(reason.into()));
+            }
         }
     }
 
@@ -5478,7 +5488,7 @@ impl Online {
             report.errors.push((String::new(), "Could not pause an earlier Steam Cloud upload.".into()));
         }
         if changed {
-            sink(Event::CloudPending(offline::cloud_pending(self.me).into_iter().map(|p| p.0).collect()));
+            self.send_pending_saves(sink);
         }
         if let Some(current) = review.publish(&mut report) {
             self.cloud_reviews.insert(app_id, current);

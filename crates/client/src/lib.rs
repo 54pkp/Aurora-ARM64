@@ -675,6 +675,8 @@ pub enum Event {
     OfflinePlaytime(Vec<(AppId, u64, u64)>),
     /// Games whose Steam Cloud upload waits for a connection (full list).
     CloudPending(Vec<AppId>),
+    /// Full-owner subset of the current pending list, for display only.
+    CloudPendingOwned { owner: SteamId, apps: Vec<AppId> },
     /// A game started offline without its Steam Cloud download.
     CloudSkipped { app_id: AppId },
     LoggedIn { steam_id: SteamId, account: String },

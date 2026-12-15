@@ -163,6 +163,8 @@ pub struct State {
     pub offline_playtime: HashMap<AppId, (u64, u64)>,
     /// Games whose Steam Cloud upload waits for a connection.
     pub cloud_pending: std::collections::HashSet<AppId>,
+    /// For display only. Ownership of the record does not verify current files.
+    pub cloud_pending_owned: std::collections::BTreeSet<AppId>,
     /// Games currently being moved between library folders.
     pub moving: HashMap<AppId, TransferProgress>,
     /// Games currently being backed up.
@@ -237,6 +239,7 @@ impl State {
                 *self = State { last_error: Some(msg.clone()), ..Default::default() };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.cloud_pending_owned.clear();
                 self.inventory_access = None;
                 self.retire_quotes();
                 self.wishlist_status = Default::default();
@@ -972,7 +975,15 @@ impl State {
                 }
             }
             Event::OfflinePlaytime(list) => self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect(),
-            Event::CloudPending(list) => self.cloud_pending = list.iter().copied().collect(),
+            Event::CloudPending(list) => {
+                self.cloud_pending_owned.clear();
+                self.cloud_pending = list.iter().copied().collect();
+            }
+            Event::CloudPendingOwned { owner, apps } => {
+                if self.phase == Phase::LoggedIn && *owner != 0 && *owner == self.steam_id && self.account != "demo" {
+                    self.cloud_pending_owned = apps.iter().copied().filter(|a| *a != 0 && self.cloud_pending.contains(a)).collect();
+                }
+            }
             Event::CloudSkipped { .. } => {}
             Event::InputConfigInspected { .. }
             | Event::ControllerLayouts { .. }

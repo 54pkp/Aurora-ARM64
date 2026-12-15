@@ -163,7 +163,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         .or_else(|| installed.as_ref().map(|g| g.name.clone()))
         .unwrap_or_else(|| format!("App {id}"));
 
-    let (snap, op_busy) = with_library(f.app, f.actions, |lib, cx| {
+    let (snap, op_busy, launch_pending) = with_library(f.app, f.actions, |lib, cx| {
         let snapshot = lib.game_manage_snapshot(id);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let snapshot = {
@@ -173,7 +173,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             }
             value
         };
-        (snapshot, lib.is_app_busy(cx, id))
+        (snapshot, lib.is_app_busy(cx, id), lib.launch_dialog_pending())
     })
     .unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -361,16 +361,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
+        let live = !f.app.demo && crate::offline_ui::cloud_live(&f.app.state);
+        let pending = f.app.state.cloud_pending.contains(&id);
         let global_on = f.app.prefs.cloud;
         let cloud_on = !snap.cloud_off;
+        let mut checking = false;
         if let Some(g) = &installed
             && global_on && cloud_on
-            && !f.app.demo
-            && f.app.state.online()
+            && live && !launch_pending && !op_busy && !running && f.app.state.launching != Some(id) && f.app.state.restoring.is_none()
             && !bp.manage.cloud_checked
             && !f.app.state.cloud.contains_key(&id)
             && !f.app.state.cloud_syncing.contains(&id)
         {
+            checking = true;
             bp.manage.cloud_checked = true;
             f.app.client.send(Command::CloudSync {
                 app_id: id,
@@ -401,13 +404,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
 
         let quota = report.as_ref().map(|r| r.quota_bytes).filter(|q| *q > 0).unwrap_or(cloud_cfg.quota);
         let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "—".into());
-        let summary = if !global_on {
+        let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
+        let attention = notice.is_some();
+        let summary = if let Some(summary) = notice {
+            summary
+        } else if !global_on {
             t!("Automatic Steam Cloud sync is off in Settings.").to_string()
         } else if let Some(r) = &report {
-            if let Some(reason) = crate::offline_ui::cloud_review_summary(r) {
-                reason
+            if r.uploaded > 0 {
+                t!("Synced {when}: {up} up, {down} down", when = ui::ago(r.finished), up = r.uploaded, down = r.downloaded)
             } else {
-                format!("{used} / {} · {}", ui::bytes(quota), t!("{n} files in the cloud", n = r.cloud_files))
+                format!("{used} / {} · {}", ui::bytes(quota), t!("{n} files in the cloud · checked {when}", n = r.cloud_files, when = ui::ago(r.finished)))
             }
         } else {
             format!("{used} / {}", ui::bytes(quota))
@@ -418,13 +425,31 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             Align2::LEFT_TOP,
             &summary,
             w::font(18.0 * s),
-            if report.as_ref().is_some_and(|r| !r.conflicts.is_empty() || r.review_changed) { f.t.away } else { f.t.text_dim },
+            if attention { f.t.away } else { f.t.text_dim },
             width,
         );
         y += 34.0 * s;
 
         if let Some(g) = &installed {
-            let cloud_locked = syncing || op_busy;
+            let cloud_locked = checking || !live || launch_pending || syncing || op_busy || running
+                || f.app.state.launching == Some(id) || f.app.state.restoring.is_some();
+            let (_, refresh) = button(
+                bp, ui, f, Id::unique(("bp-manage-cloud-check", id)), pos2(left, y), 0.0,
+                Some(icons::REFRESH), t!("Refresh cloud files"),
+                if cloud_locked { Kind::Muted } else { Kind::Secondary }, None,
+            );
+            if refresh.activated && !cloud_locked {
+                f.app.client.send(Command::CloudSync {
+                    app_id: id,
+                    install_dir: g.install_dir.clone(),
+                    mode: client::cloud::Mode::Check,
+                    keep_local: vec![],
+                    keep_cloud: vec![],
+                    then_launch: None,
+                });
+            }
+            y += 88.0 * s;
+            let cloud_locked = cloud_locked || refresh.activated;
             let sync_label = if syncing {
                 t!("Syncing…")
             } else if running {
@@ -455,7 +480,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 });
             }
             let mut bx = r.right() + 16.0 * s;
-            if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty()) {
+            if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
                 let names: Vec<String> = rep.conflicts.iter().map(|c| c.name.clone()).collect();
                 if crate::offline_ui::can_restore_cloud(rep) {
                     let (r2, use_cloud) = button(

@@ -688,7 +688,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         }
         LIBRARY => {
             let v = f.app.prefs.bigpicture_library.min(2) as usize;
-            vec![
+            let mut out = vec![
                 choice(
                     "lib-opens-on",
                     t!("Library opens on"),
@@ -717,7 +717,27 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     flags.show_whats_new,
                     flag(|x| &mut x.show_whats_new),
                 ),
-            ]
+            ];
+            let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local.games);
+            if !rows.is_empty() {
+                out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
+            }
+            for row in rows {
+                let id = row.app;
+                if let Some(note) = row.note.or_else(|| bp.in_game().then(|| t!("Available in the launcher"))) {
+                    out.push(Row::Info { label: row.label, value: note.into() });
+                } else {
+                    out.push(Row::Button {
+                        key: format!("pending-save-{id}"),
+                        icon: icons::CLOUD_CHECK,
+                        label: format!("{} · {}", t!("Manage"), row.label),
+                        danger: false,
+                        checked: false,
+                        act: act(move |bp, f, _| bp.open(Page::GameManage(id), f.now)),
+                    });
+                }
+            }
+            out
         }
         NOTIFICATIONS => vec![
             toggle(
@@ -1602,9 +1622,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         y += h + 10.0 * s;
         if let Row::Info { label, value } = &row {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            // This whole page is informational. Every row needs a focus
-            // target so a controller can reach the last one at large scales.
-            if section == SYSTEM {
+            // Read-only status rows must be reachable with a controller too.
+            if matches!(section, SYSTEM | LIBRARY) {
                 let id = Id::unique(("bp-status", label.as_str()));
                 let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                 first_row.get_or_insert(bounds);

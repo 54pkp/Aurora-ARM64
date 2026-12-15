@@ -209,6 +209,12 @@ impl Library {
         };
         let report = ctx.state.cloud.get(&app).cloned();
         let syncing = ctx.state.cloud_syncing.contains(&app);
+        let live = crate::offline_ui::cloud_live(ctx.state);
+        let pending = ctx.state.cloud_pending.contains(&app);
+        let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
+        let ready = live && !syncing && !self.is_app_busy(ctx, app)
+            && ctx.state.launching != Some(app) && ctx.state.restoring.is_none()
+            && !self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
         let mut sync_clicked = false;
         let mut changed = false;
         ui.label(w::text_semibold(t!("Cloud saves"), 16.0, t.text));
@@ -239,14 +245,14 @@ impl Library {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(w::text_semibold(t!("Available: {size}", size = ui::bytes(quota)), 12.5, t.accent));
                 ui.label(w::text("/", 12.5, t.text_faint));
-                let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "…".into());
+                let used = report.as_ref().filter(|r| live && !syncing && !pending && r.errors.is_empty() && r.uploaded == 0).map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "…".into());
                 ui.label(w::text(t!("Used: {size}", size = used), 12.5, t.text_dim));
             });
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if let Some(g) = installed {
-                ui.add_enabled_ui(!syncing, |ui| {
+                ui.add_enabled_ui(ready, |ui| {
                     if w::button(ui, t, Some(icons::REFRESH), if syncing { t!("Syncing…") } else { t!("Sync now") }, w::Kind::Secondary, w::Size::Sm).clicked() {
                         sync_clicked = true;
                         ctx.send(Command::CloudSync { app_id: app, install_dir: g.install_dir.clone(), mode: client::cloud::Mode::Sync, keep_local: vec![], keep_cloud: vec![], then_launch: None });
@@ -257,10 +263,10 @@ impl Library {
             if backups.exists() && w::button(ui, t, Some(icons::FOLDER), t!("Backups of replaced saves"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 local::open_folder(&backups);
             }
-            if let Some(r) = &report {
-                let text = if let Some(summary) = crate::offline_ui::cloud_review_summary(r) {
-                    summary
-                } else if r.uploaded + r.downloaded > 0 {
+            if let Some(summary) = notice {
+                ui.label(w::text(summary, 12.5, t.away));
+            } else if let Some(r) = &report {
+                let text = if r.uploaded > 0 || r.downloaded > 0 {
                     t!("Synced {when}: {up} up, {down} down", when = ui::ago(r.finished), up = r.uploaded, down = r.downloaded)
                 } else {
                     t!("{n} files in the cloud · checked {when}", n = r.cloud_files, when = ui::ago(r.finished))
@@ -269,7 +275,7 @@ impl Library {
             }
         });
         if let (Some(r), Some(g)) = (&report, installed) {
-            if !r.conflicts.is_empty() {
+            if ready && !sync_clicked && !changed && !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some() {
                 ui.horizontal(|ui| {
                     let names: Vec<String> = r.conflicts.iter().map(|c| c.name.clone()).collect();
                     if crate::offline_ui::can_restore_cloud(r)
@@ -298,8 +304,7 @@ impl Library {
         use super::cloud_browser::Selection;
         let state = ctx.state;
         let report = state.cloud.get(&app);
-        let live = state.online() && state.phase == client::state::Phase::LoggedIn
-            && state.steam_id != 0 && state.account != "demo";
+        let live = crate::offline_ui::cloud_live(state);
         let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
         let auto = self.cloud_enabled(app) && report.is_none() && !self.cloud_checked.contains(&app);

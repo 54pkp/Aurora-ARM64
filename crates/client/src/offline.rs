@@ -384,6 +384,19 @@ pub(crate) fn cloud_pending_checked(steam_id: SteamId) -> Result<Vec<(AppId, Pat
     Ok(list.into_iter().map(|p| (p.0, p.1)).collect())
 }
 
+// Keep the per-game caution for legacy records, but only list records
+// with a full owner/app proof in settings. Project both from the same read.
+pub(crate) fn pending_for_ui(owner: SteamId) -> Result<(Vec<AppId>, Vec<AppId>), &'static str> {
+    let list = pending_checked(owner).map_err(|_| QUEUE_ERROR)?;
+    Ok(pending_ids(owner, &list))
+}
+
+fn pending_ids(owner: SteamId, list: &[PendingSave]) -> (Vec<AppId>, Vec<AppId>) {
+    let all = list.iter().map(|p| p.0).collect();
+    let owned = list.iter().filter(|p| p.2.as_ref().is_some_and(|v| v.belongs(owner, p.0))).map(|p| p.0).collect();
+    (all, owned)
+}
+
 // Keep reading old [app, path] records. A new record is an atomic
 // [app, path, proof] tuple. There is no separate receipt to get out of
 // step with its queue item, even if the client stops mid-write.
@@ -568,7 +581,10 @@ mod cloud_ownership {
         let data = serde_json::to_vec(&serde_json::json!([[7, "fixture", {
             "version": 1, "owner": owner, "app": 7, "scope": "a".repeat(40), "files": {}
         }]])).unwrap();
-        assert!(decode_pending(owner, &data).is_ok());
+        let mut list = decode_pending(owner, &data).unwrap();
+        list.push(PendingSave(8, "fixture".into(), None));
+        assert_eq!(pending_ids(owner, &list), (vec![7, 8], vec![7]));
+        assert!(pending_ids(foreign, &list).1.is_empty());
         assert!(decode_pending(foreign, &data).is_err());
     }
 }

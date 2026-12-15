@@ -167,6 +167,7 @@ fn account_event(event: &Event) -> bool {
             | AchievementUnlocks { .. }
             | GameAchievementsUnlocked { .. }
             | CloudPending(_)
+            | CloudPendingOwned { .. }
             | CloudSkipped { .. }
             | CloudSyncing { .. }
             | CloudReport { .. }
@@ -295,6 +296,20 @@ mod tests {
             ));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn pending_saves_retire_even_when_the_same_account_signs_in_again() {
+        let (out, rx) = recorder();
+        let generation = LoginEvents::new(&out);
+        let old = generation.events.clone();
+        drop(generation);
+        let current = LoginEvents::new(&out);
+        old(Event::CloudPending(vec![7]));
+        old(Event::CloudPendingOwned { owner: 1, apps: vec![7] });
+        (current.events)(Event::CloudPendingOwned { owner: 1, apps: vec![8] });
+        assert!(matches!(rx.try_recv(), Ok(Event::CloudPendingOwned { apps, .. }) if apps == [8]));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
