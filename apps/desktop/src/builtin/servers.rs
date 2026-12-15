@@ -61,6 +61,13 @@ pub struct Servers {
     sort: SortCol,
     sort_asc: bool,
     selected: Option<String>,
+    selected_app: Option<AppId>,
+    scope: Option<(PathBuf, model::SteamId, u32)>,
+    generation: u64,
+    saw_login: bool,
+    details: Option<String>,
+    players_seen: bool,
+    rules_seen: bool,
     detail_tab: DetailTab,
     connect_banner: Option<(String, Option<String>)>,
     pending_connect_query: Option<String>,
@@ -94,6 +101,13 @@ impl Default for Servers {
             sort: SortCol::Players,
             sort_asc: false,
             selected: None,
+            selected_app: None,
+            scope: None,
+            generation: 0,
+            saw_login: false,
+            details: None,
+            players_seen: false,
+            rules_seen: false,
             detail_tab: DetailTab::Players,
             connect_banner: None,
             pending_connect_query: None,
@@ -127,6 +141,62 @@ impl Servers {
                 .or(ctx.local.accounts.first())
                 .map(|a| model::account_id(a.steam_id))
                 .unwrap_or(0)
+        }
+    }
+
+    // The fallback local account is for an initial local session. It is
+    // never a substitute for the previous user after an explicit sign-out.
+    fn bind_scope(&mut self, root: &std::path::Path, owner: model::SteamId, account: u32) -> bool {
+        self.saw_login |= owner != 0;
+        let active = account != 0 && (owner != 0 || !self.saw_login);
+        let account = if active { account } else { 0 };
+        if let Some((old_root, old_owner, old_account)) = &self.scope {
+            if root == old_root.as_path() && owner == *old_owner && account == *old_account {
+                return active;
+            }
+            // Keep the sequence monotonic. A late master/LAN reply must
+            // never be mistaken for a request from the next login.
+            *self = Self {
+                generation: self.generation.wrapping_add(1),
+                saw_login: self.saw_login,
+                request_seq: self.request_seq,
+                initialized: self.initialized,
+                tab: self.tab,
+                sort: self.sort,
+                sort_asc: self.sort_asc,
+                ..Self::default()
+            };
+        }
+        self.scope = Some((root.to_path_buf(), owner, account));
+        active
+    }
+
+    fn sync_scope(&mut self, ctx: &Ctx) -> bool {
+        let id = ctx.state.steam_id;
+        let valid = ctx.state.account != "demo"
+            && (id == 0 || ctx.state.phase == client::state::Phase::LoggedIn);
+        let account = if valid { Self::account_id(ctx) } else { 0 };
+        self.bind_scope(&ctx.local.steam_root, id, account)
+    }
+
+    fn begin_details(&mut self, addr: &str) {
+        self.details = Some(addr.to_string());
+        self.players_seen = false;
+        self.rules_seen = false;
+    }
+
+    fn selected_row(&self, entry: &GameServerEntry) -> bool {
+        self.selected.as_deref() == Some(entry.addr.as_str())
+            && self.selected_app.is_none_or(|app| app == entry.app_id)
+    }
+
+    fn reconcile_selection(&mut self, rows: &[GameServerEntry]) {
+        let Some(addr) = self.selected.as_deref() else { return };
+        let banner = self.selected_app.is_none()
+            && self.connect_banner.as_ref().is_some_and(|(target, _)| target == addr);
+        if !banner && !rows.iter().any(|entry| self.selected_row(entry)) {
+            self.selected = None;
+            self.selected_app = None;
         }
     }
 
@@ -432,6 +502,7 @@ impl Extension for Servers {
                     None => (target.to_string(), None),
                 };
                 self.selected = Some(addr.clone());
+                self.selected_app = None;
                 self.connect_banner = Some((addr.clone(), password));
                 self.pending_connect_query = Some(addr);
                 self.tab = ServerTab::Favorites;
@@ -444,7 +515,17 @@ impl Extension for Servers {
         }
     }
 
-    fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
+    fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        match event {
+            Event::LoggedOut { .. } | Event::LoginCancelled => self.saw_login = true,
+            Event::LoggedIn { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. }
+            | Event::GameServerList { .. } | Event::LanServerList { .. } | Event::ServerInfo { .. }
+            | Event::ServerPlayers { .. } | Event::ServerRules { .. } => {}
+            _ => return,
+        }
+        if !self.sync_scope(ctx) {
+            return;
+        }
         match event {
             Event::GameServerList { request_id, result } if Some(*request_id) == self.internet_req => {
                 self.internet_loading = false;
@@ -462,7 +543,11 @@ impl Extension for Servers {
                 self.lan_loading = false;
                 self.lan = servers.clone();
             }
-            Event::ServerInfo { addr, result: Ok(info) } => {
+            Event::ServerPlayers { addr, .. } if self.details.as_ref() == Some(addr) => self.players_seen = true,
+            Event::ServerRules { addr, .. } if self.details.as_ref() == Some(addr) => self.rules_seen = true,
+            Event::ServerInfo { addr, result: Ok(info) }
+                if self.queried_saved.contains(addr) || self.details.as_ref() == Some(addr) || self.is_favorite(addr) =>
+            {
                 self.live_info.insert(addr.clone(), info.clone());
             }
             _ => {}
@@ -470,8 +555,19 @@ impl Extension for Servers {
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
+        if !self.sync_scope(ctx) {
+            w::empty(ui, ctx.theme, icons::GLOBE, t!("Game Servers"), t!("Sign in"));
+            return;
+        }
+        ui.push_id(("servers", self.generation), |ui| self.browser(ui, ctx));
+    }
+}
+
+impl Servers {
+    fn browser(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         if let Some(addr) = self.pending_connect_query.take() {
+            self.begin_details(&addr);
             ctx.send(Command::QueryServerDetails { addr });
         }
         if !self.initialized {
@@ -605,6 +701,7 @@ impl Extension for Servers {
                 }
 
                 let rows = self.current_rows(ctx);
+                self.reconcile_selection(&rows);
                 let avail_h = ui.available_height();
                 let inspector_h = if self.selected.is_some() { 200.0 } else { 0.0 };
                 let table_h = (avail_h - inspector_h - 12.0).max(160.0);
@@ -653,11 +750,17 @@ impl Extension for Servers {
                             w::empty(ui, &t, icons::GLOBE, t!("No servers found"), t!("Try refreshing or clearing filters."));
                             return;
                         }
+                        let mut seen = HashMap::<(&str, AppId), usize>::new();
                         for entry in &rows {
-                            let sel = self.selected.as_deref() == Some(entry.addr.as_str());
+                            let sel = self.selected_row(entry);
+                            let identity = (entry.addr.as_str(), entry.app_id);
+                            let ordinal = seen.entry(identity).or_default();
+                            let id = ui.make_persistent_id(("server-row", self.tab as u8, identity, *ordinal));
+                            *ordinal += 1;
                             let total_w = ui.available_width().max(640.0);
                             let name_w = (total_w - 420.0).max(180.0);
-                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                            let resp = ui.interact(rect, id, Sense::click());
                             let hover = resp.hovered();
                             if sel {
                                 ui.painter().rect_filled(rect, t.corner_small(), t.accent.gamma_multiply(0.18));
@@ -680,6 +783,7 @@ impl Extension for Servers {
 
                             if resp.clicked() {
                                 self.selected = Some(entry.addr.clone());
+                                self.selected_app = Some(entry.app_id);
                                 query_details_addr = Some(entry.addr.clone());
                             }
                             if resp.double_clicked() {
@@ -713,7 +817,7 @@ impl Extension for Servers {
                     ui.add_space(8.0);
                     let entry = rows
                         .into_iter()
-                        .find(|r| r.addr == addr)
+                        .find(|r| self.selected_row(r))
                         .unwrap_or_else(|| self.merge_saved(&SavedServer { addr: addr.clone(), ..Default::default() }));
                     let is_fav = self.is_favorite(&addr);
                     egui::Frame::new()
@@ -728,20 +832,22 @@ impl Extension for Servers {
                                     ui.label(w::text_semibold(if entry.name.is_empty() { &addr } else { &entry.name }, 14.5, t.text));
                                     ui.label(w::text(format!("{addr} · {} · {} · {}/{}", entry.description, entry.map, entry.players, entry.max_players), 12.5, t.text_dim));
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if w::button(ui, &t, Some(icons::PLAY), t!("Connect"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                        connect_to_entry = Some((entry.clone(), None));
-                                    }
-                                    let fav_lbl = if is_fav { t!("Unfavorite") } else { t!("Favorite") };
-                                    if w::button(ui, &t, Some(icons::STAR), fav_lbl, w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        fav_toggle_entry = Some(entry.clone());
-                                    }
-                                    if w::button(ui, &t, Some(icons::COPY), t!("Copy IP"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        ui.ctx().copy_text(addr.clone());
-                                    }
-                                    if w::button(ui, &t, Some(icons::REFRESH), t!("Query"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        query_details_addr = Some(addr.clone());
-                                    }
+                                ui.push_id(("server-actions", self.tab as u8, &addr, entry.app_id), |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if w::button(ui, &t, Some(icons::PLAY), t!("Connect"), w::Kind::Primary, w::Size::Sm).clicked() {
+                                            connect_to_entry = Some((entry.clone(), None));
+                                        }
+                                        let fav_lbl = if is_fav { t!("Unfavorite") } else { t!("Favorite") };
+                                        if w::button(ui, &t, Some(icons::STAR), fav_lbl, w::Kind::Secondary, w::Size::Sm).clicked() {
+                                            fav_toggle_entry = Some(entry.clone());
+                                        }
+                                        if w::button(ui, &t, Some(icons::COPY), t!("Copy IP"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                            ui.ctx().copy_text(addr.clone());
+                                        }
+                                        if w::button(ui, &t, Some(icons::REFRESH), t!("Query"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                            query_details_addr = Some(addr.clone());
+                                        }
+                                    });
                                 });
                             });
                             ui.add_space(6.0);
@@ -754,8 +860,8 @@ impl Extension for Servers {
                                 }
                             });
                             ui.add_space(4.0);
-                            egui::ScrollArea::vertical().id_salt("srv-inspector").max_height(105.0).show(ui, |ui| match self.detail_tab {
-                                DetailTab::Players => match ctx.state.server_players.get(&addr) {
+                            egui::ScrollArea::vertical().id_salt(("srv-inspector", &addr, entry.app_id, self.detail_tab as u8)).max_height(105.0).show(ui, |ui| match self.detail_tab {
+                                DetailTab::Players => match ctx.state.server_players.get(&addr).filter(|_| self.players_seen && self.details.as_ref() == Some(&addr)) {
                                     Some(Ok(players)) if players.is_empty() => {
                                         ui.label(w::text(t!("No player details reported."), 12.5, t.text_faint));
                                     }
@@ -776,7 +882,7 @@ impl Extension for Servers {
                                         ui.label(w::text(t!("Select Query to fetch player details."), 12.5, t.text_faint));
                                     }
                                 },
-                                DetailTab::Rules => match ctx.state.server_rules.get(&addr) {
+                                DetailTab::Rules => match ctx.state.server_rules.get(&addr).filter(|_| self.rules_seen && self.details.as_ref() == Some(&addr)) {
                                     Some(Ok(rules)) if rules.is_empty() => {
                                         ui.label(w::text(t!("No rules reported."), 12.5, t.text_faint));
                                     }
@@ -803,7 +909,7 @@ impl Extension for Servers {
         // Add Server modal
         if let Some((mut addr_in, mut app_in)) = self.add_dialog.take() {
             let mut keep_open = true;
-            ui::widgets::modal(ui.ctx(), egui::Id::unique("add-server-modal")).show(ui.ctx(), |ui| {
+            ui::widgets::modal(ui.ctx(), egui::Id::unique(("add-server-modal", self.generation))).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
                 ui.label(w::text_bold(t!("Add Server to Favorites"), 17.0, t.text));
                 ui.add_space(8.0);
@@ -858,6 +964,7 @@ impl Extension for Servers {
             self.refresh_tab(ctx);
         }
         if let Some(addr) = query_details_addr {
+            self.begin_details(&addr);
             ctx.send(Command::QueryServerDetails { addr });
         }
         if let Some(entry) = fav_toggle_entry {
@@ -866,5 +973,50 @@ impl Extension for Servers {
         if let Some((entry, pw)) = connect_to_entry {
             self.connect_server(ctx, &entry, pw.as_deref());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_rebind_forgets_lists_and_pending_navigation_even_for_equal_account_bits() {
+        let mut page = Servers::default();
+        let root = std::path::Path::new("first");
+        assert!(page.bind_scope(root, 0, 7));
+        assert!(page.bind_scope(root, 7, 7));
+        page.local_lists = Some((root.to_path_buf(), 7, ServerBrowserLists::default()));
+        page.request_seq = 23;
+        page.internet_req = Some(23);
+        page.add_dialog = Some(("fixture".into(), "42".into()));
+        page.on_navigate("servers", Some("connect:fixture|example"));
+        page.begin_details("fixture");
+        page.queried_saved.insert("fixture".into());
+        assert!(page.bind_scope(root, 7, 7) && page.connect_banner.is_some());
+        assert!(page.bind_scope(root, (1u64 << 32) + 7, 7));
+        assert!(page.local_lists.is_none() && page.details.is_none() && page.queried_saved.is_empty());
+        assert!(page.selected.is_none() && page.connect_banner.is_none() && page.pending_connect_query.is_none());
+        assert!(page.add_dialog.is_none() && page.internet_req.is_none() && page.request_seq == 23);
+        assert!(!page.bind_scope(root, 0, 7));
+        assert!(page.bind_scope(root, 8, 8));
+        page.search = "old".into();
+        assert!(page.bind_scope(std::path::Path::new("second"), 8, 8));
+        assert!(page.search.is_empty());
+    }
+
+    #[test]
+    fn server_selection_requires_the_same_game_and_visible_row() {
+        let mut page = Servers::default();
+        let entry = |app_id| GameServerEntry { app_id, addr: "fixture".into(), ..Default::default() };
+        page.selected = Some("fixture".into());
+        page.selected_app = Some(42);
+        page.reconcile_selection(&[entry(43), entry(42)]);
+        assert!(!page.selected_row(&entry(43)) && page.selected_row(&entry(42)));
+        page.reconcile_selection(&[entry(43)]);
+        assert!(page.selected.is_none());
+        page.on_navigate("servers", Some("connect:fixture"));
+        page.reconcile_selection(&[]);
+        assert!(page.selected.is_some() && page.connect_banner.is_some());
     }
 }

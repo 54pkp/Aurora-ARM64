@@ -60,6 +60,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     if !allow || !matches!(bp.support_pending, Some((target, first)) if target == scope && first <= frame) {
         bp.support_pending = None;
     }
+    let topic = app.map(|id| crate::builtin::support_game_label(id, state.app_name(id),
+        f.app.local.games.iter().filter(|g| g.app_id == id).map(|g| g.name.as_str())));
     let s = f.s;
     let mut y = top + 18.0 * s;
     let left = f.view.left() + f.pad;
@@ -80,6 +82,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             ),
         );
         let Some(url) = destination(app) else { return 0.0 };
+        line(&mut y, topic.as_deref().unwrap_or_else(|| t!("Privacy and security")));
         line(&mut y, &url);
         bp.preferred = Some(key("cancel"));
         let cancel = compact_row(bp, ui, f, key("cancel"), row(y), icons::CARET_LEFT, t!("Cancel"), "").activated;
@@ -117,15 +120,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     if let Some(id) = app {
         let mut games = f.app.local.games.iter().filter(|g| g.app_id == id);
         let game = games.next().filter(|_| games.next().is_none());
-        let name: String = state
-            .app_name(id)
-            .or_else(|| game.map(|g| g.name.as_str()))
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(96)
-            .collect();
-        line(&mut y, &format!("{name}  ·  #{id}"));
+        if let Some(label) = &topic {
+            line(&mut y, label);
+        }
         let install = game.map(|g| g.state);
         let found = if install.is_some_and(complete_manifest) {
             check_folders(ui, f.app).ready.get().map(|rows| rows.contains_key(&id))

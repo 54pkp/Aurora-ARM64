@@ -118,27 +118,69 @@ fn controller_file(detail: &PublishedFileDetails) -> bool {
         && detail.publishedfileid() != 0
 }
 
+fn preview_text(raw: &str, limit: usize, multiline: bool) -> String {
+    let mut out = String::new();
+    let mut separator = None;
+    for c in raw.chars().take(limit) {
+        if matches!(c, '\u{feff}' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            if multiline && matches!(c, '\r' | '\n') {
+                separator = Some('\n');
+            } else if separator.is_none() {
+                separator = Some(' ');
+            }
+        } else {
+            if let Some(sep) = separator.take() && !out.is_empty() {
+                out.push(sep);
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+// Metadata is a display hint only. Conflicting device families are not
+// evidence that the layout supports either device.
+fn preview_controller(d: &PublishedFileDetails) -> String {
+    let tags = d.kvtags.iter().filter(|t| t.key().trim().eq_ignore_ascii_case("controller_type"))
+        .map(|t| (t.value(), true)).chain(d.tags.iter().map(|t| (t.tag(), false)));
+    let mut family = String::new();
+    for (tag, declared) in tags {
+        let tag = tag.trim().trim_matches('\u{feff}').trim();
+        if tag.len() > 120 || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            continue;
+        }
+        let token = tag.to_ascii_lowercase();
+        if token.is_empty() || (!declared && !token.starts_with("controller_")) || matches!(token.as_str(),
+            "unknown" | "none" | "controller_" | "controller_type" | "controller_support" | "controller_template" | "controller_templates"
+            | "controller_binding" | "controller_bindings" | "controller_layout" | "controller_layouts"
+            | "controller_config" | "controller_configs" | "controller_configuration" | "controller_configurations")
+        {
+            continue;
+        }
+        if !family.is_empty() && family != token {
+            return String::new();
+        }
+        family = token;
+    }
+    family
+}
+
 fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
-    let controller_type = d
-        .kvtags
-        .iter()
-        .find(|tag| tag.key().eq_ignore_ascii_case("controller_type"))
-        .map(|tag| tag.value())
-        .or_else(|| d.tags.iter().map(|tag| tag.tag()).find(|tag| tag.starts_with("controller_")))
-        .unwrap_or_default()
-        .chars()
-        .take(120)
-        .collect();
-    let desc = if !d.file_description().is_empty() {
-        d.file_description()
-    } else {
-        d.short_description()
-    };
+    let controller_type = preview_controller(&d);
+    let title = preview_text(d.title(), 256, false);
+    let description = [d.file_description(), d.short_description()].into_iter().find_map(|raw| {
+        let text = preview_text(raw, 2048, true);
+        let body = text.strip_prefix(title.as_str()).and_then(|s| s.strip_prefix('\n')).unwrap_or(&text);
+        (!body.is_empty() && body != title.as_str()).then(|| body.to_owned())
+    }).unwrap_or_default();
     CommunityLayout {
         id: d.publishedfileid(),
         author: d.creator(),
-        title: d.title().chars().take(256).collect(),
-        description: desc.chars().take(2048).collect(),
+        title,
+        description,
         controller_type,
         votes_up: d.vote_data.as_ref().map_or(0, |v| v.votes_up()),
         votes_down: d.vote_data.as_ref().map_or(0, |v| v.votes_down()),
@@ -369,6 +411,30 @@ mod tests {
             ..Default::default()
         });
         assert!(belongs_to(&detail, 553850, false));
+    }
+
+    #[test]
+    fn community_preview_uses_only_unambiguous_tags_without_changing_ids() {
+        let mut d = PublishedFileDetails {
+            publishedfileid: Some(42), creator: Some(7),
+            title: Some("  Pad \r\n\u{202e} Layout ".into()),
+            file_description: Some("Pad Layout\r\nTrackpad\n\nGyro".into()),
+            short_description: Some("Alternate".into()),
+            ..Default::default()
+        };
+        d.kvtags.push(published_file_details::KvTag { key: Some("controller_type".into()), value: Some(" ".into()) });
+        let tag = |value: &str| published_file_details::Tag { tag: Some(value.into()), ..Default::default() };
+        d.tags.extend([tag("controller_binding"), tag("Controller_Neptune")]);
+        let row = layout_from_detail(d.clone());
+        assert_eq!((row.id, row.author), (42, 7));
+        assert_eq!(row.title, "Pad Layout");
+        assert_eq!(row.description, "Trackpad\nGyro");
+        assert_eq!(row.controller_type, "controller_neptune");
+        d.file_description = Some("Pad Layout".into());
+        d.tags.push(tag("controller_ps5"));
+        let row = layout_from_detail(d);
+        assert_eq!(row.description, "Alternate");
+        assert!(row.controller_type.is_empty());
     }
 
     #[test]

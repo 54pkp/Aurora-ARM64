@@ -16,6 +16,7 @@ mod plugins;
 pub(crate) mod screenshots;
 mod servers;
 mod support;
+pub(crate) use support::support_game_label;
 pub(crate) mod profile;
 mod reviews;
 pub mod settings;
