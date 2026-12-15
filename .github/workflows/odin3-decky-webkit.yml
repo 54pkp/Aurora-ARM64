@@ -3,6 +3,10 @@ name: Odin 3 Decky WebKit
 on:
   workflow_dispatch:
     inputs:
+      build:
+        description: Successful Linux ARM64 push run ID for this revision
+        required: true
+        type: string
       fedora_vm:
         description: Run both checks in a network-free Fedora 44 ARM64 guest
         type: boolean
@@ -13,6 +17,7 @@ on:
         default: true
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -20,8 +25,6 @@ jobs:
     if: ${{ !inputs.fedora_vm }}
     runs-on: ${{ inputs.newer_image && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 18
-    env:
-      CARGO_BUILD_JOBS: "3"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,37 +56,44 @@ jobs:
           check = runpy.run_path("tools/odin3-decky-host-check/check.py")
           check["native_prerequisites"]()
           PY
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Prepare the same four files used by the ARM64 package
+      - name: Verify the ARM64 release and its matching Decky test fixture
         id: stage
-        working-directory: packaging/odin3/decky
+        env:
+          BUILD: ${{ inputs.build }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          node build.mjs
-          sh stage-host "$RUNNER_TEMP/packaged/libexec/decky"
-          python3 -I -B "$GITHUB_WORKSPACE/tools/odin3-decky-keyboard/check.py" --check-package "$RUNNER_TEMP/packaged/libexec/decky"
-      - name: Prepare the locked Rust test dependencies
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
-          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch --locked \
-            --manifest-path tools/odin3-decky-host-check/Cargo.toml --target aarch64-unknown-linux-gnu
-      - name: Exercise the production host in a private WebKit view
+          set -euo pipefail
+          tool=tools/odin3-decky-vm
+          python3 -I -B "$tool/test_release.py"
+          python3 -I -B "$tool/test_reuse.py"
+          python3 -I -B "$tool/release.py"
+          python3 -I -B tools/odin3-decky-keyboard/check.py --check-package "$RUNNER_TEMP/decky-reuse/packaged/libexec/decky"
+          (cd "$RUNNER_TEMP/decky-reuse/check/stage" && sha256sum -c SHA256SUMS)
+      - name: Exercise the checked ARM64 fixture in a private WebKit view
         run: |
           set -euo pipefail
           umask 077
-          host="$RUNNER_TEMP/packaged/libexec/decky"
-          python3 -I -B tools/odin3-decky-host-check/check.py --run --host "$host" \
-            --out "$RUNNER_TEMP/odin3-decky-check" | tee "$RUNNER_TEMP/host.json"
+          python3 -I -B - "$RUNNER_TEMP/decky-reuse" <<'PY' | tee "$RUNNER_TEMP/host.json"
+          import hashlib, json, pathlib, runpy, subprocess, sys
+          tool = runpy.run_path("tools/odin3-decky-host-check/check.py")
+          root = pathlib.Path(sys.argv[1])
+          stage = root / "check/stage"
+          proc = subprocess.run(
+              [str(stage / tool["BIN"])], cwd=stage, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+              stdin=subprocess.DEVNULL, capture_output=True, timeout=110)
+          if proc.returncode:
+              print(json.dumps(tool["failed_case"](proc)))
+              raise SystemExit(1)
+          cases = tool["verify_result"](json.loads(proc.stdout))
+          digest = hashlib.sha256((root / "packaged/libexec/decky/host.js").read_bytes()).hexdigest()
+          print(json.dumps(dict(webkit="passed", host_js_sha256=digest, cases=cases)))
+          PY
       - name: Exercise the keyboard even if a Loader test failed
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: |
           set -euo pipefail
           umask 077
-          host="$RUNNER_TEMP/packaged/libexec/decky"
+          host="$RUNNER_TEMP/decky-reuse/packaged/libexec/decky"
           digest=$(sha256sum "$host/host.js" | cut -d ' ' -f 1)
           python3 -I -B tools/odin3-decky-keyboard/check.py --host "$host" \
             --host-js-sha256 "$digest" | tee "$RUNNER_TEMP/keyboard.json"
@@ -92,10 +102,10 @@ jobs:
         run: |
           umask 077
           python3 -I -B tools/odin3-decky-keyboard/diagnose.py --self-test
-          python3 -I -B tools/odin3-decky-keyboard/diagnose.py "$RUNNER_TEMP/packaged/libexec/decky"
+          python3 -I -B tools/odin3-decky-keyboard/diagnose.py "$RUNNER_TEMP/decky-reuse/packaged/libexec/decky"
       - name: Confirm both checks used the staged frontend
         run: |
-          digest=$(sha256sum "$RUNNER_TEMP/packaged/libexec/decky/host.js" | cut -d ' ' -f 1)
+          digest=$(sha256sum "$RUNNER_TEMP/decky-reuse/packaged/libexec/decky/host.js" | cut -d ' ' -f 1)
           python3 -I -B - "$RUNNER_TEMP" "$digest" <<'PY'
           import json, pathlib, sys
           for name in ("host", "keyboard"):
@@ -110,8 +120,6 @@ jobs:
     if: ${{ inputs.fedora_vm }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: "3"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -120,7 +128,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Check the offline guest and build the release frontend
+      - name: Check the offline guest and input probes
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
@@ -134,11 +142,19 @@ jobs:
           node --check "$tool/gallery/handoff.mjs"
           python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
           python3 -I -B tools/odin3-decky-keyboard/diagnose.py --self-test
-          cd packaging/odin3/decky
-          npm ci --ignore-scripts --no-audit --no-fund
-          node build.mjs
-          sh stage-host "$RUNNER_TEMP/packaged/libexec/decky"
-          python3 -I -B "$GITHUB_WORKSPACE/tools/odin3-decky-keyboard/check.py" --check-package "$RUNNER_TEMP/packaged/libexec/decky"
+      - name: Verify the ARM64 release and its matching Decky test fixture
+        id: stage
+        env:
+          BUILD: ${{ inputs.build }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tool=tools/odin3-decky-vm
+          python3 -I -B "$tool/test_release.py"
+          python3 -I -B "$tool/test_reuse.py"
+          python3 -I -B "$tool/release.py"
+          python3 -I -B tools/odin3-decky-keyboard/check.py --check-package "$RUNNER_TEMP/decky-reuse/packaged/libexec/decky"
+          (cd "$RUNNER_TEMP/decky-reuse/check/stage" && sha256sum -c SHA256SUMS)
       - name: Prepare a Fedora 44 kernel and in-memory root without host mounts
         run: |
           set -euo pipefail
@@ -158,16 +174,6 @@ jobs:
           file "$work/kernel"
           python3 -I -B tools/odin3-decky-vm/image.py "$work"
           test -s "$work/root.cpio"
-      - name: Compile the native host fixture outside the guest
-        run: |
-          set -euo pipefail
-          tool=tools/odin3-decky-host-check
-          rustup toolchain install stable --profile minimal
-          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
-          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch \
-            --locked --manifest-path "$tool/Cargo.toml" --target aarch64-unknown-linux-gnu
-          python3 -I -B "$tool/check.py" --host "$RUNNER_TEMP/packaged/libexec/decky" \
-            --out "$RUNNER_TEMP/check"
       - name: Require blank view, keyboard, gallery, five host cases and input handoff in the offline VM
         run: |
           set -euo pipefail
@@ -180,7 +186,7 @@ jobs:
           cp tools/odin3-decky-host-check/check.py "$root/host/"
           cp tools/odin3-decky-keyboard/{check.py,diagnose.py,probe.mjs} "$root/keyboard/"
           cp "$tool"/gallery/{check.py,panel.mjs,handoff.mjs,pixels.py} "$root/gallery/"
-          cp -R "$RUNNER_TEMP/packaged" "$RUNNER_TEMP/check/stage" "$root/"
+          cp -R "$RUNNER_TEMP/decky-reuse/packaged" "$RUNNER_TEMP/decky-reuse/check/stage" "$root/"
           sha256sum "$root/packaged/libexec/decky/host.js" | cut -d ' ' -f 1 > "$root/digest"
           (cd "$root/stage" && sha256sum -c SHA256SUMS)
           (cd "$work/payload" && find init opt -print0 | cpio --quiet --null -o --owner=0:0 -H newc) >> "$work/root.cpio"
