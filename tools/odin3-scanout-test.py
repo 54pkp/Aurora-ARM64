@@ -329,6 +329,36 @@ def utilization(before, after):
     }
 
 
+def power_fixture():
+    """Only metadata in the isolated home. The client demo cannot call a real service."""
+    sandbox_check()
+    plugin = Path("/tmp/home/homebrew/plugins/armada-control")
+    plugin.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for name, data in [
+        (
+            "plugin.json",
+            {"name": "Armada Control", "api_version": 1, "flags": ["root"]},
+        ),
+        ("package.json", {"version": "0.1.0"}),
+    ]:
+        with (plugin / name).open("x") as f:
+            json.dump(data, f)
+
+    def state():
+        return {
+            p: (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in plugin.rglob("*")
+            if p.is_file()
+        }
+
+    before = state()
+
+    def check():
+        require(state() == before, "power preview changed metadata")
+
+    return check
+
+
 def lsfg_fixture():
     """Synthetic per-game and global profiles, never a real Decky install."""
     sandbox_check()
@@ -752,6 +782,23 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         (b"back", "closed"),
                     ]
                 ]
+            if args.power:
+                check = power_fixture()
+                routes = [
+                    [
+                        (b"quick", "system"),
+                        (b"prev", "decky"),
+                        (b"armada", "armada"),
+                        (b"power", "power"),
+                        (b"high", "power-review"),
+                        (b"back", "power"),
+                        (b"eco", "power-review"),
+                        (b"back", "power"),
+                        (b"back", "armada"),
+                        (b"back", "decky"),
+                        (b"back", "closed"),
+                    ]
+                ]
             if args.lsfg:
                 check = lsfg_fixture()
                 routes = [
@@ -964,6 +1011,7 @@ def client(args):
                     os.environ,
                     AURORA_MENU_PROBE="1",
                     AURORA_WAYLAND_SESSION="probe",
+                    AURORA_POWER_FIXTURE=str(int(args.power)),
                     AURORA_LSFG_FIXTURE=str(int(args.lsfg)),
                     AURORA_COLOR_FIXTURE=str(int(args.color)),
                     AURORA_LANGUAGE_FIXTURE=str(int(args.language)),
@@ -1280,6 +1328,7 @@ def switches(args):
         + (["--instant"] if args.instant else [])
         + (["--pages"] if args.pages else [])
         + (["--screens"] if args.screens else [])
+        + (["--power"] if args.power else [])
         + (["--lsfg"] if args.lsfg else [])
         + (["--color"] if args.color else [])
         + (["--language"] if args.language else [])
@@ -1951,6 +2000,11 @@ def main():
         help="record isolated demo page images in a fresh test directory",
     )
     p.add_argument(
+        "--power",
+        action="store_true",
+        help="review synthetic Armada power profiles without a system bus",
+    )
+    p.add_argument(
         "--lsfg",
         action="store_true",
         help="verify the native plugin panel with virtual data",
@@ -2011,6 +2065,21 @@ def main():
         not args.late_field or (args.text and args.text != "absent" and not args.panel),
         "late field registration needs a virtual text exercise",
     )
+    if args.power:
+        require(
+            not (
+                args.panel
+                or args.language
+                or args.lsfg
+                or args.color
+                or args.flips
+                or args.text
+                or args.pinyin
+                or args.before_menu
+            ),
+            "power exercise is virtual only",
+        )
+        args.pages = True
     if args.before_menu:
         require(
             args.compositor in ("sway", "sway-vk")

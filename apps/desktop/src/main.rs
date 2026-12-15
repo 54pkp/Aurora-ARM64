@@ -19,6 +19,8 @@ mod offline_ui;
 mod odin_controller;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_layer;
+#[cfg(target_os = "linux")]
+mod odin_power;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_session;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -41,6 +43,14 @@ fn main() -> eframe::Result {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--odin-menu-guard")) {
         if let Err(e) = bigpicture::odin::guard() {
             eprintln!("aurora-menu-input: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--odin-power-status")]) {
+        if !odin_power::report() {
+            eprintln!("Armada power status unavailable");
             std::process::exit(1);
         }
         return Ok(());

@@ -178,8 +178,8 @@ impl QuickAccess {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn open_demo_lsfg(&mut self) -> bool {
-        self.section == Section::Decky && self.closing.is_none() && self.decky.open_demo_lsfg(&mut self.sections[self.section.index()])
+    pub(super) fn open_demo_plugin(&mut self, name: &str) -> bool {
+        self.section == Section::Decky && self.closing.is_none() && self.decky.open_demo_plugin(&mut self.sections[self.section.index()], name)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -188,6 +188,9 @@ impl QuickAccess {
             return false;
         }
         let (item, dir) = match (self.decky.sample_label(),action) {
+            (Some("armada"),"power") => ("armada-power",None),
+            (Some("power"),"high") => ("armada-performance",None),
+            (Some("power"),"eco") => ("armada-eco",None),
             (Some("stale"),"edit") => ("sgsr-edit",None),
             (Some("edit"),"adjust") => ("scale_mode",Some(Dir::Right)),
             (Some("modified"),"review") => ("lsfg-review",None),

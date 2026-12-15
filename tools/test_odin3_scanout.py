@@ -141,6 +141,7 @@ class Trial(unittest.TestCase):
             "--stress",
             "--pages",
             "--lsfg",
+            "--power",
             "--screens",
             "--control",
             "--color",
