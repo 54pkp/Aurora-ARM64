@@ -124,7 +124,7 @@ mod codec {
                 let count = meta["bytes"].as_u64().filter(|n| (1..=MAX_PNG as u64).contains(n));
                 Ok(Header::Frame(count.ok_or(Error::Protocol)? as usize))
             }
-            Some("call" | "cancel" | "service" | "back" | "close" | "keyboard" | "mounted" | "error" | "warning") => {
+            Some("call" | "cancel" | "service" | "back" | "close" | "keyboard" | "mounted" | "error" | "warning" | "bridge_open" | "bridge_send" | "bridge_close") => {
                 Ok(Header::Message(meta))
             }
             _ => Err(Error::Protocol),
@@ -313,7 +313,7 @@ mod linux {
             };
             match cmd["action"].as_str() {
                 Some("dispose") => return Ok(()),
-                Some("reply" | "emit" | "visible" | "key" | "pointer" | "input" | "update") => {
+                Some("reply" | "emit" | "visible" | "key" | "pointer" | "input" | "update" | "bridge") => {
                     send(writer, codec::line(&cmd)?).await?
                 }
                 _ => return Err(Error::Command),

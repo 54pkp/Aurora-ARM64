@@ -214,6 +214,20 @@ fn redirected_children_and_same_device_bind_mounts_are_not_originals() {
 }
 
 #[test]
+fn reopened_common_requires_the_same_mount_device_and_inode() {
+    let expected = Some((30, 179, 256));
+    assert_eq!(mount::check_reopened_directory(expected, expected), Ok(()));
+    // Same mount and inode 256, different st_dev: a swapped Btrfs subvolume.
+    assert_eq!(mount::check_reopened_directory(expected, Some((30, 180, 256))), Err(LibraryChanged));
+    // A different mount ID is never the same directory.
+    assert_eq!(mount::check_reopened_directory(expected, Some((31, 179, 256))), Err(LibraryChanged));
+    assert_eq!(mount::check_reopened_directory(expected, Some((30, 179, 257))), Err(LibraryChanged));
+    assert_eq!(mount::check_reopened_directory(expected, None), Err(LibraryChanged));
+    assert_eq!(mount::check_reopened_directory(None, None), Ok(()));
+    assert_eq!(mount::check_reopened_directory(None, expected), Err(LibraryChanged));
+}
+
+#[test]
 fn btrfs_subvolumes_are_accepted_only_on_one_btrfs_mount() {
     let btrfs = b"30 1 0:28 / / rw - btrfs /dev/nvme0n1p2 rw,subvolid=5\n";
     let entry = mount::mount_entry(btrfs, 30, mount::Access::Write).unwrap();

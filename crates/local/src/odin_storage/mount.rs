@@ -207,6 +207,16 @@ pub(super) fn check_directory(
     Ok(())
 }
 
+/// Re-opening the same directory must produce the same mount, device and
+/// inode. Btrfs subvolumes on one mount can share inode 256 while reporting a
+/// different `st_dev`, so comparing inode alone would miss a swapped subvolume.
+pub(super) fn check_reopened_directory(
+    before: Option<(u64, u64, u64)>,
+    after: Option<(u64, u64, u64)>,
+) -> Result<(), StorageError> {
+    if before == after { Ok(()) } else { Err(StorageError::LibraryChanged) }
+}
+
 /// A child must stay on the parent's mount. Btrfs subvolumes are the one
 /// case where one mount can report different `st_dev` values; a bind mount or
 /// another filesystem has its own mount ID and stays rejected.

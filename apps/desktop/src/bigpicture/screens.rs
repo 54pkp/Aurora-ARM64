@@ -17,6 +17,9 @@ use super::focus::{Hit, Place, since};
 use super::paint::{self, Kind};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::app::SteamApp;
+use crate::builtin::{is_soundtrack_app, music_copy};
+#[cfg(test)]
+use crate::builtin::is_soundtrack_entry;
 use crate::builtin::library::{Library, MainAction};
 use crate::builtin::store::Store;
 use client::Command;
@@ -424,6 +427,10 @@ fn home_manage(
     }
     // Recent history can contain store-only entries. Keep A on those cards.
     let owned = state.apps.as_ref().and_then(|apps| apps.get(&id));
+    // Soundtracks are never a Manage target (they are read-only audio content).
+    if owned.is_some_and(|game| local::is_music_kind(&game.kind)) {
+        return;
+    }
     if !owned.map_or_else(|| installed.is_some_and(|rows| rows.contains_key(&id)), |game| !game.is_dlc()) {
         return;
     }
@@ -431,6 +438,25 @@ fn home_manage(
     if pressed && previous == bp.home_manage {
         bp.open(Page::GameManage(id), now);
     }
+}
+
+/// Pick the home hero row, skipping soundtracks entirely (including offline
+/// local-only audio) so they neither become a hero nor a Manage target.
+fn home_row(
+    rows: &InstalledRows,
+    recent: &[(AppId, String, u64)],
+    hidden: &std::collections::BTreeSet<AppId>,
+    state: &client::State,
+    local: &local::LocalState,
+) -> Option<(AppId, usize)> {
+    if let Some(entry) = recent.iter().find(|entry| {
+        rows.contains_key(&entry.0) && !is_soundtrack_app(state, local, entry.0)
+    }) {
+        return rows.get(&entry.0).map(|row| (entry.0, *row));
+    }
+    rows.iter()
+        .find(|entry| !hidden.contains(entry.0) && !is_soundtrack_app(state, local, *entry.0))
+        .map(|(id, row)| (*id, *row))
 }
 
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
@@ -445,6 +471,9 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let playing = f.app.state.playing;
     let hero = playing
         .and_then(|pid| {
+            if is_soundtrack_app(&f.app.state, &f.app.local, pid) {
+                return None;
+            }
             let inst = f.app.local.games.iter().find(|g| g.app_id == pid);
             let name = f
                 .app
@@ -457,10 +486,8 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         })
         .or_else(|| {
             let rows = installed?;
-            let last = recent.iter().find(|(id, _, _)| rows.contains_key(id));
-            let row = last.and_then(|(id, _, _)| rows.get(id))
-                .or_else(|| rows.iter().find(|(id, _)| !hidden.contains(id)).map(|(_, row)| row))?;
-            let g = folder_rows(f.app).get(*row)?;
+            let (_id, row) = home_row(rows, &recent, &hidden, &f.app.state, &f.app.local)?;
+            let g = folder_rows(f.app).get(row)?;
             Some((g.app_id, g.name.clone(), Some(g), false))
         });
     let first = hero.as_ref().map(|h| h.0);
@@ -613,6 +640,19 @@ mod home_manage_tests {
             assert_eq!(bp.focus.current, Some(key));
             assert!(!bp.direct_home_manage(42));
         }
+    }
+
+    #[test]
+    fn home_manage_refuses_a_soundtrack_hero() {
+        let mut state = state(7);
+        state.apps = Some([(42, model::OwnedApp { app_id: 42, kind: "music".into(), ..Default::default() })]
+            .into_iter().collect());
+        let installed = InstalledRows::from([(42, 0)]);
+        let key = Id::unique(("bp-home-main", 42_u32));
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(key);
+        home_manage(&mut bp, &state, Some((key, 42)), Some(&installed), true, 1.0);
+        assert_ne!(bp.page(), Page::GameManage(42));
     }
 
     #[test]
@@ -783,12 +823,6 @@ struct FolderCheck {
 
 fn complete_manifest(state: model::InstallState) -> bool {
     matches!(state, model::InstallState::Installed | model::InstallState::UpdateRequired)
-}
-
-/// Soundtracks are "music" apps whose content lives under `steamapps/music`.
-/// They are content, not installed games.
-fn is_soundtrack_entry(owned: Option<&model::OwnedApp>, local: Option<&model::InstalledGame>) -> bool {
-    owned.is_some_and(|o| o.kind.eq_ignore_ascii_case("music")) || local.is_some_and(local::is_soundtrack)
 }
 
 /// Only a reachable folder counts toward the installed game count.
@@ -1024,7 +1058,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             // Soundtracks are music apps: keep them out of the installed game
             // count and Installed view, but show their real folder state when
             // the Soundtracks type is selected.
-            let soundtrack = is_soundtrack_entry(e.owned, local);
+            let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, e.app_id);
             let game_installed = installed_game(valid.is_some(), soundtrack);
             let played = crate::offline_ui::indexed_play_history(
                 &f.app.state, e.app_id, local.filter(|_| owns_history), account.copied(),
@@ -1577,14 +1611,15 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             // soundtrack is listed through All or the Soundtracks type, use
             // the folder check again so downloaded audio is still marked as
             // installed instead of looking like a re-download.
-            let soundtrack = is_soundtrack_entry(f.app.state.apps.as_ref().and_then(|a| a.get(&id)), local);
+            let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
             let installed = game_installed
-                || (soundtrack
-                    && local.is_some_and(local::is_soundtrack)
-                    && folders.ready.get().is_some_and(|rows| rows.contains_key(&id)));
+                || (soundtrack && music_copy(&f.app.state, &f.app.local, id).is_some());
             let caption = match local.map(|g| g.state) {
                 Some(model::InstallState::Downloading) => t!("Downloading").to_string(),
                 Some(model::InstallState::Unknown) => t!("Unknown install state").to_string(),
+                Some(_) if soundtrack => {
+                    if installed { t!("Installed").to_string() } else { t!("Not downloaded").to_string() }
+                }
                 Some(_) if !installed && folders.ready.get().is_none() => t!("Checking install folders…").to_string(),
                 Some(_) if !installed => t!("Install folder unavailable").to_string(),
                 Some(model::InstallState::UpdateRequired) => t!("Update required").to_string(),
@@ -1660,6 +1695,48 @@ mod library_tests {
         assert!(installed_game(true, false));
         assert!(!installed_game(true, true));
         assert!(!installed_game(false, false));
+    }
+
+    #[test]
+    fn home_hero_skips_soundtracks_including_recent_and_offline() {
+        let mut state = client::State::default();
+        state.apps = Some([
+            (10, model::OwnedApp { app_id: 10, kind: "music".into(), ..Default::default() }),
+            (11, model::OwnedApp { app_id: 11, kind: "game".into(), ..Default::default() }),
+        ].into_iter().collect());
+        let music = model::InstalledGame {
+            app_id: 10, name: "Track".into(),
+            install_dir: "/fixture/steamapps/common/Same".into(), library: "/fixture".into(),
+            size_on_disk: 1024, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let game = model::InstalledGame {
+            app_id: 11, name: "Game".into(),
+            install_dir: "/fixture/steamapps/common/Game".into(), library: "/fixture".into(),
+            size_on_disk: 4096, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let local = local::LocalState { games: vec![music.clone(), game.clone()], ..Default::default() };
+        let rows = InstalledRows::from([(10, 0), (11, 1)]);
+        let hidden = std::collections::BTreeSet::new();
+        // Music is both first in the grid and the most recent entry: still skipped.
+        let recent = vec![(10, "Track".into(), 10)];
+        assert_eq!(home_row(&rows, &recent, &hidden, &state, &local), Some((11, 1)));
+
+        // All installed rows are audio: no hero, no Manage target.
+        let music_rows = InstalledRows::from([(10, 0)]);
+        assert_eq!(home_row(&music_rows, &recent, &hidden, &state, &local), None);
+
+        // Offline, no PICS, local music path still skipped.
+        let offline = client::State::default();
+        let mut offline_local = local::LocalState { games: vec![music], ..Default::default() };
+        offline_local.games[0].install_dir = "/fixture/steamapps/music/Track".into();
+        assert_eq!(home_row(&music_rows, &recent, &hidden, &offline, &offline_local), None);
+
+        // A normal game remains selectable.
+        let game_rows = InstalledRows::from([(11, 0)]);
+        let game_recent = vec![(11, "Game".into(), 10)];
+        assert_eq!(home_row(&game_rows, &game_recent, &hidden, &state, &local), Some((11, 0)));
     }
 
     #[test]
@@ -1740,6 +1817,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     bp.bg_want = Some(id);
     let installed = bp.installation(f.app, id).cloned();
     let name = f.app.state.app_name(id).map(String::from).or_else(|| installed.as_ref().map(|g| g.name.clone())).unwrap_or_default();
+    let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
 
     let (k, dy) = appear(ui, bp, 0);
     let logo = Rect::from_min_size(pos2(f.view.left() + f.pad, top + 70.0 * s + dy * s), vec2(620.0 * s, 230.0 * s));
@@ -1758,7 +1836,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
         bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
     }
-    if f.y {
+    if f.y && !soundtrack {
         bp.open(Page::GameManage(id), f.now);
     }
     let target = game_button(bp.in_game(), f.app.state.playing, id, action);
@@ -1841,8 +1919,16 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     {
         f.app.client.send(if verifying { Command::CancelVerify { app_id: id } } else { Command::CancelDownload { app_id: id } });
     }
-    if place_btn(bp, ui, f, Id::unique(("bp-game-manage", id)), icons::SLIDERS, t!("Manage"), Kind::Secondary, &mut x, &mut y) {
+    if !soundtrack
+        && place_btn(bp, ui, f, Id::unique(("bp-game-manage", id)), icons::SLIDERS, t!("Manage"), Kind::Secondary, &mut x, &mut y)
+    {
         bp.open(Page::GameManage(id), f.now);
+    }
+    if soundtrack
+        && let Some(copy) = music_copy(&f.app.state, &f.app.local, id)
+        && place_btn(bp, ui, f, Id::unique(("bp-game-browse", id)), icons::FOLDER, t!("Browse files"), Kind::Secondary, &mut x, &mut y)
+    {
+        local::open_folder(&copy.install_dir);
     }
     if place_btn(
         bp,
@@ -2788,6 +2874,14 @@ fn video_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usi
 /// desktop shortcut, like Steam's install dialog.
 fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
+    if is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        // Audio never enters the common game-install pipeline.
+        *bp.stack.last_mut().expect("install page is stacked") = Page::StoreApp(id);
+        f.actions.push(extensions::Action::Toast(
+            t!("Soundtracks are downloaded in Steam. Aurora only browses their files.").into(),
+        ));
+        return 0.0;
+    }
     if f.app.local.games.iter().any(|game| game.app_id == id) {
         *bp.stack.last_mut().expect("install page is stacked") = Page::Game(id);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3208,10 +3302,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     // Soundtracks are content, not games to update through the game pipeline.
     let updates: Vec<_> = updates
         .into_iter()
-        .filter(|(id, ..)| {
-            let local = f.app.local.games.iter().find(|g| g.app_id == *id);
-            !is_soundtrack_entry(f.app.state.apps.as_ref().and_then(|a| a.get(id)), local)
-        })
+        .filter(|(id, ..)| !is_soundtrack_app(&f.app.state, &f.app.local, *id))
         .collect();
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

@@ -3,7 +3,7 @@
 use super::{
     CALL, CANCEL, CLOSED, H, NAME, NORMAL, Result, SERVICE, VERSION, W,
     inventory::{Plugin, Status},
-    loader, pixels, renderer, services,
+    loader, local_bridge::BridgeStatus, pixels, renderer, services,
 };
 use egui::ColorImage;
 use serde_json::{Value, json};
@@ -196,7 +196,7 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     // this binary, so the complete production authorization path executes.
     // Drop the last event sender as soon as the server exits. Otherwise
     // a failed startup leaves review() waiting until the watchdog fires.
-    let server = async move { runtime::run(plugin, info, None, false, [W, H], rx, &client, None).await };
+    let server = async move { runtime::run(plugin, info, None, false, false, [W, H], rx, &client, None).await };
     let controller = drive(case, tx, events, frames, stale, png);
     let began = Instant::now();
     let (result, control) = tokio::join!(server, controller);

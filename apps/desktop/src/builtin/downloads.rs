@@ -705,7 +705,9 @@ impl Downloads {
     }
 
     fn speed_card(&self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
-        let installed = local::summarize_installed(ctx.local.games.iter());
+        let installed = local::summarize_installed_with(ctx.local.games.iter(), |game| {
+            super::is_soundtrack_app(&ctx.state, &ctx.local, game.app_id)
+        });
         let total = installed.bytes();
         let installed_label = if installed.soundtracks == 0 {
             t!("{n} games · {size}", n = installed.games, size = ui::bytes(total))

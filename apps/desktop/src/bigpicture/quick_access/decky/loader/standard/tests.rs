@@ -42,6 +42,19 @@ fn reject_unverified_metadata_before_connecting() {
     plugin.api_version = Some(1);
     plugin.loaded_version = Some("different".into());
     assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+
+    // Bidi/zero-width labels can never become a trusted plugin identity.
+    plugin.name = "Bad\u{202e}Name".into();
+    plugin.version = Some(VERSION.into());
+    plugin.loaded_version = Some(VERSION.into());
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Invalid)));
+    plugin.name = "Bad\u{200b}Name".into();
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Invalid)));
+
+    plugin.name = NAME.into();
+    plugin.version = Some("1.0\u{202e}".into());
+    plugin.loaded_version = None;
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
 }
 
 #[test]

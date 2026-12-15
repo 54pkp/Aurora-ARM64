@@ -53,6 +53,35 @@ pub fn install_kind(game: &InstalledGame) -> &'static str {
     if is_soundtrack(game) { MUSIC_KIND } else { "game" }
 }
 
+/// True when a PICS app kind names a Steam soundtrack.
+pub fn is_music_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case(MUSIC_KIND)
+}
+
+/// App-level soundtrack classification. A PICS `kind == music` wins even when
+/// the manifest row fell back to `common`; conversely, any known copy under
+/// `steamapps/music` is a fallback for offline scans without PICS metadata.
+pub fn app_is_soundtrack(owned_kind: Option<&str>, any_music_copy: bool) -> bool {
+    owned_kind.is_some_and(is_music_kind) || any_music_copy
+}
+
+/// Actual audio directory for an app. A manifest whose `installdir` collided
+/// with a game (or whose `music` folder was missing at scan time) falls back to
+/// `common`; for an owned music app, resolve the sibling
+/// `steamapps/music/<folder>` only when it really exists. A common-only
+/// directory is never treated as downloaded audio.
+pub fn music_content_dir(game: &InstalledGame, owned_music: bool) -> Option<PathBuf> {
+    if is_soundtrack(game) {
+        return game.install_dir.is_dir().then(|| game.install_dir.clone());
+    }
+    if !owned_music {
+        return None;
+    }
+    let folder = game.install_dir.file_name()?;
+    let candidate = game.library.join("steamapps").join(MUSIC_KIND).join(folder);
+    candidate.is_dir().then_some(candidate)
+}
+
 /// What the local scan found, keeping installed games and soundtracks apart.
 /// Sizes come from each row's real content directory (`common` or `music`).
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -73,7 +102,10 @@ impl ContentSummary {
     }
 }
 
-pub fn summarize_installed<'a>(games: impl IntoIterator<Item = &'a InstalledGame>) -> ContentSummary {
+pub fn summarize_installed_with<'a>(
+    games: impl IntoIterator<Item = &'a InstalledGame>,
+    is_soundtrack: impl Fn(&InstalledGame) -> bool,
+) -> ContentSummary {
     let mut summary = ContentSummary::default();
     for game in games {
         if is_soundtrack(game) {
@@ -85,6 +117,10 @@ pub fn summarize_installed<'a>(games: impl IntoIterator<Item = &'a InstalledGame
         }
     }
     summary
+}
+
+pub fn summarize_installed<'a>(games: impl IntoIterator<Item = &'a InstalledGame>) -> ContentSummary {
+    summarize_installed_with(games, is_soundtrack)
 }
 
 /// Snapshot of everything we know about the local install.
@@ -1026,5 +1062,74 @@ mod tests {
             Some(PathBuf::from("/mnt/sdb1/SteamLibrary"))
         );
         assert_eq!(library_of_install_dir(Path::new("/tmp/some/other/dir")), None);
+    }
+
+    fn music_test_row(lib: &Path, folder: &str) -> InstalledGame {
+        InstalledGame {
+            app_id: 7000,
+            name: "Soundtrack".into(),
+            install_dir: lib.join("steamapps").join("common").join(folder),
+            library: lib.to_path_buf(),
+            size_on_disk: 2048,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn app_classification_combines_pics_kind_and_music_copies() {
+        // PICS music wins even when the manifest row fell back to common.
+        assert!(app_is_soundtrack(Some("music"), false));
+        assert!(app_is_soundtrack(Some("MUSIC"), false));
+        // Offline / missing PICS: any real music copy is the fallback.
+        assert!(app_is_soundtrack(None, true));
+        assert!(!app_is_soundtrack(None, false));
+        // A normal game is still a game.
+        assert!(!app_is_soundtrack(Some("game"), false));
+    }
+
+    #[test]
+    fn summarize_installed_uses_the_supplied_app_classification() {
+        let lib = Path::new("/fixture");
+        let row = music_test_row(lib, "Same Name");
+        // The row's path is common (collision), but the app is PICS music.
+        let soundtrack = summarize_installed_with([&row], |_| app_is_soundtrack(Some("music"), false));
+        assert_eq!(soundtrack.games, 0);
+        assert_eq!(soundtrack.soundtracks, 1);
+        assert_eq!(soundtrack.soundtrack_bytes, 2048);
+        assert_eq!(soundtrack.bytes(), 2048);
+        let game = summarize_installed_with([&row], |_| false);
+        assert_eq!(game.games, 1);
+        assert_eq!(game.soundtracks, 0);
+        assert_eq!(game.game_bytes, 2048);
+    }
+
+    #[test]
+    fn music_content_dir_resolves_only_a_real_music_folder() {
+        let base = std::env::temp_dir().join(format!("sir-local-music-content-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let common = base.join("steamapps/common/Same Name");
+        let music = base.join("steamapps/music/Same Name");
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(&music).unwrap();
+        let row = music_test_row(&base, "Same Name");
+
+        // Same-named game directory in common: only the music app resolves the audio folder.
+        assert_eq!(music_content_dir(&row, true), Some(music.clone()));
+        assert_eq!(music_content_dir(&row, false), None);
+
+        // A music-path row is already the real audio directory.
+        let mut audio = row.clone();
+        audio.install_dir = music.clone();
+        assert_eq!(music_content_dir(&audio, false), Some(music.clone()));
+
+        // Missing music content is never "downloaded", even for an owned music app.
+        fs::remove_dir_all(&music).unwrap();
+        assert_eq!(music_content_dir(&row, true), None);
+        assert_eq!(music_content_dir(&audio, false), None);
+        let _ = fs::remove_dir_all(&base);
     }
 }

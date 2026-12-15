@@ -176,6 +176,9 @@ impl super::Library {
         };
         for g in &ctx.local.games {
             let id = g.app_id;
+            if crate::builtin::is_soundtrack_app(&ctx.state, &ctx.local, id) {
+                continue;
+            }
             if state.download_queue.contains(&id)
                 || state.download_held(id)
                 || state.held.worker().is_some_and(|(app, _)| app == id)

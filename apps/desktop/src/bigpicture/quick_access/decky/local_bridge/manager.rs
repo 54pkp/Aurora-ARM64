@@ -1,0 +1,923 @@
+//! K09 first-phase runtime: one read-only local bridge manager per plugin view.
+//!
+//! The manager owns authorization, handle roles, backend verification, the
+//! single real WebSocket to the declared loopback endpoint, protocol
+//! projection and lifecycle cleanup. It never accepts a destination from the
+//! page, never forwards raw frames, never sends a Task, and exits when the
+//! plugin view closes (the command channel closes and connection tasks are
+//! aborted).
+
+use super::declaration::{self, CAPABILITY_METHOD, Declaration, REVIEW_ID};
+use super::protocol::{self, BackendFrame, ClientError, ClientFrame, ProtocolError, RateGate, RequestGate};
+use super::procfs::{self, BackendIdentity, ProcView, VerifyError};
+use super::super::bundle::Bundle;
+use super::super::grants;
+use super::super::host::{Notice, Review};
+use super::super::inventory::Plugin;
+use super::super::services;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinSet;
+use tokio_tungstenite::client_async_with_config;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+/// Maximum simultaneous page sockets for one view (notification + management,
+/// plus room for one reconnect while the old object is closing).
+const MAX_HANDLES: usize = 4;
+/// Consecutive malformed/unknown page or backend frames before the connection closes.
+const MAX_INVALID: u8 = 3;
+const REVIEW: Duration = Duration::from_secs(30);
+const CONNECT_TIME: Duration = Duration::from_secs(2);
+const SEND_TIME: Duration = Duration::from_secs(2);
+const MAX_ID: u64 = (1 << 53) - 1;
+// A normal page opens 1-2 sockets and retries the notification socket every
+// 5 s while the backend is down. Bound open attempts so a page cannot turn
+// repeated open/close into unbounded proc scans and review prompts.
+const OPEN_LIMIT: u32 = 16;
+const OPEN_WINDOW: Duration = Duration::from_secs(30);
+const FRAME_LIMIT_FRAMES: u32 = 32;
+const FRAME_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const NOTIFY_LIMIT_FRAMES: u32 = 10;
+const NOTIFY_LIMIT_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum BridgeStatus {
+    AuthorizedOnce,
+    AuthorizedSaved,
+    Denied,
+    Revoked,
+    Unavailable,
+    BackendUnavailable,
+    BackendChanged,
+    ReadOnlyRejected,
+    ToolsUnavailable,
+    Disconnected,
+    MessageRejected,
+    TooManyConnections,
+    ProtocolError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Auth {
+    Unknown,
+    Once,
+    Saved,
+    Denied,
+    Revoked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Observer,
+    Manager,
+}
+
+pub(in super::super) enum BridgeCommand {
+    Open { id: u64, url: String },
+    Send { id: u64, data: String },
+    Close { id: u64 },
+    Decide { allow: bool },
+    Remember,
+}
+
+pub(in super::super) enum BridgeOutput {
+    Page(Value),
+    Status(BridgeStatus),
+    Ask(Review),
+    Expired(u64),
+    SaveFailed,
+}
+
+#[derive(Clone)]
+struct BridgeGrant {
+    scope: grants::Scope,
+    owner: u64,
+    method: &'static str,
+    args: Vec<Value>,
+}
+
+impl BridgeGrant {
+    fn allowed(&self) -> bool {
+        self.scope.allowed(self.method, &self.args)
+    }
+    fn epoch(&self) -> Option<u64> {
+        self.scope.epoch()
+    }
+    fn grant_id(&self) -> Option<String> {
+        self.scope.grant_id(self.method, &self.args)
+    }
+    fn remember(&self, basis: u64, valid: impl Fn() -> bool) -> Result<grants::Saved, grants::RememberError> {
+        self.scope.remember(self.method, &self.args, basis, valid)
+    }
+    fn rollback_created(&self) -> grants::RevokeOutcome {
+        self.scope.rollback_created(self.method, &self.args)
+    }
+}
+
+pub(in super::super) struct ManagerConfig {
+    declaration: &'static Declaration,
+    plugin_dir: PathBuf,
+    backend_path: PathBuf,
+    backend_sha256: Option<String>,
+    bundle: Arc<Bundle>,
+    tools: Option<Value>,
+    grant: Option<BridgeGrant>,
+    persistent: bool,
+    root: bool,
+}
+
+pub(in super::super) enum Prepared {
+    /// Feature switch off, not a declared plugin, or fixture/demo.
+    Off,
+    /// A declared plugin name matched but its identity/content did not; show a
+    /// native unverified status and do not advertise the bridge.
+    Unavailable,
+    Ready(ManagerConfig),
+}
+
+// Default-off first phase. Never enabled for fixtures, demos or collection
+// previews (the caller passes `bridge_ok = false` for those), and never merely
+// because the environment variable has some other non-empty value.
+fn enabled(fixture: bool, bridge_ok: bool, env: Option<&str>) -> bool {
+    !fixture && bridge_ok && env == Some("1")
+}
+
+impl ManagerConfig {
+    /// Non-secret capability advertisement for the isolated page. It only
+    /// tells the host-side transport which URL may use the bridge; the target,
+    /// hashes, account and authorization remain host-owned.
+    pub(in super::super) fn advertisement(&self) -> Value {
+        json!({"url": self.declaration.url, "readOnly": true})
+    }
+}
+
+/// Decide whether this plugin gets a read-only local bridge. The feature is
+/// default off for the first phase (`AURORA_DECKY_LOCAL_BRIDGE=1` enables it
+/// for an isolated private session); the target and identities are compiled
+/// declarations, never page input.
+pub(in super::super) fn prepare(
+    plugin: &Plugin,
+    bundle: &Arc<Bundle>,
+    info: &Value,
+    owner: Option<u64>,
+    grant: Option<&grants::Scope>,
+    fixture: bool,
+    bridge_ok: bool,
+) -> Prepared {
+    if !enabled(fixture, bridge_ok, std::env::var("AURORA_DECKY_LOCAL_BRIDGE").ok().as_deref()) {
+        return Prepared::Off;
+    }
+    let Some(declaration) = declaration::candidate(plugin) else {
+        return Prepared::Off;
+    };
+    let launcher = bundle.file_sha256(&["main.py"]);
+    let backend = bundle.file_sha256(declaration.backend_path);
+    if declaration::match_static(declaration, plugin, &bundle.sha256, launcher.as_deref(), backend.as_deref()).is_err() {
+        return Prepared::Unavailable;
+    }
+    let plugin_dir = bundle.plugin_dir();
+    let mut backend_path = plugin_dir.clone();
+    for part in declaration.backend_path {
+        backend_path.push(part);
+    }
+    let grant = match (owner, grant) {
+        (Some(owner), Some(scope)) if owner != 0 => Some(BridgeGrant {
+            scope: scope.clone(),
+            owner,
+            method: CAPABILITY_METHOD,
+            args: vec![declaration::capability_args(declaration)],
+        }),
+        _ => None,
+    };
+    let persistent = declaration::persistent_allowed(declaration, backend.as_deref()) && grant.is_some();
+    let tools = services::answer(info, "get_compat_tools", &json!({}));
+    Prepared::Ready(ManagerConfig {
+        declaration,
+        plugin_dir,
+        backend_path,
+        backend_sha256: backend,
+        bundle: Arc::clone(bundle),
+        tools,
+        grant,
+        persistent,
+        root: plugin.root,
+    })
+}
+
+struct Handle {
+    state: HandleState,
+}
+
+enum HandleState {
+    AwaitingReview,
+    Connecting,
+    Open {
+        role: Role,
+        gate: RateGate,
+        notify: RateGate,
+        requests: RequestGate,
+        invalid: u8,
+    },
+}
+
+struct PendingReview {
+    until: Instant,
+    basis: Option<u64>,
+}
+
+enum ConnCommand {
+    Send(String),
+    Close,
+}
+
+enum ConnEvent {
+    Opened(u64),
+    Frame(u64, String),
+    Binary(u64),
+    Closed(u64),
+}
+
+struct Manager {
+    config: ManagerConfig,
+    handles: BTreeMap<u64, Handle>,
+    senders: BTreeMap<u64, mpsc::Sender<ConnCommand>>,
+    tasks: JoinSet<()>,
+    auth: Auth,
+    review: Option<PendingReview>,
+    last_identity: Option<BackendIdentity>,
+    conn_tx: mpsc::Sender<ConnEvent>,
+    output: mpsc::Sender<BridgeOutput>,
+    events: mpsc::Sender<Notice>,
+    open_window: Instant,
+    opens: u32,
+}
+
+pub(in super::super) fn start(
+    config: ManagerConfig,
+    events: mpsc::Sender<Notice>,
+    commands: mpsc::Receiver<BridgeCommand>,
+    output: mpsc::Sender<BridgeOutput>,
+) -> tokio::task::JoinHandle<()> {
+    let (conn_tx, conn_rx) = mpsc::channel(128);
+    let revocations = grants::watch_revocations();
+    let manager = Manager {
+        config,
+        handles: BTreeMap::new(),
+        senders: BTreeMap::new(),
+        tasks: JoinSet::new(),
+        auth: Auth::Unknown,
+        review: None,
+        last_identity: None,
+        conn_tx,
+        output,
+        events,
+        open_window: Instant::now(),
+        opens: 0,
+    };
+    tokio::spawn(async move { manager.run(commands, conn_rx, revocations).await })
+}
+
+impl Manager {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<BridgeCommand>,
+        mut conn_events: mpsc::Receiver<ConnEvent>,
+        mut revocations: broadcast::Receiver<grants::Revocation>,
+    ) {
+        // A saved grant is honored only while the current declaration still
+        // permits persistence (audited backend hash present and matching).
+        if self.config.persistent && self.config.grant.as_ref().is_some_and(|grant| grant.allowed()) {
+            self.auth = Auth::Saved;
+        }
+        loop {
+            let deadline = self.review.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(3600), |review| review.until);
+            tokio::select! {
+                command = commands.recv() => match command {
+                    None => break,
+                    Some(command) => self.command(command).await,
+                },
+                event = conn_events.recv() => match event {
+                    None => break,
+                    Some(event) => self.event(event).await,
+                },
+                _ = tokio::time::sleep_until(deadline.into()), if self.review.is_some() => self.timeout().await,
+                event = revocations.recv() => self.revocation(event).await,
+            }
+        }
+        self.tasks.abort_all();
+    }
+
+    async fn command(&mut self, command: BridgeCommand) {
+        match command {
+            BridgeCommand::Open { id, url } => self.open(id, url).await,
+            BridgeCommand::Send { id, data } => self.send(id, data).await,
+            BridgeCommand::Close { id } => self.close_handle(id, false).await,
+            BridgeCommand::Decide { allow } => self.decide(allow).await,
+            BridgeCommand::Remember => self.remember().await,
+        }
+    }
+
+    async fn event(&mut self, event: ConnEvent) {
+        match event {
+            ConnEvent::Opened(id) => {
+                let mut opened = false;
+                if let Some(handle) = self.handles.get_mut(&id)
+                    && matches!(&handle.state, HandleState::Connecting)
+                {
+                    handle.state = HandleState::Open {
+                        role: Role::Observer,
+                        gate: RateGate::new(Instant::now(), FRAME_LIMIT_FRAMES, FRAME_LIMIT_BYTES),
+                        notify: RateGate::new(Instant::now(), NOTIFY_LIMIT_FRAMES, NOTIFY_LIMIT_BYTES),
+                        requests: RequestGate::default(),
+                        invalid: 0,
+                    };
+                    opened = true;
+                }
+                if opened {
+                    let _ = self.output.send(BridgeOutput::Page(page_open(id))).await;
+                } else if let Some(tx) = self.senders.remove(&id) {
+                    let _ = tx.try_send(ConnCommand::Close);
+                }
+            }
+            ConnEvent::Frame(id, text) => self.frame(id, text).await,
+            ConnEvent::Binary(id) => self.fail_handle(id, BridgeStatus::ProtocolError).await,
+            ConnEvent::Closed(id) => {
+                self.senders.remove(&id);
+                if let Some(handle) = self.handles.remove(&id) {
+                    let status = match handle.state {
+                        HandleState::Connecting => BridgeStatus::BackendUnavailable,
+                        HandleState::Open { .. } | HandleState::AwaitingReview => BridgeStatus::Disconnected,
+                    };
+                    let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                    let _ = self.output.send(BridgeOutput::Status(status)).await;
+                }
+            }
+        }
+    }
+
+    async fn open(&mut self, id: u64, url: String) {
+        if id == 0 || id > MAX_ID || self.handles.contains_key(&id) {
+            return;
+        }
+        if !declaration::matches_url(self.config.declaration, &url) {
+            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
+            return;
+        }
+        if matches!(self.auth, Auth::Denied | Auth::Revoked) {
+            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+            return;
+        }
+        if self.auth == Auth::Saved && !self.config.grant.as_ref().is_some_and(BridgeGrant::allowed) {
+            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+            self.abort_view(BridgeStatus::Revoked, Auth::Revoked).await;
+            return;
+        }
+        if self.handles.len() >= MAX_HANDLES {
+            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::TooManyConnections)).await;
+            return;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(self.open_window) >= OPEN_WINDOW {
+            self.open_window = now;
+            self.opens = 0;
+        }
+        if self.opens >= OPEN_LIMIT {
+            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::TooManyConnections)).await;
+            return;
+        }
+        self.opens += 1;
+        match verify_backend(&self.config, self.last_identity.as_ref()).await {
+            Ok(identity) => self.last_identity = Some(identity),
+            Err(VerifyError::Changed) => {
+                let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                return;
+            }
+            Err(_) => {
+                let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                return;
+            }
+        }
+        self.handles.insert(id, Handle { state: HandleState::AwaitingReview });
+        match self.auth {
+            Auth::Once | Auth::Saved => {
+                let status = if self.auth == Auth::Saved {
+                    BridgeStatus::AuthorizedSaved
+                } else {
+                    BridgeStatus::AuthorizedOnce
+                };
+                let _ = self.output.send(BridgeOutput::Status(status)).await;
+                self.spawn_connection(id);
+            }
+            Auth::Unknown => {
+                if self.review.is_none() {
+                    let basis = if self.config.persistent {
+                        match self.config.grant.clone() {
+                            Some(grant) => tokio::task::spawn_blocking(move || grant.epoch()).await.ok().flatten(),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let persistent = self.config.persistent && basis.is_some();
+                    let until = Instant::now() + REVIEW;
+                    self.review = Some(PendingReview { until, basis });
+                    let review = Review::bridge(
+                        REVIEW_ID,
+                        until,
+                        persistent,
+                        self.config.declaration.disclosure,
+                        self.config.root,
+                    );
+                    if self.output.send(BridgeOutput::Ask(review)).await.is_err() {
+                        self.abort_view(BridgeStatus::Denied, Auth::Denied).await;
+                    }
+                }
+            }
+            Auth::Denied | Auth::Revoked => {}
+        }
+    }
+
+    async fn send(&mut self, id: u64, data: String) {
+        let Some(handle) = self.handles.get(&id) else {
+            return;
+        };
+        if !matches!(&handle.state, HandleState::Open { .. }) {
+            return;
+        }
+        let frame = match protocol::client_frame(&data) {
+            Ok(frame) => frame,
+            Err(ClientError::Oversize) => {
+                self.fail_handle(id, BridgeStatus::ProtocolError).await;
+                return;
+            }
+            Err(_) => {
+                let mut close = false;
+                if let Some(HandleState::Open { invalid, .. }) = self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                    *invalid = invalid.saturating_add(1);
+                    close = *invalid >= MAX_INVALID;
+                }
+                if close {
+                    self.fail_handle(id, BridgeStatus::ProtocolError).await;
+                }
+                return;
+            }
+        };
+        match frame {
+            ClientFrame::Task => {
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            }
+            ClientFrame::RequestState => {
+                let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                    Some(HandleState::Open { requests, .. }) => requests.allow(Instant::now()),
+                    _ => false,
+                };
+                if !allowed {
+                    return;
+                }
+                let Some(tools) = self.config.tools.clone() else {
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+                    return;
+                };
+                let Some(text) = protocol::build_request_state(&tools) else {
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+                    return;
+                };
+                match verify_backend(&self.config, self.last_identity.as_ref()).await {
+                    Ok(identity) => self.last_identity = Some(identity),
+                    Err(VerifyError::Changed) => {
+                        self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                        return;
+                    }
+                    Err(_) => {
+                        self.close_handle(id, true).await;
+                        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                        return;
+                    }
+                }
+                let Some(sender) = self.senders.get(&id).cloned() else {
+                    self.close_handle(id, true).await;
+                    return;
+                };
+                if sender.try_send(ConnCommand::Send(text)).is_err() {
+                    self.close_handle(id, true).await;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
+                    return;
+                }
+                if let Some(HandleState::Open { role, .. }) = self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                    *role = Role::Manager;
+                }
+            }
+        }
+    }
+
+    async fn frame(&mut self, id: u64, text: String) {
+        let Some(handle) = self.handles.get(&id) else {
+            return;
+        };
+        let HandleState::Open { role, .. } = &handle.state else {
+            return;
+        };
+        let role = *role;
+        let now = Instant::now();
+        let mut page = None;
+        let mut status = None;
+        match protocol::backend_frame(&text) {
+            Ok(BackendFrame::UpdateState(value)) => {
+                if role == Role::Manager {
+                    let body = value.to_string();
+                    let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                        Some(HandleState::Open { gate, .. }) => gate.allow(now, body.len()),
+                        _ => false,
+                    };
+                    if allowed {
+                        page = Some(page_message(id, &body));
+                    } else {
+                        status = Some(BridgeStatus::ProtocolError);
+                    }
+                }
+            }
+            Ok(BackendFrame::Notification(notification)) => {
+                if role == Role::Observer {
+                    let envelope = json!({"type": "Notification", "notification": notification}).to_string();
+                    let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                        Some(HandleState::Open { notify, .. }) => notify.allow(now, envelope.len()),
+                        _ => false,
+                    };
+                    if allowed {
+                        page = Some(page_message(id, &envelope));
+                    } else {
+                        status = Some(BridgeStatus::ProtocolError);
+                    }
+                }
+            }
+            Ok(BackendFrame::Ignore) => {}
+            Err(ProtocolError::UnknownType) => {
+                let mut close = false;
+                if let Some(HandleState::Open { invalid, .. }) = self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                    *invalid = invalid.saturating_add(1);
+                    close = *invalid >= MAX_INVALID;
+                }
+                if close {
+                    status = Some(BridgeStatus::ProtocolError);
+                }
+            }
+            Err(_) => status = Some(BridgeStatus::MessageRejected),
+        }
+        if let Some(value) = page {
+            let _ = self.output.send(BridgeOutput::Page(value)).await;
+        }
+        if let Some(status) = status {
+            self.close_handle(id, true).await;
+            let _ = self.output.send(BridgeOutput::Status(status)).await;
+        }
+    }
+
+    async fn decide(&mut self, allow: bool) {
+        let Some(pending) = self.review.take() else {
+            return;
+        };
+        if allow && Instant::now() < pending.until {
+            if self.auth == Auth::Unknown {
+                self.auth = Auth::Once;
+            }
+            let status = if self.auth == Auth::Saved {
+                BridgeStatus::AuthorizedSaved
+            } else {
+                BridgeStatus::AuthorizedOnce
+            };
+            let _ = self.output.send(BridgeOutput::Status(status)).await;
+            self.connect_awaiting().await;
+        } else {
+            self.auth = Auth::Denied;
+            self.close_awaiting().await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Denied)).await;
+        }
+    }
+
+    async fn remember(&mut self) {
+        let Some(pending) = self.review.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(grant) = self.config.grant.clone() else {
+            self.fail_save().await;
+            return;
+        };
+        if !self.config.persistent || now >= pending.until {
+            self.auth = Auth::Denied;
+            self.close_awaiting().await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Denied)).await;
+            return;
+        }
+        let Some(basis) = pending.basis else {
+            self.fail_save().await;
+            return;
+        };
+        let until = pending.until;
+        let events = self.events.clone();
+        let stored = grant.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if Instant::now() >= until || events.is_closed() {
+                return Err(grants::RememberError::Failed);
+            }
+            let saved = stored.remember(basis, || Instant::now() < until && !events.is_closed())?;
+            if Instant::now() >= until || events.is_closed() {
+                if matches!(saved, grants::Saved::Added) {
+                    let _ = stored.rollback_created();
+                }
+                return Err(grants::RememberError::Failed);
+            }
+            Ok(saved)
+        })
+        .await;
+        if matches!(result, Ok(Ok(_))) {
+            self.auth = Auth::Saved;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::AuthorizedSaved)).await;
+            self.connect_awaiting().await;
+        } else {
+            self.fail_save().await;
+        }
+    }
+
+    async fn fail_save(&mut self) {
+        self.auth = Auth::Denied;
+        self.close_awaiting().await;
+        let _ = self.output.send(BridgeOutput::SaveFailed).await;
+        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Denied)).await;
+    }
+
+    async fn timeout(&mut self) {
+        if self.review.take().is_none() {
+            return;
+        }
+        self.auth = Auth::Denied;
+        let _ = self.output.send(BridgeOutput::Expired(REVIEW_ID)).await;
+        self.close_awaiting().await;
+        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Denied)).await;
+    }
+
+    async fn revocation(&mut self, event: Result<grants::Revocation, broadcast::error::RecvError>) {
+        match event {
+            Ok(event) => {
+                let matched = self.config.grant.as_ref().is_some_and(|grant| {
+                    grant.owner == event.owner && grant.grant_id().as_deref() == Some(event.id.as_str())
+                });
+                if matched {
+                    self.abort_view(BridgeStatus::Revoked, Auth::Revoked).await;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if self.auth == Auth::Saved && self.config.grant.as_ref().is_some_and(|grant| !grant.allowed()) {
+                    self.abort_view(BridgeStatus::Revoked, Auth::Revoked).await;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {}
+        }
+    }
+
+    async fn connect_awaiting(&mut self) {
+        let ids: Vec<u64> = self
+            .handles
+            .iter()
+            .filter(|(_, handle)| matches!(&handle.state, HandleState::AwaitingReview))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.connect_after_auth(id).await;
+        }
+    }
+
+    async fn connect_after_auth(&mut self, id: u64) {
+        if !self.handles.contains_key(&id) {
+            return;
+        }
+        match verify_backend(&self.config, self.last_identity.as_ref()).await {
+            Ok(identity) => self.last_identity = Some(identity),
+            Err(VerifyError::Changed) => {
+                let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                return;
+            }
+            Err(_) => {
+                self.close_handle(id, true).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                return;
+            }
+        }
+        if self.handles.contains_key(&id) {
+            self.spawn_connection(id);
+        }
+    }
+
+    fn spawn_connection(&mut self, id: u64) {
+        let (tx, rx) = mpsc::channel(8);
+        self.senders.insert(id, tx);
+        if let Some(handle) = self.handles.get_mut(&id) {
+            handle.state = HandleState::Connecting;
+        }
+        let target = self.config.declaration.target;
+        let url = self.config.declaration.url;
+        let events = self.conn_tx.clone();
+        self.tasks.spawn(async move {
+            connection(id, target, url, rx, events).await;
+        });
+    }
+
+    async fn close_awaiting(&mut self) {
+        let ids: Vec<u64> = self
+            .handles
+            .iter()
+            .filter(|(_, handle)| matches!(&handle.state, HandleState::AwaitingReview))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.close_handle(id, true).await;
+        }
+    }
+
+    async fn close_handle(&mut self, id: u64, notify_page: bool) {
+        let state = self.handles.remove(&id).map(|handle| handle.state);
+        if let Some(tx) = self.senders.remove(&id) {
+            let _ = tx.try_send(ConnCommand::Close);
+        }
+        if notify_page && state.is_some() {
+            let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+        }
+        if matches!(state, Some(HandleState::AwaitingReview))
+            && self.review.is_some()
+            && !self.handles.values().any(|handle| matches!(&handle.state, HandleState::AwaitingReview))
+            && self.review.take().is_some()
+        {
+            let _ = self.output.send(BridgeOutput::Expired(REVIEW_ID)).await;
+        }
+    }
+
+    async fn fail_handle(&mut self, id: u64, status: BridgeStatus) {
+        self.close_handle(id, true).await;
+        let _ = self.output.send(BridgeOutput::Status(status)).await;
+    }
+
+    async fn abort_view(&mut self, status: BridgeStatus, auth: Auth) {
+        self.auth = auth;
+        if self.review.take().is_some() {
+            let _ = self.output.send(BridgeOutput::Expired(REVIEW_ID)).await;
+        }
+        let ids: Vec<u64> = self.handles.keys().copied().collect();
+        for id in ids {
+            self.close_handle(id, true).await;
+        }
+        self.tasks.abort_all();
+        let _ = self.output.send(BridgeOutput::Status(status)).await;
+    }
+}
+
+fn page_open(id: u64) -> Value {
+    json!({"id": id, "event": "open"})
+}
+
+fn page_close(id: u64) -> Value {
+    json!({"id": id, "event": "close", "code": 1006, "clean": false})
+}
+
+fn page_message(id: u64, data: &str) -> Value {
+    json!({"id": id, "event": "message", "data": data})
+}
+
+// Recompute the verified content hashes from disk and re-verify the listener,
+// process tree and process image. Used before every connect and every
+// RequestState; a changed content hash, pid or inode fails closed.
+async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
+    let declaration = config.declaration;
+    let bundle = Arc::clone(&config.bundle);
+    let plugin_dir = config.plugin_dir.clone();
+    let backend_path = config.backend_path.clone();
+    let backend_sha256 = config.backend_sha256.clone();
+    let expected = expected.cloned();
+    tokio::task::spawn_blocking(move || {
+        let Some(expected_sha) = backend_sha256 else {
+            return Err(VerifyError::Unreadable);
+        };
+        let frontend = bundle.file_sha256(&["dist", "index.js"]).ok_or(VerifyError::Unreadable)?;
+        let launcher = bundle.file_sha256(&["main.py"]).ok_or(VerifyError::Unreadable)?;
+        let backend = bundle.file_sha256(declaration.backend_path).ok_or(VerifyError::Unreadable)?;
+        if frontend != declaration.frontend_sha256 || launcher != declaration.launcher_sha256 || backend != expected_sha {
+            return Err(VerifyError::Changed);
+        }
+        if let Some(declared) = declaration.backend_sha256
+            && declared != backend
+        {
+            return Err(VerifyError::Changed);
+        }
+        procfs::verify(&ProcView::real(), declaration, &plugin_dir, &backend_path, expected.as_ref())
+    })
+    .await
+    .map_err(|_| VerifyError::Unreadable)?
+}
+
+// One real WebSocket to the fixed loopback backend. Only text frames cross the
+// boundary; binary/unknown frames are reported and closed by the manager. The
+// page can only send RequestState through the manager; raw frames never pass.
+async fn connection(
+    id: u64,
+    target: (&'static str, u16),
+    url: &'static str,
+    mut commands: mpsc::Receiver<ConnCommand>,
+    events: mpsc::Sender<ConnEvent>,
+) {
+    let address = format!("{}:{}", target.0, target.1);
+    let stream = match tokio::time::timeout(CONNECT_TIME, tokio::net::TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            let _ = events.send(ConnEvent::Closed(id)).await;
+            return;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(protocol::MAX_BACKEND_FRAME))
+        .max_message_size(Some(protocol::MAX_BACKEND_FRAME));
+    let handshake = tokio::time::timeout(CONNECT_TIME, client_async_with_config(url, stream, Some(config))).await;
+    let (mut ws, response) = match handshake {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            let _ = events.send(ConnEvent::Closed(id)).await;
+            return;
+        }
+    };
+    // We did not request a subprotocol or any extension; reject a server that
+    // supplies one rather than accepting an unknown framing.
+    if response.headers().contains_key("sec-websocket-protocol") || response.headers().contains_key("sec-websocket-extensions") {
+        let _ = events.send(ConnEvent::Closed(id)).await;
+        return;
+    }
+    if events.send(ConnEvent::Opened(id)).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                None => break,
+                Some(ConnCommand::Close) => {
+                    let _ = tokio::time::timeout(SEND_TIME, ws.close(None)).await;
+                    break;
+                }
+                Some(ConnCommand::Send(text)) => {
+                    if tokio::time::timeout(SEND_TIME, ws.send(Message::Text(text.into()))).await.is_err() {
+                        break;
+                    }
+                }
+            },
+            message = ws.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    if events.send(ConnEvent::Frame(id, text.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    let _ = events.send(ConnEvent::Binary(id)).await;
+                    break;
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    if tokio::time::timeout(SEND_TIME, ws.send(Message::Pong(payload))).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Frame(_))) => {
+                    let _ = events.send(ConnEvent::Binary(id)).await;
+                    break;
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    }
+    let _ = events.send(ConnEvent::Closed(id)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enabled;
+
+    #[test]
+    fn bridge_is_default_off_and_never_enabled_for_fixtures_demos_or_previews() {
+        assert!(enabled(false, true, Some("1")));
+        assert!(!enabled(true, true, Some("1")), "fixture");
+        assert!(!enabled(false, false, Some("1")), "demo/preview");
+        assert!(!enabled(false, true, None), "default off");
+        assert!(!enabled(false, true, Some("0")));
+        assert!(!enabled(false, true, Some("true")));
+        assert!(!enabled(true, false, Some("1")));
+    }
+}

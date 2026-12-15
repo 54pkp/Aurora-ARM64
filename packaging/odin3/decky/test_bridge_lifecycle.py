@@ -57,7 +57,7 @@ class Bridge(unittest.TestCase):
             os=NS(read=lambda fd, size: dispose_line), time=NS(monotonic=lambda: 10.0),
             json=json, MAX_POST=192 * 1024, MAX_COMMAND=8 * 1024 * 1024,
             MAX_PNG=6 * 1024 * 1024, width=320, height=240, require=require,
-            evaluate=lambda action, data: record(action), allowed={"dispose", "emit"},
+            evaluate=lambda action, data: record(action), allowed={"dispose", "emit", "bridge"},
             send=lambda item, payload=b"": record("send", item, payload),
             capture=lambda: record("capture"),
         )
@@ -101,7 +101,8 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.trace, [("boot",), ("watch",), ("dispose",), ("timeout", 500)])
         before = list(self.trace)
         for kind in ("call", "cancel", "service", "back", "close", "keyboard",
-                     "mounted", "error", "warning", "dirty", "ready"):
+                     "mounted", "error", "warning", "dirty", "ready",
+                     "bridge_open", "bridge_send", "bridge_close"):
             with self.subTest(kind=kind):
                 self.trace[:] = before
                 self.post(kind)
@@ -167,6 +168,22 @@ class Bridge(unittest.TestCase):
             ("boot",), ("watch",), ("encode",),
             ("send", {"type": "frame", "bytes": 3}, b"png"),
         ])
+
+    def test_bridge_messages_are_forwarded_and_bridge_action_reaches_the_page(self):
+        self.start()
+        self.post("ready")
+        self.post("bridge_open", id=1, url="ws://localhost:8887/")
+        self.post("bridge_send", id=1, data='{"type":"RequestState","available_compat_tools":[]}')
+        self.post("bridge_close", id=1)
+        self.assertEqual(self.trace, [
+            ("boot",), ("watch",),
+            ("send", {"type": "bridge_open", "id": 1, "url": "ws://localhost:8887/"}, b""),
+            ("send", {"type": "bridge_send", "id": 1, "data": '{"type":"RequestState","available_compat_tools":[]}'}, b""),
+            ("send", {"type": "bridge_close", "id": 1}, b""),
+        ])
+        self.env["os"].read = lambda *_: b'{"action":"bridge","data":{"id":1,"event":"open"}}\n'
+        self.assertTrue(self.receive(None, 1))
+        self.assertEqual(self.trace[-1], ("bridge",))
 
 
     def test_eof_retires_the_view_and_rejects_late_commands(self):

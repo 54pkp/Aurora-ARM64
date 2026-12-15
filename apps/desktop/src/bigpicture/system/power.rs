@@ -43,6 +43,10 @@ pub(crate) enum Blocked {
     Unsupported,
     /// This session has no screen-lock support (`CanLock` false/missing).
     LockUnsupported,
+    /// `CanLock` is true, but this build has no verified handler that would
+    /// actually lock the screen. `Session.Lock` is only a signal; sending it
+    /// without a handler would silently do nothing, so Lock is not offered.
+    LockHandlerMissing,
     /// `Can*` answered `no`; the policy does not allow this user.
     NotPermitted,
     /// `Can*` reported an inhibitor, or the system refused due to one.
@@ -73,6 +77,72 @@ impl Availability {
     }
 }
 
+/// The only screen-lock handler that would be safe to use would have to prove
+/// it actually locks the session (for example by setting `LockedHint` and
+/// blocking input, or through a tested locker readiness protocol). `CanLock`
+/// only says the session *class* has a lock-screen concept; it does not prove
+/// that anything listens to the logind `Lock` signal. No such verified handler
+/// is integrated in this build, so never expose Lock even if a bus or test
+/// double reports `CanLock = true`.
+///
+/// Future integration: verify the handler on the target Odin session, keep the
+/// write behind that verified path, and only then make this function pass Lock
+/// through. Until then Lock is disabled with a visible, truthful reason.
+pub(crate) fn effective_availability(action: PowerAction, availability: Availability) -> Availability {
+    if action == PowerAction::Lock && availability.is_available() {
+        Availability::Blocked(Blocked::LockHandlerMissing)
+    } else {
+        availability
+    }
+}
+
+fn normalized_actions(mut actions: [Availability; 4]) -> [Availability; 4] {
+    let lock = PowerAction::Lock.index();
+    actions[lock] = effective_availability(PowerAction::Lock, actions[lock]);
+    actions
+}
+
+/// Metadata a verified D-Bus reply must match before it is trusted. Kept
+/// independent of zbus so the rejection rules can be tested on every host;
+/// the Linux adapter maps incoming `zbus::Message`s to this shape.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyKind {
+    MethodReturn,
+    Error,
+    Other,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplyMeta<'a> {
+    pub serial: Option<u32>,
+    pub sender: Option<&'a str>,
+    pub kind: ReplyKind,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyVerdict {
+    Ignore,
+    Accept,
+}
+
+/// Only a reply with the exact serial and the expected sender is trusted.
+/// A forged success or forged error from any other sender is ignored; it can
+/// neither succeed nor fail the request. A forged reply alone therefore ends
+/// in the caller's timeout/unknown state, never in a false result.
+#[allow(dead_code)]
+pub(crate) fn reply_verdict(expected_sender: &str, expected_serial: u32, reply: &ReplyMeta<'_>) -> ReplyVerdict {
+    if reply.serial != Some(expected_serial) || reply.sender != Some(expected_sender) {
+        return ReplyVerdict::Ignore;
+    }
+    match reply.kind {
+        ReplyKind::MethodReturn | ReplyKind::Error => ReplyVerdict::Accept,
+        ReplyKind::Other => ReplyVerdict::Ignore,
+    }
+}
+
 /// A request that was attempted and did not complete. `Blocked` covers a
 /// preflight capability change; the rest come from the system reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +157,10 @@ pub(crate) enum Failure {
     NotAuthorized,
     /// Any other refusal; no automatic retry.
     Failed,
+    /// The write was sent, but its outcome could not be confirmed (timeout,
+    /// connection loss, or a forged reply that was ignored). The action may
+    /// still complete; callers must not treat this as a failure or retry.
+    OutcomeUnknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +169,8 @@ pub(crate) enum Outcome {
     /// has already suspended or powered off.
     Accepted(PowerAction),
     Failed(PowerAction, Failure),
+    /// The request may still complete, but no confirmed result is available.
+    Unknown(PowerAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,19 +188,27 @@ pub(crate) struct PowerStatus {
     pub loading: bool,
     pub capabilities: Option<Capabilities>,
     pub in_flight: Option<PowerAction>,
+    /// A write was sent and its outcome is unknown. All system power actions
+    /// remain blocked until Aurora restarts, because retrying could duplicate
+    /// a reboot/shutdown/suspend that is still waiting for authorization.
+    pub indeterminate: Option<PowerAction>,
     pub outcome: Option<Outcome>,
 }
 
 impl PowerStatus {
     fn enabled(&self) -> bool {
-        self.supported && !self.loading && self.in_flight.is_none()
+        self.supported && !self.loading && self.in_flight.is_none() && self.indeterminate.is_none()
     }
 
     /// Current capability for showing an action row or its reason. Stale
     /// values stay hidden while a fresh query is in flight.
     pub(crate) fn availability(&self, action: PowerAction) -> Option<Availability> {
         (!self.loading && self.supported)
-            .then(|| self.capabilities.as_ref().map(|caps| caps.actions[action.index()]))
+            .then(|| {
+                self.capabilities
+                    .as_ref()
+                    .map(|caps| effective_availability(action, caps.actions[action.index()]))
+            })
             .flatten()
     }
 
@@ -178,7 +262,7 @@ pub(crate) fn classify_error_name(name: &str, detail: Option<&str>) -> Failure {
     if name.contains("inhibit") || detail.contains("inhibit") {
         return Failure::Blocked(Blocked::Inhibited);
     }
-    if name.contains("nosuchsession") {
+    if name.contains("nosessionforpid") || name.contains("nosuchsession") {
         return Failure::Blocked(Blocked::NoSession);
     }
     if name.contains("notsupported")
@@ -217,14 +301,22 @@ fn availability_from_failure(action: PowerAction, failure: Failure) -> Availabil
         Failure::AuthorizationRequired | Failure::AuthorizationCancelled | Failure::NotAuthorized => {
             Availability::Blocked(Blocked::NotPermitted)
         }
-        Failure::Failed => Availability::Blocked(Blocked::Unknown),
+        Failure::Failed | Failure::OutcomeUnknown => Availability::Blocked(Blocked::Unknown),
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
-    Probe { generation: u64 },
-    Perform { action: PowerAction },
+    Probe { gate: u64, seq: u64 },
+    Perform { action: PowerAction, gate: u64 },
+}
+
+impl Job {
+    fn gate(self) -> u64 {
+        match self {
+            Self::Probe { gate, .. } | Self::Perform { gate, .. } => gate,
+        }
+    }
 }
 
 enum JobResult {
@@ -232,7 +324,7 @@ enum JobResult {
     /// (or before its result could be published). Nothing is reported.
     Dropped,
     Probe {
-        generation: u64,
+        seq: u64,
         actions: [Availability; 4],
     },
     Perform {
@@ -240,6 +332,9 @@ enum JobResult {
         result: Result<(), Failure>,
         /// A fresh snapshot after a refusal, so the UI shows the new cause.
         refreshed: Option<[Availability; 4]>,
+        /// True once `Bus::perform` was entered. If the generation changes
+        /// after that point, the outcome is unknown rather than "not sent".
+        attempted: bool,
     },
 }
 
@@ -251,6 +346,11 @@ struct Gate {
     /// Odin resume monitor instead of a second listener.
     #[cfg(test)]
     paused: bool,
+    /// Bumped only when the input generation actually changes during a
+    /// user-initiated probe. A plain re-probe in the same generation does not
+    /// invalidate an in-flight action; a wake/sleep/monitor-loss does, and a
+    /// job confirmed in an older generation can never pass the gate again.
+    generation: u64,
 }
 
 impl Gate {
@@ -259,7 +359,11 @@ impl Gate {
     fn refresh(&mut self) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((input, stamp)) = &mut self.resume {
-            *stamp = input.stamp();
+            let current = input.stamp();
+            if current != *stamp {
+                *stamp = current;
+                self.generation = self.generation.wrapping_add(1);
+            }
         }
     }
 
@@ -317,6 +421,13 @@ impl State {
         self.published.loading = false;
         // Cancel pending probes without rewinding completed snapshots.
         self.probe_seq = self.probe_done;
+        // Old capabilities/outcome must not be presented as current after a
+        // sleep/disconnect. Keep an unknown outcome: it is a safety block, not
+        // stale optimistic data.
+        if self.published.indeterminate.is_none() {
+            self.published.capabilities = None;
+            self.published.outcome = None;
+        }
     }
 }
 
@@ -333,22 +444,38 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
 pub(crate) struct PowerMonitor {
     shared: Shared,
     started: AtomicBool,
+    /// Kept so a worker that already exited can be reaped on drop. A worker
+    /// still inside a power attempt is detached rather than blocking the UI.
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Set only by the test constructor; permits a fake bus on non-Linux hosts.
     injected: bool,
 }
 
 impl Default for PowerMonitor {
     fn default() -> Self {
-        Self { shared: Shared::default(), started: AtomicBool::new(false), injected: false }
+        Self {
+            shared: Shared::default(),
+            started: AtomicBool::new(false),
+            handle: Mutex::new(None),
+            injected: false,
+        }
     }
 }
 
 impl Drop for PowerMonitor {
     fn drop(&mut self) {
-        let mut state = lock(&self.shared);
-        state.shutdown = true;
-        state.queued.clear();
-        self.shared.1.notify_all();
+        {
+            let mut state = lock(&self.shared);
+            state.shutdown = true;
+            state.queued.clear();
+            self.shared.1.notify_all();
+        }
+        let handle = self.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(handle) = handle {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -370,18 +497,33 @@ impl PowerMonitor {
                 return true;
             }
             let shared = Arc::clone(&self.shared);
+            let crash_shared = Arc::clone(&self.shared);
             let spawned = std::thread::Builder::new()
                 .name("bp-system-power".into())
-                .spawn(move || match live::LiveBus::new() {
-                    Some(bus) => run(shared, bus),
-                    None => mark_unavailable(shared),
+                .spawn(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match live::LiveBus::new() {
+                            Some(bus) => run(shared, bus),
+                            None => mark_unavailable(shared),
+                        }
+                    }));
+                    if outcome.is_err() {
+                        // A panic must not leave the menu loading forever or
+                        // an in-flight write looking successful.
+                        mark_unavailable(crash_shared);
+                    }
                 });
-            if spawned.is_err() {
-                self.started.store(false, Ordering::Release);
-                mark_unavailable(Arc::clone(&self.shared));
-                return false;
+            match spawned {
+                Ok(handle) => {
+                    *self.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+                    true
+                }
+                Err(_) => {
+                    self.started.store(false, Ordering::Release);
+                    mark_unavailable(Arc::clone(&self.shared));
+                    false
+                }
             }
-            true
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -413,18 +555,21 @@ impl PowerMonitor {
             // leave the menu spinning on a request no thread will process.
             state.published.loading = false;
             state.published.capabilities =
-                Some(Capabilities { actions: [Availability::Blocked(Blocked::LoginUnavailable); 4] });
+                Some(Capabilities { actions: normalized_actions([Availability::Blocked(Blocked::LoginUnavailable); 4]) });
             state.probe_seq = state.probe_done;
             return;
         }
         state.gate.refresh();
         state.probe_seq = state.probe_seq.wrapping_add(1);
-        let generation = state.probe_seq;
+        let seq = state.probe_seq;
+        let gate = state.gate.generation;
         state.published.loading = true;
-        state.published.outcome = None;
+        if state.published.indeterminate.is_none() {
+            state.published.outcome = None;
+        }
         // A newer probe replaces any older one that has not started yet.
         state.queued.retain(|job| !matches!(job, Job::Probe { .. }));
-        state.queued.push_back(Job::Probe { generation });
+        state.queued.push_back(Job::Probe { gate, seq });
         self.shared.1.notify_one();
     }
 
@@ -436,7 +581,17 @@ impl PowerMonitor {
             return false;
         }
         let mut state = lock(&self.shared);
-        if state.shutdown || state.unavailable || state.published.in_flight.is_some() || state.loading() {
+        if state.shutdown
+            || state.unavailable
+            || state.published.in_flight.is_some()
+            || state.published.indeterminate.is_some()
+            || state.loading()
+        {
+            return false;
+        }
+        // No verified handler exists in this build; keep this second guard so
+        // no future capability mistake can send a lock signal.
+        if action == PowerAction::Lock {
             return false;
         }
         if !state.gate.allowed() {
@@ -448,9 +603,10 @@ impl PowerMonitor {
         if !capabilities.actions[action.index()].is_available() {
             return false;
         }
+        let gate = state.gate.generation;
         state.published.in_flight = Some(action);
         state.published.outcome = None;
-        state.queued.push_back(Job::Perform { action });
+        state.queued.push_back(Job::Perform { action, gate });
         self.shared.1.notify_one();
         true
     }
@@ -465,7 +621,11 @@ impl PowerMonitor {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn bind_resume(&self, input: crate::odin_resume::Input) {
         let mut state = lock(&self.shared);
-        state.gate.resume = Some((input.clone(), input.stamp()));
+        let current = input.stamp();
+        if state.gate.resume.as_ref().is_some_and(|(_, old)| *old != current) {
+            state.gate.generation = state.gate.generation.wrapping_add(1);
+        }
+        state.gate.resume = Some((input.clone(), current));
     }
 
     #[cfg(test)]
@@ -473,19 +633,33 @@ impl PowerMonitor {
         let monitor = Self {
             shared: Shared::default(),
             started: AtomicBool::new(true),
+            handle: Mutex::new(None),
             injected: true,
         };
         let shared = Arc::clone(&monitor.shared);
-        std::thread::Builder::new()
+        let crash_shared = Arc::clone(&monitor.shared);
+        let handle = std::thread::Builder::new()
             .name("bp-system-power-test".into())
-            .spawn(move || run(shared, bus))
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(shared, bus)));
+                if outcome.is_err() {
+                    mark_unavailable(crash_shared);
+                }
+            })
             .expect("spawn test power worker");
+        *monitor.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
         monitor
     }
 
     #[cfg(test)]
     fn set_paused(&self, paused: bool) {
-        lock(&self.shared).gate.paused = paused;
+        let mut state = lock(&self.shared);
+        if state.gate.paused != paused {
+            state.gate.paused = paused;
+            if paused {
+                state.gate.generation = state.gate.generation.wrapping_add(1);
+            }
+        }
     }
 }
 
@@ -493,11 +667,41 @@ fn mark_unavailable(shared: Shared) {
     let mut state = lock(&shared);
     state.unavailable = true;
     state.queued.clear();
-    state.published.in_flight = None;
+    if let Some(action) = state.published.in_flight.take() {
+        if state.published.indeterminate.is_none() {
+            // A worker panic during a write may have sent the request.
+            state.published.indeterminate = Some(action);
+            state.published.outcome = Some(Outcome::Unknown(action));
+        }
+    }
     state.published.loading = false;
     state.published.capabilities =
-        Some(Capabilities { actions: [Availability::Blocked(Blocked::LoginUnavailable); 4] });
+        Some(Capabilities { actions: normalized_actions([Availability::Blocked(Blocked::LoginUnavailable); 4]) });
     state.probe_seq = state.probe_done;
+}
+
+/// Drop one job that belongs to an older input generation. Work queued behind
+/// it (for example a fresh probe) is left in place; stale capabilities are
+/// cleared so the UI cannot present pre-sleep state as current.
+fn clear_stale_job(state: &mut State, job: Job) {
+    match job {
+        Job::Perform { action, .. } => {
+            if state.published.in_flight == Some(action) {
+                state.published.in_flight = None;
+            }
+            if state.published.indeterminate.is_none() {
+                state.published.capabilities = None;
+                state.published.outcome = None;
+            }
+        }
+        Job::Probe { seq, .. } => {
+            if state.probe_seq == seq {
+                state.probe_done = seq;
+                state.published.capabilities = None;
+            }
+            state.published.loading = state.loading();
+        }
+    }
 }
 
 fn run(shared: Shared, mut bus: impl Bus) {
@@ -520,21 +724,40 @@ fn run(shared: Shared, mut bus: impl Bus) {
                 let Some(job) = state.queued.pop_front() else {
                     continue;
                 };
+                if job.gate() != state.gate.generation {
+                    clear_stale_job(&mut state, job);
+                    continue;
+                }
                 break job;
             }
         };
         let gate = Arc::clone(&shared);
-        let allowed = move || {
+        let allowed = move |generation: u64| {
             let state = gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.gate.allowed()
+            state.gate.generation == generation && state.gate.allowed()
         };
         let result = execute(&mut bus, job, &allowed);
         let mut state = lock(&shared);
         if state.shutdown {
             return;
         }
-        if !state.gate.allowed() {
-            state.drop_stale();
+        let stale = job.gate() != state.gate.generation || !state.gate.allowed();
+        if stale {
+            if let JobResult::Perform { action, attempted: true, .. } = result {
+                // The write was already handed to the bus. A sleep/input change
+                // means its result can no longer be reported as success/failure:
+                // it may have been authorized and may still complete.
+                state.published.in_flight = None;
+                if state.published.indeterminate.is_none() {
+                    state.published.indeterminate = Some(action);
+                    state.published.outcome = Some(Outcome::Unknown(action));
+                }
+                state.published.loading = state.loading();
+            } else if state.gate.allowed() {
+                clear_stale_job(&mut state, job);
+            } else {
+                state.drop_stale();
+            }
             continue;
         }
         apply(&mut state, job, result);
@@ -552,19 +775,22 @@ fn query(bus: &mut impl Bus) -> [Availability; 4] {
 /// Execute one job. `allowed` is checked immediately before the bus write, so
 /// a sleep notification that arrived while waiting cannot turn into a queued
 /// action after wake. It is also checked around the probe.
-fn execute(bus: &mut impl Bus, job: Job, allowed: &dyn Fn() -> bool) -> JobResult {
+fn execute(bus: &mut impl Bus, job: Job, allowed: &dyn Fn(u64) -> bool) -> JobResult {
     match job {
-        Job::Probe { generation } => {
-            if !allowed() {
+        Job::Probe { gate, seq } => {
+            if !allowed(gate) {
                 return JobResult::Dropped;
             }
             let actions = query(bus);
-            if !allowed() {
+            if !allowed(gate) {
                 return JobResult::Dropped;
             }
-            JobResult::Probe { generation, actions }
+            JobResult::Probe { seq, actions: normalized_actions(actions) }
         }
-        Job::Perform { action } => {
+        Job::Perform { action, gate } => {
+            if !allowed(gate) {
+                return JobResult::Dropped;
+            }
             // Re-check immediately before sending. The earlier snapshot came
             // from a user confirmation that may now be stale.
             let availability = bus.availability(action);
@@ -573,20 +799,31 @@ fn execute(bus: &mut impl Bus, job: Job, allowed: &dyn Fn() -> bool) -> JobResul
                     Availability::Blocked(blocked) => blocked,
                     _ => Blocked::Unknown,
                 };
-                let refreshed = Some(query(bus));
-                return JobResult::Perform { action, result: Err(Failure::Blocked(blocked)), refreshed };
+                let refreshed = Some(normalized_actions(query(bus)));
+                return JobResult::Perform {
+                    action,
+                    result: Err(Failure::Blocked(blocked)),
+                    refreshed,
+                    attempted: false,
+                };
             }
-            if !allowed() {
+            if !allowed(gate) {
                 return JobResult::Dropped;
             }
             match bus.perform(action) {
-                Ok(()) => JobResult::Perform { action, result: Ok(()), refreshed: None },
+                Ok(()) => JobResult::Perform { action, result: Ok(()), refreshed: None, attempted: true },
                 // A refusal is final for this attempt; the caller must confirm
                 // again. Refresh causes so the UI stops offering an action the
                 // system no longer permits.
                 Err(failure) => {
-                    let refreshed = Some(query(bus));
-                    JobResult::Perform { action, result: Err(failure), refreshed }
+                    // An unknown outcome must not trigger more bus work; the
+                    // request may still be waiting for authorization.
+                    let refreshed = if failure == Failure::OutcomeUnknown {
+                        None
+                    } else {
+                        Some(normalized_actions(query(bus)))
+                    };
+                    JobResult::Perform { action, result: Err(failure), refreshed, attempted: true }
                 }
             }
         }
@@ -597,15 +834,15 @@ fn apply(state: &mut State, job: Job, result: JobResult) {
     let _ = job;
     match result {
         JobResult::Dropped => {}
-        JobResult::Probe { generation, actions } => {
-            if generation == state.probe_seq {
-                state.probe_done = generation;
+        JobResult::Probe { seq, actions } => {
+            if seq == state.probe_seq {
+                state.probe_done = seq;
                 state.published.capabilities = Some(Capabilities { actions });
             }
             // If a newer probe is queued, keep `loading` true until it lands.
             state.published.loading = state.loading();
         }
-        JobResult::Perform { action, result, refreshed } => {
+        JobResult::Perform { action, result, refreshed, attempted: _ } => {
             if let Some(actions) = refreshed {
                 state.published.capabilities = Some(Capabilities { actions });
             }
@@ -614,6 +851,10 @@ fn apply(state: &mut State, job: Job, result: JobResult) {
             }
             state.published.outcome = Some(match result {
                 Ok(()) => Outcome::Accepted(action),
+                Err(Failure::OutcomeUnknown) => {
+                    state.published.indeterminate = Some(action);
+                    Outcome::Unknown(action)
+                }
                 Err(failure) => Outcome::Failed(action, failure),
             });
             state.published.loading = state.loading();
@@ -624,14 +865,17 @@ fn apply(state: &mut State, job: Job, result: JobResult) {
 #[cfg(target_os = "linux")]
 mod live {
     use super::*;
+    use futures_util::StreamExt;
+    use serde::Serialize;
+    use std::num::NonZeroU32;
     use std::time::Duration;
     use tokio::runtime::Runtime;
     use zbus::{
-        Connection, Proxy,
+        Connection, Message, MessageStream,
         connection::Builder as ConnectionBuilder,
+        message::{Flags, Type},
         names::OwnedUniqueName,
-        proxy::{Builder as ProxyBuilder, CacheProperties, MethodFlags},
-        zvariant::{OwnedObjectPath, OwnedValue},
+        zvariant::{DynamicType, OwnedObjectPath, OwnedValue},
     };
 
     const BUS: &str = "org.freedesktop.DBus";
@@ -642,11 +886,20 @@ mod live {
     const SESSION: &str = "org.freedesktop.login1.Session";
     const PROPS: &str = "org.freedesktop.DBus.Properties";
     const SOCKET: &str = "unix:path=/run/dbus/system_bus_socket";
+    // One stage of open(); the outer CONNECT_BUDGET bounds the whole open so a
+    // hung bus cannot consume the probe/write budget. Each read below is also
+    // bounded by its caller (PROBE_LIMIT) instead of running unbounded.
     const CONNECT_LIMIT: Duration = Duration::from_secs(4);
-    const PROBE_LIMIT: Duration = Duration::from_secs(4);
-    // Long enough for a polkit prompt, bounded so one stuck request cannot
-    // block the worker forever.
-    const ACTION_LIMIT: Duration = Duration::from_secs(60);
+    const CONNECT_BUDGET: Duration = Duration::from_secs(6);
+    // Includes connection setup and the capability read. The previous code
+    // could spend up to ~64s across four actions because open() was outside
+    // this budget; a hung bus is now bounded per action.
+    const PROBE_LIMIT: Duration = Duration::from_secs(8);
+    const SEND_LIMIT: Duration = Duration::from_secs(4);
+    // Interactive authorization may legitimately wait for a human. We do not
+    // turn a 60s timeout into "not executed": a write that was sent and then
+    // times out/disconnects becomes OutcomeUnknown, which blocks retries.
+    const WRITE_WAIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
     /// The real logind client. It connects only to the fixed system bus
     /// socket with EXTERNAL auth, resolves and verifies logind's unique owner
@@ -658,31 +911,32 @@ mod live {
         link: Option<(Connection, OwnedUniqueName)>,
     }
 
+    /// A sent call and the stream that must deliver its verified reply. The
+    /// stream is created before sending so a fast reply cannot be missed.
+    struct Sent {
+        serial: NonZeroU32,
+        stream: MessageStream,
+    }
+
     impl LiveBus {
         pub(super) fn new() -> Option<Self> {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
             Some(Self { runtime, link: None })
         }
-
-        fn connection(&mut self) -> Result<(Connection, OwnedUniqueName), Failure> {
-            if let Some(link) = &self.link {
-                return Ok(link.clone());
-            }
-            let link = self.runtime.block_on(open()).map_err(|failure| {
-                self.link = None;
-                failure
-            })?;
-            self.link = Some(link.clone());
-            Ok(link)
-        }
     }
 
     impl Bus for LiveBus {
         fn availability(&mut self, action: PowerAction) -> Availability {
-            let result = (|| {
-                let (connection, owner) = self.connection()?;
-                self.runtime.block_on(within(PROBE_LIMIT, query_action(&connection, owner.as_str(), action)))
-            })();
+            let mut link = self.link.take();
+            let result = self.runtime.block_on(async {
+                within(PROBE_LIMIT, async {
+                    // Connection setup is inside the same probe budget now.
+                    let (connection, owner) = ensure_link(&mut link, CONNECT_BUDGET).await?;
+                    query_action(&connection, owner.as_str(), action).await
+                })
+                .await
+            });
+            self.link = link;
             match result {
                 Ok(availability) => availability,
                 Err(failure) => {
@@ -695,18 +949,40 @@ mod live {
         }
 
         fn perform(&mut self, action: PowerAction) -> Result<(), Failure> {
-            let result = (|| {
-                let (connection, owner) = self.connection()?;
-                self.runtime.block_on(within(ACTION_LIMIT, perform_action(&connection, owner.as_str(), action)))
-            })();
-            if matches!(result, Err(Failure::Blocked(Blocked::LoginUnavailable | Blocked::Timeout))) {
+            let mut link = self.link.take();
+            let result = self.runtime.block_on(async {
+                // Connection setup is bounded and happens before any write; a
+                // failure here is definitely "not sent".
+                let (connection, owner) = ensure_link(&mut link, CONNECT_BUDGET).await?;
+                perform_action(&connection, owner.as_str(), action).await
+            });
+            self.link = link;
+            if matches!(
+                result,
+                Err(Failure::Blocked(Blocked::LoginUnavailable | Blocked::Timeout)) | Err(Failure::OutcomeUnknown)
+            ) {
                 self.link = None;
             }
             result
         }
     }
 
-    async fn within<T>(limit: Duration, future: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    async fn ensure_link(
+        link: &mut Option<(Connection, OwnedUniqueName)>,
+        limit: Duration,
+    ) -> Result<(Connection, OwnedUniqueName), Failure> {
+        if let Some(link) = link {
+            return Ok(link.clone());
+        }
+        let opened = within(limit, open()).await?;
+        *link = Some(opened.clone());
+        Ok(opened)
+    }
+
+    async fn within<T>(
+        limit: Duration,
+        future: impl std::future::Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
         match tokio::time::timeout(limit, future).await {
             Ok(result) => result,
             Err(_) => Err(Failure::Blocked(Blocked::Timeout)),
@@ -732,23 +1008,107 @@ mod live {
         }
     }
 
-    fn verify_sender(reply: &zbus::Message, owner: &str) -> Result<(), Failure> {
-        if reply.header().sender().map(|sender| sender.as_str()) == Some(owner) {
-            Ok(())
-        } else {
-            Err(Failure::Blocked(Blocked::LoginUnavailable))
+    fn reply_meta<'a>(header: &'a zbus::message::Header<'a>, message_type: Type) -> ReplyMeta<'a> {
+        ReplyMeta {
+            serial: header.reply_serial().map(NonZeroU32::get),
+            sender: header.sender().map(|sender| sender.as_str()),
+            kind: match message_type {
+                Type::MethodReturn => ReplyKind::MethodReturn,
+                Type::Error => ReplyKind::Error,
+                _ => ReplyKind::Other,
+            },
         }
     }
 
-    async fn bus_call(connection: &Connection, method: &str, argument: &str) -> Result<zbus::Message, Failure> {
-        let reply = connection
-            .call_method(Some(BUS), BUS_PATH, Some(BUS), method, &argument)
-            .await
-            .map_err(classify)?;
-        if reply.header().sender().map(|sender| sender.as_str()) != Some(BUS) {
-            return Err(Failure::Blocked(Blocked::LoginUnavailable));
+    fn build_message<B>(
+        connection: &Connection,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+        flags: Option<Flags>,
+        body: &B,
+    ) -> Result<Message, Failure>
+    where
+        B: Serialize + DynamicType,
+    {
+        let mut builder = Message::method_call(path, method)
+            .map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?;
+        if let Some(sender) = connection.unique_name() {
+            builder = builder.sender(sender).map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?;
         }
-        Ok(reply)
+        builder = builder
+            .destination(destination)
+            .map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?;
+        builder = builder
+            .interface(interface)
+            .map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?;
+        if let Some(flag) = flags {
+            builder = builder.with_flags(flag).map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?;
+        }
+        builder.build(body).map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))
+    }
+
+    /// Send one message through our own reply filter. For a write, an error or
+    /// timeout *after* the send attempt is OutcomeUnknown: the request may have
+    /// reached logind and may still be waiting for polkit authorization.
+    async fn send_message(connection: &Connection, message: Message, write: bool) -> Result<Sent, Failure> {
+        let serial = message.primary_header().serial_num();
+        // The unfiltered receiver is activated before sending so no reply can
+        // race the stream setup. We do not use zbus's method-return receiver:
+        // it matches reply_serial only and does not verify the sender.
+        let stream = MessageStream::from(connection);
+        match tokio::time::timeout(SEND_LIMIT, connection.send(&message)).await {
+            Ok(Ok(())) => Ok(Sent { serial, stream }),
+            Ok(Err(error)) => Err(if write { Failure::OutcomeUnknown } else { classify(error) }),
+            Err(_) => Err(if write { Failure::OutcomeUnknown } else { Failure::Blocked(Blocked::Timeout) }),
+        }
+    }
+
+    /// Wait for the reply to `sent`, trusting only a message whose reply serial
+    /// and sender both match. Forged/incorrect replies are ignored and never
+    /// return success or failure. A parent timeout (`within`) may cancel us.
+    async fn await_reply(sent: Sent, expected_sender: &str, write: bool) -> Result<Message, Failure> {
+        let Sent { serial, mut stream } = sent;
+        while let Some(item) = stream.next().await {
+            let reply = match item {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return Err(if write { Failure::OutcomeUnknown } else { classify(error) });
+                }
+            };
+            let header = reply.header();
+            if reply_verdict(expected_sender, serial.get(), &reply_meta(&header, reply.message_type())) == ReplyVerdict::Ignore {
+                continue;
+            }
+            if reply.message_type() == Type::Error {
+                // A verified error reply from the owner is a definite refusal;
+                // the action was not performed by logind.
+                return Err(classify(zbus::Error::from(reply)));
+            }
+            return Ok(reply);
+        }
+        Err(if write { Failure::OutcomeUnknown } else { Failure::Blocked(Blocked::LoginUnavailable) })
+    }
+
+    async fn call_verified<B>(
+        connection: &Connection,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<Message, Failure>
+    where
+        B: Serialize + DynamicType,
+    {
+        let message = build_message(connection, destination, path, interface, method, None, body)?;
+        let sent = send_message(connection, message, false).await?;
+        await_reply(sent, destination, false).await
+    }
+
+    async fn bus_call(connection: &Connection, method: &str, argument: &str) -> Result<Message, Failure> {
+        call_verified(connection, BUS, BUS_PATH, BUS, method, &argument).await
     }
 
     async fn open() -> Result<(Connection, OwnedUniqueName), Failure> {
@@ -789,7 +1149,14 @@ mod live {
 
     async fn query_action(connection: &Connection, owner: &str, action: PowerAction) -> Result<Availability, Failure> {
         match action {
-            PowerAction::Lock => lock_availability(connection, owner, std::process::id()).await,
+            PowerAction::Lock => {
+                // CanLock only proves the session class has a lock concept.
+                // This build has no verified handler that would actually lock
+                // the screen, so effective_availability() always turns a
+                // would-be ready Lock into Blocked(LockHandlerMissing).
+                let can_lock = lock_availability(connection, owner, std::process::id()).await?;
+                Ok(effective_availability(PowerAction::Lock, can_lock))
+            }
             PowerAction::Sleep => can(connection, owner, "CanSuspend").await.map(|value| capability_from_str(&value)),
             PowerAction::Restart => can(connection, owner, "CanReboot").await.map(|value| capability_from_str(&value)),
             PowerAction::ShutDown => can(connection, owner, "CanPowerOff").await.map(|value| capability_from_str(&value)),
@@ -798,7 +1165,10 @@ mod live {
 
     async fn perform_action(connection: &Connection, owner: &str, action: PowerAction) -> Result<(), Failure> {
         match action {
-            PowerAction::Lock => lock_session(connection, owner, std::process::id()).await,
+            // Defense in depth: do not send Session.Lock without a verified
+            // handler. The menu never offers it, and the portable PowerMonitor
+            // also refuses it before reaching this point.
+            PowerAction::Lock => Err(Failure::Blocked(Blocked::LockHandlerMissing)),
             PowerAction::Sleep => interactive_power(connection, owner, "Suspend").await,
             PowerAction::Restart => interactive_power(connection, owner, "Reboot").await,
             PowerAction::ShutDown => interactive_power(connection, owner, "PowerOff").await,
@@ -806,30 +1176,19 @@ mod live {
     }
 
     async fn can(connection: &Connection, owner: &str, method: &str) -> Result<String, Failure> {
-        let reply = connection
-            .call_method(Some(owner), LOGIN_PATH, Some(MANAGER), method, &())
-            .await
-            .map_err(classify)?;
-        verify_sender(&reply, owner)?;
+        let reply = call_verified(connection, owner, LOGIN_PATH, MANAGER, method, &()).await?;
         reply.body().deserialize().map_err(|_| Failure::Failed)
     }
 
     async fn get_session(connection: &Connection, owner: &str, pid: u32) -> Result<OwnedObjectPath, Failure> {
-        let reply = connection
-            .call_method(Some(owner), LOGIN_PATH, Some(MANAGER), "GetSessionByPID", &(pid,))
-            .await
-            .map_err(classify)?;
-        verify_sender(&reply, owner)?;
+        let reply = call_verified(connection, owner, LOGIN_PATH, MANAGER, "GetSessionByPID", &(pid,)).await?;
         reply.body().deserialize().map_err(|_| Failure::Failed)
     }
 
     async fn lock_availability(connection: &Connection, owner: &str, pid: u32) -> Result<Availability, Failure> {
         let session = get_session(connection, owner, pid).await?;
-        let reply = connection
-            .call_method(Some(owner), session.as_str(), Some(PROPS), "Get", &(SESSION, "CanLock"))
-            .await
-            .map_err(classify)?;
-        verify_sender(&reply, owner)?;
+        let reply =
+            call_verified(connection, owner, session.as_str(), PROPS, "Get", &(SESSION, "CanLock")).await?;
         let value: OwnedValue = reply.body().deserialize().map_err(|_| Failure::Failed)?;
         let can_lock = bool::try_from(value).map_err(|_| Failure::Failed)?;
         Ok(if can_lock {
@@ -839,33 +1198,26 @@ mod live {
         })
     }
 
-    async fn lock_session(connection: &Connection, owner: &str, pid: u32) -> Result<(), Failure> {
-        let session = get_session(connection, owner, pid).await?;
-        let reply = connection
-            .call_method(Some(owner), session.as_str(), Some(SESSION), "Lock", &())
-            .await
-            .map_err(classify)?;
-        verify_sender(&reply, owner)
-    }
-
     async fn interactive_power(connection: &Connection, owner: &str, method: &str) -> Result<(), Failure> {
-        let proxy: Proxy<'_> = ProxyBuilder::new(connection)
-            .destination(owner)
-            .map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?
-            .path(LOGIN_PATH)
-            .map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?
-            .interface(MANAGER)
-            .map_err(|_| Failure::Blocked(Blocked::LoginUnavailable))?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-            .map_err(classify)?;
-        // `interactive=true` plus AllowInteractiveAuth lets polkit ask through
+        // interactive=true plus AllowInteractiveAuth lets polkit ask through
         // its normal agent. No inhibitor-ignore flags and no bypass.
-        proxy
-            .call_with_flags::<_, _, ()>(method, MethodFlags::AllowInteractiveAuth.into(), &(true,))
-            .await
-            .map_err(classify)?;
+        let message = build_message(
+            connection,
+            owner,
+            LOGIN_PATH,
+            MANAGER,
+            method,
+            Some(Flags::AllowInteractiveAuth),
+            &(true,),
+        )?;
+        let sent = send_message(connection, message, true).await?;
+        let reply = match tokio::time::timeout(WRITE_WAIT_LIMIT, await_reply(sent, owner, true)).await {
+            Ok(result) => result?,
+            Err(_) => return Err(Failure::OutcomeUnknown),
+        };
+        // A verified MethodReturn means the method completed; a malformed body
+        // still leaves the final outcome uncertain, so never report success.
+        reply.body().deserialize::<()>().map_err(|_| Failure::OutcomeUnknown)?;
         Ok(())
     }
 }
@@ -883,6 +1235,9 @@ mod tests {
         perform_calls: usize,
         started: Option<Sender<()>>,
         release: Option<Receiver<()>>,
+        availability_started: Option<Sender<()>>,
+        availability_release: Option<Receiver<()>>,
+        panic_on_perform: bool,
     }
 
     impl Default for FakeInner {
@@ -894,6 +1249,9 @@ mod tests {
                 perform_calls: 0,
                 started: None,
                 release: None,
+                availability_started: None,
+                availability_release: None,
+                panic_on_perform: false,
             }
         }
     }
@@ -927,21 +1285,43 @@ mod tests {
             });
             (started_rx, release_tx)
         }
+
+        fn block_availability(&self) -> (Receiver<()>, Sender<()>) {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            self.inside(|inner| {
+                inner.availability_started = Some(started_tx);
+                inner.availability_release = Some(release_rx);
+            });
+            (started_rx, release_tx)
+        }
     }
 
     impl Bus for Fake {
         fn availability(&mut self, action: PowerAction) -> Availability {
-            let mut inner = self.inner.lock().unwrap();
-            inner.availability_calls += 1;
-            inner.actions[action.index()]
+            let (started, release, result) = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.availability_calls += 1;
+                (inner.availability_started.take(), inner.availability_release.take(), inner.actions[action.index()])
+            };
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
+            result
         }
 
         fn perform(&mut self, _action: PowerAction) -> Result<(), Failure> {
-            let (started, release, result) = {
+            let (started, release, result, panic) = {
                 let mut inner = self.inner.lock().unwrap();
                 inner.perform_calls += 1;
-                (inner.started.take(), inner.release.take(), inner.result)
+                (inner.started.take(), inner.release.take(), inner.result, inner.panic_on_perform)
             };
+            if panic {
+                panic!("fake bus panic");
+            }
             if let Some(started) = started {
                 let _ = started.send(());
             }
@@ -1009,6 +1389,12 @@ mod tests {
             classify_error_name("org.freedesktop.login1.NoSuchSession", None),
             Failure::Blocked(Blocked::NoSession)
         );
+        // GetSessionByPID returns NoSessionForPID, not NoSuchSession. Treat it
+        // as the same user-visible cause so the NoSession path is reachable.
+        assert_eq!(
+            classify_error_name("org.freedesktop.login1.NoSessionForPID", None),
+            Failure::Blocked(Blocked::NoSession)
+        );
         assert_eq!(
             classify_error_name("org.freedesktop.DBus.Error.ServiceUnknown", None),
             Failure::Blocked(Blocked::LoginUnavailable)
@@ -1027,6 +1413,55 @@ mod tests {
             Failure::Blocked(Blocked::LoginUnavailable)
         );
         assert_eq!(classify_error_name("org.example.Other", Some("boom")), Failure::Failed);
+    }
+
+    #[test]
+    fn forged_replies_are_never_trusted_as_success_or_failure() {
+        let owner = ":1.42";
+        let serial = 7;
+        let forged_return = ReplyMeta { serial: Some(serial), sender: Some(":1.99"), kind: ReplyKind::MethodReturn };
+        let forged_error = ReplyMeta { serial: Some(serial), sender: Some(":1.99"), kind: ReplyKind::Error };
+        let owner_error = ReplyMeta { serial: Some(serial), sender: Some(owner), kind: ReplyKind::Error };
+        let owner_return = ReplyMeta { serial: Some(serial), sender: Some(owner), kind: ReplyKind::MethodReturn };
+        let wrong_serial = ReplyMeta { serial: Some(serial + 1), sender: Some(owner), kind: ReplyKind::MethodReturn };
+        // A fake reply stream: first a forged success, then a real error.
+        let mut replies = vec![forged_return, owner_error, owner_return];
+        let accepted: Vec<_> = replies
+            .drain(..)
+            .filter(|reply| reply_verdict(owner, serial, reply) == ReplyVerdict::Accept)
+            .collect();
+        assert_eq!(accepted, vec![owner_error, owner_return]);
+        // A forged success alone cannot produce a success; a forged error alone
+        // cannot produce a failure; wrong serials are ignored as well.
+        assert_eq!(reply_verdict(owner, serial, &forged_return), ReplyVerdict::Ignore);
+        assert_eq!(reply_verdict(owner, serial, &forged_error), ReplyVerdict::Ignore);
+        assert_eq!(reply_verdict(owner, serial, &wrong_serial), ReplyVerdict::Ignore);
+        // Outside this set, only a matching owner error is accepted as an error.
+        assert_eq!(reply_verdict(owner, serial, &owner_error), ReplyVerdict::Accept);
+    }
+
+    #[test]
+    fn lock_is_never_offered_without_a_verified_handler() {
+        for can_lock in [Availability::Ready, Availability::Challenge] {
+            assert_eq!(
+                effective_availability(PowerAction::Lock, can_lock),
+                Availability::Blocked(Blocked::LockHandlerMissing)
+            );
+        }
+        // A real refusal keeps its more specific cause instead of being masked
+        // by the handler reason.
+        assert_eq!(
+            effective_availability(PowerAction::Lock, Availability::Blocked(Blocked::LockUnsupported)),
+            Availability::Blocked(Blocked::LockUnsupported)
+        );
+        assert_eq!(
+            effective_availability(PowerAction::Sleep, Availability::Ready),
+            Availability::Ready
+        );
+        assert_eq!(
+            effective_availability(PowerAction::Restart, Availability::Challenge),
+            Availability::Challenge
+        );
     }
 
     #[test]
@@ -1056,26 +1491,33 @@ mod tests {
     #[test]
     fn confirmation_requires_a_loaded_idle_snapshot() {
         let mut status = PowerStatus::default();
-        assert_eq!(status.confirm_availability(PowerAction::Lock), None);
+        assert_eq!(status.confirm_availability(PowerAction::Sleep), None);
         status.supported = true;
         status.capabilities = Some(Capabilities {
             actions: [
-                Availability::Ready,
+                Availability::Blocked(Blocked::LockHandlerMissing),
                 Availability::Challenge,
                 Availability::Blocked(Blocked::NotPermitted),
                 Availability::Ready,
             ],
         });
-        assert_eq!(status.confirm_availability(PowerAction::Lock), Some(Availability::Ready));
+        assert_eq!(
+            status.confirm_availability(PowerAction::Lock),
+            Some(Availability::Blocked(Blocked::LockHandlerMissing))
+        );
+        assert_eq!(status.confirm_availability(PowerAction::Sleep), Some(Availability::Challenge));
         assert_eq!(
             status.confirm_availability(PowerAction::Restart),
             Some(Availability::Blocked(Blocked::NotPermitted))
         );
         status.loading = true;
-        assert_eq!(status.confirm_availability(PowerAction::Lock), None);
+        assert_eq!(status.confirm_availability(PowerAction::Sleep), None);
         status.loading = false;
         status.in_flight = Some(PowerAction::Sleep);
-        assert_eq!(status.confirm_availability(PowerAction::Lock), None);
+        assert_eq!(status.confirm_availability(PowerAction::Sleep), None);
+        status.in_flight = None;
+        status.indeterminate = Some(PowerAction::ShutDown);
+        assert_eq!(status.confirm_availability(PowerAction::Restart), None);
     }
 
     #[test]
@@ -1091,10 +1533,13 @@ mod tests {
         monitor.probe();
         let status = loaded(&monitor);
         let actions = status.capabilities.unwrap().actions;
-        assert_eq!(actions[0], Availability::Ready);
+        // CanLock=true alone is downgraded: no verified handler exists, so
+        // Lock is never offered even though the fake said Ready.
+        assert_eq!(actions[0], Availability::Blocked(Blocked::LockHandlerMissing));
         assert_eq!(actions[1], Availability::Challenge);
         assert!(!status.loading && status.in_flight.is_none() && status.outcome.is_none());
 
+        assert!(!monitor.perform(PowerAction::Lock));
         assert!(monitor.perform(PowerAction::Sleep));
         let status = wait_for(&monitor, "sleep accepted", |status| status.outcome.is_some());
         assert_eq!(status.outcome, Some(Outcome::Accepted(PowerAction::Sleep)));
@@ -1115,7 +1560,14 @@ mod tests {
         assert!(!monitor.perform(PowerAction::Restart));
         monitor.probe();
         let status = loaded(&monitor);
-        assert_eq!(status.capabilities.unwrap().actions[0], Availability::Ready);
+        assert_eq!(
+            status.capabilities.unwrap().actions[PowerAction::Lock.index()],
+            Availability::Blocked(Blocked::LockHandlerMissing)
+        );
+        assert_eq!(
+            status.capabilities.unwrap().actions[PowerAction::Sleep.index()],
+            Availability::Ready
+        );
         assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
     }
 
@@ -1192,12 +1644,15 @@ mod tests {
         monitor.set_paused(false);
         monitor.probe();
         let status = loaded(&monitor);
-        assert_eq!(status.capabilities.unwrap().actions[0], Availability::Ready);
+        assert_eq!(
+            status.capabilities.unwrap().actions[PowerAction::Sleep.index()],
+            Availability::Ready
+        );
         assert!(fake.inside(|inner| inner.availability_calls) > 0);
     }
 
     #[test]
-    fn sleep_during_action_drops_the_result_without_a_retry() {
+    fn sleep_during_sent_action_becomes_unknown_without_a_retry() {
         let fake = Fake::ready();
         let (started, release) = fake.block_perform();
         let monitor = PowerMonitor::with_bus(fake.clone());
@@ -1207,16 +1662,98 @@ mod tests {
         started.recv_timeout(Duration::from_secs(2)).expect("worker reached perform");
         monitor.set_paused(true);
         release.send(()).unwrap();
-        let status = wait_for(&monitor, "stale result dropped", |status| status.in_flight.is_none());
-        assert_eq!(status.outcome, None);
-        assert!(status.capabilities.is_some());
+        let status = wait_for(&monitor, "stale result becomes unknown", |status| status.in_flight.is_none());
+        // The write was already in the bus when sleep invalidated the
+        // generation. It may have been authorized; never report Accepted or
+        // Failed, and block a retry until Aurora restarts.
+        assert_eq!(status.outcome, Some(Outcome::Unknown(PowerAction::ShutDown)));
+        assert_eq!(status.indeterminate, Some(PowerAction::ShutDown));
         assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
 
         monitor.set_paused(false);
         monitor.probe();
         loaded(&monitor);
+        assert!(!monitor.perform(PowerAction::ShutDown));
+        assert!(!monitor.perform(PowerAction::Sleep));
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(fake.inside(|inner| inner.perform_calls), 1, "no automatic retry after wake");
+    }
+
+    #[test]
+    fn sleep_before_sent_perform_never_executes_after_wake_and_reentry() {
+        let fake = Fake::ready();
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        loaded(&monitor);
+        // Hold the worker inside preflight so the confirmed Perform is still
+        // queued and has not reached the write when sleep happens.
+        let (started, release) = fake.block_availability();
+        assert!(monitor.perform(PowerAction::Restart));
+        started.recv_timeout(Duration::from_secs(2)).expect("worker reached preflight");
+        monitor.set_paused(true);
+        // Wake and re-enter System power: probe() refreshes the gate while the
+        // old Perform is still queued.
+        monitor.set_paused(false);
+        monitor.probe();
+        release.send(()).unwrap();
+        let status = wait_for(&monitor, "fresh probe after stale perform", |status| {
+            !status.loading && status.capabilities.is_some() && status.in_flight.is_none()
+        });
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0, "old confirm must not execute after wake");
+        assert_eq!(
+            status.capabilities.unwrap().actions[PowerAction::Restart.index()],
+            Availability::Ready
+        );
+        // Only a fresh confirmation in the new generation may write.
+        assert!(monitor.perform(PowerAction::Restart));
+        let status = wait_for(&monitor, "new action accepted", |status| status.outcome.is_some());
+        assert_eq!(status.outcome, Some(Outcome::Accepted(PowerAction::Restart)));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
+    }
+
+    #[test]
+    fn unknown_outcome_blocks_retries_and_survives_refresh() {
+        let fake = Fake::ready();
+        fake.inside(|inner| inner.result = Err(Failure::OutcomeUnknown));
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        loaded(&monitor);
+        assert!(monitor.perform(PowerAction::Restart));
+        let status = wait_for(&monitor, "unknown outcome", |status| status.outcome.is_some());
+        assert_eq!(status.outcome, Some(Outcome::Unknown(PowerAction::Restart)));
+        assert_eq!(status.indeterminate, Some(PowerAction::Restart));
+        assert!(status.in_flight.is_none());
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
+
+        // A read-only refresh must not clear the safety block; no retry is
+        // allowed until Aurora restarts (or a future verified reconciliation).
+        monitor.probe();
+        let status = loaded(&monitor);
+        assert_eq!(status.indeterminate, Some(PowerAction::Restart));
+        assert_eq!(status.outcome, Some(Outcome::Unknown(PowerAction::Restart)));
+        assert!(!monitor.perform(PowerAction::Restart));
+        assert!(!monitor.perform(PowerAction::Sleep));
+        monitor.clear_outcome();
+        assert!(!monitor.perform(PowerAction::Restart));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
+    }
+
+    #[test]
+    fn worker_panic_becomes_unknown_not_a_hanging_loading_state() {
+        let fake = Fake::ready();
+        fake.inside(|inner| inner.panic_on_perform = true);
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        loaded(&monitor);
+        assert!(monitor.perform(PowerAction::Restart));
+        let status = wait_for(&monitor, "worker panic handled", |status| {
+            status.outcome.is_some() && status.in_flight.is_none()
+        });
+        assert_eq!(status.outcome, Some(Outcome::Unknown(PowerAction::Restart)));
+        assert_eq!(status.indeterminate, Some(PowerAction::Restart));
+        assert!(!status.loading);
+        assert!(!monitor.perform(PowerAction::Restart));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
     }
 
     #[test]

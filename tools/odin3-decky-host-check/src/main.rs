@@ -35,6 +35,70 @@ mod collection_preview {
     }
 }
 
+mod local_bridge {
+    use super::{bundle::Bundle, grants::Scope, host::{Notice, Review}, inventory::Plugin};
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    pub(crate) const REVIEW_ID: u64 = u64::MAX;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum BridgeStatus {
+        Unavailable,
+    }
+
+    pub(crate) enum BridgeCommand {
+        Open { id: u64, url: String },
+        Send { id: u64, data: String },
+        Close { id: u64 },
+        Decide { allow: bool },
+        Remember,
+    }
+
+    pub(crate) enum BridgeOutput {
+        Page(Value),
+        Status(BridgeStatus),
+        Ask(Review),
+        Expired(u64),
+        SaveFailed,
+    }
+
+    pub(crate) struct ManagerConfig;
+    impl ManagerConfig {
+        pub(crate) fn advertisement(&self) -> Value {
+            Value::Null
+        }
+    }
+
+    pub(crate) enum Prepared {
+        Off,
+        Unavailable,
+        Ready(ManagerConfig),
+    }
+
+    pub(crate) fn prepare(
+        _plugin: &Plugin,
+        _bundle: &Arc<Bundle>,
+        _info: &Value,
+        _owner: Option<u64>,
+        _scope: Option<&Scope>,
+        _fixture: bool,
+        _bridge_ok: bool,
+    ) -> Prepared {
+        Prepared::Off
+    }
+
+    pub(crate) fn start(
+        _config: ManagerConfig,
+        _events: mpsc::Sender<Notice>,
+        _commands: mpsc::Receiver<BridgeCommand>,
+        _output: mpsc::Sender<BridgeOutput>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async {})
+    }
+}
+
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 }
@@ -58,6 +122,13 @@ mod grants {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum RememberError {
         Stale,
+        Failed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RevokeOutcome {
+        Removed,
+        NotFound,
         Failed,
     }
 
@@ -86,6 +157,9 @@ mod grants {
         }
         pub(crate) fn revoke_method(&self, _method: &str, _args: &[Value]) -> bool {
             false
+        }
+        pub(crate) fn revoke_method_outcome(&self, _method: &str, _args: &[Value]) -> RevokeOutcome {
+            RevokeOutcome::Failed
         }
     }
 }

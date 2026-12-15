@@ -77,7 +77,12 @@ fn main() {
         select(
             &root,
             "host.rs",
-            &[("enum", "Action"), ("enum", "Notice"), ("struct", "Review")],
+            &[
+                ("enum", "Action"),
+                ("enum", "Notice"),
+                ("struct", "Review"),
+                ("enum", "ReviewKind"),
+            ],
         ),
     )
     .unwrap();
@@ -90,6 +95,7 @@ fn main() {
                 ("enum", "Status"),
                 ("struct", "Plugin"),
                 ("fn", "valid_label"),
+                ("fn", "displayable"),
             ],
         ),
     )

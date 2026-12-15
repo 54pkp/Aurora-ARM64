@@ -1295,7 +1295,9 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
         if ctx.local.incomplete_scans.contains(lib) {
             ui.label(w::text(t!("Some library files could not be read. Check the drive and rescan."), 13.0, t.danger));
         }
-        let summary = local::summarize_installed(games.iter().copied());
+        let summary = local::summarize_installed_with(games.iter().copied(), |game| {
+            super::is_soundtrack_app(&ctx.state, &ctx.local, game.app_id)
+        });
         let size = summary.bytes();
         let installed_label = if summary.soundtracks == 0 {
             t!("{n} games · {size}", n = summary.games, size = ui::bytes(size))

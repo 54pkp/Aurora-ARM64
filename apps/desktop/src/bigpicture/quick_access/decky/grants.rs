@@ -21,8 +21,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::cell::Cell;
+use tokio::sync::broadcast;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_RECORDS: usize = 256;
@@ -37,6 +40,32 @@ const RECORD_DOMAIN: &[u8] = b"aurora.decky.grants.record.v1\0";
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static REVOCATIONS: OnceLock<broadcast::Sender<Revocation>> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_REVOKE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// In-process revocation notification. K09 uses it to close an active local
+/// bridge as soon as its saved permission is revoked from the management page.
+/// Only the owner and record id (hash) are carried; no arguments or secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Revocation {
+    pub owner: u64,
+    pub id: String,
+}
+
+fn revocation_channel() -> &'static broadcast::Sender<Revocation> {
+    REVOCATIONS.get_or_init(|| broadcast::channel(32).0)
+}
+
+/// Subscribe before a grant can be revoked; each successful removal is
+/// delivered as one event. A slow receiver sees `Lagged` and must re-check
+/// `Scope::allowed` before deciding to keep a connection open.
+#[allow(dead_code)]
+pub(super) fn watch_revocations() -> broadcast::Receiver<Revocation> {
+    revocation_channel().subscribe()
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Scope {
@@ -72,6 +101,13 @@ pub(super) enum Saved {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RememberError {
     Stale,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RevokeOutcome {
+    Removed,
+    NotFound,
     Failed,
 }
 
@@ -146,8 +182,9 @@ impl Scope {
         !self.preview_blocked() && self.record_id(method, args).is_some()
     }
 
-    /// Current revocation epoch. `Some(0)` means no store exists yet; `None`
-    /// means the store exists but cannot be verified, so writes must fail.
+    /// Current revocation epoch. This bootstraps an empty per-owner store if it
+    /// does not exist yet, so a later save always has an existing epoch to
+    /// compare against. `None` means the store cannot be verified.
     pub(super) fn epoch(&self) -> Option<u64> {
         if self.preview_blocked() {
             return None;
@@ -157,6 +194,9 @@ impl Scope {
 
     /// Persist a permanent permission if nothing was revoked after `basis` was
     /// observed and `valid` still holds immediately before the atomic rename.
+    /// An `Err` never leaves a record created by this call. On `Ok(Saved::Added)`
+    /// the caller owns the record and may call `rollback_created` if its own
+    /// post-commit validity check fails.
     pub(super) fn remember(
         &self,
         method: &str,
@@ -177,16 +217,17 @@ impl Scope {
         if !valid() {
             return Err(RememberError::Failed);
         }
-        let existing = load_at(&locked.dir, self.owner).map_err(|_| RememberError::Failed)?;
-        let mut file = existing.unwrap_or_else(|| StoredFile {
-            format: FORMAT_VERSION,
-            owner_tag: owner_hash(self.owner),
-            epoch: 0,
-            records: Vec::new(),
-        });
+        // A save must never recreate a missing store. `epoch()` bootstraps the
+        // store before the user can choose Always allow; if it is gone here,
+        // fail closed instead of resurrecting a deleted store.
+        let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| RememberError::Failed)? else {
+            return Err(RememberError::Stale);
+        };
         // A revoke commits a strictly larger epoch under the same exclusive
         // lock. Any save authorized before that revoke observes the mismatch
-        // and refuses to write, so a revoked permission cannot come back.
+        // and refuses to write, so a revoked permission cannot come back. A
+        // recreated store gets a fresh random starting epoch, so an old basis
+        // from a deleted store does not match either.
         if file.epoch != basis {
             return Err(RememberError::Stale);
         }
@@ -213,17 +254,44 @@ impl Scope {
         Ok(Saved::Added)
     }
 
-    /// Revoke the record matching exactly this request, if one exists. Returns
-    /// whether a record was removed. Explicit denial uses this to win over a
-    /// concurrent save for the same request.
+    /// Revoke the record matching exactly this request, if one exists. Any
+    /// valid request advances the epoch even when no record exists yet, so an
+    /// explicit denial wins over another process's in-flight save. The bool
+    /// return keeps the pre-existing API; use `revoke_method_outcome` to
+    /// distinguish a failed cleanup from an absent record.
+    #[allow(dead_code)]
     pub(super) fn revoke_method(&self, method: &str, args: &[serde_json::Value]) -> bool {
+        matches!(self.revoke_method_outcome(method, args), RevokeOutcome::Removed)
+    }
+
+    pub(super) fn revoke_method_outcome(&self, method: &str, args: &[serde_json::Value]) -> RevokeOutcome {
         if self.preview_blocked() {
-            return false;
+            return RevokeOutcome::Failed;
         }
         let Some(id) = self.record_id(method, args) else {
-            return false;
+            // An unbindable request can never have a persisted record (and no
+            // save for it can be in flight), so there is no barrier to raise.
+            return RevokeOutcome::NotFound;
         };
-        revoke_in(&self.config_root, self.owner, &id)
+        revoke_in_outcome(&self.config_root, self.owner, &id)
+    }
+
+    /// Roll back a record created by `remember` when the direct caller's own
+    /// post-commit validity check fails. `Removed`/`NotFound` are clean;
+    /// `Failed` means the caller must disable persistent grants for this view.
+    #[allow(dead_code)]
+    pub(super) fn rollback_created(&self, method: &str, args: &[serde_json::Value]) -> RevokeOutcome {
+        self.revoke_method_outcome(method, args)
+    }
+
+    /// Record id for this exact request. Used to correlate the in-process
+    /// revocation notification with an active local bridge.
+    #[allow(dead_code)]
+    pub(super) fn grant_id(&self, method: &str, args: &[serde_json::Value]) -> Option<String> {
+        if self.preview_blocked() {
+            return None;
+        }
+        self.record_id(method, args)
     }
 
     fn preview_blocked(&self) -> bool {
@@ -319,46 +387,103 @@ fn list_in(config_root: &Path, owner: u64) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
+fn random_epoch() -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    let mut file = fs::File::open("/dev/urandom").ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    // Keep enough headroom for checked_add revocation increments. A fresh store
+    // gets a random starting epoch so an old basis from a deleted store (even
+    // the legacy epoch 0) cannot match it.
+    Some((u64::from_le_bytes(bytes) & 0x7fff_ffff_ffff_ffff).max(1))
+}
+
 fn epoch_in(config_root: &Path, owner: u64) -> Option<u64> {
     if owner == 0 {
         return None;
     }
     let _guard = STORE_LOCK.lock().ok()?;
-    let Some(locked) = open_locked_dir(config_root, false, false).ok()? else {
-        return Some(0);
-    };
+    let locked = open_locked_dir(config_root, true, true).ok()??;
     match load_at(&locked.dir, owner) {
         Ok(Some(file)) => Some(file.epoch),
-        Ok(None) => Some(0),
+        Ok(None) => {
+            let epoch = random_epoch()?;
+            let file = StoredFile {
+                format: FORMAT_VERSION,
+                owner_tag: owner_hash(owner),
+                epoch,
+                records: Vec::new(),
+            };
+            save_at(&locked.dir, owner, &file, &|| true).ok()?;
+            Some(epoch)
+        }
         Err(()) => None,
     }
 }
 
-fn revoke_in(config_root: &Path, owner: u64, id: &str) -> bool {
+fn revoke_in_outcome(config_root: &Path, owner: u64, id: &str) -> RevokeOutcome {
     if owner == 0 || !valid_hex64(id) {
-        return false;
+        return RevokeOutcome::Failed;
     }
     let Ok(_guard) = STORE_LOCK.lock() else {
-        return false;
+        return RevokeOutcome::Failed;
     };
-    let Ok(Some(locked)) = open_locked_dir(config_root, false, true) else {
-        return false;
+    let Ok(Some(locked)) = open_locked_dir(config_root, true, true) else {
+        return RevokeOutcome::Failed;
     };
-    let Ok(Some(mut file)) = load_at(&locked.dir, owner) else {
-        return false;
+    let (mut file, removed, existed) = match load_at(&locked.dir, owner) {
+        Ok(Some(mut file)) => {
+            let before = file.records.len();
+            file.records.retain(|r| r.id != id);
+            let removed = file.records.len() != before;
+            (file, removed, true)
+        }
+        Ok(None) => {
+            let Some(epoch) = random_epoch() else {
+                return RevokeOutcome::Failed;
+            };
+            (
+                StoredFile {
+                    format: FORMAT_VERSION,
+                    owner_tag: owner_hash(owner),
+                    epoch,
+                    records: Vec::new(),
+                },
+                false,
+                false,
+            )
+        }
+        Err(()) => return RevokeOutcome::Failed,
     };
-    let before = file.records.len();
-    file.records.retain(|r| r.id != id);
-    if file.records.len() == before {
-        return false;
-    }
     // Keep the file (even when empty) so the epoch remains monotonic. Deleting
     // it would reset the counter and let a stale in-flight save commit again.
-    let Some(epoch) = file.epoch.checked_add(1) else {
-        return false;
-    };
-    file.epoch = epoch;
-    save_at(&locked.dir, owner, &file, &|| true).is_ok()
+    // An existing store without a matching record is still an explicit barrier:
+    // advance its epoch so old in-flight saves fail.
+    if existed {
+        let Some(epoch) = file.epoch.checked_add(1) else {
+            return RevokeOutcome::Failed;
+        };
+        file.epoch = epoch;
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_REVOKE.with(|flag| flag.replace(false)) {
+        return RevokeOutcome::Failed;
+    }
+    if save_at(&locked.dir, owner, &file, &|| true).is_err() {
+        return RevokeOutcome::Failed;
+    }
+    if removed {
+        let _ = revocation_channel().send(Revocation {
+            owner,
+            id: id.to_owned(),
+        });
+        RevokeOutcome::Removed
+    } else {
+        RevokeOutcome::NotFound
+    }
+}
+
+fn revoke_in(config_root: &Path, owner: u64, id: &str) -> bool {
+    matches!(revoke_in_outcome(config_root, owner, id), RevokeOutcome::Removed)
 }
 
 fn valid_hex64(s: &str) -> bool {
@@ -376,40 +501,19 @@ fn valid_method(method: &str) -> bool {
 }
 
 // Reject identifiers that could address the read-only NPU plugin or its
-// power/profile controls, including camelCase variants. Token boundaries
-// avoid false positives such as "input".
+// power/profile controls, including camelCase variants. The only "npu" that
+// is allowed is the one inside the common word "input" (preceded by "i").
 fn has_npu_token(s: &str) -> bool {
     let bytes = s.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() {
-        while start < bytes.len() && !bytes[start].is_ascii_alphanumeric() {
-            start += 1;
+    if bytes.len() < 3 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 3 {
+        if bytes[i..i + 3].eq_ignore_ascii_case(b"npu")
+            && (i == 0 || !bytes[i - 1].eq_ignore_ascii_case(&b'i'))
+        {
+            return true;
         }
-        let mut end = start;
-        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
-            if end > start {
-                let prev = bytes[end - 1];
-                let curr = bytes[end];
-                let next_lower = bytes.get(end + 1).is_some_and(u8::is_ascii_lowercase);
-                if (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
-                    || (prev.is_ascii_digit() && curr.is_ascii_alphabetic())
-                    || (prev.is_ascii_uppercase() && curr.is_ascii_uppercase() && next_lower)
-                {
-                    break;
-                }
-            }
-            end += 1;
-        }
-        if end > start {
-            let token = &s[start..end];
-            if token.len() >= 3
-                && token[..3].eq_ignore_ascii_case("npu")
-                && token[3..].bytes().all(|b| b.is_ascii_digit())
-            {
-                return true;
-            }
-        }
-        start = end;
     }
     false
 }
@@ -687,7 +791,10 @@ fn open_locked_dir(config_root: &Path, create: bool, exclusive: bool) -> Result<
 }
 
 fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
-    if file.format != FORMAT_VERSION || file.owner_tag != owner_hash(owner) || file.records.len() > MAX_RECORDS {
+    if file.format != FORMAT_VERSION
+        || file.owner_tag != owner_hash(owner)
+        || file.records.len() > MAX_RECORDS
+    {
         return Err(());
     }
     let mut ids = HashSet::with_capacity(file.records.len());
@@ -842,7 +949,7 @@ mod tests {
 
         assert!(!sa.allowed("set_tdp", &args));
         let basis_a = sa.epoch().unwrap();
-        assert_eq!(basis_a, 0);
+        assert_ne!(basis_a, 0);
         assert_eq!(sa.remember("set_tdp", &args, basis_a, || true), Ok(Saved::Added));
         assert_eq!(sa.remember("set_tdp", &args, basis_a, || true), Ok(Saved::Existing));
         assert!(sa.allowed("set_tdp", &args));
@@ -901,6 +1008,11 @@ mod tests {
             "setNPUClock",
             "npu0_power",
             "set_npu_power_mode",
+            "npuclock",
+            "npu2clock",
+            "NPUlight",
+            "set_npuclock",
+            "set_inputnpu",
             " bad",
             "bad\u{202e}x",
         ] {
@@ -1032,7 +1144,8 @@ mod tests {
         assert_eq!(s.remember("set_fan", &[json!(50)], old_basis, || true), Ok(Saved::Added));
         let id = list_in(&root, 99).unwrap().remove(0).id;
         assert!(revoke_in(&root, 99, &id));
-        assert_eq!(s.epoch(), Some(1));
+        let fresh_basis = s.epoch().unwrap();
+        assert_ne!(fresh_basis, old_basis);
         assert!(!s.allowed("set_fan", &[json!(50)]));
 
         // A save authorized before the revoke (older epoch) must not write back
@@ -1050,14 +1163,23 @@ mod tests {
 
         // A fresh decision observed after the revoke can be saved again, which
         // is how the UI re-asks and the user re-approves.
-        let fresh_basis = s.epoch().unwrap();
-        assert_eq!(fresh_basis, 1);
         assert_eq!(s.remember("set_fan", &[json!(50)], fresh_basis, || true), Ok(Saved::Added));
         assert!(s.allowed("set_fan", &[json!(50)]));
 
-        // Revoking a missing id changes neither records nor epoch.
-        assert!(!revoke_in(&root, 99, &"f".repeat(64)));
-        assert_eq!(s.epoch(), Some(1));
+        // A valid revoke of a missing id is still a barrier: it must advance the
+        // epoch so an older in-flight save cannot recreate anything.
+        assert_eq!(revoke_in_outcome(&root, 99, &"f".repeat(64)), RevokeOutcome::NotFound);
+        let after_barrier = s.epoch().unwrap();
+        assert_ne!(after_barrier, fresh_basis);
+        assert_eq!(
+            s.remember("set_fan", &[json!(60)], fresh_basis, || true),
+            Err(RememberError::Stale)
+        );
+        assert!(s.allowed("set_fan", &[json!(50)]));
+        assert!(!s.allowed("set_fan", &[json!(60)]));
+        assert_eq!(list_in(&root, 99).unwrap().len(), 1);
+        assert_eq!(s.remember("set_fan", &[json!(60)], after_barrier, || true), Ok(Saved::Added));
+        assert!(s.allowed("set_fan", &[json!(60)]));
     }
 
     #[test]
@@ -1070,7 +1192,8 @@ mod tests {
         // First open: default deny, user chooses Always allow.
         let first = scope_at(&root, 7, &p, &code_a());
         assert!(!first.allowed("set_profile", &args));
-        assert_eq!(first.remember("set_profile", &args, 0, || true), Ok(Saved::Added));
+        let first_basis = first.epoch().unwrap();
+        assert_eq!(first.remember("set_profile", &args, first_basis, || true), Ok(Saved::Added));
         assert!(first.allowed("set_profile", &args));
 
         // Reopen the same plugin (new Bundle/Scope, same native identity and
@@ -1096,9 +1219,10 @@ mod tests {
         let p = plugin("PowerTools", Some("1.4.0"), false);
         let s = scope_at(&root, 7, &p, &code_a());
         let basis = s.epoch().unwrap();
-        assert_eq!(basis, 0);
 
         assert!(s.bindable("set_tdp", &[json!(10)]));
+        assert!(s.bindable("input", &[json!(10)]));
+        assert!(!s.bindable("npuclock", &[json!(10)]));
         assert!(!s.bindable("set_*", &[json!(10)]));
         assert!(!s.bindable("set_npu_power_mode", &[json!(10)]));
         let mut nested = json!(0);
@@ -1110,14 +1234,18 @@ mod tests {
         assert_eq!(s.remember("set_tdp", &[json!(10)], basis, || true), Ok(Saved::Added));
         assert_eq!(s.remember("set_tdp", &[json!(12)], basis, || true), Ok(Saved::Added));
         // Revoking by method+args removes only the exact record, and bumps the
-        // epoch exactly once (a second attempt finds nothing to remove).
+        // epoch. A second explicit revoke finds no record but is still a barrier.
         assert!(s.revoke_method("set_tdp", &[json!(10)]));
+        let after_first = s.epoch().unwrap();
+        assert_ne!(after_first, basis);
         assert!(!s.revoke_method("set_tdp", &[json!(10)]));
-        assert_eq!(s.epoch(), Some(1));
+        let after_second = s.epoch().unwrap();
+        assert_ne!(after_second, after_first);
         assert!(!s.allowed("set_tdp", &[json!(10)]));
         assert!(s.allowed("set_tdp", &[json!(12)]));
+        // An unbindable method cannot own a record or an in-flight save.
         assert!(!s.revoke_method("set_*", &[json!(12)]));
-        assert_eq!(s.epoch(), Some(1));
+        assert_eq!(s.epoch(), Some(after_second));
     }
 
     #[test]
@@ -1128,7 +1256,8 @@ mod tests {
         let args = [json!(60)];
 
         let s = scope_at(&root, 99, &p, &code_a());
-        assert_eq!(s.remember("set_fan", &args, 0, || true), Ok(Saved::Added));
+        let first_basis = s.epoch().unwrap();
+        assert_eq!(s.remember("set_fan", &args, first_basis, || true), Ok(Saved::Added));
 
         let reloaded = scope_at(&root, 99, &p, &code_a());
         assert!(reloaded.allowed("set_fan", &args));
@@ -1146,7 +1275,6 @@ mod tests {
 
         // Cross-owner file copy fails closed (owner tag and record id differ).
         let basis = reloaded.epoch().unwrap();
-        assert_eq!(basis, 1);
         assert!(reloaded.remember("set_fan", &args, basis, || true).is_ok());
         let path_99 = owner_path(&root, 99);
         let path_100 = owner_path(&root, 100);
@@ -1165,7 +1293,7 @@ mod tests {
         fs::write(&path_99, b"{corrupt").unwrap();
         assert!(list_in(&root, 99).is_none());
         assert!(!reloaded.allowed("set_fan", &args));
-        assert!(!revoke_in(&root, 99, &entries[0].id));
+        assert_eq!(revoke_in_outcome(&root, 99, &entries[0].id), RevokeOutcome::Failed);
 
         // Symlinked grant file fails closed.
         let decoy = tmp.path().join("decoy.json");
@@ -1194,7 +1322,7 @@ mod tests {
         symlink(&real_dir, &link_root).unwrap();
         let s_link = scope_in(link_root.clone(), 99, &p, &code_a(), false).unwrap();
         assert!(list_in(&link_root, 99).is_none());
-        assert!(s_link.remember("set_fan", &args, 0, || true).is_err());
+        assert!(s_link.remember("set_fan", &args, basis, || true).is_err());
     }
 
     #[test]
@@ -1236,7 +1364,7 @@ mod tests {
         // After the race the store is intact and a fresh basis (post-revoke)
         // saves every remaining record, which proves no update was lost.
         let frozen = s.epoch().unwrap();
-        assert_eq!(frozen, 1);
+        assert_ne!(frozen, old_basis);
         for w in 20..30 {
             assert!(matches!(
                 s.remember("set_tdp", &[json!(w)], frozen, || true),
@@ -1248,5 +1376,236 @@ mod tests {
         }
         assert!(!s.allowed("set_tdp", &[json!(10)]));
         assert_eq!(list_in(&root, 55).unwrap().len(), 11);
+    }
+
+    #[test]
+    fn missing_record_revoke_is_a_barrier_and_deleted_store_cannot_restore_old_basis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("FanControl", Some("2.1"), true);
+        let s = scope_at(&root, 99, &p, &code_a());
+        let old_basis = s.epoch().unwrap();
+        assert_ne!(old_basis, 0);
+
+        // A valid request with no record yet still advances the persisted epoch.
+        assert_eq!(revoke_in_outcome(&root, 99, &"f".repeat(64)), RevokeOutcome::NotFound);
+        let after_barrier = s.epoch().unwrap();
+        assert_ne!(after_barrier, old_basis);
+        assert_eq!(
+            s.remember("set_fan", &[json!(50)], old_basis, || true),
+            Err(RememberError::Stale)
+        );
+        assert!(!s.allowed("set_fan", &[json!(50)]));
+
+        assert_eq!(s.remember("set_fan", &[json!(50)], after_barrier, || true), Ok(Saved::Added));
+
+        // Deleting the whole grants directory must not let the old epoch come
+        // back. A save with the old basis fails closed; a fresh epoch gets a
+        // new random starting value.
+        fs::remove_dir_all(root.join("decky-grants")).unwrap();
+        assert_eq!(
+            s.remember("set_fan", &[json!(60)], after_barrier, || true),
+            Err(RememberError::Stale)
+        );
+        assert!(!s.allowed("set_fan", &[json!(60)]));
+        let reset = s.epoch().unwrap();
+        assert_ne!(reset, after_barrier);
+        assert_eq!(s.remember("set_fan", &[json!(60)], reset, || true), Ok(Saved::Added));
+        assert!(s.allowed("set_fan", &[json!(60)]));
+    }
+
+    #[test]
+    fn legacy_epoch_zero_store_is_compatible_but_an_old_basis_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("FanControl", Some("2.1"), true);
+        let s = scope_at(&root, 99, &p, &code_a());
+        let old_basis = s.epoch().unwrap();
+
+        // K07 before this fix wrote epoch 0. It remains a valid store, but an
+        // in-flight basis from the previous store is stale against it.
+        let legacy = format!(
+            r#"{{"format":1,"owner_tag":"{}","epoch":0,"records":[]}}"#,
+            owner_hash(99)
+        );
+        fs::write(owner_path(&root, 99), legacy.as_bytes()).unwrap();
+        assert_eq!(s.epoch(), Some(0));
+        assert!(list_in(&root, 99).is_some());
+        assert_eq!(
+            s.remember("set_fan", &[json!(50)], old_basis, || true),
+            Err(RememberError::Stale)
+        );
+        assert_eq!(s.remember("set_fan", &[json!(50)], 0, || true), Ok(Saved::Added));
+        assert!(s.allowed("set_fan", &[json!(50)]));
+    }
+
+    #[test]
+    fn revoke_failure_is_distinguished_from_missing_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("FanControl", Some("2.1"), true);
+        let s = scope_at(&root, 99, &p, &code_a());
+        let basis = s.epoch().unwrap();
+        assert_eq!(s.remember("set_fan", &[json!(50)], basis, || true), Ok(Saved::Added));
+
+        FAIL_NEXT_REVOKE.with(|flag| flag.set(true));
+        assert_eq!(s.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::Failed);
+        // The failed call must not look like success; the record is still there
+        // for the caller to fail closed on (runtime disables grants).
+        assert!(s.allowed("set_fan", &[json!(50)]));
+        assert_eq!(s.epoch(), Some(basis));
+
+        assert_eq!(s.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::Removed);
+        let after = s.epoch().unwrap();
+        assert_ne!(after, basis);
+        assert!(!s.allowed("set_fan", &[json!(50)]));
+        assert_eq!(s.rollback_created("set_fan", &[json!(50)]), RevokeOutcome::NotFound);
+    }
+
+    #[test]
+    fn remember_error_never_leaves_a_new_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("FanControl", Some("2.1"), true);
+        let s = scope_at(&root, 99, &p, &code_a());
+        let basis = s.epoch().unwrap();
+        // A direct Remember caller (K09) that sees Err must not have a record.
+        assert_eq!(s.remember("set_fan", &[json!(50)], basis, || false), Err(RememberError::Failed));
+        assert!(list_in(&root, 99).unwrap().is_empty());
+        assert!(s.remember("set_fan", &[json!(50)], basis.wrapping_add(1), || true).is_err());
+        assert!(list_in(&root, 99).unwrap().is_empty());
+        // The fresh basis still creates the first record.
+        assert_eq!(s.remember("set_fan", &[json!(50)], basis, || true), Ok(Saved::Added));
+        assert!(s.allowed("set_fan", &[json!(50)]));
+    }
+
+    #[test]
+    fn cross_process_missing_record_revoke_blocks_stale_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("PowerTools", Some("1.0"), false);
+        let s = scope_at(&root, 55, &p, &code_a());
+        let old_basis = s.epoch().unwrap();
+        let ready = tmp.path().join("ready");
+        let go = tmp.path().join("go");
+        let result = tmp.path().join("result");
+        let exe = std::env::current_exe().unwrap();
+        let list = std::process::Command::new(&exe).arg("--list").output().unwrap();
+        let child_name = String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(": test"))
+            .find(|name| name.ends_with("cross_process_child_remember"))
+            .expect("child test is listed")
+            .to_owned();
+        let mut child = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg(&child_name)
+            .arg("--nocapture")
+            .env("AURORA_K07_CROSS_PROCESS", "1")
+            .env("AURORA_K07_ROOT", &root)
+            .env("AURORA_K07_BASIS", old_basis.to_string())
+            .env("AURORA_K07_READY", &ready)
+            .env("AURORA_K07_GO", &go)
+            .env("AURORA_K07_RESULT", &result)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("child exited before ready: {status}");
+            }
+            assert!(std::time::Instant::now() < deadline, "child did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Deny a request that has no record yet in the parent process. The child
+        // is a separate process holding the pre-deny basis.
+        assert_eq!(revoke_in_outcome(&root, 55, &"f".repeat(64)), RevokeOutcome::NotFound);
+        assert_ne!(s.epoch().unwrap(), old_basis);
+        fs::write(&go, b"go").unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "child failed: {status}");
+        assert_eq!(fs::read_to_string(&result).unwrap().trim(), "Stale");
+        assert!(!s.allowed("set_fan", &[json!(10)]));
+        assert!(list_in(&root, 55).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cross_process_child_remember() {
+        let Ok(root) = std::env::var("AURORA_K07_ROOT") else {
+            // Not invoked as the helper process; normal test runs no-op.
+            return;
+        };
+        let basis = std::env::var("AURORA_K07_BASIS").unwrap().parse().unwrap();
+        let ready = std::env::var("AURORA_K07_READY").unwrap();
+        let go = std::env::var("AURORA_K07_GO").unwrap();
+        let result = std::env::var("AURORA_K07_RESULT").unwrap();
+        let p = plugin("PowerTools", Some("1.0"), false);
+        let s = scope_at(Path::new(&root), 55, &p, &code_a());
+        fs::write(&ready, b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !Path::new(&go).exists() {
+            assert!(std::time::Instant::now() < deadline, "parent never signalled");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let outcome = s.remember("set_fan", &[json!(10)], basis, || true);
+        let label = match outcome {
+            Ok(Saved::Added) => "Added",
+            Ok(Saved::Existing) => "Existing",
+            Err(RememberError::Stale) => "Stale",
+            Err(RememberError::Failed) => "Failed",
+        };
+        fs::write(&result, label).unwrap();
+        assert_eq!(label, "Stale");
+    }
+
+    #[test]
+    fn revocation_broadcast_fires_once_for_a_removed_record_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("Wine Cellar", Some("0.1.7"), false);
+        let owner = 0x7a37_0b17u64;
+        let s = scope_at(&root, owner, &p, &code_a());
+        let args = [json!({"endpoint": "ws://localhost:8887/"})];
+        let mut watch = watch_revocations();
+
+        let basis = s.epoch().unwrap();
+        assert_eq!(s.remember("local_bridge_read", &args, basis, || true), Ok(Saved::Added));
+        let id = s.grant_id("local_bridge_read", &args).unwrap();
+
+        assert!(s.revoke_method("local_bridge_read", &args));
+        let mut seen = false;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            match watch.try_recv() {
+                Ok(event) if event.owner == owner && event.id == id => {
+                    seen = true;
+                    break;
+                }
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        assert!(seen, "removing the record must notify in-process bridges");
+
+        // A missing record is still a barrier, but there is nothing to close.
+        assert!(!s.revoke_method("local_bridge_read", &args));
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while std::time::Instant::now() < until {
+            match watch.try_recv() {
+                Ok(event) => assert!(
+                    event.owner != owner || event.id != id,
+                    "a missing-record barrier must not broadcast a removal"
+                ),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
     }
 }

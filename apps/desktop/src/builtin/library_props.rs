@@ -694,7 +694,7 @@ impl Library {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if w::button(ui, t, Some(icons::DOWNLOAD), t!("Install"), w::Kind::Primary, w::Size::Md).clicked() {
-                    self.install_dialog = Some(super::InstallDialog::new(app, ctx));
+                    self.open_install_dialog(ctx, app);
                 }
                 if w::button(ui, t, Some(icons::RESTORE), t!("Restore game backup…"), w::Kind::Secondary, w::Size::Md).clicked() {
                     let dlg = super::super::storage_ui::StorageDialog::Restore(super::super::storage_ui::RestoreDialog::new(ctx));
@@ -796,7 +796,9 @@ impl Library {
             }
         }
         ui.add_space(14.0);
-        if w::button(ui, t, Some(icons::TRASH), t!("Uninstall…"), w::Kind::Danger, w::Size::Sm).clicked() {
+        if !crate::builtin::is_soundtrack_app(&ctx.state, &ctx.local, app)
+            && w::button(ui, t, Some(icons::TRASH), t!("Uninstall…"), w::Kind::Danger, w::Size::Sm).clicked()
+        {
             self.dialog = Some(super::Dialog::Uninstall);
             self.selected = Some(app);
         }

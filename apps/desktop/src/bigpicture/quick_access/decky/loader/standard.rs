@@ -2,7 +2,7 @@
 //! plugin. JavaScript supplies only a method and positional JSON arguments.
 //! See upstream frontend/src/plugin-loader.tsx and backend/decky_loader/{loader,wsrouter}.py.
 
-use super::super::inventory::{Plugin, Status};
+use super::super::inventory::{Plugin, Status, displayable};
 use super::{
     CONNECTION, Failure, LIMIT, Socket, acknowledge, check_session, connect, decode_inventory, inventory_call, request_id,
     valid_label,
@@ -53,7 +53,7 @@ struct Identity {
 
 impl Identity {
     fn from_plugin(plugin: &Plugin) -> Result<Self, Failure> {
-        if !valid_label(&plugin.name) || plugin.name.trim() != plugin.name {
+        if !displayable(&plugin.name) {
             return Err(Failure::Invalid);
         }
         if matches!(plugin.status, Status::Disabled | Status::Missing) {
@@ -61,7 +61,7 @@ impl Identity {
         }
         // The modern backend manifest uses API 1. Frontend connect(2, name)
         // adds visibility handling and uses the same positional wire format.
-        let version = plugin.version.as_deref().filter(|v| valid_label(v)).ok_or(Failure::Version)?;
+        let version = plugin.version.as_deref().filter(|v| displayable(v)).ok_or(Failure::Version)?;
         if plugin.api_version != Some(1)
             || (plugin.name == NPU && version != "0.1.1")
             || plugin.loaded_version.as_deref().is_some_and(|loaded| loaded != version)
@@ -88,6 +88,13 @@ impl Identity {
             } else {
                 Access::Denied
             };
+        }
+        // K09 first phase: Wine Cellar's unmodified 0.1.7 frontend uses only
+        // its own local WebSocket and never calls a Decky backend method.
+        // Refuse every RPC (restart_backend, settings writes, etc.) instead of
+        // offering a confirmation that could restart the backend.
+        if self.name == "Wine Cellar" {
+            return Access::Denied;
         }
         if matches!(method, "set_npu_power_mode" | "set_npu_profile" | "set_vela_service_enabled") {
             return Access::Denied;

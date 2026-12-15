@@ -104,13 +104,13 @@ impl Plugin {
             api_version,
             flags,
         } = serde_json::from_slice(manifest).ok()?;
-        if !valid_label(&name) {
+        if !displayable(&name) {
             return None;
         }
         let version = package
             .and_then(|b| serde_json::from_slice::<Package>(b).ok())
             .map(|p| p.version)
-            .filter(|v| valid_label(v));
+            .filter(|v| displayable(v));
         Some(Self {
             name,
             version,
@@ -255,8 +255,17 @@ mod tests {
         for bad in [b"{}".as_slice(), br#"{"name":"   "}"#, br#"{"name":"a\nb"}"#] {
             assert!(Plugin::parse(bad, None).is_none());
         }
+        // Bidi/zero-width metadata must not reach the trusted consent sheet.
+        assert!(Plugin::parse(br#"{"name":"Bad\u202eName"}"#, None).is_none());
+        assert!(Plugin::parse(br#"{"name":"Zero\u200bWidth"}"#, None).is_none());
         let p = Plugin::parse(br#"{"name":"Vela"}"#, Some(b"not-json")).unwrap();
         assert_eq!(p.version, None);
         assert!(!p.root);
+        let p = Plugin::parse(
+            br#"{"name":"Vela"}"#,
+            Some(br#"{"version":"1.0\u202e"}"#),
+        )
+        .unwrap();
+        assert_eq!(p.version, None);
     }
 }

@@ -3,10 +3,15 @@
 mod runtime;
 mod touch;
 use super::super::{Dir, Press};
-use super::{DrawerRows, Frame, Navigation, error_text, inventory::Plugin, paint, qa_id};
+use super::{
+    DrawerRows, Frame, Navigation, error_text,
+    inventory::{Plugin, displayable},
+    local_bridge::BridgeStatus,
+    paint, qa_id,
+};
 use crate::bigpicture::web_input::WebInput;
 use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
-use i18n::t;
+use i18n::{t, tr};
 use runtime::Fault;
 use serde_json::{Value, json};
 use std::{
@@ -22,18 +27,39 @@ enum Action {
     Decide(u64, bool),
     Remember(u64),
 }
-struct Review {
+pub(super) struct Review {
     id: u64,
     method: String,
     args: String,
     until: Instant,
     persistent: bool,
+    kind: ReviewKind,
 }
-enum Notice {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewKind {
+    Request,
+    // `disclosure` is an i18n key from the trusted declaration; `root` mirrors
+    // the native plugin flag so root plugins still show the warning.
+    LocalBridge { disclosure: &'static str, root: bool },
+}
+impl Review {
+    pub(super) fn bridge(id: u64, until: Instant, persistent: bool, disclosure: &'static str, root: bool) -> Self {
+        Self {
+            id,
+            method: String::new(),
+            args: String::new(),
+            until,
+            persistent,
+            kind: ReviewKind::LocalBridge { disclosure, root },
+        }
+    }
+}
+pub(super) enum Notice {
     Ask(Review),
     Expired(u64),
     Warning(bool),
-    SaveFailed,
+    SaveFailed(u64),
+    Bridge(BridgeStatus),
     Keyboard(Value),
     Back,
     Failure(Fault),
@@ -49,7 +75,8 @@ pub(super) struct Host {
     size: [u32; 2],
     socket_warning: bool,
     warning: bool,
-    save_failed: bool,
+    save_failed: Option<u64>,
+    bridge: Option<BridgeStatus>,
     read_only: bool,
     fixture: bool,
     language: String,
@@ -104,6 +131,47 @@ fn grant_owner(owner: u64, logged_in: bool, isolated: bool) -> Option<u64> {
     (!isolated && logged_in && owner != 0).then_some(owner)
 }
 
+// Native status text for the K09 read-only local connection. The original
+// plugin panel stays visible; this line is the host's own authorization and
+// failure report, never plugin-provided text.
+fn bridge_text(status: BridgeStatus) -> &'static str {
+    match status {
+        BridgeStatus::AuthorizedOnce => {
+            t!("Local read-only connection authorized for this view. Only backend status and notifications are shown; installation, removal, updates, restarts and external links stay disabled.")
+        }
+        BridgeStatus::AuthorizedSaved => {
+            t!("Local read-only connection authorized by a saved permission. Only backend status and notifications are shown; installation, removal, updates, restarts and external links stay disabled.")
+        }
+        BridgeStatus::Denied => t!("The local read-only connection was denied. Reopen the plugin to ask again."),
+        BridgeStatus::Revoked => t!("The local read-only connection was revoked. Reopen the plugin to ask again."),
+        BridgeStatus::Unavailable => {
+            t!("This plugin version or its content did not match the verified local connection declaration. The local connection is unavailable.")
+        }
+        BridgeStatus::BackendUnavailable => {
+            t!("The local backend is not running or could not be verified. The local connection is unavailable.")
+        }
+        BridgeStatus::BackendChanged => t!("The verified local backend changed. The local connection was closed."),
+        BridgeStatus::ReadOnlyRejected => {
+            t!("This local connection is read-only. Installation, removal, cancellation, update checks, backend restarts and Steam restarts are not available.")
+        }
+        BridgeStatus::ToolsUnavailable => {
+            t!("The local compatibility tool list could not be verified, so the backend state was not requested.")
+        }
+        BridgeStatus::Disconnected => {
+            t!("The local backend disconnected. The displayed state may be out of date; reopen the plugin to try again.")
+        }
+        BridgeStatus::MessageRejected => {
+            t!("A local backend message exceeded the safe limit or was invalid, so it was not displayed.")
+        }
+        BridgeStatus::TooManyConnections => {
+            t!("Too many local connections were requested. Only a small number of verified read-only connections are allowed.")
+        }
+        BridgeStatus::ProtocolError => {
+            t!("The local connection received an invalid message and was closed.")
+        }
+    }
+}
+
 impl Host {
     pub(super) fn start(
         f: &mut Frame<'_>,
@@ -117,6 +185,9 @@ impl Host {
         let isolated = fixture || f.app.demo;
         let owner = grant_owner(f.app.state.steam_id, logged_in, isolated);
         let preview = local_preview(plugin, f.app.state.steam_id, logged_in, isolated, disclosure);
+        // K09: the read-only local bridge is never offered to a demo, fixture
+        // or collection-preview view, even if the machine has a real Loader.
+        let bridge_ok = !isolated && preview.is_none();
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
         let read_only = plugin.name == "Odin3 NPU Power";
         let language = info["language"].as_str().unwrap_or_default().to_owned();
@@ -130,7 +201,7 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         f.app._rt.spawn(async move {
-            if let Err(fault) = runtime::run(plugin, info, preview, fixture, size, recv, &client, owner).await {
+            if let Err(fault) = runtime::run(plugin, info, preview, fixture, bridge_ok, size, recv, &client, owner).await {
                 let _ = client.post(Notice::Failure(fault));
             }
             client.ctx.request_repaint();
@@ -146,7 +217,8 @@ impl Host {
             size,
             socket_warning: false,
             warning: false,
-            save_failed: false,
+            save_failed: None,
+            bridge: None,
             read_only,
             fixture,
             language,
@@ -315,7 +387,8 @@ impl Host {
                     self.socket_warning |= socket;
                     self.warning = true;
                 }
-                Notice::SaveFailed => self.save_failed = true,
+                Notice::SaveFailed(id) => self.save_failed = Some(id),
+                Notice::Bridge(status) => self.bridge = Some(status),
                 Notice::Keyboard(v) => self.keyboard_request(v),
             }
         }
@@ -335,6 +408,14 @@ impl Host {
             }
         }
         let current = self.reviews.front().map(|r| r.id);
+        // A failure belongs to the request that produced it. Once a different
+        // request is at the front, clear the old note instead of attaching it
+        // to the new request.
+        if let Some(failed) = self.save_failed
+            && current.is_some_and(|id| id != failed)
+        {
+            self.save_failed = None;
+        }
         if self.focused_review != current {
             self.focused_review = current;
             self.cancel_touch();
@@ -402,29 +483,54 @@ impl Host {
     // created. It shows the full method and arguments, keeps Deny as the
     // default focus, and never activates on a held/repeated Enter or Space.
     fn review_sheet(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
-        let (id, until, persistent, text) = {
+        let (id, until, persistent, kind, text) = {
             let review = self.reviews.front()?;
-            (review.id, review.until, review.persistent, format!("{}\n{}", review.method, review.args))
+            let text = if matches!(review.kind, ReviewKind::Request) {
+                format!("{}\n{}", review.method, review.args)
+            } else {
+                String::new()
+            };
+            (review.id, review.until, review.persistent, review.kind, text)
         };
-        rows.heading(t!("Plugin request"));
+        // Never let bidi/zero-width metadata spoof the trusted consent sheet,
+        // even if a caller bypassed the inventory/identity label checks.
+        let unknown = t!("Unknown");
+        let name = if displayable(name) { name } else { unknown };
+        let version = if displayable(version) { version } else { unknown };
+        let local = matches!(kind, ReviewKind::LocalBridge { .. });
+        rows.heading(if local {
+            t!("Local read-only connection")
+        } else {
+            t!("Plugin request")
+        });
         rows.note(&t!("{name} · {version}", name = name, version = version));
-        if self.save_failed {
+        if self.save_failed == Some(id) {
             rows.note(t!("Could not save permanent permission. The request was not run."));
         }
         if root {
             rows.note(t!("This plugin requests root access."));
         }
-        rows.note(t!("This method may change settings. Check the method and its arguments."));
-        let msg = paint::wrapped(
-            rows.ui.painter(),
-            pos2(rows.span.min + rows.s * 4., rows.y),
-            &text,
-            w::font_medium(rows.s * 17.5),
-            rows.theme.text,
-            rows.span.span() - 8. * rows.s,
-            usize::MAX,
-        );
-        rows.y = msg.bottom() + 16. * rows.s;
+        match kind {
+            ReviewKind::LocalBridge { disclosure, .. } => {
+                rows.note(tr(disclosure));
+                rows.note(t!(
+                    "This connection only reads local backend status. Installation, removal, cancellation, update checks, backend restarts, Steam restarts and external links remain disabled."
+                ));
+            }
+            ReviewKind::Request => {
+                rows.note(t!("This method may change settings. Check the method and its arguments."));
+                let msg = paint::wrapped(
+                    rows.ui.painter(),
+                    pos2(rows.span.min + rows.s * 4., rows.y),
+                    &text,
+                    w::font_medium(rows.s * 17.5),
+                    rows.theme.text,
+                    rows.span.span() - 8. * rows.s,
+                    usize::MAX,
+                );
+                rows.y = msg.bottom() + 16. * rows.s;
+            }
+        }
         let repeated = rows.ui.input(|i| {
             i.events.iter().any(|e| {
                 matches!(
@@ -446,13 +552,21 @@ impl Host {
             && rows.button(
                 qa_id("decky-allow").with(id),
                 icons::CHECK,
-                t!("Allow once"),
-                if persistent { t!("One time") } else { "" },
+                if local { t!("Allow this view") } else { t!("Allow once") },
+                if persistent && local {
+                    t!("This view")
+                } else if persistent {
+                    t!("One time")
+                } else {
+                    ""
+                },
                 !persistent,
             )
             && can_activate;
         let remember = if persistent && ready {
-            rows.note(if root {
+            rows.note(if local {
+                t!("Always allow remembers this local read-only connection for this account, plugin version and verified content.")
+            } else if root {
                 t!("Always allow saves permanent root permission for this plugin version, method, and exact arguments.")
             } else {
                 t!("Always allow saves permanent permission for this plugin version, method, and exact arguments.")
@@ -497,7 +611,8 @@ impl Host {
             return self.review(rows, plugin);
         }
         let status = if self.read_only { t!("Read only") } else { "" };
-        if rows.button(qa_id("decky-back"), icons::BACK, &plugin.name, status, false) {
+        let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
+        if rows.button(qa_id("decky-back"), icons::BACK, name, status, false) {
             return Some(Navigation::Back);
         }
         if let Some(err) = self.failure {
@@ -508,8 +623,11 @@ impl Host {
             });
             return None;
         }
-        if self.save_failed {
+        if self.save_failed.is_some() {
             rows.note(t!("Could not save permanent permission. The request was not run."));
+        }
+        if let Some(status) = self.bridge {
+            rows.note(bridge_text(status));
         }
         if self.socket_warning {
             rows.note(t!("This plugin needs a separate connection. Its backend is unavailable."));
@@ -557,7 +675,8 @@ mod tests {
             size: [400, 320],
             socket_warning: false,
             warning: false,
-            save_failed: false,
+            save_failed: None,
+            bridge: None,
             read_only: false,
             fixture: true,
             language: "schinese".into(),
@@ -590,6 +709,7 @@ mod tests {
                 args: "[]".into(),
                 until: Instant::now() + Duration::from_secs(30),
                 persistent: true,
+                kind: ReviewKind::Request,
             };
             assert!(events.try_send(Notice::Ask(review)).is_ok());
             assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-deny"))));
@@ -629,6 +749,7 @@ mod tests {
                         args: "[]".into(),
                         until: Instant::now() + Duration::from_secs(5),
                         persistent: true,
+                        kind: ReviewKind::Request,
                     }))
                     .is_ok()
             );
@@ -791,16 +912,49 @@ mod tests {
                     args: "[50]".into(),
                     until: Instant::now() + Duration::from_secs(30),
                     persistent: true,
+                    kind: ReviewKind::Request,
                 }))
                 .is_ok()
         );
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
-        assert!(events.try_send(Notice::SaveFailed).is_ok());
+        assert!(events.try_send(Notice::SaveFailed(1)).is_ok());
         assert!(h.update(&ctx).is_none());
-        assert!(h.save_failed && h.failure.is_none());
+        assert_eq!(h.save_failed, Some(1));
+        assert!(h.failure.is_none());
         // A failed save must never approve or deny the pending request silently.
         assert_eq!(h.reviews.len(), 1);
         assert_eq!(h.focused_review, Some(1));
+    }
+
+    #[test]
+    fn save_failed_note_is_scoped_to_the_failing_request() {
+        let (mut h, events, _input) = harness();
+        let ctx = egui::Context::default();
+        for id in 1..=2 {
+            assert!(
+                events
+                    .try_send(Notice::Ask(Review {
+                        id,
+                        method: "set_fan".into(),
+                        args: "[50]".into(),
+                        until: Instant::now() + Duration::from_secs(30),
+                        persistent: true,
+                        kind: ReviewKind::Request,
+                    }))
+                    .is_ok()
+            );
+        }
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert!(events.try_send(Notice::SaveFailed(1)).is_ok());
+        assert!(h.update(&ctx).is_none());
+        assert_eq!(h.save_failed, Some(1));
+
+        // When another request becomes the front review, the old request's
+        // failure must not be shown as if it belonged to the new request.
+        assert!(events.try_send(Notice::Expired(1)).is_ok());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(h.reviews.front().map(|r| r.id), Some(2));
+        assert_eq!(h.save_failed, None);
     }
 
     #[test]
@@ -819,6 +973,7 @@ mod tests {
                         args: "[50]".into(),
                         until: Instant::now() + Duration::from_secs(30),
                         persistent: true,
+                        kind: ReviewKind::Request,
                     }))
                     .is_ok()
             );
@@ -833,6 +988,30 @@ mod tests {
         // No consent can be emitted after the failure.
         assert!(!h.input(Press::B));
         assert!(!h.input(Press::A));
+    }
+
+    #[test]
+    fn local_bridge_review_is_read_only_and_defaults_to_deny() {
+        let (mut h, events, mut input) = harness();
+        let ctx = egui::Context::default();
+        let review_id = super::super::local_bridge::REVIEW_ID;
+        let until = Instant::now() + Duration::from_secs(30);
+        let review = Review::bridge(review_id, until, false, "Synthetic read-only disclosure", false);
+        assert!(events.try_send(Notice::Ask(review)).is_ok());
+        // Deny is the default focus for a local bridge authorization too.
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert!(h.input(Press::B));
+        let Ok(Action::Decide(id, allow)) = input.try_recv() else { panic!() };
+        assert_eq!(id, review_id);
+        assert!(!allow, "Back/Deny must never approve a local bridge");
+        assert!(h.reviews.is_empty());
+
+        // A native bridge status is a note, not a host failure.
+        assert!(events.try_send(Notice::Bridge(BridgeStatus::BackendUnavailable)).is_ok());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-back"))));
+        assert_eq!(h.bridge, Some(BridgeStatus::BackendUnavailable));
+        assert!(h.failure.is_none() && h.save_failed.is_none());
+        assert!(!bridge_text(BridgeStatus::BackendUnavailable).is_empty());
     }
 
     #[test]
@@ -857,6 +1036,7 @@ mod tests {
                         args: long_args.clone(),
                         until: Instant::now() + Duration::from_secs(30),
                         persistent: true,
+                        kind: ReviewKind::Request,
                     }))
                     .is_ok()
             );
@@ -919,7 +1099,18 @@ mod tests {
         assert!(scroll.pos > 0.0);
 
         // Redraw at the scrolled position and verify the third choice is inside
-        // the viewport and key-repeat Enter does not approve.
+        // the viewport and key-repeat Enter does not approve. egui 0.37 only
+        // sets Key.repeat for a key already present in keys_down, so establish
+        // the pressed state in one frame and send the repeat event in the next.
+        let enter_down = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut h, &mut focus, &mut scroll, None, false, vec![enter_down]);
+        assert!(input.try_recv().is_err());
         let repeat_enter = egui::Event::Key {
             key: egui::Key::Enter,
             physical_key: Some(egui::Key::Enter),
@@ -932,7 +1123,16 @@ mod tests {
         assert!(viewport.contains_rect(rect));
         assert!(input.try_recv().is_err());
 
-        // A clean press activates Always allow -> Action::Remember(1).
+        // Release, then a clean press activates Always allow -> Action::Remember(1).
+        let enter_up = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut h, &mut focus, &mut scroll, None, false, vec![enter_up]);
+        assert!(input.try_recv().is_err());
         draw(&mut h, &mut focus, &mut scroll, None, true, vec![]);
         assert!(matches!(input.try_recv(), Ok(Action::Remember(1))));
         assert!(input.try_recv().is_err());
@@ -965,6 +1165,7 @@ mod tests {
                     args: "[50]".into(),
                     until: Instant::now() + Duration::from_secs(30),
                     persistent: false,
+                    kind: ReviewKind::Request,
                 }))
                 .is_ok()
         );
@@ -1003,10 +1204,12 @@ mod tests {
         step(&mut h, &mut focus, Some(Dir::Down));
         assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
 
-        // Notice::SaveFailed marks save_failed without failing the host and renders a visible note.
-        assert!(events.try_send(Notice::SaveFailed).is_ok());
+        // Notice::SaveFailed(id) marks that request failed without failing the host
+        // and renders a visible note for it.
+        assert!(events.try_send(Notice::SaveFailed(1)).is_ok());
         assert!(h.update(&ctx).is_none());
-        assert!(h.save_failed && h.failure.is_none());
+        assert_eq!(h.save_failed, Some(1));
+        assert!(h.failure.is_none());
         let y_after_save_failed = step(&mut h, &mut focus, None);
         assert!(y_after_save_failed > y_before_save_failed);
 
@@ -1022,6 +1225,7 @@ mod tests {
                     args: "[60]".into(),
                     until: Instant::now() - Duration::from_secs(1),
                     persistent: true,
+                    kind: ReviewKind::Request,
                 }))
                 .is_ok()
         );

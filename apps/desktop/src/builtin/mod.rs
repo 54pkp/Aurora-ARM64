@@ -78,6 +78,72 @@ pub fn entries<'a>(state: &'a client::State, local: &'a local::LocalState) -> Ve
     out
 }
 
+/// One row of the soundtrack decision. PICS `music` wins even if the manifest
+/// row fell back to `common`; a real `steamapps/music` path is the offline
+/// fallback. Use [`is_soundtrack_app`] for the whole app (all copies).
+pub(crate) fn is_soundtrack_entry(
+    owned: Option<&model::OwnedApp>,
+    local: Option<&model::InstalledGame>,
+) -> bool {
+    local::app_is_soundtrack(owned.map(|o| o.kind.as_str()), local.is_some_and(local::is_soundtrack))
+}
+
+fn has_music_copy(local: &local::LocalState, id: model::AppId) -> bool {
+    if local.games.iter().any(|g| g.app_id == id && is_soundtrack_entry(None, Some(g))) {
+        return true;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if local.installations.iter().any(|g| g.app_id == id && is_soundtrack_entry(None, Some(g))) {
+        return true;
+    }
+    false
+}
+
+/// Unified soundtrack classification: PICS kind plus every known copy (not
+/// only the AppId-deduplicated `games` list on ARM).
+pub(crate) fn is_soundtrack_app(
+    state: &client::State,
+    local: &local::LocalState,
+    id: model::AppId,
+) -> bool {
+    let owned = state.apps.as_ref().and_then(|apps| apps.get(&id));
+    is_soundtrack_entry(owned, None) || has_music_copy(local, id)
+}
+
+fn music_copy_from(game: &model::InstalledGame, owned_music: bool) -> Option<model::InstalledGame> {
+    let dir = local::music_content_dir(game, owned_music)?;
+    let mut copy = game.clone();
+    copy.install_dir = dir;
+    Some(copy)
+}
+
+/// The real audio folder of an app, if it is a soundtrack and its content is
+/// present. Resolves a same-named `common` manifest row to
+/// `steamapps/music/<folder>` when that folder exists.
+pub(crate) fn music_copy(
+    state: &client::State,
+    local: &local::LocalState,
+    id: model::AppId,
+) -> Option<model::InstalledGame> {
+    if !is_soundtrack_app(state, local, id) {
+        return None;
+    }
+    let owned_music = state.apps.as_ref().and_then(|apps| apps.get(&id))
+        .is_some_and(|o| local::is_music_kind(&o.kind));
+    if let Some(copy) = local.games.iter().filter(|g| g.app_id == id)
+        .find_map(|g| music_copy_from(g, owned_music))
+    {
+        return Some(copy);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(copy) = local.installations.iter().filter(|g| g.app_id == id)
+        .find_map(|g| music_copy_from(g, owned_music))
+    {
+        return Some(copy);
+    }
+    None
+}
+
 /// Steam returns free prices as untranslated English text. Map those labels
 /// to the existing localization keys without touching real currency amounts.
 fn free_price_key(label: &str) -> Option<&'static str> {
@@ -146,5 +212,86 @@ mod price_label_tests {
         assert_eq!(free_price_key("$19.99"), None);
         assert_eq!(localized_price_label("$19.99"), "$19.99");
         assert_eq!(localized_price_label("4 480₸"), "4 480₸");
+    }
+}
+
+#[cfg(test)]
+mod soundtrack_tests {
+    use super::*;
+    use model::InstallState;
+    use std::path::Path;
+
+    fn owned(id: model::AppId, kind: &str) -> model::OwnedApp {
+        model::OwnedApp { app_id: id, kind: kind.into(), ..Default::default() }
+    }
+
+    fn state(apps: Vec<model::OwnedApp>) -> client::State {
+        let mut state = client::State::default();
+        state.apps = Some(apps.into_iter().map(|app| (app.app_id, app)).collect());
+        state
+    }
+
+    fn row(id: model::AppId, dir: &Path) -> model::InstalledGame {
+        model::InstalledGame {
+            app_id: id,
+            name: "Track".into(),
+            install_dir: dir.to_owned(),
+            library: Path::new("/fixture").into(),
+            size_on_disk: 2048,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn soundtrack_app_checks_pics_kind_and_all_local_copies() {
+        let common = row(10, Path::new("/fixture/steamapps/common/Same"));
+        let music = row(10, Path::new("/fixture/steamapps/music/Same"));
+        let mut local = local::LocalState { games: vec![common.clone()], ..Default::default() };
+
+        // PICS music wins even though the manifest row fell back to common.
+        assert!(is_soundtrack_app(&state(vec![owned(10, "music")]), &local, 10));
+        // A normal game in common stays a game.
+        assert!(!is_soundtrack_app(&state(vec![owned(10, "game")]), &local, 10));
+        // Offline, no PICS, common-only: path fallback cannot tell it is audio.
+        assert!(!is_soundtrack_app(&state(vec![]), &local, 10));
+        // Offline, no PICS, real music path: path fallback classifies it.
+        local.games = vec![music];
+        assert!(is_soundtrack_app(&state(vec![]), &local, 10));
+        // ARM keeps the deduplicated game row but all copies live in installations.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            local.games = vec![common];
+            local.installations = vec![row(10, Path::new("/fixture/steamapps/music/Same"))];
+            assert!(is_soundtrack_app(&state(vec![]), &local, 10));
+        }
+    }
+
+    #[test]
+    fn music_copy_resolves_a_same_named_music_folder() {
+        let base = std::env::temp_dir().join(format!("sir-desktop-music-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let common = base.join("steamapps/common/Same");
+        let music = base.join("steamapps/music/Same");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir_all(&music).unwrap();
+        let mut common_row = row(10, &common);
+        common_row.library = base.clone();
+        let local = local::LocalState { games: vec![common_row.clone()], ..Default::default() };
+        let music_state = state(vec![owned(10, "music")]);
+
+        let resolved = music_copy(&music_state, &local, 10).expect("owned music resolves the real audio folder");
+        assert_eq!(resolved.install_dir, music);
+        // A game with the same common row must not resolve audio.
+        assert!(music_copy(&state(vec![owned(10, "game")]), &local, 10).is_none());
+        assert!(music_copy(&state(vec![]), &local, 10).is_none());
+
+        // Missing music content is never reported as downloaded audio.
+        std::fs::remove_dir_all(&music).unwrap();
+        assert!(music_copy(&music_state, &local, 10).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

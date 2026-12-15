@@ -4,13 +4,14 @@ use super::super::{
     bundle::{self, Bundle},
     grants,
     inventory::Plugin,
+    local_bridge::{self, BridgeCommand, BridgeOutput, BridgeStatus, Prepared},
     loader::{
         self,
         standard::{self, Access, Approval, Session},
     },
     renderer, services,
 };
-use super::{Action, Notice, Review};
+use super::{Action, Notice, Review, ReviewKind};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -70,6 +71,7 @@ struct Request {
 struct Wait {
     until: Instant,
     persistent: bool,
+    basis: Option<u64>,
     req: Request,
 }
 #[derive(Default)]
@@ -125,9 +127,16 @@ impl Queue {
     #[cfg(test)]
     fn ask_with(&mut self, req: Request, now: Instant, persistent: bool) -> Option<Review> {
         let pretty = reviewable(&req.args)?;
-        self.ask_checked(req, pretty, now, persistent)
+        self.ask_checked(req, pretty, now, persistent, None)
     }
-    fn ask_checked(&mut self, req: Request, pretty: String, now: Instant, persistent: bool) -> Option<Review> {
+    fn ask_checked(
+        &mut self,
+        req: Request,
+        pretty: String,
+        now: Instant,
+        persistent: bool,
+        basis: Option<u64>,
+    ) -> Option<Review> {
         if self.pending.len() >= PENDING || self.is_denied(&req.method, &req.args) {
             return None;
         }
@@ -141,8 +150,14 @@ impl Queue {
             args: pretty,
             until,
             persistent,
+            kind: ReviewKind::Request,
         };
-        self.pending.insert(req.id, Wait { until, persistent, req });
+        self.pending.insert(req.id, Wait {
+            until,
+            persistent,
+            basis,
+            req,
+        });
         Some(review)
     }
     fn cancel(&mut self, msg: &Value) -> R<u64> {
@@ -158,9 +173,13 @@ impl Queue {
         let approval = (allow && now < wait.until).then(|| self.next_approval().1);
         Some((wait.req, approval))
     }
-    fn take_remember(&mut self, id: u64, now: Instant) -> Option<(Request, Option<(Instant, bool)>)> {
+    fn take_remember(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> Option<(Request, Option<(Instant, bool, Option<u64>)>)> {
         let wait = self.pending.remove(&id)?;
-        let fresh = (now < wait.until).then_some((wait.until, wait.persistent));
+        let fresh = (now < wait.until).then_some((wait.until, wait.persistent, wait.basis));
         Some((wait.req, fresh))
     }
 }
@@ -409,6 +428,7 @@ enum SaveOutcome {
     Invalidated,
     Revoked,
     Stale,
+    CleanupFailed,
 }
 
 enum GrantOp {
@@ -416,6 +436,7 @@ enum GrantOp {
         req: Request,
         pretty: String,
         generation: u64,
+        basis: Option<u64>,
         outcome: CheckOutcome,
     },
     Save {
@@ -445,8 +466,8 @@ fn check_grant(
     Box::pin(async move {
         let method = req.method.clone();
         let args = req.args.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            if events.is_closed()
+        let (outcome, basis) = tokio::task::spawn_blocking(move || {
+            let outcome = if events.is_closed()
                 || cancelled.load(Ordering::Acquire)
                 || generation.load(Ordering::Acquire) != expected_gen
             {
@@ -457,15 +478,26 @@ fn check_grant(
                 CheckOutcome::Allowed
             } else {
                 CheckOutcome::Ask
-            }
+            };
+            // Capture the basis with the review, not when the user later clicks
+            // Always allow. A revocation/denial that lands between the sheet
+            // appearing and the click then makes this save Stale instead of
+            // being bypassed by a newly-read epoch.
+            let basis = if matches!(outcome, CheckOutcome::Ask) {
+                grant.scope.epoch()
+            } else {
+                None
+            };
+            (outcome, basis)
         })
         .await
-        .unwrap_or(CheckOutcome::Invalidated);
+        .unwrap_or((CheckOutcome::Invalidated, None));
         guard.disarm();
         GrantOp::Check {
             req,
             pretty,
             generation: expected_gen,
+            basis,
             outcome,
         }
     })
@@ -508,8 +540,7 @@ fn save_grant(
                     if token.is_valid() {
                         SaveOutcome::Saved { created: true }
                     } else {
-                        let _ = grant.scope.revoke_method(&method, &args);
-                        SaveOutcome::Revoked
+                        cleanup_outcome(grant.scope.revoke_method_outcome(&method, &args))
                     }
                 }
                 Ok(grants::Saved::Existing) => {
@@ -545,13 +576,33 @@ fn save_grant(
 }
 
 // Roll back a record this approval created when the Loader call cannot run.
-async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> bool {
+fn cleanup_outcome(outcome: grants::RevokeOutcome) -> SaveOutcome {
+    match outcome {
+        grants::RevokeOutcome::Failed => SaveOutcome::CleanupFailed,
+        grants::RevokeOutcome::Removed | grants::RevokeOutcome::NotFound => SaveOutcome::Revoked,
+    }
+}
+
+fn is_cleanup_failure(outcome: grants::RevokeOutcome) -> bool {
+    matches!(outcome, grants::RevokeOutcome::Failed)
+}
+
+fn invalidate_grants<T>(grants: &mut Option<T>, view_gen: &ViewGen) -> bool {
+    if grants.take().is_some() {
+        view_gen.advance();
+        true
+    } else {
+        false
+    }
+}
+
+async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> grants::RevokeOutcome {
     let grant = grant.clone();
     let method = method.to_owned();
     let args = args.to_vec();
-    tokio::task::spawn_blocking(move || grant.scope.revoke_method(&method, &args))
+    tokio::task::spawn_blocking(move || grant.scope.revoke_method_outcome(&method, &args))
         .await
-        .unwrap_or(false)
+        .unwrap_or(grants::RevokeOutcome::Failed)
 }
 
 pub(super) async fn run(
@@ -559,6 +610,7 @@ pub(super) async fn run(
     mut info: Value,
     preview: Option<super::super::collection_preview::Preview>,
     fixture: bool,
+    bridge_ok: bool,
     size: [u32; 2],
     mut actions: mpsc::Receiver<Action>,
     client: &Client,
@@ -606,11 +658,30 @@ pub(super) async fn run(
     info["name"] = json!(plugin.name);
     info["version"] = json!(plugin.version);
     info["visible"] = Value::Bool(true);
-    info["readOnly"] = Value::Bool(plugin.name == "Odin3 NPU Power");
+    // K09: only a declared plugin with a matching identity/content gets the
+    // read-only local bridge. The switch is default off for this first phase.
+    let source = std::mem::take(&mut bundle.source);
+    let bundle = Arc::new(bundle);
+    let bridge = local_bridge::prepare(
+        &plugin,
+        &bundle,
+        &info,
+        owner,
+        grant.as_ref().map(|(_, scope)| scope),
+        fixture,
+        bridge_ok,
+    );
+    // The page's services become read-only when the local bridge is advertised
+    // (contexts.js splits UI interactivity from service readOnly).
+    // The native header's "Read only" label is still reserved for NPU only.
+    info["readOnly"] = Value::Bool(plugin.name == "Odin3 NPU Power" || matches!(&bridge, Prepared::Ready(_)));
     let mut data = info.clone();
-    data["source"] = Value::String(std::mem::take(&mut bundle.source));
+    data["source"] = Value::String(source);
+    if let Prepared::Ready(config) = &bridge {
+        data["localBridge"] = config.advertisement();
+    }
     let grants = grant.map(|(fingerprint, scope)| GrantState {
-        bundle: Arc::new(bundle),
+        bundle: Arc::clone(&bundle),
         fingerprint,
         scope,
     });
@@ -625,7 +696,7 @@ pub(super) async fn run(
     let result = tokio::select! {
         biased;
         _=client.events.closed()=>Ok(()),
-        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive, grants)=>result,
+        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive, grants, bridge)=>result,
     };
     drop(write);
     drop(receive);
@@ -647,7 +718,26 @@ async fn serve<'a>(
     write: &mpsc::Sender<Value>,
     receive: &mut mpsc::Receiver<renderer::Event>,
     mut grants: Option<GrantState>,
+    bridge: Prepared,
 ) -> R<()> {
+    // K09 bridge manager: one per plugin view. `bridge_cmd` drives it and
+    // `bridge_out` carries page events, native status and authorization sheets
+    // back through the same serve loop (one writer for the page channel).
+    let (bridge_cmd, mut bridge_out, _bridge_task) = match bridge {
+        Prepared::Ready(config) => {
+            let (cmd_tx, cmd_rx) = mpsc::channel(32);
+            let (out_tx, out_rx) = mpsc::channel(32);
+            let task = local_bridge::start(config, client.events.clone(), cmd_rx, out_tx);
+            (Some(cmd_tx), Some(out_rx), Some(task))
+        }
+        Prepared::Unavailable => {
+            let _ = client.post(Notice::Bridge(BridgeStatus::Unavailable));
+            (None, None, None)
+        }
+        Prepared::Off => (None, None, None),
+    };
+    let mut bridge_alive = bridge_out.is_some();
+    let mut bridge_status: Option<BridgeStatus> = None;
     let view_gen = ViewGen::new();
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
@@ -684,6 +774,21 @@ async fn serve<'a>(
         let can_dispatch = receive.is_empty();
         tokio::select! {
             _=client.events.closed()=>return Ok(()),
+            out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_alive => {
+                match out {
+                    Some(BridgeOutput::Page(data)) => send(write, json!({"action":"bridge","data":data})).await?,
+                    Some(BridgeOutput::Status(status)) => {
+                        if bridge_status != Some(status) {
+                            bridge_status = Some(status);
+                            client.post(Notice::Bridge(status))?;
+                        }
+                    }
+                    Some(BridgeOutput::Ask(review)) => client.post(Notice::Ask(review))?,
+                    Some(BridgeOutput::Expired(id)) => client.post(Notice::Expired(id))?,
+                    Some(BridgeOutput::SaveFailed) => client.post(Notice::SaveFailed(local_bridge::REVIEW_ID))?,
+                    None => bridge_alive = false,
+                }
+            }
             _=sleep_until(start.into()), if !mounted||!painted=>return Err(Fault::Renderer),
             _=sleep_until(deadline.into()), if first.is_some()=>{
                 if let Some((id,_))=first{
@@ -698,7 +803,9 @@ async fn serve<'a>(
                     Some(Action::Page(value))=>send(write,value).await?,
                     Some(Action::Decide(id,allow))=>{
                         if client.events.is_closed(){return Ok(())}
-                        if allow {
+                        if id == local_bridge::REVIEW_ID {
+                            if let Some(tx)=&bridge_cmd { let _=tx.try_send(BridgeCommand::Decide{allow}); }
+                        } else if allow {
                             if let Some((req,approval))=requests.decide(id,true,Instant::now()){
                                 if let Some(a @ Approval::Confirmed(seq))=approval{
                                     if session.is_some(){
@@ -737,9 +844,20 @@ async fn serve<'a>(
                             // commit the cleanup revocation before acknowledging
                             // the denial; a save still in flight has already been
                             // cancelled and cannot recreate the record afterwards.
+                            let mut cleanup_error=false;
                             if let Some(grant)=grants.clone(){
                                 let (method,args)=(req.method.clone(),req.args.clone());
-                                let _=revoke_saved(&grant,&method,&args).await;
+                                let outcome=revoke_saved(&grant,&method,&args).await;
+                                if is_cleanup_failure(outcome){
+                                    cleanup_error=true;
+                                    invalidate_grants(&mut grants,&view_gen);
+                                }
+                            }
+                            // A failed forward barrier or failed cleanup must not
+                            // leave a reusable grant behind. Disable persistent
+                            // grants for this view and tell the user.
+                            if cleanup_error && !client.events.is_closed(){
+                                let _=client.post(Notice::SaveFailed(id));
                             }
                             reply(write,id,Err("Not approved")).await?;
                             for rid in reply_ids{
@@ -753,8 +871,10 @@ async fn serve<'a>(
                     }
                     Some(Action::Remember(id))=>{
                         if client.events.is_closed(){return Ok(())}
-                        if let Some((req,fresh))=requests.take_remember(id,Instant::now()){
-                            let Some((deadline,persistent))=fresh else{
+                        if id == local_bridge::REVIEW_ID {
+                            if let Some(tx)=&bridge_cmd { let _=tx.try_send(BridgeCommand::Remember); }
+                        } else if let Some((req,fresh))=requests.take_remember(id,Instant::now()){
+                            let Some((deadline,persistent,basis))=fresh else{
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
                             };
@@ -762,13 +882,18 @@ async fn serve<'a>(
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
                             }
+                            let Some(basis)=basis else{
+                                client.post(Notice::SaveFailed(id))?;
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            };
                             let Some(grant)=grants.clone() else{
-                                client.post(Notice::SaveFailed)?;
+                                client.post(Notice::SaveFailed(id))?;
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
                             };
                             let Some(s)=session else{
-                                client.post(Notice::SaveFailed)?;
+                                client.post(Notice::SaveFailed(id))?;
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
                             };
@@ -784,14 +909,6 @@ async fn serve<'a>(
                                 reply(write,id,Err("Too many outstanding calls")).await?;
                                 continue;
                             }
-                            // Freeze the revocation epoch the user is approving
-                            // against. A revoke that commits while this save is
-                            // hashing makes the save fail instead of resurrecting.
-                            let Some(basis)=grant.scope.epoch() else{
-                                client.post(Notice::SaveFailed)?;
-                                reply(write,id,Err("Not approved")).await?;
-                                continue;
-                            };
                             let (seq,approval)=requests.next_approval();
                             approvals.reserve(id,seq);
                             let cancelled=Arc::new(AtomicBool::new(false));
@@ -816,20 +933,27 @@ async fn serve<'a>(
                 grant_ops.remove(&id);
                 grant_meta.remove(&id);
                 if client.events.is_closed(){
-                    if let GrantOp::Save{outcome:SaveOutcome::Saved{created:true},grant,req,..}=&op{
-                        let _=revoke_saved(grant,&req.method,&req.args).await;
+                    let cleanup_error=match &op{
+                        GrantOp::Save{outcome:SaveOutcome::CleanupFailed,..}=>true,
+                        GrantOp::Save{outcome:SaveOutcome::Saved{created:true},grant,req,..}=>{
+                            is_cleanup_failure(revoke_saved(grant,&req.method,&req.args).await)
+                        }
+                        _=>false,
+                    };
+                    if cleanup_error {
+                        invalidate_grants(&mut grants,&view_gen);
                     }
                     return Ok(());
                 }
                 match op{
-                    GrantOp::Check{req,pretty,generation,outcome}=>{
+                    GrantOp::Check{req,pretty,generation,basis,outcome}=>{
                         let request_id=req.id;
                         if requests.is_denied(&req.method,&req.args){
                             reply(write,request_id,Err("Not approved")).await?;
                             continue;
                         }
-                        if matches!(outcome,CheckOutcome::Invalidated)&&grants.take().is_some(){
-                            view_gen.advance();
+                        if matches!(outcome,CheckOutcome::Invalidated){
+                            invalidate_grants(&mut grants,&view_gen);
                         }
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
                         match outcome{
@@ -845,8 +969,8 @@ async fn serve<'a>(
                                 _=>reply(write,request_id,Err("Not approved")).await?,
                             },
                             CheckOutcome::Allowed|CheckOutcome::Ask|CheckOutcome::Invalidated=>{
-                                let persistent=fresh_gen;
-                                if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),persistent){
+                                let persistent=fresh_gen&&basis.is_some();
+                                if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),persistent,basis){
                                     // An async plugin may await a reviewed call in its entry point.
                                     // Allow a single extension, bounded by the JS RPC deadline.
                                     if !mounted && !entry_waited {
@@ -862,8 +986,8 @@ async fn serve<'a>(
                     }
                     GrantOp::Save{req,deadline,generation,outcome,grant,seq,approval}=>{
                         let request_id=req.id;
-                        if matches!(outcome,SaveOutcome::Invalidated)&&grants.take().is_some(){
-                            view_gen.advance();
+                        if matches!(outcome,SaveOutcome::Invalidated){
+                            invalidate_grants(&mut grants,&view_gen);
                         }
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
                         match outcome{
@@ -874,12 +998,17 @@ async fn serve<'a>(
                                 if !fresh_gen||expired||denied||!session_ok{
                                     // Nothing may survive an approval that can no
                                     // longer run. Only undo a record we created.
+                                    let mut cleanup_error=false;
                                     if created{
-                                        let _=revoke_saved(&grant,&req.method,&req.args).await;
+                                        let outcome=revoke_saved(&grant,&req.method,&req.args).await;
+                                        if is_cleanup_failure(outcome){
+                                            cleanup_error=true;
+                                            invalidate_grants(&mut grants,&view_gen);
+                                        }
                                     }
                                     approvals.cancel_id(request_id);
-                                    if !denied&&!client.events.is_closed(){
-                                        let _=client.post(Notice::SaveFailed);
+                                    if (cleanup_error||!denied)&&!client.events.is_closed(){
+                                        let _=client.post(Notice::SaveFailed(request_id));
                                     }
                                     reply(write,request_id,Err("Not approved")).await?;
                                 }else{
@@ -888,13 +1017,24 @@ async fn serve<'a>(
                             }
                             SaveOutcome::Failed|SaveOutcome::Stale|SaveOutcome::Invalidated=>{
                                 approvals.cancel_id(request_id);
-                                client.post(Notice::SaveFailed)?;
+                                client.post(Notice::SaveFailed(request_id))?;
                                 reply(write,request_id,Err("Not approved")).await?;
                             }
                             SaveOutcome::Revoked=>{
                                 approvals.cancel_id(request_id);
                                 if fresh_gen&&!client.events.is_closed(){
-                                    let _=client.post(Notice::SaveFailed);
+                                    let _=client.post(Notice::SaveFailed(request_id));
+                                }
+                                reply(write,request_id,Err("Not approved")).await?;
+                            }
+                            SaveOutcome::CleanupFailed=>{
+                                // The record this approval created may still
+                                // exist. Disable persistent grants and fail
+                                // closed; never let a later check reuse it.
+                                approvals.cancel_id(request_id);
+                                invalidate_grants(&mut grants,&view_gen);
+                                if !client.events.is_closed(){
+                                    let _=client.post(Notice::SaveFailed(request_id));
                                 }
                                 reply(write,request_id,Err("Not approved")).await?;
                             }
@@ -937,6 +1077,26 @@ async fn serve<'a>(
                         }
                     }
                     Some("keyboard")=>client.post(Notice::Keyboard(msg))?,
+                    Some("bridge_open")=>{
+                        let id=msg["id"].as_u64().filter(|id| *id>0 && *id<=MAX_ID);
+                        let url=msg["url"].as_str().filter(|url| !url.is_empty() && url.len()<=256).map(str::to_owned);
+                        if let (Some(id),Some(url))=(id,url){
+                            let sent=bridge_cmd.as_ref().is_some_and(|tx| tx.try_send(BridgeCommand::Open{id,url}).is_ok());
+                            if !sent{
+                                send(write,json!({"action":"bridge","data":{"id":id,"event":"close","code":1006,"clean":false}})).await?;
+                            }
+                        }
+                    }
+                    Some("bridge_send")=>{
+                        if let (Some(id),Some(data))=(msg["id"].as_u64(),msg["data"].as_str()){
+                            if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Send{id,data:data.to_owned()});}
+                        }
+                    }
+                    Some("bridge_close")=>{
+                        if let Some(id)=msg["id"].as_u64(){
+                            if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Close{id});}
+                        }
+                    }
                     Some("cancel")=>{
                         let id=requests.cancel(&msg)?;
                         if let Some(seq)=call_ids.remove(&id){calls.remove(&seq);}
@@ -1000,7 +1160,7 @@ async fn serve<'a>(
                                         client.events.clone(),
                                         view_gen.shared(),
                                     ));
-                                }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false){
+                                }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false,None){
                                     // An async plugin may await a reviewed call in its entry point.
                                     // Allow a single extension, bounded by the JS RPC deadline.
                                     if !mounted && !entry_waited {
@@ -1207,7 +1367,7 @@ mod tests {
         let review = q.ask_with(req(2), now, true).unwrap();
         assert!(review.persistent);
         let (_, fresh) = q.take_remember(2, now).unwrap();
-        assert_eq!(fresh, Some((review.until, true)));
+        assert_eq!(fresh, Some((review.until, true, None)));
         let (seq, approval) = q.next_approval();
         assert_eq!(seq, 3);
         assert!(matches!(approval, Approval::Confirmed(3)));
@@ -1217,7 +1377,17 @@ mod tests {
         let expired = q.ask_with(req(3), now, true).unwrap();
         assert_eq!(q.take_remember(3, expired.until).unwrap().1, None);
         let non_persistent = q.ask_with(req(4), now, false).unwrap();
-        assert_eq!(q.take_remember(4, now).unwrap().1, Some((non_persistent.until, false)));
+        assert_eq!(q.take_remember(4, now).unwrap().1, Some((non_persistent.until, false, None)));
+
+        // A persistent review carries the basis captured when the sheet was
+        // created; take_remember returns it for the save.
+        let timed = req(5);
+        let pretty = reviewable(&timed.args).unwrap();
+        let review = q.ask_checked(timed, pretty, now, true, Some(42)).unwrap();
+        assert_eq!(
+            q.take_remember(5, now).unwrap().1,
+            Some((review.until, true, Some(42)))
+        );
     }
 
     #[test]
@@ -1350,5 +1520,35 @@ mod tests {
         assert!(token4.is_valid_at(now));
         drop(rx);
         assert!(!token4.is_valid_at(now));
+    }
+
+    #[test]
+    fn cleanup_outcomes_distinguish_failure_and_invalidate_grants() {
+        assert!(matches!(
+            cleanup_outcome(grants::RevokeOutcome::Failed),
+            SaveOutcome::CleanupFailed
+        ));
+        assert!(matches!(
+            cleanup_outcome(grants::RevokeOutcome::Removed),
+            SaveOutcome::Revoked
+        ));
+        assert!(matches!(
+            cleanup_outcome(grants::RevokeOutcome::NotFound),
+            SaveOutcome::Revoked
+        ));
+        assert!(is_cleanup_failure(grants::RevokeOutcome::Failed));
+        assert!(!is_cleanup_failure(grants::RevokeOutcome::Removed));
+        assert!(!is_cleanup_failure(grants::RevokeOutcome::NotFound));
+
+        let view_gen = ViewGen::new();
+        let before = view_gen.active();
+        let mut slots = Some(());
+        assert!(invalidate_grants(&mut slots, &view_gen));
+        assert!(slots.is_none());
+        assert_eq!(view_gen.active(), before + 1);
+        let after = view_gen.active();
+        let mut empty: Option<()> = None;
+        assert!(!invalidate_grants(&mut empty, &view_gen));
+        assert_eq!(view_gen.active(), after);
     }
 }

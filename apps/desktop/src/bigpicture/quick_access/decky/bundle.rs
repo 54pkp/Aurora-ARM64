@@ -29,6 +29,10 @@ const MAX_GRANT_DIRS: usize = 256;
 const MAX_GRANT_ENTRIES: usize = 4096;
 const MAX_GRANT_FILES: usize = 1024;
 const MAX_GRANT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+// K09 hashes the installed Rust backend (`bin/backend`) on open and before
+// trusted state. An unstripped release binary can exceed 16 MiB; keep a
+// separate bounded limit so K07 grant limits do not shrink the bridge.
+const MAX_BRIDGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GRANT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MANIFEST: &str = "plugin.json";
 const PACKAGE: &str = "package.json";
@@ -140,6 +144,29 @@ fn load_in(home: &Path, plugin: &Plugin) -> Result<Bundle, Issue> {
 }
 
 impl Bundle {
+    /// Absolute, host-derived installation directory. Only the trusted home
+    /// and the directory name obtained by `read_dir` are used.
+    pub(super) fn plugin_dir(&self) -> PathBuf {
+        self.installation.home.join("homebrew/plugins").join(&self.installation.leaf)
+    }
+
+    /// SHA-256 of one regular, non-linked file inside the verified plugin
+    /// directory. Used by the trusted local-service declaration (K09) for
+    /// launcher and backend content checks; any error returns None.
+    pub(super) fn file_sha256(&self, parts: &[&str]) -> Option<String> {
+        let root = self.installation.open_verified().ok()?;
+        let names: Vec<OsString> = parts.iter().map(OsString::from).collect();
+        let node = open_file_rel(&root.folder, &names).ok()?;
+        let (digest, _) = node.hash_file(MAX_BRIDGE_FILE_BYTES).ok()?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Some(out)
+    }
+
     /// A single quoted JSON value for an isolated script, never executable
     /// source pasted into markup. JSON.parse recovers every original byte.
     pub fn source_json(&self) -> String {
@@ -364,11 +391,10 @@ impl GrantScan {
                 return Err(Issue::Unsafe("grant"));
             }
             if ft.is_dir() {
-                // Only exempt genuine Python bytecode cache directories; never
-                // skip arbitrary subtrees like settings/data/runtime that may hold code.
-                if raw == b"__pycache__" {
-                    continue;
-                }
+                // Python bytecode caches are importable code too (a plugin can
+                // load a hidden module or crafted pyc from __pycache__). Never
+                // exempt any subtree from the content fingerprint; runtime
+                // bytecode writes simply invalidate persistent grants.
                 if self.dirs.len() >= MAX_GRANT_DIRS {
                     return Err(Issue::ScanLimit);
                 }
@@ -735,12 +761,13 @@ impl Installation {
 }
 
 fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue> {
-    if !inventory::valid_label(&expected.name) {
+    if !inventory::displayable(&expected.name) {
         return Err(Issue::Invalid("name"));
     }
     let plugins = Node::plugins(home)?;
     let mut found = None;
     let mut directories = 0;
+    let mut skipped_error = None;
     let entries = fs::read_dir(plugins.handle()).map_err(|e| io_issue("plugins", e))?;
     for (i, item) in entries.enumerate() {
         // Bound even a directory full of hidden files or broken entries.
@@ -759,10 +786,25 @@ fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue>
         let folder = plugins.dir(&leaf, "directory")?;
         let manifest = match folder.file(MANIFEST) {
             Err(Issue::Missing(_)) => continue,
+            // One unrelated broken/linked plugin must not block every other
+            // plugin; the inventory already skips such directories.
+            Err(err) => {
+                skipped_error.get_or_insert(err);
+                continue;
+            }
             other => other?,
         };
-        let bytes = manifest.read(MAX_METADATA)?;
-        let plugin = Plugin::parse(&bytes, None).ok_or(Issue::Invalid(MANIFEST))?;
+        let bytes = match manifest.read(MAX_METADATA) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                skipped_error.get_or_insert(err);
+                continue;
+            }
+        };
+        let Some(plugin) = Plugin::parse(&bytes, None) else {
+            skipped_error.get_or_insert(Issue::Invalid(MANIFEST));
+            continue;
+        };
         if plugin.name != expected.name {
             continue;
         }
@@ -771,7 +813,8 @@ fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue>
         }
         found = Some((leaf, folder, manifest.key, bytes));
     }
-    let (leaf, folder, manifest, bytes) = found.ok_or(Issue::Missing("manifest name"))?;
+    let (leaf, folder, manifest, bytes) = found
+        .ok_or_else(|| skipped_error.unwrap_or(Issue::Missing("manifest name")))?;
     let package = folder.file(PACKAGE)?;
     let package_bytes = package.read(MAX_METADATA)?;
     let plugin = Plugin::parse(&bytes, Some(&package_bytes)).ok_or(Issue::Invalid(MANIFEST))?;
@@ -877,6 +920,25 @@ mod tests {
         fs::write(other.join(MANIFEST), DESCRIPTION).unwrap();
         fs::write(other.join(PACKAGE), br#"{"version":"0.9"}"#).unwrap();
         assert_eq!(f.load().err(), Some(Issue::Ambiguous));
+    }
+
+    #[test]
+    fn malformed_or_linked_unrelated_manifests_do_not_block_the_target_plugin() {
+        let f = Fixture::new();
+        let bad = f.folder.with_file_name("broken-sibling");
+        fs::create_dir(&bad).unwrap();
+        fs::write(bad.join(MANIFEST), b"{not-json").unwrap();
+
+        let linked = f.folder.with_file_name("linked-sibling");
+        fs::create_dir(&linked).unwrap();
+        let decoy = f.home.path().join("decoy.json");
+        fs::write(&decoy, DESCRIPTION).unwrap();
+        symlink(&decoy, linked.join(MANIFEST)).unwrap();
+
+        // The target loads normally; only the target's own manifest may fail hard.
+        let b = f.load().unwrap();
+        assert_eq!(b.source, FRONTEND);
+        assert!(b.grant_fingerprint().is_some());
     }
 
     #[test]
@@ -1029,11 +1091,15 @@ mod tests {
     }
 
     #[test]
-    fn grant_fingerprint_is_stable_across_copies_taken_source_and_pycache() {
+    fn grant_fingerprint_binds_copies_and_every_python_cache_file() {
         let f = Fixture::new();
         fs::write(f.folder.join("main.py"), b"class Plugin:\n    pass\n").unwrap();
         fs::create_dir_all(f.folder.join("py_modules")).unwrap();
         fs::write(f.folder.join("py_modules/helper.py"), b"VALUE = 1\n").unwrap();
+        fs::create_dir_all(f.folder.join("__pycache__")).unwrap();
+        fs::create_dir_all(f.folder.join("py_modules/__pycache__")).unwrap();
+        fs::write(f.folder.join("__pycache__/main.cpython-312.pyc"), b"bytecode").unwrap();
+        fs::write(f.folder.join("py_modules/__pycache__/helper.pyc"), b"bytecode2").unwrap();
         let mut b = f.load().unwrap();
         let fp = b.grant_fingerprint().unwrap();
         assert_eq!(fp.len(), 64);
@@ -1043,7 +1109,8 @@ mod tests {
         assert!(b.source.is_empty());
         assert_eq!(b.grant_fingerprint().as_deref(), Some(fp.as_str()));
 
-        // Independent home, renamed plugin directory, fresh inodes/timestamps, plus __pycache__.
+        // Independent home, renamed plugin directory, fresh inodes/timestamps,
+        // and the same __pycache__ contents must produce the same fingerprint.
         let other_home = tempfile::tempdir().unwrap();
         let other_folder = other_home.path().join("homebrew/plugins/renamed-copy");
         fs::create_dir_all(other_folder.join("dist/assets")).unwrap();
@@ -1060,11 +1127,34 @@ mod tests {
 
         let b2 = load_in(other_home.path(), &f.plugin).unwrap();
         assert_eq!(b2.grant_fingerprint().as_deref(), Some(fp.as_str()));
+
+        // Changing only a bytecode cache file must invalidate the fingerprint.
+        fs::write(other_folder.join("__pycache__/main.cpython-312.pyc"), b"changed").unwrap();
+        assert_eq!(b2.grant_fingerprint(), None);
+        let fp2 = load_in(other_home.path(), &f.plugin).unwrap().grant_fingerprint().unwrap();
+        assert_ne!(fp, fp2);
+
+        // Adding a hidden importable module under __pycache__ must change it too.
+        fs::write(other_folder.join("__pycache__/hidden.py"), b"print(1)\n").unwrap();
+        let fp3 = load_in(other_home.path(), &f.plugin).unwrap().grant_fingerprint().unwrap();
+        assert_ne!(fp2, fp3);
+
+        // Removing a cache file is also a content change.
+        fs::remove_file(other_folder.join("py_modules/__pycache__/helper.pyc")).unwrap();
+        let fp4 = load_in(other_home.path(), &f.plugin).unwrap().grant_fingerprint().unwrap();
+        assert_ne!(fp3, fp4);
     }
 
     #[test]
     fn grant_fingerprint_binds_named_subtrees_and_standalone_pyc() {
-        for rel in ["runtime/hook.py", "data/helper.py", "settings/mod.py", "standalone.pyc"] {
+        for rel in [
+            "runtime/hook.py",
+            "data/helper.py",
+            "settings/mod.py",
+            "standalone.pyc",
+            "__pycache__/hidden.py",
+            "py_modules/__pycache__/helper.cpython-312.pyc",
+        ] {
             let f = Fixture::new();
             let full = f.folder.join(rel);
             if let Some(parent) = full.parent() {

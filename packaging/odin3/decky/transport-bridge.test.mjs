@@ -1,0 +1,201 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {installTransport} from "./transport.js";
+
+// Fake clock plus fake bridge callbacks. No WebSocket/network exists here: the
+// host-side URL, authorization, backend ownership, protocol and limits are
+// tested in Rust; these tests cover the page-facing socket contract and the
+// "only the declared URL may reach the host" rule.
+function fixture(local = {url: "ws://localhost:8887/", readOnly: true}) {
+  let now = 0, serial = 0;
+  const tasks = new Map();
+  const scope = {
+    WebSocket: class { constructor() { throw Error("no network"); } },
+    setTimeout(fn, delay = 0) {
+      const id = ++serial;
+      tasks.set(id, {at: now + delay, fn});
+      return id;
+    },
+    clearTimeout(id) { tasks.delete(id); },
+  };
+  const calls = {open: [], send: [], close: [], warn: 0};
+  const bridge = local && {
+    local,
+    open: (id, url) => calls.open.push([id, url]),
+    send: (id, data) => calls.send.push([id, data]),
+    close: id => calls.close.push(id),
+  };
+  const controller = installTransport(scope, () => { calls.warn++; }, bridge);
+  function takeDue() {
+    const first = [...tasks].filter(([, task]) => task.at <= now)
+      .sort(([a, x], [b, y]) => x.at - y.at || a - b)[0];
+    if (!first) return undefined;
+    tasks.delete(first[0]);
+    return first[1].fn;
+  }
+  function drain() {
+    for (let count = 0; ; count++) {
+      const fn = takeDue();
+      if (!fn) return;
+      assert.ok(count < 32, "timer loop");
+      fn();
+    }
+  }
+  return {scope, bridge, calls, controller, drain, advance(ms) { now += ms; }};
+}
+
+function observe(socket) {
+  const events = [];
+  socket.onopen = () => events.push("open");
+  socket.onmessage = e => events.push(["message", e.data]);
+  socket.onerror = () => events.push("error");
+  socket.onclose = e => events.push(["close", e.code, socket.readyState]);
+  return events;
+}
+
+test("the declared loopback URL uses the host bridge lifecycle", () => {
+  const {scope, calls, controller} = fixture();
+  const socket = new scope.WebSocket("ws://localhost:8887");
+  assert.equal(calls.open.length, 1);
+  assert.equal(calls.open[0][1], "ws://localhost:8887/");
+  const id = calls.open[0][0];
+  assert.equal(socket.url, "ws://localhost:8887/");
+  assert.equal(socket.readyState, socket.CONNECTING);
+  assert.equal(socket.protocol, "");
+  assert.equal(calls.warn, 0, "a declared bridge must not use the isolated warning");
+  assert.throws(() => socket.send("x"), {name: "InvalidStateError"});
+
+  const events = observe(socket);
+  controller.receive({id, event: "open"});
+  assert.equal(socket.readyState, socket.OPEN);
+  assert.deepEqual(events, ["open"]);
+
+  socket.send('{"type":"RequestState","available_compat_tools":[]}');
+  assert.deepEqual(calls.send, [[id, '{"type":"RequestState","available_compat_tools":[]}']]);
+  assert.throws(() => socket.send({not: "text"}), TypeError);
+
+  controller.receive({id, event: "message", data: '{"type":"UpdateState","app_state":{}}'});
+  controller.receive({id, event: "message", data: "second"});
+  assert.deepEqual(events, ["open", ["message", '{"type":"UpdateState","app_state":{}}'], ["message", "second"]]);
+
+  // Late/duplicate/unknown frames are ignored, including after a host close.
+  controller.receive({id: 9999, event: "open"});
+  controller.receive({id, event: "close", code: 1006, clean: false});
+  assert.equal(socket.readyState, socket.CLOSED);
+  assert.deepEqual(events, ["open", ["message", '{"type":"UpdateState","app_state":{}}'], ["message", "second"], "error", ["close", 1006, socket.CLOSED]]);
+  const count = events.length;
+  controller.receive({id, event: "message", data: "late"});
+  controller.receive({id, event: "close", code: 1006, clean: false});
+  controller.receive({id, event: "open"});
+  assert.equal(events.length, count);
+  assert.throws(() => socket.send("after close"), {name: "InvalidStateError"});
+});
+
+test("only the exact declared URL reaches the host; everything else stays isolated", () => {
+  const {scope, calls, controller, drain, advance} = fixture();
+  for (const url of [
+    "ws://localhost:8888/",
+    "ws://127.0.0.1:8887/",
+    "ws://localhost:8887/path",
+    "ws://localhost:8887/?x=1",
+    "ws://localhost:8887/#frag",
+    "wss://localhost:8887/",
+    "ws://user@localhost:8887/",
+    "ws://LOCALHOST:8887/",
+    "ws://localhost:08887/",
+    "ws://localhost:8887/ ",
+    " ws://localhost:8887/",
+  ]) {
+    let socket;
+    try {
+      socket = new scope.WebSocket(url);
+    } catch {
+      continue; // e.g. wss with credentials is parsed by URL then kept isolated below
+    }
+    const events = observe(socket);
+    assert.equal(socket.readyState, socket.CONNECTING, url);
+    advance(600);
+    drain();
+    assert.deepEqual(events, ["error", ["close", 1006, socket.CLOSED]], url);
+    controller.receive({id: 1, event: "open"});
+  }
+  assert.deepEqual(calls.open, []);
+  assert.ok(calls.warn >= 1);
+  assert.throws(() => new scope.WebSocket("file:///x"), {name: "SyntaxError"});
+});
+
+test("without a declaration the old isolated failure is unchanged", () => {
+  const {scope, calls, drain, advance} = fixture(null);
+  const socket = new scope.WebSocket("ws://localhost:8887/");
+  const events = observe(socket);
+  assert.equal(socket.readyState, socket.CONNECTING);
+  advance(600);
+  drain();
+  assert.deepEqual(events, ["error", ["close", 1006, socket.CLOSED]]);
+  assert.deepEqual(calls.open, []);
+  assert.equal(calls.warn, 1);
+});
+
+test("two sockets get distinct handles, local close wins and late frames are dropped", () => {
+  const {scope, calls, controller, drain} = fixture();
+  const first = new scope.WebSocket("ws://localhost:8887/");
+  const second = new scope.WebSocket("ws://localhost:8887");
+  assert.equal(calls.open.length, 2);
+  const [id1] = calls.open[0], [id2] = calls.open[1];
+  assert.notEqual(id1, id2);
+  const a = observe(first), b = observe(second);
+  controller.receive({id: id1, event: "open"});
+  controller.receive({id: id2, event: "open"});
+  assert.deepEqual(a, ["open"]);
+  assert.deepEqual(b, ["open"]);
+
+  first.close();
+  assert.equal(first.readyState, first.CLOSING);
+  first.close();
+  controller.receive({id: id1, event: "message", data: "late"});
+  controller.receive({id: id1, event: "close", code: 1006, clean: false});
+  drain();
+  assert.deepEqual(calls.close, [id1]);
+  assert.deepEqual(a, ["open", ["close", 1000, first.CLOSED]], "explicit close has no error event");
+  assert.deepEqual(b, ["open"], "the other socket is untouched");
+
+  // A host-side failure on the second socket reports error then close.
+  controller.receive({id: id2, event: "close", code: 1006, clean: false});
+  assert.deepEqual(b, ["open", "error", ["close", 1006, second.CLOSED]]);
+  assert.deepEqual(calls.close, [id1]);
+});
+
+test("page dispose closes sockets without events and drops late frames and timers", () => {
+  const {scope, calls, controller, drain, advance} = fixture();
+  const socket = new scope.WebSocket("ws://localhost:8887/");
+  const events = observe(socket);
+  controller.receive({id: calls.open[0][0], event: "open"});
+  controller.dispose();
+  assert.equal(socket.readyState, socket.CLOSED);
+  assert.deepEqual(events, ["open"], "dispose must not emit synthetic close/error events");
+  controller.receive({id: calls.open[0][0], event: "message", data: "late"});
+  controller.receive({id: calls.open[0][0], event: "close", code: 1006, clean: false});
+  advance(1000);
+  drain();
+  assert.deepEqual(events, ["open"]);
+  assert.deepEqual(calls.close, [], "the host tears the bridge down with the view");
+  assert.throws(() => socket.send("x"), {name: "InvalidStateError"});
+});
+
+test("a bridge open failure reports asynchronously once", () => {
+  const {scope, drain} = fixture();
+  // Reinstall with a bridge callback that throws before the plugin attaches handlers.
+  const calls = {open: 0};
+  installTransport(scope, () => {}, {
+    local: {url: "ws://localhost:8887/", readOnly: true},
+    open: () => { calls.open++; throw Error("host channel closed"); },
+    send: () => {},
+    close: () => {},
+  });
+  const socket = new scope.WebSocket("ws://localhost:8887/");
+  const events = observe(socket);
+  assert.equal(calls.open, 1);
+  assert.equal(socket.readyState, socket.CONNECTING);
+  drain();
+  assert.deepEqual(events, ["error", ["close", 1006, socket.CLOSED]]);
+});

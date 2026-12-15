@@ -4,6 +4,7 @@ use super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::input::Press;
 use super::system::power::{
     ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
+    effective_availability,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
@@ -687,6 +688,7 @@ fn blocked_reason(blocked: Blocked) -> &'static str {
     match blocked {
         Blocked::Unsupported => t!("This device does not support this action."),
         Blocked::LockUnsupported => t!("This session does not support screen locking."),
+        Blocked::LockHandlerMissing => t!("This session has no verified screen lock handler."),
         Blocked::NotPermitted => t!("System policy does not allow this action."),
         Blocked::Inhibited => t!("Another program is blocking this action."),
         Blocked::NoSession => t!("Aurora is not running in a login session."),
@@ -707,6 +709,9 @@ fn failure_reason(failure: Failure) -> &'static str {
             t!("The system refused the request. Authorization may be required, or another program may be blocking it.")
         }
         Failure::Failed => t!("The system could not complete the request."),
+        Failure::OutcomeUnknown => {
+            t!("The request was sent, but the system did not confirm whether it completed.")
+        }
     }
 }
 
@@ -736,6 +741,13 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
     // where a Linux logind implementation is compiled in.
     if power.supported {
         rows.separator();
+        if power.indeterminate.is_some() {
+            rows.note(t!(
+                "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+            ));
+        } else if power.in_flight.is_some() {
+            rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
+        }
         if rows.button(menu_id("system"), icons::POWER, t!("System power"), icons::CARET_RIGHT, false) {
             action = Some(MenuAction::View(View::SystemPower));
         }
@@ -759,8 +771,25 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
     if rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false) {
         action = Some(MenuAction::Cancel);
     }
+    if let Some(_action) = power.indeterminate {
+        rows.note(t!(
+            "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+        ));
+        return action;
+    }
     if power.in_flight.is_some() {
         rows.note(t!("Waiting for the system…"));
+        rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
+        // Keep the action row that owns focus addressable without drawing or
+        // offering it. This preserves focus restoration when the result
+        // arrives, while ensuring a pending action cannot be selected again.
+        for kind in POWER_ACTIONS {
+            if rows.focus.current == Some(power_row_id(kind)) {
+                let rect = rows.next_rect(50.0);
+                let _ = rows.tile(power_row_id(kind), rect);
+            }
+        }
+        return action;
     } else if power.loading || power.capabilities.is_none() {
         rows.note(t!("Checking what system power actions are available…"));
     } else {
@@ -769,6 +798,9 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
             Some(PowerOutcome::Failed(_, failure)) => {
                 rows.note(&t!("The request was not completed: {reason}", reason = failure_reason(failure)));
             }
+            Some(PowerOutcome::Unknown(_)) => rows.note(t!(
+                "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+            )),
             None => {}
         }
     }
@@ -776,7 +808,7 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
         return action;
     }
     let Some(capabilities) = &power.capabilities else { return action };
-    let values = POWER_ACTIONS.map(|action| capabilities.actions[action.index()]);
+    let values = POWER_ACTIONS.map(|kind| effective_availability(kind, capabilities.actions[kind.index()]));
     let all_blocked_alike = values.first().copied().filter(|first| {
         matches!(first, Availability::Blocked(_)) && values.iter().all(|value| value == first)
     });
@@ -786,14 +818,14 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
         return action;
     }
     for kind in POWER_ACTIONS {
-        if capabilities.actions[kind.index()].is_available()
+        if effective_availability(kind, capabilities.actions[kind.index()]).is_available()
             && rows.button(power_row_id(kind), power_action_icon(kind), power_action_label(kind), "", false)
         {
             action = Some(MenuAction::View(View::ConfirmSystem(kind)));
         }
     }
     for kind in POWER_ACTIONS {
-        if let Availability::Blocked(blocked) = capabilities.actions[kind.index()] {
+        if let Availability::Blocked(blocked) = effective_availability(kind, capabilities.actions[kind.index()]) {
             rows.note(&t!("{action} isn't available: {reason}", action = power_action_label(kind), reason = blocked_reason(blocked)));
         }
     }
@@ -841,6 +873,9 @@ fn confirm_rows(
             }
             if matches!(action, PowerAction::Restart | PowerAction::ShutDown) && f.app.state.playing.is_some() {
                 rows.note(t!("A game is running. It will be closed."));
+            }
+            if action == PowerAction::Sleep && f.app.state.playing.is_some() {
+                rows.note(t!("A game is running. It will be suspended."));
             }
         }
         _ => {}

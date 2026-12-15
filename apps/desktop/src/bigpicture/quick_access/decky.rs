@@ -8,6 +8,7 @@ mod grants;
 mod host;
 mod inventory;
 mod loader;
+mod local_bridge;
 mod management;
 mod renderer;
 mod services;

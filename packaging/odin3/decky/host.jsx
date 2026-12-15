@@ -10,9 +10,10 @@ import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import {installTransport} from "./transport.js";
 import {requests} from "./requests.js";
+import {contextsFor} from "./contexts.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
-let services,observer,closing=0;
+let services,transport=null,observer,closing=0;
 
 const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
 const send=message=>{if(alive)post(message)};
@@ -156,10 +157,17 @@ function connect(version,name){
 }
 function bind(){
   window.__auroraDirty=changed;
-  installTransport(window,()=>send({type:"warning",code:"socket_unavailable"}));
+  const localBridge=context.localBridge && typeof context.localBridge.url==="string"?{
+    local:Object.freeze({url:context.localBridge.url,readOnly:context.localBridge.readOnly===true}),
+    open:(id,url)=>send({type:"bridge_open",id,url}),
+    send:(id,data)=>send({type:"bridge_send",id,data}),
+    close:id=>send({type:"bridge_close",id}),
+  }:null;
+  transport=installTransport(window,()=>send({type:"warning",code:"socket_unavailable"}),localBridge);
   const router={get currentPath(){return openRoute},Navigate:navigate,GoBack:back,CloseSideMenus:closeSoon,
     MainRunningApp:context.game??undefined,OpenQuickAccessMenu:()=>{},CloseQuickAccessMenu:()=>send({type:"close"})};
-  const DFL=components({router,toasts,changed,context});
+  const {ui:uiContext,services:serviceContext}=contextsFor(context);
+  const DFL=components({router,toasts,changed,context:uiContext});
   const backend=(route,...args)=>{
     if(route==="loader/call_plugin_method"&&args[0]===context.name)return call(...args.slice(1));
     return unavailable();
@@ -168,7 +176,7 @@ function bind(){
     React,ReactDOM,Router:router,DeckyBackend:{call:backend,callable:route=>(...args)=>backend(route,...args)},
     DeckyPluginLoader:{routerHook,toaster},LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
     __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit:{connect}});
-  services=installServices({context,router,send,on,off,toasts,changed,
+  services=installServices({context:serviceContext,router,send,on,off,toasts,changed,
     request:(method,args)=>request(method,args,"service")});
 }
 class Boundary extends React.Component{
@@ -249,6 +257,7 @@ function release(){
   observer?.disconnect();
   for(const evt of ["scroll","input","change","focusin","focusout"])document.removeEventListener(evt,changed,true);
   const revoked=cancelWebKeyboard()??null;
+  transport?.dispose();transport=null;
   cleanup(()=>setView(false));
   cleanup(()=>root?.unmount());
   const dismounted=dismount(plugin);
@@ -282,6 +291,7 @@ window.AuroraDecky=Object.freeze({
     services?.update(data);
   },
   pointer(data){if(alive&&!failed&&ready)pointer(data)},
+  bridge(data){if(alive&&!failed&&data&&typeof data==="object")transport?.receive(data)},
   key(k){if(!alive||failed||!ready)return;if(k==="back")back();else move(k);changed()},
   visible(visible){if(!alive||failed)return;if(!visible)cancelWebKeyboard();setView(visible)},
   input(data){if(alive&&!failed&&ready)finishWebKeyboard(data,change)}

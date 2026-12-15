@@ -178,6 +178,7 @@ def main():
         "input",
         "dispose",
         "update",
+        "bridge",
     }
 
     def evaluate(action, data):
@@ -272,6 +273,9 @@ def main():
                 "mounted",
                 "error",
                 "warning",
+                "bridge_open",
+                "bridge_send",
+                "bridge_close",
             ):
                 send(item)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):

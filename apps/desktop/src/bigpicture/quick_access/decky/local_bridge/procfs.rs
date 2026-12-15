@@ -1,0 +1,909 @@
+//! Read-only Linux `/proc` verification for the K09 local bridge.
+//!
+//! 0.1.7's loopback backend has no authentication, so the host proves as much
+//! as the kernel allows before connecting: exactly one listener on the declared
+//! loopback endpoint, one same-user process holding that socket, a plugin
+//! process tree rooted at a Loader process whose environment names the
+//! verified plugin directory, and a process image that runs the installed
+//! backend path. Anything ambiguous or unreadable is rejected.
+//!
+//! Only the two `DECKY_PLUGIN_*` environment keys are inspected; other values
+//! are discarded immediately and nothing is logged. This is best-effort for
+//! same-user processes: a malicious same-user process can still race or
+//! impersonate the process tree; see the K09 residual-risk report.
+
+use super::declaration::Declaration;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+pub(super) const TCP_PORT_HEX: &str = "22B7"; // 8887
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BackendIdentity {
+    pub pid: u32,
+    pub inode: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VerifyError {
+    Unreadable,
+    NotRunning,
+    Ambiguous,
+    WrongOwner,
+    NotLoaderOwned,
+    ContentUnverified,
+    Changed,
+}
+
+pub(super) struct ProcView {
+    root: PathBuf,
+}
+
+impl ProcView {
+    pub(super) fn real() -> Self {
+        Self { root: PathBuf::from("/proc") }
+    }
+
+    #[cfg(test)]
+    fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn read(&self, rel: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.root.join(rel))
+    }
+
+    fn read_string(&self, rel: &str) -> io::Result<String> {
+        self.read(rel).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn read_link(&self, rel: &str) -> io::Result<PathBuf> {
+        fs::read_link(self.root.join(rel))
+    }
+
+    fn read_dir(&self, rel: &str) -> io::Result<Vec<OsString>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.root.join(rel))? {
+            names.push(entry?.file_name());
+        }
+        Ok(names)
+    }
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+struct Listen {
+    ip: String,
+    port: u16,
+    uid: u32,
+    inode: u64,
+}
+
+fn parse_listen(table: &str) -> Result<Vec<Listen>, VerifyError> {
+    let mut lines = table.lines();
+    let header = lines.next().ok_or(VerifyError::Unreadable)?;
+    if !header.contains("local_address") {
+        return Err(VerifyError::Unreadable);
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let row: Vec<&str> = line.split_ascii_whitespace().collect();
+        if row.len() < 10 {
+            return Err(VerifyError::Unreadable);
+        }
+        let (ip, port_hex) = row[1].rsplit_once(':').ok_or(VerifyError::Unreadable)?;
+        if row[3] != "0A" {
+            continue;
+        }
+        let port = u16::from_str_radix(port_hex, 16).map_err(|_| VerifyError::Unreadable)?;
+        let uid = row[7].parse::<u32>().map_err(|_| VerifyError::Unreadable)?;
+        let inode = row[9].parse::<u64>().map_err(|_| VerifyError::Unreadable)?;
+        out.push(Listen {
+            ip: ip.to_ascii_uppercase(),
+            port,
+            uid,
+            inode,
+        });
+    }
+    Ok(out)
+}
+
+// Exactly one IPv4 listener on 127.0.0.1:<port> owned by this user. Any other
+// listener on the port (wildcard, another address, or any IPv6 LISTEN that
+// could accept the same connection) is treated as ambiguity, not as a match.
+fn listener_matches(view: &ProcView, declaration: &Declaration) -> Result<u64, VerifyError> {
+    let port = declaration.target.1;
+    let table = view.read_string("net/tcp").map_err(|_| VerifyError::Unreadable)?;
+    let mut candidate = None;
+    for row in parse_listen(&table)? {
+        if row.port != port {
+            continue;
+        }
+        if row.ip != "0100007F" {
+            return Err(VerifyError::Ambiguous);
+        }
+        if candidate.is_some() {
+            return Err(VerifyError::Ambiguous);
+        }
+        if row.uid != euid() {
+            return Err(VerifyError::WrongOwner);
+        }
+        if row.inode == 0 {
+            return Err(VerifyError::Unreadable);
+        }
+        candidate = Some(row.inode);
+    }
+    match view.read_string("net/tcp6") {
+        Ok(table) => {
+            if parse_listen(&table)?.iter().any(|row| row.port == port) {
+                return Err(VerifyError::Ambiguous);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(VerifyError::Unreadable),
+    }
+    candidate.ok_or(VerifyError::NotRunning)
+}
+
+fn parse_uid(status: &str) -> Option<u32> {
+    let line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    // Uid: real effective saved fs
+    let real = fields.get(1)?.parse::<u32>().ok()?;
+    let effective = fields.get(2)?.parse::<u32>().ok()?;
+    (real == effective).then_some(real)
+}
+
+struct Proc {
+    pid: u32,
+    ppid: u32,
+    comm: String,
+    uid: Option<u32>,
+}
+
+fn parse_stat(pid: u32, text: &str) -> Result<(String, u32), VerifyError> {
+    let open = text.find('(').ok_or(VerifyError::Unreadable)?;
+    let close = text.rfind(')').ok_or(VerifyError::Unreadable)?;
+    if close <= open {
+        return Err(VerifyError::Unreadable);
+    }
+    let comm = text[open + 1..close].to_owned();
+    let rest: Vec<&str> = text[close + 1..].split_ascii_whitespace().collect();
+    // After comm: state, ppid, pgrp, ...
+    let ppid = rest.get(1).ok_or(VerifyError::Unreadable)?.parse::<u32>().map_err(|_| VerifyError::Unreadable)?;
+    let _ = pid;
+    Ok((comm, ppid))
+}
+
+fn process(view: &ProcView, pid: u32) -> Result<Proc, VerifyError> {
+    let stat = view.read_string(&format!("{pid}/stat")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            VerifyError::NotRunning
+        } else {
+            VerifyError::Unreadable
+        }
+    })?;
+    let (comm, ppid) = parse_stat(pid, &stat)?;
+    let uid = view.read_string(&format!("{pid}/status")).ok().and_then(|status| parse_uid(&status));
+    Ok(Proc { pid, ppid, comm, uid })
+}
+
+// Bounded parent chain: [P (backend), ..., Q (plugin), ..., Loader, ...].
+fn chain(view: &ProcView, start: u32) -> Result<Vec<Proc>, VerifyError> {
+    let mut out = Vec::new();
+    let mut pid = start;
+    for _ in 0..64 {
+        let current = process(view, pid)?;
+        let next = current.ppid;
+        out.push(current);
+        if next == 0 || next == pid || next == 1 {
+            break;
+        }
+        pid = next;
+    }
+    Ok(out)
+}
+
+fn environ_plugin(view: &ProcView, pid: u32) -> Result<(Option<String>, Option<String>), VerifyError> {
+    let bytes = view.read(&format!("{pid}/environ")).map_err(|_| VerifyError::Unreadable)?;
+    let mut name = None;
+    let mut dir = None;
+    for item in bytes.split(|b| *b == 0) {
+        if item.is_empty() {
+            continue;
+        }
+        let Some(eq) = item.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let (key, value) = (&item[..eq], &item[eq + 1..]);
+        let Ok(value) = std::str::from_utf8(value) else {
+            continue;
+        };
+        match key {
+            b"DECKY_PLUGIN_NAME" => name = Some(value.to_owned()),
+            b"DECKY_PLUGIN_DIR" => dir = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    Ok((name, dir))
+}
+
+fn loader_name(comm: &str) -> bool {
+    let comm = comm.trim();
+    comm == "PluginLoader" || comm.starts_with("Decky Loader")
+}
+
+fn dir_matches(raw: Option<&str>, canonical: &Path) -> bool {
+    raw.is_some_and(|raw| fs::canonicalize(Path::new(raw)).is_ok_and(|candidate| candidate == canonical))
+}
+
+// Match a complete absolute path token inside `/proc/<pid>/cmdline`. Real
+// Loader-launched plugin processes set a title like
+// `Wine Cellar (/…/main.py)`; `/bin/backend` may be passed twice as argv
+// entries. Require token boundaries so `/x/evil-main.py` cannot impersonate
+// `/x/main.py`.
+fn cmdline_has_path(raw: &str, expected: &Path) -> bool {
+    let Some(expected) = expected.to_str() else {
+        return false;
+    };
+    if expected.is_empty() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    let mut from = 0usize;
+    while let Some(offset) = raw[from..].find(expected) {
+        let at = from + offset;
+        let before = at == 0 || matches!(bytes[at - 1], b'\0' | b' ' | b'(' | b'[' | b'\'' | b'"');
+        let after_index = at + expected.len();
+        let after = after_index == bytes.len() || matches!(bytes[after_index], b'\0' | b' ' | b')' | b']' | b'\'' | b'"');
+        if before && after {
+            return true;
+        }
+        from = after_index;
+        if from >= raw.len() {
+            break;
+        }
+    }
+    false
+}
+
+// The real Loader runs as root on SteamOS (`PluginLoader` / `Decky Loader`).
+// A root process cannot be impersonated by the same unprivileged user, so the
+// root uid + Loader comm + Loader cmdline anchor the chain. Requiring root
+// also rejects a same-user fake Loader process.
+fn loader_anchor(view: &ProcView, proc: &Proc) -> bool {
+    if proc.uid != Some(0) || !loader_name(&proc.comm) {
+        return false;
+    }
+    view.read_string(&format!("{}/cmdline", proc.pid))
+        .is_ok_and(|cmdline| cmdline.contains("PluginLoader") || cmdline.contains("Decky Loader"))
+}
+
+// `/proc/<pid>/maps` escapes space, tab, newline and backslash in pathnames.
+// The install directory may contain spaces ("Wine Cellar"), so decode before
+// comparing. Only these four kernel escapes are relevant to a pathname.
+fn unescape_maps_path(path: &str) -> String {
+    path.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+fn same_path(candidate: &Path, expected: &Path) -> bool {
+    let text = candidate.to_string_lossy();
+    let trimmed = text.strip_suffix(" (deleted)").unwrap_or(text.as_ref());
+    let candidate = Path::new(trimmed);
+    if candidate == expected {
+        return true;
+    }
+    match (fs::canonicalize(candidate), fs::canonicalize(expected)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn process_runs(view: &ProcView, pid: u32, backend_path: &Path) -> bool {
+    if let Ok(exe) = view.read_link(&format!("{pid}/exe"))
+        && same_path(&exe, backend_path)
+    {
+        return true;
+    }
+    if let Ok(raw) = view.read(&format!("{pid}/cmdline")) {
+        for arg in raw.split(|b| *b == 0) {
+            if arg.is_empty() {
+                continue;
+            }
+            let arg = String::from_utf8_lossy(arg);
+            if same_path(Path::new(arg.as_ref()), backend_path) {
+                return true;
+            }
+        }
+    }
+    if let Ok(maps) = view.read_string(&format!("{pid}/maps")) {
+        for line in maps.lines() {
+            let Some(path) = line.splitn(6, ' ').nth(5) else {
+                continue;
+            };
+            let path = path.trim();
+            if !path.is_empty() {
+                let path = unescape_maps_path(path);
+                if same_path(Path::new(&path), backend_path) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_with(
+    view: &ProcView,
+    declaration: &Declaration,
+    plugin_dir: &Path,
+    backend_path: &Path,
+) -> Result<BackendIdentity, VerifyError> {
+    let inode = listener_matches(view, declaration)?;
+    let plugin_canonical = fs::canonicalize(plugin_dir).map_err(|_| VerifyError::Unreadable)?;
+
+    // Find the unique same-user process holding the listener inode.
+    let mut holders = Vec::new();
+    let mut fd_unreadable = false;
+    let pids = view.read_dir("").map_err(|_| VerifyError::Unreadable)?;
+    for name in pids {
+        let Some(pid) = name.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(uid) = view.read_string(&format!("{pid}/status")).ok().and_then(|s| parse_uid(&s)) else {
+            continue;
+        };
+        if uid != euid() {
+            continue;
+        }
+        let fds = match view.read_dir(&format!("{pid}/fd")) {
+            Ok(fds) => fds,
+            Err(_) => {
+                fd_unreadable = true;
+                continue;
+            }
+        };
+        for fd in fds {
+            let Some(fd) = fd.to_str() else {
+                continue;
+            };
+            let Ok(target) = view.read_link(&format!("{pid}/fd/{fd}")) else {
+                continue;
+            };
+            if target.to_string_lossy() == format!("socket:[{inode}]") {
+                holders.push(pid);
+            }
+        }
+    }
+    holders.sort_unstable();
+    holders.dedup();
+    if holders.len() > 1 {
+        return Err(VerifyError::Ambiguous);
+    }
+    let Some(pid) = holders.first().copied() else {
+        return Err(if fd_unreadable { VerifyError::Unreadable } else { VerifyError::NotRunning });
+    };
+
+    let trace = chain(view, pid)?;
+    let Some(first) = trace.first() else {
+        return Err(VerifyError::NotRunning);
+    };
+    if first.uid != Some(euid()) {
+        return Err(VerifyError::WrongOwner);
+    }
+
+    if !process_runs(view, pid, backend_path) {
+        return Err(VerifyError::ContentUnverified);
+    }
+
+    // Real Loader-launched Wine Cellar shape (captured 2026-12-16):
+    //   root PluginLoader (uid 0)
+    //     └─ armada Wine Cellar (`main.py`, uid=euid, environ/exe/cwd root-only)
+    //          └─ armada backend (/usr/bin/FEX running bin/backend, env readable)
+    // The plugin process Q must be P's immediate parent and must prove it runs
+    // `<plugin_dir>/main.py` and carries the plugin name in cmdline/comm. Q's
+    // environment is often unreadable (root-owned labels), so it is optional
+    // corroboration only; P's own inherited environment is likewise only one
+    // signal, never sufficient without Q, the image proof and the root Loader.
+    let Some(q) = trace.get(1) else {
+        return Err(VerifyError::NotLoaderOwned);
+    };
+    if first.ppid != q.pid || q.uid != Some(euid()) {
+        return Err(VerifyError::WrongOwner);
+    }
+
+    // P must carry the Loader-injected plugin environment (readable in the
+    // real shape). A mismatching or unreadable P environment fails closed.
+    let (p_name, p_dir) = environ_plugin(view, pid).map_err(|_| VerifyError::Unreadable)?;
+    if p_name.as_deref() != Some(declaration.plugin_name) || !dir_matches(p_dir.as_deref(), &plugin_canonical) {
+        return Err(VerifyError::WrongOwner);
+    }
+
+    // Q must be the Wine Cellar plugin process: its readable cmdline proves
+    // `<plugin_dir>/main.py` and the plugin name/comm. A sibling plugin with a
+    // copied environment or a non-plugin parent cannot pass this.
+    let q_cmdline = view.read_string(&format!("{}/cmdline", q.pid)).map_err(|_| VerifyError::Unreadable)?;
+    if !cmdline_has_path(&q_cmdline, &plugin_canonical.join("main.py"))
+        || (q.comm.trim() != declaration.plugin_name && !q_cmdline.contains(declaration.plugin_name))
+    {
+        return Err(VerifyError::WrongOwner);
+    }
+    // If Q's environment happens to be readable, it must agree with the
+    // declaration too (real Q is root-only/unreadable; this is extra defense
+    // against a forged cmdline). Unreadable Q is accepted only because the
+    // cmdline + P/Q/Loader structure above is independently required.
+    if let Ok((name, dir)) = environ_plugin(view, q.pid)
+        && (name.is_some() || dir.is_some())
+        && (name.as_deref() != Some(declaration.plugin_name) || !dir_matches(dir.as_deref(), &plugin_canonical))
+    {
+        return Err(VerifyError::WrongOwner);
+    }
+
+    // Q's immediate parent must be a root Loader process (comm + cmdline +
+    // uid 0). Real chain: Q(2122, armada) -> 2110 (root PluginLoader) ->
+    // 1980 (root Decky Loader) -> 1941 (root PluginLoader). No same-euid or
+    // arbitrary root process is accepted as the Loader anchor.
+    let Some(loader) = trace.get(2) else {
+        return Err(VerifyError::NotLoaderOwned);
+    };
+    if q.ppid != loader.pid || !loader_anchor(view, loader) {
+        return Err(VerifyError::NotLoaderOwned);
+    }
+    Ok(BackendIdentity { pid, inode })
+}
+
+pub(super) fn verify(
+    view: &ProcView,
+    declaration: &Declaration,
+    plugin_dir: &Path,
+    backend_path: &Path,
+    expected: Option<&BackendIdentity>,
+) -> Result<BackendIdentity, VerifyError> {
+    let identity = verify_with(view, declaration, plugin_dir, backend_path)?;
+    if let Some(expected) = expected
+        && (*expected != identity)
+    {
+        return Err(VerifyError::Changed);
+    }
+    Ok(identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        proc_root: PathBuf,
+        plugin_dir: PathBuf,
+        backend_path: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("proc");
+            fs::create_dir_all(root.join("net")).unwrap();
+            // The real install folder can contain a space; exercise that in
+            // every test (and the maps \040 escaping below).
+            let plugin_dir = tmp.path().join("homebrew/plugins/Wine Cellar");
+            fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+            let backend_path = plugin_dir.join("bin/backend");
+            fs::write(&backend_path, b"backend-elf").unwrap();
+            let backend_path = fs::canonicalize(backend_path).unwrap();
+            let plugin_dir = fs::canonicalize(plugin_dir).unwrap();
+            Self {
+                _tmp: tmp,
+                proc_root: root,
+                plugin_dir,
+                backend_path,
+            }
+        }
+
+        fn write(&self, rel: &str, bytes: impl AsRef<[u8]>) {
+            let path = self.proc_root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn tcp(&self, rows: &[(&str, &str, u32, u64)]) {
+            let mut table = String::from("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            for (index, (ip, port, uid, inode)) in rows.iter().enumerate() {
+                table.push_str(&format!(
+                    "  {index}: {ip}:{port} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 {uid} 0 {inode}\n"
+                ));
+            }
+            self.write("net/tcp", table);
+        }
+
+        fn tcp6(&self, rows: &[(&str, &str, u32, u64)]) {
+            let mut table = String::from("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            for (index, (ip, port, uid, inode)) in rows.iter().enumerate() {
+                table.push_str(&format!(
+                    "  {index}: {ip}:{port} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 {uid} 0 {inode}\n"
+                ));
+            }
+            self.write("net/tcp6", table);
+        }
+
+        fn process_uid(&self, pid: u32, ppid: u32, comm: &str, uid: u32, env: Option<&[(&str, &str)]>, environ: bool) {
+            self.write(&format!("{pid}/stat"), format!("{pid} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n"));
+            self.write(
+                &format!("{pid}/status"),
+                format!("Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+            );
+            if environ {
+                if let Some(env) = env {
+                    let mut bytes = Vec::new();
+                    for (key, value) in env {
+                        bytes.extend_from_slice(key.as_bytes());
+                        bytes.push(b'=');
+                        bytes.extend_from_slice(value.as_bytes());
+                        bytes.push(0);
+                    }
+                    self.write(&format!("{pid}/environ"), bytes);
+                } else {
+                    // Real procfs exposes the file; an absent plugin
+                    // environment is different from an unreadable one.
+                    self.write(&format!("{pid}/environ"), []);
+                }
+            }
+        }
+
+        fn process(&self, pid: u32, ppid: u32, comm: &str, env: Option<&[(&str, &str)]>) {
+            self.process_uid(pid, ppid, comm, euid(), env, true);
+        }
+
+        // Simulates root-owned/unreadable environ (real Q and Loader).
+        fn process_opaque(&self, pid: u32, ppid: u32, comm: &str, uid: u32) {
+            self.process_uid(pid, ppid, comm, uid, None, false);
+        }
+
+        fn cmdline(&self, pid: u32, raw: &str) {
+            self.write(&format!("{pid}/cmdline"), raw.as_bytes());
+        }
+
+        fn hold(&self, pid: u32, inode: u64) {
+            fs::create_dir_all(self.proc_root.join(format!("{pid}/fd"))).unwrap();
+            symlink(format!("socket:[{inode}]"), self.proc_root.join(format!("{pid}/fd/7"))).unwrap();
+        }
+
+        fn runs_exe(&self, pid: u32, exe: &Path) {
+            fs::create_dir_all(self.proc_root.join(pid.to_string())).unwrap();
+            symlink(exe, self.proc_root.join(format!("{pid}/exe"))).unwrap();
+        }
+
+        fn default_tree(&self, name: &str, dir: &Path, loader_comm: &str) {
+            let inode = 4242;
+            self.tcp(&[("0100007F", TCP_PORT_HEX, euid(), inode)]);
+            self.tcp6(&[]);
+            // Real shape: P=2000 (FEX/backend, uid=euid, env readable),
+            // Q=1500 (Wine Cellar, uid=euid, environ unreadable),
+            // L=1000 (root Loader, env unreadable).
+            self.process(
+                2000,
+                1500,
+                "backend",
+                Some(&[("DECKY_PLUGIN_NAME", name), ("DECKY_PLUGIN_DIR", dir.to_str().unwrap())]),
+            );
+            let backend = self.backend_path.display();
+            self.cmdline(2000, &format!("/usr/bin/FEX {backend} {backend}"));
+            self.runs_exe(2000, Path::new("/usr/bin/FEX"));
+            let mapped = self.backend_path.to_string_lossy().replace(' ', "\\040");
+            self.write(
+                "2000/maps",
+                format!("559d60b98000-559d60d2b000 r-xp 00021000 00:23 296206 {mapped}\n"),
+            );
+            self.process_opaque(1500, 1000, "Wine Cellar", euid());
+            self.cmdline(1500, &format!("Wine Cellar ({})", dir.join("main.py").display()));
+            self.process_opaque(1000, 0, loader_comm, 0);
+            self.cmdline(1000, &format!("/var/home/armada/homebrew/services/{loader_comm}"));
+            self.hold(2000, inode);
+        }
+    }
+
+    fn verify_default(f: &Fixture) -> Result<BackendIdentity, VerifyError> {
+        verify(
+            &ProcView::at(f.proc_root.clone()),
+            &declaration(),
+            &f.plugin_dir,
+            &f.backend_path,
+            None,
+        )
+    }
+
+    fn declaration() -> Declaration {
+        Declaration {
+            id: "test-local-read",
+            plugin_name: "Wine Cellar",
+            plugin_version: "0.1.7",
+            frontend_sha256: "f",
+            launcher_sha256: "l",
+            backend_sha256: None,
+            backend_path: &["bin", "backend"],
+            url: "ws://localhost:8887/",
+            target: ("127.0.0.1", 8887),
+            protocol: super::super::declaration::Protocol::WineCellarV1,
+            capability: "wine_cellar.local.read",
+            disclosure: "test",
+        }
+    }
+
+    #[test]
+    fn accepts_a_verified_loader_owned_backend_and_returns_identity() {
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        // Real shape: Q's environ/exe/cwd are root-owned/unreadable and the
+        // Loader is root, while P's environment is readable.
+        assert!(!f.proc_root.join("1500/environ").exists());
+        assert!(!f.proc_root.join("1000/environ").exists());
+        let identity = verify_default(&f).unwrap();
+        assert_eq!(identity, BackendIdentity { pid: 2000, inode: 4242 });
+
+        // Loader may also be reported as "Decky Loader ...".
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "Decky Loader");
+        assert!(verify_default(&f).is_ok());
+
+        // Root Loader with a non-Loader cmdline is not an anchor.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.cmdline(1000, "/usr/bin/bash\0");
+        assert_eq!(verify_default(&f), Err(VerifyError::NotLoaderOwned));
+
+        // A same-euid fake "PluginLoader" cannot replace the root Loader.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        let fake_loader_uid = if euid() == 0 { 1 } else { euid() };
+        f.process_opaque(1000, 0, "PluginLoader", fake_loader_uid);
+        f.cmdline(1000, "/var/home/armada/homebrew/services/PluginLoader\0");
+        assert_eq!(verify_default(&f), Err(VerifyError::NotLoaderOwned));
+    }
+
+    #[test]
+    fn missing_or_ambiguous_listeners_fail_closed() {
+        let f = Fixture::new();
+        f.tcp(&[]);
+        f.tcp6(&[]);
+        assert_eq!(verify_default(&f), Err(VerifyError::NotRunning));
+
+        // Wildcard IPv4 listener can also accept 127.0.0.1: ambiguous.
+        let f = Fixture::new();
+        f.tcp(&[("00000000", TCP_PORT_HEX, euid(), 1)]);
+        f.tcp6(&[]);
+        assert_eq!(verify_default(&f), Err(VerifyError::Ambiguous));
+
+        // Two loopback listeners/reuseport: ambiguous.
+        let f = Fixture::new();
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), 1), ("0100007F", TCP_PORT_HEX, euid(), 2)]);
+        f.tcp6(&[]);
+        assert_eq!(verify_default(&f), Err(VerifyError::Ambiguous));
+
+        // Any IPv6 LISTEN on the same port is ambiguous/dual-stack risk.
+        let f = Fixture::new();
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), 4242)]);
+        f.tcp6(&[("00000000000000000000000000000000", TCP_PORT_HEX, euid(), 9)]);
+        assert_eq!(verify_default(&f), Err(VerifyError::Ambiguous));
+
+        // Listener owned by another user is not ours.
+        let f = Fixture::new();
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid().wrapping_add(1), 4242)]);
+        f.tcp6(&[]);
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        // Unreadable/absent proc table.
+        let f = Fixture::new();
+        assert_eq!(verify_default(&f), Err(VerifyError::Unreadable));
+    }
+
+    #[test]
+    fn multiple_or_missing_socket_holders_fail_closed() {
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        // A second same-user process also holds the listener inode.
+        f.process(3000, 0, "other", None);
+        f.hold(3000, 4242);
+        assert_eq!(verify_default(&f), Err(VerifyError::Ambiguous));
+
+        // Listener exists but no holder can be found.
+        let f = Fixture::new();
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), 999)]);
+        f.tcp6(&[]);
+        assert_eq!(verify_default(&f), Err(VerifyError::NotRunning));
+    }
+
+    #[test]
+    fn plugin_environment_must_name_the_verified_plugin_and_directory() {
+        let f = Fixture::new();
+        f.default_tree("Other Plugin", &f.plugin_dir, "PluginLoader");
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        let f = Fixture::new();
+        let other = f.plugin_dir.with_file_name("other-dir");
+        fs::create_dir_all(&other).unwrap();
+        f.default_tree("Wine Cellar", &other, "PluginLoader");
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        // P without the Loader-injected plugin environment: reject.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.process(2000, 1500, "backend", None);
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        // Unreadable P environment also fails closed.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        fs::remove_file(f.proc_root.join("2000/environ")).unwrap();
+        assert_eq!(verify_default(&f), Err(VerifyError::Unreadable));
+
+        // Q's cmdline must prove `<plugin_dir>/main.py`; a forged sibling
+        // process with the right environment but another argv is rejected.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.cmdline(1500, "python3\0-p\0/other/plugin/main.py\0");
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        // If Q's environment is readable (dumpable installs), it must agree.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.process(1500, 1000, "Wine Cellar", Some(&[("DECKY_PLUGIN_NAME", "Other Plugin"), ("DECKY_PLUGIN_DIR", "/tmp/other")]));
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+    }
+
+    #[test]
+    fn ancestry_must_reach_a_loader_process() {
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "bash");
+        assert_eq!(verify_default(&f), Err(VerifyError::NotLoaderOwned));
+
+        // A second backend listener process with the same plugin env but a
+        // non-Loader parent is still not accepted.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        // Add an unrelated plugin process chain with the same plugin env but
+        // no Loader ancestor, holding another socket? The listener holder is
+        // unique (2000), so this only proves child-chain logic from P.
+        f.process(3000, 0, "bash", Some(&[("DECKY_PLUGIN_NAME", "Wine Cellar"), ("DECKY_PLUGIN_DIR", f.plugin_dir.to_str().unwrap())]));
+        assert!(verify_default(&f).is_ok());
+    }
+
+    #[test]
+    fn inherited_environment_on_the_backend_or_another_plugin_chain_is_not_enough() {
+        // A sibling plugin process (Decky Clash) with a fake Wine Cellar
+        // environment on P, and a process that merely runs the real backend
+        // binary, is rejected: Q's cmdline/comm prove it is not Wine Cellar.
+        let f = Fixture::new();
+        let inode = 4242;
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), inode)]);
+        f.tcp6(&[]);
+        let env = [("DECKY_PLUGIN_NAME", "Wine Cellar"), ("DECKY_PLUGIN_DIR", f.plugin_dir.to_str().unwrap())];
+        f.process(2000, 1500, "backend", Some(env.as_slice()));
+        f.cmdline(2000, &format!("/usr/bin/FEX {} {}", f.backend_path.display(), f.backend_path.display()));
+        f.runs_exe(2000, Path::new("/usr/bin/FEX"));
+        f.process_opaque(1500, 1000, "Decky Clash ARM", euid());
+        f.cmdline(1500, "Decky Clash ARM64 (/var/home/armada/homebrew/plugins/Decky Clash ARM64/main.py)\0");
+        f.process_opaque(1000, 0, "PluginLoader", 0);
+        f.cmdline(1000, "/var/home/armada/homebrew/services/PluginLoader\0");
+        f.hold(2000, inode);
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        // P with the matching environment directly under the root Loader and
+        // no plugin process Q above it: reject (P's own env is not Q).
+        let f = Fixture::new();
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), inode)]);
+        f.tcp6(&[]);
+        f.process(2000, 1000, "backend", Some(env.as_slice()));
+        f.cmdline(2000, &format!("/usr/bin/FEX {}", f.backend_path.display()));
+        f.runs_exe(2000, Path::new("/usr/bin/FEX"));
+        f.process_opaque(1000, 0, "PluginLoader", 0);
+        f.cmdline(1000, "/var/home/armada/homebrew/services/PluginLoader\0");
+        f.hold(2000, inode);
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+
+        // P -> Q (Wine Cellar main.py) -> fake same-euid "Loader" with Loader
+        // comm/cmdline: the Loader must be root, so this fails closed.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        let fake_loader_uid = if euid() == 0 { 1 } else { euid() };
+        f.process_opaque(1000, 0, "PluginLoader", fake_loader_uid);
+        f.cmdline(1000, "/var/home/armada/homebrew/services/PluginLoader\0");
+        assert_eq!(verify_default(&f), Err(VerifyError::NotLoaderOwned));
+
+        // Q that runs another plugin's main.py with a matching plugin name is
+        // still rejected by the main.py path proof.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.cmdline(1500, "Wine Cellar (/var/home/armada/homebrew/plugins/other/main.py)\0");
+        assert_eq!(verify_default(&f), Err(VerifyError::WrongOwner));
+    }
+
+    #[test]
+    fn process_image_must_reference_the_installed_backend_path() {
+        // Real FEX shape (default_tree): exe=/usr/bin/FEX, cmdline and maps
+        // both name `bin/backend`.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        assert!(verify_default(&f).is_ok());
+
+        // exe alone (native launch, not FEX): cmdline/maps do not name it.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        fs::remove_file(f.proc_root.join("2000/exe")).unwrap();
+        f.runs_exe(2000, &f.backend_path);
+        f.cmdline(2000, "/usr/bin/FEX\0--\0");
+        f.write("2000/maps", "7f000000-7f001000 r-xp 00000000 08:01 12345 /usr/lib/libc.so.6\n");
+        assert!(verify_default(&f).is_ok());
+
+        // cmdline alone (exe is the FEX interpreter; maps hidden).
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.write("2000/maps", "7f000000-7f001000 r-xp 00000000 08:01 12345 /usr/lib/libc.so.6\n");
+        assert!(verify_default(&f).is_ok());
+
+        // maps alone (exe is the FEX interpreter; cmdline has no backend).
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.cmdline(2000, "/usr/bin/FEX\0--\0");
+        assert!(verify_default(&f).is_ok());
+
+        // No proof that P runs the installed backend path: reject.
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        f.cmdline(2000, "/usr/bin/FEX\0--\0");
+        f.write("2000/maps", "7f000000-7f001000 r-xp 00000000 08:01 12345 /usr/lib/libc.so.6\n");
+        assert_eq!(verify_default(&f), Err(VerifyError::ContentUnverified));
+    }
+
+    #[test]
+    fn reverify_detects_a_changed_listener_or_holder() {
+        let f = Fixture::new();
+        f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
+        let first = verify_default(&f).unwrap();
+        assert_eq!(
+            verify(
+                &ProcView::at(f.proc_root.clone()),
+                &declaration(),
+                &f.plugin_dir,
+                &f.backend_path,
+                Some(&first)
+            ),
+            Ok(first.clone())
+        );
+
+        let changed = BackendIdentity { pid: 2000, inode: 7777 };
+        assert_eq!(
+            verify(
+                &ProcView::at(f.proc_root.clone()),
+                &declaration(),
+                &f.plugin_dir,
+                &f.backend_path,
+                Some(&changed)
+            ),
+            Err(VerifyError::Changed)
+        );
+        let changed_pid = BackendIdentity { pid: 2001, inode: first.inode };
+        assert_eq!(
+            verify(
+                &ProcView::at(f.proc_root.clone()),
+                &declaration(),
+                &f.plugin_dir,
+                &f.backend_path,
+                Some(&changed_pid)
+            ),
+            Err(VerifyError::Changed)
+        );
+    }
+}

@@ -233,6 +233,30 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     let mut y = top + 20.0 * s;
 
     bp.bg_want = Some(id);
+    if crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        // Soundtracks are read-only audio content. Never expose Verify, Move,
+        // Backup, Shortcut or Uninstall on them, even if an old route opens this page.
+        let name = f.app.state.app_name(id).map(String::from).unwrap_or_else(|| format!("App {id}"));
+        heading(ui, f, &mut y, &t!("Manage {game}", game = name));
+        let copy = crate::builtin::music_copy(&f.app.state, &f.app.local, id);
+        if let Some(g) = &copy {
+            y = paint::wrapped(
+                ui.painter(), pos2(left, y),
+                &format!("{}  ·  {}", ui::bytes(g.size_on_disk), g.install_dir.display()),
+                w::font(18.0 * s), f.t.text_dim, width, usize::MAX,
+            ).bottom() + 18.0 * s;
+            if w::button(ui, &f.t, Some(icons::FOLDER), t!("Browse files"), w::Kind::Secondary, w::Size::Lg).clicked() {
+                local::open_folder(&g.install_dir);
+            }
+            y += 64.0 * s;
+        }
+        y = paint::wrapped(
+            ui.painter(), pos2(left, y),
+            &t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            w::font(18.0 * s), f.t.text_dim, width, usize::MAX,
+        ).bottom() + 18.0 * s;
+        return y - top + 40.0 * s;
+    }
     let installed = bp.installation(f.app, id).cloned();
     // Cloud reports are keyed only by AppId. Do not apply the default copy's
     // report or expose additional destructive actions on a secondary copy.

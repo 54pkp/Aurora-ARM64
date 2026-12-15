@@ -209,9 +209,8 @@ fn inspect(id: &LibraryId, apps: &Directory) -> Result<(Space, Option<Directory>
     let (again, _) = identify(&id.root)?;
     id.check(&id.root, &again)?;
     let current = apps.child("common", &parent)?;
-    if current.as_ref().map(|d| d.inode) != common.as_ref().map(|d| d.inode) {
-        return Err(StorageError::LibraryChanged);
-    }
+    let identity = |d: &Option<Directory>| d.as_ref().map(|d| (d.mount, d.device, d.inode));
+    mount::check_reopened_directory(identity(&common), identity(&current))?;
     Ok((space, current))
 }
 
