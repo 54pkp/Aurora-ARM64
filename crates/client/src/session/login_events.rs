@@ -1,0 +1,213 @@
+//! One login generation. A transport reconnect stays inside the same online() call.
+//! There is no process-global counter or lookup by account id. Every worker clone
+//! captures its own source generation, even for a later login to the same account.
+use crate::{Event, Sink};
+use std::sync::{Arc, RwLock};
+
+pub(super) struct LoginEvents {
+    live: Arc<RwLock<bool>>,
+    pub(super) events: Sink,
+    pub(super) chat: Sink,
+}
+
+impl LoginEvents {
+    pub(super) fn new(output: &Sink) -> Self {
+        let live = Arc::new(RwLock::new(true));
+        let permission = live.clone();
+        let enqueue = output.clone();
+        let chat: Sink = Arc::new(move |event| {
+            // The desktop Sink enqueues synchronously. Hold the read guard through
+            // enqueue so a paused worker cannot cross the logout boundary after
+            // checking the flag. Never hold the guard across I/O or an await.
+            let Ok(open) = permission.read() else { return };
+            if *open {
+                enqueue(event);
+            }
+        });
+        let scoped = chat.clone();
+        let forward = output.clone();
+        let events: Sink = Arc::new(move |event| {
+            if account_event(&event) {
+                scoped(event);
+            } else {
+                // Storage, downloads, unrelated errors and other work retain
+                // their existing lifetime. Chat jobs also scope generic errors
+                // by receiving the dedicated chat sink above.
+                forward(event);
+            }
+        });
+        Self { live, events, chat }
+    }
+}
+
+impl Drop for LoginEvents {
+    fn drop(&mut self) {
+        // Returns, errors, or cancellation of online() all revoke the source
+        // before the outer loop emits the terminal event or starts another login.
+        *self
+            .live
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = false;
+    }
+}
+
+pub(super) fn same_login(owner: u64, reconnected: u64) -> bool {
+    owner != 0 && owner == reconnected
+}
+
+fn account_event(event: &Event) -> bool {
+    use Event::*;
+    matches!(
+        event,
+        LoggedIn { .. }
+            | LoggedOut { .. }
+            | LoginFailed(_)
+            | ConnectionError { .. }
+            | Link(_)
+            | AccountInfo { .. }
+            | Friends(_)
+            | Personas(_)
+            | RecentPlayers(_)
+            | CoplayRecorded { .. }
+            | Blocked { .. }
+            | Message(_)
+            | Typing { .. }
+            | History { .. }
+            | ChatAttachmentFailed(_)
+            | ChatGroups(_)
+            | ChatGroupUpdated(_)
+            | ChatGroupRemoved(_)
+            | Groups { .. }
+            | GroupHeaderUpdated(_)
+            | GroupMembersUpdated { .. }
+            | GroupJoined(_)
+            | GroupHistory { .. }
+            | GroupMessage(_)
+            | GroupMessageDeleted { .. }
+            | GroupMessageReaction { .. }
+            | GroupAck { .. }
+            | GroupMemberChanged { .. }
+            | GroupRoomsChanged { .. }
+            | GroupInviteResolved { .. }
+            | GroupInviteLinks { .. }
+            | GroupBanList { .. }
+            | GroupMemberSearch { .. }
+            | Notifications(_)
+            | NotificationsArrived(_)
+            | AchievementUnlocks { .. }
+            | GameAchievementsUnlocked { .. }
+            | CloudPending(_)
+            | CloudSkipped { .. }
+            | CloudSyncing { .. }
+            | CloudReport { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn recorder() -> (Sink, mpsc::Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        (Arc::new(move |e| tx.send(e).unwrap()), rx)
+    }
+
+    #[test]
+    fn retired_history_and_notification_tasks_cannot_reach_the_next_login() {
+        for owner in [11, 22] {
+            let (out, rx) = recorder();
+            let generation = LoginEvents::new(&out);
+            let old = generation.events.clone();
+            let chat = generation.chat.clone();
+            drop(generation);
+            out(Event::LoggedOut {
+                reason: String::new(),
+            });
+            out(Event::LoggedIn {
+                steam_id: owner,
+                account: String::new(),
+            });
+            let current = LoginEvents::new(&out);
+            old(Event::History {
+                friend: 12,
+                messages: vec![],
+            });
+            old(Event::GroupHistory {
+                group_id: 2,
+                chat_id: 3,
+                prepend: false,
+                more: false,
+                messages: vec![],
+            });
+            old(Event::NotificationsArrived(vec![]));
+            old(Event::CloudSkipped { app_id: 4 });
+            old(Event::GroupAck {
+                group_id: 2,
+                chat_id: 3,
+                timestamp: 5,
+            });
+            chat(Event::Error("old chat error".into()));
+            (current.events)(Event::History {
+                friend: 12,
+                messages: vec![],
+            });
+            assert!(matches!(rx.try_recv(), Ok(Event::LoggedOut { .. })));
+            assert!(
+                matches!(rx.try_recv(), Ok(Event::LoggedIn { steam_id, .. }) if steam_id == owner)
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Event::History { friend: 12, .. })
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn old_unrelated_events_are_not_globally_filtered() {
+        let (out, rx) = recorder();
+        let generation = LoginEvents::new(&out);
+        let old = generation.events.clone();
+        drop(generation);
+        old(Event::BackupProgress {
+            app_id: 7,
+            done_bytes: 1,
+            total_bytes: 2,
+        });
+        old(Event::Error("unrelated".into()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::BackupProgress { app_id: 7, .. })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Event::Error(_))));
+    }
+
+    #[test]
+    fn same_user_reconnect_keeps_the_existing_source() {
+        let (out, rx) = recorder();
+        let generation = LoginEvents::new(&out);
+        let before = generation.events.clone();
+        assert!(same_login(11, 11));
+        assert!(!same_login(11, 22));
+        assert!(!same_login(0, 0));
+        (generation.events)(Event::LoggedIn {
+            steam_id: 11,
+            account: String::new(),
+        });
+        before(Event::History {
+            friend: 12,
+            messages: vec![],
+        });
+        before(Event::GroupHistory {
+            group_id: 2,
+            chat_id: 3,
+            prepend: false,
+            more: false,
+            messages: vec![],
+        });
+        assert!(matches!(rx.try_recv(), Ok(Event::LoggedIn { .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::History { .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::GroupHistory { .. })));
+    }
+}

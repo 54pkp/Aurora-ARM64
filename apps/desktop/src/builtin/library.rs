@@ -505,6 +505,14 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
+            if self.account.is_some_and(|owner| owner != *steam_id));
+        if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.cloud_hold = None;
+            self.cloud_checked.clear();
+            self.cloud_files_open.clear();
+            self.cloud_delete = None;
+        }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
         if let Some(r) = &mut self.reviews {
@@ -560,8 +568,6 @@ impl Extension for Library {
             client::Event::LoggedOut { .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.auto_queued.clear();
-                self.cloud_hold = None;
-                self.cloud_checked.clear();
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;

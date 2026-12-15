@@ -517,6 +517,30 @@ impl Overlay {
         state.pinned = false;
     }
 
+    pub(crate) fn clear_account_ui(&mut self) {
+        // Preserve the running game, hotkeys, controller routing and notes.
+        self.chat_with = None;
+        self.group_ui = Default::default();
+        self.input.clear();
+        self.search.clear();
+        self.pending.clear();
+        self.pending_steam_links.clear();
+        self.steam_link.clear();
+        self.pages.clear();
+        self.tab = None;
+        self.registry_page = None;
+        self.raise_pages = false;
+        self.community = Default::default();
+        self.achievements = Default::default();
+        self.achievement_notifications = Default::default();
+        for win in [Win::Chat, Win::Community, Win::Achievements, Win::Pages] {
+            self.close_panel(win);
+        }
+        if let Some(session) = &self.ingame {
+            crate::builtin::chat_render::clear_account_ui(&session.ctx);
+        }
+    }
+
     pub(crate) fn show_page(&mut self, page: String, arg: Option<String>) {
         let id = if let Some(existing) = self.pages.iter().find(|tab| tab.page == page && tab.arg == arg) {
             existing.id

@@ -15,6 +15,7 @@ const OS_TYPE_WIN11: u32 = 20;
 const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
 mod cloud_policy;
+mod login_events;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_stop;
@@ -738,6 +739,11 @@ async fn online(
     account: &store::SavedAccount,
     storage: &SharedStorageJobs,
 ) -> Result<String, Error> {
+    // Workers outlive their spawning future. Revoke this generation on every
+    // exit, before run() announces the end of the login. Reconnects stay here.
+    let generation_events = login_events::LoginEvents::new(sink);
+    let sink = &generation_events.events;
+    let chat_sink = &generation_events.chat;
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
     // Put Valve's steamclient back in the registry however this session ends.
@@ -1418,38 +1424,38 @@ async fn online(
                     }
                 }
                 Some(Command::ForgetAccount { account }) => store::remove(&account),
-                Some(Command::SendMessage { to, text }) => st.send_message(to, text, sink),
-                Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, sink),
-                Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), sink.clone()),
-                Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), sink.clone()),
-                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, sink.clone()),
-                Some(Command::SendGroupMessage { group_id, chat_id, text }) => crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, sink.clone()),
+                Some(Command::SendMessage { to, text }) => st.send_message(to, text, chat_sink),
+                Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
+                Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
+                Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
+                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, chat_sink.clone()),
+                Some(Command::SendGroupMessage { group_id, chat_id, text }) => crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, chat_sink.clone()),
                 Some(Command::AckGroupMessage { group_id, chat_id, timestamp }) => crate::chat_groups::ack_message(&st.conn, group_id, chat_id, timestamp),
-                Some(Command::CreateChatGroup { name, invitees }) => crate::chat_groups::create_group(st.conn.clone(), st.me, st.active_groups.clone(), name, invitees, sink.clone()),
-                Some(Command::InviteToChatGroup { group_id, chat_id, friend }) => crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, sink.clone()),
-                Some(Command::JoinChatGroup { group_id, chat_id, invite_code }) => crate::chat_groups::join_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, invite_code, sink.clone()),
-                Some(Command::LeaveChatGroup { group_id }) => crate::chat_groups::leave_group(st.conn.clone(), st.active_groups.clone(), group_id, sink.clone()),
-                Some(Command::SaveChatGroup { group_id, name }) => crate::chat_groups::save_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, sink.clone()),
-                Some(Command::RenameChatGroup { group_id, name }) => crate::chat_groups::rename_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, sink.clone()),
-                Some(Command::SetChatGroupTagline { group_id, tagline }) => crate::chat_groups::set_tagline(st.conn.clone(), st.me, st.active_groups.clone(), group_id, tagline, sink.clone()),
-                Some(Command::CreateChatChannel { group_id, name, allow_voice }) => crate::chat_groups::create_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, allow_voice, sink.clone()),
-                Some(Command::RenameChatChannel { group_id, chat_id, name }) => crate::chat_groups::rename_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, name, sink.clone()),
-                Some(Command::DeleteChatChannel { group_id, chat_id }) => crate::chat_groups::delete_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, sink.clone()),
-                Some(Command::CreateGroupInviteLink { group_id, chat_id, seconds_valid }) => crate::chat_groups::create_invite_link(st.conn.clone(), group_id, chat_id, seconds_valid, sink.clone()),
-                Some(Command::LoadGroupInviteLinks { group_id }) => crate::chat_groups::load_invite_links(st.conn.clone(), group_id, sink.clone()),
-                Some(Command::DeleteGroupInviteLink { group_id, code }) => crate::chat_groups::delete_invite_link(st.conn.clone(), group_id, code, sink.clone()),
-                Some(Command::ResolveGroupInvite { invite }) => crate::chat_groups::resolve_invite(st.conn.clone(), st.me, invite, sink.clone()),
-                Some(Command::KickGroupMember { group_id, steam_id, expiration_secs }) => crate::chat_groups::kick_member(st.conn.clone(), group_id, steam_id, expiration_secs, sink.clone()),
-                Some(Command::BanGroupMember { group_id, steam_id, ban }) => crate::chat_groups::ban_member(st.conn.clone(), group_id, steam_id, ban, sink.clone()),
-                Some(Command::LoadGroupBanList { group_id }) => crate::chat_groups::load_ban_list(st.conn.clone(), group_id, sink.clone()),
+                Some(Command::CreateChatGroup { name, invitees }) => crate::chat_groups::create_group(st.conn.clone(), st.me, st.active_groups.clone(), name, invitees, chat_sink.clone()),
+                Some(Command::InviteToChatGroup { group_id, chat_id, friend }) => crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, chat_sink.clone()),
+                Some(Command::JoinChatGroup { group_id, chat_id, invite_code }) => crate::chat_groups::join_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, invite_code, chat_sink.clone()),
+                Some(Command::LeaveChatGroup { group_id }) => crate::chat_groups::leave_group(st.conn.clone(), st.active_groups.clone(), group_id, chat_sink.clone()),
+                Some(Command::SaveChatGroup { group_id, name }) => crate::chat_groups::save_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
+                Some(Command::RenameChatGroup { group_id, name }) => crate::chat_groups::rename_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
+                Some(Command::SetChatGroupTagline { group_id, tagline }) => crate::chat_groups::set_tagline(st.conn.clone(), st.me, st.active_groups.clone(), group_id, tagline, chat_sink.clone()),
+                Some(Command::CreateChatChannel { group_id, name, allow_voice }) => crate::chat_groups::create_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, allow_voice, chat_sink.clone()),
+                Some(Command::RenameChatChannel { group_id, chat_id, name }) => crate::chat_groups::rename_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, name, chat_sink.clone()),
+                Some(Command::DeleteChatChannel { group_id, chat_id }) => crate::chat_groups::delete_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, chat_sink.clone()),
+                Some(Command::CreateGroupInviteLink { group_id, chat_id, seconds_valid }) => crate::chat_groups::create_invite_link(st.conn.clone(), group_id, chat_id, seconds_valid, chat_sink.clone()),
+                Some(Command::LoadGroupInviteLinks { group_id }) => crate::chat_groups::load_invite_links(st.conn.clone(), group_id, chat_sink.clone()),
+                Some(Command::DeleteGroupInviteLink { group_id, code }) => crate::chat_groups::delete_invite_link(st.conn.clone(), group_id, code, chat_sink.clone()),
+                Some(Command::ResolveGroupInvite { invite }) => crate::chat_groups::resolve_invite(st.conn.clone(), st.me, invite, chat_sink.clone()),
+                Some(Command::KickGroupMember { group_id, steam_id, expiration_secs }) => crate::chat_groups::kick_member(st.conn.clone(), group_id, steam_id, expiration_secs, chat_sink.clone()),
+                Some(Command::BanGroupMember { group_id, steam_id, ban }) => crate::chat_groups::ban_member(st.conn.clone(), group_id, steam_id, ban, chat_sink.clone()),
+                Some(Command::LoadGroupBanList { group_id }) => crate::chat_groups::load_ban_list(st.conn.clone(), group_id, chat_sink.clone()),
                 Some(Command::UpdateGroupReaction { group_id, chat_id, timestamp, ordinal, reaction_type, reaction, add }) => {
-                    crate::chat_groups::update_reaction(st.conn.clone(), st.me, group_id, chat_id, timestamp, ordinal, reaction_type, reaction, add, sink.clone());
+                    crate::chat_groups::update_reaction(st.conn.clone(), st.me, group_id, chat_id, timestamp, ordinal, reaction_type, reaction, add, chat_sink.clone());
                 }
-                Some(Command::DeleteGroupMessages { group_id, chat_id, messages }) => crate::chat_groups::delete_messages(st.conn.clone(), group_id, chat_id, messages, sink.clone()),
+                Some(Command::DeleteGroupMessages { group_id, chat_id, messages }) => crate::chat_groups::delete_messages(st.conn.clone(), group_id, chat_id, messages, chat_sink.clone()),
                 Some(Command::SetGroupNotificationPrefs { group_id, unread_muted, desktop_level }) => {
-                    crate::chat_groups::set_preferences(st.conn.clone(), st.me, st.active_groups.clone(), group_id, unread_muted, desktop_level, sink.clone());
+                    crate::chat_groups::set_preferences(st.conn.clone(), st.me, st.active_groups.clone(), group_id, unread_muted, desktop_level, chat_sink.clone());
                 }
-                Some(Command::SearchGroupMembers { group_id, query }) => crate::chat_groups::search_members(st.conn.clone(), group_id, query, sink.clone()),
+                Some(Command::SearchGroupMembers { group_id, query }) => crate::chat_groups::search_members(st.conn.clone(), group_id, query, chat_sink.clone()),
                 Some(Command::InviteToLobby { app_id, lobby, friend }) => {
                     // Steam's own lobby invite: it lets them in (private and
                     // friends-only lobbies) and Steam writes the [lobbyinvite]
@@ -2187,7 +2193,7 @@ async fn online(
                 st.verifying.remove(&app_id);
                 sink(Event::VerifyFinished { app_id, result: Ok(report) });
             }
-            Some(call) = ipc_rx.recv() => st.ipc_call(call, sink),
+            Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink),
             Some((app_id, update)) = exit_rx.recv() => {
                 let (host_cloud_dir, failure) = match update {
                     LaunchUpdate::LeaderExited(pid) => {
@@ -2299,6 +2305,10 @@ async fn online(
                     // "Go offline" was picked while this attempt ran.
                     Ok((c, _, _)) if !st.want_online => {
                         let _ = c.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
+                    }
+                    Ok((_, _, info)) if !login_events::same_login(st.me, info.steam_id) => {
+                        // Never install a different identity into an existing Online.
+                        return Ok("Logged out".into());
                     }
                     Ok((c, e, info)) => {
                         events = e;
@@ -3993,7 +4003,7 @@ impl Online {
     }
 
     /// A request from a game running with our steamclient DLL.
-    fn ipc_call(&mut self, call: crate::ipc::Call, _sink: &Sink) {
+    fn ipc_call(&mut self, call: crate::ipc::Call, _sink: &Sink, chat_sink: &Sink) {
         use crate::ipc::protocol::{Reply, Request};
         let crate::ipc::Call { app_id, token, pid, req, reply } = call;
         let (conn, me) = (self.conn.clone(), self.me);
@@ -4369,7 +4379,7 @@ impl Online {
             Request::GameInvite { friend, connect } => {
                 // Official clients drop invite markup from other clients; a
                 // steam://run link arrives as a normal, clickable message.
-                self.send_message(friend, invite_link(app_id, &connect), _sink);
+                self.send_message(friend, invite_link(app_id, &connect), chat_sink);
                 let _ = reply.send(Reply::Ok);
             }
             Request::ServerList { filter, max } => {
@@ -4595,7 +4605,7 @@ impl Online {
         self.last_rx = std::time::Instant::now();
         self.probing = false;
         self.from_offline = false;
-        self.me = info.steam_id;
+        debug_assert_eq!(self.me, info.steam_id);
         self.cell_id = info.cell_id;
         self.auth = crate::ipc::Auth::new(info.public_ip);
         self.web = Default::default();

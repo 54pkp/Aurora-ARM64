@@ -13,6 +13,7 @@ use ui::{Theme, icons, widgets as w};
 
 #[derive(Default)]
 pub struct Community {
+    account: Option<SteamId>,
     selected: Option<ChatTarget>,
     filter: String,
     input: String,
@@ -82,6 +83,13 @@ impl Extension for Community {
 
     fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
         match event {
+            Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. } => *self = Self::default(),
+            Event::LoggedIn { steam_id, .. } => {
+                if self.account.is_some_and(|owner| owner != *steam_id) {
+                    *self = Self::default();
+                }
+                self.account = Some(*steam_id);
+            }
             Event::GroupJoined(gid) => {
                 self.selected = Some(ChatTarget::Group(*gid));
                 self.group_ui.chat_id = None;

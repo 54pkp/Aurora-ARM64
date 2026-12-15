@@ -224,6 +224,27 @@ impl State {
             }
             Event::LoggedIn { steam_id, account } => {
                 if self.steam_id != *steam_id {
+                    // A direct identity replacement need not include LoggedOut.
+                    // Keep transport/link and unrelated background jobs intact.
+                    self.friends.clear();
+                    self.personas.clear();
+                    self.persona_name.clear();
+                    self.recent_players = None;
+                    self.groups.clear();
+                    self.chats.clear();
+                    self.unread.clear();
+                    self.typing.clear();
+                    self.chat_groups.clear();
+                    self.group_messages.clear();
+                    self.group_more_history.clear();
+                    self.group_invite_previews.clear();
+                    self.group_invite_links.clear();
+                    self.group_bans.clear();
+                    self.group_member_search.clear();
+                    self.notifications = None;
+                    self.cloud.clear();
+                    self.cloud_syncing.clear();
+                    self.cloud_pending.clear();
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         self.held = Default::default();
@@ -1171,6 +1192,45 @@ mod notification_tests {
 mod group_tests {
     use super::*;
     use model::{ChatGroup, ChatRoomChannel, GroupMessage};
+
+    #[test]
+    fn reconnect_preserves_chat_but_changed_identity_evicts_it() {
+        let mut s = State::default();
+        let login = |id| Event::LoggedIn { steam_id: id, account: String::new() };
+        s.apply(&Event::Link(crate::Link::Offline));
+        s.apply(&login(11));
+        assert_eq!(s.link, crate::Link::Offline);
+        s.apply(&Event::Message(model::ChatMessage {
+            friend: 12, from: 12, time: 1, text: "sample".into(),
+            invite: None, group_invite: None, media: vec![],
+        }));
+        s.apply(&Event::Message(model::ChatMessage {
+            friend: 12, from: 11, time: 2, text: "own".into(),
+            invite: None, group_invite: None, media: vec![],
+        }));
+        s.apply(&Event::GroupHistory { group_id: 8, chat_id: 9, prepend: false, more: true, messages: vec![GroupMessage {
+            group_id: 8, chat_id: 9, from: 12, text: "room".into(), time: 1, ordinal: 1,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        }] });
+        s.notifications = Some(Default::default());
+        s.cloud_pending.insert(3);
+        s.apply(&Event::Link(crate::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&login(11));
+        // Empty history replies arriving after reconnect must preserve the live tail.
+        s.apply(&Event::History { friend: 12, messages: vec![] });
+        s.apply(&Event::GroupHistory { group_id: 8, chat_id: 9, prepend: false, more: true, messages: vec![] });
+        assert_eq!(s.chats.get(&12).unwrap()[0].text, "sample");
+        assert_eq!(s.chats.get(&12).unwrap()[1].text, "own");
+        assert_eq!(s.group_messages.get(&(8, 9)).unwrap()[0].text, "room");
+        assert_eq!(s.unread.get(&12), Some(&1));
+        assert!(s.notifications.is_some() && s.cloud_pending.contains(&3));
+        s.apply(&login(22));
+        assert!(s.chats.get(&12).is_none() && s.unread.is_empty());
+        assert!(s.group_messages.get(&(8, 9)).is_none() && s.group_more_history.is_empty());
+        assert!(s.notifications.is_none() && s.cloud_pending.is_empty());
+    }
 
     #[test]
     fn group_unread_ack_reactions_and_deletes() {

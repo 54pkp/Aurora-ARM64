@@ -26,6 +26,19 @@ fn revealed_id() -> egui::Id {
     egui::Id::unique("aurora_chat_revealed_images")
 }
 
+pub(crate) fn clear_account_ui(ctx: &egui::Context) {
+    egui::Popup::close_all(ctx);
+    ctx.data_mut(|data| {
+        data.remove::<Option<ChatLightbox>>(lightbox_id());
+        data.remove::<HashSet<String>>(revealed_id());
+        // Attachments and pickers have one temporary key per scope and recipient.
+        // TextEdit stores undo history separately from the draft string.
+        data.remove_by_type::<egui::text_edit::TextEditState>();
+        data.remove_by_type::<client::ChatAttachment>();
+        data.remove_by_type::<super::chat_image_picker::ImagePicker>();
+    });
+}
+
 fn short_url_label(url: &str) -> String {
     let trimmed = url
         .strip_prefix("https://")

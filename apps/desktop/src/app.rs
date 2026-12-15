@@ -588,12 +588,43 @@ impl SteamApp {
         });
     }
 
+    fn reset_account_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        // Already queued UI actions may refer to the old account or its dialogs.
+        actions.retain(|action| !matches!(action,
+            Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
+            | Action::MarkGroupRead { .. } | Action::JoinGroupInvite { .. }
+            | Action::JoinGame { .. } | Action::Navigate { .. } | Action::Toast(_)
+        ));
+        self.friends_window = Default::default();
+        self.friend_filter.clear();
+        self.friend_dialog = None;
+        self.toasts.clear();
+        self.activate = None;
+        self.cart_count = None;
+        self.launch_popup = None;
+        self.current_arg = None;
+        self.back.clear();
+        self.forward.clear();
+        if self.state.steam_id != 0 {
+            self.pending_links.clear();
+        }
+        crate::builtin::chat_render::clear_account_ui(ctx);
+        self.overlay.clear_account_ui();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     pub(crate) fn drain_events(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
         }
         let now = ctx.input(|i| i.time);
         while let Ok(e) = self.events.try_recv() {
+            // Compare against the previous identity before applying the event.
+            let switched = matches!(&e, Event::LoggedIn { steam_id, .. }
+                if self.state.steam_id != 0 && self.state.steam_id != *steam_id);
+            if switched || matches!(&e, Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. }) {
+                self.reset_account_ui(ctx, actions);
+            }
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))

@@ -54,6 +54,10 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             let ctx = ui.ctx().clone();
             let mut local_actions = std::mem::take(&mut app.friends_window.pending);
             app.drain_events(&ctx, &mut local_actions);
+            // This callback may itself have drained a sign-out or account switch.
+            if !app.friends_window.open || app.state.phase != client::state::Phase::LoggedIn {
+                return;
+            }
             viewport_ui(app, ui, &mut local_actions);
             // Apply chat read marks directly so they don't wait for the main window.
             let mut deferred_for_root = Vec::new();
