@@ -26,6 +26,48 @@ sample = (
 
 
 class Progress(unittest.TestCase):
+    def test_report_time_converts_both_headers_across_year_boundary(self):
+        stamp = progress["stamp"]
+        utc = progress["report_time"]("2026-12-31T16:02Z")
+        for locale, title, date in (
+            ("en", "Development preview", "31 Dec 2026, 16:02 UTC"),
+            ("zh-CN", "开发预览", "2027-01-01 00:02（北京时间）"),
+        ):
+            suffix = " · [Links](#info)\n" + base
+            original = f"**{title} · old**" + suffix
+            updated = stamp(original, locale, utc)
+            self.assertEqual(updated, f"**{title} · {date}**" + suffix)
+            self.assertEqual(updated, stamp(updated, locale, utc))
+            for malformed in (base, original + original):
+                with self.assertRaises(ValueError):
+                    stamp(malformed, locale, utc)
+        for bad in ("2026-12-15T18:34", "2026-02-29T00:00Z", "2026-12-15T18:33+08:00"):
+            with self.assertRaises(ValueError):
+                progress["report_time"](bad)
+
+    def test_as_of_checks_even_when_totals_are_unchanged(self):
+        main = progress["main"]
+        with TemporaryDirectory() as name:
+            folder = Path(name)
+            plan, en, zh = (folder / item for item in ("plan", "en", "zh"))
+            plan.write_bytes(sample.encode())
+            for path, title in ((en, "Development preview"), (zh, "开发预览")):
+                path.write_bytes((f"**{title} · old**\n" + base).encode())
+            argv = ["progress", "--as-of", "2026-12-15T11:37Z"]
+            with (patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan),
+                  patch("sys.argv", argv), redirect_stdout(StringIO()),
+                  redirect_stderr(StringIO())):
+                main()
+                self.assertIn("11:37 UTC", en.read_text(encoding="utf8"))
+                self.assertIn("19:37（北京时间）", zh.read_text(encoding="utf8"))
+                argv.append("--check")
+                main()
+                zh.write_bytes(zh.read_bytes().replace(b"19:37", b"18:37"))
+                before = (en.read_bytes(), zh.read_bytes())
+                with self.assertRaises(SystemExit):
+                    main()
+                self.assertEqual((en.read_bytes(), zh.read_bytes()), before)
+
     def test_only_current_items_count(self):
         data = render(base, sample, "zh-CN")
         self.assertIn("1/10（10.0%）", data)

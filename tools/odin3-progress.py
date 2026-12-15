@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Regenerate only the bounded acceptance summary in the English and Chinese READMEs."""
+"""Publish the bilingual acceptance summary and optionally set its reporting time."""
 
 import argparse
 import re
 from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -139,9 +140,35 @@ def render(original, source, locale="en"):
     return before + summary(source, locale) + after
 
 
+# Use English month names independently of the publisher's system locale.
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+PREVIEW = {"en": "Development preview", "zh-CN": "开发预览"}
+
+
+def report_time(value):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z", value):
+        raise ValueError("Expected a UTC minute in YYYY-MM-DDTHH:MMZ format")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%MZ")
+
+
+def stamp(text, locale, utc):
+    prefix = f"**{PREVIEW[locale]} · "
+    if locale == "en":
+        label = f"{utc.day} {MONTHS[utc.month - 1]} {utc.year}, {utc:%H:%M} UTC"
+    else:
+        label = f"{utc + timedelta(hours=8):%Y-%m-%d %H:%M}（北京时间）"
+    pattern = "^" + re.escape(prefix) + r"[^*\n]+\*\*"
+    result, count = re.subn(pattern, f"{prefix}{label}**", text, flags=re.MULTILINE)
+    if count != 1:
+        raise ValueError(f"Expected one {locale} preview timestamp")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail if either README is stale")
+    parser.add_argument("--as-of", type=report_time, metavar="YYYY-MM-DDTHH:MMZ",
+                        help="publish or check the same UTC minute in both page headers")
     args = parser.parse_args()
     source = PLAN.read_text(encoding="utf8")
     changes = {}
@@ -149,12 +176,15 @@ def main():
     for locale, path in (("en", README), ("zh-CN", README_ZH)):
         text = path.read_text(encoding="utf8")
         refreshed = render(text, source, locale)
+        if args.as_of is not None:
+            refreshed = stamp(refreshed, locale, args.as_of)
         if refreshed != text:
             changes[path] = refreshed
         print(path.name, refreshed.split(BEGIN)[1].strip().splitlines()[0])
     if args.check and changes:
         stale = ", ".join(path.name for path in changes)
-        parser.error(f"Stale progress in {stale}. Run python tools/odin3-progress.py")
+        option = f" --as-of {args.as_of:%Y-%m-%dT%H:%MZ}" if args.as_of else ""
+        parser.error(f"Stale progress in {stale}. Run python tools/odin3-progress.py{option}")
     if not args.check:
         for path, data in changes.items():
             path.write_bytes(data.encode("utf8"))
