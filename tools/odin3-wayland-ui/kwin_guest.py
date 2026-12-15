@@ -2,6 +2,7 @@
 """Run the regular Wayland journeys on a private KWin virtual output in QEMU."""
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import socket
@@ -40,7 +41,7 @@ def test(ui, probe, info, server, client):
     probe["seed_virtual_kwin"](cfg / "kwinoutputconfig.json", hz)
     env = dict(os.environ, XDG_RUNTIME_DIR=str(run), XDG_CONFIG_HOME=str(cfg),
                XDG_SESSION_TYPE="wayland", QT_QPA_PLATFORM="wayland", LIBGL_ALWAYS_SOFTWARE="1",
-               KWIN_RENDER_NODES="", MESA_SHADER_CACHE_DISABLE="true", LP_NUM_THREADS="2",
+               KWIN_RENDER_NODES="", LP_NUM_THREADS="2",
                XKB_DEFAULT_LAYOUT="us", DISABLE_LSFG_SGSR="1")
     command = ["/usr/bin/kwin_wayland", "--virtual", "--width", "1080", "--height", "1920",
                "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities", "--socket", DISPLAY]
@@ -57,7 +58,7 @@ def test(ui, probe, info, server, client):
                 "missing protocol")
         status("mode", **mode)
         env.update(AURORA_WAYLAND_SESSION="probe", AURORA_ISOLATED_PROBE="1", AURORA_MENU_PROBE="1",
-                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1")
+                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1", WAYLAND_DEBUG="client")
         info["stage"] = "wayland"
         with start([str(app / "launch-aurora")], env, client) as aurora:
             wait(lambda: b"Aurora: native Wayland viewport confirmed" in ui["read"](client),
@@ -95,7 +96,23 @@ def main():
                           b"compositing": "compositing", b"failed to": "failed",
                           b"dbus": "dbus", b"not found": "missing", b"aborted": "aborted"}
             logs = (ui["read"](server) + ui["read"](client)).lower()
+            raw = ui["read"](client)
+            patterns = {
+                "mapped": rb"xdg_surface[@#].*?ack_configure",
+                "layer": rb"zwlr_layer_shell_v1[@#].*?get_layer_surface",
+                "configured": rb"zwlr_layer_surface_v1[@#].*?ack_configure",
+                "commits": rb"wl_surface[@#].*?commit\(",
+                "feedback": rb"wp_presentation[@#].*?feedback\(",
+                "sent": rb"wp_presentation_feedback[@#].*?presented\(",
+                "discarded": rb"wp_presentation_feedback[@#].*?discarded\(",
+                "callback": rb"wl_callback[@#].*?done\(",
+                "ui": b"aurora-layer-ui:", "present": b"aurora-layer-present:",
+                "probe": b"aurora-layer-probe:", "idle": b"aurora-layer-idle:",
+            }
+            counts = {k: len(re.findall(rx, raw)) for k, rx in patterns.items()}
+            counts["bytes"] = len(raw)
             status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],
+                   diagnostics=counts,
                    hints=sorted(set(ui["hints"](server) + ui["hints"](client)
                                     + [label for text, label in categories.items() if text in logs])))
 

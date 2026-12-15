@@ -48,6 +48,11 @@ class Results:
         value = json.loads(payload) if payload else None
         if step == b"failed" and isinstance(value, dict):
             parts = (value.get("stage"), value.get("error"), *value.get("hints", []))
+            seen = value.get("diagnostics", {})
+            print("Guest counters", {k: seen[k] for k in (
+                "mapped", "layer", "configured", "commits", "feedback", "sent", "discarded",
+                "callback", "ui", "present", "probe", "idle", "bytes"
+            ) if isinstance(seen, dict) and type(seen.get(k)) is int})
             print("Guest failure", [s for s in parts if isinstance(s, str)
                                       and re.fullmatch("[A-Za-z/-]{1,35}", s)][:32])
         if step != name.encode("ascii") or not (validate(value) if name == "result"
