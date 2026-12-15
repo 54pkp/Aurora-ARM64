@@ -517,6 +517,8 @@ impl SteamApp {
             close_to_tray: prefs.close_to_tray,
             ask_account: prefs.ask_account,
             auto_updates: prefs.auto_updates,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            auto_window: None,
             cloud: prefs.cloud,
             toast_messages: prefs.toast_messages,
             toast_notifications: prefs.toast_notifications,

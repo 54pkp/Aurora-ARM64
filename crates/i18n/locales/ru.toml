@@ -3326,3 +3326,6 @@
 "Check panel refresh rate" = "Проверить частоту экрана"
 "Unavailable" = "Недоступно"
 "Last mode reading in Hz. Game FPS may differ." = "Последнее значение частоты экрана в Гц. Частота кадров игры может отличаться."
+"Queue automatic updates only between" = "Ставить автообновления в очередь только в интервале"
+"Equal hours block all new automatic updates." = "При совпадении часов новые автообновления не попадают в очередь."
+"Local time. Existing downloads continue. No scheduled wake." = "Местное время. Загрузки продолжатся. Устройство не выйдет из сна по расписанию."

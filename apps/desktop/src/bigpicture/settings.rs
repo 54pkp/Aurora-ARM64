@@ -373,15 +373,20 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let flags = *f.app.shared_flags().lock().unwrap();
     match bp.settings.section {
         DOWNLOADS => {
+            use crate::builtin::downloads::download_step;
             let (s, regions) = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx))).unwrap_or_default();
             let region = if s.region == "auto" {
                 t!("Automatic (recommended)").to_string()
             } else {
                 regions.iter().find(|(id, _)| *id == s.region).map(|(_, n)| n.clone()).unwrap_or_else(|| s.region.clone())
             };
-            let ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.into_iter().map(|(id, _)| id)).collect();
+            let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.into_iter().map(|(id, _)| id)).collect();
+            // Keep a saved region reachable while the result list is empty or has changed.
+            if client::STANDALONE_ARM && !ids.contains(&s.region) {
+                ids.insert(1, s.region.clone());
+            }
             let at = ids.iter().position(|i| *i == s.region).unwrap_or(0);
-            let ids_for_step = ids.clone();
+            let count = ids.len();
             let mut out = vec![
                 toggle(
                     "dl-auto-updates",
@@ -414,10 +419,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     t!("Measured from this PC: the closest servers usually download fastest."),
                     region,
                     at == 0,
-                    at + 1 >= ids.len(),
+                    at + 1 >= count,
                     step_act(move |_, f, _, delta| {
-                        let next_idx = step_index(ids_for_step.len(), at, delta, delta > 1);
-                        let chosen = ids_for_step[next_idx].clone();
+                        let next_idx = step_index(count, at, delta, delta > 1);
+                        let chosen = ids[next_idx].clone();
                         with_downloads(f, |d, cx| {
                             let mut st = d.tv_settings();
                             st.region = chosen;
@@ -428,25 +433,40 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
             ];
             if s.limit_bandwidth {
-                let speed_idx = SPEEDS_KBPS.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
-                let shown = format!("{:.1} MB/s", s.limit_kbps as f32 / 1000.0);
+                let speeds: &'static [u32] = if client::STANDALONE_ARM {
+                    &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
+                } else { &SPEEDS_KBPS };
+                let speed_idx = speeds.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
+                let shown = if client::STANDALONE_ARM {
+                    format!("{} KiB/s", s.limit_kbps)
+                } else { format!("{:.1} MB/s", s.limit_kbps as f32 / 1000.0) };
                 out.push(choice(
                     "dl-speed",
                     t!("Speed limit"),
                     "",
                     shown,
-                    speed_idx == 0,
-                    speed_idx + 1 >= SPEEDS_KBPS.len(),
-                    step_act(|_, f, _, delta| {
+                    if client::STANDALONE_ARM { s.limit_kbps <= speeds[0] } else { speed_idx == 0 },
+                    if client::STANDALONE_ARM { s.limit_kbps >= speeds[speeds.len() - 1] } else { speed_idx + 1 >= speeds.len() },
+                    step_act(move |_, f, _, delta| {
                         with_downloads(f, |d, cx| {
                             let mut st = d.tv_settings();
-                            st.limit_kbps = step_in(&SPEEDS_KBPS, st.limit_kbps, delta);
+                            st.limit_kbps = if client::STANDALONE_ARM {
+                                download_step(speeds, st.limit_kbps, delta)
+                            } else { step_in(speeds, st.limit_kbps, delta) };
                             d.tv_apply(cx, st);
                         });
                     }),
                 ));
             }
-            out.push(toggle("dl-schedule", t!("Only auto-update games between"), "", s.schedule, dl(|d| d.schedule = !d.schedule)));
+            let (label, note) = if client::STANDALONE_ARM {
+                let note = if s.schedule && s.schedule_from == s.schedule_to {
+                    t!("Equal hours block all new automatic updates.")
+                } else {
+                    t!("Local time. Existing downloads continue. No scheduled wake.")
+                };
+                (t!("Queue automatic updates only between"), note)
+            } else { (t!("Only auto-update games between"), "") };
+            out.push(toggle("dl-schedule", label, note, s.schedule, dl(|d| d.schedule = !d.schedule)));
             if s.schedule {
                 out.push(choice(
                     "dl-from",
@@ -485,12 +505,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 t!("Parallel connections"),
                 "",
                 s.connections.to_string(),
-                conn_idx == 0,
-                conn_idx + 1 >= CONNECTIONS.len(),
+                if client::STANDALONE_ARM { s.connections <= CONNECTIONS[0] } else { conn_idx == 0 },
+                if client::STANDALONE_ARM { s.connections >= CONNECTIONS[CONNECTIONS.len() - 1] } else { conn_idx + 1 >= CONNECTIONS.len() },
                 step_act(|_, f, _, delta| {
                     with_downloads(f, |d, cx| {
                         let mut st = d.tv_settings();
-                        st.connections = step_in(&CONNECTIONS, st.connections, delta);
+                        st.connections = if client::STANDALONE_ARM {
+                            download_step(&CONNECTIONS, st.connections, delta)
+                        } else { step_in(&CONNECTIONS, st.connections, delta) };
                         d.tv_apply(cx, st);
                     });
                 }),

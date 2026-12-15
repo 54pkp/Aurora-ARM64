@@ -227,6 +227,8 @@ impl Extension for Downloads {
         let t = ctx.theme.clone();
         self.sync_limits(ctx);
         self.settings_card(ui, &t, ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
         true
     }
 
@@ -240,6 +242,8 @@ impl Extension for Downloads {
 
     fn load(&mut self, data: &str) {
         self.settings = serde_json::from_str(data).unwrap_or_default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
     }
 }
 
@@ -253,6 +257,8 @@ impl Downloads {
     pub(crate) fn tv_apply(&mut self, ctx: &Ctx, s: DownloadSettings) {
         let moved = s.region != self.settings.region;
         self.settings = s;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
         self.sync_limits(ctx);
         if moved {
             ctx.send(region_command(&self.settings.region));
@@ -951,5 +957,107 @@ pub(crate) mod held_ui {
             ui.add_space(8.0);
         }
         if let Some(cmd) = send { visit.send(cmd, |cmd| ctx.send(cmd)); }
+    }
+}
+
+// Only new automatic queue admissions are subject to this window. Never send
+// pause/resume here: a queued request may be manual or explicitly paused.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DownloadSettings {
+    fn auto_window(&self) -> Option<(u8, u8)> {
+        self.schedule.then_some((self.schedule_from, self.schedule_to))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn admits_update(window: Option<(u8, u8)>, local_hm: &str) -> bool {
+    let Some((start, end)) = window else { return true };
+    let Some((h, m)) = local_hm.split_once(':') else { return false };
+    let (Ok(hour), Ok(minute)) = (h.parse::<u8>(), m.parse::<u8>()) else { return false };
+    if start >= 24 || end >= 24 || hour >= 24 || minute >= 60 { return false; }
+    if start <= end {
+        (start..end).contains(&hour)
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+// Check a deferred scan at a local hour boundary without maintaining a
+// per-frame clock or an OS wake alarm. Re-evaluate local time there for DST.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn next_update_check(window: (u8, u8), hm: &str, seconds_remaining: u64) -> Option<u64> {
+    if window.0 >= 24 || window.1 >= 24 || window.0 == window.1 {
+        return None;
+    }
+    let (hour, minute) = hm.split_once(':')?;
+    let (hour, minute) = (hour.parse::<u64>().ok()?, minute.parse::<u64>().ok()?);
+    if hour >= 24 || minute >= 60 || !(1..=60).contains(&seconds_remaining) {
+        return None;
+    }
+    Some((59 - minute) * 60 + seconds_remaining)
+}
+
+// The desktop sliders store arbitrary values. A controller step should
+// move to the next strictly higher/lower preset, even between presets.
+pub(crate) fn download_step(presets: &[u32], current: u32, delta: i32) -> u32 {
+    if delta == 0 { return current; }
+    if delta < 0 {
+        presets.iter().rev().copied().find(|v| *v < current).unwrap_or(current)
+    } else if let Some(next) = presets.iter().copied().find(|v| *v > current) {
+        next
+    } else if delta > 1 {
+        presets.first().copied().unwrap_or(current)
+    } else {
+        current
+    }
+}
+
+#[cfg(test)]
+mod download_policy_tests {
+    use super::*;
+
+    #[test]
+    fn stored_windows_wrap_midnight_and_end_exclusively() {
+        let mut s = DownloadSettings::default();
+        assert!(admits_update(s.auto_window(), "--:--"));
+        s.schedule = true;
+        for (from, to) in [(1, 7), (22, 6), (23, 0), (0, 1), (6, 6)] {
+            s.schedule_from = from;
+            s.schedule_to = to;
+            for h in 0..24 {
+                let inside = (h + 24 - from) % 24 < (to + 24 - from) % 24;
+                for m in ["00", "59"] {
+                    assert_eq!(admits_update(s.auto_window(), &format!("{h:02}:{m}")), inside);
+                }
+            }
+        }
+        for bad in ["--:--", "24:00", "02:60", ""] {
+            assert!(!admits_update(Some((1, 7)), bad));
+        }
+        assert!(!admits_update(Some((25, 7)), "02:30"));
+        assert!(!admits_update(Some((1, 24)), "02:30"));
+    }
+
+    #[test]
+    fn deferred_scans_recheck_at_the_hour_but_never_schedule_disabled_windows() {
+        assert_eq!(next_update_check((22, 6), "21:59", 1), Some(1));
+        assert_eq!(next_update_check((1, 6), "23:00", 60), Some(3600));
+        assert_eq!(next_update_check((1, 6), "00:17", 4), Some(2524));
+        for (window, clock) in [((0, 0), "00:00"), ((1, 24), "21:00"), ((1, 7), "--:--")] {
+            assert!(next_update_check(window, clock, 60).is_none());
+        }
+    }
+
+    #[test]
+    fn controller_keeps_custom_settings_until_a_direction_is_chosen() {
+        let speeds = [256, 500, 1_000, 2_500, 5_000, 10_000];
+        assert_eq!(download_step(&speeds, 7_500, 0), 7_500);
+        assert_eq!(download_step(&speeds, 7_500, -1), 5_000);
+        assert_eq!(download_step(&speeds, 7_500, 1), 10_000);
+        assert_eq!(download_step(&speeds, 350, -1), 256);
+        assert_eq!(download_step(&speeds, 256, -1), 256);
+        assert_eq!(download_step(&speeds, 10_000, 1), 10_000);
+        assert_eq!(download_step(&speeds, 10_000, 2), 256);
+        assert_eq!(download_step(&[4, 8, 16, 24, 32, 48], 31, 1), 32);
     }
 }

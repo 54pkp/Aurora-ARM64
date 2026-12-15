@@ -3217,3 +3217,6 @@
 "Check panel refresh rate" = "Consultar frecuencia del panel"
 "Unavailable" = "No disponible"
 "Last mode reading in Hz. Game FPS may differ." = "Última lectura del modo de pantalla en Hz. Los FPS del juego pueden variar."
+"Queue automatic updates only between" = "Encolar actualizaciones automáticas solo entre"
+"Equal hours block all new automatic updates." = "Si ambas horas coinciden, no se encolarán nuevas actualizaciones automáticas."
+"Local time. Existing downloads continue. No scheduled wake." = "Hora local. Las descargas continúan. El equipo no se activa solo."

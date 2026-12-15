@@ -83,6 +83,8 @@ pub struct AppFlags {
     pub ask_account: bool,
     /// Master switch: keep games updated automatically (like Steam's).
     pub auto_updates: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) auto_window: Option<(u8, u8)>,
     /// Steam Cloud for every game that supports it.
     pub cloud: bool,
     /// Pop-ups for new chat messages / Steam notifications.

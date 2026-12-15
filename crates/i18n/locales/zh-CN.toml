@@ -3187,3 +3187,6 @@
 "Check panel refresh rate" = "读取内屏刷新率"
 "Unavailable" = "不可用"
 "Last mode reading in Hz. Game FPS may differ." = "上次读取的内屏模式刷新率（Hz）可能与游戏帧率不同。"
+"Queue automatic updates only between" = "仅在以下时段将自动更新加入队列"
+"Equal hours block all new automatic updates." = "起止时间相同时，新的自动更新不会加入队列。"
+"Local time. Existing downloads continue. No scheduled wake." = "按本地时间，已有下载继续，不会定时唤醒。"

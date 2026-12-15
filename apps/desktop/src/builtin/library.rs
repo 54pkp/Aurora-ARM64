@@ -416,6 +416,9 @@ pub struct Library {
     /// Launch waiting on a Steam Cloud conflict choice.
     cloud_hold: Option<CloudHold>,
     flags: Option<super::settings::SharedFlags>,
+    /// Present only after a scan was blocked by the local update window.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    deferred_update: Option<(model::SteamId, std::time::SystemTime)>,
     /// Updates already queued automatically this session.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     auto_queued: BTreeMap<AppId, Option<client::download::auto_guard::Release>>,
@@ -559,7 +562,10 @@ impl Extension for Library {
             },
             client::Event::LoggedIn { steam_id, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if self.account != Some(*steam_id) { self.auto_queued.clear(); }
+                if self.account != Some(*steam_id) {
+                    self.auto_queued.clear();
+                    self.deferred_update = None;
+                }
                 self.cloud_hold = None;
                 self.family_loading = false;
                 self.preferred_copy = None;
@@ -573,7 +579,10 @@ impl Extension for Library {
             }
             client::Event::LoggedOut { .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                self.auto_queued.clear();
+                {
+                    self.auto_queued.clear();
+                    self.deferred_update = None;
+                }
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
@@ -819,6 +828,17 @@ impl Extension for Library {
 
     fn tick(&mut self, ctx: &mut Ctx) {
         self.finish_uninstalls(ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some((owner, deadline)) = self.deferred_update {
+            // Wall clock includes time spent asleep. A backward jump can
+            // invalidate the old deadline, so never wait over another hour.
+            let wait = deadline.duration_since(std::time::SystemTime::now()).ok();
+            if owner != ctx.state.steam_id || !ctx.state.online() {
+                self.deferred_update = None;
+            } else if wait.is_none_or(|d| d.is_zero() || d.as_secs() > 3600) {
+                self.auto_update(ctx);
+            }
+        }
     }
 
     fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -1382,12 +1402,29 @@ impl Library {
     /// Like Steam: queue games that need an update, unless auto-updates are
     /// off (globally, or "only when I launch it" for the game).
     fn auto_update(&mut self, ctx: &mut Ctx) {
-        let on = self.flags.as_ref().is_some_and(|f| f.lock().unwrap().auto_updates);
-        if !on || ctx.state.apps.is_none() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.deferred_update = None; }
+        let Some(flags) = self.flags.as_ref().map(|f| *f.lock().unwrap()) else { return };
+        if !flags.auto_updates || ctx.state.apps.is_none() {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if !ctx.state.held.catalog_ready { return; }
+        {
+            if !ctx.state.online() || !ctx.state.held.catalog_ready { return; }
+            if let Some(window) = flags.auto_window {
+                let (hm, seconds) = crate::bigpicture::system::local_clock_hm();
+                if !super::downloads::admits_update(Some(window), &hm) {
+                    if let Some(delay) = super::downloads::next_update_check(window, &hm, seconds) {
+                        let wait = std::time::Duration::from_secs(delay);
+                        self.deferred_update = Some((ctx.state.steam_id, std::time::SystemTime::now() + wait));
+                        if let Some(egui) = &self.egui {
+                            egui.request_repaint_after(wait);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let due: Vec<(AppId, std::path::PathBuf)> = ctx
             .local
             .games
