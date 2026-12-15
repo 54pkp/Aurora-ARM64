@@ -23,11 +23,11 @@ jobs:
           test "$(uname -m)" = aarch64
           box="$RUNNER_TEMP/clarion"
           mkdir -m700 "$box"
-          cp tools/odin3-clarion/{Dockerfile,fixture.kdl} "$box/"
+          cp tools/odin3-clarion/{Dockerfile,fixture.kdl,abi.patch,winit-beta3.patch} "$box/"
           cd "$box"
           curl -fLsS --retry 3 --max-time 120 "https://codeload.github.com/123llyrr/clarion/tar.gz/$CLARION_REV" -o source.tar.gz
           echo "$CLARION_SHA256  source.tar.gz" | sha256sum -c -
-      - name: Build the unmodified compositor and run offline core and timing tests
+      - name: Build the ARM64 compatibility variant and run offline core and timing tests
         run: |
           set -euo pipefail
           docker build --progress plain -t clarion-arm "$RUNNER_TEMP/clarion"

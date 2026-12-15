@@ -4,7 +4,7 @@ RUN test "$(uname -m)" = aarch64 && test "$(rpm -E %fedora)" = 44 && \
     dnf install -y --setopt=install_weak_deps=false --setopt=tsflags=nodocs \
       --setopt=max_parallel_downloads=10 --setopt=retries=4 --setopt=timeout=25 \
       rust cargo gcc gcc-c++ clang clang-devel lld binutils git-core pkgconf-pkg-config \
-      make tar gzip wayland-devel libxkbcommon-devel libinput-devel libseat-devel \
+      make tar gzip patch wayland-devel libxkbcommon-devel libinput-devel libseat-devel \
       systemd-devel mesa-libgbm-devel mesa-libEGL-devel libglvnd-devel dbus-devel \
       pipewire-devel cairo-gobject-devel pango-devel libdisplay-info-devel \
       mesa-dri-drivers mesa-vulkan-drivers libglvnd-gles vulkan-loader \
@@ -25,6 +25,9 @@ RUN cd /work && mkdir unpacked && tar xzf source.tar.gz --strip-components=1 -C 
 FROM dependencies AS build
 WORKDIR /work/unpacked
 ENV CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+COPY ./abi.patch ./winit-beta3.patch /ci/
+RUN --network=none patch --batch --fuzz=0 -p1 < /ci/abi.patch && \
+    patch --batch --fuzz=0 -p1 < /ci/winit-beta3.patch
 RUN --network=none cargo build --frozen -p clarion --bin clarion && \
     readelf -h target/debug/clarion | grep -E 'Machine: +AArch64$' && \
     sha256sum target/debug/clarion

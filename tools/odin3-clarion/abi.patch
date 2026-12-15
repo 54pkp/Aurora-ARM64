@@ -1,0 +1,12 @@
+diff --git a/src/render_helpers/vulkan/device.rs b/src/render_helpers/vulkan/device.rs
+--- a/src/render_helpers/vulkan/device.rs
++++ b/src/render_helpers/vulkan/device.rs
+@@ -337,7 +337,7 @@
+                 })
+             })
+             .collect();
+-        let filtered_instance_exts: Vec<*const i8> = filtered_instance_names
++        let filtered_instance_exts: Vec<*const core::ffi::c_char> = filtered_instance_names
+             .iter()
+             .map(|ext| ext.as_ptr())
+             .collect();
