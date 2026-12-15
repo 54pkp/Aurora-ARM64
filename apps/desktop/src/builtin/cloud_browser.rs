@@ -11,6 +11,7 @@ pub(crate) struct Browser {
     pub submitted: bool,
     pub selection: Option<Selection>,
     frame: Option<u64>,
+    focused: bool,
 }
 
 #[derive(Default)]
@@ -19,8 +20,63 @@ enum Phase {
     Idle,
     Sent(Instant),
     Checking,
-    Listed(u64),
+    Listed(ListingSnapshot),
     Failed,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ListedFile {
+    raw: String,
+    name: String,
+    size: u64,
+    time: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ListingSnapshot {
+    app_id: u32,
+    finished: u64,
+    cloud_files: usize,
+    conflicts_len: usize,
+    files: Vec<ListedFile>,
+}
+
+impl ListingSnapshot {
+    fn from_report(report: &model::CloudReport) -> Self {
+        Self {
+            app_id: report.app_id,
+            finished: report.finished,
+            cloud_files: report.cloud_files as usize,
+            conflicts_len: report.conflicts.len(),
+            files: report
+                .files
+                .iter()
+                .map(|f| ListedFile {
+                    raw: f.raw.clone(),
+                    name: f.name.clone(),
+                    size: f.size,
+                    time: f.time,
+                })
+                .collect(),
+        }
+    }
+
+    fn matches(&self, report: &model::CloudReport) -> bool {
+        self.app_id == report.app_id
+            && self.finished == report.finished
+            && self.cloud_files == report.cloud_files as usize
+            && self.conflicts_len == report.conflicts.len()
+            && report.errors.is_empty()
+            && report.uploaded == 0
+            && report.downloaded == 0
+            && !report.review_changed
+            && self.files.len() == report.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&report.files)
+                .all(|(a, b)| a.raw == b.raw && a.name == b.name && a.size == b.size && a.time == b.time)
+    }
 }
 
 pub(crate) struct Selection {
@@ -37,6 +93,7 @@ impl Browser {
         if !focused || self.frame.is_none_or(|last| frame < last || frame - last > 1) {
             self.selection = None;
         }
+        self.focused = focused;
         self.frame = Some(frame);
     }
 
@@ -68,9 +125,9 @@ impl Browser {
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
         self.selection = None;
-        // Delete is followed by a Check. Surface a failed result through
+        // Delete is followed by a Check. Surface a failed or conflicting result through
         // the normal retry UI instead of masking it with the submission hint.
-        if self.submitted && !report.errors.is_empty() {
+        if self.submitted && (!report.errors.is_empty() || !report.conflicts.is_empty()) {
             self.submitted = false;
             self.phase = Phase::Failed;
             return;
@@ -85,7 +142,7 @@ impl Browser {
         {
             Phase::Failed
         } else {
-            Phase::Listed(report.finished)
+            Phase::Listed(ListingSnapshot::from_report(report))
         };
     }
 
@@ -93,13 +150,16 @@ impl Browser {
 
     pub fn listed(&self, report: &model::CloudReport) -> bool {
         self.scope.as_ref().is_some_and(|s| s.1 == report.app_id)
-            && matches!(self.phase, Phase::Listed(time) if time == report.finished)
+            && matches!(&self.phase, Phase::Listed(snapshot) if snapshot.matches(report))
     }
 
     pub fn confirm(&mut self, report: &model::CloudReport, frame: u64) -> Option<Vec<String>> {
         let pick = self.selection.take()?;
-        if !self.open || !self.listed(report) || frame <= pick.frame || !report.conflicts.is_empty()
-            || !report.errors.is_empty() || pick.names.is_empty() { return None; }
+        if !self.open || !self.focused || !self.listed(report) || frame <= pick.frame
+            || !report.conflicts.is_empty() || !report.errors.is_empty() || pick.names.is_empty()
+        {
+            return None;
+        }
         let matches = if let [raw] = pick.names.as_slice() {
             report.files.iter().any(|file| file.raw == *raw)
         } else {
@@ -232,5 +292,44 @@ mod tests {
         let mut r = sample();
         r.conflicts.push(Default::default());
         assert!(selected().confirm(&r, 5).is_none());
+    }
+
+    #[test]
+    fn same_timestamp_different_listing_invalidates_confirmation_but_new_listing_works() {
+        for change in 0..6 {
+            let mut next = sample();
+            match change {
+                0 => next.files[0].size += 1,
+                1 => next.files[1].time += 1,
+                2 => next.files[0].raw = "prefix/one".into(),
+                3 => next.files[1].name = "other".into(),
+                4 => next.files.swap(0, 1),
+                _ => next.review_changed = true,
+            }
+            let mut b = selected();
+            assert!(!b.listed(&next));
+            assert!(b.confirm(&next, 5).is_none());
+            assert!(b.selection.is_none() && !b.submitted);
+        }
+    }
+
+    #[test]
+    fn closed_list_or_lost_focus_never_reuses_an_old_confirmation() {
+        let mut b = selected();
+        b.open = false;
+        b.finished(&sample());
+        assert!(b.selection.is_none() && !b.open && !b.listed(&sample()));
+        let mut b = selected();
+        let stale = b.selection.take();
+        b.bind(1, 10, Path::new("/a"), 5, false);
+        b.selection = stale;
+        assert!(b.confirm(&sample(), 5).is_none());
+        let mut b = selected();
+        assert!(b.confirm(&sample(), 5).is_some());
+        let mut conflict = sample();
+        conflict.conflicts.push(Default::default());
+        b.started(10, Instant::now());
+        b.finished(&conflict);
+        assert!(b.failed() && !b.submitted && !b.listed(&conflict));
     }
 }

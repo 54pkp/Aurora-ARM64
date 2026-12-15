@@ -196,7 +196,7 @@ pub fn is_valid_digest(d: &str) -> bool {
 
 /// Item definitions: (id, properties), parsed from Steam's item-def archive.
 pub fn defs(json: &str) -> Vec<(i32, Vec<(String, String)>)> {
-    let json = json.trim_end_matches('\0').trim();
+    let json = json.trim_end_matches(|c: char| c == '\0' || c.is_whitespace()).trim_start().trim_start_matches('\u{feff}');
     let val: serde_json::Value = match serde_json::from_str(json) {
         Ok(v) => v,
         Err(_) => return Vec::new(),
@@ -205,8 +205,8 @@ pub fn defs(json: &str) -> Vec<(i32, Vec<(String, String)>)> {
         serde_json::Value::Array(a) => a.as_slice(),
         serde_json::Value::Object(o) => o
             .get("items")
-            .or_else(|| o.get("response").and_then(|r| r.get("items")))
             .and_then(|v| v.as_array())
+            .or_else(|| o.get("response").and_then(|r| r.get("items")).and_then(|v| v.as_array()))
             .map(|v| v.as_slice())
             .unwrap_or(&[]),
         _ => &[],
@@ -363,6 +363,15 @@ pub async fn item_defs(conn: &Connection, app_id: AppId, me: u64, refresh_token:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definition_framing_preserves_utf8_properties() {
+        let raw = r#"{"items":null,"response":{"items":[{"itemdefid":20,"name":"披风"}]}}"#;
+        let d = defs(&format!("\u{feff}{raw}\0 \n"));
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, 20);
+        assert!(d[0].1.contains(&("name".into(), "披风".into())));
+    }
 
     #[test]
     fn parses_items_and_defs() {

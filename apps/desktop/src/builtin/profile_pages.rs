@@ -11,6 +11,109 @@ use ui::{Theme, icons, widgets as w};
 
 /// Reviews per page on Steam.
 const REVIEWS_PER_PAGE: u32 = 10;
+/// Inner width below which a 184×69 capsule header stacks above its metadata
+/// so titles, verdicts, and controls stay visible and reachable.
+const COMPACT_HEADER_WIDTH: f32 = 520.0;
+/// Row width below which a badge row compacts "Card collection" to a chevron
+/// so long CJK or unspaced badge titles stay readable.
+const COMPACT_BADGE_ROW_WIDTH: f32 = 460.0;
+const CAPSULE_WIDTH: f32 = 184.0;
+const CAPSULE_HEIGHT: f32 = 69.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CapsuleHeaderLayout {
+    stacked: bool,
+    capsule: egui::Vec2,
+    meta_width: f32,
+}
+
+fn capsule_header_layout(inner_width: f32, item_spacing_x: f32) -> CapsuleHeaderLayout {
+    let inner_width = inner_width.max(1.0);
+    let stacked = inner_width < COMPACT_HEADER_WIDTH;
+    let capsule_w = CAPSULE_WIDTH.min(inner_width);
+    let capsule_h = (capsule_w * (CAPSULE_HEIGHT / CAPSULE_WIDTH)).max(1.0);
+    let meta_width = if stacked {
+        inner_width
+    } else {
+        (inner_width - capsule_w - 8.0 - 2.0 * item_spacing_x.max(0.0)).max(1.0)
+    };
+    CapsuleHeaderLayout {
+        stacked,
+        capsule: vec2(capsule_w, capsule_h),
+        meta_width,
+    }
+}
+
+fn badge_row_shows_cards_label(row_width: f32, has_cards: bool) -> bool {
+    has_cards && row_width >= COMPACT_BADGE_ROW_WIDTH
+}
+
+fn row_text_rect(row: Rect, left_inset: f32, right_limit: f32, top_pad: f32, bottom_pad: f32) -> Rect {
+    let left = (row.left() + left_inset).min(row.right());
+    let right = right_limit.min(row.right()).max(left);
+    let top = (row.top() + top_pad).min(row.bottom());
+    let bottom = (row.bottom() - bottom_pad).max(top);
+    Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+}
+
+fn paint_truncated_lines(ui: &mut Ui, rect: Rect, spacing_y: f32, lines: &[(&str, egui::FontId, Color32)]) {
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    text_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    text_ui.spacing_mut().item_spacing.y = spacing_y;
+    for (text, font, color) in lines {
+        if !text.is_empty() {
+            text_ui.add(
+                egui::Label::new(egui::RichText::new(*text).font(font.clone()).color(*color))
+                    .truncate()
+                    .selectable(false),
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewPagination {
+    page: u32,
+    pages: u32,
+    show_bar: bool,
+    can_prev: bool,
+    can_next: bool,
+    prev_page: u32,
+    next_page: u32,
+}
+
+fn review_pagination(page: u32, total: u32) -> ReviewPagination {
+    let page = page.max(1);
+    let pages = total.div_ceil(REVIEWS_PER_PAGE).max(1);
+    let can_prev = page > 1;
+    let can_next = page < pages;
+    let prev_page = if page > pages { pages } else { page.saturating_sub(1).max(1) };
+    let next_page = page.saturating_add(1).min(pages);
+    ReviewPagination {
+        page,
+        pages,
+        show_bar: pages > 1 || page > 1,
+        can_prev,
+        can_next,
+        prev_page,
+        next_page,
+    }
+}
+
+/// Propagate a private/failed profile page into common-groups state rather
+/// than collapsing `Err(...)` into `None` (which would spin on skeletons).
+fn resolve_common_groups<T, E: ToString>(
+    page: Option<Result<Option<Result<T, String>>, E>>,
+) -> Option<Result<T, String>> {
+    match page {
+        None => None,
+        Some(Err(e)) => Some(Err(e.to_string())),
+        Some(Ok(common_groups)) => common_groups,
+    }
+}
 
 impl Profile {
     /// Badges, reviews or groups, with a way back to the profile.
@@ -24,19 +127,23 @@ impl Profile {
             }
         });
         ui.add_space(8.0);
-        panel(ui, t, |ui| match section {
-            Section::Badges => self.badges_list(ui, t, ctx, id, name, mine),
-            Section::Reviews => self.reviews_list(ui, t, ctx, id, name, mine),
-            Section::Groups | Section::CommonGroups => self.groups_list(ui, t, ctx, id, name, mine),
-            Section::Cards => self.card_set(ui, t, ctx, id),
-            Section::Profile | Section::Games | Section::Edit => {}
+        panel(ui, t, |ui| {
+            ui.push_id((id, section.slug()), |ui| match section {
+                Section::Badges => self.badges_list(ui, t, ctx, id, name, mine),
+                Section::Reviews => self.reviews_list(ui, t, ctx, id, name, mine),
+                Section::Groups | Section::CommonGroups => {
+                    self.groups_list(ui, t, ctx, id, name, mine, section == Section::CommonGroups)
+                }
+                Section::Cards => self.card_set(ui, t, ctx, id),
+                Section::Profile | Section::Games | Section::Edit => {}
+            });
         });
     }
 
     fn badges_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
         self.request_social(ctx, id);
         let title = if mine { t!("Your badges").to_string() } else { t!("{name}'s badges", name = name) };
-        ui.label(w::text_bold(title, 24.0, t.text));
+        ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
         let b = match ctx.state.badges.get(&id).cloned() {
             None => return skeleton_rows(ui, t, 70.0),
             Some(Err(e)) => return hidden(ui, t, &e, t!("These badges are hidden")),
@@ -46,10 +153,11 @@ impl Profile {
         ui.horizontal(|ui| {
             level_badge(ui, t, b.level);
             ui.vertical(|ui| {
+                ui.set_width(ui.available_width().max(1.0));
                 ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(w::text_bold(t!("Level {n}", n = b.level), 16.0, t.text));
+                ui.add(egui::Label::new(w::text_bold(t!("Level {n}", n = b.level), 16.0, t.text)).wrap());
                 let sub = [b.xp.as_str(), b.next.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                ui.label(w::text(sub, 12.5, t.text_dim));
+                ui.add(egui::Label::new(w::text(sub, 12.5, t.text_dim)).wrap());
             });
         });
         if !b.next.is_empty() {
@@ -69,15 +177,35 @@ impl Profile {
             ui.painter().rect_filled(r, t.corner_small(), w::mix(Color32::TRANSPARENT, t.surface_hover, hover));
             let mut icon_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(60.0, 60.0))));
             let icon_clicked = badge_icon(&mut icon_ui, t, badge, 60.0);
-            let x = r.left() + 80.0;
-            let p = ui.painter();
-            p.text(pos2(x, r.top() + 20.0), Align2::LEFT_CENTER, &badge.title, w::font_semibold(14.0), t.text);
-            p.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, &badge.detail, w::font(12.5), t.accent);
-            p.text(pos2(x, r.top() + 55.0), Align2::LEFT_CENTER, &badge.unlocked, w::font(11.5), t.text_faint);
             let cards = card_set_of(&badge.url).is_some();
-            if cards {
-                p.text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, format!("{}  {}", t!("Card collection"), icons::CARET_RIGHT), w::font_medium(12.5), t.text_dim);
-            }
+            let trailing_left = if cards {
+                let trailing = if badge_row_shows_cards_label(r.width(), cards) {
+                    format!("{}  {}", t!("Card collection"), icons::CARET_RIGHT)
+                } else {
+                    icons::CARET_RIGHT.to_string()
+                };
+                let tag_rect = ui.painter().with_clip_rect(r).text(
+                    pos2(r.right() - 12.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    trailing,
+                    w::font_medium(12.5),
+                    t.text_dim,
+                );
+                tag_rect.left() - 10.0
+            } else {
+                r.right() - 12.0
+            };
+            let text_rect = row_text_rect(r, 80.0, trailing_left, 10.0, 6.0);
+            paint_truncated_lines(
+                ui,
+                text_rect,
+                2.0,
+                &[
+                    (&badge.title, w::font_semibold(14.0), t.text),
+                    (&badge.detail, w::font(12.5), t.accent),
+                    (&badge.unlocked, w::font(11.5), t.text_faint),
+                ],
+            );
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let resp = if cards || badge.url.is_empty() { resp } else { resp.on_hover_text(t!("Opens in your browser")) };
             if resp.clicked() || icon_clicked {
@@ -90,128 +218,143 @@ impl Profile {
     /// the badge so far, then every card, the missing ones dimmed.
     fn card_set(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
         let (app, foil) = self.cards;
-        if self.lists_requested.insert((id, Section::Cards, app * 2 + u32::from(foil))) {
+        let req_key = app.saturating_mul(2).saturating_add(u32::from(foil));
+        if self.lists_requested.insert((id, Section::Cards, req_key)) {
             ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
         }
         let set = match ctx.state.card_sets.get(&(id, app, foil)).cloned() {
             None => {
-                ui.label(w::text_bold(t!("Card collection"), 24.0, t.text));
+                ui.add(egui::Label::new(w::text_bold(t!("Card collection"), 24.0, t.text)).wrap());
                 return skeleton_rows(ui, t, 80.0);
             }
             Some(Err(e)) => return hidden(ui, t, &e, t!("This card collection is hidden")),
             Some(Ok(s)) => s,
         };
-        ui.horizontal(|ui| {
-            let (img, resp) = ui.allocate_exact_size(vec2(184.0, 69.0), Sense::click());
-            w::image_or_skeleton(ui, t, img, &model::art::header(app), t.corner_small());
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&app));
-                ctx.navigate(if owned { "library" } else { "store" }, Some(if owned { app.to_string() } else { format!("app:{app}") }));
-            }
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(w::text_bold(&set.title, 20.0, t.text));
-                let sub = [set.playtime.as_str(), set.drops.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                if !sub.is_empty() {
-                    ui.label(w::text(sub, 13.0, t.text_dim));
-                }
-                let mut kind = foil;
-                w::segmented(ui, t, &mut kind, &[(false, &t!("Normal")), (true, &t!("Foil"))]);
-                if kind != foil {
-                    ctx.navigate("profile", Some(format!("{id}/cards/{app}{}", if kind { "/foil" } else { "" })));
-                }
-            });
-        });
-        ui.add_space(12.0);
-        if let Some(b) = &set.badge {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                match &b.icon {
-                    Some(u) => {
-                        if !w::paint_contain(ui, r, u, Align2::CENTER_CENTER) {
-                            w::skeleton(ui, t, r, CornerRadius::same(6));
-                        }
-                    }
-                    None => w::placeholder(ui, t, r, "", CornerRadius::same(6)),
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(w::text_bold(&b.name, 15.0, t.text));
-                    ui.label(w::text(&b.level, 13.0, t.accent));
-                    ui.label(w::text(&b.unlocked, 12.0, t.text_faint));
+        ui.push_id((app, foil), |ui| {
+            let header_layout = capsule_header_layout(ui.available_width(), ui.spacing().item_spacing.x);
+            if header_layout.stacked {
+                card_set_capsule(ui, t, ctx, app, header_layout.capsule);
+                ui.add_space(6.0);
+                card_set_meta(ui, t, ctx, id, app, foil, &set.title, &set.playtime, &set.drops, header_layout.meta_width);
+            } else {
+                ui.horizontal_top(|ui| {
+                    card_set_capsule(ui, t, ctx, app, header_layout.capsule);
+                    ui.add_space(8.0);
+                    card_set_meta(ui, t, ctx, id, app, foil, &set.title, &set.playtime, &set.drops, header_layout.meta_width);
                 });
-            });
-        } else {
-            ui.label(w::text(t!("No badge crafted yet."), 13.5, t.text_faint));
-        }
-        let have = set.cards.iter().filter(|c| c.count > 0).count();
-        let total = set.cards.len();
-        ui.add_space(12.0);
-        ui.label(w::text_bold(t!("Collected {n} of {total} cards", n = have, total = total), 15.0, t.text));
-        ui.add_space(4.0);
-        let width = ui.available_width().min(420.0);
-        w::progress(ui, t, have as f32 / total.max(1) as f32, width);
-        if have == total && total > 0 {
-            ui.label(w::text(t!("Every card is collected: the next badge level can be crafted on Steam."), 12.5, t.online));
-        }
-        ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
-            for c in &set.cards {
-                card_tile(ui, t, c);
             }
+            ui.add_space(12.0);
+            if let Some(b) = &set.badge {
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                    match &b.icon {
+                        Some(u) => {
+                            if !w::paint_contain(ui, r, u, Align2::CENTER_CENTER) {
+                                w::skeleton(ui, t, r, CornerRadius::same(6));
+                            }
+                        }
+                        None => w::placeholder(ui, t, r, "", CornerRadius::same(6)),
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().max(1.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(egui::Label::new(w::text_bold(&b.name, 15.0, t.text)).wrap());
+                        ui.add(egui::Label::new(w::text(&b.level, 13.0, t.accent)).wrap());
+                        ui.add(egui::Label::new(w::text(&b.unlocked, 12.0, t.text_faint)).wrap());
+                    });
+                });
+            } else {
+                ui.label(w::text(t!("No badge crafted yet."), 13.5, t.text_faint));
+            }
+            let have = set.cards.iter().filter(|c| c.count > 0).count();
+            let total = set.cards.len();
+            ui.add_space(12.0);
+            ui.add(egui::Label::new(w::text_bold(t!("Collected {n} of {total} cards", n = have, total = total), 15.0, t.text)).wrap());
+            ui.add_space(4.0);
+            let width = ui.available_width().min(420.0);
+            w::progress(ui, t, have as f32 / total.max(1) as f32, width);
+            if have == total && total > 0 {
+                ui.add(egui::Label::new(w::text(t!("Every card is collected: the next badge level can be crafted on Steam."), 12.5, t.online)).wrap());
+            }
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+                for c in &set.cards {
+                    card_tile(ui, t, c);
+                }
+            });
         });
     }
 
     fn reviews_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
+        // Profile::on_navigate resets the page when opening a different profile.
         let page = self.review_page.max(1);
-        if self.lists_requested.insert((id, Section::Reviews, page)) {
+        if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert((id, Section::Reviews, page)) {
             ctx.send(Command::LoadReviews { steam_id: id, page });
         }
         let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
-        ui.label(w::text_bold(title, 24.0, t.text));
+        ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
         let reviews = match ctx.state.reviews.get(&(id, page)).cloned() {
             None => return skeleton_rows(ui, t, 120.0),
-            Some(Err(e)) => return hidden(ui, t, &e, t!("These reviews are hidden")),
+            Some(Err(e)) => {
+                hidden(ui, t, &e, t!("These reviews are hidden"));
+                let key = (id, Section::Reviews, page);
+                if !self.lists_requested.contains(&key)
+                    && w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    && self.lists_requested.insert(key)
+                {
+                    ctx.send(Command::LoadReviews { steam_id: id, page });
+                }
+                return;
+            }
             Some(Ok(r)) => r,
         };
         ui.label(w::text(t!("{n} reviews", n = reviews.total), 13.5, t.text_dim));
         ui.add_space(10.0);
+        let pager = review_pagination(page, reviews.total);
         if reviews.items.is_empty() {
             w::empty(ui, t, icons::THUMBS_UP, t!("No reviews yet"), "");
-            return;
-        }
-        for r in &reviews.items {
-            review_card(ui, t, ctx, r);
-            ui.add_space(8.0);
-        }
-        let pages = reviews.total.div_ceil(REVIEWS_PER_PAGE).max(1);
-        if pages > 1 {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.add_enabled_ui(page > 1, |ui| w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
-                    self.review_page = page - 1;
+        } else {
+            ui.push_id((id, page), |ui| {
+                for r in &reviews.items {
+                    review_card(ui, t, ctx, r);
+                    ui.add_space(8.0);
                 }
-                ui.label(w::text(t!("Page {n} of {total}", n = page, total = pages), 13.0, t.text_dim));
-                if ui.add_enabled_ui(page < pages, |ui| w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
-                    self.review_page = page + 1;
+            });
+        }
+        if pager.show_bar {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled_ui(pager.can_prev, |ui| w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
+                    self.review_page = pager.prev_page;
+                }
+                ui.label(w::text(t!("Page {n} of {total}", n = pager.page, total = pager.pages), 13.0, t.text_dim));
+                if ui.add_enabled_ui(pager.can_next, |ui| w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
+                    self.review_page = pager.next_page;
                 }
             });
         }
     }
 
-    fn groups_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn groups_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool, common: bool) {
         if self.lists_requested.insert((id, Section::Groups, 0)) {
             ctx.send(Command::LoadGroups { steam_id: id });
         }
-        let common = self.section == Section::CommonGroups;
         let title = if common { t!("Groups in Common").to_string() } else if mine { t!("Your groups").to_string() } else { t!("{name}'s groups", name = name) };
-        ui.label(w::text_bold(title, 24.0, t.text));
-        let data = if common { self.page_data(ctx, id).and_then(|p| p.ok()).and_then(|p| p.common_groups) } else { ctx.state.groups.get(&id).cloned() };
+        ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
+        let data = if common {
+            resolve_common_groups(self.page_data(ctx, id).map(|res| res.map(|p| p.common_groups)))
+        } else {
+            ctx.state.groups.get(&id).cloned()
+        };
         let groups = match data {
             None => return skeleton_rows(ui, t, 64.0),
-            Some(Err(e)) if common => { ui.label(w::text(t!("Could not load groups in common"), 14.0, t.text)); ui.label(w::text(&e, 12.5, t.text_dim)); return; }
+            Some(Err(e)) if common && e != "private" => {
+                ui.add(egui::Label::new(w::text(t!("Could not load groups in common"), 14.0, t.text)).wrap());
+                ui.add(egui::Label::new(w::text(&e, 12.5, t.text_dim)).wrap());
+                return;
+            }
             Some(Err(e)) => return hidden(ui, t, &e, t!("These groups are hidden")),
             Some(Ok(g)) => g,
         };
@@ -222,76 +365,138 @@ impl Profile {
             return;
         }
         for g in &groups {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+            let has_url = !g.url.is_empty();
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), if has_url { Sense::click() } else { Sense::hover() });
+            let hover = if has_url { ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1) } else { 0.0 };
             ui.painter().rect_filled(r, t.corner_small(), w::mix(Color32::TRANSPARENT, t.surface_hover, hover));
             let img = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(52.0, 52.0));
             match &g.avatar {
                 Some(u) => w::image_or_skeleton(ui, t, img, u, CornerRadius::same(4)),
                 None => w::placeholder(ui, t, img, "", CornerRadius::same(4)),
             }
-            let x = img.right() + 12.0;
             let sub = [g.members.as_str(), g.online.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            let p = ui.painter();
-            p.text(pos2(x, r.top() + 22.0), Align2::LEFT_CENTER, &g.name, w::font_semibold(14.5), t.text);
-            p.text(pos2(x, r.top() + 42.0), Align2::LEFT_CENTER, sub, w::font(12.5), t.text_dim);
-            p.text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(12.0), t.text_faint);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Opens in your browser")).clicked() {
+            let trailing_left = if has_url {
+                let icon_rect = ui.painter().with_clip_rect(r).text(
+                    pos2(r.right() - 12.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    icons::EXTERNAL,
+                    w::font(12.0),
+                    t.text_faint,
+                );
+                icon_rect.left() - 10.0
+            } else {
+                r.right() - 12.0
+            };
+            let text_rect = row_text_rect(r, 70.0, trailing_left, 13.0, 8.0);
+            paint_truncated_lines(
+                ui,
+                text_rect,
+                2.0,
+                &[
+                    (&g.name, w::font_semibold(14.5), t.text),
+                    (&sub, w::font(12.5), t.text_dim),
+                ],
+            );
+            if has_url && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Opens in your browser")).clicked() {
                 crate::links::open_http(&g.url);
             }
         }
     }
 }
 
-/// One review: the game's capsule (opens it), the verdict, playtime, text.
-fn review_card(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, r: &model::UserReview) {
-    egui::Frame::new().fill(t.surface.gamma_multiply(0.7)).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_top(|ui| {
-            let (img, resp) = ui.allocate_exact_size(vec2(184.0, 69.0), Sense::click());
-            match &r.capsule {
-                Some(u) => w::image_or_skeleton(ui, t, img, u, t.corner_small()),
-                None => w::image_or_skeleton(ui, t, img, &model::art::header(r.app_id), t.corner_small()),
+fn card_set_capsule(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: u32, size: egui::Vec2) {
+    let (img, resp) = ui.allocate_exact_size(size, Sense::click());
+    w::image_or_skeleton(ui, t, img, &model::art::header(app), t.corner_small());
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&app));
+        ctx.navigate(if owned { "library" } else { "store" }, Some(if owned { app.to_string() } else { format!("app:{app}") }));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_set_meta(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, app: u32, foil: bool, title: &str, playtime: &str, drops: &str, width: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(egui::Label::new(w::text_bold(title, 20.0, t.text)).wrap());
+        let sub = [playtime, drops].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        if !sub.is_empty() {
+            ui.add(egui::Label::new(w::text(sub, 13.0, t.text_dim)).wrap());
+        }
+        let mut kind = foil;
+        w::segmented(ui, t, &mut kind, &[(false, &t!("Normal")), (true, &t!("Foil"))]);
+        if kind != foil {
+            ctx.navigate("profile", Some(format!("{id}/cards/{app}{}", if kind { "/foil" } else { "" })));
+        }
+    });
+}
+
+fn review_capsule(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, r: &model::UserReview, size: egui::Vec2) {
+    let (img, resp) = ui.allocate_exact_size(size, Sense::click());
+    match &r.capsule {
+        Some(u) => w::image_or_skeleton(ui, t, img, u, t.corner_small()),
+        None => w::image_or_skeleton(ui, t, img, &model::art::header(r.app_id), t.corner_small()),
+    }
+    let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&r.app_id));
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if owned {
+            ctx.navigate("library", Some(r.app_id.to_string()));
+        } else {
+            ctx.navigate("store", Some(format!("app:{}", r.app_id)));
+        }
+    }
+}
+
+fn review_meta(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, r: &model::UserReview, width: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let (icon, verdict, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if !r.url.is_empty() && w::icon_button(ui, t, icons::EXTERNAL, t!("Open on Steam"), false, 0).clicked() {
+                crate::links::open_http(&r.url);
             }
-            let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&r.app_id));
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                if owned {
-                    ctx.navigate("library", Some(r.app_id.to_string()));
-                } else {
-                    ctx.navigate("store", Some(format!("app:{}", r.app_id)));
-                }
-            }
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                let (icon, verdict, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
-                ui.horizontal(|ui| {
-                    ui.label(w::text(icon, 18.0, color));
-                    ui.label(w::text_bold(verdict, 16.0, t.text));
-                    if let Some(name) = ctx.state.app_name(r.app_id) {
-                        ui.label(w::text(format!("·  {name}"), 13.5, t.text_dim));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !r.url.is_empty() && w::icon_button(ui, t, icons::EXTERNAL, t!("Open on Steam"), false, 0).clicked() {
-                            crate::links::open_http(&r.url);
-                        }
-                    });
-                });
-                if !r.hours.is_empty() {
-                    ui.label(w::text(&r.hours, 12.5, t.text_dim));
-                }
-                if !r.posted.is_empty() {
-                    ui.label(w::text(&r.posted, 12.0, t.text_faint));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(w::text(icon, 18.0, color));
+                ui.add(egui::Label::new(w::text_bold(verdict, 16.0, t.text)).wrap());
+                if let Some(name) = ctx.state.app_name(r.app_id) {
+                    ui.add(egui::Label::new(w::text(format!("·  {name}"), 13.5, t.text_dim)).wrap());
                 }
             });
         });
+        if !r.hours.is_empty() {
+            ui.add(egui::Label::new(w::text(&r.hours, 12.5, t.text_dim)).wrap());
+        }
+        if !r.posted.is_empty() {
+            ui.add(egui::Label::new(w::text(&r.posted, 12.0, t.text_faint)).wrap());
+        }
+    });
+}
+
+/// One review: the game's capsule (opens it), the verdict, playtime, text.
+fn review_card(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, r: &model::UserReview) {
+    egui::Frame::new().fill(t.surface.gamma_multiply(0.7)).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        let inner_w = ui.available_width().max(1.0);
+        ui.set_width(inner_w);
+        let layout = capsule_header_layout(inner_w, ui.spacing().item_spacing.x);
+        if layout.stacked {
+            review_capsule(ui, t, ctx, r, layout.capsule);
+            ui.add_space(6.0);
+            review_meta(ui, t, ctx, r, layout.meta_width);
+        } else {
+            ui.horizontal_top(|ui| {
+                review_capsule(ui, t, ctx, r, layout.capsule);
+                ui.add_space(8.0);
+                review_meta(ui, t, ctx, r, layout.meta_width);
+            });
+        }
         if !r.text.is_empty() {
             ui.add_space(8.0);
             ui.add(egui::Label::new(w::text(&r.text, 13.5, t.text)).wrap());
         }
         if !r.helpful.is_empty() {
             ui.add_space(6.0);
-            ui.label(w::text(&r.helpful, 12.0, t.text_faint));
+            ui.add(egui::Label::new(w::text(&r.helpful, 12.0, t.text_faint)).wrap());
         }
     });
 }
@@ -326,8 +531,118 @@ fn card_tile(ui: &mut Ui, t: &Theme, c: &model::Card) {
         p.text(tag.center(), Align2::CENTER_CENTER, format!("×{}", c.count), w::font_bold(12.0), t.on_accent);
     }
     let color = if c.count > 0 { t.text } else { t.text_faint };
-    p.text(pos2(r.left(), img.bottom() + 14.0), Align2::LEFT_CENTER, &c.name, w::font_semibold(12.5), color);
-    p.text(pos2(r.left(), img.bottom() + 32.0), Align2::LEFT_CENTER, &c.series, w::font(11.0), t.text_faint);
+    let text_rect = row_text_rect(r, 0.0, r.right(), 150.0, 4.0);
+    paint_truncated_lines(
+        ui,
+        text_rect,
+        2.0,
+        &[
+            (&c.name, w::font_semibold(12.5), color),
+            (&c.series, w::font(11.0), t.text_faint),
+        ],
+    );
     let tip = if c.count == 0 { format!("{}\n{}", c.name, t!("Not collected yet")) } else { c.name.clone() };
     resp.on_hover_text(tip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsule_header_layout_stacks_and_scales_capsule_when_constrained() {
+        let wide = capsule_header_layout(760.0, 8.0);
+        assert!(!wide.stacked);
+        assert_eq!(wide.capsule, vec2(184.0, 69.0));
+        assert!(wide.meta_width > 500.0);
+
+        let compact = capsule_header_layout(420.0, 8.0);
+        assert!(compact.stacked);
+        assert_eq!(compact.capsule, vec2(184.0, 69.0));
+        assert_eq!(compact.meta_width, 420.0);
+
+        let narrow = capsule_header_layout(160.0, 8.0);
+        assert!(narrow.stacked);
+        assert_eq!(narrow.capsule, vec2(160.0, 60.0));
+        assert_eq!(narrow.meta_width, 160.0);
+
+        let zero = capsule_header_layout(0.0, 8.0);
+        assert!(zero.stacked);
+        assert!(zero.capsule.x >= 1.0 && zero.capsule.y >= 1.0);
+        assert!(zero.meta_width >= 1.0);
+    }
+
+    #[test]
+    fn row_text_bounds_prevent_overlap_on_narrow_and_desktop_widths() {
+        assert!(badge_row_shows_cards_label(760.0, true));
+        assert!(!badge_row_shows_cards_label(400.0, true));
+        assert!(!badge_row_shows_cards_label(760.0, false));
+
+        // Badge row on desktop leaves trailing "Card collection" room untouched.
+        let desktop_row = Rect::from_min_size(pos2(20.0, 10.0), vec2(760.0, 72.0));
+        let desktop_text = row_text_rect(desktop_row, 80.0, desktop_row.right() - 160.0, 10.0, 6.0);
+        assert_eq!(desktop_text.left(), 100.0);
+        assert_eq!(desktop_text.right(), 620.0);
+        assert!(desktop_text.right() <= desktop_row.right() - 160.0);
+
+        // Narrow handheld group/badge row stays strictly inside [row.left()..trailing_left].
+        let narrow_row = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 64.0));
+        let group_text = row_text_rect(narrow_row, 70.0, 290.0, 13.0, 8.0);
+        assert_eq!(group_text.left(), 70.0);
+        assert_eq!(group_text.right(), 290.0);
+        assert_eq!(group_text.height(), 43.0);
+
+        // Degenerate row narrower than left inset never inverts or exceeds row bounds.
+        let tiny_row = Rect::from_min_size(pos2(10.0, 5.0), vec2(40.0, 64.0));
+        let tiny_text = row_text_rect(tiny_row, 80.0, 30.0, 10.0, 6.0);
+        assert!(tiny_text.left() >= tiny_row.left() && tiny_text.left() <= tiny_row.right());
+        assert!(tiny_text.right() >= tiny_text.left() && tiny_text.right() <= tiny_row.right());
+    }
+
+    #[test]
+    fn review_pagination_keeps_previous_reachable_from_stale_empty_pages() {
+        let single_empty = review_pagination(1, 0);
+        assert!(!single_empty.show_bar);
+        assert!(!single_empty.can_prev);
+        assert!(!single_empty.can_next);
+
+        let mid = review_pagination(2, 25);
+        assert!(mid.show_bar);
+        assert_eq!(mid.pages, 3);
+        assert!(mid.can_prev && mid.can_next);
+        assert_eq!(mid.prev_page, 1);
+        assert_eq!(mid.next_page, 3);
+
+        // Switching to a shorter profile while review_page > pages must still allow returning.
+        let stale = review_pagination(4, 15);
+        assert!(stale.show_bar);
+        assert_eq!(stale.pages, 2);
+        assert!(stale.can_prev);
+        assert!(!stale.can_next);
+        assert_eq!(stale.prev_page, 2);
+
+        let stale_empty = review_pagination(3, 0);
+        assert!(stale_empty.show_bar);
+        assert!(stale_empty.can_prev);
+        assert_eq!(stale_empty.prev_page, 1);
+    }
+
+    #[test]
+    fn common_groups_preserve_profile_privacy_and_loading_state() {
+        // Common groups propagates private/error profile responses instead of spinning forever.
+        let loading: Option<Result<Option<Result<Vec<&str>, String>>, String>> = None;
+        assert!(resolve_common_groups(loading).is_none());
+
+        let private_profile: Option<Result<Option<Result<Vec<&str>, String>>, &str>> =
+            Some(Err("private"));
+        assert_eq!(resolve_common_groups(private_profile), Some(Err("private".to_string())));
+
+        let empty_public: Option<Result<Option<Result<Vec<&str>, String>>, String>> =
+            Some(Ok(Some(Ok(Vec::new()))));
+        assert_eq!(resolve_common_groups(empty_public), Some(Ok(Vec::new())));
+
+        let pending_common: Option<Result<Option<Result<Vec<&str>, String>>, String>> =
+            Some(Ok(None));
+        assert!(resolve_common_groups(pending_common).is_none());
+    }
 }
