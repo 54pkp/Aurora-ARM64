@@ -2375,18 +2375,11 @@ pub fn restore_selected(
     backup_dir: &Path, dst_library: &Path, progress: &Progress,
     info: &BackupInfo, target: &crate::odin_storage::LibraryId,
 ) -> Result<RestoreReport, String> {
-    use crate::odin_storage::{GameTarget, StorageError, recheck};
+    use crate::odin_storage::{GameTarget, recheck};
     use std::os::fd::AsRawFd;
     let pinned = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
     let apps = PathBuf::from(format!("/proc/self/fd/{}", pinned.steamapps().as_raw_fd()));
     let report = restore_game_checked(backup_dir, dst_library, progress, Some(info), Some(&apps), |peak| {
-        // These are the checks before directory creation and before publication.
-        // A missing payload does not release another manifest's folder claim.
-        if peak.is_none() && crate::move_owners(dst_library)?.iter().any(|g| {
-            g.app_id == info.app_id || g.install_dir.file_name() == Some(std::ffi::OsStr::new(&info.install_dir))
-        }) {
-            return Err(StorageError::Occupied.to_string());
-        }
         let current = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
         current.check_game(&info.install_dir, GameTarget::Fresh).map_err(|e| e.to_string())?;
         if peak.is_some() {
@@ -2416,13 +2409,26 @@ fn restore_game_checked(
     let canon_backup = ensure_real_dir(backup_dir, "backup folder")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
 
+    // An absent game folder does not release another manifest's claim.
+    let check_claims = || -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(info) = expected && anchor.is_some() && crate::move_owners(dst_library)?.iter().any(|g| {
+            g.app_id == info.app_id || g.install_dir.file_name() == Some(std::ffi::OsStr::new(&info.install_dir))
+        }) {
+            return Err(crate::odin_storage::StorageError::Occupied.to_string());
+        }
+        Ok(())
+    };
     let confirm_source = |()| -> Result<(), String> {
         if let Some(info) = expected && &inspect_backup(backup_dir)? != info {
             return Err("The backup changed. Select the backup folder again.".into());
         }
-        Ok(())
+        // Keep conflicts on the staging error path so we can remove our
+        // temporary files after the pinned destination is checked again.
+        check_claims()
     };
     let prepare = |app_id: AppId, folder: &str, ws_acf: bool, ws_content: bool| {
+        check_claims()?;
         if let Some(apps) = anchor {
             prepare_apps_targets(apps.to_owned(), canon_dst_lib.join("steamapps"), app_id, folder, ws_acf, ws_content)
         } else {
@@ -3197,7 +3203,22 @@ mod tests {
         let (id, _) = crate::odin_storage::preview(&dest, None).unwrap();
         let r = restore_selected(&backup, &dest, &Progress::default(), &expected, &id);
         assert_eq!(r.unwrap_err(), crate::odin_storage::StorageError::Occupied.to_string());
-        fs::write(dest.join("steamapps/appmanifest_43.acf"), b"\"AppState\" {}").unwrap();
+        let apps = dest.join("steamapps");
+        let claim = apps.join("appmanifest_43.acf");
+        let existing = fs::read(&claim).unwrap();
+        fs::remove_file(&claim).unwrap();
+        let prepared = std::cell::Cell::new(false);
+        let r = restore_game_checked(&backup, &dest, &Progress::default(), Some(&expected), Some(&apps), |peak| {
+            if peak.is_some() && prepared.replace(true) {
+                fs::write(&claim, &existing).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(r.unwrap_err(), crate::odin_storage::StorageError::Occupied.to_string());
+        assert_eq!(fs::read(&claim).unwrap(), existing);
+        assert_eq!(fs::read_dir(apps.join("common")).unwrap().count(), 0);
+        assert!(!apps.join("appmanifest_42.acf").exists());
+        fs::write(&claim, b"\"AppState\" {}").unwrap();
         assert!(!crate::scan_rows(&dest, false).1);
         assert!(crate::move_owners(&dest).is_err());
         assert!(!other.install_dir.exists());
