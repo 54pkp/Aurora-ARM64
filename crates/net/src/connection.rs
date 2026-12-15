@@ -7,9 +7,9 @@ use proto::{CMsgProtoBufHeader, NO_JOB};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage, client::IntoClientRequest};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -33,16 +33,33 @@ pub type Events = mpsc::UnboundedReceiver<Packet>;
 impl Connection {
     /// Open a WebSocket to one CM endpoint (`host:port`).
     pub async fn connect(endpoint: &str) -> Result<(Connection, Events)> {
-        let url = format!("wss://{endpoint}/cmsocket/");
-        tracing::info!("connecting to {url}");
-        let (ws, _) = match proxy() {
-            // Through an HTTP proxy (STEAMINRUST_PROXY).
-            Some(proxy) => {
-                let tcp = tunnel(&proxy, endpoint).await?;
-                tokio_tungstenite::client_async_tls(url.as_str(), tcp).await?
+        let request = format!("wss://{endpoint}/cmsocket/").as_str().into_client_request()?;
+        let proxy = proxy();
+        let via_proxy = proxy.is_some();
+        let address = match proxy {
+            Some(p) => p, // Do not resolve the CM locally for a CONNECT tunnel.
+            None => {
+                let uri = request.uri();
+                let host = uri.host().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing CM host"))?;
+                format!("{host}:{}", uri.port_u16().unwrap_or(443))
             }
-            None => tokio_tungstenite::connect_async(url.as_str()).await?,
         };
+        let dial = async {
+            let tcp = tokio::net::TcpStream::connect(address).await.map_err(|e| {
+                if via_proxy { Error::Io(e) } else { Error::WebSocket(WsError::Io(e)) }
+            })?;
+            if let Ok(peer) = tcp.peer_addr() {
+                tracing::info!(ipv6 = peer.is_ipv6(), "CM transport connected");
+            }
+            Ok(tcp)
+        };
+        // Pass the original WSS request, including its hostname, through
+        // the same native TLS and WebSocket validation on either route.
+        let (ws, _) = connect_steps(
+            via_proxy, dial, |tcp| tunnel(tcp, endpoint),
+            |tcp| async move { Ok(tokio_tungstenite::client_async_tls(request, tcp).await?) },
+            report_stage,
+        ).await?;
         let (mut sink, mut stream) = ws.split();
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -60,8 +77,8 @@ impl Connection {
         // Writer: forward queued frames to the socket.
         tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
-                if let Err(e) = sink.send(WsMessage::Binary(frame.into())).await {
-                    tracing::warn!("send failed: {e}");
+                if sink.send(WsMessage::Binary(frame.into())).await.is_err() {
+                    tracing::warn!("CM send failed");
                     break;
                 }
             }
@@ -74,13 +91,13 @@ impl Connection {
             while let Some(msg) = stream.next().await {
                 let data = match msg {
                     Ok(WsMessage::Binary(b)) => b,
-                    Ok(WsMessage::Close(frame)) => {
-                        tracing::info!("server closed connection: {frame:?}");
+                    Ok(WsMessage::Close(_)) => {
+                        tracing::info!("CM server closed connection");
                         break;
                     }
                     Ok(_) => continue,
-                    Err(e) => {
-                        tracing::warn!("socket error: {e}");
+                    Err(_) => {
+                        tracing::warn!("CM socket error");
                         break;
                     }
                 };
@@ -91,7 +108,7 @@ impl Connection {
                             inner.route(p, &event_tx);
                         }
                     }
-                    Err(e) => tracing::warn!("bad frame: {e}"),
+                    Err(_) => tracing::warn!("bad CM frame"),
                 }
             }
             // Dropping senders wakes every pending request with Disconnected.
@@ -308,6 +325,69 @@ impl Connection {
     }
 }
 
+// DNS and TCP share one future. TLS and the HTTP Upgrade likewise
+// complete together. Never pass endpoint or peer-controlled text to logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage { DirectTcp, ProxyTcp, ProxyConnect, TlsWebSocket }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome { Complete, Failed, TlsFailure, UpgradeRejected, Interrupted }
+
+fn report_stage(stage: Stage, outcome: Outcome, elapsed: Duration) {
+    let elapsed_ms = elapsed.as_millis() as u64;
+    if outcome == Outcome::Complete {
+        tracing::info!(?stage, ?outcome, elapsed_ms, "CM connection stage");
+    } else {
+        tracing::warn!(?stage, ?outcome, elapsed_ms, "CM connection stage");
+    }
+}
+
+// The session owns both its deadline and user cancellation. If the caller
+// drops this future, record the interrupted stage without guessing why.
+struct Measurement<F: FnMut(Stage, Outcome, Duration)> {
+    stage: Stage,
+    outcome: Outcome,
+    start: Instant,
+    report: F,
+}
+
+impl<F: FnMut(Stage, Outcome, Duration)> Drop for Measurement<F> {
+    fn drop(&mut self) {
+        (self.report)(self.stage, self.outcome, self.start.elapsed());
+    }
+}
+
+async fn measured<T>(
+    stage: Stage, work: impl Future<Output = Result<T>>, report: impl FnMut(Stage, Outcome, Duration),
+) -> Result<T> {
+    let mut timer = Measurement { stage, outcome: Outcome::Interrupted, start: Instant::now(), report };
+    let result = work.await;
+    timer.outcome = match &result {
+        Ok(_) => Outcome::Complete,
+        Err(Error::WebSocket(WsError::Tls(_))) => Outcome::TlsFailure,
+        Err(Error::WebSocket(WsError::Http(_))) => Outcome::UpgradeRejected,
+        Err(_) => Outcome::Failed,
+    };
+    result
+}
+
+async fn connect_steps<S, W, P, H>(
+    via_proxy: bool, dial: impl Future<Output = Result<S>>,
+    tunnel: impl FnOnce(S) -> P, handshake: impl FnOnce(S) -> H,
+    mut report: impl FnMut(Stage, Outcome, Duration),
+) -> Result<W>
+where
+    P: Future<Output = Result<S>>,
+    H: Future<Output = Result<W>>,
+{
+    let stage = if via_proxy { Stage::ProxyTcp } else { Stage::DirectTcp };
+    let mut tcp = measured(stage, dial, &mut report).await?;
+    if via_proxy {
+        tcp = measured(Stage::ProxyConnect, tunnel(tcp), &mut report).await?;
+    }
+    measured(Stage::TlsWebSocket, handshake(tcp), report).await
+}
+
 /// `host:port` of the HTTP proxy for the Steam connection, from
 /// `STEAMINRUST_PROXY` (`http://host:port`). Opt-in, so a system-wide
 /// `HTTPS_PROXY` doesn't change how the app reaches Steam.
@@ -319,9 +399,8 @@ fn proxy() -> Option<String> {
 }
 
 /// A TCP tunnel to `endpoint` through an HTTP proxy (`CONNECT`).
-async fn tunnel(proxy: &str, endpoint: &str) -> Result<tokio::net::TcpStream> {
+async fn tunnel(mut tcp: tokio::net::TcpStream, endpoint: &str) -> Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut tcp = tokio::net::TcpStream::connect(proxy).await?;
     tcp.write_all(format!("CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\n").as_bytes()).await?;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -333,7 +412,7 @@ async fn tunnel(proxy: &str, endpoint: &str) -> Result<tokio::net::TcpStream> {
     }
     let status = String::from_utf8_lossy(&head);
     if !status.lines().next().is_some_and(|l| l.split_whitespace().nth(1) == Some("200")) {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, format!("proxy refused: {}", status.lines().next().unwrap_or("")))));
+        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "proxy refused the connection")));
     }
     Ok(tcp)
 }
@@ -381,6 +460,56 @@ fn decode_ws_frame(data: &[u8]) -> Result<Vec<Packet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+    use std::future::{pending, ready};
+
+    #[test]
+    fn cm_stages_distinguish_a_stalled_dial_from_a_stalled_upgrade() {
+        use Outcome::{Complete, Interrupted};
+        use Stage::{DirectTcp, TlsWebSocket};
+        let mut log = Vec::new();
+        let dial = connect_steps(
+            false, pending::<Result<()>>(), |_| ready(Ok(())), |_| ready(Ok(())),
+            |s, o, _| log.push((s, o)),
+        );
+        assert!(dial.now_or_never().is_none());
+        assert_eq!(log, [(DirectTcp, Interrupted)]);
+
+        log.clear();
+        let handshake = connect_steps(
+            false, ready(Ok(())), |_| ready(Ok(())), |_| pending::<Result<()>>(),
+            |s, o, _| log.push((s, o)),
+        );
+        assert!(handshake.now_or_never().is_none());
+        assert_eq!(log, [(DirectTcp, Complete), (TlsWebSocket, Interrupted)]);
+    }
+
+    #[test]
+    fn cm_stages_preserve_proxy_errors_and_leave_retry_to_the_caller() {
+        use Outcome::{Complete, Failed};
+        use Stage::{DirectTcp, ProxyConnect, ProxyTcp, TlsWebSocket};
+        let mut log = Vec::new();
+        let blocked = connect_steps(
+            true, ready(Ok(())), |_| ready(Err(Error::Disconnected)), |_| ready(Ok(())),
+            |s, o, _| log.push((s, o)),
+        );
+        assert!(matches!(blocked.now_or_never(), Some(Err(Error::Disconnected))));
+        assert_eq!(log, [(ProxyTcp, Complete), (ProxyConnect, Failed)]);
+
+        for proxy in [false, true] {
+            log.clear();
+            let attempt = connect_steps(
+                proxy, ready(Ok(1)), |n| ready(Ok(n + 1)), |n| ready(Ok(n * 10)),
+                |s, o, _| log.push((s, o)),
+            );
+            assert_eq!(attempt.now_or_never().unwrap().unwrap(), if proxy { 20 } else { 10 });
+            if proxy {
+                assert_eq!(log, [(ProxyTcp, Complete), (ProxyConnect, Complete), (TlsWebSocket, Complete)]);
+            } else {
+                assert_eq!(log, [(DirectTcp, Complete), (TlsWebSocket, Complete)]);
+            }
+        }
+    }
 
     #[test]
     fn rejects_oversized_ws_frame_before_decode() {

@@ -46,8 +46,8 @@ pub async fn websocket_servers() -> Result<Vec<String>> {
     match fetched {
         Ok(list) if !list.is_empty() => Ok(list),
         Ok(_) => fallback(),
-        Err(e) => {
-            tracing::warn!("CM directory unavailable ({e}), using fallback servers");
+        Err(_) => {
+            tracing::warn!("CM directory unavailable, using fallback servers");
             fallback()
         }
     }

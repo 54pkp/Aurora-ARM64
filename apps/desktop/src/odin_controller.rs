@@ -1,6 +1,7 @@
 //! Short-lived setup, then one blocking wait for Aurora's exit or a stop signal.
 //! This is a separate process launched immediately before the shell execs Aurora.
 
+use futures_util::future::{try_join, try_join_all};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -9,13 +10,14 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
-use zbus::{Connection, Proxy};
+use zbus::{Connection, Proxy, proxy::MethodFlags, zvariant::OwnedValue};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const SERVICE: &str = "org.shadowblip.InputPlumber";
 const DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
 const COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
+const TARGET: &str = "org.shadowblip.Input.Target";
 const ORIGINAL: [&str; 3] = ["deck-uhid", "keyboard", "mouse"];
 const AUGMENTED: [&str; 4] = ["deck-uhid", "keyboard", "mouse", "xb360"];
 
@@ -40,16 +42,19 @@ fn guard() -> Result<()> {
         return Ok(());
     }
     let rt = Builder::new_current_thread().enable_all().build()?;
-    let original = rt.block_on(async { timeout(Duration::from_secs(3), Controller::read()).await })??;
+    let original = rt.block_on(async { timeout(Duration::from_secs(3), Controller::read()).await })
+        .map_err(|_| "controller snapshot timed out")??;
     if !original.matches(&ORIGINAL) || !same_parent(pid, &parent)? || has_pad(&parent)? || watch.stopped(0)? {
         return Ok(());
     }
     // Arm cleanup before sending the request. A timeout may still mean the
     // service accepted the change. Only an exact match is eligible for rollback.
     let mut session = Session { rt: &rt, original, activation: Activation::Pending };
-    rt.block_on(async { timeout(Duration::from_secs(5), session.original.add_xbox()).await })??;
+    rt.block_on(async { timeout(Duration::from_secs(5), session.original.add_xbox()).await })
+        .map_err(|_| "temporary controller request timed out")??;
     if !watch.stopped(1000)? {
-        session.activation = rt.block_on(async { timeout(Duration::from_secs(3), session.original.confirm(&watch)).await })??;
+        session.activation = rt.block_on(async { timeout(Duration::from_secs(3), session.original.confirm(&watch)).await })
+            .map_err(|_| "temporary controller confirmation timed out")??;
         match &session.activation {
             Activation::Pending => return Ok(()),
             Activation::Superseded => return Err("controller changed during setup; leaving targets untouched".into()),
@@ -96,22 +101,47 @@ impl Controller {
         // stopped service or overwrite a restarted InputPlumber's configuration.
         let bus = Connection::system().await?;
         let dbus = Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
-        let owner: String = dbus.call("GetNameOwner", &(SERVICE,)).await?;
-        let pad = Proxy::new(&bus, owner.as_str(), DEVICE, COMPOSITE).await?;
-        let name: String = pad.get_property("Name").await?;
-        let paths: Vec<String> = pad.get_property("TargetDevices").await?;
-        drop(pad);
-        let mut targets = Vec::new();
-        for path in &paths {
-            let target = Proxy::new(&bus, owner.as_str(), path.as_str(), "org.shadowblip.Input.Target").await?;
-            targets.push(target.get_property::<String>("DeviceType").await?);
+        let owner = dbus.call_with_flags::<_, _, String>(
+            "GetNameOwner", MethodFlags::NoAutoStart.into(), &(SERVICE,),
+        ).await?.ok_or("missing InputPlumber owner reply")?;
+        // zbus defaults to a lazy property cache. Its first get_property()
+        // subscribes to changes and reads GetAll, including unrelated values.
+        // Ask the pinned owner for the named property only. No subscriptions.
+        Self::snapshot(&owner, async |path, interface, key| {
+            let proxy = Proxy::new(&bus, owner.as_str(), path, "org.freedesktop.DBus.Properties").await?;
+            Ok(proxy.call_with_flags::<_, _, OwnedValue>(
+                "Get", MethodFlags::NoAutoStart.into(), &(interface, key),
+            ).await?.ok_or("missing controller property reply")?)
+        }).await
+    }
+
+    async fn snapshot(owner: &str, get: impl AsyncFn(&str, &str, &str) -> Result<OwnedValue>) -> Result<Self> {
+        if !owner.starts_with(':') {
+            return Err("expected a unique InputPlumber owner".into());
         }
-        Ok(Self { owner, name, targets, paths })
+        let (name, paths) = try_join(
+            get(DEVICE, COMPOSITE, "Name"), get(DEVICE, COMPOSITE, "TargetDevices"),
+        ).await?;
+        let name = String::try_from(name)?;
+        let paths = Vec::<String>::try_from(paths)?;
+        let mut current = Self { owner: owner.into(), name, paths, targets: Vec::new() };
+        // A foreign or ambiguous set must supersede setup, not turn into a
+        // transient read error and get retried over a changed configuration.
+        if current.name != "AYN Odin 3" || current.paths.len() > AUGMENTED.len() || !current.distinct_paths() {
+            return Ok(current);
+        }
+        // try_join_all preserves path order even if replies arrive out of order.
+        let types = try_join_all(current.paths.iter().map(|path| get(path, TARGET, "DeviceType"))).await?;
+        current.targets = types.into_iter().map(String::try_from).collect::<std::result::Result<_, _>>()?;
+        Ok(current)
+    }
+
+    fn distinct_paths(&self) -> bool {
+        self.paths.iter().enumerate().all(|(i, path)| !path.is_empty() && !self.paths[..i].contains(path))
     }
 
     fn valid_paths(&self) -> bool {
-        self.targets.len() == self.paths.len()
-            && self.paths.iter().enumerate().all(|(i, path)| !path.is_empty() && !self.paths[..i].contains(path))
+        self.targets.len() == self.paths.len() && self.distinct_paths()
     }
 
     fn matches(&self, expected: &[&str]) -> bool {
@@ -172,7 +202,9 @@ impl Controller {
     async fn set(&self, targets: &[String]) -> Result<()> {
         let bus = Connection::system().await?;
         let pad = Proxy::new(&bus, self.owner.as_str(), DEVICE, COMPOSITE).await?;
-        pad.call::<_, _, ()>("SetTargetDevices", &(targets,)).await?;
+        pad.call_with_flags::<_, _, ()>(
+            "SetTargetDevices", MethodFlags::NoAutoStart.into(), &(targets,),
+        ).await?.ok_or("missing controller change reply")?;
         Ok(())
     }
 
@@ -324,6 +356,53 @@ mod tests {
             name: "AYN Odin 3".into(),
             targets: types.iter().map(|s| s.to_string()).collect(),
             paths: types.iter().map(|s| format!("/mock/{s}")).collect(),
+        }
+    }
+
+    #[test]
+    fn only_requested_properties_are_read_and_types_keep_their_paths() {
+        use zbus::zvariant::Value;
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let get = async |path: &str, interface: &str, key: &str| -> Result<OwnedValue> {
+            calls.set(calls.get() + 1);
+            let value = match (path, interface, key) {
+                (DEVICE, COMPOSITE, "Name") => Value::from("AYN Odin 3"),
+                (DEVICE, COMPOSITE, "TargetDevices") => Value::from(vec!["/a", "/b", "/c"]),
+                ("/a", TARGET, "DeviceType") => {
+                    tokio::task::yield_now().await;
+                    Value::from("mouse")
+                }
+                ("/b", TARGET, "DeviceType") => Value::from("deck-uhid"),
+                ("/c", TARGET, "DeviceType") => Value::from("keyboard"),
+                _ => panic!("unexpected controller query"),
+            };
+            Ok(OwnedValue::try_from(value)?)
+        };
+        assert!(rt.block_on(Controller::snapshot(SERVICE, &get)).is_err());
+        assert_eq!(calls.get(), 0);
+        let pad = rt.block_on(Controller::snapshot(":1.10", &get)).unwrap();
+        assert_eq!(calls.get(), 5);
+        assert!(pad.matches(&ORIGINAL));
+        assert_eq!(pad.targets, ["mouse", "deck-uhid", "keyboard"]);
+        assert_eq!(pad.paths, ["/a", "/b", "/c"]);
+    }
+
+    #[test]
+    fn duplicate_or_excess_targets_are_not_queried_or_retried_as_partial() {
+        use zbus::zvariant::Value;
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let original = odin(&ORIGINAL);
+        for paths in [vec!["/a", "/a"], vec!["/a", "/b", "/c", "/d", "/e"]] {
+            let pad = rt.block_on(Controller::snapshot(":1.10", async |path, interface, key| {
+                let value = match (path, interface, key) {
+                    (DEVICE, COMPOSITE, "Name") => Value::from("AYN Odin 3"),
+                    (DEVICE, COMPOSITE, "TargetDevices") => Value::from(paths.clone()),
+                    _ => panic!("unexpected target read"),
+                };
+                Ok(OwnedValue::try_from(value)?)
+            })).unwrap();
+            assert!(!original.owns(&pad) && !original.settling(&pad));
         }
     }
 

@@ -228,7 +228,7 @@ jobs:
         run: |
           set -eo pipefail
           artifacts=$(mktemp "$RUNNER_TEMP/odin3-artifacts.XXXXXX")
-          cargo test --release --locked -p local -p client -p depot -p steamclient \
+          cargo test --release --locked -p local -p client -p depot -p net -p steamclient \
             -p aurora -p store -p plugins -p video --lib --bin aurora --no-run \
             --message-format=json-render-diagnostics > "$artifacts"
           rustlib=$(rustc --print target-libdir)
@@ -286,6 +286,7 @@ jobs:
             definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
             verification_targets_require_unambiguous_overlaps session::odin_verify::tests:: \
             cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_)
+          checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done

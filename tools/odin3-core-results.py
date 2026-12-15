@@ -15,6 +15,10 @@ REQUIRED = {
     "depot": [
         "install::owned_parts::tests::lost_media_and_changed_destination_fail_before_publication"
     ],
+    "net": [
+        "connection::tests::cm_stages_distinguish_a_stalled_dial_from_a_stalled_upgrade",
+        "connection::tests::cm_stages_preserve_proxy_errors_and_leave_retry_to_the_caller",
+    ],
     "client": [
         "session::cart_scope::tests::disconnected_cart_is_redacted_and_old_edits_cannot_follow_the_user",
         "session::login_owner_must_match_and_old_denials_do_not_forget_new_sign_ins",

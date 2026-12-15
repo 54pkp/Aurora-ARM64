@@ -730,7 +730,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Err(_) if next.is_some() => {} // cancelled or replaced; dispatch the queued command above
             Err(e) if saved.is_some() && is_network(&e) => {
                 let Some(a) = saved else { continue };
-                tracing::warn!("can't reach Steam for {}: {e}", a.account_name);
+                tracing::warn!("saved sign-in could not reach Steam");
                 let offline_ready = offline::load_account_for(a.steam_id, &a.account_name).is_some();
                 sink(Event::ConnectionError { account: a.account_name, message: e.to_string(), offline_ready });
             }
@@ -746,11 +746,11 @@ async fn connect_any() -> Result<(Connection, net::connection::Events), Error> {
         match tokio::time::timeout(Duration::from_secs(10), Connection::connect(server)).await {
             Ok(Ok(c)) => return Ok(c),
             Ok(Err(e)) => {
-                tracing::warn!("{server}: {e}");
+                tracing::warn!("CM connection attempt failed");
                 last = Some(e);
             }
             Err(_) => {
-                tracing::warn!("{server}: no answer");
+                tracing::warn!("CM connection attempt timed out");
                 last = Some(net::Error::Timeout);
             }
         }
@@ -3376,7 +3376,7 @@ async fn online(
                         st.pump(sink, &dl_tx);
                     }
                     Err(e) if is_transient(&e) => {
-                        tracing::info!("still can't reach Steam: {e}");
+                        tracing::info!("Steam reconnection is still pending");
                         match st.link {
                             // A "Go online" from offline mode that didn't work: stay offline.
                             Link::Reconnecting { .. } if st.from_offline => {
