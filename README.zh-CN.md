@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-15 19:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-15 20:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 目前已在掌机上验证 ARM64 整包、原生 Wayland 界面、特定条件下的内屏直出和原装 Decky 插件界面。**尚未完成真实游戏从启动到退出的整轮验收**，建议保留原有的日常启动入口。当前构建不会自动打开官方 Steam 界面。
 
@@ -18,9 +18,9 @@
 
 **上游功能移植**方面，[19 项上游功能](docs/odin3-core-coverage.zh-CN.md)在 ARM64 源码中已有入口或实现，涵盖登录、库管理、游戏启动和云存档等。各项完整流程仍需验收。上游明确未支持远程畅玩和游戏录制。
 
-**掌机游戏模式**按下表单独验收。[构建 `1f969bb`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49525133853) 的 Rust 测试有 1,121 项通过、3 项跳过。[Sway 虚拟屏](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526675148)在 720p 和 1080p 下各通过 77 个动作，覆盖拼音、游戏语言和焦点归还。[Decky 虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526663155)在重复调用检查中失败。掌机完整游戏流程仍待实测。
+**掌机游戏模式**按下表单独验收。[构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) 的 Rust 测试累计通过 1,327 次，跳过 3 次。[Sway 虚拟屏](https://github.com/54pkp/Aurora-ARM64/actions/runs/49539068595)和 [Decky 虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49539049236)均通过。掌机隔离环境也通过了 5 个宿主场景，包括拒绝重复调用。
 
-**正在开发**的[下一版](https://github.com/54pkp/Aurora-ARM64/commit/613750afa8c2a01c34e6358ac395881d637c24d0)已通过本地 ARM64 交叉检查，新增本次离线登录、取消启动准备、本机手柄布局选择及家庭共享副本确认。
+**实体屏测试**中，Aurora 已在 Sway 下以 120 Hz 全屏显示。KWin 读取面板模式失败，Sway 未在一秒内确认菜单呈现，本轮无法比较直出性能。账号连接和手柄初始化均超时，《VVVVVV》和《TUNIC》仅核对了安装位置和可执行文件，尚未验证标题画面。
 
 <!-- odin3-progress:begin -->
 
@@ -50,7 +50,7 @@
 
 | 模块 | 已实现或已观察到的行为 | 下一项验收 |
 | --- | --- | --- |
-| [构建与会话](docs/odin3-wayland.zh-CN.md) | [构建 `1f969bb`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49525133853) 附中英文快速入门，基础包和掌机测试整包均通过[归档检查](tools/odin3-bundle-check/README.zh-CN.md)。Sway 与 Decky 使用同一构建产物 | 冷启动、升级失败回退、注销与会话恢复 |
+| [构建与会话](docs/odin3-wayland.zh-CN.md) | [构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) 附中英文快速入门，基础包和掌机测试整包均通过[归档检查](tools/odin3-bundle-check/README.zh-CN.md)。Sway 与 Decky 使用同一构建产物 | 冷启动、升级失败回退、注销与会话恢复 |
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。新[离线选择器](apps/desktop/src/bigpicture/login.rs)保留原默认账号。离线拼音支持整词和翻页，默认不记历史。游戏沿用各自语言 | 验证离线账号重连和游戏命名框 |
@@ -62,7 +62,7 @@
 | [云存档](docs/odin3-cloud-chat.zh-CN.md) | 更换 SD 卡后，即使新卡同名存档与云端一致，也会复核原待传版本。查看待传列表不会启动上传 | 用两个库的隔离样本检查冲突处理和取消 |
 | [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 群聊按可见消息确认已读。购物车刷新失败时保留未确认变更。新的[家庭副本选择页](apps/desktop/src/bigpicture/manage/family_copy.rs)先对比 DLC，玩家确认后才向 Steam 提交 | 用测试数据复核重连、网页跳转和通知 |
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 使用插件原装 `dist/index.js` 界面。宿主提示跟随界面语言，隐藏后忽略返回键。合成插件已在掌机通过 30 次[授权和撤销测试](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭) | 真实 Loader 管理与事件回读、安装升级和失败回滚 |
-| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 9 个原装前端均能用合成回复显示内容。[本轮虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526663155)的键盘、图库和输入交接通过，Loader 在重复调用检查期间退出。NPU Power 保持只读 | 先验证重复调用拒绝与正常关页，再测试真实交互、Wine Cellar 和 Vela |
+| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 9 个原装前端使用模拟数据完成加载、出帧和退出，首帧耗时 384～449 毫秒。NPU Power 保持只读 | 验证真实插件操作与后端效果，复测 Wine Cellar 和 Vela |
 
 更新[验收清单](docs/odin3-game-mode.zh-CN.md)后运行 `python tools/odin3-progress.py`，可同步生成中英文进度表。加上 `--check` 只检查两份表格，不修改文件。
 
