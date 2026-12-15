@@ -403,16 +403,31 @@ mod tests {
         }
         assert!(q.decide(1, false, now).unwrap().1.is_none());
         assert!(q.decide(1, true, now).is_none());
-        assert!(q.decide(2, true, now + REVIEW).unwrap().1.is_none());
+        // A queued request keeps its own deadline even if the first was rejected.
+        let second = now + REVIEW + REVIEW_STEP;
+        assert!(q.decide(2, true, second).unwrap().1.is_none());
+        assert!(q.decide(2, true, second).is_none());
         for id in 3..=4 {
-            let (request, Some(Approval::Confirmed(seq))) = q.decide(id, true, now).unwrap() else {
+            let (request, Some(Approval::Confirmed(seq))) = q.decide(id, true, second).unwrap() else {
                 panic!()
             };
             assert_eq!(request.id, id);
             assert_eq!(request.args, vec![json!(1)]);
             assert_eq!(seq, id - 2);
-            assert!(q.decide(id, true, now).is_none());
+            assert!(q.decide(id, true, second).is_none());
         }
+    }
+
+    #[test]
+    fn a_single_call_expires_exactly_at_its_deadline() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        let review = q.ask(req(1), now).unwrap();
+        assert_eq!(review.until, now + REVIEW);
+        assert!(q.decide(1, true, review.until).unwrap().1.is_none());
+        assert!(q.decide(1, true, review.until).is_none());
+        let next = q.ask(req(2), review.until).unwrap();
+        assert!(q.decide(2, true, next.until - Duration::from_nanos(1)).unwrap().1.is_some());
     }
 
     #[test]
