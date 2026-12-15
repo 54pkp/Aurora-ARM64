@@ -58,7 +58,7 @@ pub(super) fn same_login(owner: u64, reconnected: u64) -> bool {
 fn account_event(event: &Event) -> bool {
     use Event::*;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if matches!(event, WorkshopSync { .. }
+    if matches!(event, HeldDownloads { .. } | WorkshopSync { .. }
         | WorkshopSubscribed { .. } | WorkshopUnsubscribed { .. }) {
         return true;
     }
@@ -347,6 +347,20 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn retired_held_snapshot_cannot_replace_a_reopened_accounts_queue() {
+        let (out, rx) = recorder();
+        let old = LoginEvents::new(&out).events.clone();
+        let current = LoginEvents::new(&out);
+        let mut stale = crate::download::held::Queue::default();
+        stale.unsaved = true;
+        old(Event::HeldDownloads { owner: 17, state: stale });
+        (current.events)(Event::HeldDownloads { owner: 17, state: Default::default() });
+        assert!(matches!(rx.try_recv(), Ok(Event::HeldDownloads { owner: 17, state }) if !state.unsaved));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn retired_download_events_do_not_repopulate_another_login() {
         let (out, rx) = recorder();
@@ -439,5 +453,20 @@ fn detached_family_workers_cannot_publish_after_reconnect() {
     worker(Event::Family { steam_id: 7, result: Ok(Default::default()) });
     (live.events)(Event::FamilyAction(Ok(model::FamilyActionDone::Created)));
     assert!(matches!(rx.try_recv(), Ok(Event::FamilyAction(Ok(model::FamilyActionDone::Created)))));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn profile_batch_retires_old_reads_and_receipts() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |e| { tx.send(e).unwrap(); });
+    let old = LoginEvents::new(&output);
+    let late = old.events.clone();
+    drop(old);
+    let live = LoginEvents::new(&output);
+    late(Event::ProfileEdit(Ok(Default::default())));
+    late(Event::ProfileSaved { what: model::ProfileSave::Item, result: Ok(()) });
+    (live.events)(Event::ProfileSaved { what: model::ProfileSave::Item, result: Err("fixture".into()) });
+    assert!(matches!(rx.try_recv(), Ok(Event::ProfileSaved { result: Err(_), .. })));
     assert!(rx.try_recv().is_err());
 }

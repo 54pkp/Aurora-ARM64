@@ -39,6 +39,10 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         bp.video_on = false;
         with_store(f.app, f.actions, |st, _| st.stop_trailer());
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(height) = super::slot::gate(bp, ui, f, top) {
+        return height;
+    }
     match bp.page() {
         Page::Tab(Tab::Home) => home(bp, ui, f, top),
         Page::Tab(Tab::Library) => library_tab(bp, ui, f, top),
@@ -102,6 +106,7 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
         Page::Tab(Tab::Library) if bp.shortcut_picker.is_some() => Some(t!("Import").into()),
         Page::Tab(Tab::Library) if bp.library_filter == Some(super::LibraryFilter::NonSteam) => Some(t!("Import from Steam").into()),
         Page::Tab(Tab::Library) => Some(t!("Sort").into()),
+        Page::Tab(Tab::Home) if bp.home_manage.is_some_and(|(_, key, _)| bp.focus.current == Some(key)) => Some(t!("Manage").into()),
         Page::Game(_) => Some(t!("Manage").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Install(_) => Some(t!("Recheck storage").into()),
@@ -334,7 +339,7 @@ fn recent_games(app: &SteamApp, hidden: &std::collections::BTreeSet<AppId>) -> V
             }
         }
     }
-    for g in &app.local.games {
+    for g in crate::offline_ui::personal_games(&app.state, &app.local) {
         if let Some(when) = g.last_played {
             by_id
                 .entry(g.app_id)
@@ -358,7 +363,33 @@ fn recent_games(app: &SteamApp, hidden: &std::collections::BTreeSet<AppId>) -> V
 
 // ---------- Home ----------
 
+// Y belongs to the game that actually displayed the hint. Reordering the
+// shelf or changing account between frames must not redirect it.
+fn home_manage(
+    bp: &mut BigPicture, state: &client::State, target: Option<(Id, AppId)>,
+    installed: Option<&InstalledRows>, pressed: bool, now: f64,
+) {
+    let previous = bp.home_manage.take();
+    let Some((key, id)) = target else { return };
+    if !client::STANDALONE_ARM || bp.in_game() || bp.launch_dialog || bp.page() != Page::Tab(Tab::Home)
+        || bp.focus.current != Some(key) || id == 0 || state.steam_id == 0
+        || state.phase != client::state::Phase::LoggedIn || state.account == "demo"
+    {
+        return;
+    }
+    // Recent history can contain store-only entries. Keep A on those cards.
+    let owned = state.apps.as_ref().and_then(|apps| apps.get(&id));
+    if !owned.map_or_else(|| installed.is_some_and(|rows| rows.contains_key(&id)), |game| !game.is_dlc()) {
+        return;
+    }
+    bp.home_manage = Some((state.steam_id, key, id));
+    if pressed && previous == bp.home_manage {
+        bp.open(Page::GameManage(id), now);
+    }
+}
+
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    let mut manage = None;
     let s = f.s;
     let mut y = top + 16.0 * s;
     let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
@@ -428,6 +459,13 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let (b, main) = button(bp, &c, f, main_id, pos2(inner.left(), inner.bottom() - 72.0 * s), 250.0 * s, Some(icon), &label, kind, progress);
             let (_, details) = button(bp, &c, f, Id::unique(("bp-home-details", id)), pos2(b.right() + 18.0 * s, b.top()), 0.0, Some(icons::INFO), t!("Game details"), Kind::Secondary, None);
             bp.preferred = Some(main_id);
+            if !main.activated && !details.activated {
+                if main.focused && main.response.is_some() {
+                    manage = Some((main_id, id));
+                } else if details.focused && details.response.is_some() {
+                    manage = Some((Id::unique(("bp-home-details", id)), id));
+                }
+            }
             if main.activated {
                 if target == GameButton::Resume {
                     bp.leave(ui.ctx());
@@ -436,6 +474,11 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 } else if action == MainAction::StorePage {
                     bp.open(Page::StoreApp(id), f.now);
                 } else {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if matches!(action, MainAction::Play | MainAction::Update) && super::slot::multiple(f.app, id) {
+                        bp.open(Page::Game(id), f.now);
+                        return y - top + 482.0 * s;
+                    }
                     with_library(f.app, f.actions, |lib, cx| lib.run_main_action(cx, id));
                 }
             }
@@ -468,6 +511,9 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let (id, name, when) = &shelf_games[i];
             let dim = installed.is_none_or(|rows| !rows.contains_key(id));
             capsule(bp, ui, f, r, &hit, i + 1, *id, name, &ui::ago(*when), dim);
+            if hit.focused && !hit.activated && hit.response.is_some() {
+                manage = Some((Id::unique(("bp-recent", *id)), *id));
+            }
             if hit.activated {
                 open_game(bp, f, *id);
             }
@@ -478,7 +524,75 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if f.app.shared_flags().lock().unwrap().show_whats_new {
         whats_new(bp, ui, f, &mut y, first, &recent);
     }
+    let target = manage.filter(|_| ui.is_enabled() && !f.app.demo && bp.menu.is_none() && bp.quick_access.is_none());
+    home_manage(bp, &f.app.state, target, installed, f.y, f.now);
     y - top + 40.0 * s
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod home_manage_tests {
+    use super::*;
+
+    fn state(owner: u64) -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state
+    }
+
+    #[test]
+    fn home_manage_returns_to_the_same_control_after_a_nested_page() {
+        let state = state(7);
+        let installed = InstalledRows::from([(42, 0)]);
+        for tag in ["bp-home-main", "bp-home-details", "bp-recent"] {
+            let key = Id::unique((tag, 42_u32));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(key);
+            home_manage(&mut bp, &state, Some((key, 42)), Some(&installed), false, 1.0);
+            assert!(y_hint(&bp).is_some());
+            home_manage(&mut bp, &state, Some((key, 42)), Some(&installed), true, 2.0);
+            assert_eq!(bp.page(), Page::GameManage(42));
+            assert!(bp.direct_home_manage(42));
+            assert!(y_hint(&bp).is_none());
+            let field = Id::unique(("bp-manage-language", 42_u32));
+            bp.focus.current = Some(field);
+            bp.open(Page::GameLanguage(42), 3.0);
+            bp.back(4.0);
+            assert_eq!(bp.focus.current, Some(field));
+            assert!(bp.direct_home_manage(42));
+            bp.back(5.0);
+            assert_eq!(bp.page(), Page::Tab(Tab::Home));
+            assert_eq!(bp.focus.current, Some(key));
+            assert!(!bp.direct_home_manage(42));
+        }
+    }
+
+    #[test]
+    fn home_manage_does_not_redirect_a_stale_or_hidden_hint() {
+        let mut bp = BigPicture::default();
+        let mut a = state(7);
+        let b = state(8);
+        let recent = Id::unique(("bp-recent", 42_u32));
+        let hero = Id::unique(("bp-home-main", 12_u32));
+        let rows = InstalledRows::from([(12, 0)]);
+        bp.focus.current = Some(recent);
+        home_manage(&mut bp, &a, Some((recent, 42)), Some(&rows), false, 1.0);
+        assert!(y_hint(&bp).is_none());
+        a.apply(&client::Event::Apps(vec![model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() }]));
+        home_manage(&mut bp, &a, Some((recent, 42)), Some(&rows), false, 1.1);
+        assert!(y_hint(&bp).is_some());
+        bp.focus.current = Some(hero);
+        home_manage(&mut bp, &a, Some((hero, 12)), Some(&rows), true, 1.2);
+        home_manage(&mut bp, &b, Some((hero, 12)), Some(&rows), true, 1.3);
+        home_manage(&mut bp, &b, None, Some(&rows), true, 1.4);
+        assert!(y_hint(&bp).is_none());
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+        bp.open(Page::Game(12), 2.0);
+        bp.open(Page::GameManage(12), 3.0);
+        assert!(!bp.direct_home_manage(12));
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Game(12));
+    }
 }
 
 /// What's new in the games you play (cards open the inline article reader).
@@ -735,7 +849,13 @@ fn library_fingerprint(
             runs_here(app).hash(&mut h);
         }
     }
+    f.app.state.steam_id.hash(&mut h);
+    crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts).hash(&mut h);
+    for row in &f.app.state.offline_playtime {
+        row.hash(&mut h);
+    }
     for g in &f.app.local.games {
+        g.app_id.hash(&mut h);
         g.name.hash(&mut h);
         g.size_on_disk.hash(&mut h);
         g.last_played.hash(&mut h);
@@ -785,14 +905,18 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
         _ => Default::default(),
     };
     let installed = folders.ready.get();
+    let owns_history = crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts);
     let mut all_games: Vec<super::LibraryEntry> = entries
         .iter()
         .filter_map(|e| {
             let account = history.get(&e.app_id);
             let valid = installed.and_then(|rows| rows.get(&e.app_id)).and_then(|&i| f.app.local.games.get(i));
             let local = valid.or(e.installed);
-            let minutes = local.and_then(|g| g.playtime_minutes).max(account.map(|g| g.playtime_minutes));
-            let last_played = local.and_then(|g| g.last_played).unwrap_or(0).max(account.and_then(|g| g.last_played).unwrap_or(0));
+            let played = crate::offline_ui::indexed_play_history(
+                &f.app.state, e.app_id, local.filter(|_| owns_history), account.copied(),
+            );
+            let minutes = played.minutes;
+            let last_played = played.last.unwrap_or(0);
             let size = valid.map_or(0, |g| g.size_on_disk);
             if !filters.matches(e.owned, played_status(minutes, last_played), size, hidden.contains(&e.app_id)) {
                 return None;
@@ -1463,7 +1587,7 @@ mod library_tests {
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     bp.bg_want = Some(id);
-    let installed = f.app.local.games.iter().find(|g| g.app_id == id).cloned();
+    let installed = bp.installation(f.app, id).cloned();
     let name = f.app.state.app_name(id).map(String::from).or_else(|| installed.as_ref().map(|g| g.name.clone())).unwrap_or_default();
 
     let (k, dy) = appear(ui, bp, 0);
@@ -1477,7 +1601,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
     let mut y = top + 350.0 * s;
-    let action = with_library(f.app, f.actions, |lib, cx| lib.main_action(cx, id)).unwrap_or(MainAction::StorePage);
+    let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
     let is_fav = with_library(f.app, f.actions, |lib, _| lib.is_favorite(id)).unwrap_or(false);
     if f.x {
         with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
@@ -1487,11 +1611,21 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         bp.open(Page::GameManage(id), f.now);
     }
     let target = game_button(bp.in_game(), f.app.state.playing, id, action);
-    let (label, icon, kind, progress) = main_button(action, target);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. });
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shared_job = false;
+    let (label, icon, kind, progress) = if shared_job {
+        (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
+    } else { main_button(action, target) };
     let main_id = Id::unique(("bp-game-main", id));
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
     if main.activated {
+        if shared_job {
+            bp.switch_tab(Tab::Downloads, f.now, true);
+            return y - top + 100.0 * s;
+        }
         if target == GameButton::Resume {
             bp.leave(ui.ctx());
         } else if target == GameButton::CurrentGameMenu {
@@ -1503,7 +1637,14 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.install = None;
             bp.open(Page::Install(id), f.now);
         } else {
-            with_library(f.app, f.actions, |lib, cx| lib.run_main_action(cx, id));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if matches!(action, MainAction::Play | MainAction::Update) && !bp.slot.valid_now(f.app, id) {
+                bp.slot.retire();
+                f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
+                ui.ctx().request_repaint();
+                return y - top + 100.0 * s;
+            }
+            with_library(f.app, f.actions, |lib, cx| lib.run_copy_action(cx, id, installed.clone()));
         }
     }
     let mut x = b.right() + 18.0 * s;
@@ -1517,8 +1658,18 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         *x = r.right() + 18.0 * s;
         hit.activated
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.slot.active(id) && place_btn(bp, ui, f, Id::unique(("bp-change-copy", id)), icons::DRIVES,
+        t!("Choose an installed copy"), Kind::Secondary, &mut x, &mut y)
+    {
+        bp.slot.retire();
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        ui.ctx().request_repaint();
+        return y - top + 100.0 * s;
+    }
     if let MainAction::Busy { verifying, .. } = action
-        && place_btn(bp, ui, f, Id::unique(("bp-game-cancel", id)), icons::X, t!("Cancel"), Kind::Secondary, &mut x, &mut y)
+        && !shared_job && place_btn(bp, ui, f, Id::unique(("bp-game-cancel", id)), icons::X, t!("Cancel"), Kind::Secondary, &mut x, &mut y)
     {
         f.app.client.send(if verifying { Command::CancelVerify { app_id: id } } else { Command::CancelDownload { app_id: id } });
     }
@@ -1583,6 +1734,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         y = note.bottom() + 18.0 * s;
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.slot.active(id) && let Some(game) = &installed {
+        y = paint::wrapped(ui.painter(), pos2(left, y), &game.install_dir.display().to_string(),
+            w::font(19.0 * s), f.t.text_dim, right - left, usize::MAX).bottom() + 12.0 * s;
+    }
     // Facts.
     let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, id, installed.as_ref());
     let mut facts: Vec<(String, String)> = Vec::new();
@@ -1712,7 +1868,7 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let left = f.view.left() + f.pad;
     let mut y = top + 24.0 * s;
     heading(ui, f, &mut y, t!("Compatibility"));
-    let Some(installed) = f.app.local.games.iter().find(|game| game.app_id == id) else {
+    let Some(installed) = bp.installation(f.app, id) else {
         empty(bp, ui, f, y, icons::WARNING, t!("Game is not installed"), "", None);
         return y - top + 320.0 * s;
     };
@@ -1789,7 +1945,7 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mut f32) {
     use client::odin_display::{self as display, Choice, Support};
-    let Some(game) = f.app.local.games.iter().find(|game| game.app_id == id) else { return };
+    let Some(game) = bp.installation(f.app, id) else { return };
     let Some(app) = f.app.state.apps.as_ref().and_then(|games| games.get(&id)) else { return };
     let supported = match bp.odin_display_cache {
         Some((key, support)) if key == id => support,
@@ -2828,8 +2984,18 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let width = f.view.width() - 2.0 * f.pad;
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
-    let mut completed: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !f.app.state.download_held(d.app_id) && matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
-    completed.sort_by_key(|d| d.app_id);
+    // Only eight rows are rendered. Keep references until the visible IDs
+    // are known so hidden paths, errors and transfer notes are never cloned.
+    let mut history: Vec<_> = f.app.state.downloads.values()
+        .filter(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
+            && !f.app.state.download_held(d.app_id))
+        .collect();
+    if history.len() > 8 {
+        history.select_nth_unstable_by_key(8, |d| d.app_id);
+        history.truncate(8);
+    }
+    history.sort_unstable_by_key(|d| d.app_id);
+    let completed: Vec<_> = history.into_iter().cloned().collect();
     let queue = f.app.state.download_queue.clone();
     let updates = with_library(f.app, f.actions, |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
 
@@ -3013,14 +3179,14 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         if updates.len() > 1 {
             let (_, all_hit) = button(bp, ui, f, Id::unique("bp-dl-update-all"), pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
             if all_hit.activated {
-                for (uid, _, _, lib_path) in &updates {
+                for (uid, _, _, lib_path, _) in &updates {
                     let lib_path = lib_path.clone();
                     with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
                 }
             }
             y += 88.0 * s;
         }
-        for (uid, name, size, lib_path) in &updates {
+        for (uid, name, size, lib_path, required) in &updates {
             let row = Rect::from_min_size(pos2(left, y), vec2(width, 108.0 * s));
             p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(75));
             let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 10.0 * s), vec2(188.0 * s, 88.0 * s));
@@ -3028,10 +3194,17 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
             }
             paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, name, w::font_semibold(23.0 * s), f.t.text, (width - 520.0 * s).max(160.0 * s));
-            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Update required · {size}", size = ui::bytes(*size)), w::font(18.0 * s), f.t.away);
+            let status = if *required {
+                t!("Update required · {size}", size = ui::bytes(*size))
+            } else if f.app.state.online() {
+                t!("An update is available.").to_string()
+            } else {
+                t!("Cached version differs").to_string()
+            };
+            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.away);
             let upd_label = t!("Update");
             let upd_w = paint::pill_width(ui, true, upd_label, s);
-            let (_, hit) = button(bp, ui, f, Id::unique(("bp-upd-go", *uid)), pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
+            let (_, hit) = button(bp, ui, f, Id::unique(("bp-upd-go", *uid, lib_path)), pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
             if hit.activated {
                 let lib_path = lib_path.clone();
                 with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
@@ -3043,15 +3216,16 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     // Completed / failed transfers this session.
     if !completed.is_empty() {
         y += 18.0 * s;
-        heading(ui, f, &mut y, t!("Completed"));
+        heading(ui, f, &mut y, t!("Download results"));
         for d in completed.iter().take(8) {
             let name = f.app.state.app_name(d.app_id).unwrap_or_default().to_string();
-            let status = if matches!(d.phase, model::DownloadPhase::Failed) {
+            let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
+            let status = if failed {
                 t!("Failed")
             } else {
                 t!("Completed")
             };
-            let icon = if matches!(d.phase, model::DownloadPhase::Failed) {
+            let icon = if failed {
                 icons::WARNING
             } else {
                 icons::CHECK

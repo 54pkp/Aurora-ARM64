@@ -13,9 +13,12 @@ pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod collections;
 pub(crate) mod game_language;
+mod identity;
 mod input;
 pub mod login;
 mod manage;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod slot;
 mod menu;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
@@ -284,6 +287,7 @@ pub struct BigPicture {
     memory: HashMap<String, Id>,
     /// Where focus goes first on the page being drawn (its main button).
     preferred: Option<Id>,
+    home_manage: Option<(SteamId, Id, AppId)>,
     scroll: HashMap<String, Scroller>,
     /// When the page changed, and from which side it slides in (-1, 0, 1).
     page_since: f64,
@@ -328,6 +332,8 @@ pub struct BigPicture {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) odin_display_cache: Option<(AppId, client::odin_display::Support)>,
     pub(crate) manage: manage::ManageState,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    slot: slot::Slot,
     pub(crate) profile: profile::ProfileState,
     /// A trailer was playing (stopped when its page closes).
     video_on: bool,
@@ -480,6 +486,7 @@ impl BigPicture {
         self.fullscreen_asked = f64::NEG_INFINITY;
         self.fullscreen_sent = false;
         self.entered_at = ctx.input(|i| i.time);
+        self.home_manage = None;
         self.tab = Tab::Home;
         self.stack.clear();
         self.menu = None;
@@ -544,6 +551,13 @@ impl BigPicture {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.event(event);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(event, client::Event::LoggedOut { .. } | client::Event::LoggedIn { .. }
+            | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. } | client::Event::LoginCancelled)
+        {
+            self.home_manage = None;
+            self.slot.retire();
+        }
         self.profile.on_event(event, client, my_id, actions);
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
             || matches!(event, client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)
@@ -572,7 +586,8 @@ impl BigPicture {
         self.profile = Default::default();
         self.query.clear();
         self.query_changed = 0.0;
-        self.manage.launch = None;
+        self.manage = Default::default();
+        self.library_filter = None;
         self.submitted.clear();
         self.search_osk_open = false;
         self.library_query.clear();
@@ -599,6 +614,7 @@ impl BigPicture {
         self.scroll.clear();
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
+        self.home_manage = None;
         // The stack may contain account-specific search, media or installation pages.
         // Leave video_on intact until the screen dispatcher stops the player.
         self.stack.clear();
@@ -691,6 +707,7 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         self.manage.launch = None;
+        self.manage.confirm_uninstall = false;
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
         if let Some(uri) = self.game_backdrop.take() {
@@ -873,7 +890,12 @@ impl BigPicture {
         }
     }
 
+    fn direct_home_manage(&self, id: AppId) -> bool {
+        client::STANDALONE_ARM && self.tab == Tab::Home && self.stack.as_slice() == [Page::GameManage(id)]
+    }
+
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.home_manage = None;
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -886,6 +908,7 @@ impl BigPicture {
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
         self.manage.launch = None;
+        self.manage.confirm_uninstall = false;
         self.select_page();
         shortcuts::close_picker(self);
         self.chat_keys = false;
@@ -898,8 +921,24 @@ impl BigPicture {
         self.slide = slide;
     }
 
+    /// A stale manual choice must never fall back to the first game row.
+    fn installation<'a>(&self, app: &'a SteamApp, id: AppId) -> Option<&'a model::InstalledGame> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.slot.active(id) {
+            return self.slot.selected(app, id);
+        }
+        app.local.games.iter().find(|g| g.app_id == id)
+    }
+
     /// Open a page on top of the current one.
     pub(crate) fn open(&mut self, page: Page, now: f64) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(page, Page::Game(_))
+            || (matches!(page, Page::GameManage(_)) && self.page() == Page::Tab(Tab::Home))
+        {
+            // Home Y starts a new visit. Details -> Manage keeps this visit's copy.
+            self.slot = Default::default();
+        }
         self.remember();
         if matches!(page, Page::Install(_)) {
             self.install_plan_cache = None;
@@ -2702,6 +2741,21 @@ mod layout_tests {
             bp.bind_chat_account(1);
             assert!(bp.profile.edit.draft.is_none());
         }
+    }
+
+    #[test]
+    fn manage_confirmation_expires_on_navigation_or_account_change() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(1);
+        bp.open(Page::GameManage(7), 1.0);
+        bp.manage.confirm_uninstall = true;
+        bp.open(Page::GameLanguage(7), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::GameManage(7));
+        assert!(!bp.manage.confirm_uninstall);
+        bp.manage.confirm_uninstall = true;
+        bp.bind_chat_account(2);
+        assert!(!bp.manage.confirm_uninstall && bp.stack.is_empty());
     }
 
     #[test]

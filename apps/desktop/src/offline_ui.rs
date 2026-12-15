@@ -346,6 +346,16 @@ pub(crate) struct PlayHistory {
     pub never: bool,
 }
 
+// Match the localconfig selected by LocalState::load. Installed files remain device-wide.
+pub(crate) fn owns_local_history(state: &client::State, accounts: &[model::LocalAccount]) -> bool {
+    let owner = accounts.iter().find(|a| a.most_recent).or(accounts.first());
+    state.steam_id != 0 && owner.is_some_and(|a| a.steam_id == state.steam_id)
+}
+
+pub(crate) fn personal_games<'a>(state: &client::State, local: &'a local::LocalState) -> &'a [model::InstalledGame] {
+    if owns_local_history(state, &local.accounts) { &local.games } else { &[] }
+}
+
 /// Personal details only. LocalState::load reads one localconfig for the entire machine.
 pub(crate) fn play_history(
     state: &client::State,
@@ -356,10 +366,22 @@ pub(crate) fn play_history(
     if state.steam_id == 0 {
         return PlayHistory::default();
     }
-    let owner = accounts.iter().find(|a| a.most_recent).or(accounts.first());
-    let local = installed.filter(|g| g.app_id == id && owner.is_some_and(|a| a.steam_id == state.steam_id));
+    let local = installed.filter(|g| g.app_id == id && owns_local_history(state, accounts));
     let remote = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok())
         .and_then(|games| games.iter().find(|g| g.app_id == id));
+    indexed_play_history(state, id, local, remote)
+}
+
+// Lists resolve the owner once and index the current account's games before filtering.
+pub(crate) fn indexed_play_history(
+    state: &client::State,
+    id: model::AppId,
+    local: Option<&model::InstalledGame>,
+    remote: Option<&model::PlayerGame>,
+) -> PlayHistory {
+    if state.steam_id == 0 {
+        return PlayHistory::default();
+    }
     let base = remote.map(|g| g.playtime_minutes).or_else(|| local.and_then(|g| g.playtime_minutes));
     let last = remote.and_then(|g| g.last_played).or_else(|| local.and_then(|g| g.last_played)).filter(|t| *t != 0);
     // The reported part can already be in the account total. Never add it again.
@@ -414,6 +436,13 @@ mod play_history_tests {
         };
         let owner = [account(1, false)];
         let other = [account(1, false), account(2, true)];
+        let mut scan = local::LocalState::default();
+        scan.accounts = other.to_vec();
+        scan.games.push(game.clone());
+        assert!(super::personal_games(&s, &scan).is_empty());
+        assert_eq!(scan.games.len(), 1);
+        scan.accounts = owner.to_vec();
+        assert_eq!(super::personal_games(&s, &scan)[0].app_id, 7);
         assert_eq!(play_history(&s, &other, 7, Some(&game)), Default::default());
         assert_eq!(play_history(&s, &owner, 7, Some(&game)).minutes, Some(900));
         s.apply(&Event::PlayerGames { steam_id: 1, result: Ok(vec![model::PlayerGame {

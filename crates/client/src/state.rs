@@ -38,6 +38,8 @@ pub struct State {
     /// Market prices by (app, market hash name).
     pub market_prices: crate::read_cache::ReadCache<(AppId, String), Result<model::MarketPrice, String>, 128>,
     pub my_listings: Option<Result<model::MyListings, String>>,
+    /// One explicit save batch across the two editors sharing this session.
+    pub profile_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub profile_edit: Option<Result<model::ProfileEdit, String>>,
     /// Location lists by (country, state).
     pub locations: HashMap<(Option<String>, Option<String>), Vec<(String, String)>>,
@@ -215,6 +217,15 @@ impl State {
         { self.held.has(id) }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { let _ = id; false }
+    }
+
+    // Download history is keyed by app, not by request. Retire the previous
+    // result as soon as the next request is accepted, even before its first tick.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn retire_download_result(&mut self, id: AppId) {
+        if self.downloads.get(&id).is_some_and(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
+            self.downloads.remove(&id);
+        }
     }
 
     pub fn apply(&mut self, e: &Event) {
@@ -946,10 +957,19 @@ impl State {
             Event::Download(d) => {
                 self.downloads.insert(d.app_id, d.clone());
             }
-            Event::DownloadQueue(q) => self.download_queue = q.clone(),
+            Event::DownloadQueue(q) => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                for &id in q {
+                    self.retire_download_result(id);
+                }
+                self.download_queue = q.clone();
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::HeldDownloads { owner, state } => {
                 if *owner == self.steam_id {
+                    if let Some((id, _)) = state.worker().filter(|job| Some(*job) != self.held.worker()) {
+                        self.retire_download_result(id);
+                    }
                     for row in &state.rows {
                         let id = row.request.app_id;
                         if self.downloads.get(&id).is_some_and(|d| !d.verifying()) {

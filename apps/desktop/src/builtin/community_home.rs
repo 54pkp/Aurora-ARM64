@@ -166,10 +166,22 @@ pub struct CommunityHome {
     egui: Option<egui::Context>,
     /// Active in-app Steam Broadcast player modal.
     broadcast: Option<BroadcastModal>,
+    broadcast_drawn: bool,
+}
+
+struct BroadcastLoad {
+    reply: std::sync::mpsc::Receiver<Result<BroadcastStream, String>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for BroadcastLoad {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 enum BroadcastState {
-    Loading(std::sync::Arc<std::sync::Mutex<Option<Result<BroadcastStream, String>>>>),
+    Loading(BroadcastLoad),
     Playing { stream: BroadcastStream, player: video::live::LivePlayer },
     Failed(String),
 }
@@ -271,16 +283,27 @@ impl CommunityHome {
             return;
         };
         let egui = self.egui.clone();
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot_bg = slot.clone();
-        rt.spawn(async move {
+        let (send, reply) = std::sync::mpsc::channel();
+        let task = rt.spawn(async move {
             let res = fetch_broadcast_stream(steam_id).await;
-            *slot_bg.lock().unwrap() = Some(res);
-            if let Some(c) = egui {
+            if send.send(res).is_ok() && let Some(c) = egui {
                 c.request_repaint();
             }
         });
-        self.broadcast = Some(BroadcastModal { steam_id, page_url, state: BroadcastState::Loading(slot) });
+        self.broadcast = Some(BroadcastModal { steam_id, page_url, state: BroadcastState::Loading(BroadcastLoad { reply, task }) });
+    }
+
+    pub(crate) fn close_broadcast(&mut self) {
+        self.broadcast_drawn = false;
+        self.broadcast = None;
+    }
+
+    fn finish_broadcast_frame(&mut self) {
+        // Registry ticks follow page rendering, including frames owned by
+        // Big Picture. Do not keep playing behind a different page.
+        if !std::mem::take(&mut self.broadcast_drawn) {
+            self.close_broadcast();
+        }
     }
 
     fn send(&mut self, ctx: &mut Ctx, key: String, cmd: impl FnOnce() -> Command) {
@@ -341,6 +364,14 @@ pub(super) fn viewer_changed(owner: &mut Option<model::SteamId>, event: &Event) 
 }
 
 impl Extension for CommunityHome {
+    fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn tick(&mut self, _ctx: &mut Ctx) {
+        self.finish_broadcast_frame();
+    }
+
     fn manifest(&self) -> Manifest {
         Manifest {
             id: "community_home",
@@ -442,8 +473,13 @@ impl Extension for CommunityHome {
 impl CommunityHome {
     fn broadcast_modal(&mut self, ui: &mut Ui, t: &Theme) {
         let Some(modal) = self.broadcast.as_mut() else { return };
-        if let BroadcastState::Loading(slot) = &modal.state {
-            let ready = slot.lock().unwrap().take();
+        self.broadcast_drawn = true;
+        if let BroadcastState::Loading(load) = &modal.state {
+            let ready = match load.reply.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(t!("Couldn't play broadcast").to_string())),
+            };
             if let Some(res) = ready {
                 match res {
                     Ok(stream) => {
@@ -636,7 +672,7 @@ impl CommunityHome {
             close = true;
         }
         if close {
-            self.broadcast = None;
+            self.close_broadcast();
         }
     }
 }
@@ -1352,6 +1388,32 @@ fn error(ui: &mut Ui, t: &Theme, msg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_load_ends_on_first_undrawn_frame() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let (send, reply) = std::sync::mpsc::channel();
+        let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+        let task = rt.spawn(async move {
+            let _keep = (send, guard);
+            std::future::pending::<()>().await;
+        });
+        let mut home = CommunityHome::default();
+        home.broadcast = Some(BroadcastModal {
+            steam_id: 17, page_url: String::new(),
+            state: BroadcastState::Loading(BroadcastLoad { reply, task }),
+        });
+        home.broadcast_drawn = true;
+        home.finish_broadcast_frame();
+        assert!(home.broadcast.is_some());
+        home.finish_broadcast_frame();
+        assert!(home.broadcast.is_none());
+        home.close_broadcast();
+        rt.block_on(async {
+            let released = tokio::time::timeout(std::time::Duration::from_secs(1), dropped).await.unwrap();
+            assert!(released.is_err());
+        });
+    }
 
     fn signed_in() -> State {
         let mut state = State::default();

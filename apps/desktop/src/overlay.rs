@@ -2375,14 +2375,21 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 
 fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
     let Some((id, _)) = app.overlay.game else { return };
-    if app.overlay.win(Win::Screenshots).open && app.overlay.screenshots_dirty {
-        let account = (app.state.steam_id & 0xFFFF_FFFF) as u32;
+    if !app.overlay.win(Win::Screenshots).open { return; }
+    let account = model::account_id(app.state.steam_id);
+    let selected = !app.demo && app.state.phase == client::state::Phase::LoggedIn
+        && account != 0 && id != 0 && app.local.steam_root.is_absolute();
+    let folder = selected.then(|| client::ingame::screenshots_dir(&app.local.steam_root, account, id));
+    if app.overlay.screenshots.first().is_some_and(|s| s.path.parent() != folder.as_deref()) {
+        app.overlay.screenshots.clear();
+        app.overlay.screenshots_dirty = true;
+    }
+    if selected && app.overlay.screenshots_dirty {
         app.overlay.screenshots = client::ingame::list_screenshots(&app.local.steam_root, account, id);
         app.overlay.screenshots_dirty = false;
     }
     let screen = ctx.content_rect();
     let pos = pos2(160.0, STRIP + 60.0);
-    let mut delete_path: Option<std::path::PathBuf> = None;
     ov_window(app, ctx, t, Win::Screenshots, &t!("Screenshots"), pos, vec2(520.0, (screen.height() - STRIP - 140.0).clamp(320.0, 620.0)), |app, ui| {
         ui.horizontal_wrapped(|ui| {
             if capture == Some(id) {
@@ -2393,11 +2400,11 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
             } else {
                 ui.label(w::text(t!("Capture requires an in-game connection."), 13.0, t.text_dim));
             }
-            if w::button(ui, t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                let account = (app.state.steam_id & 0xFFFF_FFFF) as u32;
-                let dir = client::ingame::screenshots_dir(&app.local.steam_root, account, id);
-                let _ = std::fs::create_dir_all(&dir);
-                local::open_folder(&dir);
+            if let Some(dir) = &folder
+                && w::button(ui, t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Secondary, w::Size::Sm).clicked()
+                && client::ingame::current_screenshot_folder(&app.local.steam_root, account, id).as_ref() == Some(dir)
+            {
+                local::open_folder(dir);
             }
             if w::button(ui, t, Some(icons::RESTORE), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 app.overlay.screenshots_dirty = true;
@@ -2423,10 +2430,11 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
                                 ui.label(w::text(shot.path.display().to_string(), 11.0, t.text_faint));
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::icon_button(ui, t, icons::TRASH, t!("Delete"), false, 0).clicked() {
-                                    delete_path = Some(shot.path.clone());
-                                }
-                                if w::icon_button(ui, t, icons::EXTERNAL, t!("Open"), false, 0).clicked() {
+                                if w::icon_button(ui, t, icons::EXTERNAL, t!("Open"), false, 0).clicked()
+                                    && let Some(dir) = client::ingame::current_screenshot_folder(&app.local.steam_root, account, id)
+                                    && shot.path.parent() == Some(dir.as_path())
+                                    && std::fs::symlink_metadata(&shot.path).is_ok_and(|m| m.is_file())
+                                {
                                     let _ = open::that(&shot.path);
                                 }
                             });
@@ -2436,11 +2444,6 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
             }
         });
     });
-    if let Some(path) = delete_path {
-        if client::ingame::delete_screenshot(&path).is_ok() {
-            app.overlay.screenshots_dirty = true;
-        }
-    }
 }
 
 fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut Vec<Action>) {

@@ -66,9 +66,16 @@ pub(super) fn show(
             .as_ref()
             .and_then(|a| a.get(&id))
             .is_none_or(|a| a.is_dlc());
+    let path = bp.installation(f.app, id);
+    let rows = if bp.slot.active(id) {
+        let Some(g) = path else { return false };
+        std::slice::from_ref(g)
+    } else {
+        &f.app.local.games[..]
+    };
     let Some(action) = choose(
         id,
-        &f.app.local.games,
+        rows,
         failed.map(|d| d.install_dir.as_deref()),
         reviewed,
         blocked,
@@ -77,7 +84,6 @@ pub(super) fn show(
     };
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let path = f.app.local.games.iter().find(|g| g.app_id == id);
     let label = match action {
         Choice::InstallOptions => t!("Choose installation options again"),
         Choice::CheckLocation => {

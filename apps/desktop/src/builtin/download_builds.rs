@@ -1,0 +1,220 @@
+//! Big Picture Downloads only. A missing card may block one reader, never
+//! rendering or a second reader. No periodic worker and no filesystem writes.
+use model::{AppId, InstallState, InstalledGame, SteamId};
+use std::path::PathBuf;
+use std::sync::{Arc, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+const FRESH: Duration = Duration::from_secs(10);
+type Builds = Vec<(u64, String)>;
+
+#[derive(Default)]
+pub(super) struct Probe {
+    owner: Option<SteamId>,
+    input: Arc<Vec<InstalledGame>>,
+    ready: Option<(Instant, Builds)>,
+    flight: Option<mpsc::Receiver<(Instant, Builds)>>,
+    retry: Option<Instant>,
+}
+
+struct Request {
+    input: Weak<Vec<InstalledGame>>,
+    send: mpsc::Sender<(Instant, Builds)>,
+}
+
+impl Request {
+    fn run(self, read: impl Fn(&InstalledGame) -> (u64, String)) {
+        let Some(games) = self.input.upgrade() else { return };
+        let mut values = Vec::with_capacity(games.len());
+        for game in games.iter() {
+            if Arc::strong_count(&games) == 1 {
+                return;
+            }
+            values.push(read(game));
+        }
+        let _ = self.send.send((Instant::now(), values));
+    }
+}
+
+impl Probe {
+    pub(super) fn invalidate(&mut self) {
+        // Keep the receiver until the old reader exits. Its response cannot
+        // publish into a replacement snapshot, even if paths match again.
+        self.owner = None;
+        self.input = Arc::default();
+        self.ready = None;
+        self.retry = None;
+    }
+
+    fn poll(&mut self, owner: SteamId, rows: &[&InstalledGame], now: Instant, submit: impl FnOnce(Request)) {
+        if self.owner.is_some()
+            && (self.owner != Some(owner)
+                || self.input.len() != rows.len()
+                || self.input.iter().zip(rows).any(|(a, b)| {
+                    a.app_id != b.app_id
+                        || a.library != b.library
+                        || a.install_dir != b.install_dir
+                        || a.state != b.state
+                        || a.last_updated != b.last_updated
+                        || a.size_on_disk != b.size_on_disk
+                }))
+        {
+            self.invalidate();
+        }
+        if let Some(rx) = &self.flight {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(result) if self.owner.is_some() => self.ready = Some(result),
+                Err(_) if self.owner.is_some() => self.retry = Some(now + FRESH),
+                _ => {}
+            }
+            self.flight = None;
+        }
+        if rows.is_empty()
+            || self.retry.is_some_and(|t| now < t)
+            || self.ready.as_ref().is_some_and(|(t, _)| now.saturating_duration_since(*t) < FRESH)
+        {
+            return;
+        }
+        if self.owner.is_none() {
+            self.owner = Some(owner);
+            self.input = Arc::new(rows.iter().map(|g| (*g).clone()).collect());
+        }
+        let (send, recv) = mpsc::channel();
+        self.flight = Some(recv);
+        submit(Request {
+            input: Arc::downgrade(&self.input),
+            send,
+        });
+    }
+
+    fn get(&self, index: usize, now: Instant) -> Option<&(u64, String)> {
+        // Allow a short overlap for an ordinary refresh, but never leave an
+        // old update actionable indefinitely when a card stops responding.
+        let (at, rows) = self.ready.as_ref()?;
+        if now.saturating_duration_since(*at) >= FRESH + Duration::from_secs(2) {
+            return None;
+        }
+        rows.get(index)
+    }
+}
+
+impl super::Library {
+    pub(crate) fn games_needing_update(&mut self, ctx: &extensions::Ctx) -> Vec<(AppId, String, u64, PathBuf, bool)> {
+        let state = ctx.state;
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut rows = Vec::new();
+        let push = |g: &InstalledGame| {
+            let name = state.app_name(g.app_id).unwrap_or(&g.name).to_owned();
+            (g.app_id, name, g.size_on_disk, g.library.clone(), g.state == InstallState::UpdateRequired)
+        };
+        for g in &ctx.local.games {
+            let id = g.app_id;
+            if state.download_queue.contains(&id)
+                || state.download_held(id)
+                || state.held.worker().is_some_and(|(app, _)| app == id)
+                || state
+                    .downloads
+                    .get(&id)
+                    .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+                || (ctx.local.incomplete_scans.contains(&g.library) && !ctx.local.libraries.contains(&g.library))
+            {
+                continue;
+            }
+            if g.state == InstallState::UpdateRequired {
+                out.push(push(g));
+            } else if g.state == InstallState::Installed && state.steam_id != 0 && state.account != "demo"
+                && state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|app| !app.is_dlc())
+            {
+                rows.push(g);
+            }
+        }
+        let egui = self.egui.as_ref();
+        self.download_builds.poll(state.steam_id, &rows, now, |request| {
+            let repaint = egui.cloned();
+            let _ = std::thread::Builder::new().name("download-builds".into()).spawn(move || {
+                request.run(local::manage::installed_build);
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        });
+        for (index, game) in rows.iter().enumerate() {
+            let Some((build, branch)) = self.download_builds.get(index, now) else {
+                continue;
+            };
+            let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id)) else {
+                continue;
+            };
+            // Compare borrowed metadata every frame so a catalog refresh is
+            // visible immediately without allocating one Release per title.
+            if *build != 0 && super::visible_release(&app.branches, branch).is_some_and(|b| b.build_id != *build) {
+                out.push(push(game));
+            }
+        }
+        out.sort_by(|a, b| model::cmp_ignore_case(&a.1, &b.1));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: AppId) -> InstalledGame {
+        InstalledGame {
+            app_id: id,
+            name: String::new(),
+            library: "sample".into(),
+            install_dir: "sample/game".into(),
+            size_on_disk: 1,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn stalled_reader_does_not_queue_more_work_or_publish_to_a_replacement() {
+        let mut p = Probe::default();
+        let g = game(1);
+        let now = Instant::now();
+        let mut held = None;
+        p.poll(7, &[&g], now, |job| held = Some(job));
+        for _ in 0..1000 {
+            p.poll(7, &[&g], now, |_| panic!("duplicate job"));
+        }
+        p.poll(8, &[&g], now, |_| panic!("concurrent job"));
+        held.unwrap().run(|_| panic!("obsolete work"));
+        p.poll(8, &[&g], now, |job| job.run(|_| (12, "beta".into())));
+        assert!(p.get(0, now).is_none());
+        p.poll(8, &[&g], now, |_| panic!("unexpected retry"));
+        assert_eq!(p.get(0, now).unwrap().0, 12);
+        let mut moved = g.clone();
+        moved.library = "other".into();
+        p.poll(8, &[&moved], now, drop);
+        assert!(p.get(0, now).is_none());
+    }
+
+    #[test]
+    fn slow_refresh_expires_and_disconnected_reader_backs_off() {
+        let mut p = Probe::default();
+        let g = game(1);
+        p.poll(7, &[&g], Instant::now(), |job| job.run(|_| (1, "public".into())));
+        let at = Instant::now();
+        p.poll(7, &[&g], at, |_| panic!("still fresh"));
+        let mut slow = None;
+        p.poll(7, &[&g], at + FRESH, |job| slow = Some(job));
+        assert!(p.get(0, at + FRESH).is_some());
+        assert!(p.get(0, at + FRESH + Duration::from_secs(2)).is_none());
+        drop(slow);
+        p.poll(7, &[&g], at + FRESH, |_| panic!("immediate retry"));
+        p.poll(7, &[&g], at + FRESH + Duration::from_secs(1), |_| panic!("busy retry"));
+        let mut retried = false;
+        p.poll(7, &[&g], at + FRESH * 2, |_| retried = true);
+        assert!(retried);
+    }
+}

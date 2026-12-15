@@ -93,6 +93,25 @@ mod tests {
     }
 
     #[test]
+    fn queued_change_supersedes_result_even_if_removed_before_first_tick() {
+        for phase in [DownloadPhase::Done, DownloadPhase::Failed] {
+            let mut state = State::default();
+            state.apply(&Event::Download(sample(phase)));
+            state.apply(&Event::DownloadQueue(vec![8]));
+            assert_eq!(state.downloads[&7].phase, phase);
+            state.apply(&Event::DownloadQueue(vec![7]));
+            state.apply(&Event::DownloadQueue(vec![]));
+            assert!(!state.downloads.contains_key(&7));
+        }
+        for phase in [DownloadPhase::Verifying, DownloadPhase::Finishing, DownloadPhase::Downloading] {
+            let mut state = State::default();
+            state.apply(&Event::Download(sample(phase)));
+            state.apply(&Event::DownloadQueue(vec![7]));
+            assert_eq!(state.downloads[&7].phase, phase);
+        }
+    }
+
+    #[test]
     fn cancelled_transfer_never_invents_missing_bytes() {
         let mut state = State::default();
         let mut tick = sample(DownloadPhase::Downloading);

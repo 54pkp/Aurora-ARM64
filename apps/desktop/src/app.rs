@@ -1112,7 +1112,20 @@ impl SteamApp {
         self.go(page, arg);
     }
 
+    fn close_community_broadcast(&mut self) {
+        use crate::builtin::community_home::{CommunityHome, PAGE};
+        let mut actions = Vec::new();
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions: &mut actions,
+        };
+        self.registry.with_ext::<CommunityHome, _>(PAGE, env, |home, _| home.close_broadcast());
+    }
+
     fn go(&mut self, page: String, arg: Option<String>) {
+        if self.prefs.page == crate::builtin::community_home::PAGE && page != self.prefs.page {
+            self.close_community_broadcast();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.prefs.page == "downloads" { self.state.held.leave(); }
         self.overlay.desktop_navigation_changed();
@@ -1529,6 +1542,7 @@ impl SteamApp {
         ctx.forget_all_images();
         self.pending_memory_trim = 1;
         if self.tray.available() {
+            self.close_community_broadcast();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
         } else {
@@ -1806,6 +1820,9 @@ impl SteamApp {
         let Some(monitor) = &mut self.resume else { return false };
         let Some(action) = monitor.take_action() else { return monitor.preparing() };
         self.bigpicture.invalidate_input(ctx, action.preparing());
+        if matches!(action, crate::odin_resume::Action::PrepareForSleep | crate::odin_resume::Action::Resume) {
+            self.close_community_broadcast();
+        }
         self.state.held.leave();
         self.bigpicture.system.invalidate_status();
         self.cancel_steam_handoffs();
@@ -2419,6 +2436,7 @@ impl eframe::App for SteamApp {
     /// left an invisible process behind, and the next launch handed itself to
     /// that stuck copy. Give the tasks a moment and stop waiting for them.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.close_community_broadcast();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         drop(self.resume.take());
         if let Some(mut watcher) = self.native_appearance.take() {

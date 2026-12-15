@@ -39,6 +39,8 @@ const TABS: [(PropTab, &str); 9] = [
 
 #[derive(Default)]
 pub struct Props {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) dlc_snapshot: Option<(std::path::PathBuf, Option<u64>, std::time::Instant, Arc<std::collections::BTreeSet<AppId>>)>,
     pub(super) browser: super::cloud_browser::Browser,
     pub app: AppId,
     pub tab: PropTab,
@@ -423,10 +425,28 @@ impl Library {
         }
     }
 
+    // Property windows belong to a single app. Never use this display cache to plan a download.
+    fn displayed_dlc(&mut self, g: &InstalledGame) -> Arc<std::collections::BTreeSet<AppId>> {
+        let read = || Arc::new(local::manage::installed_depots(g).into_iter().filter_map(|d| d.dlc_app).collect());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(p) = self.props.as_mut().filter(|p| p.app == g.app_id) {
+            if let Some((root, stamp, at, ids)) = &p.dlc_snapshot
+                && root == &g.library && *stamp == g.last_updated && at.elapsed().as_secs() < 10
+            {
+                return Arc::clone(ids);
+            }
+            let ids = read();
+            p.dlc_snapshot = Some((g.library.clone(), g.last_updated, std::time::Instant::now(), Arc::clone(&ids)));
+            return ids;
+        }
+        read()
+    }
+
     /// DLC, like Steam's tab: choose which to install, with size.
     fn tab_dlc(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let mut dlc: Vec<OwnedApp> = ctx.state.apps.as_ref().map(|a| a.values().filter(|d| d.is_dlc() && d.parent == Some(app)).cloned().collect()).unwrap_or_default();
-        dlc.sort_by_key(|d| d.name.to_lowercase());
+        let state = ctx.state;
+        let mut dlc: Vec<&OwnedApp> = state.apps.as_ref().map(|a| a.values().filter(|d| d.is_dlc() && d.parent == Some(app)).collect()).unwrap_or_default();
+        dlc.sort_by_cached_key(|d| (d.name.to_lowercase(), d.app_id));
         ui.horizontal(|ui| {
             if w::button(ui, t, Some(icons::STORE), t!("More in store"), w::Kind::Secondary, w::Size::Md).clicked() {
                 ctx.navigate("store", Some(format!("app:{app}")));
@@ -441,13 +461,16 @@ impl Library {
         }
         let q = self.props.as_ref().map(|p| p.dlc_search.trim().to_lowercase()).unwrap_or_default();
         // Size of each DLC's own content, from the game's depots.
-        let size_of = |d: AppId| -> u64 { owned.map(|o| o.depots.iter().filter(|x| x.dlc_app == Some(d)).filter_map(|x| x.manifest("public").map(|m| m.1)).sum()).unwrap_or(0) };
+        let installed_branch = installed.map(|g| self.cached_build(g).1.to_owned()).unwrap_or_default();
+        let branch = super::display_branch(self.games.get(&app).map_or("", |s| s.branch.as_str()), &installed_branch).to_owned();
+        let size_of = |d: AppId| -> u64 { owned.map(|o| o.depots.iter().filter(|x| x.dlc_app == Some(d))
+            .filter_map(|x| x.manifest(&branch).filter(|m| m.0 != 0).map(|m| m.1)).sum()).unwrap_or(0) };
         let mut changed = false;
         // What's on disk now: a DLC with content counts as installed when its
         // depots are (an update keeps those; ticking adds, unticking removes).
-        let on_disk: Vec<local::manage::InstalledDepot> = installed.map(local::manage::installed_depots).unwrap_or_default();
+        let on_disk = installed.map(|g| self.displayed_dlc(g));
         let has_content = |d: AppId| owned.is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(d)));
-        let is_installed = |d: AppId| on_disk.iter().any(|x| x.dlc_app == Some(d));
+        let is_installed = |d: AppId| on_disk.as_ref().is_some_and(|ids| ids.contains(&d));
         egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -549,10 +572,16 @@ impl Library {
     }
 
     fn tab_updates(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let branch = self.games.get(&app).map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "public".into());
         if let Some(g) = installed {
-            let (build, _) = local::manage::installed_build(g);
-            let latest = owned.and_then(|o| o.branches.iter().find(|b| b.name == branch)).map(|b| (b.build_id, b.updated));
+            let (build, installed_branch) = self.cached_build(g);
+            let installed_branch = installed_branch.to_owned();
+            let branch = super::display_branch(self.games.get(&app).map_or("", |s| s.branch.as_str()), &installed_branch);
+            let latest = owned.and_then(|o| super::visible_release(&o.branches, branch)).map(|b| (b.build_id, b.updated));
+            let switching = branch != installed_branch;
+            let idle = !ctx.state.download_held(app) && !ctx.state.download_queue.contains(&app)
+                && ctx.state.downloads.get(&app).is_none_or(|d| d.phase == model::DownloadPhase::Done && d.error.is_none());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let idle = idle && !super::pending_change(ctx.state, app);
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::Grid::new("upd-grid").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
@@ -560,7 +589,7 @@ impl Library {
                     ui.label(w::text(if build == 0 { "—".into() } else { build.to_string() }, 13.5, t.text));
                     ui.end_row();
                     if let Some((b, when)) = latest {
-                        ui.label(w::caption_text(&t, t!("LATEST BUILD")));
+                        ui.label(w::caption_text(&t, if client::STANDALONE_ARM && !ctx.state.online() { t!("CACHED BUILD") } else { t!("LATEST BUILD") }));
                         ui.label(w::text(format!("{b}  ·  {}", super::news::date(when)), 13.5, t.text));
                         ui.end_row();
                     }
@@ -570,16 +599,24 @@ impl Library {
                 });
                 ui.add_space(8.0);
                 match latest {
-                    Some((b, _)) if b != 0 && build != 0 && b != build => {
+                    _ if client::STANDALONE_ARM && g.state == model::InstallState::UpdateRequired && !ctx.state.online() => {
+                        ui.label(w::text(t!("Update required"), 14.0, t.away));
+                    }
+                    _ if client::STANDALONE_ARM && !ctx.state.online() => {
+                        if build != 0 && !switching && latest.is_some_and(|(b, _)| b != build) {
+                            ui.label(w::text(t!("Cached version differs"), 14.0, t.away));
+                        }
+                    }
+                    Some((b, _)) if build != 0 && (switching || b != build) => {
                         ui.label(w::text(format!("{}  {}", icons::DOWNLOAD, t!("An update is available.")), 14.0, t.away));
                         if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update now"), w::Kind::Primary, w::Size::Sm).clicked() {
                             self.queue_install(ctx, app, Some(g.library.clone()));
                         }
                     }
-                    Some(_) => {
+                    Some(_) if build != 0 && idle && g.state == model::InstallState::Installed => {
                         ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Up to date")), 14.0, t.play));
                     }
-                    None => {}
+                    _ => {}
                 }
             });
             ui.add_space(12.0);
@@ -763,7 +800,10 @@ impl Library {
 
     fn tab_betas(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
         let branches = owned.map(|o| o.branches.clone()).unwrap_or_default();
-        let installed_branch = installed.map(|g| local::manage::installed_build(g).1).unwrap_or_else(|| "public".into());
+        let (installed_build, installed_branch) = installed.map(|g| {
+            let (build, branch) = self.cached_build(g);
+            (build, branch.to_owned())
+        }).unwrap_or_else(|| (0, "public".into()));
         ui.label(w::text(t!("Choose which version of the game to play. Older versions and betas are provided by the developer."), 13.5, t.text_dim));
         ui.add_space(8.0);
         if branches.is_empty() {
@@ -771,6 +811,7 @@ impl Library {
             return;
         }
         let mut chosen = self.games.get(&app).map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or(installed_branch.clone());
+        let previous = chosen.clone();
         for b in &branches {
             let label = if b.name == "public" { t!("None (default version)").to_string() } else { b.name.clone() };
             let r = w::panel(t).show(ui, |ui| {
@@ -780,7 +821,7 @@ impl Library {
                     if b.password {
                         w::pill(ui, t!("Needs a code"), t.away, t.away.gamma_multiply(0.15));
                     }
-                    if b.name == installed_branch {
+                    if installed_build != 0 && b.name == installed_branch {
                         w::pill(ui, t!("Installed"), t.play, t.play.gamma_multiply(0.15));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -795,7 +836,7 @@ impl Library {
             ui.add_space(6.0);
         }
         let s = self.settings_mut(app);
-        s.branch = chosen.clone();
+        if chosen != previous { s.branch = chosen.clone(); }
         ui.add_space(8.0);
         section(ui, t, t!("Private beta code"), t!("Some betas need a code from the developer."), |ui| {
             ui.add(egui::TextEdit::singleline(&mut s.beta_code).desired_width(260.0).margin(vec2(10.0, 8.0))).with_edit_menu();

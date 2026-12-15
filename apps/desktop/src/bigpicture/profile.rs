@@ -7,7 +7,7 @@ use super::paint::{self, Kind};
 use super::screens::{button, empty, heading};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::builtin::profile::{card_set_of, edit::community_badge_id, themes};
-use crate::builtin::profile::edit::{acknowledge, cancel_general, refresh_draft, restrict_children, save_kind};
+use crate::builtin::profile::edit::{SaveBatch, cancel_general, refresh_draft, restrict_children};
 use client::{Command, Event};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -118,8 +118,7 @@ pub(crate) struct EditState {
     base: Option<ProfileEdit>,
     asked: bool,
     reloading: bool,
-    pending: Vec<ProfileSave>,
-    after: Vec<Command>,
+    batch: SaveBatch,
     asked_locations: HashSet<(Option<String>, Option<String>)>,
     pub active_field: Option<EditField>,
     pub filter: String,
@@ -131,7 +130,7 @@ pub(crate) struct EditState {
 
 impl EditState {
     fn saving(&self) -> bool {
-        !self.pending.is_empty() || self.reloading
+        self.batch.active() || self.reloading
     }
 }
 
@@ -262,6 +261,13 @@ impl ProfileState {
                 self.comment_draft.clear();
                 self.comment_open = false;
             }
+            Event::LoggedIn { .. } | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+                self.edit.asked = false;
+                self.edit.reloading = false;
+                if self.edit.batch.interrupt() {
+                    actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
+                }
+            }
             Event::ProfileEdit(res) => {
                 if self.edit.asked {
                     self.edit.reloading = false;
@@ -279,30 +285,10 @@ impl ProfileState {
                     }
                     return;
                 }
-                if !acknowledge(&mut self.edit.pending, *what) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        let after = std::mem::take(&mut self.edit.after);
-                        self.edit.pending.extend(after.iter().map(save_kind));
-                        for c in after {
-                            client.send(c);
-                        }
-                        if !self.edit.pending.is_empty() {
-                            return;
-                        }
-                        actions.push(Action::Toast(
-                            match what {
-                                ProfileSave::Info => t!("Profile saved"),
-                                ProfileSave::Privacy => t!("Privacy settings saved"),
-                                ProfileSave::Avatar => t!("Avatar changed"),
-                                ProfileSave::Item | ProfileSave::BackgroundFlags | ProfileSave::Theme | ProfileSave::Badge => {
-                                    t!("Profile updated")
-                                }
-                            }
-                            .into(),
-                        ));
+                match self.edit.batch.finish(*what, result, |c| client.send(c)) {
+                    None => return,
+                    Some(Ok(())) => {
+                        actions.push(Action::Toast(t!("Profile changes submitted from Big Picture were saved.").into()));
                         self.edit.reloading = true;
                         client.send(Command::LoadProfileEdit { language: lang() });
                         if my_id != 0 {
@@ -310,8 +296,7 @@ impl ProfileState {
                             self.requested.remove(&my_id);
                         }
                     }
-                    Err(e) => {
-                        self.edit.after.clear();
+                    Some(Err(e)) => {
                         actions.push(Action::Toast(t!("Steam didn't save it: {error}", error = i18n::tr_dyn(e))));
                     }
                 }
@@ -320,12 +305,14 @@ impl ProfileState {
         }
     }
 
-    fn send_saves(&mut self, client: &client::Client, now: Vec<Command>, after: Vec<Command>) {
-        self.edit.pending.extend(now.iter().map(save_kind));
-        for c in now {
-            client.send(c);
+    fn send_saves(&mut self, f: &mut Frame, now: Vec<Command>, after: Vec<Command>) {
+        if let Err(reason) = self.edit.batch.begin(&f.app.state, &now, after) {
+            f.actions.push(Action::Toast(i18n::tr(reason).into()));
+            return;
         }
-        self.edit.after.extend(after);
+        for c in now {
+            f.app.client.send(c);
+        }
     }
 
     fn request_social(&mut self, state: &client::State, client: &client::Client, id: SteamId) {
@@ -893,10 +880,7 @@ fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
         return y;
     };
     if games.is_empty() && id == f.app.state.steam_id {
-        games = f
-            .app
-            .local
-            .games
+        games = crate::offline_ui::personal_games(&f.app.state, &f.app.local)
             .iter()
             .map(|g| model::PlayerGame {
                 app_id: g.app_id,
@@ -1029,7 +1013,8 @@ fn profile_showcase(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 fn profile_most_played(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId) -> f32 {
     let mut games: Vec<(AppId, String, u64)> = match f.app.state.player_games.get(&id) {
         Some(Ok(g)) if !g.is_empty() => g.iter().map(|g| (g.app_id, g.name.clone(), g.playtime_minutes)).collect(),
-        _ if id == f.app.state.steam_id => f.app.local.games.iter().map(|g| (g.app_id, g.name.clone(), g.playtime_minutes.unwrap_or(0))).collect(),
+        _ if id == f.app.state.steam_id => crate::offline_ui::personal_games(&f.app.state, &f.app.local)
+            .iter().map(|g| (g.app_id, g.name.clone(), g.playtime_minutes.unwrap_or(0))).collect(),
         _ => return y,
     };
     games.retain(|g| g.2 > 0);
@@ -2277,7 +2262,7 @@ fn edit_general(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         bp.profile.edit.active_field = None;
         bp.osk.reset_focus();
     } else if save {
-        bp.profile.send_saves(&f.app.client, vec![Command::SaveProfileInfo(Box::new(d.clone()))], vec![]);
+        bp.profile.send_saves(f, vec![Command::SaveProfileInfo(Box::new(d.clone()))], vec![]);
     }
     bp.profile.edit.draft = Some(d);
     y
@@ -2307,8 +2292,7 @@ fn edit_avatar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y
     let (up_r, up_hit) = button(bp, ui, f, Id::unique("bp-pedit-upload"), pos2(preview_r.right() + 24.0 * s, y + 6.0 * s), 0.0, Some(icons::IMAGE), t!("Upload your avatar"), Kind::Primary, None);
     if up_hit.activated && !saving {
         if let Some(path) = rfd::FileDialog::new().add_filter(t!("Images").to_string(), &["jpg", "jpeg", "png"]).pick_file() {
-            bp.profile.edit.pending.push(ProfileSave::Avatar);
-            f.app.client.send(Command::UploadAvatar { path });
+            bp.profile.send_saves(f, vec![Command::UploadAvatar { path }], vec![]);
         }
     }
     let note_r = paint::wrapped(
@@ -2361,7 +2345,7 @@ fn edit_avatar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y
             .filter(|k| o[*k] != d.equipped[*k])
             .map(|k| Command::EquipProfileItem { kind: k as u8, id: d.equipped[k] })
             .collect();
-        bp.profile.send_saves(&f.app.client, now, vec![]);
+        bp.profile.send_saves(f, now, vec![]);
     }
     bp.profile.edit.draft = Some(d);
     y
@@ -2441,9 +2425,9 @@ fn edit_background(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, m
         let (id, full) = (d.equipped[0], d.background_full);
         let flags = (id != 0 && (o != id || o_full != full)).then_some(Command::SetBackgroundFullScreen { id, full });
         if o != id {
-            bp.profile.send_saves(&f.app.client, vec![Command::EquipProfileItem { kind: 0, id }], flags.into_iter().collect());
+            bp.profile.send_saves(f, vec![Command::EquipProfileItem { kind: 0, id }], flags.into_iter().collect());
         } else {
-            bp.profile.send_saves(&f.app.client, flags.into_iter().collect(), vec![]);
+            bp.profile.send_saves(f, flags.into_iter().collect(), vec![]);
         }
     }
     bp.profile.edit.draft = Some(d);
@@ -2499,7 +2483,7 @@ fn edit_mini(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: 
         d.equipped[1] = o;
     }
     if save {
-        bp.profile.send_saves(&f.app.client, vec![Command::EquipProfileItem { kind: 1, id: d.equipped[1] }], vec![]);
+        bp.profile.send_saves(f, vec![Command::EquipProfileItem { kind: 1, id: d.equipped[1] }], vec![]);
     }
     bp.profile.edit.draft = Some(d);
     y
@@ -2574,7 +2558,7 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
         d.theme = o;
     }
     if save {
-        bp.profile.send_saves(&f.app.client, vec![Command::SetProfileTheme(d.theme.clone())], vec![]);
+        bp.profile.send_saves(f, vec![Command::SetProfileTheme(d.theme.clone())], vec![]);
     }
     bp.profile.edit.draft = Some(d);
     y
@@ -2668,7 +2652,7 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
         d.favorite_badge = o;
     }
     if save {
-        bp.profile.send_saves(&f.app.client, vec![Command::SetFavoriteBadge { badge: d.favorite_badge }], vec![]);
+        bp.profile.send_saves(f, vec![Command::SetFavoriteBadge { badge: d.favorite_badge }], vec![]);
     }
     bp.profile.edit.draft = Some(d);
     y

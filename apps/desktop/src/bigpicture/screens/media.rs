@@ -1,4 +1,4 @@
-//! Read-only, one game and one account. Never use store artwork or the desktop gallery cache.
+//! Read-only, one game at a time. Legacy pictures require an explicit source change.
 use super::*;
 use crate::builtin::screenshots::Screenshots;
 use std::fs::{File, OpenOptions};
@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 struct Album {
     dir: File,
+    path: PathBuf,
     names: Vec<std::ffi::OsString>,
     at: usize,
 }
@@ -33,10 +34,25 @@ fn location(root: &Path, owner: u64, game: AppId) -> Option<PathBuf> {
     Some(client::ingame::screenshots_dir(root, owner as u32, game))
 }
 
-// Anchor below the configured Steam root. Follow no links within userdata, including
+fn source(root: &Path, owner: u64, game: AppId, shared: bool, config: impl FnOnce() -> PathBuf) -> Option<(PathBuf, PathBuf)> {
+    if owner as u32 == 0 || game == 0 {
+        return None;
+    }
+    if shared {
+        let base = config();
+        return base.is_absolute().then(|| (base.clone(), base.join("screenshots").join(game.to_string())));
+    }
+    Some((root.to_owned(), location(root, owner, game)?))
+}
+
+// Anchor below the configured root. Follow no links within userdata, including
 // when a directory or the selected file is replaced between listing and decoding.
-fn scan(root: &Path, owner: u64, game: AppId) -> std::io::Result<Option<Album>> {
-    let path = location(root, owner, game).ok_or(std::io::ErrorKind::InvalidInput)?;
+fn scan(root: &Path, owner: u64, game: AppId, shared: bool) -> std::io::Result<Option<Album>> {
+    let (base, path) = source(root, owner, game, shared, || {
+        directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+            .map(|dirs| dirs.config_dir().to_owned()).unwrap_or_else(client::store::config_dir)
+    }).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let root = base.as_path();
     let mut dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(root)?;
     for part in path.strip_prefix(root).map_err(|_| std::io::ErrorKind::InvalidInput)?.components() {
         let Component::Normal(name) = part else { return Err(std::io::ErrorKind::InvalidInput.into()) };
@@ -57,10 +73,22 @@ fn scan(root: &Path, owner: u64, game: AppId) -> std::io::Result<Option<Album>> 
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     let names = files.into_iter().map(|(_, name)| name).collect();
-    Ok(Some(Album { dir, names, at: 0 }))
+    Ok(Some(Album { dir, path, names, at: 0 }))
 }
 
 impl Album {
+    // Copy the original path only while it still names the open album.
+    fn backup_path(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let opened = self.dir.metadata().ok()?;
+        let current = std::fs::symlink_metadata(&self.path).ok()?;
+        if !current.is_dir() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+            return None;
+        }
+        let name = self.names.get(self.at)?;
+        std::fs::symlink_metadata(fd(&self.dir).join(name)).ok()?.is_file().then(|| self.path.join(name))
+    }
+
     fn image(&self) -> Option<egui::ColorImage> {
         let path = fd(&self.dir).join(self.names.get(self.at)?);
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
@@ -77,6 +105,7 @@ type Reply = std::io::Result<Option<(Album, Option<egui::ColorImage>)>>;
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     scope: Option<(u64, AppId, PathBuf)>,
+    shared: bool,
     pending: Option<oneshot::Receiver<Reply>>,
     album: Option<Album>,
     texture: Option<egui::TextureHandle>,
@@ -109,18 +138,25 @@ fn header(width: f32, scale: f32) -> (f32, f32) {
     (s, (width - 150.0 * s).max(0.0))
 }
 
+fn shared_after_change(shared: bool, fresh: bool, toggle: bool) -> bool {
+    !fresh && (shared != toggle)
+}
+
 impl Gallery {
-    fn update(&mut self, app: &SteamApp, ctx: &egui::Context, id: AppId) {
+    fn update(&mut self, app: &SteamApp, ctx: &egui::Context, id: AppId, toggle: bool) {
         let owner = app.state.steam_id;
         let root = &app.local.steam_root;
-        if app.demo || !allowed(root, owner, id) {
+        if app.demo || app.state.phase != client::state::Phase::LoggedIn || owner as u32 == 0 || id == 0 {
             *self = Self { failed: true, ..Default::default() };
             return;
         }
         let fresh = !self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == id && r == root);
-        if fresh {
-            *self = Self { scope: Some((owner, id, root.clone())), ..Default::default() };
+        let switch = toggle && !fresh;
+        if fresh || switch {
+            // Drop the previous receiver, directory and texture together.
+            *self = Self { scope: Some((owner, id, root.clone())), shared: shared_after_change(self.shared, fresh, toggle), ..Default::default() };
         }
+        let shared = self.shared;
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return,
@@ -134,7 +170,7 @@ impl Gallery {
             self.pending = None;
         }
         let step = std::mem::take(&mut self.step);
-        if !fresh && (step == 0 || self.album.as_ref().is_none_or(|a| a.names.len() < 2)) {
+        if !fresh && !switch && (step == 0 || self.album.as_ref().is_none_or(|a| a.names.len() < 2)) {
             return;
         }
         let previous = self.album.take();
@@ -149,7 +185,7 @@ impl Gallery {
             }
             let album = match previous {
                 Some(a) => Ok(Some(a)),
-                None => scan(&root, owner, id),
+                None => scan(&root, owner, id, shared),
             };
             if tx.is_closed() {
                 return;
@@ -169,18 +205,40 @@ impl Gallery {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
-    let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
+    let mut area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
+    // Left/right already turn pages. Stack actions for up/down navigation.
+    let scale = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
+    let row = 60.0 * scale;
+    area.max.y -= 2.0 * row;
+    let control = |bp: &mut BigPicture, index: usize, label: &str| {
+        let pos = pos2(area.left(), area.bottom() + row * index as f32 + 5.0 * scale);
+        let rect = Rect::from_min_size(pos, vec2(area.width(), row - 10.0 * scale));
+        let hit = bp.focus.item(ui, Id::unique(("media-action", index)), rect, ui.clip_rect(), Place::Page);
+        let shown = paint::pill(ui, &f.t, rect, None, label, Kind::Secondary, &hit, scale, None);
+        if hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
+        hit.activated
+    };
     let (s, title_w) = header(area.width(), f.s.min(area.height() / 200.0));
     let hit = bp.focus.item(ui, Id::unique("bp-local-shot"), area, ui.clip_rect(), Place::Page);
     if hit.focused {
         bp.focus.hide_ring();
     }
+    let label = if bp.media.shared { t!("Current account") } else { t!("Shared local screenshots") };
+    let toggle = control(bp, 0, label);
+    let copy = bp.media.album.as_ref().is_some_and(|a| !a.names.is_empty()) && control(bp, 1, t!("Copy path"));
     let gallery = &mut bp.media;
     if hit.activated {
         let pointer = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos());
         gallery.step = if pointer.is_some_and(|pos| pos.x < area.center().x) { -1 } else { 1 };
     }
-    gallery.update(f.app, ui.ctx(), id);
+    gallery.update(f.app, ui.ctx(), id, toggle);
+    if copy && !toggle && let Some(album) = &gallery.album {
+        if let Some(path) = album.backup_path().and_then(|path| path.into_os_string().into_string().ok()) {
+            ui.ctx().copy_text(path);
+        } else {
+            f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+        }
+    }
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     let title = f
         .app
@@ -188,6 +246,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         .app_name(id)
         .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
         .unwrap_or(t!("Screenshots"));
+    let title = if gallery.shared { t!("Shared local screenshots") } else { title };
     let y = area.top() + 23.0 * s;
     paint::line(&p, pos2(area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
     let center = area.shrink2(vec2(52.0 * s, 52.0 * s));
@@ -240,6 +299,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_media_requires_manual_choice_and_stays_in_game() {
+        assert!(!shared_after_change(false, true, true));
+        assert!(!shared_after_change(true, true, false));
+        assert!(shared_after_change(false, false, true));
+        assert!(!shared_after_change(true, false, true));
+        let root = Path::new("/steam");
+        assert_eq!(source(root, 7, 42, false, || panic!()).unwrap().1, root.join("userdata/7/760/remote/42/screenshots"));
+        assert!(source(Path::new(""), 7, 42, false, || panic!()).is_none());
+        assert!(source(root, 0, 42, true, || panic!()).is_none());
+        assert!(source(root, 7, 0, true, || panic!()).is_none());
+        let legacy = |game| source(root, 7, game, true, || "/config".into()).unwrap().1;
+        assert_eq!(legacy(42), Path::new("/config/screenshots/42"));
+        assert_ne!(legacy(42), legacy(43));
+    }
 
     #[test]
     fn only_current_game_and_account() {

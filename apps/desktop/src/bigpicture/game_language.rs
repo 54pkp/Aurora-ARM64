@@ -160,7 +160,7 @@ fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, bu
     if busy || f.app.demo || !f.app.state.online() || language.is_empty() {
         return None;
     }
-    let game = f.app.local.games.iter().find(|g| g.app_id == id)?;
+    let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
     let plan = Update::plan(app, game, language, &bp.manage);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -180,7 +180,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
     })
     .unwrap_or_else(|| (String::new(), true));
-    let installed = f.app.local.games.iter().find(|g| g.app_id == id);
+    let installed = bp.installation(f.app, id);
     bp.manage.refresh_if_needed(id, installed, &f.app.local.libraries, busy);
     bp.bg_want = Some(id);
     let owned = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
@@ -220,7 +220,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let update = {
                 let mut selected = update;
-                match f.app.local.games.iter().find(|g| g.app_id == id && g.library == selected.library)
+                match bp.installation(f.app, id).filter(|g| g.library == selected.library)
                     .ok_or(local::odin_storage::StorageError::GameMissing).and_then(client::download::odin::Target::update)
                 {
                     Ok(target) => selected.target = Some(target),
@@ -355,7 +355,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
         })
         .unwrap_or_else(|| (String::new(), true));
-        let game = f.app.local.games.iter().find(|g| g.app_id == id);
+        let game = bp.installation(f.app, id);
         bp.manage.app_id = None;
         bp.manage.refresh_if_needed(id, game, &f.app.local.libraries, busy);
         let folder_present = game.is_some_and(|g| g.install_dir.is_dir());

@@ -239,6 +239,10 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Collections on this device"));
+    if let Some(who) = super::identity::current(&f.app.state) {
+        y = super::paint::wrapped(ui.painter(), pos2(left, y), &who, ui::widgets::font(20.0 * s),
+            f.t.text_dim, width, usize::MAX).bottom() + 8.0 * s;
+    }
     let note = t!("Recovered from this device. Read only, visible across accounts and never synced to Steam.");
     y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 20.0 * s;
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));

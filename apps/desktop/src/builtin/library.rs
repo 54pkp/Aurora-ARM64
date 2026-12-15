@@ -6,6 +6,9 @@ use super::{Entry, entries};
 
 #[path = "library_launch_hint.rs"]
 pub(crate) mod launch_hint;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "download_builds.rs"]
+mod download_builds;
 #[path = "library_news.rs"]
 mod news;
 #[path = "cloud_browser.rs"]
@@ -54,6 +57,28 @@ struct GameSettings {
     notes: String,
     /// Steam Cloud turned off for this game (on by default, like Steam).
     cloud_off: bool,
+}
+
+// A saved choice describes the next request, not the installed version.
+pub(crate) fn display_branch<'a>(choice: &'a str, installed: &'a str) -> &'a str {
+    if !choice.is_empty() { choice } else if !installed.is_empty() { installed } else { "public" }
+}
+
+fn visible_release<'a>(branches: &'a [model::Branch], branch: &str) -> Option<&'a model::Branch> {
+    if client::STANDALONE_ARM && (branch.is_empty() || branch.trim() != branch) {
+        return None;
+    }
+    let mut found = branches.iter().filter(|b| b.name == branch);
+    let b = found.next()?;
+    (found.next().is_none() && b.build_id != 0 && (!client::STANDALONE_ARM || !b.password)).then_some(b)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn pending_change(state: &client::State, id: AppId) -> bool {
+    state.download_held(id) || state.download_queue.contains(&id)
+        || state.downloads.get(&id).is_some_and(|d| d.verifying())
+        || (state.held.worker().is_some_and(|(app, _)| app == id)
+            && state.downloads.get(&id).is_none_or(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)))
 }
 
 fn game_download_preferences(language: &str, branch: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> (String, String) {
@@ -346,6 +371,42 @@ pub(crate) enum MainAction {
     StorePage,
 }
 
+// Desktop shortcuts can reach launch_or_notice without passing the main button.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn offline_update_required(online: bool, local: &local::LocalState, id: AppId, dir: &std::path::Path) -> bool {
+    !online && local.installations.iter().chain(&local.games).any(|game| {
+        game.app_id == id && game.install_dir == dir && game.state == model::InstallState::UpdateRequired
+    })
+}
+
+// A cached branch mismatch is advisory when downloads cannot run. Keep
+// mandatory manifest updates and the session's launch checks intact.
+fn update_blocks_play(state: &client::State, game: &InstalledGame, available: impl FnOnce() -> bool) -> bool {
+    if client::STANDALONE_ARM && !state.online()
+        && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo"
+        && game.state == model::InstallState::Installed
+        && state.apps.as_ref().and_then(|apps| apps.get(&game.app_id)).is_some_and(|app| !app.is_dlc())
+    {
+        return false;
+    }
+    available()
+}
+
+fn installed_action(state: &client::State, game: &InstalledGame, available: impl FnOnce() -> bool) -> MainAction {
+    let id = game.app_id;
+    if state.playing == Some(id) {
+        MainAction::Running
+    } else if state.launching == Some(id) {
+        MainAction::Preparing
+    } else if update_blocks_play(state, game, available) {
+        MainAction::Update
+    } else if state.cloud_syncing.contains(&id) {
+        MainAction::Syncing
+    } else {
+        MainAction::Play
+    }
+}
+
 pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
     if let Some(d) = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
         return Setup::Downloading(d.clone());
@@ -364,6 +425,8 @@ pub struct Library {
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
     downloading: HashMap<AppId, bool>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    download_builds: download_builds::Probe,
     queued: BTreeSet<AppId>,
     rt: Option<tokio::runtime::Handle>,
     egui: Option<egui::Context>,
@@ -391,7 +454,7 @@ pub struct Library {
     /// Games being uninstalled in the background: (name, progress, result).
     uninstalling: HashMap<AppId, Uninstalling>,
     /// Installed build and branch per game, read from disk now and then.
-    builds: HashMap<AppId, (std::time::Instant, u64, String)>,
+    builds: HashMap<AppId, HashMap<std::path::PathBuf, (std::time::Instant, Option<u64>, u64, String)>>,
     reports: HashMap<AppId, VerifyReport>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
@@ -527,6 +590,15 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(event, client::Event::DownloadFinished { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_) | client::Event::LoggedIn { .. })
+        {
+            self.download_builds.invalidate();
+            if let Some(p) = &mut self.props {
+                p.dlc_snapshot = None;
+            }
+        }
         if let Some(p) = &mut self.props {
             match event {
                 client::Event::CloudSyncing { app_id } => p.browser.started(*app_id, std::time::Instant::now()),
@@ -545,23 +617,10 @@ impl Extension for Library {
             self.cloud_checked.clear();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                if matches!(self.pending.as_deref(), Some("verify" | "restore")) {
-                    self.pending = None;
-                }
-                self.storage_dialog = None;
-                if let Some(props) = &mut self.props {
-                    props.storage_dialog = None;
-                    props.ws_selected.clear();
-                    props.ws_confirm = false;
-                    props.ws_selecting = false;
-                    props.ws_search.clear();
-                    props.workshop = None;
-                }
+                self.retire_account_prompts();
                 self.reports.clear();
                 self.switch_collections(None);
                 self.account = None;
-                // Login failures and connection errors invalidate the picker too.
-                self.importing = None;
             }
         }
         // An uninstall can end while another page is open.
@@ -618,6 +677,7 @@ impl Extension for Library {
             client::Event::LoggedIn { steam_id, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if self.account != Some(*steam_id) {
+                    self.builds.clear();
                     self.auto_queued.clear();
                     self.deferred_update = None;
                 }
@@ -646,6 +706,7 @@ impl Extension for Library {
                 self.cancel_shortcut_dialogs();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
+                    self.builds.clear();
                     self.auto_queued.clear();
                     self.deferred_update = None;
                 }
@@ -747,6 +808,7 @@ impl Extension for Library {
         }
         if let client::Event::DownloadFinished { app_id, result } = event {
             {
+                self.builds.remove(app_id);
                 self.seen_finished.insert(*app_id);
                 match result {
                     Ok(_) => {
@@ -1579,6 +1641,7 @@ impl Library {
     fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
         let mut items = entries(ctx.state, ctx.local);
         let q = self.search.to_lowercase();
+        let owns_history = crate::offline_ui::owns_local_history(ctx.state, &ctx.local.accounts);
         let mut playtime = HashMap::new();
         if self.adv.play.iter().any(|p| *p >= 2)
             && let Some(Ok(games)) = ctx.state.player_games.get(&ctx.state.steam_id)
@@ -1593,7 +1656,7 @@ impl Library {
                 && match self.filter {
                     Filter::All => true,
                     Filter::Installed => e.installed.is_some(),
-                    Filter::Playing => e.installed.and_then(|g| g.last_played).is_some(),
+                    Filter::Playing => e.installed.filter(|_| owns_history).and_then(|g| g.last_played).is_some(),
                     Filter::Favorites => self.favorites.contains(&e.app_id),
                     Filter::Collection(i) => self.collections.get(i).is_some_and(|c| c.games.contains(&e.app_id)),
                 }
@@ -1602,19 +1665,19 @@ impl Library {
                 } else {
                     self.show_hidden || !self.hidden.contains(&e.app_id)
                 }
-                && self.adv_match(e, &playtime)
+                && self.adv_match(e, &playtime, owns_history)
         });
         match self.sort {
             Sort::Name => items.sort_by(|a, b| model::cmp_ignore_case(a.name, b.name)),
-            Sort::Recent => items.sort_by_key(|e| std::cmp::Reverse(e.installed.and_then(|g| g.last_played))),
-            Sort::Playtime => items.sort_by_key(|e| std::cmp::Reverse(e.installed.and_then(|g| g.playtime_minutes))),
+            Sort::Recent => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.last_played))),
+            Sort::Playtime => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.playtime_minutes))),
             Sort::Size => items.sort_by_key(|e| std::cmp::Reverse(e.installed.map(|g| g.size_on_disk))),
         }
         items
     }
 
     /// Whether a game passes the advanced filters.
-    fn adv_match(&self, e: &Entry, playtime: &HashMap<AppId, u64>) -> bool {
+    fn adv_match(&self, e: &Entry, playtime: &HashMap<AppId, u64>, owns_history: bool) -> bool {
         let f = &self.adv;
         let o = e.owned;
         // Like Steam, the library lists games unless other types are picked
@@ -1632,6 +1695,7 @@ impl Library {
         }
         let minutes = e
             .installed
+            .filter(|_| owns_history)
             .and_then(|g| g.playtime_minutes)
             .or_else(|| playtime.get(&e.app_id).copied())
             .unwrap_or(0);
@@ -2602,14 +2666,15 @@ impl Library {
         let mut remove_game: Option<AppId> = None;
         let mut dropped_game: Option<AppId> = None;
 
+        let owns_history = crate::offline_ui::owns_local_history(ctx.state, &ctx.local.accounts);
         let mut items: Vec<Entry> = entries(ctx.state, ctx.local)
             .into_iter()
             .filter(|e| game_ids.contains(&e.app_id))
             .collect();
         match self.sort {
             Sort::Name => items.sort_by_key(|e| e.name.to_lowercase()),
-            Sort::Recent => items.sort_by_key(|e| std::cmp::Reverse(e.installed.and_then(|g| g.last_played))),
-            Sort::Playtime => items.sort_by_key(|e| std::cmp::Reverse(e.installed.and_then(|g| g.playtime_minutes))),
+            Sort::Recent => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.last_played))),
+            Sort::Playtime => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.playtime_minutes))),
             Sort::Size => items.sort_by_key(|e| std::cmp::Reverse(e.installed.map(|g| g.size_on_disk))),
         }
 
@@ -2755,6 +2820,22 @@ impl Library {
             self.custom_selected = None;
             self.collections_view = None;
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn retire_account_prompts(&mut self) {
+        // Deferred actions and uninstall use the selected game when the next frame runs.
+        self.pending = None;
+        self.dialog = None;
+        self.menu_request = None;
+        self.install_dialog = None;
+        self.storage_dialog = None;
+        self.props = None;
+        self.preferred_copy = None;
+        self.pending_preferred_copy = None;
+        self.cancel_shortcut_dialogs();
+        self.custom_selected = None;
+        self.selected = None;
     }
 
     fn cancel_shortcut_dialogs(&mut self) {
@@ -2991,7 +3072,7 @@ impl Library {
     }
 
     fn home(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let mut recent: Vec<_> = ctx.local.games.iter().filter(|g| g.last_played.is_some()).collect();
+        let mut recent: Vec<_> = crate::offline_ui::personal_games(ctx.state, ctx.local).iter().filter(|g| g.last_played.is_some()).collect();
         recent.sort_by_key(|g| std::cmp::Reverse(g.last_played));
         // Recent games across the whole account (installed or not), like Steam.
         let mut account_recent: Vec<(AppId, &str, u64)> = match ctx.state.player_games.get(&ctx.state.steam_id) {
@@ -3026,7 +3107,7 @@ impl Library {
                     let g: InstalledGame = (*g).clone();
                     self.play_button(&mut c, t, ctx, &g);
                     c.add_space(12.0);
-                    if let Some(m) = g.playtime_minutes {
+                    if let Some(m) = crate::offline_ui::play_history(ctx.state, &ctx.local.accounts, g.app_id, Some(&g)).minutes {
                         c.label(w::text_medium(t!("{time} played", time = ui::playtime(m)), 14.0, Color32::from_white_alpha(220)));
                     }
                     self.game_menu(t, ctx, &resp, g.app_id, true, playing);
@@ -3175,7 +3256,7 @@ impl Library {
                                     ctx.send(Command::StopGame { app_id: id });
                                 }
                             }
-                            Some(g) if self.needs_update(ctx, g) => {
+                            Some(g) if update_blocks_play(ctx.state, g, || self.needs_update(ctx, g)) => {
                                 if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update"), w::Kind::Primary, w::Size::Lg).clicked() {
                                     self.queue_install(ctx, id, Some(g.library.clone()));
                                 }
@@ -3565,9 +3646,9 @@ impl Library {
                     ui.end_row();
                 }
                 if let Some(g) = installed {
-                    let (build, branch) = local::manage::installed_build(g);
+                    let (build, branch) = self.cached_build(g);
                     ui.label(w::caption_text(&t, t!("BUILD")));
-                    ui.label(w::text(format!("{build}{}", if branch != "public" { format!(" ({branch})") } else { String::new() }), 13.0, t.text));
+                    ui.label(w::text(if build == 0 { "—".to_owned() } else if branch != "public" { format!("{build} ({branch})") } else { build.to_string() }, 13.0, t.text));
                     ui.end_row();
                     ui.label(w::caption_text(&t, t!("LAST UPDATED")));
                     ui.label(w::text(g.last_updated.map(news::date).unwrap_or_else(|| "—".into()), 13.0, t.text));
@@ -3596,11 +3677,19 @@ impl Library {
     ) -> bool {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if ctx.state.download_held(id) {
+        if ctx.state.download_held(id) || (!automatic && pending_change(ctx.state, id)) {
             ctx.toast(t!("Review the pending task in Downloads first."));
             return false;
         }
         let installed = ctx.local.games.iter().find(|g| g.app_id == id && library.as_ref().is_none_or(|root| &g.library == root));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let installed = match library.as_ref() {
+            Some(root) if !automatic && selection.is_none() && ctx.local.installations.iter().any(|g| g.app_id == id) => {
+                let mut copies = ctx.local.installations.iter().filter(|g| g.app_id == id && &g.library == root);
+                copies.next().filter(|_| copies.next().is_none())
+            }
+            _ => installed,
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3673,6 +3762,9 @@ impl Library {
             return true;
         }
         ctx.send(Command::Install(request));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        ctx.toast(t!("Download requested"));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         ctx.toast(t!("Added to downloads"));
         true
     }
@@ -3839,7 +3931,7 @@ impl Library {
         let name = ctx.state.app_name(id).map(String::from)
             .or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()))
             .unwrap_or_else(|| id.to_string());
-        let outcome = if !report.cancelled && !ctx.local.games.iter().any(|g| g.app_id == id && report.applies_to(g)) {
+        let outcome = if !report.cancelled && !ctx.local.installations.iter().any(|g| g.app_id == id && report.applies_to(g)) {
             Outcome::Incomplete
         } else {
             classify(report)
@@ -3884,9 +3976,7 @@ impl Library {
     }
 
     fn news_feed_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let mut local_recent: Vec<(u64, AppId)> = ctx
-            .local
-            .games
+        let mut local_recent: Vec<(u64, AppId)> = crate::offline_ui::personal_games(ctx.state, ctx.local)
             .iter()
             .filter_map(|g| g.last_played.map(|lp| (lp, g.app_id)))
             .collect();
@@ -4262,6 +4352,10 @@ impl Library {
     /// What the game's main button does right now (the library page and Big
     /// Picture show the same thing).
     pub(crate) fn main_action(&mut self, ctx: &Ctx, id: AppId) -> MainAction {
+        self.action_for_copy(ctx, id, ctx.local.games.iter().find(|g| g.app_id == id))
+    }
+
+    pub(crate) fn action_for_copy(&mut self, ctx: &Ctx, id: AppId, copy: Option<&InstalledGame>) -> MainAction {
         if let Some(progress) = ctx.state.moving.get(&id) {
             return MainAction::Moving(progress.fraction());
         }
@@ -4277,14 +4371,10 @@ impl Library {
         if ctx.state.download_queue.contains(&id) {
             return MainAction::Queued;
         }
-        let installed = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
+        let installed = copy.cloned();
         match installed {
             Some(_) if self.uninstalling.contains_key(&id) => MainAction::Uninstalling,
-            Some(_) if ctx.state.playing == Some(id) => MainAction::Running,
-            Some(_) if ctx.state.launching == Some(id) => MainAction::Preparing,
-            Some(g) if self.needs_update(ctx, &g) => MainAction::Update,
-            Some(_) if ctx.state.cloud_syncing.contains(&id) => MainAction::Syncing,
-            Some(_) => MainAction::Play,
+            Some(g) => installed_action(ctx.state, &g, || self.needs_update(ctx, &g)),
             None if ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) => MainAction::Install,
             None => MainAction::StorePage,
         }
@@ -4293,7 +4383,12 @@ impl Library {
     /// Play, stop, update or change download state from Big Picture.
     pub(crate) fn run_main_action(&mut self, ctx: &mut Ctx, id: AppId) {
         let installed = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
-        match (self.main_action(ctx, id), installed) {
+        self.run_copy_action(ctx, id, installed);
+    }
+
+    pub(crate) fn run_copy_action(&mut self, ctx: &mut Ctx, id: AppId, installed: Option<InstalledGame>) {
+        if installed.as_ref().is_some_and(|g| g.app_id != id) { return; }
+        match (self.action_for_copy(ctx, id, installed.as_ref()), installed) {
             (MainAction::Play, Some(g)) => self.launch_or_notice(ctx, id, g.install_dir, self.launch_args_for(id)),
             (MainAction::Running, _) => ctx.send(Command::StopGame { app_id: id }),
             (MainAction::Update, Some(g)) => self.queue_install(ctx, id, Some(g.library.clone())),
@@ -4319,21 +4414,25 @@ impl Library {
         self.prefix_dialog(ui, &t, ctx);
     }
 
-    /// Is a newer build of the installed version out? (Cached: it reads the
-    /// game's manifest from disk.)
+    // The same app may be installed on more than one volume.
+    fn cached_build(&mut self, g: &InstalledGame) -> (u64, &str) {
+        let now = std::time::Instant::now();
+        let copies = self.builds.entry(g.app_id).or_default();
+        if copies.get(&g.library).is_none_or(|(t, stamp, _, _)| *stamp != g.last_updated || now.duration_since(*t).as_secs() >= 10) {
+            let (build, branch) = local::manage::installed_build(g);
+            copies.insert(g.library.clone(), (now, g.last_updated, build, branch));
+        }
+        let (_, _, build, branch) = &copies[&g.library];
+        (*build, branch)
+    }
+
     fn needs_update(&mut self, ctx: &Ctx, g: &InstalledGame) -> bool {
         if g.state == model::InstallState::UpdateRequired {
             return true;
         }
-        let now = std::time::Instant::now();
-        let stale = self.builds.get(&g.app_id).is_none_or(|(t, _, _)| now.duration_since(*t).as_secs() > 10);
-        if stale {
-            let (build, branch) = local::manage::installed_build(g);
-            self.builds.insert(g.app_id, (now, build, branch));
-        }
-        let (_, build, branch) = &self.builds[&g.app_id];
-        let latest = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id)).and_then(|o| o.branches.iter().find(|b| &b.name == branch)).map(|b| b.build_id).unwrap_or(0);
-        *build != 0 && latest != 0 && latest != *build
+        let (build, branch) = self.cached_build(g);
+        let latest = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id)).and_then(|o| visible_release(&o.branches, branch));
+        build != 0 && latest.is_some_and(|b| b.build_id != build)
     }
 
     fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
@@ -4356,6 +4455,11 @@ impl Library {
     /// Start a game, or — the first time a Steam-DRM game is launched — show
     /// the one-time notice about the background Steam instance first.
     fn launch_or_notice(&mut self, ctx: &mut Ctx, id: AppId, install_dir: PathBuf, args: client::LaunchArgs) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if offline_update_required(ctx.state.online(), ctx.local, id, &install_dir) {
+            ctx.toast(t!("Update required"));
+            return;
+        }
         // ARM confirms the current route in the session. A cold synchronous
         // lookup here would block Play just to discard the legacy notice.
         let is_drm = !client::STANDALONE_ARM
@@ -4384,7 +4488,7 @@ impl Library {
             ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::PLAY), t!("Running"), w::Kind::Play, w::Size::Lg));
         } else if ctx.state.launching == Some(id) {
             ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOCK), t!("Launching…"), w::Kind::Play, w::Size::Lg));
-        } else if self.needs_update(ctx, g) {
+        } else if update_blocks_play(ctx.state, g, || self.needs_update(ctx, g)) {
             if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update"), w::Kind::Primary, w::Size::Lg).clicked() {
                 self.queue_install(ctx, id, Some(g.library.clone()));
             }
@@ -5142,7 +5246,7 @@ fn themed_recent_games(ctx: &Ctx) -> Vec<(AppId, String, u64)> {
     let account = ctx.state.player_games.get(&ctx.state.steam_id)
         .and_then(|r| r.as_ref().ok()).into_iter().flatten()
         .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
-    let local = ctx.local.games.iter()
+    let local = crate::offline_ui::personal_games(ctx.state, ctx.local).iter()
         .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
     merge_recent_games(account, local)
 }
@@ -6215,6 +6319,79 @@ impl crate::theme_renderer::LibraryHost for Library {
 mod themed_library_tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn advisory_release_requires_one_publicly_visible_build() {
+        let mut b = model::Branch { name: "beta".into(), build_id: 17, ..Default::default() };
+        assert_eq!(display_branch("", "beta"), "beta");
+        assert_eq!(display_branch("public", "beta"), "public");
+        assert_eq!(display_branch("", ""), "public");
+        assert!(visible_release(&[b.clone()], "beta").is_some());
+        assert!(visible_release(&[b.clone()], "public").is_none());
+        assert!(visible_release(&[b.clone(), b.clone()], "beta").is_none());
+        b.password = true;
+        assert!(visible_release(&[b.clone()], "beta").is_none());
+        b.password = false;
+        b.build_id = 0;
+        assert!(visible_release(&[b.clone()], "beta").is_none());
+        b.build_id = 17;
+        b.name = " beta".into();
+        assert!(visible_release(&[b], " beta").is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn offline_saved_library_play_return_and_reconnect() {
+        use client::{Event, Link, State};
+        let mut state = State::default();
+        let login = || Event::LoggedIn { steam_id: 17, account: "fixture".into() };
+        let game = InstalledGame {
+            app_id: 42, name: "离线".into(), install_dir: "/fixture/game".into(), library: "/fixture".into(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let required = InstalledGame { state: model::InstallState::UpdateRequired, install_dir: "/fixture/card".into(), ..game.clone() };
+        let local = local::LocalState { installations: vec![required.clone()], games: vec![game.clone()], ..Default::default() };
+        assert!(offline_update_required(false, &local, 42, &required.install_dir));
+        assert!(!offline_update_required(true, &local, 42, &required.install_dir));
+        assert!(!offline_update_required(false, &local, 42, &game.install_dir));
+        assert!(!offline_update_required(false, &local, 43, &required.install_dir));
+        let action = |state: &State, g: &InstalledGame| installed_action(state, g, || true);
+        state.apply(&Event::Connecting);
+        state.apply(&Event::ConnectionError { account: "fixture".into(), message: "offline".into(), offline_ready: true });
+        state.apply(&Event::Connecting);
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&login());
+        assert_eq!(action(&state, &game), MainAction::Update);
+        state.apply(&Event::Apps(vec![model::OwnedApp {
+            app_id: 42, name: game.name.clone(), kind: "game".into(),
+            branches: vec![model::Branch { name: "public".into(), build_id: 2, ..Default::default() }],
+            ..Default::default()
+        }]));
+        assert_eq!(action(&state, &game), MainAction::Play);
+        for status in [model::InstallState::UpdateRequired, model::InstallState::Downloading, model::InstallState::Unknown] {
+            let other = InstalledGame { state: status, ..game.clone() };
+            assert_eq!(action(&state, &other), MainAction::Update);
+        }
+        state.apply(&Event::GameLaunching { app_id: 42 });
+        assert_eq!(action(&state, &game), MainAction::Preparing);
+        state.apply(&Event::GameStarted { app_id: 42 });
+        assert_eq!(action(&state, &game), MainAction::Running);
+        state.apply(&Event::GameStopped { app_id: 42 });
+        state.apply(&Event::OfflinePlaytime(vec![(42, 120, 120)]));
+        assert_eq!(action(&state, &game), MainAction::Play);
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        assert_eq!(action(&state, &game), MainAction::Play);
+        state.apply(&Event::GameStarted { app_id: 42 });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&login());
+        assert_eq!(state.offline_playtime[&42], (120, 120));
+        assert_eq!(action(&state, &game), MainAction::Running);
+        state.apply(&Event::GameStopped { app_id: 42 });
+        assert_eq!(action(&state, &game), MainAction::Update);
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
+    }
+
     #[test]
     fn game_language_saved_preference_only_applies_to_the_selected_title() {
         let mut library = Library::default();
@@ -6408,7 +6585,18 @@ mod themed_library_tests {
             state.apply(&login);
             state.apply(&client::Event::Link(client::Link::Online));
             let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if steam_id == 30 {
+                library.selected = Some(620);
+                library.dialog = Some(Dialog::Uninstall);
+                library.pending = Some("resetargs".into());
+                library.menu_request = Some((620, MenuAct::Uninstall));
+                library.importing = Some((20, Vec::new()));
+            }
             library.on_event(&login, &mut ctx);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert!(library.selected.is_none() && library.dialog.is_none() && library.pending.is_none()
+                && library.menu_request.is_none() && library.importing.is_none());
             for _ in 0..2 {
                 let mut frame = egui.run_ui(egui::RawInput::default(), |ui| library.family_line(ui, &theme, &mut ctx, 620));
                 frame.textures_delta.clear();
@@ -6903,6 +7091,11 @@ impl Library {
     }
 
     pub(crate) fn apply_game_changes(&mut self, ctx: &mut Ctx, id: AppId, library: std::path::PathBuf) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if pending_change(ctx.state, id) {
+            ctx.toast(t!("Review the pending task in Downloads first."));
+            return;
+        }
         let running = ctx.state.downloads.get(&id).is_some_and(|d| {
             !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) && !d.verifying()
         });
@@ -6968,7 +7161,8 @@ impl Library {
         self.queue_install(ctx, id, Some(library));
     }
 
-    pub(crate) fn games_needing_update(&mut self, ctx: &Ctx) -> Vec<(AppId, String, u64, std::path::PathBuf)> {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn games_needing_update(&mut self, ctx: &Ctx) -> Vec<(AppId, String, u64, std::path::PathBuf, bool)> {
         let busy = |id: AppId| {
             ctx.state
                 .downloads
@@ -6982,7 +7176,7 @@ impl Library {
         for g in games {
             if !busy(g.app_id) && self.needs_update(ctx, &g) {
                 let name = ctx.state.app_name(g.app_id).map(String::from).unwrap_or(g.name);
-                out.push((g.app_id, name, g.size_on_disk, g.library));
+                out.push((g.app_id, name, g.size_on_disk, g.library, true));
             }
         }
         out.sort_by(|a, b| model::cmp_ignore_case(&a.1, &b.1));

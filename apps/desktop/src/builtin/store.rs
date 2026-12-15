@@ -127,7 +127,9 @@ pub struct Store {
     owned_installed: Vec<AppId>,
     /// The trailer playing in the media area: (source URL, player).
     trailer: Option<(String, video::Player)>,
-    /// Frame counters for freeing trailer/microtrailer players when leaving Store.
+    /// Only a rendered player keeps its decoder alive, not the surrounding page.
+    trailer_drawn: bool,
+    /// Grace period for Store dialogs.
     frames: u64,
     drawn_frame: u64,
     filters: store::query::Filters,
@@ -226,6 +228,7 @@ impl Store {
             trailer: None,
             frames: 0,
             drawn_frame: 0,
+            trailer_drawn: false,
         }
     }
 
@@ -778,12 +781,16 @@ impl Extension for Store {
     }
 
     fn tick(&mut self, _ctx: &mut Ctx) {
+        // Registry ticks follow both desktop and Big Picture rendering.
+        self.micro_end_frame();
+        if !std::mem::take(&mut self.trailer_drawn) {
+            self.stop_trailer();
+        }
         self.frames += 1;
         if self.frames.saturating_sub(self.drawn_frame) > 2 {
             self.cart_browser = None;
             self.cart_popup = None;
             self.gift = None;
-            self.trailer = None;
             self.micro = Default::default();
         }
     }
@@ -919,7 +926,6 @@ impl Extension for Store {
             }
         }
         self.flush_ratings();
-        self.micro_end_frame();
         self.gift_dialog(ui, &t, ctx);
         self.cart_popup_ui(ui, &t, ctx);
     }
@@ -1749,7 +1755,7 @@ impl Store {
             let tr = &trailers[self.shot];
             let source = tr.hls.clone().map(video::Source::Hls).or_else(|| tr.micro_mp4.clone().map(video::Source::Mp4));
             if let Some(src) = source {
-                self.drawn_frame = self.frames;
+                self.trailer_drawn = true;
                 if self.trailer.as_ref().is_none_or(|(url, _)| url != src.url()) {
                     // A picked trailer plays right away (muted until the user
                     // turns sound on once), like Steam; full screen carries over.
@@ -2345,6 +2351,7 @@ impl Store {
         };
         // The registry's idle cleanup also runs while Big Picture draws this player.
         self.drawn_frame = self.frames;
+        self.trailer_drawn = true;
         if self.trailer.as_ref().is_none_or(|(url, _)| url != src.url()) {
             let url = src.url().to_string();
             let mut p = video::Player::new(&self.rt, ui.ctx(), src, video::widget::options(ui.ctx()));

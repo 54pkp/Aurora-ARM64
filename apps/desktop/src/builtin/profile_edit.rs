@@ -53,11 +53,7 @@ pub(super) struct EditState {
     asked: bool,
     /// Waiting for a fresh `ProfileEdit` after saving so stale state isn't re-cloned.
     reloading: bool,
-    /// Saves sent and not answered yet.
-    pending: Vec<ProfileSave>,
-    /// Sent once the saves before them went through (e.g. a background's
-    /// "Full Screen" flag needs the background equipped first).
-    after: Vec<Command>,
+    batch: SaveBatch,
     /// Location lists asked for.
     asked_locations: std::collections::HashSet<(Option<String>, Option<String>)>,
     /// Filter text for background / mini-profile lists.
@@ -70,7 +66,7 @@ pub(super) struct EditState {
 
 impl EditState {
     fn saving(&self) -> bool {
-        !self.pending.is_empty() || self.reloading
+        self.batch.active() || self.reloading
     }
 }
 
@@ -132,6 +128,7 @@ pub(crate) fn restrict_children(before: ProfilePrivacy, p: &mut ProfilePrivacy) 
 
 pub(crate) fn save_kind(command: &Command) -> ProfileSave {
     match command {
+        Command::UploadAvatar { .. } => ProfileSave::Avatar,
         Command::SaveProfileInfo(_) => ProfileSave::Info,
         Command::EquipProfileItem { .. } => ProfileSave::Item,
         Command::SetBackgroundFullScreen { .. } => ProfileSave::BackgroundFlags,
@@ -145,6 +142,89 @@ pub(crate) fn acknowledge(pending: &mut Vec<ProfileSave>, what: ProfileSave) -> 
     let Some(i) = pending.iter().position(|kind| *kind == what) else { return false };
     pending.swap_remove(i);
     true
+}
+
+/// Both editors consume the same kind-only receipts. Reserve the whole batch
+/// before sending anything, including the second step of a background change.
+#[derive(Default)]
+pub(crate) struct SaveBatch {
+    lease: Option<Lease>,
+    pending: Vec<ProfileSave>,
+    after: Vec<Command>,
+    failed: bool,
+}
+
+struct Lease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl SaveBatch {
+    pub(crate) fn active(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    pub(crate) fn begin(
+        &mut self,
+        state: &client::State,
+        now: &[Command],
+        after: Vec<Command>,
+    ) -> Result<(), &'static str> {
+        use std::sync::atomic::Ordering;
+        if !state.online() || state.steam_id == 0 {
+            return Err("Reconnect before saving your profile.");
+        }
+        if now.is_empty()
+            || self.active()
+            || state
+                .profile_write
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return Err("Another save is in progress. Try again later.");
+        }
+        self.lease = Some(Lease(state.profile_write.clone()));
+        self.pending.extend(now.iter().map(save_kind));
+        self.after = after;
+        Ok(())
+    }
+
+    /// None covers a foreign receipt, a partial batch or a prior failure.
+    pub(crate) fn finish<'a>(
+        &mut self,
+        what: ProfileSave,
+        result: &'a Result<(), String>,
+        mut send: impl FnMut(Command),
+    ) -> Option<Result<(), &'a str>> {
+        if !acknowledge(&mut self.pending, what) {
+            return None;
+        }
+        self.failed |= result.is_err();
+        if self.pending.is_empty() && !self.failed {
+            for cmd in std::mem::take(&mut self.after) {
+                self.pending.push(save_kind(&cmd));
+                send(cmd);
+            }
+        }
+        let done = self.pending.is_empty() && !self.failed;
+        if self.pending.is_empty() {
+            *self = Self::default();
+        }
+        match result {
+            Err(e) => Some(Err(e)),
+            Ok(()) if done => Some(Ok(())),
+            Ok(()) => None,
+        }
+    }
+
+    pub(crate) fn interrupt(&mut self) -> bool {
+        let active = self.active();
+        *self = Self::default();
+        active
+    }
 }
 
 impl Profile {
@@ -250,11 +330,13 @@ impl Profile {
     }
 
     fn send_saves(&mut self, ctx: &mut Ctx, now: Vec<Command>, after: Vec<Command>) {
-        self.edit.pending.extend(now.iter().map(save_kind));
+        if let Err(reason) = self.edit.batch.begin(ctx.state, &now, after) {
+            ctx.toast(i18n::tr(reason));
+            return;
+        }
         for c in now {
             ctx.send(c);
         }
-        self.edit.after.extend(after);
     }
 
     fn edit_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -391,8 +473,12 @@ impl Profile {
             });
         });
         if let Some(path) = upload {
-            self.edit.pending.push(ProfileSave::Avatar);
-            ctx.send(Command::UploadAvatar { path });
+            let upload = Command::UploadAvatar { path };
+            if let Err(reason) = self.edit.batch.begin(ctx.state, std::slice::from_ref(&upload), vec![]) {
+                ctx.toast(i18n::tr(reason));
+            } else {
+                ctx.send(upload);
+            }
         }
 
         let tile = vec2(88.0, 88.0);
@@ -727,6 +813,13 @@ impl Profile {
     }
 
     pub(super) fn edit_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })) {
+            self.edit.asked = false;
+            self.edit.reloading = false;
+            if self.edit.batch.interrupt() {
+                ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
+            }
+        }
         if let client::Event::ProfileEdit(res) = event {
             if self.edit.asked {
                 self.edit.reloading = false;
@@ -748,32 +841,16 @@ impl Profile {
             }
             return;
         }
-        if !acknowledge(&mut self.edit.pending, *what) {
-            return;
-        }
-        match result {
-            Ok(()) => {
-                let after = std::mem::take(&mut self.edit.after);
-                self.edit.pending.extend(after.iter().map(save_kind));
-                for c in after {
-                    ctx.send(c);
-                }
-                if !self.edit.pending.is_empty() {
-                    return;
-                }
-                ctx.toast(match what {
-                    ProfileSave::Info => t!("Profile saved"),
-                    ProfileSave::Privacy => t!("Privacy settings saved"),
-                    ProfileSave::Avatar => t!("Avatar changed"),
-                    ProfileSave::Item | ProfileSave::BackgroundFlags | ProfileSave::Theme | ProfileSave::Badge => t!("Profile updated"),
-                });
+        match self.edit.batch.finish(*what, result, |c| ctx.send(c)) {
+            None => return,
+            Some(Ok(())) => {
+                ctx.toast(t!("Profile changes submitted from the desktop were saved."));
                 self.edit.reloading = true;
                 ctx.send(Command::LoadProfileEdit { language: lang() });
                 ctx.send(Command::LoadProfile { steam_id: ctx.state.steam_id });
                 self.requested.remove(&ctx.state.steam_id);
             }
-            Err(e) => {
-                self.edit.after.clear();
+            Some(Err(e)) => {
                 ctx.toast(t!("Steam didn't save it: {error}", error = i18n::tr_dyn(e)));
             }
         }
@@ -1202,6 +1279,71 @@ mod tests {
         p.profile = 3;
         restrict_children(private, &mut p);
         assert_eq!(p, ProfilePrivacy { profile: 3, ..private });
+    }
+
+    #[test]
+    fn profile_batch_two_views_and_reconnect() {
+        let mut state = client::State { steam_id: 7, ..Default::default() };
+        let mut desktop = SaveBatch::default();
+        let mut big = SaveBatch::default();
+        let item = || Command::EquipProfileItem { kind: 0, id: 11 };
+        let flags = || Command::SetBackgroundFullScreen { id: 11, full: true };
+        desktop.begin(&state, &[item()], vec![flags()]).unwrap();
+        assert!(big.begin(&state.clone(), &[item()], vec![flags()]).is_err());
+        let mut sent = Vec::new();
+        assert_eq!(big.finish(ProfileSave::Item, &Ok(()), |c| sent.push(c)), None);
+        assert_eq!(desktop.finish(ProfileSave::Theme, &Ok(()), |c| sent.push(c)), None);
+        assert!(sent.is_empty());
+        assert_eq!(desktop.finish(ProfileSave::Item, &Ok(()), |c| sent.push(c)), None);
+        assert!(matches!(&sent[..], [Command::SetBackgroundFullScreen { id: 11, full: true }]));
+        assert!(big.begin(&state, &[item()], vec![]).is_err());
+        assert_eq!(desktop.finish(ProfileSave::BackgroundFlags, &Ok(()), |_| panic!()), Some(Ok(())));
+        big.begin(&state, &[item()], vec![flags()]).unwrap();
+        state.link = client::Link::Offline;
+        assert!(big.interrupt());
+        assert_eq!(big.finish(ProfileSave::Item, &Ok(()), |_| panic!()), None);
+        assert!(desktop.begin(&state, &[item()], vec![]).is_err());
+        state.link = client::Link::Online;
+        desktop.begin(&state, &[item()], vec![]).unwrap();
+        assert_eq!(desktop.finish(ProfileSave::Item, &Err("failed".into()), |_| panic!()), Some(Err("failed")));
+        assert!(!desktop.active());
+    }
+
+    #[test]
+    fn profile_batch_partial_failure_never_reports_success() {
+        let state = client::State { steam_id: 7, ..Default::default() };
+        let mut batch = SaveBatch::default();
+        for first_fails in [true, false] {
+            let now = [2, 3].map(|kind| Command::EquipProfileItem { kind, id: 22 });
+            batch.begin(&state, &now, vec![]).unwrap();
+            for failed in [first_fails, !first_fails] {
+                let result = if failed { Err("failed".to_owned()) } else { Ok(()) };
+                let ack = batch.finish(ProfileSave::Item, &result, |_| panic!());
+                assert_eq!(ack, failed.then_some(Err("failed")));
+            }
+            assert!(!batch.active());
+        }
+    }
+
+    #[test]
+    fn profile_batch_fresh_snapshot_preserves_other_view_same_field() {
+        let old = ProfileEdit { summary: "base".into(), ..Default::default() };
+        let mut desktop = Some(ProfileEdit { summary: "desktop".into(), ..old.clone() });
+        let mut big = Some(ProfileEdit { summary: "big".into(), ..old.clone() });
+        let mut base_a = Some(old.clone());
+        let mut base_b = Some(old.clone());
+        let mut fresh = desktop.clone().unwrap();
+        fresh.privacy.games = 1;
+        refresh_draft(&mut base_a, &mut desktop, &fresh);
+        refresh_draft(&mut base_b, &mut big, &fresh);
+        assert_eq!(base_a, desktop);
+        assert_eq!(base_b.as_ref(), Some(&fresh));
+        assert_eq!(big.as_ref().unwrap().summary, "big");
+        assert_eq!(big.as_ref().unwrap().privacy.games, 1);
+        assert_ne!(big, base_b);
+        // A reconnect refresh must not turn the unsent draft into a saved base.
+        refresh_draft(&mut base_b, &mut big, &fresh);
+        assert_ne!(big, base_b);
     }
 
     #[test]

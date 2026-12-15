@@ -442,15 +442,18 @@ impl Downloads {
         let finished: Vec<model::DownloadStatus> = ctx.state.downloads.values().filter(|d| !ctx.state.download_held(d.app_id) && matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
         if !finished.is_empty() {
             ui.add_space(12.0);
-            w::section(ui, t, t!("Finished this session"), None);
+            w::section(ui, t, t!("Download results"), None);
             for d in finished {
                 let name = ctx.state.app_name(d.app_id).unwrap_or_default().to_string();
                 ui.horizontal(|ui| {
-                    let (icon, color) = if d.error.is_some() { (ui::icons::WARNING, t.danger) } else { (ui::icons::CHECK, t.play) };
+                    let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
+                    let (icon, color) = if failed { (ui::icons::WARNING, t.danger) } else { (ui::icons::CHECK, t.play) };
                     ui.label(w::text(icon, 16.0, color));
                     ui.label(w::text_medium(name, 14.0, t.text));
                     if let Some(e) = &d.error {
                         ui.label(w::text(i18n::tr_dyn(e), 12.5, t.danger));
+                    } else if failed {
+                        ui.label(w::text(t!("Failed"), 12.5, t.danger));
                     } else {
                         // What came over the network (an update's own size).
                         let size = if d.download_total > 0 { d.download_total } else { d.disk_total };

@@ -357,16 +357,38 @@ pub fn screenshots_dir(steam_root: &std::path::Path, account_id: u32, app_id: Ap
     }
 }
 
-fn screenshot_dirs_for(steam_root: &std::path::Path, account_id: u32, app_id: AppId) -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
-    if !steam_root.as_os_str().is_empty() && account_id != 0 {
-        dirs.push(screenshots_dir(steam_root, account_id, app_id));
+// Automatic picks must never include the ownerless legacy folder. That
+// folder is a separate, explicit choice in the two gallery views.
+fn account_remote(root: &std::path::Path, account_id: u32) -> Option<std::path::PathBuf> {
+    (root.is_absolute() && account_id != 0)
+        .then(|| root.join("userdata").join(account_id.to_string()).join("760/remote"))
+}
+
+fn real_dirs(root: &std::path::Path, dir: &std::path::Path) -> bool {
+    let Ok(relative) = dir.strip_prefix(root) else { return false };
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else { return false };
+        cursor.push(name);
+        if !std::fs::symlink_metadata(&cursor).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
     }
-    let fallback = crate::store::config_dir().join("screenshots").join(app_id.to_string());
-    if !dirs.contains(&fallback) {
-        dirs.push(fallback);
-    }
-    dirs
+    true
+}
+
+pub fn current_screenshot_folder(root: &std::path::Path, account_id: u32, app_id: AppId) -> Option<std::path::PathBuf> {
+    let dir = account_remote(root, account_id)?.join(app_id.to_string()).join("screenshots");
+    real_dirs(root, &dir).then_some(dir)
+}
+
+#[test]
+fn automatic_screenshot_sources_need_an_account_root() {
+    let root = if cfg!(windows) { std::path::Path::new("D:/fixture") } else { std::path::Path::new("/fixture") };
+    assert!(account_remote(root, 0).is_none());
+    assert!(account_remote(std::path::Path::new("relative"), 7).is_none());
+    assert_eq!(account_remote(root, 7).unwrap(), root.join("userdata/7/760/remote"));
+    assert_ne!(account_remote(root, 7), account_remote(root, 8));
 }
 
 fn reserve_screenshot_file(dir: &std::path::Path) -> Result<(std::path::PathBuf, std::fs::File), String> {
@@ -430,7 +452,7 @@ fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: V
 pub fn list_screenshots(steam_root: &std::path::Path, account_id: u32, app_id: AppId) -> Vec<LocalScreenshot> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for dir in screenshot_dirs_for(steam_root, account_id, app_id) {
+    if let Some(dir) = current_screenshot_folder(steam_root, account_id, app_id) {
         collect_screenshots_in(&dir, &mut seen, &mut out);
     }
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
@@ -441,7 +463,7 @@ fn collect_screenshots_in(dir: &std::path::Path, seen: &mut std::collections::BT
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -468,11 +490,11 @@ pub fn list_all_screenshots() -> Vec<(AppId, LocalScreenshot)> {
 }
 
 pub(crate) fn last_screenshot(steam_root: Option<&std::path::Path>, account_id: u32) -> Option<LocalScreenshot> {
-    let mut shots = list_all_screenshots();
-    if let Some(root) = steam_root.filter(|root| !root.as_os_str().is_empty() && account_id != 0) {
-        let remote = root.join("userdata").join(account_id.to_string()).join("760").join("remote");
-        collect_screenshot_library(&remote, true, &mut shots);
-    }
+    let root = steam_root?;
+    let remote = account_remote(root, account_id)?;
+    if !real_dirs(root, &remote) { return None; }
+    let mut shots = Vec::new();
+    collect_screenshot_library(&remote, true, &mut shots);
     shots.into_iter().map(|(_, s)| s).max_by(|a, b| {
         a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name))
     })
@@ -491,6 +513,7 @@ fn collect_screenshot_library(base: &std::path::Path, steam_layout: bool, out: &
         };
         let mut per_app = Vec::new();
         let dir = if steam_layout { entry.path().join("screenshots") } else { entry.path() };
+        if steam_layout && !real_dirs(base, &dir) { continue; }
         collect_screenshots_in(&dir, &mut seen, &mut per_app);
         for s in per_app {
             out.push((app_id, s));

@@ -778,9 +778,7 @@ impl Profile {
         let Ok(mut games) = result else { return };
         // Your own profile: fall back to this PC's play history.
         if games.is_empty() && id == ctx.state.steam_id {
-            games = ctx
-                .local
-                .games
+            games = crate::offline_ui::personal_games(ctx.state, ctx.local)
                 .iter()
                 .map(|g| model::PlayerGame { app_id: g.app_id, name: g.name.clone(), playtime_minutes: g.playtime_minutes.unwrap_or(0), playtime_2weeks: 0, last_played: g.last_played, icon: None })
                 .collect();

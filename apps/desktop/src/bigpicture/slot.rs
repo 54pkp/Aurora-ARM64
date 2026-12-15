@@ -1,0 +1,279 @@
+//! An explicit installation is scoped to this visit, never a global preference.
+use super::{BigPicture, Frame, Page, SteamApp, paint, screens};
+use egui::{Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use local::odin_storage::{self, GameTarget, LibraryId};
+use model::{AppId, InstalledGame, SteamId};
+use std::path::PathBuf;
+use ui::{icons, widgets as w};
+
+pub(super) struct Slot<V = LibraryId> {
+    app: Option<AppId>,
+    picked: Option<Pick<V>>,
+}
+
+struct Pick<V> {
+    owner: SteamId,
+    root: PathBuf,
+    dir: PathBuf,
+    volume: V,
+}
+
+impl<V> Default for Slot<V> {
+    fn default() -> Self {
+        Self {
+            app: None,
+            picked: None,
+        }
+    }
+}
+
+impl<V: PartialEq> Slot<V> {
+    pub(super) fn retire(&mut self) {
+        // A vanished selection must not silently turn into the remaining copy.
+        self.picked = None;
+    }
+
+    pub(super) fn active(&self, id: AppId) -> bool {
+        self.app == Some(id)
+    }
+
+    fn resolve<'a>(
+        &self,
+        id: AppId,
+        owner: SteamId,
+        rows: &'a [InstalledGame],
+        scan: impl FnOnce(&std::path::Path) -> Option<V>,
+    ) -> Option<&'a InstalledGame> {
+        let pick = self.picked.as_ref()?;
+        if !self.active(id) || owner == 0 || pick.owner != owner {
+            return None;
+        }
+        let game = local::odin_verify::manual_targets(id, rows)
+            .find(|g| g.library == pick.root && g.install_dir == pick.dir)?;
+        (scan(&game.library).as_ref() == Some(&pick.volume)).then_some(game)
+    }
+}
+
+impl Slot {
+    pub(super) fn selected<'a>(&self, app: &'a SteamApp, id: AppId) -> Option<&'a InstalledGame> {
+        self.resolve(id, app.state.steam_id, &app.local.installations, |root| {
+            odin_storage::scanned_library(root).ok()
+        })
+    }
+
+    pub(super) fn valid_now(&self, app: &SteamApp, id: AppId) -> bool {
+        if !self.active(id) {
+            return true;
+        }
+        self.selected(app, id)
+            .zip(self.picked.as_ref())
+            .is_some_and(|(game, pick)| present(game, &pick.volume))
+    }
+}
+
+fn present(game: &InstalledGame, volume: &LibraryId) -> bool {
+    let Some(folder) = game.install_dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    odin_storage::recheck(&game.library, Some(volume))
+        .and_then(|lib| lib.check_game(folder, GameTarget::Existing))
+        .is_ok_and(|file| file.is_some())
+}
+
+pub(super) fn multiple(app: &SteamApp, id: AppId) -> bool {
+    !app.demo
+        && app
+            .local
+            .installations
+            .iter()
+            .filter(|g| g.app_id == id)
+            .nth(1)
+            .is_some()
+}
+
+pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> Option<f32> {
+    let id = match bp.page() {
+        Page::Game(id)
+        | Page::GameManage(id)
+        | Page::GameLanguage(id)
+        | Page::Compatibility(id) => id,
+        _ => return None,
+    };
+    if !bp.slot.active(id) {
+        if !multiple(f.app, id) {
+            return None;
+        }
+        bp.slot = Slot {
+            app: Some(id),
+            picked: None,
+        };
+    }
+    if bp.slot.selected(f.app, id).is_some() {
+        return None;
+    }
+    bp.slot.retire();
+    bp.manage = Default::default();
+    bp.compat_cache = None;
+    bp.odin_display_cache = None;
+    let owner = f.app.state.steam_id;
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
+    let mut y = top + 24.0 * s;
+    screens::heading(ui, f, &mut y, t!("Choose an installed copy"));
+    y = paint::wrapped(ui.painter(), pos2(left, y), t!("This choice applies to this visit. Branch and DLC preferences are shared across copies."),
+        w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+    let back = Id::unique(("slot-back", owner, id));
+    bp.preferred = Some(back);
+    if screens::compact_row(
+        bp,
+        ui,
+        f,
+        back,
+        Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+        icons::X,
+        t!("Back"),
+        "",
+    )
+    .activated
+    {
+        bp.back(f.now);
+        return Some(y - top + 80.0 * s);
+    }
+    y += 76.0 * s;
+    let mut count = 0;
+    for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
+        let Ok(volume) = odin_storage::scanned_library(&game.library) else {
+            continue;
+        };
+        if owner == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+            continue;
+        }
+        count += 1;
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            &game.install_dir.display().to_string(),
+            w::font(19.0 * s),
+            f.t.text,
+            width,
+            usize::MAX,
+        )
+        .bottom()
+            + 6.0 * s;
+        let key = Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
+        let label = if game.state == model::InstallState::UpdateRequired {
+            t!("Update required")
+        } else {
+            t!("Installed")
+        };
+        let hit = screens::compact_row(
+            bp,
+            ui,
+            f,
+            key,
+            Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+            icons::DRIVES,
+            label,
+            &ui::bytes(game.size_on_disk),
+        );
+        y += 80.0 * s;
+        if hit.activated
+            && ui.is_enabled()
+            && super::handoff::focused(ui.ctx())
+            && !bp.launch_dialog
+            && bp.menu.is_none()
+            && bp.quick_access.is_none()
+        {
+            bp.focus.pause_frame();
+            bp.focus.current = None;
+            if present(game, &volume) {
+                bp.slot.picked = Some(Pick {
+                    owner,
+                    root: game.library.clone(),
+                    dir: game.install_dir.clone(),
+                    volume,
+                });
+            } else {
+                f.actions.push(extensions::Action::Toast(
+                    t!("Install folder unavailable").into(),
+                ));
+            }
+            ui.ctx().request_repaint();
+            return Some(y - top);
+        }
+    }
+    if count == 0 {
+        screens::heading(ui, f, &mut y, t!("Install folder unavailable"));
+    }
+    Some(y - top + 32.0 * s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(root: &str) -> InstalledGame {
+        let library = PathBuf::from(root);
+        InstalledGame {
+            app_id: 42,
+            name: "同名".into(),
+            install_dir: library.join("steamapps/common/Same"),
+            library,
+            size_on_disk: 1,
+            last_updated: Some(5),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn home_manage_starts_a_new_visit_without_resetting_nested_management() {
+        let mut bp = BigPicture::default();
+        bp.slot.app = Some(42);
+        bp.open(Page::GameManage(42), 1.0);
+        assert!(!bp.slot.active(42));
+        bp.back(2.0);
+        bp.open(Page::Game(42), 3.0);
+        bp.slot.app = Some(42);
+        bp.open(Page::GameManage(42), 4.0);
+        assert!(bp.slot.active(42));
+    }
+
+    #[test]
+    fn manual_slot_never_falls_back_to_the_other_volume() {
+        let a = game("/internal");
+        let mut b = game("/sd");
+        b.state = model::InstallState::UpdateRequired;
+        let mut slot = Slot {
+            app: Some(42),
+            picked: Some(Pick {
+                owner: 7,
+                root: b.library.clone(),
+                dir: b.install_dir.clone(),
+                volume: 9,
+            }),
+        };
+        let scan = |_: &std::path::Path| Some(9);
+        for pair in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            let picked = slot.resolve(42, 7, &pair, scan).unwrap();
+            assert_eq!(picked.install_dir, b.install_dir);
+            assert_eq!(picked.state, model::InstallState::UpdateRequired);
+            assert!(slot.resolve(42, 8, &pair, scan).is_none());
+            assert!(slot.resolve(42, 7, &pair, |_| Some(10)).is_none());
+            assert!(slot.resolve(42, 7, &pair, |_| None).is_none());
+            assert!(slot.resolve(43, 7, &pair, scan).is_none());
+        }
+        assert!(slot.resolve(42, 7, &[a], scan).is_none());
+        assert!(slot.resolve(42, 7, &[b.clone(), b.clone()], scan).is_none());
+        let mut changed = b.clone();
+        changed.install_dir.set_file_name("Different");
+        assert!(slot.resolve(42, 7, &[changed], scan).is_none());
+        slot.retire();
+        assert!(slot.active(42));
+        assert!(slot.resolve(42, 7, &[b], scan).is_none());
+    }
+}

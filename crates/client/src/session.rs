@@ -1154,6 +1154,9 @@ struct Online {
     workshop_events: std::sync::Arc<login_events::LoginEvents>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     workshop_since: u64,
+    // Revoke writes on disconnect and older reads when a fresher snapshot is requested.
+    profile_events: login_events::LoginEvents,
+    profile_read: Option<login_events::LoginEvents>,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1332,6 +1335,8 @@ async fn online(
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         workshop_since: download_login,
+        profile_events: login_events::LoginEvents::new(sink),
+        profile_read: None,
         family_events: login_events::LoginEvents::new(sink),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
@@ -2106,7 +2111,9 @@ async fn online(
                 Some(Command::LoadMyListings) => st.my_listings(sink),
                 Some(Command::LoadProfileEdit { language }) => {
                     let conn = st.conn.clone();
-                    st.with_web(sink, move |web, sink| async move {
+                    // Only the latest requested snapshot may refresh the editors.
+                    let read = st.profile_read.insert(login_events::LoginEvents::new(sink)).events.clone();
+                    st.with_web(&read, move |web, sink| async move {
                         let r = match web {
                             Ok(w) => crate::profile_edit::load(&w, &conn, &language).await,
                             Err(e) => Err(e),
@@ -2114,21 +2121,21 @@ async fn online(
                         sink(Event::ProfileEdit(r));
                     })
                 }
-                Some(Command::SaveProfileInfo(e)) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::SaveProfileInfo(e)) => st.with_web(&st.profile_events.events, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => crate::profile_edit::save_info(&w, &e).await,
                         Err(e) => Err(e),
                     };
                     sink(Event::ProfileSaved { what: model::ProfileSave::Info, result });
                 }),
-                Some(Command::SaveProfilePrivacy(p)) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::SaveProfilePrivacy(p)) => st.with_web(&st.profile_events.events, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => crate::profile_edit::save_privacy(&w, &p).await,
                         Err(e) => Err(e),
                     };
                     sink(Event::ProfileSaved { what: model::ProfileSave::Privacy, result });
                 }),
-                Some(Command::UploadAvatar { path }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::UploadAvatar { path }) => st.with_web(&st.profile_events.events, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => match crate::profile_edit::read_avatar_file(&path) {
                             Ok((bytes, name)) => crate::profile_edit::upload_avatar(&w, bytes, &name).await,
@@ -2139,28 +2146,28 @@ async fn online(
                     sink(Event::ProfileSaved { what: model::ProfileSave::Avatar, result });
                 }),
                 Some(Command::EquipProfileItem { kind, id }) => {
-                    let (conn, sink) = (st.conn.clone(), sink.clone());
+                    let (conn, sink) = (st.conn.clone(), st.profile_events.events.clone());
                     tokio::spawn(async move {
                         let result = crate::profile_edit::equip(&conn, kind, id).await;
                         sink(Event::ProfileSaved { what: model::ProfileSave::Item, result });
                     });
                 }
                 Some(Command::SetBackgroundFullScreen { id, full }) => {
-                    let (conn, sink) = (st.conn.clone(), sink.clone());
+                    let (conn, sink) = (st.conn.clone(), st.profile_events.events.clone());
                     tokio::spawn(async move {
                         let result = crate::profile_edit::set_background_full(&conn, id, full).await;
                         sink(Event::ProfileSaved { what: model::ProfileSave::BackgroundFlags, result });
                     });
                 }
                 Some(Command::SetFavoriteBadge { badge }) => {
-                    let (conn, sink) = (st.conn.clone(), sink.clone());
+                    let (conn, sink) = (st.conn.clone(), st.profile_events.events.clone());
                     tokio::spawn(async move {
                         let result = crate::profile_edit::set_favorite_badge(&conn, badge).await;
                         sink(Event::ProfileSaved { what: model::ProfileSave::Badge, result });
                     });
                 }
                 Some(Command::SetProfileTheme(theme)) => {
-                    let (conn, sink) = (st.conn.clone(), sink.clone());
+                    let (conn, sink) = (st.conn.clone(), st.profile_events.events.clone());
                     tokio::spawn(async move {
                         let result = crate::profile_edit::set_theme(&conn, &theme).await;
                         sink(Event::ProfileSaved { what: model::ProfileSave::Theme, result });
@@ -5419,6 +5426,8 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
+        self.profile_read = None;
+        self.profile_events = login_events::LoginEvents::new(sink);
         self.family_events = login_events::LoginEvents::new(sink);
         self.inbox = Inbox::default();
         self.cart = Default::default();
@@ -5483,6 +5492,9 @@ impl Online {
             self.family_since = crate::download::held::ticket();
             self.workshop_since = crate::download::held::ticket();
         }
+        // Retire any reads issued while disconnected before announcing the new transport.
+        self.profile_read = None;
+        self.profile_events = login_events::LoginEvents::new(sink);
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }

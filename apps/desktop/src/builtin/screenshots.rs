@@ -1,10 +1,8 @@
 //! Desktop Screenshots Manager (`View -> Screenshots`).
 //!
-//! Scans both Aurora-captured screenshots and local Steam `userdata/*/760/remote/*/screenshots`
-//! folders. Decodes images manually with strict dimension and memory caps (refusing symlinks)
-//! without installing an egui `file://` image loader.
+//! Show the selected account or, on explicit request, unassigned local
+//! screenshots. Neither source implies permission to delete shared files.
 
-use client::ingame::LocalScreenshot;
 use egui::{Align, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
@@ -30,14 +28,48 @@ struct ShotEntry {
     app_id: AppId,
     name: String,
     path: PathBuf,
-    thumb: Option<PathBuf>,
     modified: u64,
-    from_steam_userdata: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scope {
+    owner: Option<model::SteamId>,
+    root: PathBuf,
+    shared: bool,
+}
+
+impl Scope {
+    fn new(owner: Option<model::SteamId>, steam: &Path, shared: bool) -> Self {
+        let owner = owner.filter(|id| model::account_id(*id) != 0);
+        let shared = owner.is_some() && shared;
+        let root = if shared || owner.is_none() { PathBuf::new() } else { steam.to_owned() };
+        Self { owner, root, shared }
+    }
+
+    fn album(&self, config: impl FnOnce() -> PathBuf) -> Option<(PathBuf, PathBuf)> {
+        if self.shared {
+            let root = config();
+            return root.is_absolute().then(|| (root.clone(), root.join("screenshots")));
+        }
+        let id = model::account_id(self.owner?);
+        self.root.is_absolute().then(|| {
+            let remote = self.root.join("userdata").join(id.to_string()).join("760/remote");
+            (self.root.clone(), remote)
+        })
+    }
+}
+
+fn game_filter(arg: Option<&str>) -> Option<AppId> {
+    arg.and_then(|a| a.trim().parse().ok())
+}
+
+fn visible(shots: &[ShotEntry], game: Option<AppId>, path: &Path) -> bool {
+    shots.iter().any(|s| game.is_none_or(|id| id == s.app_id) && s.path == path)
 }
 
 enum DecodeResult {
     Thumb { key: PathBuf, image: Result<egui::ColorImage, String> },
-    Full { key: PathBuf, image: Result<egui::ColorImage, String> },
+    Full { key: PathBuf, serial: u64, image: Result<egui::ColorImage, String> },
 }
 
 pub struct Screenshots {
@@ -46,7 +78,10 @@ pub struct Screenshots {
     tx: mpsc::UnboundedSender<DecodeResult>,
     rx: mpsc::UnboundedReceiver<DecodeResult>,
     shots: Vec<ShotEntry>,
-    loaded_once: bool,
+    scope: Option<Scope>,
+    root: PathBuf,
+    unavailable: bool,
+    serial: u64,
     filter_app: Option<AppId>,
     sort: ShotSort,
     thumbs: HashMap<PathBuf, Option<TextureHandle>>,
@@ -65,7 +100,10 @@ impl Screenshots {
             tx,
             rx,
             shots: Vec::new(),
-            loaded_once: false,
+            scope: None,
+            root: PathBuf::new(),
+            unavailable: false,
+            serial: 0,
             filter_app: None,
             sort: ShotSort::Newest,
             thumbs: HashMap::new(),
@@ -76,46 +114,47 @@ impl Screenshots {
         }
     }
 
-    fn reload(&mut self, ctx: &Ctx) {
-        self.loaded_once = true;
-        let mut all = Vec::new();
-        let mut seen = HashSet::new();
-        for (app_id, s) in client::ingame::list_all_screenshots() {
-            if seen.insert(s.path.clone()) {
-                all.push(ShotEntry {
-                    app_id,
-                    name: s.name,
-                    path: s.path,
-                    thumb: s.thumb,
-                    modified: s.modified,
-                    from_steam_userdata: false,
-                });
-            }
-        }
-        if !ctx.local.steam_root.as_os_str().is_empty() {
-            for (app_id, s) in scan_steam_userdata_screenshots(&ctx.local.steam_root, ctx.state.steam_id, &ctx.local.accounts) {
-                if seen.insert(s.path.clone()) {
-                    all.push(ShotEntry {
-                        app_id,
-                        name: s.name,
-                        path: s.path,
-                        thumb: s.thumb,
-                        modified: s.modified,
-                        from_steam_userdata: true,
-                    });
-                }
-            }
-        }
-        self.shots = all;
+    fn reset(&mut self) {
+        // Dropping the old receiver also rejects late A → B → A completions.
+        (self.tx, self.rx) = mpsc::unbounded_channel();
+        self.scope = None;
+        self.root.clear();
+        self.shots.clear();
+        self.thumbs.clear();
+        self.in_flight.clear();
+        self.close_viewer();
     }
 
-    fn decode_image_capped(path: &Path, max_thumb: Option<(u32, u32)>) -> Result<egui::ColorImage, String> {
-        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("Refused non-regular file or symlink".into());
+    fn backup_path(&self, path: &Path) -> bool {
+        visible(&self.shots, self.filter_app, path) && Folder::image(&self.root, path).is_ok()
+    }
+
+    fn close_viewer(&mut self) {
+        self.viewer = None;
+        self.viewer_tex = None;
+        self.viewer_err = None;
+        self.serial = self.serial.wrapping_add(1);
+    }
+
+    fn reload(&mut self, scope: Scope) {
+        self.reset();
+        self.unavailable = false;
+        if let Some((root, album)) = scope.album(|| directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+            .map(|dirs| dirs.config_dir().to_owned()).unwrap_or_else(client::store::config_dir)) {
+            match scan(&root, &album, scope.shared) {
+                Ok(shots) => self.shots = shots,
+                Err(e) => self.unavailable = e.kind() != std::io::ErrorKind::NotFound || !root.is_dir(),
+            }
+            self.root = root;
+        } else {
+            self.unavailable = true;
         }
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        Self::decode_file(file, max_thumb)
+        self.scope = Some(scope);
+    }
+
+    fn decode_image_capped(root: &Path, path: &Path, size: (u32, u32)) -> Result<egui::ColorImage, String> {
+        let file = Folder::image(root, path).map_err(|e| e.to_string())?;
+        Self::decode_file(file, Some(size))
     }
 
     pub(crate) fn decode_file(file: std::fs::File, max_thumb: Option<(u32, u32)>) -> Result<egui::ColorImage, String> {
@@ -139,30 +178,37 @@ impl Screenshots {
         Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
     }
 
-    fn request_thumb(&mut self, key: &Path, src: &Path) {
+    fn request_thumb(&mut self, key: &Path) {
         if self.thumbs.contains_key(key) || !self.in_flight.insert(key.to_path_buf()) {
             return;
         }
         let key_owned = key.to_path_buf();
-        let src_owned = src.to_path_buf();
+        let root = self.root.clone();
         let tx = self.tx.clone();
         let egui_ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
-            let image = Self::decode_image_capped(&src_owned, Some((420, 260)));
+            if tx.is_closed() { return; }
+            let thumb = key_owned.parent().zip(key_owned.file_name())
+                .map(|(dir, name)| dir.join("thumbnails").join(name));
+            let image = thumb.and_then(|path| Self::decode_image_capped(&root, &path, (420, 260)).ok())
+                .map(Ok).unwrap_or_else(|| Self::decode_image_capped(&root, &key_owned, (420, 260)));
             let _ = tx.send(DecodeResult::Thumb { key: key_owned, image });
             egui_ctx.request_repaint();
         });
     }
 
     fn request_full(&mut self, path: &Path) {
+        let root = self.root.clone();
+        let serial = self.serial;
         let key_owned = path.to_path_buf();
         self.viewer_tex = None;
         self.viewer_err = None;
         let tx = self.tx.clone();
         let egui_ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
-            let image = Self::decode_image_capped(&key_owned, Some((1920, 1200)));
-            let _ = tx.send(DecodeResult::Full { key: key_owned, image });
+            if tx.is_closed() { return; }
+            let image = Self::decode_image_capped(&root, &key_owned, (1920, 1200));
+            let _ = tx.send(DecodeResult::Full { key: key_owned, serial, image });
             egui_ctx.request_repaint();
         });
     }
@@ -182,16 +228,16 @@ impl Screenshots {
                         }
                     }
                 }
-                DecodeResult::Full { key, image } => {
-                    if self.viewer.as_ref() == Some(&key) {
+                DecodeResult::Full { key, serial, image } => {
+                    if self.serial == serial && self.viewer.as_ref() == Some(&key) {
                         match image {
                             Ok(ci) => {
                                 let h = egui_ctx.load_texture(format!("shot-full:{}", key.display()), ci, TextureOptions::LINEAR);
                                 self.viewer_tex = Some((key, h));
                                 self.viewer_err = None;
                             }
-                            Err(e) => {
-                                self.viewer_err = Some(e);
+                            Err(_) => {
+                                self.viewer_err = Some(t!("Preview unavailable").to_owned());
                             }
                         }
                     }
@@ -201,64 +247,104 @@ impl Screenshots {
     }
 }
 
-fn scan_steam_userdata_screenshots(
-    steam_root: &Path,
-    steam_id: model::SteamId,
-    accounts: &[model::LocalAccount],
-) -> Vec<(AppId, LocalScreenshot)> {
-    let mut account_ids = Vec::new();
-    if steam_id != 0 {
-        account_ids.push(model::account_id(steam_id));
-    }
-    for a in accounts {
-        let id = model::account_id(a.steam_id);
-        if id != 0 && !account_ids.contains(&id) {
-            account_ids.push(id);
+// Keep an open handle while listing each directory. As in Big Picture, anchor
+// every component below the configured root, including thumbnails, on Linux.
+struct Folder {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    handle: std::fs::File,
+}
+
+impl Folder {
+    fn open(root: &Path, path: &Path) -> std::io::Result<Self> {
+        use std::io::ErrorKind::InvalidInput;
+        let relative = path.strip_prefix(root).map_err(|_| InvalidInput)?;
+        #[cfg(target_os = "linux")]
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        let mut handle = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(root)?;
+        #[cfg(not(target_os = "linux"))]
+        let mut cursor = root.to_owned();
+        for part in relative.components() {
+            let std::path::Component::Normal(name) = part else { return Err(InvalidInput.into()) };
+            #[cfg(target_os = "linux")]
+            {
+                handle = std::fs::OpenOptions::new().read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(Self::fd(&handle).join(name))?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                cursor.push(name);
+                if !std::fs::symlink_metadata(&cursor)?.is_dir() { return Err(InvalidInput.into()); }
+            }
         }
+        Ok(Self {
+            path: path.to_owned(),
+            #[cfg(target_os = "linux")]
+            handle,
+        })
     }
+
+    #[cfg(target_os = "linux")]
+    fn fd(file: &std::fs::File) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+
+    fn anchor(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        { Self::fd(&self.handle) }
+        #[cfg(not(target_os = "linux"))]
+        { self.path.clone() }
+    }
+
+    fn image(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+        use std::io::ErrorKind::InvalidInput;
+        let parent = Self::open(root, path.parent().ok_or(InvalidInput)?)?;
+        let entry = parent.anchor().join(path.file_name().ok_or(InvalidInput)?);
+        if !std::fs::symlink_metadata(&entry)?.is_file() { return Err(InvalidInput.into()); }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(entry)?;
+        if !file.metadata()?.is_file() { return Err(InvalidInput.into()); }
+        Ok(file)
+    }
+}
+
+fn scan(root: &Path, album: &Path, shared: bool) -> std::io::Result<Vec<ShotEntry>> {
+    let base = Folder::open(root, album)?;
     let mut out = Vec::new();
-    for acct in account_ids {
-        let remote = steam_root.join("userdata").join(acct.to_string()).join("760").join("remote");
-        let Ok(app_dirs) = std::fs::read_dir(&remote) else { continue };
-        for app_entry in app_dirs.flatten() {
-            let Ok(ft) = app_entry.file_type() else { continue };
-            if ft.is_symlink() || !ft.is_dir() {
-                continue;
-            }
-            let Some(app_id) = app_entry.file_name().to_str().and_then(|s| s.parse::<AppId>().ok()) else {
-                continue;
-            };
-            let shot_dir = app_entry.path().join("screenshots");
-            if let Ok(meta) = std::fs::symlink_metadata(&shot_dir) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-            let Ok(files) = std::fs::read_dir(&shot_dir) else { continue };
-            for f in files.flatten() {
-                let p = f.path();
-                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-                if m.file_type().is_symlink() || !m.is_file() {
-                    continue;
-                }
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
-                    continue;
-                }
-                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let thumb_cand = shot_dir.join("thumbnails").join(&name);
-                let thumb = std::fs::symlink_metadata(&thumb_cand)
-                    .ok()
-                    .is_some_and(|tm| !tm.file_type().is_symlink() && tm.is_file())
-                    .then_some(thumb_cand);
-                let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-                out.push((app_id, LocalScreenshot { path: p, thumb, name, modified }));
-            }
+    for game in std::fs::read_dir(base.anchor())? {
+        let game = game?;
+        if !game.file_type()?.is_dir() { continue; }
+        let Some(app_id) = game.file_name().to_str().and_then(|s| s.parse::<AppId>().ok()) else { continue };
+        let mut path = album.join(game.file_name());
+        if !shared { path.push("screenshots"); }
+        let dir = match Folder::open(root, &path) {
+            Ok(dir) => dir,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => continue,
+            #[cfg(target_os = "linux")]
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => continue,
+            Err(e) => return Err(e),
+        };
+        for file in std::fs::read_dir(dir.anchor())? {
+            let file = file?;
+            if !file.file_type()?.is_file() { continue; }
+            let path = dir.path.join(file.file_name());
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") { continue; }
+            let name = file.file_name().to_string_lossy().into_owned();
+            let modified = file.metadata()?.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            out.push(ShotEntry { app_id, path, name, modified });
         }
     }
-    out
+    Ok(out)
 }
 
 impl Extension for Screenshots {
@@ -277,20 +363,30 @@ impl Extension for Screenshots {
         vec![PageSpec::new("screenshots", "Screenshots", icons::CAMERA).hidden().order(68)]
     }
 
+    fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedOut { .. } | client::Event::LoggedIn { .. }) {
+            self.reset();
+        }
+    }
+
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
-        self.filter_app = arg.and_then(|a| a.parse::<AppId>().ok());
-        self.loaded_once = false;
+        self.reset();
+        self.filter_app = game_filter(arg);
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
-        self.drain_decoded(ui.ctx());
-        if !self.loaded_once {
-            self.reload(ctx);
+        let owner = (client::store::preview_root().is_none()
+            && ctx.state.phase == client::state::Phase::LoggedIn && ctx.state.account != "demo")
+            .then_some(ctx.state.steam_id).filter(|id| model::account_id(*id) != 0);
+        let shared = self.scope.as_ref().is_some_and(|s| s.owner == owner && s.shared);
+        let scope = Scope::new(owner, &ctx.local.steam_root, shared);
+        if self.scope.as_ref() != Some(&scope) {
+            self.reload(scope);
         }
+        self.drain_decoded(ui.ctx());
 
         let mut open_shot: Option<PathBuf> = None;
-        let mut delete_shot: Option<PathBuf> = None;
         let mut reload_now = false;
 
         egui::Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
@@ -304,6 +400,21 @@ impl Extension for Screenshots {
             });
             ui.add_space(10.0);
 
+            ui.horizontal_wrapped(|ui| {
+                if w::chip(ui, &t, t!("Current account"), !shared).clicked() && shared {
+                    self.reload(Scope::new(owner, &ctx.local.steam_root, false));
+                }
+                if owner.is_some() && w::chip(ui, &t, t!("Shared local screenshots"), shared).clicked() && !shared {
+                    self.reload(Scope::new(owner, &ctx.local.steam_root, true));
+                }
+            });
+            if self.scope.as_ref().is_some_and(|s| s.shared) {
+                ui.label(w::text(t!("These older screenshots have no account information. Open the folder to back them up manually."), 13.0, t.text_dim));
+            }
+            if self.unavailable {
+                ui.label(w::text(t!("Screenshot folder unavailable. Check the account or storage and refresh."), 13.0, t.text_dim));
+            }
+            let previous = self.filter_app;
             let mut app_counts: BTreeMap<AppId, usize> = BTreeMap::new();
             for s in &self.shots {
                 *app_counts.entry(s.app_id).or_insert(0) += 1;
@@ -349,6 +460,9 @@ impl Extension for Screenshots {
             });
             ui.add_space(12.0);
 
+            if previous != self.filter_app {
+                self.close_viewer();
+            }
             let mut visible: Vec<ShotEntry> = self
                 .shots
                 .iter()
@@ -361,6 +475,7 @@ impl Extension for Screenshots {
                 ShotSort::Name => visible.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             }
 
+            if self.unavailable { return; }
             if visible.is_empty() {
                 w::empty(ui, &t, icons::CAMERA, t!("No screenshots yet"), t!("Take screenshots in-game with F12 or from the Shift+Tab overlay."));
                 return;
@@ -375,8 +490,7 @@ impl Extension for Screenshots {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for shot in row {
-                            let src = shot.thumb.as_deref().unwrap_or(&shot.path);
-                            self.request_thumb(&shot.path, src);
+                            self.request_thumb(&shot.path);
                             let game_name = ctx
                                 .state
                                 .app_name(shot.app_id)
@@ -403,6 +517,9 @@ impl Extension for Screenshots {
                                                 Color32::WHITE,
                                             );
                                         }
+                                        None if self.thumbs.contains_key(&shot.path) => {
+                                            ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
+                                        }
                                         None => {
                                             w::skeleton(ui, &t, img_rect, CornerRadius::same(4));
                                         }
@@ -416,11 +533,8 @@ impl Extension for Screenshots {
                                         let when = if shot.modified > 0 { ui::date(shot.modified) } else { shot.name.clone() };
                                         ui.add(egui::Label::new(w::text(when, 11.5, t.text_dim)).truncate());
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if !shot.from_steam_userdata && w::icon_button(ui, &t, icons::TRASH, t!("Delete"), false, 0).clicked() {
-                                                delete_shot = Some(shot.path.clone());
-                                            }
                                             if w::icon_button(ui, &t, icons::FOLDER, t!("Open folder"), false, 0).clicked() {
-                                                if let Some(dir) = shot.path.parent() {
+                                                if self.backup_path(&shot.path) && let Some(dir) = shot.path.parent() {
                                                     let _ = open::that_detached(dir);
                                                 }
                                             }
@@ -439,24 +553,12 @@ impl Extension for Screenshots {
         });
 
         if reload_now {
-            self.thumbs.clear();
-            self.in_flight.clear();
-            self.reload(ctx);
-        }
-        if let Some(path) = open_shot {
+            if let Some(scope) = self.scope.clone() { self.reload(scope); }
+            ui.ctx().request_repaint();
+        } else if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, p)) {
+            self.close_viewer();
             self.viewer = Some(path.clone());
             self.request_full(&path);
-        }
-        if let Some(path) = delete_shot {
-            if let Err(e) = client::ingame::delete_screenshot(&path) {
-                ctx.toast(e);
-            } else {
-                self.shots.retain(|s| s.path != path);
-                self.thumbs.remove(&path);
-                if self.viewer.as_ref() == Some(&path) {
-                    self.viewer = None;
-                }
-            }
         }
 
         // Lightbox preview modal
@@ -472,10 +574,10 @@ impl Extension for Screenshots {
                             close = true;
                         }
                         if w::button(ui, &t, Some(icons::COPY), t!("Copy path"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                            ui.ctx().copy_text(view_path.display().to_string());
+                            if self.backup_path(&view_path) { ui.ctx().copy_text(view_path.display().to_string()); }
                         }
                         if w::button(ui, &t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Primary, w::Size::Sm).clicked() {
-                            if let Some(dir) = view_path.parent() {
+                            if self.backup_path(&view_path) && let Some(dir) = view_path.parent() {
                                 let _ = open::that_detached(dir);
                             }
                         }
@@ -506,9 +608,67 @@ impl Extension for Screenshots {
                 }
             });
             if close {
-                self.viewer = None;
-                self.viewer_tex = None;
+                self.close_viewer();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_scope_tests {
+    use super::*;
+
+    fn base() -> PathBuf {
+        if cfg!(windows) { "D:/fixture".into() } else { "/fixture".into() }
+    }
+
+    #[test]
+    fn only_the_selected_account_is_addressable() {
+        for invalid in [None, Some(0), Some(1u64 << 32)] {
+            assert!(Scope::new(invalid, &base(), false).album(|| panic!()).is_none());
+            assert!(Scope::new(invalid, &base(), true).album(|| panic!()).is_none());
+        }
+        assert!(Scope::new(Some(7), Path::new("relative"), false).album(|| panic!()).is_none());
+        for id in [7, 19] {
+            let scope = Scope::new(Some((1u64 << 32) + id), &base(), false);
+            let (_, path) = scope.album(|| panic!()).unwrap();
+            assert_eq!(path, base().join(format!("userdata/{id}/760/remote")));
+        }
+    }
+
+    #[test]
+    fn shared_legacy_is_explicit_and_keeps_the_game_filter() {
+        let normal = Scope::new(Some(7), &base(), false);
+        let local = Scope::new(Some(7), &base(), true);
+        assert_ne!(normal, local);
+        let (_, folder) = local.album(|| base().join("config")).unwrap();
+        let path = folder.join("42/photo.png");
+        assert_eq!(path, base().join("config/screenshots/42/photo.png"));
+        let shots = [ShotEntry { app_id: 42, name: "photo.png".into(), path: path.clone(), modified: 0 }];
+        assert!(visible(&shots, game_filter(Some(" 42 ")), &path));
+        assert!(!visible(&shots, game_filter(Some("43")), &path));
+        assert!(!visible(&shots, None, &base().join("elsewhere/photo.png")));
+        assert!(visible(&shots, None, &path));
+    }
+
+    #[test]
+    fn old_decodes_cannot_return_after_switch_refresh_or_navigation() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut gallery = Screenshots::new(rt.handle().clone(), egui::Context::default());
+        let path = base().join("old.png");
+        gallery.viewer = Some(path.clone());
+        gallery.in_flight.insert(path.clone());
+        gallery.thumbs.insert(path.clone(), None);
+        let old = gallery.tx.clone();
+        gallery.reset();
+        gallery.reset();
+        assert!(old.send(DecodeResult::Thumb { key: path.clone(), image: Err(String::new()) }).is_err());
+        assert!(gallery.viewer.is_none() && gallery.thumbs.is_empty() && gallery.in_flight.is_empty());
+        let serial = gallery.serial;
+        gallery.close_viewer();
+        gallery.viewer = Some(path.clone());
+        assert!(gallery.tx.send(DecodeResult::Full { key: path, serial, image: Err(String::new()) }).is_ok());
+        gallery.drain_decoded(&egui::Context::default());
+        assert!(gallery.viewer_err.is_none());
     }
 }

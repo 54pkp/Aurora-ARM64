@@ -45,6 +45,70 @@ mod launch_tests {
     }
 }
 
+// The controller has no private-code flow. A hidden duplicate still makes
+// a branch name ambiguous. Preserve the original display order.
+fn version_rows<'a>(branches: &'a [model::Branch], installed: &str, chosen: &str) -> Vec<&'a model::Branch> {
+    let mut counts = std::collections::HashMap::new();
+    if client::STANDALONE_ARM {
+        for b in branches {
+            *counts.entry(b.name.as_str()).or_insert(0usize) += 1;
+        }
+    }
+    let mut rows: Vec<_> = branches.iter().filter(|b| {
+        !b.password && (!client::STANDALONE_ARM || (b.build_id != 0 && !b.name.is_empty()
+            && b.name.trim() == b.name && counts.get(b.name.as_str()) == Some(&1)))
+    }).collect();
+    // A saved beta can disappear. Leave the sole remaining release reachable.
+    if rows.len() == 1 && (!client::STANDALONE_ARM || (installed == chosen && chosen == rows[0].name)) {
+        rows.clear();
+    }
+    rows
+}
+
+fn switch_id(id: AppId, installed: &(u64, String), chosen: &str, rows: &[&model::Branch]) -> Option<Id> {
+    if !client::STANDALONE_ARM {
+        return Some(Id::unique(("bp-manage-beta-apply", id)));
+    }
+    let release = rows.iter().find(|b| b.name == chosen)?;
+    Some(Id::unique(("bp-manage-beta-apply", id, installed, chosen, release.build_id)))
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod version_tests {
+    use super::*;
+
+    fn row(name: &str, build_id: u64) -> model::Branch {
+        model::Branch { name: name.into(), build_id, ..Default::default() }
+    }
+
+    #[test]
+    fn switch_only_targets_a_visible_unique_build() {
+        let private = model::Branch { password: true, ..row("beta", 7) };
+        let branches = [row("public", 1), row("beta", 6), private, row("old", 0),
+            row(" bad", 4), row("", 5), row("test", 8)];
+        let rows = version_rows(&branches, "public", "gone");
+        assert_eq!(rows.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["public", "test"]);
+        let installed = (1, "public".to_owned());
+        for invalid in ["gone", "beta", "old", " bad", ""] {
+            assert!(switch_id(42, &installed, invalid, &rows).is_none());
+        }
+        let target = switch_id(42, &installed, "test", &rows).unwrap();
+        assert_ne!(Some(target), switch_id(42, &installed, "test", &[&row("test", 9)]));
+        assert_ne!(Some(target), switch_id(42, &(2, "public".into()), "test", &rows));
+    }
+
+    #[test]
+    fn a_retired_beta_can_be_reset_to_the_only_remaining_release() {
+        let branches = [row("public", 1)];
+        assert!(version_rows(&branches, "public", "public").is_empty());
+        let rows = version_rows(&branches, "public", "retired");
+        assert_eq!(rows.len(), 1);
+        assert!(switch_id(42, &(1, "public".into()), "retired", &rows).is_none());
+        let rows = version_rows(&branches, "retired", "public");
+        assert!(switch_id(42, &(2, "retired".into()), "public", &rows).is_some());
+    }
+}
+
 /// Cached filesystem probes for the currently open Manage page (avoids per-frame I/O).
 #[derive(Default)]
 pub struct ManageState {
@@ -54,7 +118,7 @@ pub struct ManageState {
     next_focus: Option<Id>,
     pub(super) launch: Option<LaunchEdit>,
     pub app_id: Option<AppId>,
-    cache_key: Option<(AppId, Option<PathBuf>, u64, Option<u64>, Vec<PathBuf>, bool)>,
+    cache_key: Option<(AppId, Option<(PathBuf, PathBuf)>, u64, Option<u64>, Vec<PathBuf>, bool)>,
     probed_at: Option<Instant>,
     pub installed_build: (u64, String),
     pub installed_language: Option<String>,
@@ -62,6 +126,7 @@ pub struct ManageState {
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
     pub cloud_checked: bool,
+    family_details: Option<(model::SteamId, AppId)>,
 }
 
 impl ManageState {
@@ -72,25 +137,32 @@ impl ManageState {
         libraries: &[PathBuf],
         busy: bool,
     ) {
+        let app_changed = self.app_id != Some(app_id);
+        if !app_changed && self.probed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            && self.cache_key.as_ref().is_some_and(|(app, paths, size, stamp, roots, was_busy)| {
+                *app == app_id && *was_busy == busy && roots.as_slice() == libraries
+                    && *size == installed.map_or(0, |g| g.size_on_disk)
+                    && *stamp == installed.and_then(|g| g.last_updated)
+                    && paths.as_ref().map(|(root, dir)| (root, dir)) == installed.map(|g| (&g.library, &g.install_dir))
+            })
+        {
+            return;
+        }
         let key = (
             app_id,
-            installed.map(|g| g.install_dir.clone()),
+            installed.map(|g| (g.library.clone(), g.install_dir.clone())),
             installed.map_or(0, |g| g.size_on_disk),
             installed.and_then(|g| g.last_updated),
             libraries.to_vec(),
             busy,
         );
-        let app_changed = self.app_id != Some(app_id);
-        let stale = self.probed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
-        if !app_changed && self.cache_key.as_ref() == Some(&key) && !stale {
-            return;
-        }
         if app_changed {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { self.review = None; self.next_focus = None; }
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
             self.cloud_checked = false;
+            self.family_details = None;
         }
         self.cache_key = Some(key);
         self.probed_at = Some(Instant::now());
@@ -153,7 +225,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     let mut y = top + 20.0 * s;
 
     bp.bg_want = Some(id);
-    let installed = f.app.local.games.iter().find(|g| g.app_id == id).cloned();
+    let installed = bp.installation(f.app, id).cloned();
+    // Cloud reports are keyed only by AppId. Do not apply the default copy's
+    // report or expose additional destructive actions on a secondary copy.
+    let secondary = installed.as_ref().is_some_and(|g| !f.app.local.games.iter()
+        .any(|row| row.app_id == id && row.library == g.library && row.install_dir == g.install_dir));
     let owned = f.app.state.apps.as_ref().and_then(|a| a.get(&id)).cloned();
     let name = f
         .app
@@ -180,6 +256,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     let op_busy = op_busy || f.app.state.download_held(id)
         || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
     let running = f.app.state.playing == Some(id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let defer_copy = bp.slot.active(id) && (op_busy || launch_pending || f.app.state.launching == Some(id));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let defer_copy = false;
     bp.manage.refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
 
     heading(ui, f, &mut y, &t!("Manage {game}", game = name));
@@ -193,8 +273,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             ui::bytes(g.size_on_disk),
             g.install_dir.display()
         );
-        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &subtitle, w::font(18.0 * s), f.t.text_dim, width);
-        y += 38.0 * s;
+        y = paint::wrapped(ui.painter(), pos2(left, y), &subtitle, w::font(18.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 18.0 * s;
     }
 
     let row_h = 58.0 * s;
@@ -296,6 +375,24 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         y += row_step;
     }
 
+    if !f.app.demo && id != 0 && let Some(owner) = super::identity::viewer(&f.app.state) {
+        let key = (owner, id);
+        let open = bp.manage.family_details == Some(key);
+        if compact_row(bp, ui, f, Id::unique(("family-source", key)),
+            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+            icons::USERS, t!("Steam Family"), if open { t!("Close") } else { t!("Read only") }).activated {
+            bp.manage.family_details = (!open).then_some(key);
+        }
+        y += row_step;
+        if bp.manage.family_details == Some(key) {
+            let note = super::identity::family_note(&f.app.state, id);
+            y = paint::wrapped(ui.painter(), pos2(left, y), &note, w::font(19.0 * s),
+                f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+        }
+    } else {
+        bp.manage.family_details = None;
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && f.app.state.steam_id != 0 {
         let owner = f.app.state.steam_id;
@@ -358,7 +455,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     }
 
     // ---- Steam Cloud ----
-    if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
+    if secondary {
+        y = paint::wrapped(ui.painter(), pos2(left, y), t!("Cloud management, moving and uninstalling use the default copy."),
+            w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+    } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
         let live = !f.app.demo && crate::offline_ui::cloud_live(&f.app.state);
@@ -369,6 +469,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         if let Some(g) = &installed
             && global_on && cloud_on
             && live && !launch_pending && !op_busy && !running && f.app.state.launching != Some(id) && f.app.state.restoring.is_none()
+            // The direct Home shortcut is local. Leave explicit Refresh available.
+            && !bp.direct_home_manage(id)
             && !bp.manage.cloud_checked
             && !f.app.state.cloud.contains_key(&id)
             && !f.app.state.cloud_syncing.contains(&id)
@@ -559,20 +661,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
 
     // Public / passwordless betas.
     if let Some(o) = &owned {
-        let public_branches: Vec<&model::Branch> = o.branches.iter().filter(|b| !b.password).collect();
-        if public_branches.len() > 1 {
+        let installed_branch = crate::builtin::library::display_branch("", &bp.manage.installed_build.1);
+        let chosen = crate::builtin::library::display_branch(&snap.branch, installed_branch);
+        let public_branches = version_rows(&o.branches, installed_branch, chosen);
+        if !public_branches.is_empty() {
             y += 14.0 * s;
             heading(ui, f, &mut y, t!("Versions & betas"));
-            let installed_branch = if bp.manage.installed_build.1.is_empty() {
-                "public".to_string()
-            } else {
-                bp.manage.installed_build.1.clone()
-            };
-            let chosen = if snap.branch.is_empty() {
-                installed_branch.clone()
-            } else {
-                snap.branch.clone()
-            };
+            let switch = (chosen != installed_branch)
+                .then(|| switch_id(id, &bp.manage.installed_build, chosen, &public_branches)).flatten();
+            let installed_branch = installed_branch.to_owned();
+            let chosen = chosen.to_owned();
+            let mut picked = false;
             for branch in &public_branches {
                 let label = if branch.name == "public" {
                     t!("None (default version)").to_string()
@@ -582,7 +681,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     branch.name.clone()
                 };
                 let selected = chosen == branch.name;
-                let status = if selected && branch.name == installed_branch {
+                let status = if installed.is_some() && bp.manage.installed_build.0 != 0 && branch.name == installed_branch {
                     t!("Installed")
                 } else if selected {
                     t!("Selected")
@@ -599,29 +698,29 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     &label,
                     status,
                 )
-                .activated
+                .activated && !picked && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
                 {
+                    picked = true;
                     let target = branch.name.clone();
                     with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
                 }
                 y += row_step;
             }
-            if let Some(g) = &installed
-                && chosen != installed_branch
-            {
+            if let (Some(g), Some(switch)) = (&installed, switch) {
                 let (_, hit) = button(
                     bp,
                     ui,
                     f,
-                    Id::unique(("bp-manage-beta-apply", id)),
+                    switch.with((&g.library, &g.install_dir)),
                     pos2(left, y + 6.0 * s),
                     0.0,
                     Some(icons::DOWNLOAD),
-                    t!("Switch now"),
+                    if defer_copy { t!("Busy") } else { t!("Switch now") },
                     Kind::Primary,
                     None,
                 );
-                if hit.activated {
+                // Focus movement and selection must settle before switching.
+                if hit.activated && !defer_copy && !picked && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog)) {
                     let lib_path = g.library.clone();
                     with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
                 }
@@ -657,7 +756,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     o.depots
                         .iter()
                         .filter(|x| x.dlc_app == Some(dlc_id))
-                        .filter_map(|x| x.manifest("public").map(|m| m.1))
+                        .filter_map(|x| x.manifest(crate::builtin::library::display_branch(&snap.branch, &bp.manage.installed_build.1))
+                            .filter(|m| m.0 != 0).map(|m| m.1))
                         .sum()
                 })
                 .unwrap_or(0);
@@ -693,11 +793,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 pos2(left, y + 6.0 * s),
                 0.0,
                 Some(icons::DOWNLOAD),
-                t!("Apply DLC changes"),
+                if defer_copy { t!("Busy") } else { t!("Apply DLC changes") },
                 Kind::Primary,
                 None,
             );
-            if hit.activated {
+            if hit.activated && !defer_copy {
                 let lib_path = g.library.clone();
                 with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
             }
@@ -741,6 +841,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         }
         y += row_step;
 
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if secondary { return y - top + 32.0 * s; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         move_ui::show(bp, ui, f, &g, op_busy, &mut y, left, width);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

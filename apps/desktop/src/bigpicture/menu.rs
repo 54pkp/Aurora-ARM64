@@ -554,6 +554,12 @@ fn confirm_rows(
             ));
         }
         (View::ConfirmStop(id), _) => rows.note(&game_name(&f.app.state, id)),
+        (View::ConfirmSignOut, _) if !f.app.demo => {
+            if let Some(who) = super::identity::current(&f.app.state) {
+                rows.note(&who);
+                rows.note(t!("To switch accounts, sign out and choose another account on the sign-in screen."));
+            }
+        }
         _ => {}
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

@@ -79,6 +79,38 @@ fn fmt_points(n: u64) -> String {
     out
 }
 
+fn canonical_apps(mut apps: Vec<AppId>) -> Vec<AppId> {
+    apps.sort_unstable();
+    apps.dedup();
+    apps.truncate(50);
+    apps
+}
+
+type Page = Option<Result<std::sync::Arc<RewardPage>, String>>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Footer<'a> {
+    Loading,
+    Done,
+    More(&'a str),
+    Retry(&'a str),
+}
+
+fn page_footer(pages: &[Page]) -> Footer<'_> {
+    let (ready, retry) = match pages.split_last() {
+        Some((None, _)) => return Footer::Loading,
+        Some((Some(Err(_)), before)) => (before, true),
+        _ => (pages, false),
+    };
+    let Some((Some(Ok(last)), earlier)) = ready.split_last() else { return Footer::Done };
+    let Some(cursor) = last.next.as_deref().filter(|s| !s.trim().is_empty()) else { return Footer::Done };
+    // Each preceding page's next cursor has already been consumed.
+    if earlier.iter().any(|p| !matches!(p, Some(Ok(page)) if page.next.as_deref() != Some(cursor))) {
+        return Footer::Done;
+    }
+    if retry { Footer::Retry(cursor) } else { Footer::More(cursor) }
+}
+
 #[derive(Default)]
 pub(super) struct Points {
     pub shelf: Shelf,
@@ -106,28 +138,6 @@ impl Store {
     }
 
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let mut apps: Vec<AppId> = match self.points.shelf {
-            Shelf::Game(id) => vec![id],
-            Shelf::YourGames => {
-                let mut v: Vec<AppId> = self.owned.iter().copied().collect();
-                v.sort_unstable();
-                v.truncate(50);
-                v
-            }
-            _ => Vec::new(),
-        };
-        if self.points.shelf == Shelf::YourGames && apps.is_empty() && ctx.state.steam_id != 0 {
-            apps = ctx.state.apps.as_ref().map(|m| m.keys().copied().take(50).collect()).unwrap_or_default();
-        }
-        let want_key = (self.points.shelf, apps);
-        if self.points.key.as_ref() != Some(&want_key) {
-            self.points.key = Some(want_key.clone());
-            self.points.pages.clear();
-            if !(self.points.shelf == Shelf::YourGames && want_key.1.is_empty()) {
-                self.points_more(None);
-            }
-        }
-
         if !self.points.balance_asked && ctx.state.steam_id != 0 {
             self.points.balance_asked = true;
             ctx.send(client::Command::LoadPointsBalance);
@@ -181,13 +191,32 @@ impl Store {
                 });
             });
 
+            // Reconcile after the sidebar click so a new shelf never displays the previous page.
+            let apps = match self.points.shelf {
+                Shelf::Game(id) => vec![id],
+                Shelf::YourGames if self.owned.is_empty() && ctx.state.steam_id != 0 => {
+                    canonical_apps(ctx.state.apps.as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default())
+                }
+                Shelf::YourGames => canonical_apps(self.owned.iter().copied().collect()),
+                _ => Vec::new(),
+            };
+            let empty = self.points.shelf == Shelf::YourGames && apps.is_empty();
+            let want_key = (self.points.shelf, apps);
+            if self.points.key.as_ref() != Some(&want_key) {
+                self.points.key = Some(want_key);
+                self.points.pages.clear();
+                if !empty {
+                    self.points_more(None);
+                }
+            }
+
             // Main grid
             ui.vertical(|ui| {
-                if self.points.shelf == Shelf::YourGames && self.points.key.as_ref().is_some_and(|(_, a)| a.is_empty()) {
+                if empty {
                     w::empty(ui, t, icons::GIFT, t!("No games found"), t!("Sign in to browse Points Shop items from games you own."));
                     return;
                 }
-                let pages: Vec<Option<Result<std::sync::Arc<RewardPage>, String>>> = self
+                let pages: Vec<Page> = self
                     .points
                     .pages
                     .iter()
@@ -208,12 +237,9 @@ impl Store {
                 }
 
                 let items: Vec<_> = pages.iter().filter_map(|p| p.as_ref()?.as_ref().ok()).flat_map(|p| p.items.iter()).collect();
-                if items.is_empty() {
-                    if pages.iter().any(|p| p.is_none()) {
-                        w::loading(ui, t, t!("Loading…"));
-                    } else {
-                        w::empty(ui, t, icons::GIFT, t!("Nothing here yet"), t!("Steam has no items of this kind right now."));
-                    }
+                let footer = page_footer(&pages);
+                if items.is_empty() && footer == Footer::Done {
+                    w::empty(ui, t, icons::GIFT, t!("Nothing here yet"), t!("Steam has no items of this kind right now."));
                     return;
                 }
 
@@ -237,17 +263,26 @@ impl Store {
                     ui.add_space(gap);
                 }
 
-                match pages.last() {
-                    Some(None) => w::loading(ui, t, t!("Loading…")),
-                    Some(Some(Ok(p))) if p.next.is_some() => {
-                        let next = p.next.clone();
+                match footer {
+                    Footer::Loading => w::loading(ui, t, t!("Loading…")),
+                    Footer::More(cursor) | Footer::Retry(cursor) => {
+                        let retry = matches!(footer, Footer::Retry(_));
                         ui.vertical_centered(|ui| {
-                            if w::button(ui, t, Some(icons::CARET_DOWN), t!("Show more"), w::Kind::Secondary, w::Size::Md).clicked() {
-                                self.points_more(next);
+                            let (icon, label) = if retry {
+                                ui.label(w::text(t!("Couldn't load more items"), 13.0, t.text));
+                                (icons::REFRESH, t!("Try again"))
+                            } else {
+                                (icons::CARET_DOWN, t!("Show more"))
+                            };
+                            if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
+                                if retry {
+                                    self.points.pages.pop();
+                                }
+                                self.points_more(Some(cursor.to_owned()));
                             }
                         });
                     }
-                    _ => {}
+                    Footer::Done => {}
                 }
             });
         });
@@ -300,4 +335,35 @@ fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32) -> egui::Res
 
     let resp = if it.description.is_empty() { resp } else { resp.on_hover_text(&it.description) };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(next: &str) -> Page {
+        Some(Ok(std::sync::Arc::new(RewardPage { next: Some(next.into()), ..Default::default() })))
+    }
+
+    #[test]
+    fn catalog_empty_page_can_continue_and_failed_page_retains_cursor() {
+        let mut pages = vec![page("cursor-a")];
+        assert_eq!(page_footer(&pages), Footer::More("cursor-a"));
+        pages.push(None);
+        assert_eq!(page_footer(&pages), Footer::Loading);
+        pages[1] = Some(Err("sample".into()));
+        assert_eq!(page_footer(&pages), Footer::Retry("cursor-a"));
+        assert_eq!(pages.len(), 2);
+        pages[1] = page("cursor-b");
+        pages.push(page("cursor-a"));
+        assert_eq!(page_footer(&pages), Footer::Done);
+        assert_eq!(page_footer(&[page("  ")]), Footer::Done);
+        assert_eq!(page_footer(&[Some(Err("first".into()))]), Footer::Done);
+    }
+
+    #[test]
+    fn catalog_game_filter_is_deterministic_before_truncation() {
+        let ids = (1..=60).rev().chain([1, 2]).collect();
+        assert_eq!(canonical_apps(ids), (1..=50).collect::<Vec<AppId>>());
+    }
 }

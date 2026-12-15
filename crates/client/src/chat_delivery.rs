@@ -40,7 +40,10 @@ pub(crate) fn may_invite(me: u64, owner: u64, friend: u64, relation: Option<mode
 pub(crate) fn stamp(cmd: &Command) -> Option<u64> {
     matches!(cmd, Command::SendMessage { .. } | Command::SendGroupMessage { .. }
         | Command::SendChatAttachment { .. } | Command::InviteToChatGroup { .. }
-        | Command::InviteToLobby { .. }).then(order)
+        | Command::InviteToLobby { .. }
+        // A profile write queued before disconnect must not run on a new transport.
+        | Command::SaveProfileInfo(_) | Command::SaveProfilePrivacy(_) | Command::UploadAvatar { .. } | Command::EquipProfileItem { .. }
+        | Command::SetBackgroundFullScreen { .. } | Command::SetProfileTheme(_) | Command::SetFavoriteBadge { .. }).then(order)
 }
 
 pub(crate) struct Attempt {
@@ -227,5 +230,18 @@ mod tests {
         send(Event::Error("synthetic".into()));
         drop(send);
         assert_eq!(receipt.status(), Status::Unconfirmed);
+    }
+}
+
+#[test]
+fn profile_batch_stale_queue_is_not_replayed() {
+    let previous = Window::new();
+    let badge = stamp(&Command::SetFavoriteBadge { badge: 9 }).unwrap();
+    let privacy = stamp(&Command::SaveProfilePrivacy(Default::default())).unwrap();
+    let next = Window::new();
+    for issued in [badge, privacy] {
+        assert!(previous.current(issued, true));
+        assert!(!previous.current(issued, false));
+        assert!(!next.current(issued, true));
     }
 }

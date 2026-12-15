@@ -149,15 +149,34 @@ impl StoreClient {
 fn strip_bbcode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut depth = 0;
-    for c in s.chars() {
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
         match c {
-            '[' => depth += 1,
+            '[' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
             ']' if depth > 0 => depth -= 1,
             _ if depth == 0 => out.push(c),
             _ => {}
         }
     }
+    if depth > 0 {
+        out.push_str(&s[start..]);
+    }
     out
+}
+
+// A nullable presentation field must not discard an entire batch. Keep
+// mandatory envelopes, app identity and content descriptors strict.
+fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -176,7 +195,7 @@ struct RawItem {
     #[serde(default)]
     appid: AppId,
     reviews: Option<RawReviews>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     tagids: Vec<u32>,
     trailers: Option<RawTrailers>,
     #[serde(default)]
@@ -196,15 +215,15 @@ struct RawSummary {
     percent_positive: u32,
     #[serde(default)]
     review_score: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     review_score_label: String,
 }
 
 #[derive(Deserialize)]
 struct RawTrailers {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     highlights: Vec<RawTrailer>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     other_trailers: Vec<RawTrailer>,
 }
 
@@ -214,9 +233,9 @@ struct RawTrailer {
     trailer_name: String,
     #[serde(default)]
     screenshot_full: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     microtrailer: Vec<RawFile>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     adaptive_trailers: Vec<RawAdaptive>,
 }
 
@@ -264,18 +283,27 @@ impl From<RawItem> for BrowseInfo {
 
 #[derive(Deserialize)]
 struct RawTags {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     tags: Vec<RawTag>,
 }
 
 #[derive(Deserialize)]
 struct RawTag {
+    #[serde(default, deserialize_with = "null_default")]
     tagid: u32,
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
 }
 
 fn parse_tags(tags: Vec<RawTag>) -> HashMap<u32, String> {
-    tags.into_iter().filter(|t| !t.name.trim().is_empty()).map(|t| (t.tagid, t.name)).collect()
+    let mut out = HashMap::new();
+    for tag in tags {
+        let name = tag.name.trim();
+        if tag.tagid != 0 && !name.is_empty() {
+            out.entry(tag.tagid).or_insert_with(|| name.to_owned());
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -295,13 +323,13 @@ struct RawNewsItem {
     title: String,
     #[serde(default)]
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     contents: String,
     #[serde(default)]
     date: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     feedlabel: String,
 }
 
@@ -312,6 +340,30 @@ mod tests {
     #[test]
     fn strips_bbcode() {
         assert_eq!(super::strip_bbcode("[b]Patch[/b] notes [url=x]here[/url]"), "Patch notes here");
+    }
+
+    #[test]
+    fn catalog_nullable_metadata_keeps_valid_items_and_content_policy() {
+        let items: super::RawItems = serde_json::from_str(r#"{"store_items":[
+            {"appid":1,"tagids":null,"trailers":{"highlights":null}},
+            {"appid":2,"content_descriptorids":[4],"tagids":[19]}
+        ]}"#).unwrap();
+        let rows: Vec<_> = items.store_items.into_iter().map(super::BrowseInfo::from).collect();
+        assert!(rows[0].tags.is_empty() && rows[0].trailers.is_empty());
+        assert_eq!(rows[1].content_descriptors, [4]);
+        assert_eq!(rows[1].tags, [19]);
+        assert!(serde_json::from_str::<super::RawItem>(r#"{"appid":2,"content_descriptorids":null}"#).is_err());
+    }
+
+    #[test]
+    fn catalog_localized_tags_and_unclosed_announcement_text() {
+        let raw: super::RawTags = serde_json::from_str(r#"{"tags":[
+            {"tagid":7,"name":null},{"name":"missing"},{"tagid":7,"name":" 动作 "},{"tagid":7,"name":"duplicate"}
+        ]}"#).unwrap();
+        let map = parse_tags(raw.tags);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&7], "动作");
+        assert_eq!(super::strip_bbcode("[b]更新[/b] 内容[未完成"), "更新 内容[未完成");
     }
 
     #[test]
