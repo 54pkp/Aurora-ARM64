@@ -44,6 +44,8 @@ pub(super) struct Trial {
     done: usize,
     running: bool,
     budget: u8,
+    // One pending Down across Launch options. This drawer already owns the per-frame probe hook.
+    pub(super) launch_step: Option<f64>,
 }
 
 pub(super) fn letter(osk: &super::super::osk::OskState, text: &str) -> Option<Press> {
@@ -61,36 +63,60 @@ pub(super) fn letter(osk: &super::super::osk::OskState, text: &str) -> Option<Pr
 }
 
 impl Trial {
+    const LIMIT: u8 = 100;
+
     pub(super) fn start(d: &mut Drawer) {
-        if d.closing
-            || !d.keys.is_empty()
-            || !d.events.is_empty()
-            || !d.sheet.queued.is_empty()
-            || d.sheet.surface != PictureSurface::Pages
-            || d.sheet.menu.is_some()
-            || d.sheet.quick_access.is_some()
-            || d.sheet.page() != Page::Tab(Tab::Library)
-            || d.ime.running
-            || d.ime.done >= STEPS.len()
-        {
-            return;
+        if !d.closing && d.keys.is_empty() && d.events.is_empty() && d.ime.begin(&d.sheet, d.last_label) {
+            d.dirty = true;
         }
-        if d.ime.done == 0 && (d.sheet.osk_open() || !d.sheet.library_query.is_empty() || d.last_label != Some("library")) {
-            return;
+    }
+
+    fn library(bp: &BigPicture) -> bool {
+        bp.active && bp.surface == PictureSurface::Pages && bp.page() == Page::Tab(Tab::Library)
+            && bp.queued.is_empty() && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
+    }
+
+    fn reached(bp: &BigPicture, index: usize) -> bool {
+        let (_, label, query, raw, page) = STEPS[index];
+        let open = !matches!(label, "ime-hide" | "ime-done");
+        bp.osk_open() == open
+            && (!open || bp.osk.focus.current.is_some())
+            && bp.library_query == query
+            && match label {
+                "ime-english" | "ime-cyrillic" => {
+                    bp.osk.demo_composition().is_none() && bp.osk.cyrillic == (label == "ime-cyrillic")
+                }
+                _ => bp.osk.demo_composition() == Some((raw, page)),
+            }
+    }
+
+    fn begin(&mut self, bp: &BigPicture, last: Option<&str>) -> bool {
+        if !Self::library(bp) || self.running || self.launch_step.is_some() || self.done >= STEPS.len() {
+            return false;
         }
-        d.ime.budget = 100;
-        d.ime.running = true;
-        d.dirty = true;
+        if let Some(previous) = self.done.checked_sub(1) {
+            if last != Some(STEPS[previous].1) || !Self::reached(bp, previous) {
+                return false;
+            }
+        } else if bp.osk_open() || !bp.library_query.is_empty() || last != Some("library") {
+            return false;
+        }
+        self.budget = Self::LIMIT;
+        self.running = true;
+        true
     }
 
     pub(super) fn before_frame(&mut self, bp: &BigPicture) -> Option<Press> {
-        if !self.running
-            || bp.page() != Page::Tab(Tab::Library)
-            || bp.menu.is_some()
-            || bp.quick_access.is_some()
-            || bp.launch_dialog
-            || self.budget == 0
-        {
+        // This frame hook runs only in the isolated drawer and with an empty
+        // input queue. Consume the continuation even if navigation interrupted it.
+        if let Some(visit) = self.launch_step.take() {
+            return super::language_probe::after_overlay(bp, visit);
+        }
+        if !self.running || self.budget == 0 {
+            return None;
+        }
+        if !Self::library(bp) {
+            self.running = false;
             return None;
         }
         self.budget -= 1;
@@ -111,33 +137,106 @@ impl Trial {
     }
 
     pub(super) fn after_frame(&mut self, bp: &BigPicture) -> &'static str {
-        if self.running {
-            let (_, label, query, raw, page) = STEPS[self.done];
-            let open = !matches!(label, "ime-hide" | "ime-done");
-            if bp.osk_open() == open
-                && (!open || bp.osk.focus.current.is_some())
-                && bp.library_query == query
-                && match label {
-                    "ime-english" | "ime-cyrillic" => {
-                        bp.osk.demo_composition().is_none() && bp.osk.cyrillic == (label == "ime-cyrillic")
-                    }
-                    _ => bp.osk.demo_composition() == Some((raw, page)),
-                }
-            {
-                self.done += 1;
-                self.running = false;
-            }
+        if self.running && self.budget < Self::LIMIT && Self::library(bp) && Self::reached(bp, self.done) {
+            self.done += 1;
+            self.running = false;
         }
         if self.running {
-            "ime-moving"
+            if self.budget == 0 { "ime-failed" } else { "ime-moving" }
         } else if self.done > 0 {
-            STEPS[self.done - 1].1
+            let last = self.done - 1;
+            if Self::library(bp) && Self::reached(bp, last) { STEPS[last].1 } else { "page" }
         } else {
             "library"
         }
     }
 
     pub(super) fn running(&self) -> bool {
-        self.running && self.budget > 0
+        self.launch_step.is_some() || (self.running && self.budget > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bigpicture::{osk, split_osk_field, typing_target_id};
+
+    #[test]
+    fn pinyin_probe_replays_all_stages_through_the_keyboard_without_submitting() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1280., 720.));
+        let ctx = egui::Context::default();
+        let theme = ui::Theme::default();
+        let mut bp = BigPicture::game_drawer();
+        bp.switch_tab(Tab::Library, 0., true);
+        bp.osk.allow_pinyin(true);
+        let mut trial = Trial::default();
+        let mut last = "library";
+        let mut now = 0.;
+        for &(_, expected, ..) in STEPS {
+            assert!(trial.begin(&bp, Some(last)), "{expected}");
+            for _ in 0..Trial::LIMIT {
+                let mut input = osk::OskInput::default();
+                if let Some(key) = trial.before_frame(&bp) {
+                    if bp.osk_open() {
+                        input.handle_press(key, false);
+                    } else {
+                        assert_eq!(key, Press::ToggleOsk);
+                        assert!(bp.toggle_osk());
+                    }
+                }
+                let page = bp.page();
+                let target = typing_target_id(&bp, &page).unwrap();
+                let (keyboard, text) = split_osk_field(&mut bp, &page).unwrap();
+                keyboard.sync_target(target, text);
+                let mut pending = Some(input);
+                let mut actions = Vec::new();
+                now += 0.2;
+                let raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() };
+                let _ = ctx.run_ui(raw, |ui| {
+                    if let Some(input) = pending.take() {
+                        actions = osk::draw_overlay(keyboard, ui, &theme, 0.72, screen, now, "Done", input);
+                    }
+                });
+                for action in actions {
+                    let (state, text) = split_osk_field(&mut bp, &page).unwrap();
+                    let result = osk::apply_overlay_action(state, text, action, None, false);
+                    assert!(!result.submitted && !result.copy && !result.cut && !result.request_paste);
+                    if result.hide {
+                        assert!(bp.close_osk());
+                    }
+                }
+                last = trial.after_frame(&bp);
+                if !trial.running() {
+                    break;
+                }
+            }
+            assert_eq!(last, expected);
+            assert!(!trial.begin(&bp, Some("stale")));
+        }
+        assert_eq!(trial.done, 21);
+        assert!(!bp.osk_open());
+        assert!(!trial.begin(&bp, Some(last)));
+    }
+
+    #[test]
+    fn pinyin_probe_rejects_another_field_stale_text_and_interrupted_navigation() {
+        let mut bp = BigPicture::game_drawer();
+        let mut trial = Trial::default();
+        bp.switch_tab(Tab::Home, 0., true);
+        assert!(!trial.begin(&bp, Some("library")));
+        bp.switch_tab(Tab::Library, 1., true);
+        assert!(!trial.begin(&bp, Some("home")));
+        bp.library_query.push('x');
+        assert!(!trial.begin(&bp, Some("library")));
+        bp.library_query.clear();
+        assert!(trial.begin(&bp, Some("library")));
+        assert!(!trial.begin(&bp, Some("library")));
+        bp.open(Page::Search, 2.);
+        assert_eq!(trial.before_frame(&bp), None);
+        bp.back(3.);
+        assert!(!trial.running());
+        assert_eq!(trial.before_frame(&bp), None);
+        assert_eq!(trial.after_frame(&bp), "library");
+        assert!(bp.library_query.is_empty() && !bp.osk_open());
     }
 }

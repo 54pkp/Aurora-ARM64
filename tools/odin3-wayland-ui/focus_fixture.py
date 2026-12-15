@@ -95,6 +95,7 @@ class Game:
         self.sync = CATALOGUE
         self.next_id = BUFFERS[-1] + 1
         self.feedback = None
+        self.submitted_ns = None
         self.clock = self.xrgb = False
         self.pending = None
         self.states = []
@@ -177,8 +178,11 @@ class Game:
             hi, lo, ns, *_ = vector(data)
             stamp = ((hi << 32) | lo)*1_000_000_000 + ns
             require(ns < 1_000_000_000 and stamp > (self.timestamps[-1] if self.timestamps else 0))
+            # Both clocks are CLOCK_MONOTONIC. A newer serial or timestamp
+            # alone does not prove this frame followed the return to the game.
+            require(self.submitted_ns is not None and self.submitted_ns <= stamp <= time.monotonic_ns())
             self.timestamps.append(stamp)
-            self.feedback = None
+            self.feedback = self.submitted_ns = None
         elif obj in BUFFERS:
             require(op == 0 and not data)
         else:
@@ -241,6 +245,7 @@ class Game:
         self.send(SURFACE, 1, words(BUFFERS[1 + len(self.timestamps)], 0, 0))
         self.send(PRESENT, 1, words(SURFACE, self.feedback))
         self.send(SURFACE, 2, words(0, 0, *self.size))
+        self.submitted_ns = time.monotonic_ns()
         self.send(SURFACE, 6)
 
     def barrier(self):
@@ -263,15 +268,25 @@ class Game:
                     presented=len(self.timestamps))
 
 
-def journey(game, pad, info, log, confirmed, live, timeout):
+def journey(game, pad, info, log, confirmed, live, timeout, progress=None):
     """Bound each stage independently. Service WM pings even while Aurora paints."""
     def wait(stage, condition):
         info["stage"] = "focus/" + stage
-        deadline = time.monotonic() + timeout
+        if progress:
+            progress(info["stage"])
+        start = time.monotonic()
         while True:
             require(live())
-            remaining = deadline - time.monotonic()
-            require(remaining > 0)
+            elapsed = time.monotonic() - start
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                # Only fixed aggregate counts. A menu confirmation can be
+                # absent even when the independent xdg activation changed.
+                info["focus_wait"] = dict(focus_ms=int(elapsed * 1000), focus_states=len(game.states),
+                                          focus_frames=len(game.timestamps), focus_partial=int(bool(game.input)),
+                                          focus_config=int(game.pending is not None),
+                                          focus_feedback=int(game.feedback is not None))
+                raise RuntimeError("focus transition timed out")
             if not game.input and game.pending is None and condition():
                 return
             if select.select([game.socket], [], [], min(remaining, 0.04))[0]:
@@ -290,7 +305,7 @@ def journey(game, pad, info, log, confirmed, live, timeout):
         require(pad.send(b"guide") == 5)
         game.limit = expected
         wait(target, lambda: len(game.states) == expected and
-             confirmed(os.pread(log.fileno(), 2**18, cursor), target, since))
+             confirmed(os.pread(log.fileno(), 2**18, cursor), target, since, until=time.monotonic_ns()))
 
     game.catalogue()
     wait("globals", lambda: game.sync is None)
@@ -318,9 +333,11 @@ def journey(game, pad, info, log, confirmed, live, timeout):
     return game.result()
 
 
-def exercise(env, app, compositor, info, log, size, confirmed, *, timeout=18):
+def exercise(env, app, compositor, info, log, size, confirmed, *, timeout=18, progress=None):
     """Run after all normal routes and their timing observations are complete."""
     info["stage"] = "focus/boundary"
+    if progress:
+        progress(info["stage"])
     address = boundary(env, app, compositor, size)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream, \
             socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as pad:
@@ -331,4 +348,4 @@ def exercise(env, app, compositor, info, log, size, confirmed, *, timeout=18):
         require(pid == compositor.pid and uid == 12121)
         pad.connect(str(PORT))
         return journey(Game(stream, size), pad, info, log, confirmed,
-                       lambda: app.poll() is None and compositor.poll() is None, timeout)
+                       lambda: app.poll() is None and compositor.poll() is None, timeout, progress)

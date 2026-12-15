@@ -124,19 +124,27 @@ def stages(log):
 EVENT = re.compile(rb"^aurora-layer-(ui|present|release): ([a-z-]+) ([0-9]{1,20})\r?\n", re.M)
 
 
-def confirmed(raw, label, since):
+def confirmed(raw, label, since, *, until=None):
     target = label.encode("ascii")
     expected = [(b"ui", target)]
     if target == b"closed":
         expected.extend([(b"release", b"unmap"), (b"release", b"destroy")])
     else:
         expected.append((b"present", target))
+    at, index = since, 0
     for kind, stage, stamp in EVENT.findall(raw):
         when = int(stamp)
-        if when >= since and (kind, stage) == expected[0]:
-            since = when
-            expected.pop(0)
-            if not expected:
+        if until is not None and when > until:
+            raise RuntimeError("future menu evidence")
+        if when < at:
+            continue
+        if kind == b"ui":
+            # A new page supersedes the pending UI. A late presentation of
+            # the previous page cannot complete this step.
+            at, index = when, int(stage == target)
+        elif index and (kind, stage) == expected[index]:
+            at, index = when, index + 1
+            if index == len(expected):
                 return True
     return False
 
@@ -225,23 +233,46 @@ def audit_private_home(info, *logs):
             os.close(root)
 
 
+def step_time(info, route, since):
+    # Preserve ordinal position: lang-selected, lang-ja and lang-en occur
+    # both before and after Back. A dict keyed by label would lose samples.
+    elapsed = time.monotonic_ns() - since
+    samples = info.setdefault("step_wait_ms", {}).setdefault(route, [])
+    require(elapsed >= 0 and len(samples) < len(ROUTES[route]), "invalid step timing")
+    samples.append(elapsed // 1_000_000)
+    return elapsed
+
+
+def route_time(info, route, elapsed_ns):
+    # Sum input-to-confirmation waits, excluding screenshots and pacing.
+    # Focus measures its entire independent fixture. Neither is input latency.
+    require(route in ROUTES or route == "focus", "unknown route")
+    times = info.setdefault("route_ms", {})
+    require(route not in times and elapsed_ns >= 0, "invalid route timing")
+    times[route] = elapsed_ns // 1_000_000
+
+
 def exercise(info, log, app, compositor, capture, *, timeout=18, progress=None):
     """Replay identical synthetic input, require presentation or complete layer teardown."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as pad:
         pad.settimeout(3)
         pad.connect(str(PORT))
         for route, steps in ROUTES.items():
+            elapsed = 0
             for key, target in steps:
                 info["stage"] = route + "/" + target
                 cursor = os.fstat(log.fileno()).st_size
                 since = time.monotonic_ns()
                 pad.send(key.encode("ascii"))
-                wait(lambda: confirmed(os.pread(log.fileno(), 2**18, cursor), target, since),
+                wait(lambda: confirmed(os.pread(log.fileno(), 2**18, cursor), target, since,
+                                       until=time.monotonic_ns()),
                      timeout, app, compositor)
+                elapsed += step_time(info, route, since)
                 info["steps"] += 1
                 info["released" if target == "closed" else "presented"] += 1
                 capture(target)
                 time.sleep(0.36 if target == "closed" else 0.12)
+            route_time(info, route, elapsed)
             if progress:
                 progress(route, len(steps))
     require(app.poll() is None and compositor.poll() is None, "ended before completion")
@@ -283,7 +314,9 @@ def trial(size, info, server_log, log):
             require(set(info["screens"]) == SHOTS, "incomplete screens")
             # A distinct synthetic game owns its own xdg-shell evidence.
             focus = runpy.run_path(str(Path(__file__).with_name("focus_fixture.py")))
+            started = time.monotonic_ns()
             observation = focus["exercise"](env, app, compositor, info, log, size, confirmed)
+            route_time(info, "focus", time.monotonic_ns() - started)
             info["stage"] = "privacy"
     info.update(stage="complete", ok=True, focus=observation)
 

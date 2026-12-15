@@ -43,7 +43,7 @@ def step_evidence(events, raw, target, since, now, navigation):
     last = since
     moving = None
     wanted = target.encode("ascii")
-    counts = dict(move_ui=0, move_present=0, target_ui=0, target_present=0, other_ui=0)
+    counts = dict(move_ui=0, move_present=0, target_ui=0, target_present=0, other_ui=0, step_unmap=0, step_destroy=0)
     for kind, label, stamp in events.findall(raw):
         at = int(stamp)
         if not since <= at <= now:
@@ -56,6 +56,8 @@ def step_evidence(events, raw, target, since, now, navigation):
             else:
                 moving = None
                 counts["target_ui" if label == wanted else "other_ui"] += 1
+        elif kind == b"release" and label in (b"unmap", b"destroy"):
+            counts["step_" + label.decode("ascii")] += 1
         elif kind == b"present":
             if label == wanted:
                 counts["target_present"] += 1
@@ -76,6 +78,74 @@ def step_evidence(events, raw, target, since, now, navigation):
     return deadline, counts
 
 
+def timeout_hint(target, counts):
+    # Describe the missing evidence, not a presumed compositor failure.
+    if not counts["target_ui"]:
+        if counts["move_present"]:
+            return "move-cap" if counts["step_ms"] >= MOVE_SECONDS * 1000 else "move-idle"
+        return "no-target-ui"
+    if target == "closed":
+        if not counts["step_unmap"]:
+            return "no-unmap"
+        if not counts["step_destroy"]:
+            return "no-destroy"
+    elif not counts["target_present"]:
+        return "no-presentation"
+    return "unconfirmed-order"
+
+
+def settle_seconds(target, elapsed_ns):
+    # A confirmed presentation already consumed time since the key.
+    # Preserve the minimum input spacing and the full teardown grace.
+    return 0.36 if target == "closed" else max(0, 120_000_000 - elapsed_ns) / SECOND
+
+
+def wait_step(ui, fd, cursor, since, target, navigation, info, app, compositor):
+    # The private log only grows. During long TCG frames, avoid rereading
+    # and rescanning every earlier presentation on each process-liveness poll.
+    size = -1
+    deadline = since + STEP_SECONDS * SECOND
+    require = ui["require"]
+
+    def ready():
+        nonlocal size, deadline
+        available = os.fstat(fd).st_size - cursor
+        if available < size or not 0 <= available <= 2**18:
+            info["_timeout"] = "step-log-limit"
+            raise RuntimeError("incomplete step log")
+        if available == size:
+            require(time.monotonic_ns() < deadline, "guest transition timed out")
+            return False
+        raw = os.pread(fd, available, cursor)
+        size = len(raw)
+        now = time.monotonic_ns()
+        deadline, info["_step"] = step_evidence(ui["EVENT"], raw, target, since, now, navigation)
+        require(now < deadline, "guest transition timed out")
+        return ui["confirmed"](raw, target, since, until=now)
+
+    try:
+        ui["wait"](ready, MOVE_SECONDS if navigation else STEP_SECONDS, app, compositor)
+    except RuntimeError as exc:
+        if str(exc) in ("guest transition timed out", "transition did not arrive") and "_step" in info:
+            counts = info["_step"]
+            elapsed = (time.monotonic_ns() - since) // 1_000_000
+            counts["quiet_ms"] += elapsed - counts["step_ms"]
+            counts["step_ms"] = elapsed
+            info["_timeout"] = timeout_hint(target, counts)
+        raise
+
+
+def collect_tcg(raw, maps, keys):
+    # A duplicate map in one route cannot stand in for a missing map in
+    # another. Each slice stops before the next Guide command.
+    rows = re.findall(rb"^aurora-layer-tcg: (mapped|key) ([0-9]{1,5})$", raw, re.M)
+    if (not rows or rows[0][0] != b"mapped" or any(k != b"key" for k, _ in rows[1:])
+            or raw.count(b"aurora-layer-tcg:") != len(rows)):
+        raise RuntimeError("invalid TCG route markers")
+    maps.append(int(rows[0][1]))
+    keys.extend(int(t) for _, t in rows[1:])
+
+
 def exercise_tcg(ui, env, info, log, app, compositor):
     """Replay the exact shared demo. Slow CPU emulation may span many frames per command."""
     require = ui["require"]
@@ -86,31 +156,37 @@ def exercise_tcg(ui, env, info, log, app, compositor):
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as pad:
         pad.settimeout(3)
         pad.connect(str(ui["PORT"]))
+        maps, keys = [], []
+        offset = 0
         for route, steps in ui["ROUTES"].items():
+            elapsed = 0
             for key, target in steps:
                 info["stage"] = route + "/" + target
+                status("waiting", stage=info["stage"])
                 navigation = route == "pinyin" and key == "ime" and target in NAVIGATION
                 cursor = os.fstat(log.fileno()).st_size
                 since = time.monotonic_ns()
                 pad.send(key.encode("ascii"))
 
-                def ready():
-                    raw = os.pread(log.fileno(), 2**18, cursor)
-                    now = time.monotonic_ns()
-                    deadline, info["_step"] = step_evidence(ui["EVENT"], raw, target, since,
-                                                            now, navigation)
-                    require(now < deadline, "guest transition timed out")
-                    # A moving frame is never a pass. Require exactly the same ordered
-                    # UI + presentation (or unmap + destroy) as every other display.
-                    return ui["confirmed"](raw, target, since)
-
-                ui["wait"](ready, MOVE_SECONDS if navigation else STEP_SECONDS, app, compositor)
+                wait_step(ui, log.fileno(), cursor, since, target, navigation, info, app, compositor)
                 info.pop("_step")
+                elapsed += ui["step_time"](info, route, since)
                 info["steps"] += 1
                 info["released" if target == "closed" else "presented"] += 1
-                time.sleep(0.36 if target == "closed" else 0.12)
+                delay = settle_seconds(target, time.monotonic_ns() - since)
+                if delay > 0:
+                    time.sleep(delay)
+            end = os.fstat(log.fileno()).st_size
+            require(0 <= end - offset <= 8 * 1024 * 1024, "TCG route log limit")
+            raw = os.pread(log.fileno(), end - offset, offset)
+            require(len(raw) == end - offset, "short TCG route log")
+            collect_tcg(raw, maps, keys)
+            offset = end
+            ui["route_time"](info, route, elapsed)
             status(route, steps=len(steps))
     require(app.poll() is None and compositor.poll() is None, "ended before completion")
+    info["tcg"] = dict(map_ms=maps, key_count=len(keys), over_map=sum(ms >= 4000 for ms in maps),
+                       over_key=sum(ms >= 1000 for ms in keys), peak_key_ms=max(keys, default=0))
 
 
 def test(ui, probe, info, server, client):
@@ -153,30 +229,45 @@ def test(ui, probe, info, server, client):
             # No wlroots screencopy on KWin. Verify each actual presentation,
             # without treating the virtual display as a hardware timing sample.
             exercise_tcg(ui, env, info, client, aurora, compositor)
-            raw = ui["read"](client)
-            timings = {}
-            for field in ("mapped", "key"):
-                times = re.findall(rb"^aurora-layer-tcg: " + field.encode("ascii") + rb" ([0-9]{1,5})$", raw, re.M)
-                timings[field] = [int(t) for t in times]
-            info["tcg"] = dict(map_ms=timings["mapped"], key_count=len(timings["key"]),
-                               over_map=sum(ms >= 4000 for ms in timings["mapped"]),
-                               over_key=sum(ms >= 1000 for ms in timings["key"]),
-                               peak_key_ms=max(timings["key"], default=0))
             # Keep all five route counters and their TCG thresholds intact.
             # The separate foreground game has a fresh activation lifecycle.
             require(check_boundary(), "guest boundary changed")
             focus = runpy.run_path(str(ROOT / "focus_fixture.py"))
+            started = time.monotonic_ns()
             observation = focus["exercise"](env, aurora, compositor, info, client, (1920, 1080),
-                                              ui["confirmed"], timeout=80)
+                                              ui["confirmed"], timeout=80,
+                                              progress=lambda stage: status("waiting", stage=stage))
+            ui["route_time"](info, "focus", time.monotonic_ns() - started)
             info["stage"] = "privacy"
+            status("waiting", stage="focus/privacy")
             return observation
+
+
+def failure_reason(info, exc):
+    # Errors from the shared wait loop during startup have no step counters.
+    # Only return fixed categories; exception messages may contain paths.
+    if "_timeout" in info:
+        return [info["_timeout"]]
+    if type(exc) is not RuntimeError:
+        return []
+    reason = {
+        "transition did not arrive": "timeout",
+        "focus transition timed out": "timeout",
+        "application stopped": "process-ended",
+        "ended before completion": "process-ended",
+        "invalid TCG route markers": "invalid-tcg",
+        "TCG route log limit": "step-log-limit",
+        "short TCG route log": "step-log-limit",
+        "future menu evidence": "clock-mismatch",
+    }.get(str(exc))
+    return [reason] if reason else []
 
 
 def main():
     info = dict(stage="guest", steps=0, presented=0, released=0)
     if not check_boundary():
         status("failed", stage="boundary")
-        return
+        return 1
     ui = runpy.run_path(str(ROOT / "check.py"))
     probe = runpy.run_path(str(ROOT / "odin3-wayland-probe.py"))
     with tempfile.TemporaryFile() as server, tempfile.TemporaryFile() as client:
@@ -186,6 +277,7 @@ def main():
             info.update(stage="complete")
             status("focus", **observation)
             status("result", **info)
+            return 0
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             categories = {b"found no render device": "no-device", b"initialize egl": "egl-init",
                           b"egl_context": "context", b"swapchain": "swapchain",
@@ -217,6 +309,7 @@ def main():
             }
             counts = {k: len(re.findall(rx, raw)) for k, rx in patterns.items()}
             counts.update(info.get("_step", {}))
+            counts.update(info.get("focus_wait", {}))
             for marker in ("configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
                            "skip", "renderer", "paint", "swap", "ack", "frame_done"):
                 counts[marker] = raw.count(b"aurora-layer-step: " + marker.encode("ascii") + b"\n")
@@ -226,9 +319,11 @@ def main():
             counts["bytes"] = len(raw)
             status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],
                    diagnostics=counts,
-                   hints=sorted(set(ui["hints"](server) + ui["hints"](client)
+                   hints=failure_reason(info, exc)
+                   + sorted(set(ui["hints"](server) + ui["hints"](client)
                                     + [label for text, label in categories.items() if text in logs])))
+            return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

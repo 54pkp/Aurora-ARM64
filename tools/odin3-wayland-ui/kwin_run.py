@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import sys
+import time
 
 EXPECTED = (
     ("init", None), ("udmabuf", None), ("start-kwin", None),
@@ -16,30 +17,43 @@ EXPECTED = (
 
 # Never echo arbitrary guest strings, even if they look like a short word.
 FAILURE_TAGS = frozenset((
+    "process-ended invalid-tcg clock-mismatch "
+    "step-log-limit move-cap move-idle no-target-ui no-unmap no-destroy no-presentation unconfirmed-order "
     "guest boundary kwin mode wayland ready privacy complete RuntimeError OSError ValueError "
     "TimeoutError CalledProcessError TimeoutExpired FileNotFoundError PermissionError "
     "no-device egl-init context swapchain no-match bind udmabuf unsupported library load "
     "compositing failed dbus missing aborted renderer wlroots permission timeout panic egl "
     "vulkan libraries socket config font protocol layer-problem invalid-ime missing-path"
 ).split())
-ROUTES = {"quick", "menu", "tabs", "pinyin", "languages", "focus"}
-LABELS = frozenset((
-    "guide system decky closed home library performance boundary globals initial premap mapped "
-    "first active inactive returned stable retired"
-).split()) | {"ime-" + s for s in (
-    "open word commit first next prev return choice erase edit short cancel phrase enter hide "
-    "reopen switching english cyrillic chinese done"
-).split()} | {"lang-" + s for s in (
-    "fav hidden overlay open default en ja zh selected tw ko fr ru es de nl sp pl tr br it pt "
-    "ar uk info saved clear"
-).split()}
+# A progress marker identifies the wait that is about to start. It never
+# replaces the route result, even if the outer VM timeout kills the job.
+WAITS = {
+    "quick": "guide system decky closed".split(),
+    "menu": "guide home library system performance library closed".split(),
+    "tabs": "guide home library home closed".split(),
+    "pinyin": ["guide", "home", "library", *("ime-" + s for s in (
+        "open word commit first next prev return choice erase edit short cancel phrase enter hide "
+        "reopen switching english cyrillic chinese done"
+    ).split()), "closed"],
+    "languages": ["guide", "home", *("lang-" + s for s in (
+        "fav hidden overlay open default en ja zh selected tw ko fr ru es de nl sp pl tr br it pt "
+        "ar uk info saved selected ja en clear default open"
+    ).split()), "home", "closed"],
+    "focus": ("boundary globals initial premap mapped first active guide inactive closed "
+              "returned stable retired privacy").split(),
+}
+ROUTES = set(WAITS)
+EXPECTED = tuple(item for name, data in EXPECTED for item in [
+    *(("waiting", {"stage": name + "/" + label}) for label in WAITS.get(name, ())),
+    (name, data),
+])
 
 
 def failure_tags(value):
     stage = value.get("stage")
     parts = stage.split("/") if isinstance(stage, str) else []
     known = (len(parts) == 1 and stage in FAILURE_TAGS
-             or len(parts) == 2 and parts[0] in ROUTES and parts[1] in LABELS)
+             or len(parts) == 2 and parts[0] in ROUTES and parts[1] in WAITS[parts[0]])
     hints = value.get("hints")
     terms = [value.get("error"), *(hints if isinstance(hints, list) else [])]
     return [stage if known else "unknown"] + [s for s in terms if isinstance(s, str) and s in FAILURE_TAGS][:31]
@@ -54,6 +68,19 @@ def strict(actual, expected):
 def validate(result):
     if not isinstance(result, dict):
         return False
+    durations = result.get("route_ms")
+    if (not isinstance(durations, dict) or durations.keys() != ROUTES
+            or not all(type(ms) is int and 0 <= ms <= 2**31 - 1 for ms in durations.values())):
+        return False
+    samples = result.get("step_wait_ms")
+    if not isinstance(samples, dict) or samples.keys() != ROUTES - {"focus"}:
+        return False
+    for name, waits in samples.items():
+        # Each sample and the route total independently truncate fractional ms.
+        if (not isinstance(waits, list) or len(waits) != len(WAITS[name])
+                or not all(type(ms) is int and ms >= 0 for ms in waits)
+                or not 0 <= durations[name] - sum(waits) < len(waits)):
+            return False
     privacy = result.get("privacy")
     if not isinstance(privacy, dict) or privacy.keys() != {
         "bytes", "entries", "profile_files", "log_files", "matched_files", "skipped"
@@ -78,20 +105,33 @@ def validate(result):
     return (privacy["bytes"] > 0 and 0 < privacy["profile_files"] <= privacy["entries"]
             and privacy["log_files"] == 2 and privacy["matched_files"] == 0
             and privacy["skipped"] == 0 and strict(result, dict(
-                stage="complete", steps=77, presented=72, released=5, privacy=privacy, tcg=timing)))
+                stage="complete", steps=77, presented=72, released=5, privacy=privacy, tcg=timing,
+                route_ms=durations, step_wait_ms=samples)))
+
+
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate VM field")
+    return data
 
 
 class Results:
     def __init__(self):
+        self.summary = {"host_checkpoint_ms": {}}
+        self.started = time.monotonic_ns()
         self.index = 0
         self.success = False
 
     def accept(self, raw):
-        if len(raw) > 2048 or self.finished():
+        if (len(raw) > 2048 or self.finished() or not raw.startswith(b"AURORA-VM ")
+                or not raw.endswith(b"\n") or b"\n" in raw[:-1]):
             raise ValueError("unexpected VM data")
-        step, _, payload = raw.removeprefix(b"AURORA-VM ").strip().partition(b" ")
+        step, sep, payload = raw.removeprefix(b"AURORA-VM ").rstrip(b"\r\n").partition(b" ")
         name, expected = EXPECTED[self.index]
-        value = json.loads(payload) if payload else None
+        value = json.loads(payload, object_pairs_hook=unique_fields) if payload else None
+        if sep and value is None:
+            raise ValueError("unexpected VM payload")
         if step == b"failed" and isinstance(value, dict):
             seen = value.get("diagnostics", {})
             print("Guest counters", {k: seen[k] for k in (
@@ -101,7 +141,9 @@ class Results:
                 "configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
                 "skip", "renderer", "paint", "swap", "ack", "frame_done", "mapped_ms", "key_ms",
                 "step_ms", "quiet_ms", "limit_ms", "move_ui", "move_present", "target_ui",
-                "target_present", "other_ui", "step_paint", "step_swap", "step_frame"
+                "target_present", "other_ui", "step_paint", "step_swap", "step_frame",
+                "step_unmap", "step_destroy", "focus_ms", "focus_states", "focus_frames",
+                "focus_partial", "focus_config", "focus_feedback"
             ) if isinstance(seen, dict) and type(seen.get(k)) is int and 0 <= seen[k] <= 2**31 - 1})
             print("Guest failure", failure_tags(value))
         if step != name.encode("ascii") or not (validate(value) if name == "result"
@@ -109,7 +151,25 @@ class Results:
             raise ValueError(f"VM did not confirm {name}")
         self.index += 1
         self.success = self.finished()
-        print(name, value if value else "", flush=True)
+        elapsed_ms = (time.monotonic_ns() - self.started) // 1_000_000
+        if name != "waiting":
+            self.summary["host_checkpoint_ms"][name] = elapsed_ms
+        if name in ("mode", "focus"):
+            self.summary[name] = value
+        elif name == "result":
+            # Do not publish a complete-looking report if the serial stream
+            # ends before PID 1 confirms dbus-run-session returned success.
+            self.summary.update(value)
+            return
+        elif name == "complete":
+            self.summary["host_elapsed_ms"] = elapsed_ms
+            print("result", json.dumps(self.summary, sort_keys=True, separators=(",", ":")), flush=True)
+        # Host elapsed time survives a killed guest. Do not compare it to
+        # the guest clock or treat the interval as presentation latency.
+        if name == "waiting":
+            print("waiting", expected["stage"], "host_elapsed_ms", elapsed_ms, flush=True)
+        else:
+            print(name, value if value else "", "host_elapsed_ms", elapsed_ms, flush=True)
 
     def finished(self):
         return self.index == len(EXPECTED)

@@ -86,8 +86,15 @@ class Replay:
                 if self.case == "discarded":
                     self.inbox += packet(self.pending, 2)
                 else:
-                    stamp = 1 if self.case == "repeated" else self.shown
-                    self.inbox += packet(self.pending, 1, words(0, stamp, 1, 8333333, 0, 0, 1))
+                    stamp, ns = self.shown + 1, 1
+                    if self.shown == 2:
+                        if self.case == "repeated":
+                            stamp = 2
+                        elif self.case == "before_return":
+                            stamp, ns = 2, 2  # increasing, but before the second commit
+                        elif self.case == "future":
+                            stamp = 4
+                    self.inbox += packet(self.pending, 1, words(0, stamp, ns, 8333333, 0, 0, 1))
                 self.pending = None
         elif obj == 7 and op == 1:
             assert args[0] == 8 and not self.pending
@@ -125,7 +132,7 @@ class Replay:
         return part
 
 
-def replay(case="", chunk=65536, size=(1920, 1080)):
+def replay(case="", chunk=65536, size=(1920, 1080), info=None, progress=None):
     peer = Replay(case, chunk)
     now = iter(range(50000))
     fake_fd = SimpleNamespace(fileno=lambda: 5)
@@ -134,7 +141,7 @@ def replay(case="", chunk=65536, size=(1920, 1080)):
         fstat=lambda _: SimpleNamespace(st_size=len(peer.tail)), close=lambda _: None,
         pread=lambda fd, n, start: peer.tail[start:start+n])
     fake_fcntl = SimpleNamespace(fcntl=lambda *a: None, F_ADD_SEALS=1, F_SEAL_SHRINK=2, F_SEAL_GROW=4)
-    fake_time = SimpleNamespace(CLOCK_MONOTONIC=1, monotonic_ns=lambda: 123,
+    fake_time = SimpleNamespace(CLOCK_MONOTONIC=1, monotonic_ns=lambda: (peer.shown + 1)*10**9 + 123,
                                 monotonic=lambda: next(now)/1000)
     fake_select = SimpleNamespace(select=lambda *a: ([peer] if peer.inbox else [], [], []))
     fake_socket = SimpleNamespace(SOL_SOCKET=1, SCM_RIGHTS=1)
@@ -143,9 +150,9 @@ def replay(case="", chunk=65536, size=(1920, 1080)):
         stack.enter_context(patch.dict("sys.modules", {"fcntl": fake_fcntl}))
         stack.enter_context(patch.dict(Game.send.__globals__, os=fake_os, time=fake_time,
                                       select=fake_select, socket=fake_socket))
-        answer = F["journey"](state, peer, {}, fake_fd,
-            lambda raw, label, since: since == 123 and raw == label.encode(),
-            lambda: case != "exited", 2)
+        answer = F["journey"](state, peer, {} if info is None else info, fake_fd,
+            lambda raw, label, since, *, until: since == until == 2_000_000_123 and raw == label.encode(),
+            lambda: case != "exited", 2, progress)
     return peer, answer
 
 
@@ -166,6 +173,22 @@ class Test(unittest.TestCase):
                      "interruption", "stale", "exited"):
             with self.subTest(case=case), self.assertRaises(RuntimeError):
                 replay(case)
+
+    def test_return_requires_a_fresh_presentation(self):
+        self.assertTrue(replay()[1]["returned"])
+        for case in ("before_return", "future"):
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                replay(case)
+
+    def test_timeout_distinguishes_lost_focus_from_missing_menu_proof(self):
+        for case, expected in (("never_deactivated", 2), ("stale", 3)):
+            info = {}
+            with self.assertRaisesRegex(RuntimeError, "focus transition timed out"):
+                replay(case, info=info)
+            self.assertEqual(info["stage"], "focus/guide")
+            self.assertEqual(info["focus_wait"]["focus_states"], expected)
+            self.assertEqual(info["focus_wait"]["focus_frames"], 1)
+            self.assertGreaterEqual(info["focus_wait"]["focus_ms"], 2000)
 
     def test_malformed_or_unrelated_events(self):
         for raw in (b"", words(9, 0), words(1, 9 << 16), packet(10, 1),
