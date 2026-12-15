@@ -1,0 +1,96 @@
+"""Check one package/target's plain libtest stdout. Never echo the stream."""
+import re
+import sys
+
+REQUIRED = {
+    "local": [
+        "manage::tests::restore_rollback_leaves_replaced_public_names_untouched"
+    ],
+    "depot": [
+        "install::owned_parts::tests::lost_media_and_changed_destination_fail_before_publication"
+    ],
+    "client": [
+        "session::cart_scope::tests::disconnected_cart_is_redacted_and_old_edits_cannot_follow_the_user",
+        "session::login_owner_must_match_and_old_denials_do_not_forget_new_sign_ins",
+        "state::group_tests::achievement_snapshots_survive_read_errors_but_not_identity_changes",
+        "session::inventory_scope::tests::inventory_write_ticket_only_once_even_after_an_uncertain_reply",
+        "session::inventory_scope::tests::inventory_write_sale_cannot_survive_wallet_replacement",
+        "session::login_events::tests::pending_saves_retire_even_when_the_same_account_signs_in_again",
+        "session::workshop_commands_and_replies_are_bound_to_the_connection",
+        "workshop::workshop_details_must_belong_to_the_requested_game",
+        "launch::odin_native::tests::only_recognized_dynamic_arm_interpreter_is_probed"
+    ],
+    "aurora": [
+        "builtin::settings_controller::explicit_controller_never_follows_a_reused_slot",
+        "builtin::settings_controller::layout_requests_and_editor_do_not_cross_login_boundaries",
+        "builtin::settings_account::family_access_tests::family_switch_clears_confirmations_and_late_notices",
+        "builtin::store::more::cart_review_tests::browser_review_is_explicit_current_cancelable_and_single_use",
+        "bigpicture::handoff::tests::out_of_order_and_duplicate_releases_do_not_authorize_steam",
+        "builtin::library::themed_library_tests::shortcut_prefix_choice_is_bound_to_the_selected_entry_and_session",
+        "builtin::inventory::market::write_tests::exact_review_only_once",
+        "offline_ui::pending_saves_survive_a_missing_catalog_without_exposing_other_logins"
+    ],
+    "video": [
+        "tests::empty_decode_cannot_loop_or_report_success",
+        "live::tests::broadcast_eof_distinguishes_failure_replay_and_close"
+    ],
+    "plugins": [
+        "tests::failed_initialization_discards_uncommitted_work"
+    ],
+    "steamclient-standalone": [
+        "ipc::odin_guest_accepts_only_the_host_loopback_format"
+    ]
+}
+ROW = re.compile(rb"test (\S+) \.\.\. (ok|FAILED|ignored(?:, .*)?)")
+END = re.compile(rb"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; \d+ measured; \d+ filtered out; finished in .+")
+
+
+def check(suite, stream):
+    missing = set(REQUIRED[suite])
+    seen = set()
+    state = "start"
+    passed = ignored = total = 0
+    for raw in stream:
+        line = raw.rstrip(b"\r\n")
+        if state == "invalid" or not line:
+            continue  # Always drain the pipe, including failures.
+        if state == "start" and re.fullmatch(rb"running \d{1,9} tests?", line):
+            total = int(line.split()[1])
+            state = "rows"
+        elif state == "rows" and (row := ROW.fullmatch(line)):
+            name = row[1].decode("ascii", "replace")
+            if name in REQUIRED[suite]:
+                if name in seen:
+                    state = "invalid"
+                    continue
+                seen.add(name)
+            if row[2] == b"ok":
+                passed += 1
+                missing.discard(name)
+            elif row[2].startswith(b"ignored"):
+                ignored += 1
+            else:
+                state = "invalid"
+        elif state == "rows" and (end := END.fullmatch(line)):
+            valid = (passed + ignored == total and end[1] == str(passed).encode()
+                     and end[2] == str(ignored).encode())
+            state = "done" if valid else "invalid"
+        else:
+            state = "invalid"
+    if state != "done":
+        print(suite, "invalid or failed libtest run", file=sys.stderr)
+        return 1
+    for name in sorted(missing):
+        print(suite, "required test did not pass:", name, file=sys.stderr)
+    return int(bool(missing))
+
+
+def main(args, stream):
+    if len(args) != 1 or args[0] not in REQUIRED:
+        print("Select one suite:", *REQUIRED, file=sys.stderr)
+        return 2
+    return check(args[0], stream)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin.buffer))

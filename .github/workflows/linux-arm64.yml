@@ -37,6 +37,7 @@ jobs:
           python3 -B tools/test_odin3_progress.py
           python3 tools/odin3-progress.py --check
           python3 -I -B tools/odin3-core-coverage.py --check
+          python3 -I -B tools/test_odin3_core_results.py
           python3 -I -B tools/test_odin3_package_guide.py
           python3 -B tools/test_odin3_hdr_report.py
           python3 tools/test_odin3_scanout.py
@@ -214,7 +215,15 @@ jobs:
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
-          cargo test --release --locked -p local -p client -p depot --lib -- login_events:: cart_scope:: wishlist_sync:: wishlist_retries_ offline::account_cache_tests:: reconnect_preserves_chat reconnect_preserves_catalog cloud_policy:: cloud_operations_share_a_lock cloud_pending_marker cloud::tests::cloud_batch_ cloud::tests::stopped_sync_ odin_install:: odin_install_finish:: odin_verify:: manage::tests::move_game_ odin_uri:: odin_storage:: download::odin:: download::failure:: download::held:: download::auto_guard:: collections::local:: odin_preflight_ odin_stop:: non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_tracking:: odin_observer::integration:: odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder pads::platform::fallback_read_distinguishes_idle_from_lost_input \
+          set -eo pipefail
+          checked() {
+            local suite="$1" result
+            shift
+            result=$(mktemp "$RUNNER_TEMP/odin3-tests.XXXXXX")
+            cargo test --release --locked "$@" --format pretty --color never | tee "$result"
+            python3 -I -B tools/odin3-core-results.py "$suite" < "$result"
+          }
+          core_filters=(login_events:: cart_scope:: wishlist_sync:: wishlist_retries_ offline::account_cache_tests:: reconnect_preserves_chat reconnect_preserves_catalog cloud_policy:: cloud_operations_share_a_lock cloud_pending_marker cloud::tests::cloud_batch_ cloud::tests::stopped_sync_ odin_install:: odin_install_finish:: odin_verify:: manage::tests::move_game_ odin_uri:: odin_storage:: download::odin:: download::failure:: download::held:: download::auto_guard:: collections::local:: odin_preflight_ odin_stop:: non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_tracking:: odin_observer::integration:: odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder pads::platform::fallback_read_distinguishes_idle_from_lost_input \
             login_wait_tests:: login_owner_must_match reconnect_survives_other_commands offline_totals_survive_reconnection \
             community_state_survives_reconnect cloud_ownership cloud_platform_tests:: cloud::tests::cloud_scan \
             storage_loss_is_not_a_first_run incomplete_folders_are_not_empty_results gaps_retry_without_turning \
@@ -231,9 +240,16 @@ jobs:
             restore_rollback_leaves restore_confirmation_follows restore_other_owner_and_unreadable_rows \
             shortcut_prefix_choice odin_native:: market_quote inventory_write cached_balance_cannot_authorize \
             a_listing_receipt_never_decrements unknown_currency_switch_and_late_quote rates_require_exact_item \
-            workshop_commands_and_replies workshop_details_must_belong pending_saves_retire
+            workshop_commands_and_replies workshop_details_must_belong pending_saves_retire \
+            chat_delivery:: friend_join:: review_scope:: direct_arrival_tests:: preview_requires_all_three_exact_flags \
+            recent_echo_compares history_matches_each invitations_and_partial_updates group_replays_and_late_receipts \
+            review_listing_must_cover_reported history_keeps_the_partial sorted_history_preserves recent_echo_still \
+            zero_ordinal_repeats own_zero_ordinal_echo)
+          for pkg in local client depot; do
+            checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
+          done
           cargo test --release --locked -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_
-          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
+          checked aurora -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
             login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
             cloud_ownership layout_requests_and_editor_do_not_cross_login local_reset_only_invalidates \
             builtin::library::archive::tests:: builtin::library::themed_library_tests::sidebar_collection_dropdown \
@@ -245,10 +261,16 @@ jobs:
             receipts_are_exact cancellation_needs_the_same_kind unknown_cannot_look_like_dollars exact_review_only_once \
             revisions_disarm reject_ambiguous_manual_prices show_actual_attainable_unit_price \
             local_failures_keep_their_reason only_a_known_plan official_request_never_inherits \
-            pending_cloud_notices pending_cloud_exit pending_saves_survive
-          cargo test --release --locked -p plugins --lib -- failed_initialization_discards_uncommitted_work
-          cargo test --release --locked -p video --lib -- broadcast_eof_distinguishes checks_probe_exit empty_decode_cannot_loop requires_media_segments
-          cargo test --release --locked -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format
+            pending_cloud_notices pending_cloud_exit pending_saves_survive \
+            builtin::settings_controller::explicit_controller_never_follows_a_reused_slot \
+            content_language_filters profile_draft discussion_entry_survives discussion_parent_never discussion_counts \
+            news_locale_switch cancel_only_restores privacy_render_and_unrelated unrelated_reply_cannot \
+            review_needs_both review_cancel_reconnect recommendation_tags_follow_current_locale \
+            old_slot_does_not_revive ime_holds_across changing_ids_disarms press_release_requires workshop_language_ignores
+          cargo test --release --locked -p store --lib -- news_locale_prefers_interface
+          checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
+          checked video -p video --lib -- broadcast_eof_distinguishes checks_probe_exit empty_decode_cannot_loop requires_media_segments
+          checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format
       - uses: actions/upload-artifact@v7
         with:
           name: Aurora-Linux-aarch64
