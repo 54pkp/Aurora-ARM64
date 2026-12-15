@@ -10,6 +10,8 @@
 mod chat_drafts;
 mod focus;
 pub(crate) mod handoff;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod collections;
 pub(crate) mod game_language;
 mod input;
 pub mod login;
@@ -81,6 +83,8 @@ pub(crate) enum Page {
     Game(AppId),
     GameManage(AppId),
     GameLanguage(AppId),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LocalCollections(SteamId, AppId),
     LanguageUpdate(game_language::Update),
     Controller(AppId),
     Notifications,
@@ -114,6 +118,12 @@ pub(crate) enum Page {
 }
 
 impl Page {
+    fn library_field(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(self, Self::LocalCollections(..)) { return true; }
+        self == &Self::Tab(Tab::Library)
+    }
+
     fn chat_target(&self) -> Option<ChatTarget> {
         match self {
             Self::Chat(target) => Some(*target),
@@ -293,6 +303,8 @@ pub struct BigPicture {
     pub(crate) library_sort: LibrarySort,
     pub(crate) library_query: String,
     pub(crate) library_search_open: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    local_groups: collections::Local,
     pub(crate) library_cache_rev: u64,
     pub(crate) library_cache: Option<LibraryCache>,
     shortcut_picker: Option<shortcuts::Picker>,
@@ -512,6 +524,8 @@ impl BigPicture {
         if !self.drafts.bind(owner) {
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        collections::reset(self);
         // The model is applied before on_event. Logout and failed login reset its id to zero.
         self.chat_for = None;
         self.chat_layout_cache = None;
@@ -588,6 +602,8 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.local_groups.discard_editor();
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
         if let Some(uri) = self.game_backdrop.take() {
@@ -629,7 +645,7 @@ impl BigPicture {
         let page = self.page();
         (page == Page::Search && self.search_osk_open)
             || (matches!(page, Page::Chat(_)) && self.chat_keys)
-            || (page == Page::Tab(Tab::Library) && self.library_search_open)
+            || (page.library_field() && self.library_search_open)
             || self.profile.active_text_open(&page)
     }
 
@@ -651,7 +667,7 @@ impl BigPicture {
             self.focus.current = Some(screens::chat_history_id());
             return true;
         }
-        if page == Page::Tab(Tab::Library) && self.library_search_open {
+        if page.library_field() && self.library_search_open {
             self.library_search_open = false;
             return true;
         }
@@ -674,7 +690,9 @@ impl BigPicture {
                 self.osk.reset_focus();
                 true
             }
-            Page::Tab(Tab::Library) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::LocalCollections(..) if self.local_groups.deleting() => false,
+            p if p.library_field() => {
                 self.library_search_open = true;
                 self.osk.reset_focus();
                 true
@@ -765,6 +783,8 @@ impl BigPicture {
 
     fn arrive(&mut self, now: f64, slide: f32) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.local_groups.discard_editor();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.check_decky_detail();
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         self.chat_for = None;
@@ -821,6 +841,13 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(self.page(), Page::LocalCollections(..)) && self.local_groups.cancel() {
+            self.library_search_open = false;
+            self.osk.reset_focus();
+            self.focus.current = None;
+            return;
+        }
         if shortcuts::close_picker(self) {
             return;
         }
@@ -1156,7 +1183,7 @@ impl BigPicture {
             }
             changed
         });
-        let lib_typing = page == Page::Tab(Tab::Library) && self.library_search_open;
+        let lib_typing = page.library_field() && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
         let typing = (page == Page::Search || chat || lib_typing || prof_typing) && !drawer_open && !self.launch_dialog;
         self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
@@ -1404,7 +1431,7 @@ impl BigPicture {
         }
         let clip_top = screen.top() + (top_h - 28.0 * s).max(0.0) * (1.0 - self.bar_hide);
         let mut page_view = view.translate(vec2(dx, 0.0));
-        if osk_active && matches!(page, Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit | Page::Tab(Tab::Library)) {
+        if osk_active && (page.library_field() || matches!(page, Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
             let visible_bottom = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
             page_view.max.y = page_view.bottom().min(visible_bottom).max(page_view.top());
         }
@@ -1920,7 +1947,7 @@ impl BigPicture {
 
         let page = self.page();
         let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
-            || (page == Page::Tab(Tab::Library) && self.library_search_open)
+            || (page.library_field() && self.library_search_open)
             || self.profile.active_text_mut(&page).is_some();
         let glyph = |press| {
             if !pad_mode && press == Press::X && keyboard_delete {
@@ -1985,12 +2012,18 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     match page {
         Page::Search => Some(Id::unique("bp-osk-search")),
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollections(owner, app) if bp.library_search_open => Some(Id::unique(("local-name", owner, app))),
         Page::Tab(Tab::Library) if bp.library_search_open => Some(Id::unique("bp-osk-lib")),
         _ => bp.profile.active_target_id(page),
     }
 }
 
 fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut osk::OskState, &'a mut String)> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(page, Page::LocalCollections(..)) && bp.library_search_open {
+        return Some((&mut bp.osk, &mut bp.local_groups.draft));
+    }
     let BigPicture { osk, query, drafts, library_query, profile, library_search_open, .. } = bp;
     let field: &mut String = if matches!(page, Page::Chat(_)) {
         &mut drafts.text
@@ -2053,7 +2086,7 @@ fn apply_field_overlay_action(
                 bp.submitted = bp.query.trim().to_string();
                 bp.search_osk_open = false;
             }
-            Page::Tab(Tab::Library) => bp.library_search_open = false,
+            p if p.library_field() => bp.library_search_open = false,
             Page::Chat(target) => bp.drafts.request(*target),
             Page::Profile(raw_id) => {
                 let target = if *raw_id == 0 { my_id } else { *raw_id };

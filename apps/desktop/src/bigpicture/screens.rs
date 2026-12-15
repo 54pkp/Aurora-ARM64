@@ -44,6 +44,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Game(id) => game(bp, ui, f, top, id),
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
         Page::GameLanguage(id) => super::game_language::page(bp, ui, f, top, id),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollections(owner, id) => super::collections::page(bp, ui, f, top, owner, id),
         Page::LanguageUpdate(update) => super::game_language::confirm(bp, ui, f, top, update),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
         Page::Notifications => notifications(bp, ui, f, top),
@@ -758,6 +760,8 @@ fn library_title<'a>(names: &[&'a str], query: &library_search::Query, prefer_ha
 fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilters, folders: &FolderCheck) {
     let (favorites, hidden, mut collections) =
         with_library(f.app, f.actions, |lib, _| (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())).unwrap_or_default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo { bp.local_groups.append(f.app.state.steam_id, &mut collections); }
     let fingerprint = library_fingerprint(bp, f, filters, folders, &favorites, &hidden, &collections);
     if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
         return;
@@ -1067,6 +1071,8 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         }
         let short: String = name.chars().take(24).collect();
         let suffix = if short.len() != name.len() { "…" } else { "" };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (short, suffix) = bp.local_groups.label(name).map_or((short, suffix), |label| (label, ""));
         chips.push((LibraryFilter::Collection(name.clone()), Some(icons::TAG), format!("{short}{suffix} ({})", set.len())));
     }
     let current = if chips.iter().any(|c| c.0 == current) {

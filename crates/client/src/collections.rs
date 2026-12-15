@@ -209,3 +209,230 @@ mod tests {
         assert_ne!(a, b);
     }
 }
+
+
+/// Local-only collections. These never enter the Steam three-way merge.
+/// The private envelope deliberately cannot be passed to save() or diff().
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub mod local {
+    use super::{AppId, Entry};
+    use serde::{Deserialize, Serialize};
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static REVISION: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Shelf {
+        owner: u64,
+        groups: Vec<Entry>,
+        // Old snapshots used the original slot as the key. Assign it once on load.
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default)]
+        generation: u64,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Error { Account, Name, Duplicate, Limit, Stale, Busy, Storage }
+
+    pub enum Edit<'a> {
+        Create(&'a str, AppId),
+        Set(u64, AppId, bool),
+        Rename(u64, &'a str),
+        Delete(u64),
+    }
+
+    pub fn revision() -> u64 { REVISION.load(Ordering::Acquire) }
+
+    fn valid(name: &str) -> bool {
+        !name.is_empty() && name.trim() == name && name.chars().count() <= 40 && !name.chars().any(char::is_control)
+    }
+
+    impl Shelf {
+        pub fn groups(&self) -> &[Entry] { &self.groups }
+
+        fn path(owner: u64) -> std::path::PathBuf {
+            crate::store::config_dir().join(format!("local-collections-{owner}.json"))
+        }
+
+        fn decode(owner: u64, input: io::Result<Vec<u8>>) -> Result<Self, Error> {
+            if owner == 0 { return Err(Error::Account); }
+            let mut data: Shelf = match input {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0 },
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?,
+                Err(_) => return Err(Error::Storage),
+            };
+            if data.owner != owner { return Err(Error::Account); }
+            let mut names = std::collections::BTreeSet::new();
+            if data.groups.len() > 64 || data.groups.iter().any(|g|
+                !valid(&g.name) || !names.insert(g.name.to_lowercase()) || g.games.contains(&0)) {
+                return Err(Error::Storage);
+            }
+            if data.generation == 0 && data.ids.is_empty() {
+                data.ids = (0..data.groups.len() as u64).collect();
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            if data.ids.len() != data.groups.len() || data.ids.iter().any(|&id|
+                !seen.insert(id) || id >= 64 && id - 64 >= data.generation) {
+                return Err(Error::Storage);
+            }
+            Ok(data)
+        }
+
+        pub fn load(owner: u64) -> Result<Self, Error> {
+            if owner == 0 { return Err(Error::Account); }
+            Self::decode(owner, std::fs::read(Self::path(owner)))
+        }
+
+        pub fn id(&self, index: usize) -> u64 { self.ids[index] }
+
+        fn index(&self, id: u64) -> Result<usize, Error> {
+            self.ids.iter().position(|&key| key == id).ok_or(Error::Stale)
+        }
+
+        fn edited(&self, owner: u64, edit: Edit<'_>) -> Result<Self, Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            let mut next = self.clone();
+            match edit {
+                Edit::Create(_, 0) | Edit::Set(_, 0, _) => return Err(Error::Stale),
+                Edit::Create(raw, id) => {
+                    let name = raw.trim();
+                    if !valid(name) { return Err(Error::Name); }
+                    if next.groups.iter().any(|g| g.name.to_lowercase() == name.to_lowercase()) {
+                        return Err(Error::Duplicate);
+                    }
+                    if next.groups.len() >= 64 { return Err(Error::Limit); }
+                    next.ids.push(self.generation.checked_add(64).ok_or(Error::Storage)?);
+                    next.groups.push(Entry { name: name.into(), games: [id].into_iter().collect() });
+                }
+                Edit::Rename(key, raw) => {
+                    let index = self.index(key)?;
+                    let name = raw.trim();
+                    if !valid(name) { return Err(Error::Name); }
+                    if self.groups.iter().enumerate().any(|(i,g)| i != index && g.name.to_lowercase() == name.to_lowercase()) {
+                        return Err(Error::Duplicate);
+                    }
+                    next.groups[index].name = name.into();
+                }
+                Edit::Delete(key) => {
+                    let index = self.index(key)?;
+                    next.ids.remove(index);
+                    next.groups.remove(index);
+                }
+                Edit::Set(key, id, add) => {
+                    let entry = &mut next.groups[self.index(key)?];
+                    if add { entry.games.insert(id); } else { entry.games.remove(&id); }
+                }
+            }
+            if next != *self {
+                next.generation = self.generation.checked_add(1).ok_or(Error::Storage)?;
+            }
+            Ok(next)
+        }
+
+        // Lock a stable sibling, never the JSON inode replaced by write_private.
+        // Keep this file across launches. Closing the handle releases the OS lock.
+        fn lock(path: &std::path::Path) -> Result<std::fs::File, Error> {
+            let dir = path.parent().ok_or(Error::Storage)?;
+            crate::store::ensure_private_dir(dir).map_err(|_| Error::Storage)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = options.open(path.with_extension("lock")).map_err(|_| Error::Storage)?;
+            if !file.metadata().map_err(|_| Error::Storage)?.is_file() { return Err(Error::Storage); }
+            fs4::FileExt::try_lock(&file).map_err(|e| match e {
+                fs4::TryLockError::WouldBlock => Error::Busy,
+                _ => Error::Storage,
+            })?;
+            Ok(file)
+        }
+
+        pub fn apply(&mut self, owner: u64, edit: Edit<'_>) -> Result<(), Error> {
+            let next = self.edited(owner, edit)?;
+            let path = Self::path(owner);
+            let _lock = Self::lock(&path)?;
+            if Self::decode(owner, std::fs::read(&path))? != *self { return Err(Error::Stale); }
+            if next == *self { return Ok(()); }
+            let bytes = serde_json::to_vec(&next).map_err(|_| Error::Storage)?;
+            crate::store::write_private(&path, &bytes).map_err(|_| Error::Storage)?;
+            *self = next;
+            REVISION.fetch_add(1, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn empty(owner: u64) -> Shelf {
+            Shelf::decode(owner, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap()
+        }
+
+        #[test]
+        fn edit_is_account_scoped_and_does_not_normalize_away_hidden_members() {
+            let a = empty(41).edited(41, Edit::Create("  周末游戏  ", 7)).unwrap();
+            assert_eq!(a.groups()[0].name, "周末游戏");
+            assert_eq!(a.edited(42, Edit::Set(64, 7, false)), Err(Error::Account));
+            assert_eq!(Shelf::decode(42, Ok(serde_json::to_vec(&a).unwrap())), Err(Error::Account));
+            assert!(empty(42).groups().is_empty());
+            let mut a = a;
+            for id in [8, 9, 99, 9] { a = a.edited(41, Edit::Set(64, id, true)).unwrap(); }
+            let b = a.edited(41, Edit::Set(64, 7, false)).unwrap();
+            assert_eq!(b.groups()[0].games, [8,9,99].into_iter().collect());
+            assert_eq!(b.edited(41, Edit::Set(64, 7, false)).unwrap(), b);
+            assert_eq!(Shelf::decode(41, Ok(serde_json::to_vec(&b).unwrap())).unwrap(), b);
+        }
+
+        #[test]
+        fn rename_delete_and_recreate_keep_identity_and_full_membership() {
+            let a = Shelf::decode(41, Ok(br#"{"owner":41,"groups":[{"name":"A","games":[7,9,99]},{"name":"B","games":[99]}]}"#.to_vec())).unwrap();
+            assert_eq!(a.edited(42, Edit::Delete(0)), Err(Error::Account));
+            assert_eq!(a.edited(41, Edit::Rename(0, " b ")), Err(Error::Duplicate));
+            assert_eq!(a.edited(41, Edit::Rename(0, " A ")).unwrap(), a);
+            let b = a.edited(41, Edit::Rename(0, " 周末 ")).unwrap();
+            assert_eq!(b.groups()[0].games, a.groups()[0].games);
+            assert_eq!(b.groups()[0].name, "周末");
+            let c = b.edited(41, Edit::Delete(0)).unwrap();
+            assert_eq!(c.id(0), 1);
+            assert_eq!(c.groups()[0], a.groups()[1]);
+            assert_eq!(c.edited(41, Edit::Delete(0)), Err(Error::Stale));
+            let d = c.edited(41, Edit::Create("A", 7)).unwrap();
+            assert_ne!(d.id(1), 0);
+            assert_eq!(Shelf::decode(41, Ok(serde_json::to_vec(&d).unwrap())).unwrap(), d);
+        }
+
+        #[test]
+        fn rename_at_limit_allows_case_change_but_rejects_invalid_names_and_ids() {
+            let mut a = empty(1);
+            for i in 0..64 { a = a.edited(1, Edit::Create(&format!("Name {i}"), 7)).unwrap(); }
+            assert_eq!(a.edited(1, Edit::Create("extra", 8)), Err(Error::Limit));
+            let b = a.edited(1, Edit::Rename(64, "name 0")).unwrap();
+            assert_eq!(b.groups()[0].name, "name 0");
+            assert_eq!(b.edited(1, Edit::Rename(64, &"字".repeat(41))), Err(Error::Name));
+            assert!(b.edited(1, Edit::Rename(64, &"字".repeat(40))).is_ok());
+            let mut c = b.edited(1, Edit::Delete(64)).unwrap().edited(1, Edit::Create("extra", 8)).unwrap();
+            c.ids[1] = c.ids[0];
+            assert_eq!(Shelf::decode(1, Ok(serde_json::to_vec(&c).unwrap())), Err(Error::Storage));
+        }
+
+        #[test]
+        fn invalid_names_owners_and_damaged_snapshots_fail_closed() {
+            let a = empty(1).edited(1, Edit::Create("测试 A", 1)).unwrap();
+            assert_eq!(a.edited(1, Edit::Create("测试 a", 2)), Err(Error::Duplicate));
+            for n in [" ", "a\nb", &"名".repeat(41)] {
+                assert_eq!(a.edited(1, Edit::Create(n, 2)), Err(Error::Name));
+            }
+            assert_eq!(Shelf::decode(0, Ok(vec![])), Err(Error::Account));
+            assert_eq!(Shelf::decode(1, Ok(b"broken".to_vec())), Err(Error::Storage));
+            assert_eq!(a.edited(1, Edit::Set(99, 1, false)), Err(Error::Stale));
+            let empty_group = a.edited(1, Edit::Set(64, 1, false)).unwrap();
+            assert_eq!(empty_group.groups().len(), 1);
+            assert!(empty_group.groups()[0].games.is_empty());
+        }
+    }
+}

@@ -197,6 +197,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         y += row_step;
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo && f.app.state.steam_id != 0 {
+        let owner = f.app.state.steam_id;
+        if compact_row(bp, ui, f, Id::unique(("local-groups", owner, id)),
+            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+            icons::TAG, t!("Local collections"), if snap.hidden { t!("Hidden") } else { t!("Visible") }).activated {
+            bp.open(Page::LocalCollections(owner, id), f.now);
+        }
+        y += row_step;
+    }
+
     if installed.is_some() && !f.app.demo {
         #[cfg(target_os = "linux")]
         {
