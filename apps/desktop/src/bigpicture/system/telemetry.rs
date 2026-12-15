@@ -25,6 +25,57 @@ impl Charge {
     }
 }
 
+/// Optional fields from the selected power_supply uevent only. Absence
+/// never changes the refresh policy or implies a healthy battery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Details {
+    seconds: Option<u32>,
+    tenths: Option<i16>,
+    fault: bool,
+    low: bool,
+}
+
+impl Details {
+    fn read<'a>(get: &impl Fn(&str) -> Option<&'a str>, charge: Charge, level: Option<u8>) -> Self {
+        let fault = matches!(
+            get("HEALTH").unwrap_or_default().to_ascii_lowercase().as_str(),
+            "overheat"
+                | "cold"
+                | "dead"
+                | "over voltage"
+                | "over current"
+                | "unspecified failure"
+                | "watchdog timer expire"
+                | "safety timer expire"
+        );
+        let low = level.is_none()
+            && matches!(get("CAPACITY_LEVEL").unwrap_or_default().to_ascii_lowercase().as_str(), "low" | "critical");
+        // Display bounds filter sentinels and unit mismatches. They are
+        // neither thermal limits nor inputs to any power policy.
+        let tenths = get("TEMP").and_then(|s| s.parse().ok()).filter(|v| (-600..=1500).contains(v));
+        let keys = match charge {
+            Charge::Charging => ["TIME_TO_FULL_AVG", "TIME_TO_FULL_NOW"],
+            Charge::Discharging => ["TIME_TO_EMPTY_AVG", "TIME_TO_EMPTY_NOW"],
+            _ => return Self { seconds: None, tenths, fault, low },
+        };
+        let seconds = keys
+            .into_iter()
+            .find_map(|key| get(key)?.parse::<u32>().ok().filter(|&s| (1..=604800).contains(&s) && s != 65535));
+        Self { seconds, tenths, fault, low }
+    }
+
+    fn common(&mut self, other: Self) {
+        if self.seconds != other.seconds {
+            self.seconds = None;
+        }
+        if self.tenths != other.tenths {
+            self.tenths = None;
+        }
+        self.fault |= other.fault;
+        self.low |= other.low;
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Battery {
     #[default]
@@ -33,6 +84,7 @@ pub(crate) enum Battery {
     Present {
         percent: Option<u8>,
         charge: Charge,
+        details: Details,
     },
 }
 
@@ -72,14 +124,24 @@ impl Health {
 }
 
 impl SystemStatus {
+    pub(crate) fn battery_alert(&self) -> bool {
+        matches!(self.health.battery, Battery::Present { percent, details, .. }
+            if details.fault || details.low || percent.is_some_and(|p| p <= 15))
+    }
+
     /// Uncertain telemetry never resembles a full or actively charging pack.
     pub(crate) fn battery_badge(&self, bolt: &str) -> Option<String> {
         let (pct, charge) = match self.health.battery {
             Battery::Absent => return None,
             Battery::Unknown => return Some("—%".into()),
-            Battery::Present { percent, charge } => (percent, charge),
+            Battery::Present { percent, charge, .. } => (percent, charge),
         };
         let level = pct.map_or_else(|| "—%".into(), |v| format!("{v}%"));
+        if let Battery::Present { details, .. } = self.health.battery
+            && (details.fault || (details.low && charge != Charge::Charging))
+        {
+            return Some(format!("! {level}"));
+        }
         Some(match charge {
             Charge::Charging => format!("{bolt} {level}"),
             Charge::Unknown if pct.is_some() => format!("{level} ?"),
@@ -91,7 +153,7 @@ impl SystemStatus {
         match self.health.battery {
             Battery::Unknown => t!("Battery unavailable").into(),
             Battery::Absent => t!("No system battery").into(),
-            Battery::Present { percent, charge } => {
+            Battery::Present { percent, charge, details } => {
                 let state = match charge {
                     Charge::Charging => t!("Charging"),
                     Charge::Full => t!("Fully charged"),
@@ -100,7 +162,30 @@ impl SystemStatus {
                     Charge::Unknown => t!("Charge status unknown"),
                 };
                 let level = percent.map_or_else(|| t!("Level unknown").to_string(), |p| format!("{p}%"));
-                format!("{level} · {state}")
+                let mut text = format!("{level} · {state}");
+                if details.fault {
+                    text.push_str(" · ");
+                    text.push_str(t!("Battery fault"));
+                } else {
+                    if self.battery_alert() {
+                        text.push_str(" · ");
+                        text.push_str(t!("Low battery"));
+                    }
+                    if let Some(seconds) = details.seconds {
+                        let estimate = match (charge, seconds < 60) {
+                            (Charge::Charging, true) => t!("Full in under a minute").to_string(),
+                            (_, true) => t!("Under a minute left").to_string(),
+                            (Charge::Charging, false) => t!("Full in about {time}", time = t!("{n} min", n = (seconds + 30) / 60)),
+                            (_, false) => t!("About {time} left", time = t!("{n} min", n = (seconds + 30) / 60)),
+                        };
+                        text.push_str(" · ");
+                        text.push_str(&estimate);
+                    }
+                }
+                if let Some(temp) = details.tenths {
+                    text.push_str(&format!(" · {:.1} °C", f32::from(temp) / 10.0));
+                }
+                text
             }
         }
     }
@@ -162,13 +247,17 @@ fn percent<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
     if let Some(pct) = get("CAPACITY").and_then(|s| s.parse::<u8>().ok()).filter(|p| *p <= 100) {
         return Some(pct);
     }
-    for (now, full) in [("ENERGY_NOW", "ENERGY_FULL"), ("CHARGE_NOW", "CHARGE_FULL")] {
+    for (now, full, empty) in [
+        ("ENERGY_NOW", "ENERGY_FULL", "ENERGY_EMPTY"),
+        ("CHARGE_NOW", "CHARGE_FULL", "CHARGE_EMPTY"),
+    ] {
         let num = |s: &str| get(s)?.parse::<u64>().ok().map(u128::from);
-        if let (Some(n), Some(d)) = (num(now), num(full))
-            && d > 0
-            && n <= d
+        let bottom = if get(empty).is_none() { Some(0) } else { num(empty) };
+        if let (Some(n), Some(d), Some(b)) = (num(now), num(full), bottom)
+            && b <= n && n <= d && b < d
         {
-            return Some(((100 * n + d / 2) / d) as u8);
+            let span = d - b;
+            return Some(((100 * (n - b) + span / 2) / span) as u8);
         }
     }
     None
@@ -178,22 +267,27 @@ pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -
     let mut fallback = Battery::Absent;
     let mut best = None;
     let mut ambiguous = false;
+    let mut details = Details::default();
     for sample in samples {
         let Some(row) = sample else {
             fallback = Battery::Unknown;
             continue;
         };
         let get = |key: &str| {
-            row.lines().find_map(|line| {
+            // The host prepends NAME. Identical duplicates are harmless,
+            // conflicting values must not depend on field order.
+            let mut values = row.lines().filter_map(|line| {
                 let (k, v) = line.strip_prefix("POWER_SUPPLY_")?.split_once('=')?;
                 (key == k).then_some(v.trim())
-            })
+            });
+            let first = values.next()?;
+            Some(if values.all(|v| v == first) { first } else { "" })
         };
         let Some(kind) = get("TYPE") else {
             fallback = Battery::Unknown;
             continue;
         };
-        if kind.is_empty() {
+        if kind.is_empty() || kind.eq_ignore_ascii_case("unknown") || get("NAME") == Some("") {
             fallback = Battery::Unknown;
             continue;
         }
@@ -228,16 +322,20 @@ pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -
         }
         let level = percent(&get);
         let charge = Charge::parse(get("STATUS").unwrap_or_default());
-        let value = Battery::Present { percent: level, charge };
+        let value = (level, charge);
         let primary = get("NAME").is_some_and(|n| n.eq_ignore_ascii_case("battery") || n.eq_ignore_ascii_case("BAT0"));
         // A peripheral with a readable level must not replace an explicit
         // system battery just because its fuel gauge is still starting up.
         let rank = (system, level.is_some(), primary, charge != Charge::Unknown);
         match best {
-            Some((old, prev)) if old == rank => ambiguous |= prev != value,
+            Some((old, prev)) if old == rank => {
+                ambiguous |= prev != value;
+                details.common(Details::read(&get, charge, level));
+            }
             Some((old, _)) if old > rank => {}
             _ => {
                 best = Some((rank, value));
+                details = Details::read(&get, charge, level);
                 ambiguous = false;
             }
         }
@@ -245,7 +343,7 @@ pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -
     if ambiguous {
         return Battery::Unknown;
     }
-    best.map_or(fallback, |(_, battery)| battery)
+    best.map_or(fallback, |(_, (percent, charge))| Battery::Present { percent, charge, details })
 }
 
 /// One retry after a missing reading. Then wait for normal cache expiry or

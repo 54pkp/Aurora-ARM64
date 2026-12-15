@@ -1731,7 +1731,13 @@ impl BigPicture {
         let battery = self.sys_status.battery_display(icons::LIGHTNING);
         if let Some(label) = battery {
             let pct = self.sys_status.battery_percent;
-            let color = if self.sys_status.battery_charging {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let alert = self.sys_status.battery_alert();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let alert = false;
+            let color = if alert {
+                t.danger
+            } else if self.sys_status.battery_charging {
                 t.play
             } else if pct.is_some_and(|v| v <= 15) {
                 t.danger
