@@ -3,6 +3,10 @@ name: Odin 3 Clarion ARM64
 on:
   workflow_dispatch:
     inputs:
+      panel_lab:
+        description: Include reversible orientation and touch experiments, with a passive scanout diagnostic
+        type: boolean
+        default: false
       build:
         description: Completed Linux ARM64 push run on codex/linux-arm64
         type: string
@@ -30,7 +34,7 @@ jobs:
           test "$(uname -m)" = aarch64
           box="$RUNNER_TEMP/clarion"
           mkdir -m700 "$box"
-          cp tools/odin3-clarion/{Dockerfile,fixture.kdl,abi.patch,winit-beta3.patch} "$box/"
+          cp tools/odin3-clarion/{Dockerfile,fixture.kdl,abi.patch,winit-beta3.patch,panel-edges.patch,panel-orientation.patch,scanout-audit.patch} "$box/"
           cd "$box"
           curl -fLsS --retry 3 --max-time 120 "https://codeload.github.com/123llyrr/clarion/tar.gz/$CLARION_REV" -o source.tar.gz
           echo "$CLARION_SHA256  source.tar.gz" | sha256sum -c -
@@ -58,7 +62,7 @@ jobs:
       - name: Build the ARM64 compatibility variant and run offline core and timing tests
         run: |
           set -euo pipefail
-          docker build --progress plain -t clarion-arm "$RUNNER_TEMP/clarion"
+          docker build --progress plain --build-arg 'PANEL_LAB=${{ inputs.panel_lab }}' -t clarion-arm "$RUNNER_TEMP/clarion"
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 256 --memory=2g clarion-arm /app/clarion validate -c /ci/fixture.kdl
       - name: Exercise the real Aurora demo in nested Clarion with software rendering

@@ -1,0 +1,71 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -5394,10 +5394,8 @@
+         let output_geo = self.clarion.global_space.output_geometry(output)?;
+         let transform = output.current_transform();
+         let size = transform.invert().transform_size(output_geo.size);
+-        Some(
+-            transform.transform_point_in(evt.position_transformed(size), &size.to_f64())
+-                + output_geo.loc.to_f64(),
+-        )
++        let local = transform.transform_point_in(evt.position_transformed(size), &size.to_f64());
++        Some(absolute_output_point(local, output_geo))
+     }
+ 
+     /// Computes the cursor position for the touch event.
+@@ -6511,6 +6509,54 @@
+ 
+     // General binds take precedence over the MRU binds.
+     general_binds.chain(mru_binds).chain(mru_open_binds)
++}
++
++// Keep a rotated zero on the selected half-open output. Preserve off-screen
++// motion and the interior. One wl_fixed unit survives Wayland serialization.
++fn absolute_output_point(mut point: Point<f64, Logical>, output: Rectangle<i32, Logical>) -> Point<f64, Logical> {
++    let bounds = output.size.to_f64();
++    if bounds.w > 0.0 && point.x == bounds.w {
++        point.x -= 1.0 / 256.0;
++    }
++    if bounds.h > 0.0 && point.y == bounds.h {
++        point.y -= 1.0 / 256.0;
++    }
++    point + output.loc.to_f64()
++}
++
++#[cfg(test)]
++mod odin_panel_edge_tests {
++    use super::*;
++
++    #[test]
++    fn rotated_panel_corners_stay_in_the_mapped_output() {
++        use Transform::*;
++        for transform in [Normal, _90, _180, _270, Flipped, Flipped90, Flipped180, Flipped270] {
++            for (ox, oy) in [(0, 0), (-1920, -40), (1920, 100)] {
++                let output = Rectangle::<i32, Logical>::new((ox, oy).into(), (1920, 1080).into());
++                let size = transform.invert().transform_size(output.size).to_f64();
++                for x in [0.0, size.w / 2.0, size.w] {
++                    for y in [0.0, size.h / 2.0, size.h] {
++                        let point = transform.transform_point_in((x, y).into(), &size);
++                        let got = absolute_output_point(point, output);
++                        let local = got - output.loc.to_f64();
++                        assert!(local.x >= 0.0 && local.x < 1920.0);
++                        assert!(local.y >= 0.0 && local.y < 1080.0);
++                        if point.x == 1920.0 { assert_eq!(local.x, 1920.0 - 1.0 / 256.0); }
++                        if point.y == 1080.0 { assert_eq!(local.y, 1080.0 - 1.0 / 256.0); }
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn interior_and_offscreen_coordinates_are_not_clamped() {
++        let output = Rectangle::<i32, Logical>::new((19, -70).into(), (1920, 1080).into());
++        for (x, y) in [(-2.0, 157.0), (1919.0, 1079.5), (1920.25, 1080.25)] {
++            assert_eq!(absolute_output_point((x, y).into(), output), (x + 19.0, y - 70.0).into());
++        }
++    }
+ }
+ 
+ #[cfg(test)]

@@ -1,0 +1,259 @@
+diff --git a/src/utils/mod.rs b/src/utils/mod.rs
+--- a/src/utils/mod.rs
++++ b/src/utils/mod.rs
+@@ -223,11 +223,8 @@
+     output_transform.transform_size(logical_size)
+ }
+ 
+-pub fn logical_output(output: &Output) -> clarion_ipc::LogicalOutput {
+-    let loc = output.current_location();
+-    // Match the integer logical_size advertised by Smithay's xdg-output protocol.
+-    let size: Size<i32, Logical> = output_size(output).to_i32_round();
+-    let transform = match output.current_transform() {
++fn smithay_transform_to_ipc(transform: Transform) -> clarion_ipc::Transform {
++    match transform {
+         Transform::Normal => clarion_ipc::Transform::Normal,
+         Transform::_90 => clarion_ipc::Transform::_90,
+         Transform::_180 => clarion_ipc::Transform::_180,
+@@ -236,7 +233,23 @@
+         Transform::Flipped90 => clarion_ipc::Transform::Flipped90,
+         Transform::Flipped180 => clarion_ipc::Transform::Flipped180,
+         Transform::Flipped270 => clarion_ipc::Transform::Flipped270,
+-    };
++    }
++}
++
++// Controllers report effective transforms. The compositor adds the connector's
++// native panel orientation on every config reload, so store only the remainder.
++pub(crate) fn panel_relative_transform(
++    panel: Transform,
++    requested: clarion_ipc::Transform,
++) -> clarion_ipc::Transform {
++    smithay_transform_to_ipc(panel.invert() + ipc_transform_to_smithay(requested))
++}
++
++pub fn logical_output(output: &Output) -> clarion_ipc::LogicalOutput {
++    let loc = output.current_location();
++    // Match the integer logical_size advertised by Smithay's xdg-output protocol.
++    let size: Size<i32, Logical> = output_size(output).to_i32_round();
++    let transform = smithay_transform_to_ipc(output.current_transform());
+     clarion_ipc::LogicalOutput {
+         x: loc.x,
+         y: loc.y,
+@@ -801,6 +814,74 @@
+                 }
+             }
+             queue.dispatch_pending(client).unwrap();
++        }
++    }
++
++    #[test]
++    fn panel_relative_transform_round_trips_effective_orientation() {
++        use clarion_ipc::Transform as T;
++
++        for panel in [
++            Transform::Normal,
++            Transform::_90,
++            Transform::_180,
++            Transform::_270,
++        ] {
++            for requested in [
++                T::Normal,
++                T::_90,
++                T::_180,
++                T::_270,
++                T::Flipped,
++                T::Flipped90,
++                T::Flipped180,
++                T::Flipped270,
++            ] {
++                let stored = panel_relative_transform(panel, requested);
++                assert_eq!(
++                    panel + ipc_transform_to_smithay(stored),
++                    ipc_transform_to_smithay(requested)
++                );
++                if panel == Transform::Normal {
++                    assert_eq!(stored, requested);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn panel_relative_transform_preserves_landscape_on_quarter_turned_panel() {
++        let output = Output::new(
++            "synthetic-panel".into(),
++            PhysicalProperties {
++                size: (0, 0).into(),
++                subpixel: Subpixel::Unknown,
++                make: "test".into(),
++                model: "test".into(),
++                serial_number: String::new(),
++            },
++        );
++        output
++            .user_data()
++            .insert_if_missing(|| PanelOrientation(Transform::_270));
++        output.change_current_state(
++            Some(Mode {
++                size: (1080, 1920).into(),
++                refresh: 120_000,
++            }),
++            Some(Transform::_270),
++            Some(Scale::Fractional(1.0)),
++            None,
++        );
++        let panel = panel_orientation(&output);
++        for _ in 0..4 {
++            let logical = logical_output(&output);
++            assert_eq!((logical.width, logical.height), (1920, 1080));
++            assert_eq!(logical.transform, clarion_ipc::Transform::_270);
++            let stored = panel_relative_transform(panel, logical.transform);
++            assert_eq!(stored, clarion_ipc::Transform::Normal);
++            let effective = panel + ipc_transform_to_smithay(stored);
++            output.change_current_state(None, Some(effective), None, None);
+         }
+     }
+ 
+diff --git a/src/protocols/output_management.rs b/src/protocols/output_management.rs
+--- a/src/protocols/output_management.rs
++++ b/src/protocols/output_management.rs
+@@ -13,6 +13,7 @@
+ use smithay::reexports::wayland_server::{
+     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+ };
++use smithay::utils::Transform as PanelTransform;
+ use smithay::wayland::{Dispatch2, GlobalDispatch2};
+ use zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1;
+ use zwlr_output_configuration_v1::ZwlrOutputConfigurationV1;
+@@ -23,7 +24,7 @@
+ use crate::backend::OutputId;
+ use crate::compositor::State;
+ use crate::protocols::EmptyData;
+-use crate::utils::ipc_transform_to_smithay;
++use crate::utils::{ipc_transform_to_smithay, panel_relative_transform};
+ 
+ const VERSION: u32 = 4;
+ 
+@@ -39,6 +40,7 @@
+     serial: u32,
+     clients: HashMap<ClientId, ClientData>,
+     current_state: HashMap<OutputId, clarion_ipc::Output>,
++    panel_orientations: HashMap<OutputId, PanelTransform>,
+     current_config: clarion_config::Outputs,
+ }
+ 
+@@ -84,6 +86,7 @@
+             clients: HashMap::new(),
+             serial: 0,
+             current_state: HashMap::new(),
++            panel_orientations: HashMap::new(),
+             current_config: Default::default(),
+         }
+     }
+@@ -92,8 +95,13 @@
+         self.current_config = new_config;
+     }
+ 
+-    pub fn notify_changes(&mut self, new_state: HashMap<OutputId, clarion_ipc::Output>) {
+-        let mut changed = false; /* most likely to end up true */
++    pub fn notify_changes(
++        &mut self,
++        new_state: HashMap<OutputId, clarion_ipc::Output>,
++        panel_orientations: HashMap<OutputId, PanelTransform>,
++    ) {
++        // Bind the per-head mount to the same serial as the advertised transform.
++        let mut changed = self.panel_orientations != panel_orientations;
+         for (output, conf) in new_state.iter() {
+             if let Some(old) = self.current_state.get(output) {
+                 if old.vrr_enabled != conf.vrr_enabled {
+@@ -241,6 +249,7 @@
+         }
+         if changed {
+             self.current_state = new_state;
++            self.panel_orientations = panel_orientations;
+             self.serial += 1;
+             for data in self.clients.values() {
+                 data.manager.done(self.serial);
+@@ -678,7 +687,12 @@
+                         return;
+                     }
+                 };
+-                new_config.transform = transform;
++                let panel = g_state
++                    .panel_orientations
++                    .get(output_id)
++                    .copied()
++                    .unwrap_or(PanelTransform::Normal);
++                new_config.transform = panel_relative_transform(panel, transform);
+             }
+             zwlr_output_configuration_head_v1::Request::SetScale { scale } => {
+                 if !scale.is_finite() || scale <= 0. {
+diff --git a/src/compositor.rs b/src/compositor.rs
+--- a/src/compositor.rs
++++ b/src/compositor.rs
+@@ -2304,13 +2304,20 @@
+ 
+         let _span = clarion_tracy_span!("State::refresh_ipc_outputs");
+ 
+-        for ipc_output in self.backend.ipc_outputs().lock().unwrap().values_mut() {
++        let mut panel_orientations = HashMap::new();
++        for (id, ipc_output) in self.backend.ipc_outputs().lock().unwrap().iter_mut() {
+             let logical = self
+                 .clarion
+                 .global_space
+                 .outputs()
+                 .find(|output| output.name() == ipc_output.name)
+-                .map(logical_output);
++                .map(|output| {
++                    let panel = panel_orientation(output);
++                    if panel != Transform::Normal {
++                        panel_orientations.insert(*id, panel);
++                    }
++                    logical_output(output)
++                });
+             ipc_output.logical = logical;
+         }
+ 
+@@ -2320,7 +2327,7 @@
+         let new_config = self.backend.ipc_outputs().lock().unwrap().clone();
+         self.clarion
+             .output_management_state
+-            .notify_changes(new_config);
++            .notify_changes(new_config, panel_orientations);
+     }
+ 
+     pub fn open_screenshot_ui(&mut self, show_pointer: bool, path: Option<String>) {
+diff --git a/src/dbus/mod.rs b/src/dbus/mod.rs
+--- a/src/dbus/mod.rs
++++ b/src/dbus/mod.rs
+@@ -2,6 +2,7 @@
+ use zbus::object_server::Interface;
+ 
+ use crate::compositor::State;
++use crate::utils::{panel_orientation, panel_relative_transform};
+ 
+ pub mod freedesktop_a11y;
+ pub mod freedesktop_locale1;
+@@ -89,7 +90,20 @@
+                 .event_loop
+                 .insert_source(from_display_config, move |event, _, state| match event {
+                     calloop::channel::Event::Msg(new_conf) => {
+-                        for (name, conf) in new_conf {
++                        for (name, mut conf) in new_conf {
++                            if let Some(request) = conf.as_mut() {
++                                if let Some(output) = state
++                                    .clarion
++                                    .global_space
++                                    .outputs()
++                                    .find(|output| output.name() == name)
++                                {
++                                    request.transform = panel_relative_transform(
++                                        panel_orientation(output),
++                                        request.transform,
++                                    );
++                                }
++                            }
+                             state.modify_output_config(&name, move |output| {
+                                 if let Some(new_output) = conf {
+                                     *output = new_output;

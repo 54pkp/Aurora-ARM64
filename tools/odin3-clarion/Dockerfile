@@ -29,13 +29,25 @@ RUN cd /work && mkdir unpacked && tar xzf source.tar.gz --strip-components=1 -C 
 FROM dependencies AS build
 WORKDIR /work/unpacked
 ENV CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-COPY ./abi.patch ./winit-beta3.patch /ci/
+ARG PANEL_LAB=false
+COPY ./abi.patch ./winit-beta3.patch ./panel-edges.patch ./panel-orientation.patch ./scanout-audit.patch /ci/
 RUN --network=none patch --batch --fuzz=0 -p1 < /ci/abi.patch && \
     patch --batch --fuzz=0 -p1 < /ci/winit-beta3.patch
+RUN --network=none set -eu; case "$PANEL_LAB" in \
+    true) for name in panel-orientation panel-edges scanout-audit; do \
+      patch --batch --fuzz=0 -p1 < "/ci/$name.patch"; \
+    done ;; \
+    false) : ;; *) exit 1 ;; esac
 RUN --network=none cargo build --frozen -p clarion --bin clarion && \
     readelf -h target/debug/clarion | grep -E 'Machine: +AArch64$' && \
     sha256sum target/debug/clarion
 RUN --network=none cargo test --frozen -p clarion-core -p clarion-timing --lib --no-fail-fast
+
+RUN --network=none set -eu; if [ "$PANEL_LAB" = true ]; then \
+      cargo test --frozen -p clarion --lib -- panel_relative_transform_ odin_panel_edge_tests:: > /work/results 2>&1 || \
+        { tail -150 /work/results; exit 1; }; \
+      tail -15 /work/results; grep -F 'test result: ok. 4 passed; 0 failed;' /work/results; \
+    fi
 
 FROM dependencies AS test
 COPY --from=build /work/unpacked/target/debug/clarion /app/clarion

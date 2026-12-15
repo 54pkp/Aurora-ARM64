@@ -1,0 +1,132 @@
+diff --git a/src/backend/tty.rs b/src/backend/tty.rs
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -620,7 +620,59 @@
+     pub(crate) crtc: crtc::Handle,
+ }
+ 
++// Only reports a render plan. This is neither a page flip nor proof of
++// client identity, opacity, or an identity hardware color pipeline.
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct PrimaryPlan {
++    native: bool,
++    managed: bool,
++    hdr_requested: bool,
++    hdr_target: bool,
++    hdr_active: bool,
++    transition: bool,
++    sdr_cursor_safe: bool,
++    gamma_pending: bool,
++    tracked_gamma_blob: bool,
++    debug_tint: bool,
++    disabled: bool,
++    configured_gain_nonunit: bool,
++    flags: u32,
++    primary_permitted: bool,
++    single_scene_entry: bool,
++    primary_element: bool,
++    overlays: bool,
++    cursor: bool,
++}
++
++pub(crate) struct ScanoutAudit {
++    remaining: u8,
++    last: Option<PrimaryPlan>,
++}
++
++impl Default for ScanoutAudit {
++    fn default() -> Self {
++        let enabled = std::env::var_os("CLARION_ODIN_SCANOUT_AUDIT").as_deref()
++            == Some(std::ffi::OsStr::new("1"));
++        Self {
++            remaining: if enabled { 16 } else { 0 },
++            last: None,
++        }
++    }
++}
++
++impl ScanoutAudit {
++    fn changed(&mut self, plan: PrimaryPlan) -> bool {
++        if self.remaining == 0 || self.last == Some(plan) {
++            return false;
++        }
++        self.remaining -= 1;
++        self.last = Some(plan);
++        true
++    }
++}
++
+ pub(crate) struct Surface {
++    pub(crate) scanout_audit: ScanoutAudit,
+     pub(crate) name: OutputName,
+     pub(crate) compositor: GbmDrmCompositor,
+     pub(crate) frame_epoch: u64,
+@@ -1402,6 +1454,41 @@
+ 
+         let use_native_renderer = self.native_renderer.is_some() && surface.native_swapchain;
+ 
++        // Read only the final permission bits and successful nonempty plans.
++        // Do not re-import buffers, inspect pixels, or change feedback ownership.
++        macro_rules! audit_primary_plan {
++            ($result:ident, $elements:ident) => {
++                if surface.scanout_audit.remaining != 0 && !$result.is_empty {
++                    let plan = PrimaryPlan {
++                        native: use_native_renderer,
++                        managed: self.color_management_enabled,
++                        hdr_requested: surface.hdr.requested,
++                        hdr_target: surface.hdr.target.is_some(),
++                        hdr_active: surface.hdr.active.is_some(),
++                        transition: surface.hdr.transition_pending(),
++                        sdr_cursor_safe: surface.hdr.hardware_cursor_allowed(),
++                        gamma_pending: surface.pending_gamma_change.is_some(),
++                        tracked_gamma_blob: surface.gamma_props.as_ref().is_some_and(|p| p.previous_blob.is_some()),
++                        debug_tint: self.debug_tint,
++                        disabled: self.config.debug.disable_direct_scanout,
++                        configured_gain_nonunit: surface.hdr.brightness.to_bits() != 1.0_f32.to_bits(),
++                        flags: flags.bits(),
++                        primary_permitted: flags.intersects(
++                            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
++                                | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
++                        ),
++                        single_scene_entry: $elements.len() == 1,
++                        primary_element: matches!(&$result.primary_element, PrimaryPlaneElement::Element(_)),
++                        overlays: !$result.overlay_elements.is_empty(),
++                        cursor: $result.cursor_element.is_some(),
++                    };
++                    if surface.scanout_audit.changed(plan) {
++                        debug!("odin-scanout-plan crtc={:?} {plan:?}", tty_state.crtc);
++                    }
++                }
++            };
++        }
++
+         if use_native_renderer {
+             // === Direct Native Vulkan KMS Display Path ===
+             let native = self.native_renderer.as_mut().unwrap();
+@@ -1442,6 +1529,7 @@
+             native.set_completion_export_required(false);
+             match render_result {
+                 Ok(res) => {
++                    audit_primary_plan!(res, elements);
+                     // Native completion retains sampled client-buffer owners
+                     // until the GPU finishes. Exportable output fences pass
+                     // directly to KMS; fallback/debug paths defer submission.
+@@ -1641,6 +1729,7 @@
+             };
+             match render_result {
+                 Ok(res) => {
++                    audit_primary_plan!(res, elements);
+                     let needs_sync = res.needs_sync()
+                         || self
+                             .config
+diff --git a/src/platform/device_bridge/tty.rs b/src/platform/device_bridge/tty.rs
+--- a/src/platform/device_bridge/tty.rs
++++ b/src/platform/device_bridge/tty.rs
+@@ -1234,6 +1234,7 @@
+         );
+ 
+         let surface = Surface {
++            scanout_audit: Default::default(),
+             name: output_name,
+             connector: connector.handle(),
+             compositor,
