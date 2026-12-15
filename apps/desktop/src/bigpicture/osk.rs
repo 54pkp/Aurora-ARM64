@@ -1670,13 +1670,33 @@ fn draw_panel(
     state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
 
     let mut actions = Vec::new();
+    // A visible cancel key takes priority just like controller Back. Never
+    // commit text (or send a draft) before handling that cancellation.
+    if let Some((_, KeyOp::Action(cancel))) = operations.iter().find(|(_, op)| {
+        matches!(op, KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape))
+    }) {
+        compose(state, *cancel, &mut actions);
+        state.discard_presses();
+        ui.ctx().request_repaint();
+        return actions;
+    }
     if let Some(action) = shortcut {
         compose(state, action, &mut actions);
         ui.ctx().request_repaint();
-        if action == OverlayAction::Submit {
+        // A second activation was drawn for the previous candidate page.
+        // It must not confirm an unseen word or submit after preedit ends.
+        if composing || action == OverlayAction::Submit {
             state.discard_presses();
             return actions;
         }
+    }
+    // Keep simultaneous trackpad letters, but do not reuse a candidate
+    // or confirm key after another release has changed its meaning.
+    if composing && operations.len() > 1 && !operations.iter().all(|(_, op)| {
+        matches!(op, KeyOp::Action(OverlayAction::Char('a'..='z')))
+    }) {
+        operations.truncate(1);
+        state.discard_presses();
     }
     for (id, op) in operations {
         ui.ctx().request_repaint();
@@ -2037,6 +2057,81 @@ mod tests {
         state.allow_pinyin(true);
         assert_no_pending_input(&state);
     }
+
+    fn chord(raw: &str, id: Id, input: OskInput) -> (Vec<OverlayAction>, OskState) {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        preedit(&mut state, raw);
+        let draw = |state: &mut OskState, input, now| {
+            let mut output = Vec::new();
+            let mut pending = Some(input);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    output = draw_overlay(state, ui, &Theme::default(), 0.72, screen, now, "Send", input);
+                }
+            }).textures_delta.clear();
+            output
+        };
+        assert!(draw(&mut state, OskInput::default(), 1.0).is_empty());
+        state.focus.current = Some(id);
+        let actions = draw(&mut state, OskInput { confirm: true, ..input }, 1.3);
+        assert!(draw(&mut state, OskInput::default(), 1.4).is_empty());
+        (actions, state)
+    }
+
+    #[test]
+    fn picking_or_erasing_preedit_cannot_also_send() {
+        let send = Id::unique(("bp-osk-k", 2usize, 12usize));
+        let (actions, state) = chord("nihao", send, OskInput { y: true, ..Default::default() });
+        assert_eq!(actions, [OverlayAction::Char('你'), OverlayAction::Char('好')]);
+        assert!(!state.composing());
+        let (actions, state) = chord("n", send, OskInput { x: true, ..Default::default() });
+        assert!(actions.is_empty() && !state.composing());
+        assert_eq!(chord("", send, OskInput::default()).0, [OverlayAction::Submit]);
+    }
+
+    #[test]
+    fn cancel_wins_over_simultaneous_trigger() {
+        let cancel = Id::unique(("bp-osk-k", 4usize, 6usize));
+        let rt = OskInput { rt: true, ..Default::default() };
+        let (actions, state) = chord("nihao", cancel, rt);
+        assert!(actions.is_empty() && !state.composing());
+        assert_eq!(chord("", cancel, rt).0, [OverlayAction::Hide]);
+    }
+
+    #[test]
+    fn paging_does_not_select_an_unseen_candidate() {
+        let first = Id::unique(("bp-osk-pinyin", 2usize));
+        let (actions, state) = chord("shi", first, OskInput { rb: true, ..Default::default() });
+        assert!(actions.is_empty());
+        assert_eq!(state.demo_composition(), Some(("shi", 2)));
+    }
+
+    #[test]
+    fn paired_releases_preserve_letters_but_do_not_send_a_pick() {
+        use OverlayAction::*;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        preedit(&mut state, "nih");
+        let release = |state: &mut OskState, keys: [KeyOp; 2], now| {
+            state.pad_holds = keys.map(|primary| Some(HoldState {
+                id: Id::unique("released"), primary, secondary: primary, started_at: now, long_fired: false,
+            }));
+            let mut output = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                output.get_or_insert_with(|| draw_overlay(
+                    state, ui, &Theme::default(), 0.72, screen, now, "Send", OskInput::default(),
+                ));
+            }).textures_delta.clear();
+            output.unwrap()
+        };
+        assert!(release(&mut state, [KeyOp::Action(Char('a')), KeyOp::Action(Char('o'))], 1.0).is_empty());
+        assert_eq!(state.pinyin.preedit(), "nihao");
+        assert_eq!(release(&mut state, [KeyOp::Candidate(0), KeyOp::Action(Submit)], 1.3), [Char('你'), Char('好')]);
+    }
+
 
     #[test]
     fn cancel_then_release_cannot_reopen_the_composition() {
