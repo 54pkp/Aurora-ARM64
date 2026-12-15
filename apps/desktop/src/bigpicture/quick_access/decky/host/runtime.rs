@@ -244,7 +244,7 @@ async fn serve(
 ) -> R<()> {
     let mut calls = BTreeMap::new();
     let mut requests = Queue::default();
-    let mut start = Instant::now() + Duration::from_secs(12);
+    let mut start = Instant::now() + renderer::mount_timeout();
     let mut entry_waited = false;
     let mut mounted = false;
     let mut painted = false;

@@ -23,6 +23,12 @@ pub(super) enum Error {
     Cancelled,
 }
 
+// Fixed for every installed client. The stand-alone synthetic controller
+// supplies its own renderer module when running under CPU emulation.
+pub(super) const fn mount_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(12)
+}
+
 pub(super) async fn run(boot: Value, input: Receiver<Value>, output: Sender<Event>) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     {

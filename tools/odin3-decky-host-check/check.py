@@ -403,7 +403,18 @@ def failed_case(result):
         "directory mismatch", "fixture bytes mismatch", "wire length", "missing exact ACK",
     ):
         message = data["failure"]
-    return {"status": "failed", "stage": stage, "failure": message, "code": result.returncode}
+    report = {"status": "failed", "stage": stage, "failure": message, "code": result.returncode}
+    if message == "renderer or disposal":
+        states = ("None", "Some(Err(Unavailable))", "Some(Err(Command))", "Some(Err(Protocol))",
+                  "Some(Err(Frame))", "Some(Err(Timeout))", "Some(Err(Exited))", "Some(Err(Cancelled))")
+        tail = result.stderr.rsplit(b"running-case=", 1)[-1].splitlines()
+        report["renderer"] = next((s for s in states if b"renderer status: " + s.encode() in tail), "other")
+        for token in (b"controller-ms", b"first-review-ms"):
+            for raw in tail:
+                name, _, val = raw.partition(b"=")
+                if name == token and val.isdigit() and 1 <= len(val) <= 7:
+                    report[name.decode()] = int(val)
+    return report
 
 
 def verify_result(web):

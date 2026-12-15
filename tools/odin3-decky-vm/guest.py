@@ -80,10 +80,16 @@ def main():
             if proc.returncode:
                 raise ValueError("test failed")
             cases = host["verify_result"](json.loads(proc.stdout))
+            reviews = [int(n) for line in proc.stderr.splitlines() if line.startswith(b"first-review-ms=")
+                       for n in [line[16:]] if 1 <= len(n) <= 7 and n.isdigit()]
+            if len(reviews) != 5 or any(c["tcg"]["native_mount_budget_s"] != 12
+                                        or c["tcg"]["mount_budget_s"] != 48 for c in cases):
+                raise ValueError("missing emulation timing")
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             emit("loader", {"ok": False, **host["failed_case"](proc)})
         else:
             emit("loader", {"ok": True, "cases": len(cases),
+                            "first_review_ms": reviews, "mount_budget_s": 48, "native_mount_budget_s": 12,
                             "durations_ms": [c["elapsed_ms"] for c in cases],
                             "over_native": [c["tcg"]["over_native"] for c in cases],
                             "frame_over_native": cases[1]["frame"]["tcg"]["over_native"]})

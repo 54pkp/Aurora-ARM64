@@ -52,7 +52,11 @@ async fn drive(
     stale: Option<Stale>,
     png: bool,
 ) -> ControllerResult {
+    let started = Instant::now();
     review(&mut events, 1, "拒绝").await?;
+    if crate::tcg() {
+        eprintln!("first-review-ms={}", started.elapsed().as_millis());
+    }
     match case {
         CLOSED => {
             // Close the trusted surface with an unanswered approval. Keep
@@ -157,7 +161,9 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     // a failed startup leaves review() waiting until the watchdog fires.
     let server = async move { runtime::run(plugin, info, false, [W, H], rx, &client).await };
     let controller = drive(case, tx, events, frames, stale, png);
+    let began = Instant::now();
     let (result, control) = tokio::join!(server, controller);
+    eprintln!("controller-ms={}", began.elapsed().as_millis());
     let verified = loader::finish(case == NORMAL).await?;
     let renderer = renderer::RESULT.lock().unwrap().take();
     if renderer != Some(Ok(())) {

@@ -59,6 +59,11 @@ mod renderer {
     pub(super) use super::real_renderer::Event;
     use super::{Value, real_renderer};
     use tokio::sync::mpsc::{Receiver, Sender};
+    pub(super) fn mount_timeout() -> std::time::Duration {
+        let native = real_renderer::mount_timeout();
+        if super::tcg() { native * 4 } else { native }
+    }
+
     pub(super) static RESULT: std::sync::Mutex<Option<Result<(), real_renderer::Error>>> =
         std::sync::Mutex::new(None);
     pub(super) async fn run(
@@ -72,8 +77,8 @@ mod renderer {
     }
 }
 
-// Only this exact standalone CLI mode can extend the two test-side waits.
-// No flags or environment overrides reach the renderer or private host.
+// Only this standalone mode extends test deadlines and cold mount in TCG.
+// Production review, RPC, I/O and disposal limits are unchanged.
 fn tcg() -> bool {
     std::env::args().skip(1).eq(["--tcg"])
 }
@@ -118,6 +123,8 @@ async fn tests(png: bool) -> Result<Value> {
         .inspect_err(|reason| eprintln!("case={case}, failure={reason}"))?;
         if let Some(timing) = timing {
             trace["tcg"] = timing;
+            trace["tcg"]["mount_budget_s"] = json!(renderer::mount_timeout().as_secs());
+            trace["tcg"]["native_mount_budget_s"] = json!(real_renderer::mount_timeout().as_secs());
         }
         stale = old;
         trace["case"] = json!(case);
