@@ -18,6 +18,24 @@ python3 -I -B "$tool" --sandbox "$box"
 
 校验通过时输出一行 JSON，退出码为 0。失败时退出码为 1，`action=keep-previous` 提醒保留旧版。命令行参数错误为 2。不会创建备用目录、解包、覆盖文件或改变启动入口。报告不输出本地路径、归档成员名或文件正文。
 
+### 可选的自研 Windows 组件
+
+常规 GitHub 构建不附带这些 DLL，检查器默认拒绝含 DLL 的归档。此处仅介绍私有包的静态验证，常规启动器仍不会启用组件。仅在两种位宽的自研组件均通过本机验收、宿主和两个组件的构建记录互相匹配后，才对这一份私有整包使用以下参数。请从已核实的外部记录准备四个摘要，不要从待验整包自行生成预期值。
+
+~~~sh
+python3 -I -B "$tool" --sandbox "$box" --file bundle.tar.gz \
+  --sha256 "$BUNDLE_SHA256" \
+  --guest-pins "$AURORA_EXE_SHA256" "$GUEST32_SHA256" "$GUEST64_SHA256"
+~~~
+
+| 参数 | 对应记录 |
+|---|---|
+| `BUNDLE_SHA256` | 合并 Sway、WebKit 和两个组件后的最终整包摘要。`host.json` 的 `aurora_sha256` 只覆盖合并前的基础包 |
+| `AURORA_EXE_SHA256` | `host.json` 和 `acceptance.json` 中一致的 `host_sha256`，对应 `Aurora/aurora` 主程序。`host.json` 文件自身的摘要只供合包器核对记录 |
+| `GUEST32_SHA256`、`GUEST64_SHA256` | `build.json`、`host.json` 和 `acceptance.json` 中一致的 `files` 字段，按 `steamclient32.dll`、`steamclient64.dll` 的顺序传入 |
+
+这三个组件摘要必须互异。合包前应已核对源提交、构建记录摘要、两个 MSVC 目标和离线验收结果。检查器只读取既有的归档和旁车，不读取或认证 JSON 记录。显式模式只允许 `Aurora/` 根的两份准确文件名，每份都须为权限 0644 的常规文件，大小最多 128 MiB。检查器只对这两个路径各保留最多 64 KiB 头部，核对类型、位宽、节表范围以及完整文件摘要。`guest_pair=pinned-static-headers` 只表示静态核对通过，`provenance` 和 `runtime` 仍为 `unverified`。该选项不能与 `--trial` 一起使用。
+
 ### 证据与判定
 
 - 分发基线为 `54pkp/Aurora-ARM64` 的 `codex/linux-arm64` 分支和 [Linux ARM64 工作流](../../.github/workflows/linux-arm64.yml)。上游 Aurora 来自 `mollie2999/Aurora`，源于 `madonchik123/SteamInRust`。保留 [MIT 许可及 SteamInRust contributors 署名](../../LICENSE)、[拼音来源与许可](../../apps/desktop/src/bigpicture/pinyin/NOTICE.txt)和 Decky 宿主的第三方 NOTICE。详见[项目说明](../../README.md)。本工具没有另加发行者签名。
