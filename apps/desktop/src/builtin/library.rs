@@ -1240,10 +1240,6 @@ impl Library {
         let Some(hold) = &self.cloud_hold else { return };
         let app = hold.app;
         let name = ctx.state.app_name(app).unwrap_or_default().to_string();
-        let dir = ctx.local.games.iter().find(|g| g.app_id == app).map(|g| g.install_dir.clone());
-        // The deduplicated library row may point at a different installed copy.
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let dir = hold.args.selected_install_dir().map(|path| path.to_owned()).or(dir);
         let names: Vec<String> = hold.report.conflicts.iter().map(|c| c.name.clone()).collect();
         let mut choice = ui.input(|i| i.key_pressed(egui::Key::Escape)).then_some(0);
         ui::widgets::modal(ui.ctx(), egui::Id::unique(("cloud-conflict", app))).show(ui.ctx(), |ui| {
@@ -1299,6 +1295,17 @@ impl Library {
         });
         let Some(choice) = choice else { return };
         let hold = self.cloud_hold.take().expect("checked above");
+        if choice == 0 { return; }
+        let dir = ctx.local.games.iter().find(|g| g.app_id == app).map(|g| g.install_dir.clone());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let dir = match hold.args.selected_install_dir(app, &ctx.local.installations) {
+            Ok(Some(selected)) => Some(selected),
+            Ok(None) => dir,
+            Err(error) => {
+                ctx.toast(i18n::tr_dyn(&error));
+                return;
+            }
+        };
         let Some(dir) = dir else { return };
         match choice {
             1 => ctx.resolve_cloud(&hold.report, dir, vec![], names, Some(hold.args)),

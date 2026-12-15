@@ -186,15 +186,23 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         return Some(y - top + 80.0 * s);
     }
     y += 76.0 * s;
+    // A rescan must retire every previously shown identity, even when the
+    // replacement card uses the same path and is itself read-only.
+    type Seen = (u64, Option<LibraryId>);
+    let key_for = |game: &InstalledGame| Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
+    let can_activate = ui.is_enabled()
+        && super::handoff::focused(ui.ctx())
+        && !bp.launch_dialog
+        && bp.menu.is_none()
+        && bp.quick_access.is_none();
     let mut count = 0;
     for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
         if owner == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
             continue;
         }
-        let key = Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
+        let key = key_for(game);
         let stamp = key.with("shown-copy");
         let frame = ui.ctx().cumulative_frame_nr();
-        type Seen = (u64, Option<LibraryId>);
         let last = ui.ctx().data(|data| data.get_temp::<Seen>(stamp));
         // Probe at most once per uninterrupted appearance, including failures.
         let volume = play_identity(odin_storage::scanned_library(&game.library), || {
@@ -234,13 +242,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             &ui::bytes(game.size_on_disk),
         );
         y += 80.0 * s;
-        if hit.activated
-            && ui.is_enabled()
-            && super::handoff::focused(ui.ctx())
-            && !bp.launch_dialog
-            && bp.menu.is_none()
-            && bp.quick_access.is_none()
-        {
+        if hit.activated && can_activate {
             bp.focus.pause_frame();
             bp.focus.current = None;
             if shown && volume.check_launch(&game.install_dir).is_ok() {
@@ -262,6 +264,28 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     }
     if count == 0 {
         screens::heading(ui, f, &mut y, t!("Install folder unavailable"));
+    }
+    if owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
+        && f.app.local.steam_root.is_absolute() && client::store::preview_root().is_none()
+    {
+        let refresh = screens::compact_row(
+            bp, ui, f, Id::unique(("slot-refresh", owner, id)),
+            Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+            icons::DRIVES, t!("Recheck storage"), "",
+        );
+        y += 76.0 * s;
+        if refresh.activated && can_activate {
+            ui.ctx().data_mut(|data| {
+                for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
+                    data.remove::<Seen>(key_for(game).with("shown-copy"));
+                }
+            });
+            // Keep this visit in the picker even if only one copy remains.
+            bp.focus.pause_frame();
+            bp.focus.current = None;
+            f.actions.push(extensions::Action::ReloadLocal);
+            ui.ctx().request_repaint();
+        }
     }
     Some(y - top + 32.0 * s)
 }

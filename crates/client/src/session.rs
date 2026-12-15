@@ -289,6 +289,74 @@ enum LaunchUpdate {
 }
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
 
+// Preserve the exact request and worker identity until the session retires
+// its reservation. Dropping a queued task must never count as success.
+type StepMessage<T> = (u64, AppId, std::path::PathBuf, crate::LaunchArgs, T, Option<String>);
+struct StepReply<T> {
+    tx: mpsc::UnboundedSender<StepMessage<T>>,
+    message: Option<StepMessage<T>>,
+}
+
+impl<T> StepReply<T> {
+    fn new(tx: mpsc::UnboundedSender<StepMessage<T>>, message: StepMessage<T>) -> Self {
+        Self { tx, message: Some(message) }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn check(&self, queued: &std::sync::Weak<()>) -> Result<(), String> {
+        let Some((_, app, dir, args, _, _)) = &self.message else { return Err("Game launch cancelled.".into()) };
+        if queued.upgrade().is_none() {
+            return Err("Game launch cancelled.".into());
+        }
+        args.check_selected_copy(*app, dir)?;
+        // A removable drive check can block. Do not start a cancelled job.
+        queued.upgrade().map(|_| ()).ok_or_else(|| "Game launch cancelled.".into())
+    }
+
+    fn finish(mut self, error: Option<String>) {
+        self.send(error);
+    }
+
+    fn send(&mut self, error: Option<String>) {
+        if let Some(mut message) = self.message.take() {
+            message.5 = error;
+            let _ = self.tx.send(message);
+        }
+    }
+}
+
+impl<T> Drop for StepReply<T> {
+    fn drop(&mut self) {
+        if launch::STANDALONE_ARM && self.message.is_some() {
+            self.send(Some("Game launch cancelled.".into()));
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn launch_step_cancel_and_drop_return_one_failed_receipt() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let make = |turn| StepReply::new(tx.clone(), (turn, 7, std::path::PathBuf::new(), crate::LaunchArgs::default(), (), None));
+    let mut jobs = odin_stop::Preparations::default();
+    let first = odin_stop::order();
+    jobs.begin(7, 1, first);
+    jobs.wait_for_files(7, 1);
+    let queued = jobs.queued(7);
+    let reply = make(1);
+    assert!(reply.check(&queued).is_ok());
+    assert_eq!(jobs.cancel(7, odin_stop::order()), Some(1));
+    assert!(reply.check(&queued).is_err());
+    drop(reply);
+    let (turn, app, _, _, _, failure) = rx.try_recv().unwrap();
+    assert!(failure.is_some() && jobs.owns_files(app, turn));
+    assert!(!jobs.files_done(app, turn));
+    assert!(!jobs.busy(app));
+    make(2).finish(None);
+    assert!(matches!(rx.try_recv(), Ok((2, 7, _, _, _, None))));
+    assert!(rx.try_recv().is_err());
+}
+
 enum Login {
     Password { account: String, password: String },
     Qr,
@@ -1390,14 +1458,10 @@ async fn online(
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut preparations = odin_stop::Preparations::default();
-    // Launches that waited for a prefix or install script.
-    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs, Option<String>)>();
-    // Launches that waited for Workshop downloads (Steam Cloud comes next).
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs, Sink)>();
-    // Launches that waited for their shaders to compile.
-    let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<(
-        u64, AppId, std::path::PathBuf, crate::LaunchArgs, std::sync::Arc<std::sync::atomic::AtomicBool>,
-    )>();
+    // Installers, Workshop and shaders keep independent worker identities.
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
+    let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<StepMessage<std::sync::Arc<std::sync::atomic::AtomicBool>>>();
     // Verifications that ended.
     let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, local::manage::VerifyReport)>();
     // Reconnect attempts, and checks of a connection that went quiet.
@@ -1519,6 +1583,8 @@ async fn online(
                 .and_then(|a| launch::prefix_setup(a, &install_dir));
             #[cfg(windows)]
             let setup: Option<std::process::Command> = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let queued = preparations.queued(app_id);
             if let Some(mut cmd) = setup {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Err(error) = crate::odin_uri::attach(app_id, &mut cmd, &[]) {
@@ -1529,8 +1595,16 @@ async fn online(
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.wait_for_files(app_id, turn);
-                let (sink, tx) = (sink.clone(), launch_tx.clone());
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let sink = sink.clone();
+                let reply = StepReply::new(launch_tx.clone(), (turn, app_id, install_dir, args, (), None));
                 tokio::task::spawn_blocking(move || {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Err(error) = reply.check(&queued) {
+                        drop(ticket);
+                        reply.finish(Some(error));
+                        return;
+                    }
                     let started = std::time::Instant::now();
                     match launch::run_quietly(&mut cmd, Duration::from_secs(180)) {
                         Ok(()) => tracing::info!("Proton prefix for {app_id} set up in {:.1}s", started.elapsed().as_secs_f32()),
@@ -1540,15 +1614,15 @@ async fn online(
                                 // Leave the prefix intact. Never start a game
                                 // after a failed initialization on this path.
                                 drop(ticket);
-                                sink(Event::InstallScript { app_id, step: None });
-                                let _ = tx.send((turn, app_id, install_dir, args, Some(e.message().into())));
+                                reply.finish(Some(e.message().into()));
                                 return;
                             }
                         }
                     }
                     ticket.completed();
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     sink(Event::InstallScript { app_id, step: None });
-                    let _ = tx.send((turn, app_id, install_dir, args, None));
+                    reply.finish(None);
                 });
             } else if let Some(p) = script {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1566,14 +1640,26 @@ async fn online(
                 sink(Event::InstallScript { app_id, step: Some(String::new()) });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.wait_for_files(app_id, turn);
-                let (sink, tx) = (sink.clone(), launch_tx.clone());
+                let sink = sink.clone();
+                let reply = StepReply::new(launch_tx.clone(), (turn, app_id, install_dir, args, (), None));
                 tokio::task::spawn_blocking(move || {
-                    let progress = |s: &str| sink(Event::InstallScript { app_id, step: Some(s.to_string()) });
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Err(error) = reply.check(&queued) {
+                        drop(ticket);
+                        reply.finish(Some(error));
+                        return;
+                    }
+                    let progress = |s: &str| {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if queued.upgrade().is_none() {
+                            return;
+                        }
+                        sink(Event::InstallScript { app_id, step: Some(s.to_string()) });
+                    };
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if let Some(ticket) = ticket {
                         if let Err(reason) = ticket.run(p, progress) {
-                            sink(Event::InstallScript { app_id, step: None });
-                            let _ = tx.send((turn, app_id, install_dir, args, Some(reason.into())));
+                            reply.finish(Some(reason.into()));
                             return;
                         }
                     } else {
@@ -1581,9 +1667,10 @@ async fn online(
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     crate::installscript::run(p, progress);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     sink(Event::InstallScript { app_id, step: None });
                     // Back through launch_now: shaders, then the game.
-                    let _ = tx.send((turn, app_id, install_dir, args, None));
+                    reply.finish(None);
                 });
             } else {
             #[cfg(not(windows))]
@@ -1597,10 +1684,20 @@ async fn online(
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         st.shader_jobs.insert(app_id, cancel.clone());
                         sink(Event::ShaderCompile { app_id, done: 0, total: 0 });
-                        let (sink, tx) = (sink.clone(), sh_tx.clone());
+                        let sink = sink.clone();
+                        let reply = StepReply::new(sh_tx.clone(), (turn, app_id, install_dir, args, cancel.clone(), None));
                         tokio::task::spawn_blocking(move || {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            if let Err(error) = reply.check(&queued) {
+                                reply.finish(Some(error));
+                                return;
+                            }
                             let mut last = None;
                             let result = crate::shaders::compile(&p, &cancel, |done, total| {
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                if queued.upgrade().is_none() {
+                                    return;
+                                }
                                 if last != Some((done, total)) {
                                     last = Some((done, total));
                                     sink(Event::ShaderCompile { app_id, done, total });
@@ -1609,8 +1706,9 @@ async fn online(
                             if let Err(e) = result {
                                 tracing::warn!("shaders for {app_id}: {e}");
                             }
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             sink(Event::ShaderCompileDone { app_id });
-                            let _ = tx.send((turn, app_id, install_dir, args, cancel));
+                            reply.finish(None);
                         });
                     }
                     None => {
@@ -1905,12 +2003,20 @@ async fn online(
                                 );
                                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                                 preparations.wait_for_files(app_id, turn);
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                let queued = preparations.queued(app_id);
+                                let reply = StepReply::new(tx, (turn, app_id, install_dir, args, sink.clone(), None));
                                 tokio::spawn(async move {
+                                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                    if let Err(error) = reply.check(&queued) {
+                                        reply.finish(Some(error));
+                                        return;
+                                    }
                                     let result = crate::workshop::sync(&conn, me, app_id, &library, cell, Vec::new(), opts).await;
                                     if !matches!(&result, Ok(r) if r.downloaded.is_empty() && r.failed.is_empty()) {
                                         sink(Event::WorkshopSync { app_id, result });
                                     }
-                                    let _ = tx.send((turn, app_id, install_dir, args, sink));
+                                    reply.finish(None);
                                 });
                             }
                             None => launch_cloud!(app_id, install_dir, args),
@@ -2986,10 +3092,16 @@ async fn online(
                 st.pump(sink, &dl_tx);
                 st.save_downloads(sink);
             }
-            Some((_turn, app_id, dir, args, error)) = launch_rx.recv() => {
+            Some((_turn, app_id, dir, args, (), error)) = launch_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !preparations.files_done(app_id, _turn) {
-                    continue;
+                {
+                    if !preparations.owns_files(app_id, _turn) {
+                        continue;
+                    }
+                    sink(Event::InstallScript { app_id, step: None });
+                    if !preparations.files_done(app_id, _turn) {
+                        continue;
+                    }
                 }
                 if let Some(reason) = error {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2999,7 +3111,7 @@ async fn online(
                     launch_now!(app_id, dir, args);
                 }
             }
-            Some((_turn, app_id, dir, args, _job)) = sh_rx.recv() => {
+            Some((_turn, app_id, dir, args, _job, error)) = sh_rx.recv() => {
                 // A late receipt must not release another worker's reservation.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !st.shader_jobs.get(&app_id).is_some_and(|job| std::sync::Arc::ptr_eq(job, &_job)) {
@@ -3007,18 +3119,31 @@ async fn online(
                 }
                 st.shader_jobs.remove(&app_id);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if preparations.turn(app_id) != Some(_turn) {
+                {
+                    sink(Event::ShaderCompileDone { app_id });
+                    if preparations.turn(app_id) != Some(_turn) {
+                        continue;
+                    }
+                }
+                if let Some(reason) = error {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    preparations.finish(app_id);
+                    sink(Event::Error(reason));
                     continue;
                 }
                 let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None).await;
             }
-            Some((turn, app_id, dir, args, source)) = ws_rx.recv() => {
+            Some((turn, app_id, dir, args, source, error)) = ws_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !preparations.files_done(app_id, turn) {
                     continue;
                 }
                 if turn == st.cloud_turn {
-                    if std::sync::Arc::ptr_eq(&source, &st.workshop_events.events) {
+                    if let Some(reason) = error {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        preparations.finish(app_id);
+                        sink(Event::Error(reason));
+                    } else if std::sync::Arc::ptr_eq(&source, &st.workshop_events.events) {
                         launch_cloud!(app_id, dir, args);
                     } else if st.pending_play.is_empty() && !st.running.contains_key(&app_id) {
                         sink(Event::Error("Offline".into()));
@@ -5763,8 +5888,19 @@ impl Online {
             use crate::cloud::{Mode, delete_if, sync_reviewed};
             let valid = || permit.valid();
             let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
+            let check_copy = || -> Result<(), String> {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(args) = then_launch.as_ref() {
+                    args.check_selected_copy(app_id, &target.install_dir)?;
+                }
+                Ok(())
+            };
             let report = if !valid() {
                 model::CloudReport { app_id, ..Default::default() }
+            } else if let Err(error) = check_copy() {
+                model::CloudReport {
+                    app_id, errors: vec![(String::new(), error)], ..Default::default()
+                }
             } else {
                 match &work {
                     CloudWork::Sync(mode, local, remote, _) => sync_reviewed(&conn, &target, *mode, local, remote, &valid, &mut review, &claim, false).await,

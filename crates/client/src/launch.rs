@@ -584,13 +584,24 @@ impl LaunchArgs {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub fn selected_install_dir(&self) -> Option<&Path> {
-        self.selected_copy.as_ref().map(|copy| copy.dir.as_path())
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn check_selected_copy(&self, app: AppId, dir: &Path) -> Result<(), String> {
         check_copy(self.selected_copy.as_deref(), app, dir, |volume, path| volume.check_launch(path).is_ok())
+    }
+
+    /// Resume exactly the installation that triggered this conflict. Only
+    /// launches without an explicit picker choice may use the default row.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn selected_install_dir(
+        &self, app: AppId, installations: &[model::InstalledGame],
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(copy) = &self.selected_copy else { return Ok(None) };
+        if !local::odin_verify::manual_targets(app, installations)
+            .any(|game| game.install_dir == copy.dir && game.library == copy.volume.root())
+        {
+            return Err("Storage changed. Select the library again.".into());
+        }
+        self.check_selected_copy(app, &copy.dir)?;
+        Ok(Some(copy.dir.clone()))
     }
 
     pub fn without_automatic_cloud(mut self) -> Self {

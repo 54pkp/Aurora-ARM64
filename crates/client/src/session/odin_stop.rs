@@ -33,19 +33,30 @@ pub(super) fn order() -> u64 {
 // A preparation is session-local and grants no authority over processes.
 // The Cloud turn labels asynchronous continuations. The queue stamp also
 // rejects a cancellation queued before the next Play for the same title.
+struct Preparation {
+    turn: u64,
+    issued: u64,
+    live: Arc<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Preparations {
-    active: std::collections::BTreeMap<u32, (u64, u64)>,
+    active: std::collections::BTreeMap<u32, Preparation>,
     files: std::collections::BTreeMap<u32, u64>,
 }
 
 impl Preparations {
     pub(super) fn begin(&mut self, app: u32, turn: u64, issued: u64) {
-        self.active.insert(app, (turn, issued));
+        self.active.insert(app, Preparation { turn, issued, live: Arc::new(()) });
     }
 
     pub(super) fn turn(&self, app: u32) -> Option<u64> {
-        self.active.get(&app).map(|&(turn, _)| turn)
+        self.active.get(&app).map(|job| job.turn)
+    }
+
+    // Queued work cannot keep an abandoned launch alive.
+    pub(super) fn queued(&self, app: u32) -> Weak<()> {
+        self.active.get(&app).map(|job| Arc::downgrade(&job.live)).unwrap_or_default()
     }
 
     // Cancellation revokes the launch, not an in-flight filesystem writer.
@@ -58,8 +69,12 @@ impl Preparations {
         self.files.contains_key(&app)
     }
 
+    pub(super) fn owns_files(&self, app: u32, turn: u64) -> bool {
+        self.files.get(&app) == Some(&turn)
+    }
+
     pub(super) fn files_done(&mut self, app: u32, turn: u64) -> bool {
-        if self.files.get(&app) != Some(&turn) {
+        if !self.owns_files(app, turn) {
             return false;
         }
         self.files.remove(&app);
@@ -67,10 +82,11 @@ impl Preparations {
     }
 
     pub(super) fn cancel(&mut self, app: u32, issued: u64) -> Option<u64> {
-        let &(turn, start) = self.active.get(&app)?;
-        if start == 0 || issued <= start {
+        let job = self.active.get(&app)?;
+        if job.issued == 0 || issued <= job.issued {
             return None;
         }
+        let turn = job.turn;
         self.finish(app);
         Some(turn)
     }
@@ -276,6 +292,24 @@ mod tests {
         assert_eq!(active.turn(7), Some(12));
         active.finish(7);
         assert_eq!(active.cancel(7, order()), None);
+    }
+
+    #[test]
+    fn queued_work_does_not_keep_a_cancelled_or_replaced_launch_alive() {
+        let mut jobs = Preparations::default();
+        assert!(jobs.queued(7).upgrade().is_none());
+        jobs.begin(7, 1, order());
+        let first = jobs.queued(7);
+        assert_eq!(jobs.cancel(7, order()), Some(1));
+        jobs.begin(7, 2, order());
+        assert!(first.upgrade().is_none());
+        let second = jobs.queued(7);
+        assert!(second.upgrade().is_some());
+        jobs.begin(7, 3, order());
+        assert!(second.upgrade().is_none());
+        let current = jobs.queued(7);
+        drop(jobs);
+        assert!(current.upgrade().is_none());
     }
 
     // Simulation only. No procfs, signals, executables or live cgroups.
