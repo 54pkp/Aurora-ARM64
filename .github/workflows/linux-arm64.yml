@@ -46,6 +46,7 @@ jobs:
           python3 -I -B tools/test_odin3_test_target.py
           python3 -I -B tools/test_odin3_guest_pair.py
           python3 -I -B tools/test_odin3_guest_source.py
+          python3 -I -B tools/test_odin3_guest_preflight.py
           python3 -I -B tools/test_odin3_package_guide.py
           python3 -B tools/test_odin3_hdr_report.py
           python3 tools/test_odin3_scanout.py
@@ -281,7 +282,10 @@ jobs:
             community_preview_ launch_mount_accepts_read_only session::odin_observer::receipts:: \
             session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts:: \
             recheck_only_forgets check_path_distinguishes disappeared_native_game proton_architecture_runtime_command \
-            cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change)
+            cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change \
+            definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
+            verification_targets_require_unambiguous_overlaps session::odin_verify::tests:: \
+            cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_)
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
@@ -326,7 +330,12 @@ jobs:
             app::odin_protocol::tests:: protocol_detail_cannot_retarget launch_args_for_carries_controller_override \
             qr_pitch_ qr_retry_ qr_unreadable_ qr_after_guard_cancel saved_offline_splash_ connection_choice_is_local \
             broadcast_focus_loss broadcast_retry_has_one renderer_reopen_ renderer_close_cancels renderer_back_only \
-            queue_is_not_clear publish_is_neither queue_snapshot_ transfer_click_ queue_input_ storage_route_requires
+            queue_is_not_clear publish_is_neither queue_snapshot_ transfer_click_ queue_input_ storage_route_requires \
+            same_timestamp_different_listing closed_list_or_lost_focus capsule_header_layout_stacks row_text_bounds_prevent \
+            review_pagination_keeps_previous common_groups_preserve_profile saved_actions_require_one saved_picker_rejects \
+            guard_cancel_beats_a_simultaneous desktop_back_ignores_repeat failed_scan_does_not_offer_a_fresh_install \
+            move_probe_keeps builtin::chat_render::tests:: builtin::hub::demo::tests:: builtin::profile::themes::tests:: \
+            builtin::profile::showcases::tests:: community_home::tests::broadcast_
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
