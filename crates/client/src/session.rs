@@ -134,8 +134,9 @@ pub(super) struct Queued {
 impl Queued {
     pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
         let cloud_revision = match &command {
-            Command::CloudPreferences { account, enabled, disabled, .. } => inbox.issue(Some(*account), *enabled, disabled),
-            Command::CloudSettings { disabled, .. } => inbox.issue(None, true, disabled),
+            Command::CloudPreferences { account, enabled, disabled, steam_root } =>
+                inbox.issue_at(Some(*account), *enabled, disabled, steam_root.as_deref()),
+            Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
             Command::CloudSync { .. } | Command::CloudDelete { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
@@ -2147,7 +2148,12 @@ async fn online(
                             continue;
                         };
                         permit
-                    } else { st.auto_cloud.manual() };
+                    } else if let Some(permit) = st.auto_cloud.manual_at(cloud_revision) {
+                        permit
+                    } else {
+                        st.cancel_cloud(app_id, None, sink);
+                        continue;
+                    };
                     if let Some(Err(e)) = then_launch.as_ref().map(|a| launch::safe_connect_args(&a.connect)) {
                         sink(Event::Error(e));
                     } else if mode != crate::cloud::Mode::Check && st.cloud_files_busy(app_id) {
@@ -2176,7 +2182,11 @@ async fn online(
                             sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                             continue;
                         };
-                        st.start_cloud(target, st.auto_cloud.manual(), guard, CloudWork::Delete(names), None, sink);
+                        let Some(permit) = st.auto_cloud.manual_at(cloud_revision) else {
+                            st.cancel_cloud(app_id, None, sink);
+                            continue;
+                        };
+                        st.start_cloud(target, permit, guard, CloudWork::Delete(names), None, sink);
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4907,16 +4917,17 @@ impl Online {
             return Ok(());
         }
         self.cloud_runs.remove(&app_id);
-        let cloud_run = if automatic && let Some(target) = self.cloud_target(app_id, dir) {
-            crate::cloud::ownership::Run::begin(target).await
-        } else { None };
+        let (cloud_run, exit_permit) = if automatic && let Some(target) = self.cloud_target(app_id, dir) {
+            let permit = self.auto_cloud.preflight(app_id);
+            (crate::cloud::ownership::Run::begin(target).await, permit)
+        } else { (None, None) };
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
                 // The official client runs it; we only follow along. No
                 // GamesPlayed from us (Steam sends its own) and no cloud sync.
                 self.running.insert(app_id, 0);
                 if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
-                self.auto_cloud.started(app_id, automatic);
+                self.auto_cloud.started_with(app_id, exit_permit);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4945,7 +4956,7 @@ impl Online {
                 let (account, token, me, persona) = (self.account.clone(), self.refresh_token.clone(), self.me, self.persona_state);
                 self.running.insert(app_id, 0);
                 if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
-                self.auto_cloud.started(app_id, automatic);
+                self.auto_cloud.started_with(app_id, exit_permit);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
                 self.stop_flags.insert(app_id, stop_flag.clone());
@@ -5080,7 +5091,7 @@ impl Online {
                             launch::swap_loaded(&token);
                         });
                         if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
-                        self.auto_cloud.started(app_id, automatic);
+                        self.auto_cloud.started_with(app_id, exit_permit);
                         self.track(app_id, dir, child, sink, exit_tx, probe)?;
                     }
                     Err(e) => {
@@ -5109,7 +5120,7 @@ impl Online {
                             self.launch_tokens.insert(app_id, tok);
                         }
                         if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
-                        self.auto_cloud.started(app_id, automatic);
+                        self.auto_cloud.started_with(app_id, exit_permit);
                         self.track(app_id, dir, child, sink, exit_tx, probe)?;
                     }
                     Err(e) => {

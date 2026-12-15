@@ -8,7 +8,10 @@ pub(super) struct Drafts {
     owner: SteamId,
     target: Option<ChatTarget>,
     pub(super) text: String,
-    saved: Vec<(ChatTarget, String)>,
+    // A local queue rejection belongs to the editable draft, never to a
+    // different room or to a later sign-in. No extra text snapshot is kept.
+    rejected: bool,
+    saved: Vec<(ChatTarget, String, bool)>,
     // No editor is shown for a missing room. Keep its committed draft
     // separate from the physical input buffer until the room returns.
     suspended: Option<(String, usize)>,
@@ -78,11 +81,13 @@ impl Drafts {
         }
         let _ = self.resume();
         self.system_preedit = false;
-        let restored = next.and_then(|target| {
-            let index = self.saved.iter().position(|(key, _)| *key == target)?;
-            Some(self.saved.remove(index).1)
-        });
-        let old = std::mem::replace(&mut self.text, restored.unwrap_or_default());
+        let (restored, rejected) = next.and_then(|target| {
+            let index = self.saved.iter().position(|(key, ..)| *key == target)?;
+            let (_, text, rejected) = self.saved.remove(index);
+            Some((text, rejected))
+        }).unwrap_or_default();
+        let old = std::mem::replace(&mut self.text, restored);
+        let was_rejected = std::mem::replace(&mut self.rejected, rejected);
         if let Some(key) = self.target
             && self.owner != 0
             && !old.trim().is_empty()
@@ -90,7 +95,7 @@ impl Drafts {
             if self.saved.len() == PARKED {
                 self.saved.remove(0);
             }
-            self.saved.push((key, old));
+            self.saved.push((key, old, was_rejected));
         }
         self.target = next;
     }
@@ -100,8 +105,12 @@ impl Drafts {
             let text = self.suspended.as_ref().map_or(&self.text, |(draft, _)| draft);
             !text.trim().is_empty()
         } else {
-            self.saved.iter().any(|(key, _)| *key == target)
+            self.saved.iter().any(|(key, ..)| *key == target)
         }
+    }
+
+    pub(super) fn not_sent(&self, target: ChatTarget) -> bool {
+        self.target == Some(target) && self.rejected && self.has(target)
     }
 
     pub(super) fn rendered(&mut self, target: ChatTarget) {
@@ -111,6 +120,9 @@ impl Drafts {
     /// Physical Enter arrives before painting, OSK submit can arrive after it.
     /// Neither may consume a draft while the session is disconnected.
     pub(super) fn render_connected(&mut self, target: ChatTarget, online: bool) {
+        if self.rejected && self.suspended.is_none() && self.text.trim().is_empty() {
+            self.rejected = false;
+        }
         if online {
             self.rendered(target);
         } else {
@@ -127,25 +139,26 @@ impl Drafts {
     pub(super) fn queue_send(
         &mut self, owner: SteamId, target: ChatTarget, unblocked: bool, composing: bool, client: &client::Client,
     ) -> bool {
-        let Some((_, original)) = self.pending.as_ref() else { return false };
-        let original = original.clone();
-        let Some(command) = self.take_send(owner, target, unblocked, composing) else { return false };
-        if client.queue_chat_text(owner, command) {
-            true
-        } else {
+        let Some((command, original)) = self.take_send(owner, target, unblocked, composing) else { return false };
+        // An accepted enqueue has no delivery guarantee. Any later RPC
+        // uncertainty is already handled by Event::ChatTextUnconfirmed.
+        let queued = client.queue_chat_text(owner, command);
+        self.rejected = !queued;
+        if !queued {
             self.text = original;
-            false
         }
+        queued
     }
 
-    /// The only point where committed text can leave this UI state.
+    /// Pair the command with the exact editable draft for a rejected queue.
+    /// Neither text is copied before validating the target and confirmation.
     pub(super) fn take_send(
         &mut self,
         owner: SteamId,
         target: ChatTarget,
         unblocked: bool,
         composing: bool,
-    ) -> Option<client::Command> {
+    ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         if confirmed_target != target
             || confirmed_text != self.text
@@ -161,16 +174,21 @@ impl Drafts {
         {
             return None;
         }
-        let text = self.text.trim().to_owned();
-        self.text.clear();
-        Some(match target {
+        let original = std::mem::take(&mut self.text);
+        let text = if original.trim().len() == original.len() {
+            confirmed_text
+        } else {
+            original.trim().to_owned()
+        };
+        let command = match target {
             ChatTarget::Friend(to) => client::Command::SendMessage { to, text },
             ChatTarget::Group(group_id, chat_id) => client::Command::SendGroupMessage {
                 group_id,
                 chat_id,
                 text,
             },
-        })
+        };
+        Some((command, original))
     }
 }
 
@@ -345,15 +363,20 @@ mod tests {
             drafts.text = text.into();
             drafts.render_connected(target, true);
             drafts.request(target);
+            assert!(!drafts.not_sent(target));
             assert!(!drafts.queue_send(1, target, true, false, &closed));
+            assert!(drafts.not_sent(target));
             assert_eq!(drafts.text, text);
             drafts.select(None);
+            assert!(!drafts.not_sent(target));
         }
         for (target, text) in samples {
             drafts.select(Some(target));
             drafts.render_connected(target, false);
+            assert!(drafts.not_sent(target));
             drafts.render_connected(target, true);
             assert!(!drafts.queue_send(1, target, true, false, &connected));
+            assert!(drafts.not_sent(target));
             assert_eq!(drafts.text, text);
             drafts.select(None);
         }
@@ -361,9 +384,56 @@ mod tests {
         for (target, _) in samples {
             drafts.select(Some(target));
             assert!(drafts.text.is_empty());
+            assert!(!drafts.not_sent(target));
             assert!(!drafts.queue_send(9, target, true, false, &connected));
         }
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn only_fresh_manual_confirmation_can_clear_queue_rejection() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let closed = client::Client::from_sender(tx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let local = client::Client::from_sender(tx);
+        let mut d = ready();
+        let target = Friend(2);
+        assert!(!d.queue_send(1, target, true, false, &closed));
+        assert!(d.not_sent(target));
+        d.select(Some(target));
+        d.render_connected(target, true);
+        assert!(!d.queue_send(1, target, true, false, &local));
+        assert!(d.not_sent(target));
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        d.request(target);
+        assert!(d.queue_send(1, target, true, false, &local));
+        assert!(!d.not_sent(target) && d.text.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(client::Command::SendMessage { to: 2, text }) if text == "你好 A"));
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn rejected_draft_warning_never_moves_to_another_room_or_new_text_after_clear() {
+        let room = Group(8, 3);
+        let other = Group(8, 4);
+        let mut d = Drafts::default();
+        d.bind(1);
+        d.select(Some(room));
+        d.text = "测试草稿".into();
+        d.rejected = true;
+        d.suspend(2);
+        d.render_connected(room, false);
+        assert!(d.not_sent(room));
+        d.select(Some(other));
+        d.text = "另一个频道".into();
+        assert!(!d.not_sent(other) && !d.not_sent(room));
+        d.select(Some(room));
+        assert!(d.not_sent(room));
+        d.text.clear();
+        d.render_connected(room, true);
+        d.text = "新草稿".into();
+        assert!(!d.not_sent(room));
     }
 
     #[test]
@@ -372,7 +442,7 @@ mod tests {
         assert!(!d.bind(1));
         d.request(Friend(2));
         assert!(matches!(d.take_send(1, Friend(2), true, false),
-            Some(client::Command::SendMessage { to: 2, text }) if text == "你好 A"));
+            Some((client::Command::SendMessage { to: 2, text }, original)) if text == "你好 A" && original == "  你好 A  "));
         assert!(d.take_send(1, Friend(2), true, false).is_none());
         assert!(!d.has(Friend(2)));
         d.select(Some(Group(4, 2)));
@@ -382,7 +452,27 @@ mod tests {
         d.rendered(Group(4, 2));
         d.request(Group(4, 2));
         assert!(matches!(d.take_send(1, Group(4, 2), true, false),
-            Some(client::Command::SendGroupMessage { group_id: 4, chat_id: 2, text }) if text == "test"));
+            Some((client::Command::SendGroupMessage { group_id: 4, chat_id: 2, text }, _)) if text == "test"));
+    }
+
+    #[test]
+    fn long_multiline_submit_reuses_confirmed_text_and_preserves_original() {
+        let mut d = Drafts::default();
+        d.bind(1);
+        let target = Group(2, 4);
+        d.select(Some(target));
+        d.text = "第一行🙂\n第二行".repeat(512);
+        d.render_connected(target, true);
+        d.request(target);
+        let field = d.text.as_ptr();
+        let confirmed = d.pending.as_ref().unwrap().1.as_ptr();
+        let (client::Command::SendGroupMessage { text, .. }, original) =
+            d.take_send(1, target, true, false).unwrap() else { panic!("expected a group command") };
+        assert_eq!(original.as_ptr(), field);
+        assert_eq!(text.as_ptr(), confirmed);
+        assert_eq!(text, original);
+        assert!(d.text.is_empty());
+        assert!(d.take_send(1, target, true, false).is_none());
     }
 
     #[test]

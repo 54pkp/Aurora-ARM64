@@ -17,12 +17,19 @@ struct Card {
 }
 
 fn caption(state: &client::State, app: AppId) -> String {
-    let name = state.app_name(app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = app));
+    let name = state.app_name(app).map(str::trim).filter(|name| !name.is_empty())
+        .map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = app));
     t!("Game invitation · {game}", game = name)
 }
 
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
-    let Some(invite) = invite.filter(|inv| inv.app_id != 0) else { return text.to_owned() };
+    let Some(invite) = invite else { return text.to_owned() };
+    // A parsed zero AppID is not actionable. Do not fall back to displaying
+    // its raw launch arguments in either a direct or a group conversation.
+    if invite.app_id == 0 {
+        return crate::builtin::chat_render::replace_game_links(text, t!("Unavailable"))
+            .unwrap_or_else(|| text.to_owned());
+    }
     let label = caption(state, invite.app_id);
     // The model parses decimal AppID digits, then an optional "//" payload.
     // Chinese prose often starts immediately after a bare AppID. Preserve it,
@@ -94,6 +101,24 @@ fn fold_invite_loop(stack: &mut Vec<Page>, from: SteamId) {
     }
 }
 
+// Back restores the chat's existing scroller, but opening the page normally
+// enables follow-tail. Remember a single opaque focus key per surface, never
+// an account, message or launch argument.
+fn return_key(in_game: bool) -> Id {
+    Id::unique(("bp-chat-invite-return", in_game))
+}
+
+fn restore_reader(ctx: &egui::Context, in_game: bool, current: Option<Id>) -> bool {
+    let prior = ctx.data_mut(|d| d.remove_temp::<Option<Id>>(return_key(in_game))).flatten();
+    prior.is_some() && prior == current
+}
+
+pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui) {
+    if restore_reader(ui.ctx(), bp.in_game(), bp.focus.current) {
+        bp.chat_follow = false;
+    }
+}
+
 // Between the input and history so a single Up reaches the row even in a long chat.
 pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarget, area: &mut Rect) -> bool {
     let s = f.s;
@@ -109,6 +134,8 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         && ui.ctx().current_pass_index() == 0 && bp.chat_visible(target, ui.ctx())
     {
         bp.drafts.cancel_confirmation();
+        let reader = (!bp.chat_follow).then_some(key);
+        ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
         if card.friend {
             fold_invite_loop(&mut bp.stack, card.from);
             bp.open(Page::Friend(card.from), f.now);
@@ -133,6 +160,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_invite_redacts_arguments_and_blank_names_use_the_app_id() {
+        let mut state = client::State::default();
+        let invite = GameInvite { app_id: 0, connect: "+test 123".into() };
+        let text = format!("说明\n{}\n下一行", invite.link());
+        assert_eq!(body(&state, &text, Some(&invite)), format!("说明\n{}\n下一行", t!("Unavailable")));
+        assert_eq!(body(&state, "普通文字", Some(&invite)), "普通文字");
+        let fallback = caption(&state, 42);
+        state.app_names.insert(42, "　 ".into());
+        assert_eq!(caption(&state, 42), fallback);
+    }
+
+    #[test]
     fn bare_invite_preserves_adjacent_chinese_without_exposing_later_arguments() {
         let state = client::State::default();
         let invite = GameInvite { app_id: 42, connect: String::new() };
@@ -141,6 +180,22 @@ mod tests {
             format!("开始{}，进游戏后等我🙂\n下一行  结束", caption(&state, 42)));
         assert_eq!(body(&state, "steam://run/42//+test%20123", Some(&invite)), caption(&state, 42));
         assert_eq!(body(&state, "steam://run/42，//+test%20123", Some(&invite)), caption(&state, 42));
+    }
+
+    #[test]
+    fn invite_back_preserves_reading_position_once_for_the_matching_surface() {
+        let ctx = egui::Context::default();
+        let old = Id::unique(("invite", 1_u64, 7_u64));
+        let other = Id::unique(("invite", 2_u64, 7_u64));
+        ctx.data_mut(|d| d.insert_temp(return_key(true), Some(old)));
+        assert!(!restore_reader(&ctx, false, Some(old)));
+        assert!(restore_reader(&ctx, true, Some(old)));
+        assert!(!restore_reader(&ctx, true, Some(old)));
+        ctx.data_mut(|d| d.insert_temp(return_key(true), Some(old)));
+        assert!(!restore_reader(&ctx, true, Some(other)));
+        assert!(!restore_reader(&ctx, true, Some(old)));
+        ctx.data_mut(|d| d.insert_temp(return_key(true), None::<Id>));
+        assert!(!restore_reader(&ctx, true, None));
     }
 
     #[test]

@@ -490,6 +490,15 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
     {
         action = Some(MenuAction::Page(Page::Broadcasts(owner, None)));
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if state.playing.is_none() && (state.online() || state.hub.news.values().any(Result::is_ok))
+        && let Some(owner) = super::identity::viewer(state)
+        && rows.button(menu_id("community-news"), icons::NOTE, t!("News"), t!("Community"), false)
+    {
+        let games = crate::builtin::community_home::pad_news_games(state);
+        let view = super::screens::community_news::View::Games(games.into());
+        action = Some(MenuAction::Page(Page::CommunityNews(owner, view)));
+    }
     if rows.button(menu_id("quick-access"), icons::SLIDERS, t!("Quick Access"), "", false) {
         action = Some(MenuAction::QuickAccess);
     }

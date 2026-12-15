@@ -30,6 +30,16 @@ struct Transfer {
     remote: Option<String>,
 }
 
+// Only for the live dialog. These filesystem identities must not be
+// included in the durable queue or the public report.
+#[derive(PartialEq, Eq)]
+struct Binding {
+    scope: String,
+    // For each distinct parent, record missing depth and the nearest
+    // existing directory's (device, inode). None means inspection failed.
+    parents: Option<Vec<(usize, u64, u64)>>,
+}
+
 pub(crate) struct Review {
     receipt: Arc<()>,
     account: u64,
@@ -40,7 +50,7 @@ pub(crate) struct Review {
     files: Files,
     transfers: Vec<Transfer>,
     previous: Option<(Files, Vec<Transfer>)>,
-    storage: Option<String>,
+    storage: Option<Binding>,
     answering: bool,
     pending: Option<crate::offline::Claim>,
 }
@@ -54,7 +64,7 @@ pub(super) enum Decision {
 
 impl Review {
     pub(crate) fn new(t: &Target, previous: Option<Self>, receipt: Option<&Arc<()>>) -> Self {
-        let previous = previous.filter(|old| {
+        let mut previous = previous.filter(|old| {
             receipt.is_some_and(|id| Arc::ptr_eq(id, &old.receipt))
                 && old.account == t.steam_id
                 && old.app == t.app_id
@@ -70,8 +80,8 @@ impl Review {
             root: t.steam_root.clone(),
             prefix: t.prefix_user.clone(),
             files: Files::new(),
-            pending: previous.as_ref().and_then(|old| old.pending.clone()),
-            storage: previous.as_ref().and_then(|old| old.storage.clone()),
+            pending: previous.as_mut().and_then(|old| old.pending.take()),
+            storage: previous.as_mut().and_then(|old| old.storage.take()),
             transfers: Vec::new(),
             previous: previous.map(|old| (old.files, old.transfers)),
             answering: receipt.is_some(),
@@ -81,10 +91,50 @@ impl Review {
     // Identical paths, timestamps and bytes can belong to a replacement
     // drive. A new preview is required even when the choice is unchanged.
     pub(super) fn bind_storage(&mut self, scope: String) {
-        if self.storage.as_ref() != Some(&scope) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let parents = self.parent_ids(|dir| {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::symlink_metadata(dir)?;
+            if !m.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            Ok((m.dev(), m.ino()))
+        });
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let parents = Some(Vec::new());
+        self.bind(Binding { scope, parents });
+    }
+
+    fn bind(&mut self, current: Binding) {
+        if current.parents.is_none() || self.storage.as_ref() != Some(&current) {
             self.previous = None;
         }
-        self.storage = Some(scope);
+        self.storage = Some(current);
+    }
+
+    // A save directory can be a separate mount under unchanged outer
+    // roots. Also bind the other transfers that this answer would release.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn parent_ids(
+        &self, mut inspect: impl FnMut(&Path) -> std::io::Result<(u64, u64)>,
+    ) -> Option<Vec<(usize, u64, u64)>> {
+        let mut dirs = BTreeMap::new();
+        for f in self.files.values() {
+            dirs.insert(f.path.parent()?, true);
+        }
+        for t in &self.transfers {
+            *dirs.entry(t.path.parent()?).or_default() |= t.local.is_some();
+        }
+        dirs.into_iter().map(|(dir, required)| {
+            for (depth, path) in dir.ancestors().enumerate() {
+                match inspect(path) {
+                    Ok((dev, ino)) => return Some((depth, dev, ino)),
+                    Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        }).collect()
     }
 
     // The scan's BTreeMap gives a stable order across Check and Sync.
@@ -157,6 +207,9 @@ impl Review {
     }
 
     pub(super) fn decide(&self, mode: Mode, local: &[String], cloud: &[String]) -> Decision {
+        if self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
+            return Decision::Refresh;
+        }
         if !self.answering && local.is_empty() && cloud.is_empty() {
             return Decision::Inspect;
         }
@@ -177,8 +230,17 @@ impl Review {
 
     /// Called by the session loop only after its generation and grant checks.
     pub(crate) fn publish(mut self, report: &mut CloudReport) -> Option<Self> {
-        if report.app_id != self.app
-            || !report.errors.is_empty()
+        if report.app_id != self.app {
+            return None;
+        }
+        if self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
+            report.review = None;
+            report.conflicts.clear();
+            report.review_changed = true;
+            report.errors.push((String::new(), super::SCAN_FAILED.into()));
+            return None;
+        }
+        if !report.errors.is_empty()
             || self.files.is_empty()
             || report.conflicts.len() != self.files.len()
             || !report.conflicts.iter().all(|c| self.files.contains_key(&c.name))
@@ -262,12 +324,30 @@ mod cloud_policy {
     fn same_path_on_replaced_volume_requires_fresh_review() {
         for (scope, expected) in [("card-a", Decision::Apply), ("card-b", Decision::Refresh)] {
             let (mut old, report) = first();
-            old.bind_storage("card-a".into());
+            old.bind(Binding { scope: "card-a".into(), parents: Some(Vec::new()) });
             let mut now = Review::new(&target(), Some(old), report.review.as_ref());
             add(&mut now, "slot", "save", "a", "b", "slot");
-            now.bind_storage(scope.into());
+            now.bind(Binding { scope: scope.into(), parents: Some(Vec::new()) });
             assert_eq!(now.decide(Mode::Sync, &["slot".into()], &[]), expected);
             assert_eq!(now.decide(Mode::Sync, &[], &["slot".into()]), expected);
+        }
+    }
+
+    #[test]
+    fn nested_mount_swap_invalidates_the_same_conflict_bytes() {
+        for (dev, ino, expected) in [(1, 32, Decision::Apply), (2, 32, Decision::Refresh), (1, 99, Decision::Refresh)] {
+            let mut old = Review::new(&target(), None, None);
+            let row = add(&mut old, "slot", "library/mount/save", "a", "b", "slot");
+            let parents = old.parent_ids(|_| Ok((1, 32)));
+            old.bind(Binding { scope: "same-roots".into(), parents });
+            let mut report = CloudReport { app_id: 7, conflicts: vec![row], ..Default::default() };
+            let issued = old.publish(&mut report);
+            let mut now = Review::new(&target(), issued, report.review.as_ref());
+            add(&mut now, "slot", "library/mount/save", "a", "b", "slot");
+            let parents = now.parent_ids(|_| Ok((dev, ino)));
+            now.bind(Binding { scope: "same-roots".into(), parents });
+            assert_eq!(now.decide(Mode::Sync, &[], &["slot".into()]), expected);
+            assert_eq!(now.decide(Mode::Sync, &["slot".into()], &[]), expected);
         }
     }
 
@@ -345,6 +425,25 @@ mod cloud_policy {
             now.decide(Mode::Check, &["slot".into()], &["other".into()]),
             Decision::Refresh
         );
+    }
+
+    #[test]
+    fn inaccessible_parent_cannot_issue_a_retry_receipt() {
+        use super::super::Plan;
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied, ErrorKind::NotADirectory] {
+            let mut now = Review::new(&target(), None, None);
+            let row = add(&mut now, "slot", "library/card/save", "a", "b", "slot");
+            now.track_transfer(Plan::Download, "related", Path::new("library/card/other"), None, None);
+            let parents = now.parent_ids(|_| Err(kind.into()));
+            assert!(parents.is_none());
+            now.bind(Binding { scope: "same-roots".into(), parents });
+            assert_eq!(now.decide(Mode::Sync, &[], &[]), Decision::Refresh);
+            let mut report = CloudReport { app_id: 7, conflicts: vec![row], ..Default::default() };
+            assert!(now.publish(&mut report).is_none());
+            assert!(report.review_changed && report.review.is_none() && report.conflicts.is_empty());
+            assert!(!report.errors.is_empty());
+        }
     }
 
     #[test]

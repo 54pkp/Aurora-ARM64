@@ -20,12 +20,65 @@ impl Visit {
     }
 }
 
-type SpaceProbe = std::sync::Arc<std::sync::OnceLock<Result<u64, local::odin_storage::StorageError>>>;
+type SpaceResult = Result<u64, local::odin_storage::StorageError>;
+type SpaceSlot = std::sync::Arc<std::sync::OnceLock<SpaceResult>>;
+
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+enum SpaceProbe {
+    Checking { slot: SpaceSlot, deadline: std::time::Instant },
+    Ready(SpaceResult),
+}
+
+impl SpaceProbe {
+    // A blocked filesystem call cannot be interrupted safely. Expire the
+    // confirmation even if the first repaint after its deadline sees success.
+    fn observe(&mut self, now: std::time::Instant, wake: impl FnOnce(std::time::Duration)) -> Option<SpaceResult> {
+        let (slot, deadline) = match self {
+            Self::Ready(result) => return Some(*result),
+            Self::Checking { slot, deadline } => (slot, *deadline),
+        };
+        let result = if now >= deadline {
+            Err(local::odin_storage::StorageError::SpaceUnknown)
+        } else if let Some(result) = slot.get() {
+            *result
+        } else {
+            wake(deadline - now);
+            return None;
+        };
+        *self = Self::Ready(result);
+        Some(result)
+    }
+}
+
+// Allow one replacement while a disconnected volume is blocked, but never
+// spawn an unbounded number of threads on repeated Cancel / Recheck.
+struct ProbePermit(&'static std::sync::atomic::AtomicUsize);
+
+impl ProbePermit {
+    fn acquire(active: &'static std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let previous = active.fetch_add(1, Relaxed);
+        let permit = Self(active);
+        // An excess reservation drops here, before starting any work.
+        (previous < 2).then_some(permit)
+    }
+}
+
+impl Drop for ProbePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::InstalledGame, ctx: &egui::Context) -> SpaceProbe {
-    let space = std::sync::Arc::new(std::sync::OnceLock::new());
-    let (slot, copy, path, game, ctx) = (
-        space.clone(),
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let unavailable = SpaceProbe::Ready(Err(local::odin_storage::StorageError::SpaceUnknown));
+    let Some(permit) = ProbePermit::acquire(&ACTIVE) else { return unavailable };
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let slot = SpaceSlot::default();
+    let (pending, copy, path, game, ctx) = (
+        std::sync::Arc::downgrade(&slot),
         selection.clone(),
         dest.to_path_buf(),
         g.clone(),
@@ -33,14 +86,21 @@ fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::Install
     );
     if std::thread::Builder::new()
         .spawn(move || {
-            let _ = slot.set(copy.available(&game, &path));
-            ctx.request_repaint();
+            if pending.strong_count() == 0 {
+                return;
+            }
+            let result = copy.available(&game, &path);
+            drop(permit);
+            if let Some(slot) = pending.upgrade() {
+                let _ = slot.set(result);
+                ctx.request_repaint();
+            }
         })
         .is_err()
     {
-        let _ = space.set(Err(local::odin_storage::StorageError::SpaceUnknown));
+        return unavailable;
     }
-    space
+    SpaceProbe::Checking { slot, deadline }
 }
 
 // A failed capacity check invalidates consent, not the selected paths.
@@ -84,6 +144,12 @@ fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &std::path::Pat
     rows.iter().any(|row| row.app_id == id && row.library == root)
 }
 
+// Discovery can retain visible game rows even if other manifests on the
+// volume failed to parse. A cached LibraryId alone cannot prove ownership.
+fn complete_pair(incomplete: &[PathBuf], from: &std::path::Path, to: &std::path::Path) -> bool {
+    !incomplete.iter().any(|root| root == from || root == to)
+}
+
 pub(super) fn show(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -113,10 +179,13 @@ pub(super) fn show(
         && bp.quick_access.is_none()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
+    let complete = |dest: &std::path::Path| complete_pair(&f.app.local.incomplete_scans, &g.library, dest);
+    let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination));
     let had_review = bp.manage.review.is_some();
     let next = bp.manage.next_focus.take();
     let mut review = bp.manage.review.take().filter(|r| {
         enabled
+            && !scan_failed
             && visit.follows(r.visit)
             && r.game == g.install_dir
             && r.updated == g.last_updated
@@ -164,7 +233,10 @@ pub(super) fn show(
         )
         .activated;
         *y += 66.0 * s;
-        let probe = r.space.get();
+        let probe = r.space.observe(std::time::Instant::now(), |delay| {
+            ui.ctx().request_repaint_after(delay);
+        });
+        let probe = probe.as_ref();
         let status = match probe {
             None => t!("Checking storage…").to_string(),
             Some(Err(e)) => install_storage::message(*e).to_string(),
@@ -182,34 +254,29 @@ pub(super) fn show(
         );
         // Navigating to another action while the probe is pending withdraws
         // the click. Keep the fresh probe as information, never auto-submit it.
-        if !confirm_hit.focused {
+        if !confirm_hit.focused || confirm_hit.response.is_none() {
             r.confirming = None;
         }
         *y += 66.0 * s;
+        // Even the first probe can discover a replacement card before the
+        // next library scan. Never offer an in-place retry for that identity.
+        let rejected = match (r.confirming, probe) {
+            (_, Some(Err(error))) if !retry_probe(*error) => Some(install_storage::message(*error)),
+            (Some(expected), Some(Ok(actual))) if !still_confirmed(expected, Some(*actual)) => {
+                Some(t!("Storage or session changed. Review the move again."))
+            }
+            _ => None,
+        };
         if cancel {
             bp.manage.review = Some(r);
             bp.cancel_move_review();
             ui.ctx().request_repaint();
-        } else if let (Some(expected), Some(result)) = (r.confirming, probe) {
-            if let Err(error) = result && retry_probe(*error) {
-                // Keep the failed probe visible. Rechecking it cannot send
-                // MoveGame until the user confirms the next successful probe.
-                r.confirming = None;
-                r.visit = visit;
-                bp.manage.review = Some(r);
-                ui.ctx().request_repaint();
-                return;
-            }
-            if !still_confirmed(expected, result.as_ref().ok().copied()) {
-                let message = match result {
-                    Err(error) => install_storage::message(*error),
-                    Ok(_) => t!("Storage or session changed. Review the move again."),
-                };
-                f.actions.push(extensions::Action::Toast(message.into()));
-                bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
-                ui.ctx().request_repaint();
-                return;
-            }
+        } else if let Some(message) = rejected {
+            f.actions.push(extensions::Action::Toast(message.into()));
+            bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
+            ui.ctx().request_repaint();
+        } else if r.confirming.is_some() && matches!(probe, Some(Ok(_))) {
+            let back = Id::unique(("bp-manage-move", id, &r.destination));
             let send = || {
                 f.app.client.send(Command::MoveGame {
                     game: g.clone(),
@@ -217,15 +284,28 @@ pub(super) fn show(
                     selection: Ok(r.selection),
                 })
             };
-            match (input, visit.wake) {
-                (Some(input), Some(stamp)) => {
-                    input.if_current(stamp, send);
+            let sent = match (input, visit.wake) {
+                (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
+                (None, None) => {
+                    send();
+                    true
                 }
-                (None, None) => send(),
-                _ => {}
+                _ => false,
+            };
+            if sent {
+                bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
+            } else {
+                bp.manage.next_focus = Some(back);
+                f.actions.push(extensions::Action::Toast(
+                    t!("Storage or session changed. Review the move again.").into(),
+                ));
+                ui.ctx().request_repaint();
             }
-            bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
         } else {
+            // Capacity failures remain visible but withdraw consent.
+            if matches!(probe, Some(Err(_))) {
+                r.confirming = None;
+            }
             // Recheck the live mounts and the exact space the user reviewed.
             // Only a later, still-current UI visit can dispatch the command.
             if confirm_hit.activated && visit.frame > r.visit.frame && let Some(result) = probe {
@@ -242,9 +322,12 @@ pub(super) fn show(
     }
 
     if had_review && enabled {
-        f.actions.push(extensions::Action::Toast(
-            t!("Storage or session changed. Review the move again.").into(),
-        ));
+        let message = if scan_failed {
+            t!("Some library files could not be read. Check the drive and rescan.")
+        } else {
+            t!("Storage or session changed. Review the move again.")
+        };
+        f.actions.push(extensions::Action::Toast(message.into()));
     }
     let mut seen = std::collections::HashSet::new();
     for (dest, _) in bp.manage.move_targets.clone() {
@@ -261,6 +344,7 @@ pub(super) fn show(
         let status = match &choice {
             Ok(_) if occupied => t!("Installed"),
             Err(e) => install_storage::message(*e),
+            Ok(_) if !complete(&dest) => t!("Scan incomplete"),
             Ok(_) if busy => t!("Busy"),
             Ok(_) => t!("Review move"),
         };
@@ -285,6 +369,12 @@ pub(super) fn show(
             && enabled
             && let Ok(selection) = choice
         {
+            if !complete(&dest) {
+                f.actions.push(extensions::Action::Toast(
+                    t!("Some library files could not be read. Check the drive and rescan.").into(),
+                ));
+                continue;
+            }
             // A probe cannot dispatch a move, even if
             // the page or owner changes while the mount probe is outstanding.
             let space = probe_space(&selection, &dest, g, ui.ctx());
@@ -348,4 +438,46 @@ fn move_probe_keeps_capacity_errors_but_retires_changed_targets() {
     for error in [Unavailable, GameMissing, Occupied, LibraryChanged, IdentityUnknown, UnsafeDirectory] {
         assert!(!retry_probe(error));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn move_probe_deadline_cannot_revive_a_late_confirmation() {
+    use local::odin_storage::StorageError::SpaceUnknown;
+    let start = std::time::Instant::now();
+    let deadline = start + PROBE_TIMEOUT;
+    let slot = SpaceSlot::default();
+    let mut probe = SpaceProbe::Checking { slot: slot.clone(), deadline };
+    let mut wait = None;
+    assert_eq!(probe.observe(start, |d| wait = Some(d)), None);
+    assert_eq!(wait, Some(PROBE_TIMEOUT));
+    slot.set(Ok(4096)).unwrap();
+    let result = probe.observe(deadline, |_| panic!()).unwrap();
+    assert_eq!(result, Err(SpaceUnknown));
+    assert!(!still_confirmed(4096, result.ok()));
+    assert_eq!(probe.observe(deadline, |_| panic!()), Some(Err(SpaceUnknown)));
+    let mut fresh = SpaceProbe::Checking { slot, deadline };
+    assert_eq!(fresh.observe(start, |_| panic!()), Some(Ok(4096)));
+    assert_eq!(fresh.observe(deadline, |_| panic!()), Some(Ok(4096)));
+}
+
+#[cfg(test)]
+#[test]
+fn move_probe_limits_blocked_checks_and_returns_capacity() {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let blocked = ProbePermit::acquire(&COUNT).unwrap();
+    let _retry = ProbePermit::acquire(&COUNT).unwrap();
+    assert!(ProbePermit::acquire(&COUNT).is_none());
+    drop(blocked);
+    assert!(ProbePermit::acquire(&COUNT).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn move_review_requires_complete_scans_of_both_libraries() {
+    use std::path::Path;
+    let (a, b) = (Path::new("internal"), Path::new("card"));
+    assert!(complete_pair(&["other".into()], a, b));
+    assert!(!complete_pair(&[a.into()], a, b));
+    assert!(!complete_pair(&[b.into()], a, b));
 }

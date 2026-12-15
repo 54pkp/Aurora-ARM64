@@ -128,6 +128,8 @@ pub(crate) enum Page {
     Support(SteamId, Option<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Broadcasts(SteamId, Option<u64>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    CommunityNews(SteamId, screens::community_news::View),
     Embedded(String, Option<String>),
     /// A store trailer, playing over the page.
     Video(AppId, usize),
@@ -150,6 +152,10 @@ impl Page {
     }
 
     fn key(&self) -> String {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Self::CommunityNews(owner, view) = self {
+            return format!("community-news/{owner}/{}", view.key());
+        }
         format!("{self:?}")
     }
 }
@@ -1613,7 +1619,23 @@ impl BigPicture {
                 stick_scroll = 0.0;
             }
         }
-        if let (Page::Review(..) | Page::News(..), Some(d @ (Dir::Up | Dir::Down))) = (self.page(), dir) {
+        let reading = matches!(self.stack.last(), Some(Page::Review(..) | Page::News(..)));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let reading = if let Some(Page::CommunityNews(owner, view @ screens::community_news::View::Article { .. })) = self.stack.last_mut() {
+            // A belongs to this reader, never to the tab behind it.
+            if press && dir.is_none() && ctx.current_pass_index() == 0
+                && self.menu.is_none() && self.quick_access.is_none() && !self.launch_dialog
+                && !app.demo && !app.exiting && app.state.playing.is_none()
+                && identity::viewer(&app.state) == Some(*owner) && handoff::focused(&ctx)
+            {
+                view.toggle();
+            }
+            press = false;
+            true
+        } else {
+            reading
+        };
+        if reading && let Some(d @ (Dir::Up | Dir::Down)) = dir {
             self.scroller("page").target += if d == Dir::Up { -120.0 } else { 120.0 } * s;
             dir = None;
         }
@@ -2169,6 +2191,8 @@ impl BigPicture {
             match self.page() {
                 Page::Tab(_) => format!("{shoulders}  {}", t!("Switch tabs")),
                 Page::Settings | Page::ProfileEdit => format!("{arrows}  {}", t!("Adjust value")),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Page::CommunityNews(_, screens::community_news::View::Article { .. }) => format!("↑ ↓  {}", t!("Scroll")),
                 _ => String::new(),
             }
         };
@@ -2186,7 +2210,13 @@ impl BigPicture {
             if matches!(self.page(), Page::Broadcasts(_, Some(_))) {
                 hints[0].1 = t!("Play / pause").into();
                 hints.push((Press::X, t!("Mute / unmute").into()));
-            } else if matches!(self.page(), Page::Broadcasts(_, None)) && f.app.state.online() {
+            } else if let Some(Page::CommunityNews(_, screens::community_news::View::Article { alternate, revealed, .. })) = self.stack.last() {
+                if alternate.is_some() {
+                    hints[0].1 = if *revealed { t!("Hide spoilers") } else { t!("Show spoilers") }.into();
+                } else {
+                    hints.remove(0);
+                }
+            } else if matches!(self.stack.last(), Some(Page::Broadcasts(_, None) | Page::CommunityNews(_, screens::community_news::View::Headlines(_)))) && f.app.state.online() {
                 hints.push((Press::Y, t!("Refresh").into()));
             }
             if let Some(x) = screens::x_hint(self) {

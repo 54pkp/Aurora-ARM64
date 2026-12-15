@@ -395,6 +395,17 @@ impl CommunityHome {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl CommunityHome {
+    pub(crate) fn pad_news_wait(&self, app: AppId) -> Option<std::time::Duration> {
+        let sent = self.asked.get(&format!("news:{app}"))?;
+        std::time::Duration::from_secs(15).checked_sub(sent.elapsed()).filter(|left| !left.is_zero())
+    }
+
+    pub(crate) fn pad_news(&mut self, ctx: &mut Ctx, owner: model::SteamId, app: AppId) {
+        if app != 0 && ctx.state.steam_id == owner && ctx.state.online() {
+            self.send(ctx, format!("news:{app}"), || Command::Hub(Request::News { app_id: app, count: 20 }));
+        }
+    }
+
     pub(crate) fn pad_feed(&mut self, ctx: &mut Ctx, query: ExploreQuery) {
         self.send(ctx, format!("explore:{}", query.key()), || Command::Hub(Request::Explore(query)));
     }
@@ -529,6 +540,10 @@ impl Extension for CommunityHome {
                     self.status.refreshing = false;
                     self.status.posted.clear();
                 }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::Hub(client::hub::Response::News { app_id, .. }) => {
+                self.asked.remove(&format!("news:{app_id}"));
             }
             Event::Hub(client::hub::Response::Explore { key, .. }) => {
                 self.asked.remove(&format!("explore:{key}"));
@@ -948,6 +963,17 @@ fn game_matches<'a>(state: &'a State, query: &str, max: usize) -> Vec<(AppId, &'
         out.extend(rest.into_iter().filter(|(app, _)| seen.insert(*app)).take(remaining));
     }
     out
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn pad_news_games(state: &State) -> Vec<(AppId, String)> {
+    let mut seen = HashSet::new();
+    my_games(state).into_iter()
+        .filter(|(id, _)| *id != 0 && seen.insert(*id))
+        .filter(|(id, _)| state.online() || state.hub.news.get(id).is_some_and(Result::is_ok))
+        .take(NEWS_GAMES)
+        .map(|(id, name)| (id, name.to_owned()))
+        .collect()
 }
 
 /// Your games, most played recently first: Steam's list when it came,

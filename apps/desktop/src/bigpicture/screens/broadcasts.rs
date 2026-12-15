@@ -4,7 +4,7 @@ use crate::builtin::community_home::{CommunityHome, PAGE};
 use client::feed::{ExploreQuery, Post, PostKind, Section};
 use model::SteamId;
 
-fn with_home<R>(f: &mut Frame, use_home: impl FnOnce(&mut CommunityHome, &mut extensions::Ctx) -> R) -> Option<R> {
+pub(super) fn with_home<R>(f: &mut Frame, use_home: impl FnOnce(&mut CommunityHome, &mut extensions::Ctx) -> R) -> Option<R> {
     let app = &mut *f.app;
     let env = extensions::Env {
         state: &app.state,

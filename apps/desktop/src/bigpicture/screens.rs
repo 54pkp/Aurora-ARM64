@@ -3,6 +3,8 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod broadcasts;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod community_news;
 pub(super) mod library_search;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod controller_layout;
@@ -89,6 +91,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Chat(id) => chat_page(bp, ui, f, top, id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Broadcasts(owner, watch) => broadcasts::page(bp, ui, f, top, owner, watch),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::CommunityNews(owner, view) => community_news::page(bp, ui, f, top, owner, view),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),
@@ -2831,37 +2835,15 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     }
     heading(ui, f, &mut y, t!("Install location"));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let rows = plan.picker.rows.clone();
-        let mut first = None;
-        if let Some(rows) = rows.get() {
-            for (path, probe) in rows {
-                let key = Id::unique(("bp-install-lib", path));
-                first.get_or_insert(key);
-                let selected = plan.picker.marks_selected(&chosen, path, probe);
-                let folder = crate::builtin::library::install_storage::destination(path, &f.app.local.steam_root, probe);
-                let status = crate::builtin::library::install_storage::label(probe);
-                if compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, y), vec2(960.0 * s, 62.0 * s)),
-                    if selected { icons::CHECK } else { icons::DRIVES }, &folder, &status).activated
-                {
-                    if let Some(choice) = bp.install.as_mut() {
-                        plan.picker.select(&mut choice.1, path, probe);
-                        ui.ctx().request_repaint();
-                    }
-                }
-                y += 76.0 * s;
-            }
+    let enough = {
+        use super::manage::install::{locations, Location};
+        let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen);
+        if matches!(result, Location::Settings) {
+            return y - top;
         }
-        let refresh = Id::unique(("bp-install-refresh", id));
-        if button(bp, ui, f, refresh, pos2(left, y), 0.0, Some(icons::DRIVES), t!("Recheck storage"), Kind::Secondary, None).1.activated {
-            if let Some(choice) = bp.install.as_mut() {
-                plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
-            }
-        }
-        y += 84.0 * s;
-        bp.preferred = Some(first.unwrap_or(refresh));
         bp.install_plan_cache = Some((id, platform, plan.clone()));
-    }
+        enough && matches!(result, Location::Stable)
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     for (k, (lib, free)) in plan.libraries.iter().enumerate() {
         let label = format!("{}   ·   {}", lib.display(), t!("{free} free", free = ui::bytes(*free)));
@@ -2892,12 +2874,20 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     { bp.preferred = Some(go_id); }
     let (r, go) = button(bp, ui, f, go_id, pos2(left, y), 280.0 * s, Some(icons::DOWNLOAD), t!("Install"), if enough { Kind::Play } else { Kind::Muted }, None);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if go.activated && enough {
+    if go.activated && enough && !f.x && !f.y && !bp.focus.moved
+        && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+            *app == id && *path == chosen && *link == shortcut && *os == platform
+        })
+    {
         if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen, shortcut, platform, &plan.picker)) == Some(true) {
             bp.install = None;
             bp.install_plan_cache = None;
             bp.back(f.now);
         } else if let Some(choice) = bp.install.as_mut() {
+            bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
+            bp.focus.by_pointer = false;
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
             plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
             bp.install_plan_cache = Some((id, platform, plan));
         }

@@ -1,6 +1,8 @@
 //! A pending item is an intent to send one version, not authority over
 //! whatever a shared save directory happens to contain on the next login.
-use super::{Plan, Storage, Target, hash_local, hex, load_snapshot};
+use super::{Plan, Storage, Target, hex, load_snapshot};
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use super::hash_local;
 use crate::offline;
 use model::AppId;
 use sha1::{Digest, Sha1};
@@ -166,10 +168,19 @@ fn watch_folders(t: &Target) -> Result<Storage, &'static str> {
     for rule in t.config.iter().flat_map(|c| &c.save_files) {
         let Some(base) = t.root_dir(&rule.root) else { continue };
         let sub = t.expand(&super::rule_dir(&rule.path));
-        if let Some(dir) = super::scan_folder(&base, &sub).map_err(|_| PAUSED)? {
+        dirs.insert(base.clone());
+        // scan_folder skips a missing intermediate component. We still
+        // need the closest existing parent for first-run mount checks.
+        if let Some(parts) = super::safe_rel_segments(&sub) {
+            let mut dir = base;
+            for part in parts {
+                if !super::scan_directory(&dir, true).map_err(|_| PAUSED)? {
+                    break;
+                }
+                dir.push(part);
+            }
             dirs.insert(dir);
         }
-        dirs.insert(base);
     }
     // Absent first-run folders inherit their nearest existing directory.
     // A new submount must never make old saves look newly created.
@@ -190,9 +201,15 @@ fn watch_folders(t: &Target) -> Result<Storage, &'static str> {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn save_mount(path: &Path) -> Result<u64, &'static str> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).map_err(|_| PAUSED)?;
+    file_mount(&file)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn file_mount(file: &std::fs::File) -> Result<u64, &'static str> {
+    use std::os::fd::AsRawFd;
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(|_| PAUSED)?;
     info.lines().find_map(|line| line.strip_prefix("mnt_id:"))
         .and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v != 0).ok_or(PAUSED)
@@ -206,30 +223,173 @@ fn new_slot_mount<'a>(
     if mount(base)? == mount(path)? { Ok(()) } else { Err(PAUSED) }
 }
 
+// Replacing the regular file is normal for atomic saves. Replacing its
+// mount is not. A pre-existing submount is allowed if it stayed put.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn check_slot_mount<'a>(
+    previous: Option<u64>, current: u64, roots: impl Iterator<Item = &'a Path>, path: &Path,
+    mount: impl Fn(&Path) -> Result<u64, &'static str>,
+) -> Result<(), &'static str> {
+    match previous {
+        Some(id) if id == current => Ok(()),
+        Some(_) => Err(PAUSED),
+        None => new_slot_mount(roots, path, |p| if p == path { Ok(current) } else { mount(p) }),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type Stamp = (u64, u64, u64, i64, i64);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn stamp(m: std::fs::Metadata) -> Result<Stamp, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(PAUSED);
+    }
+    Ok((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn hash_observed(
+    path: &Path, check_mount: impl FnOnce(u64) -> Result<(), &'static str>,
+) -> Result<(String, u64, Stamp), &'static str> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let original = stamp(std::fs::symlink_metadata(path).map_err(|_| PAUSED)?)?;
+    let (_, _, length, _, _) = original;
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path).map_err(|_| PAUSED)?;
+    if stamp(file.metadata().map_err(|_| PAUSED)?)? != original {
+        return Err(PAUSED);
+    }
+    // Check the actual descriptor we hash, not a second open of its name.
+    check_mount(file_mount(&file)?)?;
+    let mut hasher = Sha1::new();
+    let mut reader = (&file).take(length.saturating_add(1));
+    let read = std::io::copy(&mut reader, &mut hasher).map_err(|_| PAUSED)?;
+    if read != length || stamp(file.metadata().map_err(|_| PAUSED)?)? != original
+        || stamp(std::fs::symlink_metadata(path).map_err(|_| PAUSED)?)? != original
+    {
+        return Err(PAUSED);
+    }
+    Ok((hex(&hasher.finalize()), read, original))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn verify_userdata(t: &Target) -> Result<(), &'static str> {
+    // The API walk starts at remote. Also check the intermediate names
+    // constructed by Target::remote_dir, which may redirect on the same mount.
+    let remote = t.remote_dir();
+    let root = t.steam_root.as_deref().or_else(|| remote.ancestors().nth(4)).ok_or(PAUSED)?;
+    let mut dir = root.to_path_buf();
+    for part in remote.strip_prefix(root).map_err(|_| PAUSED)? {
+        dir.push(part);
+        if !super::scan_directory(&dir, false).map_err(|_| PAUSED)? {
+            return Err(PAUSED);
+        }
+    }
+    Ok(())
+}
+
+// Mount IDs are meaningful for this run only, never after reboot.
+struct Observation {
+    proof: Proof,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mounts: BTreeMap<String, u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    parents: Storage,
+}
+
 fn capture(
-    t: &Target, roots: &Storage, folders: &Storage, before: Option<&Proof>,
-) -> Result<Proof, &'static str> {
+    t: &Target, roots: &Storage, folders: &Storage, before: Option<&Observation>,
+) -> Result<Observation, &'static str> {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let _ = before;
     roots.verify().map_err(|_| PAUSED)?;
     folders.verify().map_err(|_| PAUSED)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(start) = before {
+        start.parents.verify().map_err(|_| PAUSED)?;
+    }
     let mut files = BTreeMap::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (mut mounts, mut observed) = (BTreeMap::new(), Vec::new());
     let snapshot = load_snapshot(t);
-    for (name, path) in t.scan_local().map_err(|_| PAUSED)? {
+    let local = t.scan_local().map_err(|_| PAUSED)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut parents = Storage(Vec::new());
+    // Recursive rules may cover an active profile directory below the
+    // rule root. Keep it separate: finding existing files there cannot
+    // grant permission to claim new submounts.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if before.is_none() {
+        let mut seen = std::collections::BTreeSet::new();
+        for file in local.values() {
+            let dir = file.parent().ok_or(PAUSED)?;
+            if seen.insert(dir) {
+                let meta = std::fs::symlink_metadata(dir).map_err(|_| PAUSED)?;
+                if !meta.is_dir() || super::is_symlink_or_reparse(&meta) {
+                    return Err(PAUSED);
+                }
+                parents.0.push((dir.to_path_buf(), meta));
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let api = {
+        let remote = t.remote_dir();
+        local.values().any(|path| path.starts_with(&remote))
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if api {
+        verify_userdata(t)?;
+    }
+    for (name, path) in local {
         let slot = key(&name, &path);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if before.is_some_and(|proof| !proof.files.contains_key(&slot)) {
-            new_slot_mount(folders.0.iter().map(|(dir, _)| dir.as_path()), &path, save_mount)?;
-        }
+        let (sha, bytes, original) = hash_observed(&path, |id| {
+            if let Some(start) = before {
+                let dirs = folders.0.iter().map(|(dir, _)| dir.as_path());
+                check_slot_mount(start.mounts.get(&slot).copied(), id, dirs, &path, save_mount)?;
+            } else {
+                mounts.insert(slot.clone(), id);
+            }
+            Ok(())
+        })?;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (sha, bytes) = hash_local(&path).map_err(|_| PAUSED)?;
         let base = snapshot.verified(t, &name);
         if files.insert(slot, FileVersion { sha, bytes, base, authorized: false }).is_some() {
             return Err(PAUSED);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        observed.push((path, original));
+    }
+    // Reading a later slot can take long enough for an earlier save to
+    // be replaced. Never publish a mixed-generation retry in that case.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for (path, original) in observed {
+        if stamp(std::fs::symlink_metadata(&path).map_err(|_| PAUSED)?)? != original {
+            return Err(PAUSED);
+        }
     }
     roots.verify().map_err(|_| PAUSED)?;
     folders.verify().map_err(|_| PAUSED)?;
-    Ok(Proof { version: 1, owner: t.steam_id, app: t.app_id, scope: scope(t, roots)?, files })
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if api {
+        verify_userdata(t)?;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    before.map_or(&parents, |b| &b.parents).verify().map_err(|_| PAUSED)?;
+    Ok(Observation {
+        proof: Proof { version: 1, owner: t.steam_id, app: t.app_id, scope: scope(t, roots)?, files },
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        mounts,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        parents,
+    })
 }
 
 // Keep only this login's start observation in memory. No deferred task
@@ -238,7 +398,7 @@ pub(crate) struct Run {
     target: Target,
     roots: Storage,
     folders: Storage,
-    before: Proof,
+    before: Observation,
     prior: Option<Proof>,
 }
 
@@ -249,7 +409,7 @@ impl Run {
             let roots = Storage::capture(&target).ok()?;
             let folders = watch_folders(&target).ok()?;
             let before = capture(&target, &roots, &folders, None).ok()?;
-            if prior.as_ref().is_some_and(|p| !p.same_files(&before)) {
+            if prior.as_ref().is_some_and(|p| !p.same_files(&before.proof)) {
                 return None;
             }
             Some(Self { target, roots, folders, before, prior })
@@ -257,12 +417,12 @@ impl Run {
     }
 
     pub(crate) async fn finish(self, owner: u64, app: AppId, dir: &Path) -> Result<(), &'static str> {
-        if !self.before.belongs(owner, app) || self.target.install_dir != dir {
+        if !self.before.proof.belongs(owner, app) || self.target.install_dir != dir {
             return Err(PAUSED);
         }
         let (prior, after) = tokio::task::spawn_blocking(move || {
-            let mut after = capture(&self.target, &self.roots, &self.folders, Some(&self.before))?;
-            after.authorize(&self.before, self.prior.as_ref())?;
+            let mut after = capture(&self.target, &self.roots, &self.folders, Some(&self.before))?.proof;
+            after.authorize(&self.before.proof, self.prior.as_ref())?;
             Ok::<_, &'static str>((self.prior, after))
         }).await.map_err(|_| PAUSED)??;
         // Queue publication is in the session loop, never in a detached task.
@@ -396,6 +556,18 @@ mod cloud_ownership {
         assert!(!matches(&queued.scope, &"a".repeat(40), 8));
         assert!(matches(&queued.scope, &"a".repeat(40), 7));
         assert!(!matches("", &"a".repeat(40), 7));
+    }
+
+    #[test]
+    fn existing_slot_cannot_use_the_parent_as_a_substitute_for_its_mount() {
+        let root = Path::new("library");
+        let file = Path::new("library/slot");
+        let check = |old, id| check_slot_mount(old, id, [root].into_iter(), file, |_| Ok(7));
+        assert_eq!(check(Some(9), 9), Ok(()));
+        assert_eq!(check(Some(9), 7), Err(PAUSED));
+        assert_eq!(check(Some(7), 9), Err(PAUSED));
+        assert_eq!(check(None, 7), Ok(()));
+        assert_eq!(check(None, 9), Err(PAUSED));
     }
 
     #[test]

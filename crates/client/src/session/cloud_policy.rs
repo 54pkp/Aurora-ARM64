@@ -12,6 +12,9 @@ struct Gate {
     modern: bool,
     revision: u64,
     login_floor: u64,
+    root: Option<std::path::PathBuf>,
+    root_floor: u64,
+    root_lifetime: Arc<()>,
     grants: HashMap<AppId, Arc<()>>,
 }
 
@@ -29,6 +32,9 @@ impl Inbox {
         g.revision += 1;
         g.login_floor = g.revision;
         g.modern = false;
+        g.root = None;
+        g.root_floor = 0;
+        g.root_lifetime = Arc::default();
         g.grants.clear();
         Policy { inbox: self.clone(), ..Default::default() }
     }
@@ -37,13 +43,27 @@ impl Inbox {
         self.lock().revision
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn issue(&self, owner: Option<model::SteamId>, enabled: bool, disabled: &[AppId]) -> u64 {
+        self.issue_at(owner, enabled, disabled, None)
+    }
+
+    pub(super) fn issue_at(
+        &self, owner: Option<model::SteamId>, enabled: bool, disabled: &[AppId], root: Option<&std::path::Path>,
+    ) -> u64 {
         let mut g = self.lock();
         if g.account.is_none() || owner.map_or(g.modern, |a| g.account != Some(a)) {
             return 0;
         }
         g.modern |= owner.is_some();
         g.revision += 1;
+        // An empty fallback root can become a real library after a drive
+        // recovers. Revoke old transfers at enqueue, even for A -> B -> A.
+        if g.root.as_deref() != root {
+            g.root = root.map(std::path::Path::to_owned);
+            g.root_floor = g.revision;
+            g.root_lifetime = Arc::default();
+        }
         g.grants.retain(|id, grant| enabled && !disabled.contains(id) && Arc::weak_count(grant) > 0);
         g.revision
     }
@@ -60,11 +80,17 @@ pub(super) struct Policy {
     exits: HashMap<AppId, Permit>,
 }
 
-pub(super) struct Permit(Weak<()>, Option<Weak<()>>);
+pub(super) struct Permit {
+    grant: Weak<()>,
+    connection: Option<Weak<()>>,
+    root: Option<Weak<()>>,
+}
 
 impl Permit {
     pub(super) fn valid(&self) -> bool {
-        self.0.strong_count() > 0 && self.1.as_ref().is_none_or(|w| w.strong_count() > 0)
+        self.grant.strong_count() > 0
+            && self.connection.as_ref().is_none_or(|w| w.strong_count() > 0)
+            && self.root.as_ref().is_none_or(|w| w.strong_count() > 0)
     }
 }
 
@@ -87,9 +113,26 @@ impl Policy {
         issued != 0 && (g.login_floor..=g.revision).contains(&issued)
     }
 
-    /// An explicit one-off action is scoped to this connection only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn manual(&self) -> Permit {
-        Permit(Arc::downgrade(&self.connection), None)
+        self.manual_at(self.inbox.revision()).unwrap_or_else(|| Permit {
+            grant: Weak::new(), connection: None, root: None,
+        })
+    }
+
+    // Explicit work ignores auto preferences, never a change of target.
+    pub(super) fn manual_at(&self, issued: u64) -> Option<Permit> {
+        let g = self.inbox.lock();
+        if issued < g.root_floor || self.accepted < g.root_floor
+            || !(g.login_floor..=g.revision).contains(&issued) || issued == 0
+        {
+            return None;
+        }
+        Some(Permit {
+            grant: Arc::downgrade(&self.connection),
+            connection: None,
+            root: Some(Arc::downgrade(&g.root_lifetime)),
+        })
     }
 
     pub(super) fn apply(&mut self, revision: u64, enabled: bool, disabled: Vec<AppId>) -> bool {
@@ -129,30 +172,51 @@ impl Policy {
         self.enabled(app) && !self.skipped.contains(&app)
     }
 
-    fn grant(&self, app: AppId, transfer: bool) -> Option<Permit> {
+    fn grant(&self, app: AppId) -> Option<Permit> {
         let mut g = self.inbox.lock();
         if !self.enabled || self.disabled.contains(&app) || self.accepted != g.revision {
             return None;
         }
         let w = Arc::downgrade(g.grants.entry(app).or_default());
-        Some(Permit(w, transfer.then(|| Arc::downgrade(&self.connection))))
+        Some(Permit {
+            grant: w,
+            connection: Some(Arc::downgrade(&self.connection)),
+            root: Some(Arc::downgrade(&g.root_lifetime)),
+        })
     }
 
     pub(super) fn permit(&self, app: AppId) -> Option<Permit> {
         if self.skipped.contains(&app) { return None; }
-        self.grant(app, true)
+        self.grant(app)
     }
 
     pub(super) fn preflight(&self, app: AppId) -> Option<Permit> {
-        self.grant(app, true)
+        self.grant(app)
     }
 
     pub(super) fn started(&mut self, app: AppId, automatic: bool) {
-        self.inbox.lock().grants.remove(&app);
+        let checked = automatic.then(|| self.preflight(app)).flatten();
+        self.started_with(app, checked);
+    }
+
+    // The initial save scan can outlast a redundant preference refresh.
+    // Consume only this game's still-live preflight under the enqueue lock.
+    // Rotate its grant to invalidate transfers waiting from before launch.
+    pub(super) fn started_with(&mut self, app: AppId, checked: Option<Permit>) {
+        let mut g = self.inbox.lock();
+        let eligible = checked.is_some_and(|p| p.valid() && g.grants.get(&app)
+            .is_some_and(|current| Weak::ptr_eq(&p.grant, &Arc::downgrade(current))));
+        g.grants.remove(&app);
         self.exits.remove(&app);
-        if let Some(permit) = automatic.then(|| self.grant(app, false)).flatten() {
+        if eligible {
             self.skipped.remove(&app);
-            self.exits.insert(app, permit);
+            // The exit may stage the original Run offline. Sending it
+            // still needs a fresh grant for the active connection.
+            self.exits.insert(app, Permit {
+                grant: Arc::downgrade(g.grants.entry(app).or_default()),
+                connection: None,
+                root: None,
+            });
         } else {
             self.skipped.insert(app);
         }
@@ -235,6 +299,59 @@ mod queued_regressions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn only_an_accepted_root_change_revokes_manual_and_automatic_work() {
+        use std::path::Path;
+        let q = Inbox::default();
+        let mut p = q.login(17);
+        let card = Some(Path::new("card"));
+        let first = q.issue_at(Some(17), true, &[], card);
+        assert!(p.apply(first, true, vec![]));
+        let manual = p.manual_at(first).unwrap();
+        let auto = p.permit(7).unwrap();
+        assert_eq!(q.issue_at(Some(23), true, &[], None), 0);
+        assert_eq!(q.issue_at(None, true, &[], None), 0);
+        let same = q.issue_at(Some(17), true, &[8], card);
+        assert!(p.apply(same, true, vec![8]) && manual.valid() && auto.valid());
+        let off = q.issue_at(Some(17), false, &[], card);
+        assert!(p.apply(off, false, vec![]) && manual.valid() && !auto.valid());
+        let changed = q.issue_at(Some(17), true, &[], None);
+        assert!(!manual.valid() && p.manual_at(changed).is_none());
+        assert!(p.apply(changed, true, vec![]));
+        let active = p.preflight(7).unwrap();
+        let back = q.issue_at(Some(17), true, &[], card);
+        assert!(!active.valid() && p.manual_at(first).is_none());
+        assert!(p.apply(back, true, vec![]) && p.manual_at(back).unwrap().valid());
+        assert!(!manual.valid() && !active.valid() && p.manual_at(first).is_none());
+    }
+
+
+    #[test]
+    fn offline_scan_only_retains_the_original_live_game_grant() {
+        for change in 0..6 {
+            let q = Inbox::default();
+            let mut p = q.login(17);
+            let first = q.issue(Some(17), true, &[]);
+            assert!(p.apply(first, true, vec![]));
+            let waiting = p.permit(7).unwrap();
+            let checked = p.preflight(if change == 5 { 8 } else { 7 });
+            match change {
+                1 => { q.issue(Some(17), true, &[8]); }
+                2 => { q.issue(Some(17), true, &[7]); }
+                3 => { q.issue(Some(17), false, &[]); }
+                4 => { q.issue_at(Some(17), true, &[], Some(std::path::Path::new("card"))); }
+                _ => {}
+            }
+            let pending = q.issue(Some(17), true, &[]);
+            p.started_with(7, checked);
+            assert!(!waiting.valid() && p.permit(7).is_none());
+            assert!(p.apply(pending, true, vec![]));
+            assert_eq!(p.finished(7), change < 2);
+            assert_eq!(p.can_retry(7), change < 2);
+        }
+    }
 
     #[test]
     fn explicit_sync_ignores_auto_settings_but_never_reconnects_or_relogs() {

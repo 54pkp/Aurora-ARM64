@@ -1375,6 +1375,72 @@ impl StagedInstall {
     }
 }
 
+// The final volume probe can outlive a rename of a temporary entry. Keep
+// the actual objects alive through that probe, before either cleanup or
+// publication. This is specific to moves; restore uses its own staging.
+#[derive(Default)]
+struct MovePins {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    entries: Vec<(PathBuf, fs::File)>,
+}
+
+impl MovePins {
+    fn directory(&mut self, created: &mut Created, path: &Path) -> Result<PathBuf, String> {
+        created.create(path, fs::create_dir(path)).map_err(|e| format!("could not create staging dir {}: {e}", path.display()))?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::fd::AsRawFd;
+            let pin = open_move_directory(path)?;
+            // The final dot lets the ordinary no-symlink directory check
+            // inspect the directory itself rather than the procfs link.
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}/.", pin.as_raw_fd()));
+            self.entries.push((path.to_owned(), pin));
+            Ok(anchor)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Ok(path.to_owned())
+    }
+
+    fn manifest(&mut self, created: &mut Created, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let file = created.create(path, fs::OpenOptions::new().create_new(true).write(true).open(path))
+                .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+            // Retain the exclusive handle even if a full disk interrupts write or sync.
+            self.entries.push((path.to_owned(), file));
+            let (_, pin) = self.entries.last_mut().ok_or(MOVE_CHANGED)?;
+            pin.write_all(bytes).and_then(|_| pin.sync_all()).map_err(|e| e.to_string())?;
+            let (len, digest) = sha256_file(path)?;
+            if len != bytes.len() as u64 || digest != hex_encode(&Sha256::digest(bytes)) {
+                return Err(MOVE_CHANGED.into());
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        write_tracked(path, bytes, created).map(|_| ())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn matches(pin: &fs::File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(original), Ok(now)) = (pin.metadata(), fs::symlink_metadata(path)) else { return false };
+        !crate::is_symlink_or_reparse(&now)
+            && original.dev() == now.dev() && original.ino() == now.ino()
+            && original.file_type() == now.file_type()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn snapshot(&self, created: &Created) -> Result<[u8; 32], String> {
+        if created.0.len() != self.entries.len() { return Err(MOVE_CHANGED.into()); }
+        let mut hash = Sha256::new();
+        for (path, pin) in &self.entries {
+            if !created.owns(path) || !Self::matches(pin, path) { return Err(MOVE_CHANGED.into()); }
+            record_move(&mut hash, &pin.metadata().map_err(|_| MOVE_CHANGED)?, false);
+        }
+        Ok(hash.finalize().into())
+    }
+}
+
 // Reserve one private directory so a repeated process/tag cannot authorize
 // cleanup of another operation's temporary files.
 fn publish_move_acf(published: &mut Created, tmp: &Path, bytes: &[u8], dst: &Path) -> Result<(), String> {
@@ -1649,6 +1715,51 @@ pub fn move_game_locked(
     move_between(game, dst_library, progress, true, Some((&anchor(from), &anchor(to))), check)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn open_move_directory(path: &Path) -> Result<fs::File, String> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let pin = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| e.to_string())?);
+    if !MovePins::matches(&pin, path) { return Err(MOVE_CHANGED.into()); }
+    Ok(pin)
+}
+
+// Keep the validated source across mount checks and the switch to the
+// caller's steamapps descriptor. A path alone may now name another copy.
+struct MoveDirectory {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pin: fs::File,
+}
+
+impl MoveDirectory {
+    fn capture(path: &Path) -> Result<Self, String> {
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = path;
+        Ok(Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            pin: open_move_directory(path)?,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        return MovePins::matches(&self.pin, path);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = path; true }
+    }
+
+    fn read_root(&self, fallback: &Path) -> PathBuf {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = fallback;
+            PathBuf::from(format!("/proc/self/fd/{}", self.pin.as_raw_fd()))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        fallback.to_owned()
+    }
+}
+
 fn move_between(
     game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool,
     anchors: Option<(&Path, &Path)>, check: impl Fn(MoveStep) -> Result<(), String>,
@@ -1663,6 +1774,8 @@ fn move_between(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     check_move_mounts(game, dst_library)?;
     let mut src = validate_game_source(game)?;
+    let original = MoveDirectory::capture(&game.install_dir)?;
+    let original_ws = src.ws_content.as_ref().map(|(dir, _)| MoveDirectory::capture(dir)).transpose()?;
     ensure_safe_input_path(dst_library, "destination library")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
     if canon_dst_lib == src.canon_lib {
@@ -1699,6 +1812,14 @@ fn move_between(
             src.ws_acf.is_some(), src.ws_content.is_some())?;
         (game, targets)
     };
+    let check_source = || -> Result<(), String> {
+        if !original.matches(&game.install_dir) { return Err(MOVE_CHANGED.into()); }
+        if let Some((dir, _)) = &src.ws_content && !original_ws.as_ref().is_some_and(|ws| ws.matches(dir)) {
+            return Err(MOVE_CHANGED.into());
+        }
+        Ok(())
+    };
+    check_source()?;
     let has_ws = src.ws_acf.is_some() || src.ws_content.is_some();
 
     let ws_bytes = src.ws_content.as_ref().map_or(0, |(_, t)| t.total_bytes);
@@ -1721,6 +1842,7 @@ fn move_between(
     // Fast path on the same filesystem: atomic rename after full source validation.
     if allow_rename && same_filesystem(&src.canon_common, &targets.canon_dst_common) && ws_same_fs {
         check(MoveStep::Prepare)?;
+        check_source()?;
         if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
         match rename_new(&game.install_dir, &targets.dst_dir) {
             Ok(()) => {
@@ -1792,6 +1914,7 @@ fn move_between(
     }
 
     check(MoveStep::Copy(total_bytes))?;
+    check_source()?;
     // Cross-filesystem path: check free space, copy & SHA-256 verify in staging, swap, then remove source.
     if let Some(avail) = available_space(&targets.canon_dst_common)
         && avail < total_bytes
@@ -1800,28 +1923,36 @@ fn move_between(
     }
 
     let mut staged = StagedInstall::new(&targets, "move", game.app_id, src.ws_content.is_some(), src.ws_acf.is_some());
+    let mut pins = MovePins::default();
     let stage_res = (|| -> Result<(), String> {
-        staged.created.create(&staged.stage_game, fs::create_dir(&staged.stage_game)).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
-        copy_walked_tree(&game.install_dir, &staged.stage_game, &src.game_tree, progress)?;
+        let root = pins.directory(&mut staged.created, &staged.stage_game)?;
+        copy_walked_tree(&original.read_root(&game.install_dir), &root, &src.game_tree, progress)?;
 
         if let (Some((src_ws_dir, ws_tree)), Some(sws)) = (&src.ws_content, &staged.stage_ws) {
-            staged.created.create(sws, fs::create_dir(sws)).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
-            copy_walked_tree(src_ws_dir, sws, ws_tree, progress)?;
+            let root = pins.directory(&mut staged.created, sws)?;
+            let source = original_ws.as_ref().ok_or(MOVE_CHANGED)?.read_root(src_ws_dir);
+            copy_walked_tree(&source, &root, ws_tree, progress)?;
         }
         if let (Some((_, ws_bytes)), Some(sws_acf)) = (&src.ws_acf, &staged.stage_ws_acf) {
-            write_tracked(sws_acf, ws_bytes, &mut staged.created)?;
+            pins.manifest(&mut staged.created, sws_acf, ws_bytes)?;
             progress.done_bytes.fetch_add(ws_bytes.len() as u64, Ordering::Relaxed);
         }
-        write_tracked(&staged.stage_manifest, &src.manifest_bytes, &mut staged.created)?;
+        pins.manifest(&mut staged.created, &staged.stage_manifest, &src.manifest_bytes)?;
         progress.done_bytes.fetch_add(src.manifest_bytes.len() as u64, Ordering::Relaxed);
-
-        if progress.cancel.load(Ordering::Relaxed) {
-            return Err("Operation cancelled.".into());
-        }
         Ok(())
     })();
 
+    // A failure to identify our entries is not permission to delete them.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let before = pins.snapshot(&staged.created)?;
     check(MoveStep::Prepare)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if before != pins.snapshot(&staged.created)? {
+        return Err(MOVE_CHANGED.into());
+    }
+    // If the source vanished, even a cancelled transfer may now hold
+    // the only remaining copy. Do not publish it or discard it.
+    check_source()?;
     if let Err(e) = stage_res {
         staged.cleanup();
         return Err(e);
@@ -1839,6 +1970,7 @@ fn move_between(
     }
 
     check(MoveStep::Copied)?;
+    check_source()?;
     check_move_manifests(&src, &targets)?;
     if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
     let mut stamps = Vec::new();
@@ -1852,6 +1984,7 @@ fn move_between(
             check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
         }
         check(MoveStep::Copied)?;
+        check_source()?;
         if revision != move_revision(&src, game, &targets, |_| {})? { return Err(MOVE_CHANGED.into()); }
         check_move_manifests(&src, &targets)?;
     }
@@ -1862,12 +1995,18 @@ fn move_between(
     } else {
         (&[][..], &[][..])
     };
+    // After Workshop cleanup its source root should no longer exist.
+    // Continue checking the main folder while processing subsequent batches.
     let still_copied = || {
         check(MoveStep::Copied)?;
+        if !original.matches(&game.install_dir) { return Err(MOVE_CHANGED.into()); }
         check_move_manifests(&src, &targets)
     };
     if let Some((path, tree)) = &src.ws_content {
-        remove_moved_files(path, tree, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, workshop_stamps, &still_copied)?;
+        remove_moved_files(path, tree, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, workshop_stamps, || {
+            still_copied()?;
+            check_source()
+        })?;
     }
     remove_moved_files(&game.install_dir, &src.game_tree, &targets.dst_dir, game_stamps, &still_copied)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2983,6 +3122,87 @@ mod tests {
                 _ => assert!(!path.exists()),
             }
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn move_source_must_survive_the_first_mount_probe() {
+        for fast in [false, true] {
+            for workshop in [false, true] {
+                let root = temp_root("move-rebound");
+                let from = root.join("source");
+                let to = root.join("copy");
+                fs::create_dir(&to).unwrap();
+                let game = make_test_game(&from, 620, "Synthetic", "Synthetic", true);
+                let source = if workshop {
+                    from.join("steamapps/workshop/content/620")
+                } else {
+                    game.install_dir.clone()
+                };
+                let first = std::cell::Cell::new(true);
+                let result = move_game_checked(&game, &to, &Progress::default(), fast, |step| {
+                    if matches!(step, MoveStep::Prepare) && first.replace(false) {
+                        fs::rename(&source, root.join("saved")).unwrap();
+                        fs::create_dir(&source).unwrap();
+                        fs::write(source.join("foreign"), b"other").unwrap();
+                    }
+                    Ok(())
+                });
+                assert_eq!(result.unwrap_err(), MOVE_CHANGED);
+                assert_eq!(fs::read(source.join("foreign")).unwrap(), b"other");
+                assert!(from.join("steamapps/appmanifest_620.acf").is_file());
+                assert!(!to.join("steamapps/common/Synthetic").exists());
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn move_staging_replacement_survives_cancel_and_commit() {
+        for cancel in [true, false] {
+            for directory in [true, false] {
+                let root = temp_root("move-stage-replaced");
+                let from = root.join("source");
+                let to = root.join("copy");
+                fs::create_dir(&to).unwrap();
+                let game = make_test_game(&from, 620, "Synthetic", "Synthetic", true);
+                let progress = Progress::default();
+                let prepared = std::cell::Cell::new(false);
+                let apps = to.join("steamapps");
+                let (parent, prefix) = if directory {
+                    (apps.join("common"), ".aurora-move-620-")
+                } else {
+                    (apps.clone(), ".aurora-move-acf-620-")
+                };
+                let stage = || fs::read_dir(&parent).unwrap().flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with(prefix)).unwrap().path();
+                let result = move_game_checked(&game, &to, &progress, false, |step| {
+                    if matches!(step, MoveStep::Prepare) && prepared.replace(true) {
+                        let path = stage();
+                        fs::rename(&path, root.join("original")).unwrap();
+                        if directory {
+                            fs::create_dir(&path).unwrap();
+                            fs::write(path.join("late"), b"not staged").unwrap();
+                        } else {
+                            fs::copy(root.join("original"), &path).unwrap();
+                        }
+                        progress.cancel.store(cancel, Ordering::Relaxed);
+                    }
+                    Ok(())
+                });
+                assert_eq!(result.unwrap_err(), MOVE_CHANGED);
+                if directory {
+                    assert_eq!(fs::read(stage().join("late")).unwrap(), b"not staged");
+                } else {
+                    assert_eq!(fs::read(stage()).unwrap(), fs::read(root.join("original")).unwrap());
+                }
+                assert!(!apps.join("appmanifest_620.acf").exists());
+                assert_eq!(fs::read(game.install_dir.join("readme.txt")).unwrap(), b"hello aurora");
+                assert!(from.join("steamapps/workshop/content/620/9001/mod.pak").is_file());
+                fs::remove_dir_all(root).unwrap();
+            }
         }
     }
 

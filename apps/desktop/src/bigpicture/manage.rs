@@ -21,6 +21,8 @@ use ui::{icons, widgets as w};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod move_ui;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) mod install;
 
 pub(super) struct LaunchEdit {
     pub(super) app: AppId,
@@ -291,10 +293,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         return y - top;
     }
 
-    // ---- General & Quick toggles ----
-    heading(ui, f, &mut y, t!("General"));
     let fav_id = Id::unique(("bp-manage-fav", id));
     bp.preferred = Some(fav_id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if installed.is_none() && !op_busy && !launch_pending
+        && install::entry(bp, ui, f, id, &mut y, width)
+    {
+        return y - top;
+    }
+
+    // ---- General & Quick toggles ----
+    heading(ui, f, &mut y, t!("General"));
     if compact_row(
         bp,
         ui,
@@ -1003,7 +1012,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     } else {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { bp.manage.review = None; bp.manage.next_focus = None; }
-        // Not installed: keep a valid focusable back/install hint if needed.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = bp.focus.item(ui, Id::unique(("bp-manage-spacer", id)), Rect::NOTHING, Rect::NOTHING, Place::Page);
     }
 
