@@ -3300,3 +3300,6 @@
 "Hidden games" = "Jeux masqués"
 "Unnamed collection" = "Collection sans nom"
 "Collection · {name}" = "Collection · {name}"
+"Cloud upload paused. The account or save version could not be confirmed. Review the files in Steam Cloud settings." = "Envoi suspendu. Impossible de confirmer le compte ou la version de la sauvegarde. Vérifiez les fichiers dans les paramètres de Steam Cloud."
+"Could not verify the pending cloud save record. Automatic upload was stopped." = "Impossible de vérifier la sauvegarde en attente. L’envoi automatique a été interrompu."
+"There is no cloud copy of this file. No files were deleted. Review the local save before uploading." = "Aucune copie de ce fichier dans le cloud. Aucun fichier supprimé. Vérifiez la sauvegarde locale avant l’envoi."

@@ -376,7 +376,68 @@ fn cloud_path(steam_id: SteamId) -> PathBuf {
 }
 
 pub fn cloud_pending(steam_id: SteamId) -> Vec<(AppId, PathBuf)> {
-    read(&cloud_path(steam_id)).unwrap_or_default()
+    cloud_pending_checked(steam_id).unwrap_or_default()
+}
+
+pub(crate) fn cloud_pending_checked(steam_id: SteamId) -> Result<Vec<(AppId, PathBuf)>, &'static str> {
+    let list = pending_checked(steam_id).map_err(|_| QUEUE_ERROR)?;
+    Ok(list.into_iter().map(|p| (p.0, p.1)).collect())
+}
+
+// Keep reading old [app, path] records. A new record is an atomic
+// [app, path, proof] tuple. There is no separate receipt to get out of
+// step with its queue item, even if the client stops mid-write.
+use crate::cloud::ownership::{PAUSED, Proof, QUEUE_ERROR};
+
+#[derive(Serialize, Deserialize)]
+struct PendingSave(AppId, PathBuf, #[serde(default, skip_serializing_if = "Option::is_none")] Option<Proof>);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Claim {
+    Absent,
+    Legacy,
+    Verified(Proof),
+}
+
+fn claim_in(list: &[PendingSave], owner: SteamId, app: AppId, dir: &Path) -> Result<Claim, &'static str> {
+    let mut matching = list.iter().filter(|p| p.0 == app);
+    let Some(row) = matching.next() else { return Ok(Claim::Absent) };
+    if row.1 != dir || matching.next().is_some() || owner == 0 || app == 0 {
+        return Err(QUEUE_ERROR);
+    }
+    match &row.2 {
+        Some(proof) if proof.belongs(owner, app) => Ok(Claim::Verified(proof.clone())),
+        Some(_) => Err(QUEUE_ERROR),
+        None => Ok(Claim::Legacy),
+    }
+}
+
+pub(crate) fn pending_claim(owner: SteamId, app: AppId, dir: &Path) -> Result<Claim, &'static str> {
+    let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
+    let list = pending_checked(owner).map_err(|_| QUEUE_ERROR)?;
+    claim_in(&list, owner, app, dir)
+}
+
+pub(crate) fn pending_proof(owner: SteamId, app: AppId, dir: &Path) -> Result<Option<Proof>, &'static str> {
+    match pending_claim(owner, app, dir)? {
+        Claim::Absent => Ok(None),
+        Claim::Verified(proof) if retry_cloud_pending(owner, app) => Ok(Some(proof)),
+        _ => Err(PAUSED),
+    }
+}
+
+pub(crate) fn stage_pending(
+    owner: SteamId, app: AppId, dir: &Path, previous: Option<&Proof>, proof: Proof,
+) -> Result<(), &'static str> {
+    let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = pending_checked(owner).map_err(|_| QUEUE_ERROR)?;
+    let expected = previous.cloned().map_or(Claim::Absent, Claim::Verified);
+    if !proof.belongs(owner, app) || claim_in(&list, owner, app, dir)? != expected || !retry_cloud_pending(owner, app) {
+        return Err(PAUSED);
+    }
+    list.retain(|p| p.0 != app);
+    list.push(PendingSave(app, dir.to_path_buf(), Some(proof)));
+    pending_write(owner, &list).map_err(|_| QUEUE_ERROR)
 }
 
 // A queue entry points at a live directory. After a local-only run that
@@ -385,15 +446,28 @@ pub fn cloud_pending(steam_id: SteamId) -> Vec<(AppId, PathBuf)> {
 // marker suppresses unattended retries until a successful, authorized sync.
 static CLOUD_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn pending_checked(steam_id: SteamId) -> std::io::Result<Vec<(AppId, PathBuf)>> {
+fn pending_checked(steam_id: SteamId) -> std::io::Result<Vec<PendingSave>> {
     match std::fs::read(cloud_path(steam_id)) {
-        Ok(data) => serde_json::from_slice(&data).map_err(std::io::Error::other),
+        Ok(data) => decode_pending(steam_id, &data),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
 
-fn pending_write(steam_id: SteamId, list: &[(AppId, PathBuf)]) -> std::io::Result<()> {
+fn decode_pending(owner: SteamId, data: &[u8]) -> std::io::Result<Vec<PendingSave>> {
+    let list: Vec<PendingSave> = serde_json::from_slice(data).map_err(std::io::Error::other)?;
+    // The directory is keyed by the low 32 bits. Reject a foreign or
+    // malformed queue before touching even a different game in that file.
+    let mut seen = std::collections::HashSet::new();
+    if owner == 0 || list.iter().any(|p| p.0 == 0 || !seen.insert(p.0)
+        || p.2.as_ref().is_some_and(|v| !v.belongs(owner, p.0)))
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(list)
+}
+
+fn pending_write(steam_id: SteamId, list: &[PendingSave]) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(list).map_err(std::io::Error::other)?;
     crate::store::write_private(&cloud_path(steam_id), &bytes)
 }
@@ -415,52 +489,87 @@ pub(crate) fn retry_cloud_pending(steam_id: SteamId, app_id: AppId) -> bool {
 
 pub(crate) fn hold_cloud_pending(steam_id: SteamId, app_id: AppId) -> std::io::Result<()> {
     let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
-    if pending_checked(steam_id)?.iter().any(|(a, _)| *a == app_id) {
+    if pending_checked(steam_id)?.iter().any(|p| p.0 == app_id && p.2.as_ref().is_none_or(|v| v.belongs(steam_id, app_id))) {
         crate::store::write_private(&hold_path(steam_id, app_id), b"held")?;
     }
     Ok(())
 }
 
 pub fn add_cloud_pending(steam_id: SteamId, app_id: AppId, install_dir: &Path) {
+    if remember_unconfirmed(steam_id, app_id, install_dir).is_err() {
+        tracing::warn!("Could not retain the pending cloud save.");
+    }
+}
+
+pub(crate) fn remember_unconfirmed(steam_id: SteamId, app_id: AppId, install_dir: &Path) -> Result<(), &'static str> {
     let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(mut list) = pending_checked(steam_id) else {
-        tracing::warn!("Could not read the cloud queue. Keeping it unchanged.");
-        return;
-    };
-    // Never replace an earlier, paused directory with a different library.
-    if !retry_cloud_pending(steam_id, app_id) && list.iter().any(|(a, _)| *a == app_id) {
-        return;
+    let mut list = pending_checked(steam_id).map_err(|_| QUEUE_ERROR)?;
+    if claim_in(&list, steam_id, app_id, install_dir)? == Claim::Absent {
+        list.push(PendingSave(app_id, install_dir.to_path_buf(), None));
+        pending_write(steam_id, &list).map_err(|_| QUEUE_ERROR)?;
     }
-    list.retain(|(a, _)| *a != app_id);
-    list.push((app_id, install_dir.to_path_buf()));
-    if let Err(e) = pending_write(steam_id, &list) {
-        tracing::warn!("Could not update the cloud queue: {e}");
-    }
+    crate::store::write_private(&hold_path(steam_id, app_id), b"held").map_err(|_| QUEUE_ERROR)
 }
 
 pub fn remove_cloud_pending(steam_id: SteamId, app_id: AppId) {
-    finish_pending(steam_id, app_id, None);
+    let _ = finish_pending(steam_id, app_id, None);
 }
 
-pub(crate) fn complete_cloud_pending(steam_id: SteamId, app_id: AppId, dir: &Path) {
-    finish_pending(steam_id, app_id, Some(dir));
+pub(crate) fn complete_cloud_pending(steam_id: SteamId, app_id: AppId, dir: &Path, claim: &Claim) -> Result<(), &'static str> {
+    finish_pending(steam_id, app_id, Some((dir, claim)))
 }
 
-fn finish_pending(steam_id: SteamId, app_id: AppId, dir: Option<&Path>) {
+fn finish_pending(steam_id: SteamId, app_id: AppId, expected: Option<(&Path, &Claim)>) -> Result<(), &'static str> {
     let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(mut list) = pending_checked(steam_id) else { return };
-    if list.iter().any(|(a, d)| *a == app_id && dir.is_some_and(|p| d != p)) {
-        return;
+    let mut list = pending_checked(steam_id).map_err(|_| QUEUE_ERROR)?;
+    if let Some((dir, claim)) = expected {
+        if &claim_in(&list, steam_id, app_id, dir)? != claim {
+            return Err(PAUSED);
+        }
+    } else if list.iter().any(|p| p.0 == app_id && p.2.as_ref().is_some_and(|v| !v.belongs(steam_id, app_id))) {
+        return Err(QUEUE_ERROR);
     }
     let before = list.len();
-    list.retain(|(a, _)| *a != app_id);
-    if list.len() != before && pending_write(steam_id, &list).is_err() {
-        return;
+    list.retain(|p| p.0 != app_id);
+    if list.len() != before {
+        pending_write(steam_id, &list).map_err(|_| QUEUE_ERROR)?;
     }
     if !retry_cloud_pending(steam_id, app_id) {
         if let Err(e) = crate::store::write_private(&hold_path(steam_id, app_id), b"clear") {
             tracing::warn!("Cloud retry remains paused: {e}");
+            return Err(QUEUE_ERROR);
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cloud_ownership {
+    use super::*;
+
+    #[test]
+    fn legacy_records_are_visible_but_never_a_replay_grant() {
+        let old = br#"[[7,"fixture-a"],[8,"fixture-b"]]"#;
+        let list: Vec<PendingSave> = serde_json::from_slice(old).unwrap();
+        assert!(matches!(claim_in(&list, 11, 7, Path::new("fixture-a")), Ok(Claim::Legacy)));
+        assert!(claim_in(&list, 11, 7, Path::new("fixture-b")).is_err());
+        assert_eq!(serde_json::to_vec(&list).unwrap(), old);
+        let duplicate = br#"[[7,"fixture-a"],[7,"fixture-a"]]"#;
+        let bad: Vec<PendingSave> = serde_json::from_slice(duplicate).unwrap();
+        assert!(claim_in(&bad, 11, 7, Path::new("fixture-a")).is_err());
+        assert!(decode_pending(11, duplicate).is_err());
+        assert!(decode_pending(0, old).is_err());
+    }
+
+    #[test]
+    fn an_aliased_owner_cannot_append_an_unrelated_game_to_someone_elses_queue() {
+        let owner = (1u64 << 32) + 71;
+        let foreign = (2u64 << 32) + 71;
+        let data = serde_json::to_vec(&serde_json::json!([[7, "fixture", {
+            "version": 1, "owner": owner, "app": 7, "scope": "a".repeat(40), "files": {}
+        }]])).unwrap();
+        assert!(decode_pending(owner, &data).is_ok());
+        assert!(decode_pending(foreign, &data).is_err());
     }
 }
 

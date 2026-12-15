@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod review;
+pub(crate) mod ownership;
 pub(crate) use review::Review;
 
 /// What to do.
@@ -582,6 +583,32 @@ fn now() -> u64 {
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Snapshot {
     files: BTreeMap<String, String>,
+    // Older snapshots remain useful to detect conflicts. Only entries
+    // actually observed or transferred under this full login can be used
+    // as the base of an unattended upload.
+    #[serde(default)]
+    owner: u64,
+    #[serde(default)]
+    app: AppId,
+    #[serde(default)]
+    confirmed: std::collections::BTreeSet<String>,
+}
+
+impl Snapshot {
+    fn verified(&self, t: &Target, name: &str) -> Option<String> {
+        (self.owner == t.steam_id && self.app == t.app_id && self.confirmed.contains(name))
+            .then(|| self.files.get(name).cloned()).flatten()
+    }
+
+    fn record(&mut self, t: &Target, name: String, sha: String) {
+        if self.owner != t.steam_id || self.app != t.app_id {
+            self.confirmed.clear();
+            self.owner = t.steam_id;
+            self.app = t.app_id;
+        }
+        self.confirmed.insert(name.clone());
+        self.files.insert(name, sha);
+    }
 }
 
 fn snapshot_path(t: &Target) -> PathBuf {
@@ -590,6 +617,9 @@ fn snapshot_path(t: &Target) -> PathBuf {
 
 fn load_snapshot(t: &Target) -> Snapshot {
     let snap: Snapshot = std::fs::read_to_string(snapshot_path(t)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if snap.owner != 0 && (snap.owner != t.steam_id || snap.app != t.app_id) {
+        return Snapshot::default();
+    }
     // Older records may hold `dir//file` names (see `rule_dir`); the clean
     // name wins when both are there.
     let mut files = BTreeMap::new();
@@ -599,7 +629,7 @@ fn load_snapshot(t: &Target) -> Snapshot {
     for (k, v) in snap.files.into_iter().filter(|(k, _)| clean_name(k) == *k) {
         files.insert(k, v);
     }
-    Snapshot { files }
+    Snapshot { files, ..snap }
 }
 
 /// A cloud file name with doubled slashes collapsed (`dir//file` -> `dir/file`),
@@ -736,9 +766,12 @@ pub(crate) async fn sync_if(
     valid: &(dyn Fn() -> bool + Sync),
 ) -> CloudReport {
     let mut review = Review::new(t, None, None);
-    sync_reviewed(conn, t, mode, keep_local, keep_cloud, valid, &mut review).await
+    let claim = if valid() { crate::offline::pending_claim(t.steam_id, t.app_id, &t.install_dir) }
+        else { Ok(crate::offline::Claim::Absent) };
+    sync_reviewed(conn, t, mode, keep_local, keep_cloud, valid, &mut review, &claim, false).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_reviewed(
     conn: &Connection,
     t: &Target,
@@ -747,11 +780,25 @@ pub(crate) async fn sync_reviewed(
     keep_cloud: &[String],
     valid: &(dyn Fn() -> bool + Sync),
     review: &mut Review,
+    claim: &Result<crate::offline::Claim, &'static str>,
+    automatic: bool,
 ) -> CloudReport {
     let mut report = CloudReport { app_id: t.app_id, finished: now(), quota_bytes: t.config.as_ref().map(|c| c.quota).unwrap_or(0), ..Default::default() };
     if revoked(&mut report, valid) {
         return report;
     }
+    use crate::offline::Claim;
+    let claim = match claim {
+        Ok(claim) => claim,
+        Err(reason) => return ownership::pause(report, reason),
+    };
+    review.bind_pending(claim);
+    let manual_pending = !automatic && !matches!(claim, Claim::Absent);
+    let proof = match (automatic, claim) {
+        (true, Claim::Verified(proof)) if crate::offline::retry_cloud_pending(t.steam_id, t.app_id) => Some(proof.clone()),
+        (true, _) => return ownership::pause(report, ownership::PAUSED),
+        (false, _) => None,
+    };
     // Bind the roots before waiting for a remote listing. Check mode can
     // still display remote names when the local drive is unavailable.
     let target = t.clone();
@@ -770,15 +817,29 @@ pub(crate) async fn sync_reviewed(
             return report;
         }
     };
+    if list.is_only_delta() {
+        return ownership::pause(report, ownership::PAUSED);
+    }
+    let mut unavailable = std::collections::HashSet::new();
     let mut remote: HashMap<String, RemoteFile> = HashMap::new();
     for f in &list.files {
+        let prefix = match f.path_prefix_index {
+            Some(i) => match list.path_prefixes.get(i as usize) {
+                Some(prefix) => prefix.as_str(),
+                None => return ownership::pause(report, ownership::PAUSED),
+            },
+            None => "",
+        };
+        let name = format!("{prefix}{}", f.file_name());
+        let key = clean_name(&name);
         if f.persist_state() != ECloudStoragePersistState::KECloudStoragePersistStatePersisted {
+            unavailable.insert(key);
             continue;
         }
-        let prefix = f.path_prefix_index.and_then(|i| list.path_prefixes.get(i as usize)).cloned().unwrap_or_default();
-        let name = format!("{prefix}{}", f.file_name());
+        if remote.get(&key).is_some_and(|r| r.sha != hex(f.sha_file())) {
+            return ownership::pause(report, ownership::PAUSED);
+        }
         report.cloud_bytes += f.raw_file_size() as u64;
-        let key = clean_name(&name);
         // A file under its clean name beats one under an old `//` name.
         if remote.get(&key).is_some_and(|r| r.raw == key) {
             continue;
@@ -812,6 +873,12 @@ pub(crate) async fn sync_reviewed(
         report.errors.push((String::new(), SCAN_FAILED.into()));
         return report;
     };
+    let mut check = match ownership::Check::new(t, &storage, proof) {
+        Ok(check) => check,
+        Err(reason) => return ownership::pause(report, reason),
+    };
+    let mut local_only = Vec::new();
+    let mut observed_local = false;
     let mut absent = std::collections::HashSet::new();
     for name in remote.keys() {
         if !local.contains_key(name) {
@@ -843,11 +910,34 @@ pub(crate) async fn sync_reviewed(
         };
         let r = remote.get(name);
         let plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
+        if automatic && unavailable.contains(name) && matches!(plan, Plan::Upload | Plan::Skip) {
+            return ownership::pause(report, ownership::PAUSED);
+        }
+        if let Err(reason) = check.observe(name, path, local_sha.as_deref(), local_size, r.map(|r| r.sha.as_str()), plan) {
+            return ownership::pause(report, reason);
+        }
+        observed_local |= local_sha.is_some();
+        // An ordinary Sync click is not a choice to upload a shared file.
+        // Reuse the same bound review for both old and changed queue items.
+        let shared_manual_upload = !automatic && matches!(mode, Mode::Sync | Mode::Upload)
+            && plan == Plan::Upload && !path.starts_with(t.remote_dir());
+        let plan = if (manual_pending || shared_manual_upload) && plan != Plan::Same && let Some(local) = &local_sha {
+            if r.is_none() {
+                let row = CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: 0, local_size, cloud_size: 0 };
+                if !review.observe_local(&row, path, local, snap.files.get(name)) {
+                    return ownership::pause(report, ownership::PAUSED);
+                }
+                local_only.push((name.clone(), path.clone(), local.clone()));
+                report.conflicts.push(row);
+                continue;
+            }
+            Plan::Conflict
+        } else { plan };
         match plan {
             Plan::Same => {
                 report.up_to_date += 1;
                 if let Some(sha) = local_sha {
-                    snap.files.insert(name.clone(), sha);
+                    snap.record(t, name.clone(), sha);
                 }
             }
             Plan::Skip => {}
@@ -878,6 +968,9 @@ pub(crate) async fn sync_reviewed(
     if revoked(&mut report, valid) || !report.errors.is_empty() {
         return report;
     }
+    if !check.complete() || (manual_pending && !observed_local && matches!(mode, Mode::Sync | Mode::Upload)) {
+        return ownership::pause(report, ownership::PAUSED);
+    }
     if let Err(e) = storage.verify() {
         report.errors.push((String::new(), e));
         return report;
@@ -894,6 +987,10 @@ pub(crate) async fn sync_reviewed(
             return report;
         }
         review::Decision::Apply => {
+            if local_only.iter().any(|(name, _, _)| !keep_local.contains(name)) {
+                return ownership::pause(report, ownership::LOCAL_ONLY);
+            }
+            uploads.extend(local_only);
             for (name, path, remote, sha) in conflicts {
                 if keep_local.contains(name) {
                     // Use exactly the cloud name that was shown and rechecked.
@@ -915,7 +1012,7 @@ pub(crate) async fn sync_reviewed(
             match download(conn, t, remote, path, stamp, local_sha.as_deref(), valid, &storage).await {
                 Ok(sha) => {
                     report.downloaded += 1;
-                    snap.files.insert(name.clone(), sha);
+                    snap.record(t, name.clone(), sha);
                 }
                 Err(e) => {
                     report.errors.push((name.clone(), e));
@@ -929,7 +1026,7 @@ pub(crate) async fn sync_reviewed(
             Ok(done) => {
                 for (name, sha) in done {
                     report.uploaded += 1;
-                    snap.files.insert(clean_name(&name), sha);
+                    snap.record(t, clean_name(&name), sha);
                 }
             }
             Err(e) => report.errors.push((String::new(), e)),

@@ -3409,3 +3409,6 @@
 "Hidden games" = "Скрытые игры"
 "Unnamed collection" = "Коллекция без названия"
 "Collection · {name}" = "Коллекция · {name}"
+"Cloud upload paused. The account or save version could not be confirmed. Review the files in Steam Cloud settings." = "Загрузка приостановлена. Не удалось подтвердить аккаунт или версию сохранения. Проверьте файлы в настройках Steam Cloud."
+"Could not verify the pending cloud save record. Automatic upload was stopped." = "Не удалось проверить запись об ожидающем сохранении. Автоматическая загрузка остановлена."
+"There is no cloud copy of this file. No files were deleted. Review the local save before uploading." = "Облачной копии нет. Файлы не удалены. Перед загрузкой проверьте локальное сохранение."

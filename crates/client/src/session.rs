@@ -828,6 +828,7 @@ enum CloudUpdate {
         guard: CloudGuard,
         dir: std::path::PathBuf,
         report: model::CloudReport,
+        claim: Result<offline::Claim, &'static str>,
         review: crate::cloud::Review,
         work: CloudWork,
         then_launch: Option<crate::LaunchArgs>,
@@ -866,6 +867,7 @@ struct Online {
     auto_cloud: cloud_policy::Policy,
     cloud_tx: mpsc::UnboundedSender<CloudUpdate>,
     cloud_active: HashMap<AppId, Option<u64>>,
+    cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
     /// Install folders of games we started (for the upload after they close).
@@ -1035,6 +1037,7 @@ async fn online(
         auto_cloud: cmds.cloud.login(me),
         cloud_tx,
         cloud_active: HashMap::new(),
+        cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         cloud_turn: 0,
         launched_dirs: HashMap::new(),
@@ -1292,13 +1295,13 @@ async fn online(
                         });
                     }
                     None => {
-                        let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None);
+                        let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None).await;
                     }
                 }
             }
             #[cfg(windows)]
             {
-                let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None);
+                let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None).await;
             }
             }
             }
@@ -1607,7 +1610,7 @@ async fn online(
                         continue;
                     }
                     st.cloud_turn += 1;
-                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference)));
+                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference))).await;
                 }
                 Some(Command::LaunchWithoutCloud { app_id, install_dir, args }) => {
                     st.cloud_turn += 1;
@@ -2564,7 +2567,7 @@ async fn online(
             Some((app_id, dir, args)) = launch_rx.recv() => launch_now!(app_id, dir, args),
             Some((app_id, dir, args)) = sh_rx.recv() => {
                 st.shader_jobs.remove(&app_id);
-                let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None);
+                let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None).await;
             }
             Some((turn, app_id, dir, args)) = ws_rx.recv() => {
                 if turn == st.cloud_turn {
@@ -2618,6 +2621,7 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 st.stop_routes.remove(&app_id);
                 let upload_allowed = st.auto_cloud.finished(app_id);
+                let cloud_run = st.cloud_runs.remove(&app_id);
                 if !upload_allowed && offline::hold_cloud_pending(st.me, app_id).is_err() {
                     sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
                 }
@@ -2656,15 +2660,28 @@ async fn online(
                 // Like Steam: send changed saves up after the game closes,
                 // or remember to once back online.
                 if let Some(dir) = st.launched_dirs.remove(&app_id).or(host_cloud_dir).filter(|_| upload_allowed) {
-                    // The saved list can still point to last session's platform rules.
-                    if st.cache_refresh.can_publish(st.link == Link::Online)
+                    use crate::cloud::ownership::PAUSED;
+                    // Finish the observation while this login still owns the run.
+                    // A later retry must never adopt whatever bytes it first sees.
+                    let staged = match cloud_run {
+                        Some(run) => run.finish(st.me, app_id, &dir).await,
+                        None => Err(PAUSED),
+                    };
+                    if let Err(reason) = staged {
+                        let reason = offline::remember_unconfirmed(st.me, app_id, &dir).err().unwrap_or(reason);
+                        sink(Event::CloudReport {
+                            report: model::CloudReport {
+                                app_id, finished: unix_now(), errors: vec![(String::new(), reason.into())],
+                                ..Default::default()
+                            },
+                            held_launch: None,
+                        });
+                    } else if st.cache_refresh.can_publish(st.link == Link::Online)
                         && let Some(target) = st.cloud_target(app_id, &dir)
                     {
                         st.upload_saves(app_id, target, sink, false);
-                    } else {
-                        offline::add_cloud_pending(st.me, app_id, &dir);
-                        st.send_offline_lists(sink);
                     }
+                    st.send_offline_lists(sink);
                 }
                 if st.playing == Some(app_id) {
                     st.playing = None;
@@ -4084,7 +4101,7 @@ impl Online {
         Ok(mode)
     }
 
-    fn launch(
+    async fn launch(
         &mut self,
         app_id: AppId,
         dir: &std::path::Path,
@@ -4163,11 +4180,16 @@ impl Online {
             sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
             return Ok(());
         }
+        self.cloud_runs.remove(&app_id);
+        let cloud_run = if automatic && let Some(target) = self.cloud_target(app_id, dir) {
+            crate::cloud::ownership::Run::begin(target).await
+        } else { None };
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
                 // The official client runs it; we only follow along. No
                 // GamesPlayed from us (Steam sends its own) and no cloud sync.
                 self.running.insert(app_id, 0);
+                if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
                 self.auto_cloud.started(app_id, automatic);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
@@ -4194,6 +4216,7 @@ impl Online {
                 let app = app.clone();
                 let (account, token, me, persona) = (self.account.clone(), self.refresh_token.clone(), self.me, self.persona_state);
                 self.running.insert(app_id, 0);
+                if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
                 self.auto_cloud.started(app_id, automatic);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
@@ -4326,6 +4349,7 @@ impl Online {
                             tokio::time::sleep(Duration::from_secs(300)).await;
                             launch::swap_loaded(&token);
                         });
+                        if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
                         self.auto_cloud.started(app_id, automatic);
                         self.track(app_id, dir, child, sink, exit_tx, probe)?;
                     }
@@ -4354,6 +4378,7 @@ impl Online {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
                         }
+                        if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
                         self.auto_cloud.started(app_id, automatic);
                         self.track(app_id, dir, child, sink, exit_tx, probe)?;
                     }
@@ -5105,7 +5130,10 @@ impl Online {
     /// Offline play time and waiting cloud uploads, for the UI.
     fn send_offline_lists(&self, sink: &Sink) {
         sink(Event::OfflinePlaytime(offline::playtime_totals(&offline::play_sessions(self.me))));
-        sink(Event::CloudPending(offline::cloud_pending(self.me).into_iter().map(|p| p.0).collect()));
+        match offline::cloud_pending_checked(self.me) {
+            Ok(list) => sink(Event::CloudPending(list.into_iter().map(|p| p.0).collect())),
+            Err(reason) => sink(Event::Error(reason.into())),
+        }
     }
 
     /// Write the offline cache (only from live data).
@@ -5164,16 +5192,17 @@ impl Online {
         tokio::spawn(async move {
             use crate::cloud::{Mode, delete_if, sync_reviewed};
             let valid = || permit.valid();
+            let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
             let report = if !valid() {
                 model::CloudReport { app_id, ..Default::default() }
             } else {
                 match &work {
-                    CloudWork::Sync(mode, local, remote, _) => sync_reviewed(&conn, &target, *mode, local, remote, &valid, &mut review).await,
-                    CloudWork::Upload => sync_reviewed(&conn, &target, Mode::Upload, &[], &[], &valid, &mut review).await,
+                    CloudWork::Sync(mode, local, remote, _) => sync_reviewed(&conn, &target, *mode, local, remote, &valid, &mut review, &claim, false).await,
+                    CloudWork::Upload => sync_reviewed(&conn, &target, Mode::Upload, &[], &[], &valid, &mut review, &claim, true).await,
                     CloudWork::Delete(names) => {
                         let deleted = delete_if(&conn, &target, names, &valid).await;
                         let mut report = if valid() {
-                            sync_reviewed(&conn, &target, Mode::Check, &[], &[], &valid, &mut review).await
+                            sync_reviewed(&conn, &target, Mode::Check, &[], &[], &valid, &mut review, &claim, false).await
                         } else {
                             model::CloudReport { app_id, ..Default::default() }
                         };
@@ -5185,7 +5214,7 @@ impl Online {
                 }
             };
             let _ = tx.send(CloudUpdate::Finished {
-                generation, permit, guard, dir: target.install_dir, report, review, work, then_launch,
+                generation, permit, guard, dir: target.install_dir, report, claim, review, work, then_launch,
             });
         });
     }
@@ -5207,7 +5236,7 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
-        let CloudUpdate::Finished { generation, permit, guard, dir, mut report, review, work, then_launch } = update else {
+        let CloudUpdate::Finished { generation, permit, guard, dir, mut report, claim, review, work, then_launch } = update else {
             if let CloudUpdate::Ready(target, permit, guard) = update
                 && permit.valid() && self.cache_refresh.can_publish(self.link == Link::Online)
                 && !self.cloud_files_busy(target.app_id) && !self.cloud_reviews.contains_key(&target.app_id)
@@ -5231,7 +5260,9 @@ impl Online {
         let launch = then_launch.filter(|_| turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
         let changed = matches!(work, CloudWork::Upload | CloudWork::Sync(Mode::Sync | Mode::Upload, ..));
         if changed && report.errors.is_empty() && report.conflicts.is_empty() {
-            offline::complete_cloud_pending(self.me, app_id, &dir);
+            if let Err(reason) = claim.and_then(|expected| offline::complete_cloud_pending(self.me, app_id, &dir, &expected)) {
+                report.errors.push((String::new(), reason.into()));
+            }
         }
         if (changed || launch.is_some()) && (!report.conflicts.is_empty() || report.review_changed)
             && offline::hold_cloud_pending(self.me, app_id).is_err()
@@ -5255,13 +5286,8 @@ impl Online {
         launch.filter(|_| !conflict).map(|args| (app_id, dir, args))
     }
 
-    /// Queue a fresh upload before dispatch so disconnect or logout cannot
-    /// lose the retry if its worker is waiting for an earlier operation.
+    /// The exit edge already published an atomic, account-bound queue record.
     fn upload_saves(&mut self, app_id: AppId, target: crate::cloud::Target, sink: &Sink, retry: bool) {
-        if !retry {
-            offline::add_cloud_pending(self.me, app_id, &target.install_dir);
-            sink(Event::CloudPending(offline::cloud_pending(self.me).into_iter().map(|p| p.0).collect()));
-        }
         // An automatic retry must not retire a decision the player is reviewing.
         if self.cloud_reviews.contains_key(&app_id) {
             return;

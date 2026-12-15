@@ -3270,3 +3270,6 @@
 "Hidden games" = "已隐藏的游戏"
 "Unnamed collection" = "未命名收藏"
 "Collection · {name}" = "收藏 · {name}"
+"Cloud upload paused. The account or save version could not be confirmed. Review the files in Steam Cloud settings." = "云存档上传已暂停。无法确认存档所属账号或文件版本，请在 Steam 云存档设置中核对。"
+"Could not verify the pending cloud save record. Automatic upload was stopped." = "无法核实待上传的云存档记录，已停止自动上传。"
+"There is no cloud copy of this file. No files were deleted. Review the local save before uploading." = "云端没有这份存档。已保留本地文件，请核对后再选择上传。"

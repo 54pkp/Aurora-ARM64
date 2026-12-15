@@ -29,6 +29,7 @@ pub(crate) struct Review {
     files: Files,
     previous: Option<Files>,
     answering: bool,
+    pending: Option<crate::offline::Claim>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,9 +57,33 @@ impl Review {
             root: t.steam_root.clone(),
             prefix: t.prefix_user.clone(),
             files: Files::new(),
+            pending: previous.as_ref().and_then(|old| old.pending.clone()),
             previous: previous.map(|old| old.files),
             answering: receipt.is_some(),
         }
+    }
+
+    pub(super) fn bind_pending(&mut self, claim: &crate::offline::Claim) {
+        if self.previous.is_some() && self.pending.as_ref() != Some(claim) {
+            self.previous = None;
+        }
+        self.pending = Some(claim.clone());
+    }
+
+    // A missing remote file is a separate observation. Never invent a
+    // remote digest. A later appearance, even with the same local bytes,
+    // changes the receipt and invalidates the old answer.
+    pub(super) fn observe_local(
+        &mut self, row: &CloudConflict, path: &Path, local: &str, base: Option<&String>,
+    ) -> bool {
+        if local.len() != 40 || !local.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        self.files.insert(row.name.clone(), Version {
+            path: path.to_owned(), raw: String::new(), local: local.to_owned(),
+            remote: String::new(), base: base.cloned(),
+            metadata: [row.local_time, row.local_size, 0, 0],
+        }).is_none()
     }
 
     pub(super) fn observe(
