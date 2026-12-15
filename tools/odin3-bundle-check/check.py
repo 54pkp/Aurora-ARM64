@@ -14,12 +14,12 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from archive_guard import ArchiveError, inspect_archive, open_local_file
-from policy import CI, CheckError, budget, layout, require
+from policy import CI, GUESTS, PRIVATE, CheckError, budget, layout, require
 
 SCHEMA = "odin3-bundle-check-v1"
 
 
-def verify(sandbox, filename, *, sha256=None, available_bytes=None):
+def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=None):
     """Check exactly two files in an explicitly designated offline workspace."""
     root = Path(sandbox)
     require(root.is_absolute() and ".." not in root.parts and
@@ -29,6 +29,14 @@ def verify(sandbox, filename, *, sha256=None, available_bytes=None):
             "invalid-archive-name")
     require(sha256 is None or re.fullmatch(r"[0-9a-f]{64}", sha256),
             "invalid-sha256-pin")
+    extended_headers = ()
+    if guest_pins is not None:
+        require(sha256 is not None, "guest-bundle-pin-required")
+        require(type(guest_pins) in (tuple, list) and len(guest_pins) == 3
+                and all(type(d) is str and re.fullmatch("[0-9a-f]{64}", d) for d in guest_pins)
+                and len(set(guest_pins)) == 3, "invalid-guest-pins")
+        guest_pins = tuple(guest_pins)
+        extended_headers = tuple(PRIVATE + "/" + name for name in GUESTS)
     require(available_bytes is None or
             (type(available_bytes) is int and 0 <= available_bytes < 2**63),
             "invalid-space-limit")
@@ -39,8 +47,8 @@ def verify(sandbox, filename, *, sha256=None, available_bytes=None):
                              sidecar), "invalid-sidecar")
         expected = sidecar[:64].decode("ascii")
         require(sha256 is None or sha256 == expected, "pin-mismatch")
-        archive = inspect_archive(root / filename, expected)
-        profile = layout(archive)
+        archive = inspect_archive(root / filename, expected, extended_headers=extended_headers)
+        profile = layout(archive, guest_pins=guest_pins, archive_pin=sha256)
         # An optional cap can simulate less space, never manufacture extra room.
         free = shutil.disk_usage(root).free
         if available_bytes is not None:
@@ -68,9 +76,14 @@ def main(argv=None):
                       help="create odin3-bundle-trial-* using built-in synthetic data only")
     p.add_argument("--file", help="archive basename, default Aurora-Linux-aarch64.tar.gz")
     p.add_argument("--sha256", help="additional independent lowercase SHA-256 pin")
+    p.add_argument("--guest-pins", nargs=3, action="append",
+                   metavar=("AURORA_EXE_SHA256", "GUEST32_SHA256", "GUEST64_SHA256"),
+                   help="private pair only, requires --sha256. First pin is Aurora/aurora, not host.json")
     p.add_argument("--available-bytes", type=int, help="cap the sandbox free-space estimate")
     args = p.parse_args(argv)
-    if args.trial and any(x is not None for x in (args.file, args.sha256, args.available_bytes)):
+    if args.guest_pins is not None and len(args.guest_pins) != 1:
+        p.error("pass --guest-pins only once")
+    if args.trial and any(x is not None for x in (args.file, args.sha256, args.available_bytes, args.guest_pins)):
         p.error("--trial takes no package or space options")
     result = {"schema": SCHEMA, "ok": False, "executed": False}
     try:
@@ -79,7 +92,8 @@ def main(argv=None):
             data = run_trial(args.trial)
         else:
             data = verify(args.sandbox, args.file if args.file is not None else CI + ".tar.gz",
-                          sha256=args.sha256, available_bytes=args.available_bytes)
+                          sha256=args.sha256, available_bytes=args.available_bytes,
+                          guest_pins=args.guest_pins[0] if args.guest_pins else None)
         result.update(data, ok=True)
     except CheckError as e:
         result.update(error=e.code, **e.details)

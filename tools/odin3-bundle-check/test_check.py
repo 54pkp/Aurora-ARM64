@@ -106,6 +106,30 @@ def synthesize(folder, data, *, private=False, root=None, filename=FILENAME, epo
     return digest
 
 
+GUESTS = ("steamclient32.dll", "steamclient64.dll")
+
+
+def guest_header(bits, offset=128):
+    # Only inert header fields and zeros. No executable sections or library code.
+    machine, magic, size = (0x14c, 0x10b, 96) if bits == 32 else (0x8664, 0x20b, 112)
+    header = bytearray(offset + 24 + size + 40)
+    header[:2] = b"MZ"
+    struct.pack_into("<I", header, 60, offset)
+    struct.pack_into("<4sHH12xHHH", header, offset, b"PE\0\0", machine, 1, size, 0x2002, magic)
+    return bytes(header)
+
+
+def guests(private=True, lab=False):
+    files = fixture(private, lab)
+    for name, bits in zip(GUESTS, (32, 64)):
+        files[name] = (0o644, guest_header(bits))
+    return files
+
+
+def pins(files):
+    return tuple(hashlib.sha256(files[name][1]).hexdigest() for name in ("aurora", *GUESTS))
+
+
 class Check(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -166,6 +190,107 @@ class Check(unittest.TestCase):
             self.assertEqual(result["primary_elf_headers"], 10 if lab else 7)
             self.assertEqual(result["rotation_lab"], lab)
             self.assertEqual(result["web_runtime"], "private-4.1-layout")
+
+    def test_private_guests_need_both_independent_pins_and_exact_payload(self):
+        for lab in (False, True):
+            data = guests(lab=lab)
+            data[GUESTS[0]] = (0o644, guest_header(32, 65536 - 26))
+            digest = synthesize(self.dir, data, private=True, extra_dirs={EMPTY_LIB: {}})
+            expected = pins(data)
+            with self.assertRaisesRegex(CheckError, "unexpected-component"):
+                self.verify(sha256=digest)
+            with self.assertRaisesRegex(CheckError, "guest-bundle-pin-required"):
+                self.verify(guest_pins=expected)
+            with self.assertRaisesRegex(CheckError, "pin-mismatch"):
+                self.verify(sha256="0"*64, guest_pins=expected)
+            result = self.verify(sha256=digest, guest_pins=expected)
+            self.assertEqual(result["guest_pair"], "pinned-static-headers")
+            self.assertEqual(result["primary_elf_headers"], 10 if lab else 7)
+            self.assertEqual(result["provenance"], "unverified")
+            self.assertEqual(result["runtime"], "unverified")
+            self.assertFalse(result["executed"])
+            with self.assertRaisesRegex(CheckError, "not-enough-space"):
+                self.verify(sha256=digest, guest_pins=expected, available_bytes=0)
+
+    def test_guest_prefix_retention_stays_bounded(self):
+        data = guests()
+        digest = synthesize(self.dir, data, private=True)
+        paths = tuple("Aurora/" + name for name in GUESTS)
+        basic = check.inspect_archive(self.tar, digest)
+        more = check.inspect_archive(self.tar, digest, extended_headers=paths)
+        for path, member in basic.members.items():
+            self.assertLessEqual(len(member.head), 64)
+            if path in paths:
+                self.assertEqual(more.members[path].head, data[path.partition("/")[2]][1])
+            else:
+                self.assertEqual(more.members[path], member)
+        with self.assertRaisesRegex(ArchiveError, "invalid_header_limit"):
+            check.inspect_archive(self.tar, digest, extended_headers=(*paths, "Aurora/aurora"))
+        with self.assertRaisesRegex(CheckError, "guest-bundle-pin-required"):
+            check.layout(more, guest_pins=pins(data))
+
+    def test_guest_names_and_profiles_do_not_expand_the_default_package(self):
+        data = guests()
+        expected = pins(data)
+        digest = synthesize(self.dir, guests(private=False))
+        with self.assertRaisesRegex(CheckError, "guest-private-only"):
+            self.verify(sha256=digest, guest_pins=expected)
+        with self.assertRaisesRegex(CheckError, "unexpected-component"):
+            self.verify(sha256=digest)
+        for omit in (GUESTS, (GUESTS[0],), (GUESTS[1],)):
+            partial = {name: item for name, item in data.items() if name not in omit}
+            digest = synthesize(self.dir, partial, private=True)
+            with self.assertRaisesRegex(CheckError, "missing-component"):
+                self.verify(sha256=digest, guest_pins=expected)
+        for name in ("steamclient.dll", "other.DLL", "host.json", "libexec/sway/steamclient32.dll",
+                     "webkit/usr/share/licenses/test/LICENSE.dll",
+                     "webkit/usr/share/licenses/test.DLL/NOTICE"):
+            for with_guests in (False, True):
+                with self.subTest(name=name, pair=with_guests):
+                    sample = guests() if with_guests else fixture(True)
+                    sample[name] = (0o644, b"invalid")
+                    digest = synthesize(self.dir, sample, private=True)
+                    with self.assertRaisesRegex(CheckError, "unexpected-"):
+                        self.verify(sha256=digest, guest_pins=expected if with_guests else None)
+
+    def test_guest_digest_does_not_replace_bitness_or_regular_file_checks(self):
+        for item in ((0o755, guest_header(32)), (0o644, "aurora"), (0o644, b"not a guest"),
+                     (0o644, guest_header(32)[:-1]), (0o644, guest_header(32, 65536 - 25)),
+                     (0o644, guest_header(64) + b"x")):
+            original = guests()
+            data = {**original, GUESTS[0]: item}
+            digest = synthesize(self.dir, data, private=True)
+            expected = pins(original if isinstance(item[1], str) else data)
+            with self.subTest(mode=item[0], length=len(item[1])), self.assertRaises(CheckError):
+                self.verify(sha256=digest, guest_pins=expected)
+        data = guests()
+        data[GUESTS[0]], data[GUESTS[1]] = data[GUESTS[1]], data[GUESTS[0]]
+        digest = synthesize(self.dir, data, private=True)
+        with self.assertRaisesRegex(CheckError, "guest-type-or-bitness"):
+            self.verify(sha256=digest, guest_pins=pins(data))
+
+    def test_guest_pin_order_content_cli_and_trial(self):
+        data = guests()
+        digest = synthesize(self.dir, data, private=True)
+        exe, x86, x64 = expected = pins(data)
+        receipt = hashlib.sha256(b"host.json").hexdigest()
+        for invalid in ((), (exe, x86), (exe, x86, x86), (exe, x86.upper(), x64), (exe, None, x64)):
+            with self.assertRaisesRegex(CheckError, "invalid-guest-pins"):
+                self.verify(sha256=digest, guest_pins=invalid)
+        for bad in ((receipt, x86, x64), (exe, receipt, x64), (exe, x86, receipt), (exe, x64, x86)):
+            with self.assertRaisesRegex(CheckError, "guest-pin-mismatch"):
+                self.verify(sha256=digest, guest_pins=bad)
+        option = ["--guest-pins", *expected]
+        args = ["--sandbox", str(self.dir), "--sha256", digest, *option]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(check.main(args), 0)
+        self.assertEqual(json.loads(output.getvalue())["guest_pair"], "pinned-static-headers")
+        for value in (*expected, self.dir.name):
+            self.assertNotIn(value, output.getvalue())
+        for bad in (["--trial", str(self.dir), *option], args + option, args[:-1]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                check.main(bad)
 
     def test_950ada7_private_empty_webkit_lib(self):
         # Omitting the .build-id subtree can leave its empty parent in the tar.

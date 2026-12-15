@@ -139,7 +139,9 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
                 )
                 require(
                     new.name.lower()
-                    not in {"steamhost", "steam", "steamclient.so", "steamwebhelper"},
+                    not in {"steamhost", "steam", "steamclient.so", "steamwebhelper",
+                            "steamclient.dll", "steamclient32.dll", "steamclient64.dll"}
+                    and not any(part.casefold().endswith(".dll") for part in new.parts),
                     "unexpected client component",
                 )
                 require(
@@ -182,6 +184,17 @@ def build(args):
     sums = outpath.with_name(outpath.name + ".sha256")
     for path in (outpath, sums):
         require(not path.exists() and not path.is_symlink(), "output already exists")
+    evidence = None
+    if getattr(args, "client_evidence", None):
+        require(not getattr(args, "legacy_no_decky", False), "client requires a current bundle")
+        # -I deliberately omits the script directory from sys.path.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "odin3_client", Path(__file__).resolve().with_name("odin3_client.py")
+        )
+        client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client)
+        evidence = client.admission(args.client_evidence, component(args.aurora)[1])
     recorded = {}
     with tempfile.TemporaryDirectory(dir=outpath.parent) as stage:
         archive = Path(stage) / "bundle"
@@ -206,6 +219,8 @@ def build(args):
                     "libexec/sway-rotation",
                 )
             add(out, recorded, args.webkit, "Aurora", "", True)
+            if evidence:
+                client.append_pair(out, recorded, evidence)
         for path, info in recorded.items():
             if info.issym():
                 t = PurePosixPath(
@@ -255,6 +270,8 @@ def build(args):
             require(recorded[PurePosixPath("Aurora", f)].isfile(), "missing notices")
         with archive.open("rb") as fp:
             sha = digest(fp)
+        if evidence:
+            client.check_host(archive, evidence[2])
         publish(archive, outpath, sums, sha)
         print(sha, len(recorded), outpath.stat().st_size)
 
@@ -271,11 +288,13 @@ if __name__ == "__main__":
     )
     for key in ("aurora", "sway", "lab", "webkit"):
         parser.add_argument("--" + key, nargs=2, metavar=("ARCHIVE", "SHA256"))
+    parser.add_argument("--client-evidence", nargs=4, metavar=("DIR", "BUILD_SHA256", "ACCEPT_SHA256", "HOST_RECORD_SHA256"),
+                        help="add both accepted Aurora Proton libraries from an explicit evidence directory")
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
     if args.check_aurora:
         components = (args.aurora, args.sway, args.lab, args.webkit)
-        if args.output or args.legacy_no_decky or any(components):
+        if args.output or args.client_evidence or args.legacy_no_decky or any(components):
             parser.error("--check-aurora takes a single production component")
         check_aurora(args.check_aurora)
     else:

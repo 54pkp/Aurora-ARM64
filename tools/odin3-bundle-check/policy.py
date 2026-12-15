@@ -5,6 +5,7 @@ import struct
 
 CI = "Aurora-Linux-aarch64"
 PRIVATE = "Aurora"
+GUESTS = ("steamclient32.dll", "steamclient64.dll")
 # Canonical LF bytes from LICENSE and apps/desktop/src/bigpicture/pinyin/NOTICE.txt.
 # Review changes alongside the source notices. These are not publisher signatures.
 NOTICES = {
@@ -135,7 +136,9 @@ def check_webkit(files, members):
     for path, m in files.items():
         if not path.startswith("webkit/"):
             continue
-        require(not path.rsplit("/", 1)[-1].casefold().startswith("libsteam"),
+        # The general license pattern would otherwise admit e.g. LICENSE.dll.
+        require(not any(part.casefold().endswith(".dll") for part in path.split("/"))
+                and not path.rsplit("/", 1)[-1].casefold().startswith("libsteam"),
                 "unexpected-webkit-file")
         if m.kind == "symlink":
             require(path.startswith(LIB) and m.mode in (0o644, 0o755) and
@@ -166,7 +169,23 @@ def check_webkit(files, members):
     require(injected, "webkit-incomplete")
 
 
-def layout(archive):
+def check_guest(m, bits):
+    """Match the packer's bounded static checks, never load the library."""
+    head = m.head
+    require(64 <= len(head) <= 65536 and m.size <= 128 * 1024 * 1024
+            and head.startswith(b"MZ"), "guest-header")
+    offset, = struct.unpack_from("<I", head, 60)
+    require(64 <= offset <= len(head) - 26 and head[offset:offset+4] == b"PE\0\0",
+            "guest-header")
+    machine, count, size, flags, magic = struct.unpack_from("<HH12xHHH", head, offset + 4)
+    cpu, kind, minimum = (0x14c, 0x10b, 96) if bits == 32 else (0x8664, 0x20b, 112)
+    require((machine, magic) == (cpu, kind) and flags & 0x2002 == 0x2002,
+            "guest-type-or-bitness")
+    require(1 <= count <= 96 and size >= minimum and offset + 24 + size + 40 * count <= m.size,
+            "guest-section-table")
+
+
+def layout(archive, *, guest_pins=None, archive_pin=None):
     members = archive.members
     roots = {name.partition("/")[0] for name in members}
     require(roots in ({CI}, {PRIVATE}), "unexpected-root")
@@ -185,6 +204,10 @@ def layout(archive):
             files[path] = m
 
     expected = BASE.copy()
+    if guest_pins is not None:
+        require(private, "guest-private-only")
+        require(archive_pin is not None and archive_pin == archive.sha256, "guest-bundle-pin-required")
+        expected.update(dict.fromkeys(GUESTS, "data"))
     # Older verified archives only shipped the English README.
     if "README.zh-CN.md" in files:
         expected["README.zh-CN.md"] = "data"
@@ -211,6 +234,13 @@ def layout(archive):
     require(parents == directories, "unexpected-directory")
     for path, role in expected.items():
         check_regular(files[path], role)
+    if guest_pins is not None:
+        # The host pin is for Aurora/aurora itself. No JSON file, library
+        # or other data from the package can supply its own expected pins.
+        require(tuple(files[n].sha256 for n in ("aurora", *GUESTS)) == guest_pins,
+                "guest-pin-mismatch")
+        for name, bits in zip(GUESTS, (32, 64)):
+            check_guest(files[name], bits)
     for path, digest in NOTICES.items():
         require(files[path].sha256 == digest, "notice-mismatch")
     require(files["libexec/decky/NOTICE"].head.startswith(b"react "), "decky-notice")
@@ -225,6 +255,7 @@ def layout(archive):
         "web_runtime": "private-4.1-layout" if private else "external-4.1-or-4.0-required",
         "decky_webkit6": "external-unverified",
         "runtime": "unverified",
+        **({"guest_pair": "pinned-static-headers"} if guest_pins is not None else {}),
     }
 
 

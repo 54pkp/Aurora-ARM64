@@ -290,19 +290,19 @@ def _target(parts, link):
     return "/".join(parent + _parts(link))
 
 
-def _file_data(stream, size):
+def _file_data(stream, size, header_size):
     digest = hashlib.sha256()
     head = b""
     while size:
         data = stream.take(min(CHUNK, size))
         if not head:
-            head = data[:64]
+            head = data[:header_size]
         digest.update(data)
         size -= len(data)
     return digest.hexdigest(), head
 
 
-def _members(stream):
+def _members(stream, extended_headers):
     records, folded = {}, set()
     overrides = {}
     while True:
@@ -334,7 +334,10 @@ def _members(stream):
         _require(kind == "file" or size == 0, "tar_size")
         _require(bool(link) == (kind == "symlink"), "tar_link")
         target = _target(parts, link) if link else ""
-        digest, head = _file_data(stream, size) if kind == "file" else ("", b"")
+        # Only the named files need more than the usual 64 bytes. No extra
+        # decompression, extraction or second pass through the archive.
+        prefix = CHUNK if name in extended_headers else 64
+        digest, head = _file_data(stream, size, prefix) if kind == "file" else ("", b"")
         stream.padding(size)
         records[name] = Member(name, kind, mode, size, link, target, digest, head,
                                uid, gid, mtime, uname, gname)
@@ -349,7 +352,10 @@ def _members(stream):
     return records
 
 
-def inspect_archive(path, expected_sha256, *, limits=Limits()):
+def inspect_archive(path, expected_sha256, *, limits=Limits(), extended_headers=()):
+    _require(type(extended_headers) is tuple and len(extended_headers) <= 2 and
+             all(type(n) is str and 0 < len(n) <= 1024 for n in extended_headers),
+             "invalid_header_limit")
     """Validate one local tar.gz in a single pass. Return metadata only on full success."""
     _require(isinstance(expected_sha256, str)
              and re.fullmatch("[a-f0-9]{64}", expected_sha256), "digest_format")
@@ -358,7 +364,7 @@ def inspect_archive(path, expected_sha256, *, limits=Limits()):
     ), "invalid_limit")
     with open_local_file(path, limits.max_compressed_bytes) as fp:
         stream = _Stream(fp, limits)
-        members = _members(stream)
+        members = _members(stream, extended_headers)
         digest = stream.digest.hexdigest()
         _require(digest == expected_sha256, "digest_mismatch")
         _require(stream.compressed == os.fstat(fp.fileno()).st_size, "local_changed")
