@@ -42,7 +42,7 @@ class Results:
             if name == "loader":
                 ok &= data.get("cases") == 5
             if name == "keyboard":
-                ok &= (data.get("commands") == 43 and data.get("messages") == 32
+                ok &= (data.get("commands") == 43 and data.get("messages") == 31
                        and data.get("protected_requests") == 0 and data.get("protected_fields") == 13)
             self.success &= ok
             print(name, json.dumps(data, ensure_ascii=True, sort_keys=True), flush=True)

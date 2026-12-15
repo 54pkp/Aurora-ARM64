@@ -144,6 +144,6 @@ export default function keyboardFixture() {
       forms.length === 3 && forms.every(({node,primary,secondary},i) =>
         !node.isConnected && primary.value === [committed,"ROUTE",original][i] && secondary.value === "NEXT");
     forms.length = 0;
-    signal(ok ? "host_check_dismounted" : "ime_mismatch");
+    if (!ok) throw new Error("keyboard teardown");
   }};
 }

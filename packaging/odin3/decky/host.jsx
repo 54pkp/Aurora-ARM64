@@ -227,7 +227,15 @@ function cleanup(fn){
   try{Promise.resolve(fn()).catch(()=>{})}catch{}
 }
 function dismount(instance){
-  cleanup(()=>instance?.onDismount?.());
+  // An acknowledgement only covers a synchronous lifecycle callback.
+  // Never await a third-party promise, forward a return value or send text.
+  try{
+    if(typeof instance?.onDismount!=="function")return false;
+    const result=instance.onDismount();
+    if(typeof result?.then!=="function")return true;
+    Promise.resolve(result).catch(()=>{});
+  }catch{}
+  return false;
 }
 function release(){
   if(released)return;
@@ -235,22 +243,23 @@ function release(){
   clearTimeout(toasts.timer);
   observer?.disconnect();
   for(const evt of ["scroll","input","change","focusin","focusout"])document.removeEventListener(evt,changed,true);
-  cancelWebKeyboard();
+  const revoked=cancelWebKeyboard()??null;
   cleanup(()=>setView(false));
   cleanup(()=>root?.unmount());
-  dismount(plugin);
+  const dismounted=dismount(plugin);
   cleanup(()=>services?.dispose());
   listeners.clear();routes.clear();routeHistory.length=0;prepareRouteFocus();
   if(url)URL.revokeObjectURL(url);
   observer=plugin=root=services=url=openRoute=null;
+  return {dismounted,revoked};
 }
 function dispose(){
   if(acknowledged)return;
   acknowledged=true;
   alive=false;ready=false;
   rpc.dispose();
-  release();
-  post({type:"disposed"});
+  const receipt=release()??{dismounted:false,revoked:null};
+  post({type:"disposed",...receipt});
 }
 window.AuroraDecky=Object.freeze({
   boot:data=>boot(data).catch(e=>fault(e)),

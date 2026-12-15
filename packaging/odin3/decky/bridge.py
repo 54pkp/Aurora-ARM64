@@ -214,6 +214,15 @@ def main():
             kind = item["type"]
             if stopping:
                 if kind == "disposed":
+                    # One fixed, drain-only receipt. Never forward a plugin
+                    # message, warning, frame or call after the closing fence.
+                    revoked = item.get("revoked")
+                    if (set(item) == {"type", "dismounted", "revoked"}
+                            and type(item["dismounted"]) is bool
+                            and (revoked is None or
+                                 type(revoked) is int and 0 < revoked < 2**53)):
+                        send({"type": "disposed", "dismounted": item["dismounted"],
+                              "revoked": revoked})
                     loop.quit()
                 return
             if not started and kind != "ready":

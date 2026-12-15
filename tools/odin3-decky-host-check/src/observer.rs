@@ -120,7 +120,13 @@ fn frames(
         if pkt["type"] == "mounted" {
             mounted += 1;
         }
-        if pkt["type"] == "warning" && pkt["code"] == "host_check_dismounted" {
+        if unmounted != 0 {
+            return Err("message after teardown");
+        }
+        if pkt["type"] == "disposed" {
+            if pkt != json!({"type":"disposed","dismounted":true,"revoked":null}) {
+                return Err("incomplete teardown");
+            }
             if !seen.load(Ordering::SeqCst) {
                 return Err("early dismount");
             }

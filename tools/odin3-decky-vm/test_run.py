@@ -16,7 +16,7 @@ class Check(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             for name in run["STEPS"]:
                 row = {"package": {"ok": True, "digest": "a"*64}, "blank": {"ok": True},
-                       "keyboard": {"ok": True, "commands": 43, "messages": 32, "protected_fields": 13,
+                       "keyboard": {"ok": True, "commands": 43, "messages": 31, "protected_fields": 13,
                                     "protected_requests": 0},
                        "gallery": {"ok": True, "steps": 14, "frames": 14, "disposed": True,
                                    "host_js_sha256": "a"*64},

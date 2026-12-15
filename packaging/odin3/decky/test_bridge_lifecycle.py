@@ -102,6 +102,34 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.trace[-1], ("quit",))
         self.assertEqual(self.trace.count(("quit",)), 1)
 
+    def test_terminal_receipt_is_only_available_while_draining(self):
+        self.start()
+        self.post("ready")
+        self.post("disposed", dismounted=True, revoked=9)
+        self.assertEqual(self.trace, [("boot",), ("watch",)])
+        self.receive(None, 1)
+        self.post("keyboard", id=9, cancel=True)
+        self.post("warning", code="stale")
+        self.post("disposed", dismounted=True, revoked=9)
+        self.assertEqual(self.trace[-2:], [
+            ("send", {"type": "disposed", "dismounted": True, "revoked": 9}, b""),
+            ("quit",),
+        ])
+        self.assertEqual(sum(row[0] == "send" for row in self.trace), 1)
+
+    def test_receipt_does_not_forward_return_values_or_malformed_ids(self):
+        for data in [dict(dismounted=1, revoked=None),
+                     dict(dismounted=True, revoked=None, text="secret"),
+                     *(dict(dismounted=True, revoked=v) for v in
+                       (0, -1, True, "9", 1.1, 2**53, {}, []))]:
+            with self.subTest(data=data):
+                self.start()
+                self.post("ready")
+                self.receive(None, 1)
+                self.post("disposed", **data)
+                self.assertEqual(self.trace[-1], ("quit",))
+                self.assertFalse(any(row[0] == "send" for row in self.trace))
+
     def test_coalesced_close_gets_ack_without_installing_stdin_watch(self):
         self.start(dispose_line)
         self.post("ready")

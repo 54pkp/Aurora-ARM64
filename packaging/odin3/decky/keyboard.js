@@ -49,6 +49,7 @@ export function cancelWebKeyboard() {
   const {id} = detach();
   // Losing the bridge must still release our reference to the field.
   try { send({type: "keyboard", id, cancel: true}); } catch {}
+  return id;
 }
 
 export function requestWebKeyboard(node) {

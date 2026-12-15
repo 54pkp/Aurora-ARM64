@@ -77,6 +77,6 @@ function Panel() {
 export default function plugin() {
   return {name:manifest.name, content:h(Panel), onDismount() {
     dismounted = true;
-    post({type:"warning", code:"host_check_dismounted"});
+    // The host only acknowledges a completed synchronous dismount.
   }};
 }

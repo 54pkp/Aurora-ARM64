@@ -1966,6 +1966,28 @@ test("host lifecycle: a late factory cannot mount or close and dismounts exactly
   assert.deepEqual(panel.exits(), []);
 });
 
+test("host lifecycle: the drain receipt represents synchronous cleanup and a detached field only", async t => {
+  for (const [handler, done] of [
+    [undefined, false], [() => { throw Error("synthetic"); }, false],
+    [async () => {}, false], [() => "not a wire value", true],
+  ]) {
+    const {bridge, sent} = await routePanel(t, (h, ui) => ({
+      content: h(ui.TextField, {
+        type: "text", defaultValue: "x",
+        ref: el => { if (el) Object.assign(el, {selectionStart: 0, selectionEnd: 0, maxLength: 8, setSelectionRange() {}}); },
+      }),
+      onDismount: handler,
+    }));
+    bridge.key("accept");
+    const id = sent("keyboard").at(-1).id;
+    bridge.dispose();
+    bridge.dispose();
+    await settle();
+    assert.deepEqual(sent("disposed"), [{type: "disposed", dismounted: done, revoked: id}]);
+    assert.equal(sent("keyboard").filter(event => event.cancel).length, 1);
+  }
+});
+
 test("host lifecycle: rejected cleanup and stale handles cannot re-open a disposed session", async t => {
   let count = 0;
   const {bridge, router, exits, sent} = await routePanel(t, () => ({

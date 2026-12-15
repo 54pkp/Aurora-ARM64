@@ -88,7 +88,9 @@ export default function gallery() {
   api.addEventListener("gallery", check);
   return {name, content: h(Panel), onDismount() {
     api.removeEventListener("gallery", check);
-    send({code: "gallery_end", ok: step === 14 && mounted === 1 && cleaned === 1 &&
-      !document.querySelector("#root > *, .dfl-layer, [data-decky-focus]")});
+    if (step !== 14 || mounted !== 1 || cleaned !== 1 ||
+        document.querySelector("#root > *, .dfl-layer, [data-decky-focus]")) {
+      throw new Error("gallery teardown");
+    }
   }};
 }

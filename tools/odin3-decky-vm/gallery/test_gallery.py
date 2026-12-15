@@ -35,7 +35,7 @@ class Gallery(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.frames = [frame(i) for i in range(14)]
-        cls.end = wire(dict(type="warning", code="gallery_end", ok=True))
+        cls.end = wire(dict(type="disposed", dismounted=True, revoked=None))
 
     async def replay(self, *, stale=False, back=True, end=None):
         reader = asyncio.StreamReader()

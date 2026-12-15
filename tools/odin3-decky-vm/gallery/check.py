@@ -17,7 +17,7 @@ if not shared.exists():
 helpers = runpy.run_path(str(shared))
 wire, packet, need = (helpers[key] for key in ("wire", "packet", "need"))
 sample = runpy.run_path(str(HERE / "pixels.py"))["sample"]
-PIN = "3ce6e667d216cbe08511067707259fc11128b7a32c54afc962f37d92bb341f08"
+PIN = "d3d58b79b731f651d5c6ced4c33ceced2ef77663c6bdd4b78e91a7d61f570c69"
 KEYS = [[], ["accept"], ["down"], ["right"], ["right"], ["down"], ["accept"],
         ["down"] * 21, ["up"] * 15, ["accept"], ["back"], ["back"], ["up"], ["back"]]
 TARGETS = ("toggle", "toggle", "slider", "slider", "slider", "open", "row1",
@@ -97,9 +97,8 @@ async def drive(reader, writer, state):
         need(await receive(pixel) == "painted", "missing-paint")
     state["step"] = len(KEYS)
     await send({"action": "dispose"})
-    # bridge.py consumes disposed and can also exit on its 500ms deadline.
-    # Require onDismount's explicit React cleanup evidence before clean EOF.
-    need(wire(await receive()) == wire(dict(type="warning", code="gallery_end", ok=True)), "cleanup")
+    # A plain EOF on the 500ms deadline is not a teardown acknowledgement.
+    need(wire(await receive()) == wire(dict(type="disposed", dismounted=True, revoked=None)), "cleanup")
     need(await receive() is None, "late-message")
     return frames
 

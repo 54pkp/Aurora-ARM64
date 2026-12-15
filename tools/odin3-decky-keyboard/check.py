@@ -15,9 +15,9 @@ HERE = Path(__file__).resolve().parent
 # Only the reviewed package launcher may run outside its own sandbox.
 PIN = {
     "start-host": "a0b13e3d2a74955124d906c4fe346a937cf0d04955588f243af4358dac78dae8",
-    "bridge.py": "735ef2d9584061dec6c71d45bd926aac1a49d42648ad07d5e984d8f2f097e561",
+    "bridge.py": "0b68967b708ec2946c40b79fa9846c5f3873b7825bac2b11e2d53a2e9b216a22",
 }
-PROBE_SHA256 = "c623f4676e574d1d9308ad1b8d09152f5b6fc9cfe549ec7449cc66da0ccf5195"
+PROBE_SHA256 = "1d4eddc3ae65e5d55675a12578a3c2e054db33bc0eb2bdf68dbbe8869949c646"
 MAX_LINE = 192 * 1024 * 12 + 1
 MAX_PNG = 6 * 1024 * 1024
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -180,7 +180,7 @@ def plan():
     send("visible", True)
     check("restored")
     start(9)
-    send("dispose", None, revoke(9), marker("host_check_dismounted"))
+    send("dispose", None, {"type": "disposed", "dismounted": True, "revoked": 9})
     return steps
 
 
@@ -254,6 +254,8 @@ async def drive(reader, writer, report):
             raise Failure("unexpected-message")
         if item["type"] == "keyboard":
             counts["revoked" if item.get("cancel") else "opens"] += 1
+        elif item["type"] == "disposed" and item.get("revoked") == 9:
+            counts["revoked"] += 1
 
     await send(boot())
     await expect(MOUNT)
@@ -277,7 +279,7 @@ async def drive(reader, writer, report):
     report["stage"] = "shutdown"
     writer.close()
     need(await receive() is None, "message-after-dispose")
-    need(report["commands"] == 43 and report["messages"] == 32, "incomplete-test")
+    need(report["commands"] == 43 and report["messages"] == 31, "incomplete-test")
     need(counts == dict(opens=9, revoked=5, cancelled=3, chinese_commits=1, stale_ignored=7),
          "session-counts")
     report.update(counts)
@@ -417,7 +419,7 @@ async def simulate(report):
     steps = plan()
     # Independent digest of the ordered keyboard exchange, including the
     # extra old-ID reply before the valid Chinese commit.
-    need(digest(wire(steps)) == "f74829290aa298818d04ab6dbfeaa5947d6420c8c570d5b6bfb43a3c93d46911",
+    need(digest(wire(steps)) == "d055eabea81cdfbd040f6fe1519c00e9537267c3d3550a5296a68ee4334b3367",
          "recording-revision")
     commands = [wire(boot())] + [wire(cmd) for _, cmd, _ in steps]
     pages = [wire(MOUNT)] + [wire(m) for _, _, messages in steps for m in messages]
@@ -465,6 +467,10 @@ async def simulate(report):
         normal.replace(request, request.replace(b'"id":1', b'"id":NaN'), 1),
         normal.replace(request, request.replace(b'"selectionEnd":3', b'"selectionEnd":2'), 1),
         normal.replace(pages[-1], b""),
+        normal.replace(pages[-1], pages[-1].replace(b'true', b'false')),
+        normal.replace(pages[-1], pages[-1].replace(b'9', b'8')),
+        normal.replace(pages[-1], pages[-1].replace(b'9', b'true')),
+        normal + pages[-1],
         normal + leak,
         normal.replace(snap, b""),
         normal.replace(snap, snap[:-1] + b"!"),
