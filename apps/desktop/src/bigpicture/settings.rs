@@ -51,6 +51,9 @@ pub struct SettingsState {
     /// "Sign out" was pressed once: needs a second press before this time.
     confirm_until: f64,
     last_focus: Option<Id>,
+    // A manual scroll may leave focus offscreen until the next navigation.
+    nav_paused: Option<Id>,
+    rows_paused: Option<Id>,
     /// Semantic IDs of Choice rows that can still step left (don't jump to nav rail).
     choice_can_step_left: std::collections::HashSet<Id>,
     /// Semantic IDs of all Choice rows (for Right stepping).
@@ -1350,6 +1353,27 @@ fn nav_id(i: usize) -> Id {
     Id::unique(("bp-set-nav", i))
 }
 
+/// Keep an assigned row visible through resizes and asynchronous row changes.
+/// A wheel, stick or pointer can deliberately scroll away from that row.
+fn follow_row(
+    paused: &mut Option<Id>,
+    row: Option<(Id, f32, f32)>,
+    manual: bool,
+    navigating: bool,
+) -> Option<(f32, f32)> {
+    let Some((id, top, bottom)) = row else {
+        *paused = None;
+        return None;
+    };
+    if navigating || *paused != Some(id) {
+        *paused = None;
+    }
+    if manual {
+        *paused = Some(id);
+    }
+    paused.is_none().then_some((top, bottom))
+}
+
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1414,28 +1438,55 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         pos2(left - 8.0 * s, body_top - 6.0 * s),
         pos2(left + nav_w + 8.0 * s, f.view.bottom() - 6.0 * s),
     );
-    let nav_pos = bp.scroller("nav").pos;
+    // A shortcut opens with no current ID. Focus::end assigns the preferred
+    // section after painting, so position the rail before its first hit test.
+    let opening = bp.focus.current.is_none();
+    let nav_index = if opening {
+        Some(bp.settings.section)
+    } else {
+        (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
+    };
+    let nav_wheel = if ui.rect_contains_pointer(nav_area) {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    let nav_reveal = follow_row(
+        &mut bp.settings.nav_paused,
+        nav_index.map(|i| {
+            let y = i as f32 * (nav_h + nav_gap);
+            (nav_id(i), y, y + nav_h)
+        }),
+        !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
+        opening || dir.is_some(),
+    );
+    let nav_view = nav_area.height() - 8.0 * s;
+    let nsc = bp.scroller("nav");
+    nsc.target -= nav_wheel;
+    if let Some((a, b)) = nav_reveal {
+        nsc.reveal(a, b, nav_view, 16.0 * s);
+    }
+    nsc.clamp(list.len() as f32 * (nav_h + nav_gap), nav_view);
+    if opening {
+        nsc.pos = nsc.target;
+    }
+    nsc.step(ui);
+    let nav_pos = nsc.pos;
     let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(nav_area));
     let nav_clip = nav_area.intersect(ui.clip_rect());
     nav_child.set_clip_rect(nav_clip);
     let np = nav_child.painter().clone();
     let mut enter_rows = false;
-    let mut nav_reveal = None;
     for (i, (icon, label)) in list.iter().enumerate() {
         let row_y = i as f32 * (nav_h + nav_gap);
         let r = Rect::from_min_size(pos2(left, body_top + row_y - nav_pos), vec2(nav_w, nav_h));
         let hit = bp.focus.item(&nav_child, nav_id(i), r, nav_clip, Place::Bar);
-        if hit.focused {
-            if bp.settings.section != i {
-                bp.settings.section = i;
-                bp.settings.confirm_until = 0.0;
-                let sc = bp.scroller("rows");
-                sc.pos = 0.0;
-                sc.target = 0.0;
-            }
-            if bp.focus.moved {
-                nav_reveal = Some((row_y, row_y + nav_h));
-            }
+        if hit.focused && bp.settings.section != i {
+            bp.settings.section = i;
+            bp.settings.confirm_until = 0.0;
+            let sc = bp.scroller("rows");
+            sc.pos = 0.0;
+            sc.target = 0.0;
         }
         let on = bp.settings.section == i;
         let fill = if on {
@@ -1460,20 +1511,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
         enter_rows |= hit.activated;
     }
-    let nav_height = list.len() as f32 * (nav_h + nav_gap);
-    let nav_view = nav_area.height() - 8.0 * s;
-    let nav_wheel = if ui.rect_contains_pointer(nav_area) {
-        ui.input(|i| i.smooth_scroll_delta.y)
-    } else {
-        0.0
-    };
-    let nsc = bp.scroller("nav");
-    nsc.target -= nav_wheel;
-    if let Some((a, b)) = nav_reveal {
-        nsc.reveal(a, b, nav_view, 16.0 * s);
-    }
-    nsc.clamp(nav_height, nav_view);
-    nsc.step(ui);
     bp.preferred = Some(nav_id(bp.settings.section));
 
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
@@ -1527,10 +1564,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             Row::Info { .. } => unreachable!(),
         };
         let id = Id::unique(("bp-set-row", section, key_str));
-        first_row.get_or_insert(id);
+        let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+        first_row.get_or_insert(bounds);
         let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-        if hit.focused && bp.focus.moved {
-            reveal = Some((r.top() - row_top, r.bottom() - row_top));
+        if hit.focused {
+            reveal = Some(bounds);
         }
         let shown = paint::grow(r, 1.0 + 0.01 * hit.glow);
         q.rect_filled(shown, paint::radius(14.0 * s), w::mix(f.t.surface.gamma_multiply(0.85), f.t.surface_hover, hit.glow));
@@ -1634,6 +1672,20 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     } else {
         0.0
     };
+    // Leading info rows can fill the entire viewport. Reveal the first
+    // actionable row before stepping the scroller, including on A / Right.
+    let entry = first_row.filter(|_| enter_rows || into_rows);
+    if let Some((id, _, _)) = entry {
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+    }
+    let manual = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;
+    let reveal = follow_row(
+        &mut bp.settings.rows_paused,
+        entry.or(reveal),
+        entry.is_none() && manual,
+        entry.is_some() || dir.is_some(),
+    );
     let sc = bp.scroller("rows");
     sc.target -= wheel;
     if f.stick_scroll != 0.0 {
@@ -1645,19 +1697,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if f.rt {
         sc.target += view * 0.75;
     }
+    if entry.is_some() {
+        sc.target = 0.0;
+    }
     if let Some((a, b)) = reveal {
         sc.reveal(a, b, view, 20.0 * s);
     }
     sc.clamp(height, view);
     sc.step(ui);
-    if enter_rows || into_rows {
-        if let Some(id) = first_row {
-            bp.focus.current = Some(id);
-            bp.settings.last_focus = Some(id);
-            let sc = bp.scroller("rows");
-            sc.target = 0.0;
-        }
-    }
     let ctx = ui.ctx().clone();
     if let Some((s_act, delta)) = picked_step {
         s_act(bp, f, &ctx, delta);
@@ -1670,6 +1717,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_setting_tracks_reflow_without_undoing_manual_scroll() {
+        let mut paused = None;
+        let row = |id, top| Some((nav_id(id), top, top + 64.0));
+        assert_eq!(follow_row(&mut paused, row(5, 350.0), false, false), Some((350.0, 414.0)));
+        assert_eq!(follow_row(&mut paused, row(5, 430.0), false, false), Some((430.0, 494.0)));
+        assert_eq!(follow_row(&mut paused, row(5, 430.0), true, false), None);
+        assert_eq!(follow_row(&mut paused, row(5, 430.0), false, false), None);
+        assert!(follow_row(&mut paused, row(5, 430.0), false, true).is_some());
+        assert_eq!(follow_row(&mut paused, row(5, 430.0), true, false), None);
+        assert!(follow_row(&mut paused, row(6, 500.0), false, false).is_some());
+    }
 
     #[test]
     fn choice_stepping_clamps_left_and_wraps_on_confirm() {
