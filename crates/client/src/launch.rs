@@ -2836,8 +2836,19 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
     Some(cmd)
 }
 
-/// Run a helper to the end with its output dropped; killed after `limit`.
-pub(crate) fn run_quietly(cmd: &mut Command, limit: Duration) -> Result<(), String> {
+pub(crate) mod odin_helper;
+
+/// Run only the short-lived prefix initializer. On Odin the whole private
+/// process group belongs to the setup, including workers it starts.
+pub(crate) fn run_quietly(cmd: &mut Command, limit: Duration) -> Result<(), odin_helper::Failure> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return odin_helper::run(cmd, limit);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    run_quietly_legacy(cmd, limit).map_err(odin_helper::Failure::Command)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn run_quietly_legacy(cmd: &mut Command, limit: Duration) -> Result<(), String> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let end = Instant::now() + limit;

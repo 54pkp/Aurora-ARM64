@@ -114,7 +114,6 @@ impl View {
     fn ingest(&mut self, chosen: &Device, all: &DetectionSnapshot, swap: bool, now: Instant) -> bool {
         let previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
-        self.armed |= all.controllers.iter().all(|p| p.live.raw_buttons & back == 0);
         let mut matching = all.controllers.iter().filter(|p| chosen.matches(p));
         if !self.disconnected
             && let Some(pad) = matching.next()
@@ -138,11 +137,17 @@ impl View {
             self.live = None;
             self.seen = Buttons::default();
         }
+        // An incomplete first publication cannot establish that the
+        // back button was released before entering the tester.
+        if self.live.is_some() || self.disconnected {
+            self.armed |= all.controllers.iter().all(|p| p.live.raw_buttons & back == 0);
+        }
         let old = self.held.as_ref().map(|h| h.0.as_str());
         let down = all
             .controllers
             .iter()
-            .filter(|pad| pad.live.raw_buttons & back != 0)
+            // Guide + A/B is a chord, not a long press of back.
+            .filter(|pad| pad.live.raw_buttons & (back | 0x0400) == back)
             .min_by_key(|pad| Some(pad.id.as_str()) != old);
         match down {
             Some(pad) if self.armed => {

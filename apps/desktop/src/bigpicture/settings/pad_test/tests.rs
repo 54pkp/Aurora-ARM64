@@ -81,14 +81,18 @@ fn swapped_back_waits_for_a_fresh_press_after_opening() {
     let mut view = View::default();
     let now = Instant::now();
     let device = Device::from(&pad("a", 0));
+    view.ingest(&device, &frame(vec![]), true, now);
     for (ms, buttons, exit) in [
         (0, 0x1000, false),
         (1000, 0x1000, false),
         (1001, 0, false),
         (1002, 0x2000, false),
         (2000, 0x2000, false),
-        (2010, 0x1000, false),
-        (2760, 0x1000, true),
+        (2010, 0x1400, false),
+        (2800, 0x1400, false),
+        (2801, 0, false),
+        (2810, 0x1000, false),
+        (3560, 0x1000, true),
     ] {
         view.ingest(
             &device,

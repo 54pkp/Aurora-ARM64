@@ -628,9 +628,8 @@ struct Online {
     active_groups: crate::chat_groups::ActiveGroups,
     /// Games compiling their shaders before launch; set to skip the rest.
     shader_jobs: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// Games whose new Proton prefix was set up this session (once, even if
-    /// it didn't take; see `launch::prefix_setup`).
-    prefix_setups: std::collections::HashSet<AppId>,
+    /// A pending first-run setup owns the launch until the worker returns.
+    prefix_setups: launch::odin_helper::PrefixSetups,
 }
 
 /// Seconds before reconnect attempt `n` (1, 2, …), like Steam: quick at
@@ -806,6 +805,9 @@ async fn online(
     macro_rules! launch_now {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            if st.prefix_setups.running(app_id) {
+                continue;
+            }
             let app = st.apps.get(&app_id);
             let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, args.controller)).transpose() {
                 Ok(mode) => mode,
@@ -838,20 +840,31 @@ async fn online(
             // create it: set it up so our steamclient answers from the start.
             #[cfg(not(windows))]
             let setup = app
-                .filter(|_| mode == Some(crate::LaunchMode::Aurora) && script.is_none() && !busy && !st.prefix_setups.contains(&app_id))
+                .filter(|_| mode == Some(crate::LaunchMode::Aurora) && script.is_none() && !busy && !st.prefix_setups.attempted(app_id))
                 .and_then(|a| launch::prefix_setup(a, &install_dir));
             #[cfg(windows)]
             let setup: Option<std::process::Command> = None;
             if let Some(mut cmd) = setup {
-                st.prefix_setups.insert(app_id);
+                let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
                 let (sink, tx) = (sink.clone(), launch_tx.clone());
                 tokio::task::spawn_blocking(move || {
                     let started = std::time::Instant::now();
                     match launch::run_quietly(&mut cmd, Duration::from_secs(180)) {
                         Ok(()) => tracing::info!("Proton prefix for {app_id} set up in {:.1}s", started.elapsed().as_secs_f32()),
-                        Err(e) => tracing::warn!("Proton prefix setup for {app_id}: {e}"),
+                        Err(e) => {
+                            tracing::warn!("Proton prefix setup for {app_id}: {e}");
+                            if launch::STANDALONE_ARM {
+                                // Leave the prefix intact. Never start a game
+                                // after a failed initialization on this path.
+                                drop(ticket);
+                                sink(Event::InstallScript { app_id, step: None });
+                                sink(Event::Error(e.message().into()));
+                                return;
+                            }
+                        }
                     }
+                    ticket.completed();
                     sink(Event::InstallScript { app_id, step: None });
                     let _ = tx.send((app_id, install_dir, args));
                 });
@@ -911,6 +924,9 @@ async fn online(
     macro_rules! launch_cloud {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            if st.prefix_setups.running(app_id) {
+                continue;
+            }
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
             } else {
@@ -1008,6 +1024,10 @@ async fn online(
                     let token = st.ipc.register(app_id);
                     sink(Event::GameAttached { app_id, env: st.ipc.env_value(&token) });
                 }
+                // A second Play during Proton setup must not start another
+                // sync or fall through to the game in the same prefix.
+                Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. })
+                    if st.prefix_setups.running(app_id) => {}
                 // Like Steam: no playing while the game's files are changing.
                 Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. })
                     if st.verifying.contains_key(&app_id)
@@ -3338,6 +3358,9 @@ impl Online {
             sink(Event::Error("Library is still loading, try again in a moment".into()));
             return Ok(());
         };
+        if self.prefix_setups.running(app_id) {
+            return Ok(());
+        }
         if self.running.contains_key(&app_id) {
             sink(Event::Error(format!("{} is already running", app.name)));
             return Ok(());
