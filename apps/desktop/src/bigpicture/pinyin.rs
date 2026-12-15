@@ -7,6 +7,8 @@ use std::cmp::Ordering;
 
 pub(super) const PAGE_SIZE: usize = 5;
 const MAX_INPUT: usize = 64;
+// Bound prefix probes on long inputs. Checked against the embedded keys below.
+const MAX_KEY: usize = 32;
 const DATA: &str = include_str!("pinyin/lexicon.txt");
 
 /// Find one frequency-ranked row without decoding the dictionary at startup.
@@ -171,7 +173,7 @@ impl Pinyin {
 
         // Longest matches first, then shorter prefixes. Selecting 你好 from
         // nihaoyouxi leaves youxi ready for a second selection.
-        for n in (1..code.len()).rev() {
+        for n in (1..=MAX_KEY.min(code.len() - 1)).rev() {
             let end = ends[n];
             let matches = lookup(&code[1..=n]).or_else(|| {
                 if n + 1 == code.len() && self.raw.len() == n { lookup(&code) } else { None }
@@ -184,6 +186,46 @@ impl Pinyin {
                     self.consumed.push(end as u8);
                 }
             }
+        }
+        self.prefer_complete_tail();
+    }
+
+    // Keep all alternatives and their offsets together. Move only the
+    // longest prefix group whose remainder can still be typed in full.
+    fn prefer_complete_tail(&mut self) {
+        let Some(&first) = self.consumed.first() else { return };
+        if first as usize == self.raw.len() || self.consumed.last() == Some(&first) {
+            return;
+        }
+        // The user has explicitly chosen syllable boundaries.
+        if self.raw.contains('\'') {
+            return;
+        }
+
+        // Normalized ASCII, at most six letters per syllable. Only consider
+        // ordinary vowel-bearing readings here: accepting standalone "ng"
+        // would wrongly justify splitting gengxin as g + e + ng + xin.
+        let mut complete = [false; MAX_INPUT + 1];
+        let len = self.raw.len();
+        complete[len] = true;
+        let shortest = *self.consumed.last().unwrap() as usize;
+        for i in (shortest..len).rev() {
+            complete[i] = (i + 1..=len.min(i + 6)).rev().any(|j| {
+                if !complete[j] {
+                    return false;
+                }
+                let part = &self.raw[i..j];
+                part.bytes().any(|b| b"aeiouv".contains(&b)) && lookup(part).is_some()
+            });
+            if i == first as usize && complete[i] {
+                return;
+            }
+        }
+        if let Some(start) = self.consumed.iter().position(|&n| complete[n as usize]) {
+            let end = self.consumed[start];
+            let count = self.consumed[start..].iter().take_while(|&&n| n == end).count();
+            self.words[..start + count].rotate_right(count);
+            self.consumed[..start + count].rotate_right(count);
         }
     }
 }
@@ -326,11 +368,58 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_prefix_keeps_the_next_word_spellable() {
+        for (raw, first, tail, second) in [
+            ("youxinicheng", "游戏", "nicheng", "昵称"),
+            ("dajianimenhao", "大家", "nimenhao", "你们好"),
+            ("lixiangengxin", "离线", "gengxin", "更新"),
+            ("chongxingengxin", "重新", "gengxin", "更新"),
+            ("nihaoyx", "你好", "yx", "游戏"),
+            ("youxi'nicheng", "游戏", "nicheng", "昵称"),
+        ] {
+            let mut ime = compose(raw);
+            assert_eq!(ime.commit(0), Some(first), "{raw}");
+            assert_eq!(ime.preedit(), tail);
+            assert_eq!(ime.commit(0), Some(second));
+            assert!(ime.is_empty());
+        }
+        assert_eq!(compose("youxin").commit(0), Some("有心"));
+        assert_eq!(compose("youxin'icheng").commit(0), Some("有心"));
+        let mut ime = compose("youxinicheng");
+        let index = ime.words.iter().position(|&w| w == "有心").unwrap();
+        for _ in 0..index / PAGE_SIZE {
+            assert!(ime.next_page());
+        }
+        assert_eq!(ime.commit(index % PAGE_SIZE), Some("有心"));
+        assert_eq!(ime.preedit(), "icheng");
+    }
+
+    #[test]
+    fn long_composition_repages_after_edit_and_stops_at_capacity() {
+        let mut ime = compose(&"shi'".repeat(16));
+        assert!(ime.next_page());
+        let word = ime.candidates()[1];
+        assert!(!ime.push('a'));
+        assert_eq!(ime.page(), 2);
+        assert_eq!(ime.commit(1), Some(word));
+        assert_eq!(ime.preedit(), "shi'".repeat(16 - word.chars().count()));
+        assert_eq!(ime.page(), 1);
+        assert!(ime.next_page());
+        assert!(ime.backspace());
+        assert_eq!(ime.page(), 1);
+        assert!(ime.push('\''));
+        assert_eq!(ime.page(), 1);
+        ime.clear();
+        assert!(ime.preedit().is_empty() && ime.candidates().is_empty());
+    }
+
+    #[test]
     fn dictionary_is_searchable_sorted_and_complete() {
         let mut previous = "";
         let mut count = 0;
         for row in DATA.lines().filter(|line| !line.starts_with('#')) {
             let (key, words) = row.split_once('\t').unwrap();
+            assert!(key.len() <= MAX_KEY, "{key}");
             assert!(previous < key && !words.is_empty());
             assert_eq!(lookup(key), Some(words));
             previous = key;
