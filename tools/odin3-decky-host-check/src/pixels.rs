@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy)]
 pub enum Target {
+    Pending,
     Receipt { png: bool },
     Cancel,
 }
@@ -19,6 +20,14 @@ fn inspect(img: &ColorImage, target: Target) -> Result<Option<Value>> {
     let band = img[(24, 20)];
     if band.r() > 140 && band.g() < 80 {
         return Err("synthetic rejection or event mismatch");
+    }
+    if matches!(target, Target::Pending) {
+        // The synthetic ESM paints #245686 only while apply_probe(1)
+        // is unanswered. A blank startup snapshot is not a replay gate.
+        let pending = band.r().abs_diff(0x24) <= 8
+            && band.g().abs_diff(0x56) <= 8
+            && band.b().abs_diff(0x86) <= 8;
+        return Ok(pending.then(|| json!({"size":img.size,"pending":true})));
     }
     let Target::Receipt { png } = target else {
         // Only the explicit synthetic watchdog rejection paints this band.

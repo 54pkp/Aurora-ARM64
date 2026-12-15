@@ -20,6 +20,7 @@ pub(super) enum Error {
     Frame,
     Timeout,
     Exited,
+    Bridge(u8),
     Cancelled,
 }
 
@@ -268,13 +269,22 @@ mod linux {
         let mut reader = BufReader::with_capacity(16 * 1024, child.stdout.take().ok_or(Error::Unavailable)?);
         // Both directions must keep making progress when a backend reply
         // crosses a large PNG. Never cancel a partial read to send a command.
-        tokio::select! {
+        let requested = tokio::select! {
             biased;
-            result = commands(&mut writer, initial, input, output) => result?,
-            _ = child.wait() => return Err(Error::Exited),
-            result = receive(&mut reader, size, output) => return result,
-        }
-        timeout(GRACE, dispose(child, writer, &mut reader))
+            result = commands(&mut writer, initial, input, output) => match result {
+                Ok(()) => true,
+                Err(Error::Exited) => false,
+                Err(error) => return Err(error),
+            },
+            status = child.wait() => return exit_result(status, false),
+            result = receive(&mut reader, size, output) => match result {
+                Err(Error::Exited) => false,
+                other => return other,
+            },
+        };
+        // Pipe EOF may precede waitpid. Reap within the same close budget
+        // before the owner forcibly kills a still-running helper.
+        timeout(GRACE, dispose(child, writer, &mut reader, requested))
             .await
             .map_err(|_| Error::Timeout)?
     }
@@ -311,25 +321,30 @@ mod linux {
         }
     }
 
-    async fn dispose(child: &mut Child, mut writer: ChildStdin, reader: &mut BufReader<ChildStdout>) -> Result<(), Error> {
+    fn exit_result(status: io::Result<std::process::ExitStatus>, sent: bool) -> Result<(), Error> {
+        match status.ok().and_then(|s| s.code()) {
+            Some(0) if sent => Ok(()),
+            Some(code @ 72..=75) => Err(Error::Bridge(code as u8)),
+            _ => Err(Error::Exited),
+        }
+    }
+
+    async fn dispose(
+        child: &mut Child, mut writer: ChildStdin, reader: &mut BufReader<ChildStdout>, requested: bool,
+    ) -> Result<(), Error> {
         // A renderer blocked in send(frame) cannot reach its input handler
         // until we drain stdout. Discard even incomplete packets without
         // allocating images or depending on space in the host event queue.
         let finish = async {
-            let _ = writer.write_all(b"{\"action\":\"dispose\"}\n").await;
+            let sent = requested && writer.write_all(b"{\"action\":\"dispose\"}\n").await.is_ok();
             drop(writer);
-            child.wait().await
+            exit_result(child.wait().await, sent)
         };
         tokio::pin!(finish);
         let mut sink = io::sink();
-        let status = tokio::select! {
+        tokio::select! {
             result = &mut finish => result,
             _ = io::copy(reader, &mut sink) => finish.await,
-        };
-        if status.is_ok_and(|s| s.success()) {
-            Ok(())
-        } else {
-            Err(Error::Exited)
         }
     }
 
@@ -635,6 +650,26 @@ printf '%s\n' "$line" > "$dir/end"
             drop(rx);
             completed(owner, &tmp).await.unwrap();
             assert_eq!(command(&tmp, "end"), json!({"action":"dispose"}));
+        }
+
+        #[tokio::test]
+        async fn bridge_exit_is_scoped_to_fixed_codes_before_and_after_disposal() {
+            for code in [1, 71, 72, 73, 74, 75, 76] {
+                let (tmp, tx, mut rx, owner) = fake(&format!("IFS= read -r end\nexit {code}\n"));
+                mounted(&mut rx).await;
+                drop(tx);
+                let expected = if (72..=75).contains(&code) { Error::Bridge(code) } else { Error::Exited };
+                assert_eq!(completed(owner, &tmp).await, Err(expected));
+            }
+            // Closing stdout before exit must not race an eager SIGKILL.
+            for (body, expected) in [
+                ("exec 1>&-\nIFS= read -r end || :\nexit 74\n", Error::Bridge(74)),
+                ("exec 1>&-\nIFS= read -r end || :\nexit 0\n", Error::Exited),
+            ] {
+                let (tmp, _tx, mut rx, owner) = fake(body);
+                mounted(&mut rx).await;
+                assert_eq!(completed(owner, &tmp).await, Err(expected));
+            }
         }
 
         #[tokio::test]

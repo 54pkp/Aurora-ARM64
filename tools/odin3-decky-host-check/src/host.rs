@@ -23,7 +23,7 @@ fn send(actions: &Sender<Action>, action: Action) -> Result<()> {
     actions.try_send(action).map_err(|_| "controller channel")
 }
 
-async fn review(events: &mut Receiver<Notice>, id: u64, text: &str) -> Result<()> {
+async fn review(events: &mut Receiver<Notice>, id: u64, text: &str) -> Result<Instant> {
     let Some(Notice::Ask(request)) = events.recv().await else {
         return Err("expected trusted review");
     };
@@ -34,7 +34,7 @@ async fn review(events: &mut Receiver<Notice>, id: u64, text: &str) -> Result<()
     {
         return Err("trusted review mismatch");
     }
-    Ok(())
+    Ok(request.until)
 }
 
 fn obsolete(tx: &Sender<Action>, id: u64) -> Result<()> {
@@ -53,7 +53,7 @@ async fn drive(
     png: bool,
 ) -> ControllerResult {
     let started = Instant::now();
-    review(&mut events, 1, "拒绝").await?;
+    let review_until = review(&mut events, 1, "拒绝").await?;
     if crate::tcg() {
         eprintln!("first-review-ms={}", started.elapsed().as_millis());
     }
@@ -128,12 +128,35 @@ async fn drive(
         }
         CALL | SERVICE => {
             let kind = if case == CALL { "call" } else { "service" };
+            // Keep the original immediate duplicate call. The service replay
+            // separately covers the first painted, still unanswered panel.
+            let frame = if case == SERVICE {
+                let sample = tokio::select! {
+                    biased;
+                    notice = events.recv() => return Err(match notice {
+                        None => "replay closed before frame",
+                        Some(Notice::Expired(1)) => "replay review expired",
+                        Some(_) => "unexpected notice before replay",
+                    }),
+                    _ = tokio::time::sleep_until(review_until.into()) => return Err("replay review expired"),
+                    sample = pixels::wait(&frames, pixels::Target::Pending) => sample?,
+                };
+                if Instant::now() >= review_until {
+                    return Err("replay review expired");
+                }
+                Some(sample)
+            } else {
+                None
+            };
             send(
                 &actions,
                 Action::Page(
                     json!({"action":"emit","data":{"name":"check_duplicate","args":[1,kind]}}),
                 ),
             )?;
+            if crate::tcg() {
+                eprintln!("replay-queued-ms={}", started.elapsed().as_millis());
+            }
             // No further host action, close or approval. The duplicate alone
             // must cause a Renderer error and revoke the first request.
             actions.closed().await;
@@ -141,10 +164,11 @@ async fn drive(
                 return Err("duplicate request reached native UI");
             }
             obsolete(&actions, 1)?;
-            Ok((
-                json!({"rejected_duplicate":kind,"pending_revoked":true}),
-                None,
-            ))
+            let mut trace = json!({"rejected_duplicate":kind,"pending_revoked":true});
+            if let Some(frame) = frame {
+                trace["pending_frame"] = frame;
+            }
+            Ok((trace, None))
         }
         _ => Err("case"),
     }
@@ -177,13 +201,35 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     let began = Instant::now();
     let (result, control) = tokio::join!(server, controller);
     eprintln!("controller-ms={}", began.elapsed().as_millis());
-    let verified = loader::finish(case == NORMAL).await?;
+    let wire = loader::finish(case == NORMAL).await;
     let renderer = renderer::RESULT.lock().unwrap().take();
+    let service_calls = services::CALLS.load(Ordering::SeqCst);
+    // Keep independent evidence when a renderer failure masks the controller
+    // or wire result. No payload, request ID or plugin text crosses this path.
+    if crate::tcg() && matches!(case, CALL | SERVICE) {
+        let runtime = match result {
+            Ok(()) => "ok",
+            Err(Fault::Renderer) => "renderer",
+            Err(Fault::Loader(_)) => "loader",
+            Err(Fault::Source) => "source",
+        };
+        eprintln!("replay-runtime={runtime}");
+        eprintln!(
+            "replay-control={}",
+            control.as_ref().err().copied().unwrap_or("ok")
+        );
+        eprintln!("replay-services={service_calls}");
+        if let Ok(report) = &wire {
+            eprintln!("replay-acks={}", report["acknowledgements"]);
+            eprintln!("replay-calls={}", report["calls"]);
+        }
+    }
+    let verified = wire?;
     if renderer != Some(Ok(())) {
         eprintln!("renderer status: {renderer:?}");
         return Err("renderer or disposal");
     }
-    if services::CALLS.load(Ordering::SeqCst) != 0 {
+    if service_calls != 0 {
         return Err("duplicate service reached native handler");
     }
     if !matches!(

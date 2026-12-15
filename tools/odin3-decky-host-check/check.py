@@ -390,7 +390,13 @@ def stage(exe, payload, dest):
 def failed_case(result):
     """Only expose known test fixture stages, never raw stdout, stderr or packets."""
     names = ("pending_shutdown", "deny_then_allow", "replayed_call", "replayed_service", "watchdog_cancel")
-    stage = next((n for n in reversed(names) if b"running-case=" + n.encode() + b"\n" in result.stderr), "before-controller")
+    stages = {b"running-case=" + name.encode(): name for name in names}
+    stage, tail = "before-controller", []
+    for line in result.stderr.splitlines():
+        if line.startswith(b"running-case="):
+            stage, tail = stages.get(line, "before-controller"), []
+        elif stage != "before-controller":
+            tail.append(line)
     message = "test-process-exit"
     try:
         data = json.loads(result.stdout)
@@ -402,18 +408,45 @@ def failed_case(result):
         "cannot go back after timeout", "duplicate request reached native UI",
         "renderer or disposal", "duplicate service reached native handler", "runtime lifecycle",
         "frame dimensions", "synthetic rejection or event mismatch", "synthetic glyph geometry",
-        "native frame wait", "failed wire accounting", "missing mock connection", "mock stopped",
+        "native frame wait", "replay review expired", "stale authorization still reachable",
+        "replay closed before frame", "unexpected notice before replay",
+        "failed wire accounting", "missing mock connection", "mock stopped",
         "directory mismatch", "fixture bytes mismatch", "wire length", "missing exact ACK",
     ):
         message = data["failure"]
     report = {"status": "failed", "stage": stage, "failure": message, "code": result.returncode}
-    tail = result.stderr.rsplit(b"running-case=", 1)[-1].splitlines()
+    replay = stage in ("replayed_call", "replayed_service")
+    if replay:
+        for key, allowed in (
+            ("replay-runtime", ("ok", "renderer", "loader", "source")),
+            ("replay-control", ("ok", "controller channel", "expected trusted review", "trusted review mismatch",
+                                "replay review expired", "native frame wait", "frame dimensions",
+                                "replay closed before frame", "unexpected notice before replay",
+                                "synthetic rejection or event mismatch", "duplicate request reached native UI",
+                                "stale authorization still reachable")),
+        ):
+            values = [value for value in allowed if (key + "=" + value).encode() in tail]
+            if len(values) == 1:
+                report[key] = values[0]
     if message == "renderer or disposal":
         states = ("None", "Some(Err(Unavailable))", "Some(Err(Command))", "Some(Err(Protocol))",
                   "Some(Err(Frame))", "Some(Err(Timeout))", "Some(Err(Exited))", "Some(Err(Cancelled))")
+        if any(f"renderer status: Some(Err(Bridge({code})))".encode() in tail for code in range(72, 76)):
+            states += tuple(f"Some(Err(Bridge({code})))" for code in range(72, 76))
         report["renderer"] = next((s for s in states if b"renderer status: " + s.encode() in tail), "other")
-    if message == "renderer or disposal" or stage == "watchdog_cancel":
-        for token in (b"controller-ms", b"first-review-ms", b"cancel-ms", b"cancel-frame-ms", b"cancel-back-ms"):
+    # A simultaneous Loader failure may have suppressed the renderer status.
+    reasons = {72: "bridge-no-receipt", 73: "bridge-invalid-receipt",
+               74: "bridge-webkit-terminated", 75: "bridge-dispose-failed"}
+    exits = [code for code in reasons if f"bridge-exit={code}".encode() in tail]
+    if len(exits) == 1:
+        report["bridge"] = reasons[exits[0]]
+    if message == "renderer or disposal" or replay or stage == "watchdog_cancel":
+        tokens = [b"controller-ms", b"first-review-ms"]
+        if replay:
+            tokens.extend((b"replay-queued-ms", b"replay-services", b"replay-acks", b"replay-calls"))
+        if stage == "watchdog_cancel":
+            tokens.extend((b"cancel-ms", b"cancel-frame-ms", b"cancel-back-ms"))
+        for token in tokens:
             for raw in tail:
                 name, _, val = raw.partition(b"=")
                 if name == token and val.isdigit() and 1 <= len(val) <= 7:
@@ -457,6 +490,11 @@ def verify_result(web):
             raise ValueError("unexpected Loader activity")
         if not calls and item.get("pending_revoked") is not True:
             raise ValueError("authorization remained active")
+    pending = cases[3].get("pending_frame")
+    if ("pending_frame" in cases[2] or not isinstance(pending, dict)
+            or pending.get("pending") is not True or pending.get("size") != [480, 256]
+            or any(type(v) is not int for v in pending["size"])):
+        raise ValueError("missing service replay frame")
     good = cases[1]
     frame = good.get("frame")
     cancel_frame = cases[4].get("cancel_frame")

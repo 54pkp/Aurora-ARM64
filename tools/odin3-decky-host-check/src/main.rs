@@ -83,6 +83,10 @@ mod renderer {
         output: Sender<Event>,
     ) -> Result<(), real_renderer::Error> {
         let result = real_renderer::run(boot, input, output).await;
+        // No bridge stderr, arbitrary exit values or plugin output.
+        if let Err(real_renderer::Error::Bridge(code @ 72..=75)) = result {
+            eprintln!("bridge-exit={code}");
+        }
         *RESULT.lock().unwrap() = Some(result);
         result
     }
@@ -150,8 +154,7 @@ async fn tests(png: bool) -> Result<Value> {
 fn main() {
     let mode = std::env::args().skip(1).collect::<Vec<_>>();
     if mode == ["--observe"] {
-        let ok = observer::run().is_ok();
-        std::process::exit(i32::from(!ok));
+        std::process::exit(observer::exit_code(observer::run()));
     }
     if !mode.is_empty() && mode != ["--png"] && !tcg() {
         eprintln!("usage: odin3-host-check [--png | --tcg]");

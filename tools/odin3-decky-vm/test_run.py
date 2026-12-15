@@ -22,7 +22,9 @@ class Check(unittest.TestCase):
                                    "host_js_sha256": "a"*64},
                        "handoff": {"ok": True, "steps": 7, "frames": 6, "disposed": True,
                                    "host_js_sha256": "a"*64},
-                       "loader": {"ok": True, "cases": 5}}.get(name)
+                       "loader": {"ok": True, "cases": 5, "mount_budget_s": 48, "native_mount_budget_s": 12,
+                                  "durations_ms": [19] * 5, "first_review_ms": [17] * 5,
+                                  "over_native": [False] * 5, "frame_over_native": True}}.get(name)
                 payload = b""
                 if row is not None:
                     mutate(name, row)
@@ -73,6 +75,43 @@ class Check(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 changed = self.simulate(lambda name, row: row.update({field: value}) if name == "handoff" else None)
                 self.assertFalse(changed.success)
+
+    def test_loader_serial_is_bounded_and_uses_only_fixed_failure_labels(self):
+        for reason in ("bridge-no-receipt", "bridge-invalid-receipt", "bridge-webkit-terminated",
+                       "bridge-dispose-failed"):
+            payload = {"ok": False, "failure": "renderer or disposal", "stage": "replayed_call",
+                       "bridge": reason, "replay-control": "ok", "replay-runtime": "renderer",
+                       "controller-ms": 16789, "first-review-ms": 15810, "replay-acks": 2,
+                       "replay-calls": 0, "replay-services": 0, "ignored": "private",
+                       "renderer": "private", "replay-queued-ms": "private"}
+            packet = b"AURORA-VM loader " + json.dumps(payload).encode() + b"\r\n"
+            self.assertLess(len(packet), 2048)
+            results = run["Results"]("a" * 64)
+            results.index = run["STEPS"].index("loader")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                results.accept(packet)
+            self.assertFalse(results.success)
+            self.assertIn(reason, output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+            self.assertNotIn("private", str(run["loader_wire"](payload)))
+            self.assertEqual(results.index, run["STEPS"].index("start-handoff"))
+
+    def test_loader_rejects_untyped_timings_and_extra_success_text(self):
+        for key, value in [("cases", 5.0), ("durations_ms", [1]*4), ("first_review_ms", [True]*5),
+                           ("over_native", ["private"]*5), ("extra", "private"), ("frame_over_native", 0)]:
+            with self.subTest(key=key):
+                result = self.simulate(lambda n, r: r.update({key: value}) if n == "loader" else None)
+                self.assertTrue(result.finished())
+                self.assertFalse(result.success)
+
+    def test_missing_loader_frame_timing_is_a_reported_failure(self):
+        from types import SimpleNamespace
+        guest = runpy.run_path(str(Path(__file__).with_name("guest.py")))
+        proc = SimpleNamespace(returncode=0, stdout=b"{}", stderr=b"first-review-ms=3\n"*5)
+        item = {"elapsed_ms": 4, "tcg": {"over_native": False, "native_mount_budget_s": 12,
+                                        "mount_budget_s": 48}, "frame": {}}
+        report = guest["loader_result"](proc, {"verify_result": lambda _: [item] * 5})
+        self.assertEqual(report, {"ok": False, "failure": "invalid-loader-report"})
 
     def test_partial_failure_and_fixture_mismatch(self):
         for name, override in (("blank", {"ok": 1}), ("loader", {"cases": 4}),

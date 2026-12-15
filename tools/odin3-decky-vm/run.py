@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 
@@ -11,6 +12,9 @@ STEPS = ("init", "package", "start-blank", "blank", "start-keyboard",
          "keyboard", "start-gallery", "gallery", "start-loader", "loader",
          "start-handoff", "handoff", "complete")
 PREFIX = b"AURORA-VM "
+
+
+loader_wire = runpy.run_path(str(Path(__file__).with_name("guest.py")))["loader_wire"]
 
 
 class Results:
@@ -32,6 +36,8 @@ class Results:
             data = json.loads(payload)
             if type(data) is not dict:
                 raise ValueError("unexpected VM response")
+            if name == "loader":
+                data = loader_wire(data)
             ok = data.get("ok") is True
             if name == "package":
                 ok &= data.get("digest") == self.digest

@@ -53,6 +53,52 @@ class PreflightTests(unittest.TestCase):
             result.stdout = out
             self.assertNotIn("private", str(driver["failed_case"](result)))
 
+    def test_replay_diagnostics_belong_to_last_case_only(self):
+        result = SimpleNamespace(stdout=b'{"failure":"renderer or disposal"}', returncode=1,
+            stderr=(b"running-case=replayed_service\nreplay-calls=8\ncancel-frame-ms=322\n"
+                    b"running-case=replayed_call\nfirst-review-ms=15810\ncontroller-ms=16789\n"
+                    b"renderer status: Some(Err(Exited))\n"))
+        old = driver["failed_case"](result)
+        self.assertEqual(old, dict(status="failed", stage="replayed_call", failure="renderer or disposal",
+                                  renderer="Some(Err(Exited))", code=1,
+                                  **{"controller-ms": 16789, "first-review-ms": 15810}))
+        result.stderr += (b"replay-runtime=renderer\nreplay-control=ok\nreplay-queued-ms=15\n"
+                          b"replay-calls=0\nreplay-services=0\nreplay-acks=2\n"
+                          b"cancel-ms=999\nreplay-calls=private\nreplay-runtime=private\n")
+        self.assertEqual(driver["failed_case"](result), {**old, "replay-runtime": "renderer",
+            "replay-control": "ok", "replay-queued-ms": 15, "replay-calls": 0,
+            "replay-services": 0, "replay-acks": 2})
+
+    def test_only_current_fixed_bridge_exit_is_reported(self):
+        for code, label in [(72, "bridge-no-receipt"), (73, "bridge-invalid-receipt"),
+                            (74, "bridge-webkit-terminated"), (75, "bridge-dispose-failed"),
+                            (0, None), (1, None), ("74 private", None)]:
+            proc = SimpleNamespace(stdout=b'{"failure":"renderer or disposal"}', returncode=1,
+                stderr=(b"running-case=deny_then_allow\nbridge-exit=73\nrunning-case=replayed_call\n"
+                        + f"bridge-exit={code}\n".encode()))
+            self.assertEqual(driver["failed_case"](proc).get("bridge"), label)
+
+    def test_bridge_exit_is_retained_on_parallel_loader_failure(self):
+        for failure in ("failed wire accounting", "renderer or disposal"):
+            proc = SimpleNamespace(stdout=json.dumps({"failure": failure}).encode(), returncode=1,
+                stderr=(b"running-case=replayed_service\nbridge-exit=72\n"
+                        b"renderer status: Some(Err(Bridge(72)))\n"))
+            result = driver["failed_case"](proc)
+            self.assertEqual(result["bridge"], "bridge-no-receipt")
+            if failure == "renderer or disposal":
+                self.assertEqual(result["renderer"], "Some(Err(Bridge(72)))")
+            proc.stderr += b"bridge-exit=75\n"
+            self.assertNotIn("bridge", driver["failed_case"](proc))
+
+    def test_expired_review_does_not_report_a_queued_replay(self):
+        result = SimpleNamespace(stdout=b'{"failure":"replay review expired"}', returncode=1,
+            stderr=(b"running-case=replayed_service\nreplay-control=replay review expired\n"
+                    b"replay-queued-ms=-1\nreplay-acks=99999999\n"))
+        self.assertEqual(driver["failed_case"](result), {
+            "status": "failed", "stage": "replayed_service", "failure": "replay review expired",
+            "code": 1, "replay-control": "replay review expired",
+        })
+
     def test_cancel_timing_is_scoped_and_never_includes_raw_messages(self):
         result = SimpleNamespace(
             stdout=b'{"failure":"renderer or disposal"}', returncode=1,
@@ -291,6 +337,9 @@ class DriverTests(unittest.TestCase):
             idle("watchdog_cancel", watchdog=True, back=True,
                  cancel_frame={"size": [480, 256], "cancelled": True}),
         ]
+        with self.assertRaisesRegex(ValueError, "missing service replay frame"):
+            verify({"passed": True, "cases": cases})
+        cases[3]["pending_frame"] = {"pending": True, "size": [480, 256]}
         verify({"passed": True, "cases": cases})
         for broken in ([], [{}] * 5, cases[:4], cases[::-1]):
             with self.assertRaises(ValueError):
@@ -299,6 +348,11 @@ class DriverTests(unittest.TestCase):
             (good, {"back": False}),
             (good["wire"], {"acknowledgements": 4}),
             (cases[2], {"pending_revoked": False}),
+            (cases[2], {"pending_frame": cases[3]["pending_frame"]}),
+            (cases[3]["pending_frame"], {"pending": 1}),
+            (cases[3]["pending_frame"], {"size": [480, 255]}),
+            (cases[2], {"rejected_duplicate": "service"}),
+            (cases[3]["wire"], {"calls": 1}),
             (cases[0]["wire"], {"calls": 1}),
             (cases[3], {"dismounted": False}),
             (cases[4], {"watchdog": False}),

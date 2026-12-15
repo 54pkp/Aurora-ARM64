@@ -59,8 +59,11 @@ fn packet(reader: &mut impl BufRead, cap: usize) -> Result<Option<(Vec<u8>, Valu
     if n == 0 {
         return Ok(None);
     }
-    if n > cap || bytes.last() != Some(&b'\n') {
+    if n > cap {
         return Err("wire length");
+    }
+    if bytes.last() != Some(&b'\n') {
+        return Err("truncated line");
     }
     let message = serde_json::from_slice(&bytes).map_err(|_| "wire JSON")?;
     Ok(Some((bytes, message)))
@@ -100,6 +103,67 @@ fn expect(case: &str) -> Result<(Vec<Value>, Vec<Value>)> {
         _ => return Err("unknown test case"),
     }
     Ok((requests, commands))
+}
+
+// Only these helper failures have a public meaning. The production
+// renderer redirects stderr to /dev/null, so preserve them in our status.
+const BRIDGE_FAILURES: [(i32, &str); 4] = [
+    (72, "bridge-no-receipt"),
+    (73, "bridge-invalid-receipt"),
+    (74, "bridge-webkit-terminated"),
+    (75, "bridge-dispose-failed"),
+];
+const MISSING: &str = "missing lifecycle event";
+
+fn needs_kill(received: Result<()>) -> bool {
+    // EOF (also mid-header or mid-PNG) leaves no unread output. Killing
+    // here could race the helper's exit and replace its code with a signal.
+    !matches!(
+        received,
+        Ok(()) | Err(MISSING | "truncated line" | "frame truncated")
+    )
+}
+
+fn helper_result(code: Option<i32>, received: Result<()>) -> Result<()> {
+    match code {
+        Some(0) => received,
+        Some(code) => Err(BRIDGE_FAILURES
+            .into_iter()
+            .find_map(|(n, reason)| (n == code).then_some(reason))
+            .unwrap_or("private helper exit")),
+        None => Err("private helper exit"),
+    }
+}
+
+pub(super) fn exit_code(result: Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(reason) => BRIDGE_FAILURES
+            .into_iter()
+            .find_map(|(n, label)| (label == reason).then_some(n))
+            .unwrap_or(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_exit_preserves_bridge_codes_without_accepting_incomplete_frames() {
+        for result in [Err(MISSING), Err("truncated line"), Err("frame truncated")] {
+            assert!(!needs_kill(result));
+            assert!(helper_result(Some(0), result).is_err());
+            for code in 72..=75 {
+                assert_eq!(exit_code(helper_result(Some(code), result)), code);
+            }
+        }
+        for code in [Some(1), Some(71), Some(76), None] {
+            assert_eq!(exit_code(helper_result(code, Ok(()))), 1);
+        }
+        assert!(needs_kill(Err("unexpected web call")));
+        assert!(helper_result(Some(0), Err("message after teardown")).is_err());
+    }
 }
 
 fn frames(
@@ -145,7 +209,7 @@ fn frames(
         }
     }
     if unmounted != 1 || mounted != 1 || remaining.next().is_some() {
-        return Err("missing lifecycle event");
+        return Err(MISSING);
     }
     Ok(())
 }
@@ -202,13 +266,10 @@ pub fn run() -> Result<()> {
         Err("dispose missing")
     });
     let received = frames(output, &seen, requests);
-    if received.is_err() {
+    if needs_kill(received) {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|_| "wait failed")?;
-    received?;
-    if !status.success() {
-        return Err("private helper exit");
-    }
+    helper_result(status.code(), received)?;
     commands.join().map_err(|_| "observer lost input")?
 }
