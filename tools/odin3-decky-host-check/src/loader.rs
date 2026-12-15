@@ -1,0 +1,133 @@
+//! The production Decky RPC implementation over a memory-only WebSocket pair.
+//! This crate does not compile loader.rs's discovery, token, or TCP connector.
+use super::{NAME, VERSION, inventory::valid_label};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::{sync::Mutex, task::JoinHandle};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, protocol::Role},
+};
+
+include!(concat!(env!("OUT_DIR"), "/protocol.rs"));
+include!(concat!(env!("OUT_DIR"), "/standard_module.rs"));
+
+type Socket = WebSocketStream<tokio::io::DuplexStream>;
+static GATES: AtomicU64 = AtomicU64::new(0);
+static SERVER: std::sync::Mutex<Option<JoinHandle<crate::Result<Report>>>> =
+    std::sync::Mutex::new(None);
+
+async fn check_session() -> Result<(), Failure> {
+    GATES.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+async fn connect() -> Result<Socket, Failure> {
+    let (a, b) = tokio::io::duplex(512);
+    let client = Socket::from_raw_socket(a, Role::Client, None).await;
+    let peer = Socket::from_raw_socket(b, Role::Server, None).await;
+    let mut runner = SERVER.lock().unwrap();
+    if runner.is_some() {
+        return Err(Failure::Busy);
+    }
+    *runner = Some(tokio::spawn(serve(peer)));
+    Ok(client)
+}
+
+#[derive(Default, serde::Serialize)]
+struct Report {
+    inventories: u64,
+    disabled_checks: u64,
+    calls: u64,
+    acknowledgements: u64,
+    emitted: u64,
+    closed: bool,
+}
+async fn send(socket: &mut Socket, v: Value) -> crate::Result<()> {
+    socket
+        .send(Message::Text(v.to_string().into()))
+        .await
+        .map_err(|_| "synthetic response")
+}
+async fn receive(socket: &mut Socket) -> crate::Result<Option<Value>> {
+    match socket.next().await {
+        Some(Ok(Message::Text(s))) => serde_json::from_str(&s)
+            .map(Some)
+            .map_err(|_| "non-JSON RPC"),
+        Some(Ok(Message::Close(_))) => Ok(None),
+        _ => Err("interrupted RPC"),
+    }
+}
+async fn serve(mut socket: Socket) -> crate::Result<Report> {
+    let mut record = Report::default();
+    let mut ids = std::collections::HashSet::new();
+    while let Some(msg) = receive(&mut socket).await? {
+        let id = msg["id"].as_u64().ok_or("missing RPC id")?;
+        if !ids.insert(id) {
+            return Err("duplicate RPC id");
+        }
+        let result = match record.acknowledgements {
+            0 | 2 if msg == json!({"type":0,"id":id,"route":"loader/get_plugins","args":[]}) => {
+                record.inventories += 1;
+                json!([{"name":NAME,"version":VERSION,"disabled":false,"load_type":1}])
+            }
+            1 | 3
+                if msg
+                    == json!({"type":0,"id":id,"route":"utilities/settings/get","args":["disabled_plugins",[]]}) =>
+            {
+                record.disabled_checks += 1;
+                json!([])
+            }
+            4 if msg
+                == json!({"type":0,"id":id,"route":"loader/call_plugin_method","args":[NAME,"apply_probe","确认",7]}) =>
+            {
+                record.calls += 1;
+                // Events precede the RPC result. A foreign event of the same
+                // name would settle the plugin's promise with the wrong text.
+                for (plugin, text) in [("Unrelated fixture", "错误"), (NAME, "事件")] {
+                    send(
+                        &mut socket,
+                        json!({"type":5,"event":"loader/plugin_event","args":[{
+                          "plugin":plugin,"event":"progress","args":[text,17]
+                        }]}),
+                    )
+                    .await?;
+                    record.emitted += 1;
+                }
+                json!({"text":"确认回执"})
+            }
+            _ => return Err("unexpected method, approval, order or arguments"),
+        };
+        send(&mut socket, json!({"type":1,"id":id,"result":result})).await?;
+        if receive(&mut socket).await? != Some(json!({"type":3,"id":id})) {
+            return Err("missing exact ACK");
+        }
+        record.acknowledgements += 1;
+    }
+    record.closed = true;
+    Ok(record)
+}
+
+pub(super) async fn finish(approved: bool) -> crate::Result<Value> {
+    let server = SERVER
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or("missing mock connection")?;
+    let r = server.await.map_err(|_| "mock stopped")??;
+    let n = u64::from(approved);
+    if r.inventories != 1 + n
+        || r.disabled_checks != 1 + n
+        || r.calls != n
+        || r.acknowledgements != 2 + 3 * n
+        || r.emitted != 2 * n
+        || !r.closed
+        || GATES.swap(0, Ordering::SeqCst) != n
+    {
+        return Err("failed wire accounting");
+    }
+    Ok(json!(r))
+}

@@ -1,0 +1,407 @@
+//! Ephemeral loopback sockets only. No service discovery or real settings.
+use super::super::super::inventory::Status;
+use super::*;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+const LIMIT_TEST: Duration = Duration::from_secs(4);
+const SHORT: Duration = Duration::from_millis(200);
+
+fn plugin(name: &str) -> Plugin {
+    Plugin {
+        name: name.into(),
+        version: Some("1".into()),
+        api_version: Some(1),
+        root: false,
+        status: Status::Unknown,
+        loaded_version: None,
+    }
+}
+
+// C has been disabled dynamically. Loader.get_plugins still claims it is
+// enabled. X is no longer installed, but its saved preferences must survive.
+fn data() -> Value {
+    json!({
+        "version":{"current":"v3.3.1","remote":{"name":"must not be used"}},
+        "plugins":[
+            {"name":"A","version":"1","load_type":1,"disabled":false},
+            {"name":"B","version":"1","load_type":1,"disabled":false},
+            {"name":"C","version":"1","load_type":1,"disabled":false}
+        ],
+        "pluginOrder":["B","X","A"], "hiddenPlugins":["X","B"],
+        "disabled_plugins":["C"], "sortPlugins":false
+    })
+}
+
+struct Peer(Socket);
+
+async fn sockets() -> (Socket, Peer) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let (client, server) = (client.unwrap(), server.unwrap().0);
+    client.set_nodelay(true).unwrap();
+    server.set_nodelay(true).unwrap();
+    (
+        Socket::from_raw_socket(client, Role::Client, None).await,
+        Peer(Socket::from_raw_socket(server, Role::Server, None).await),
+    )
+}
+
+impl Peer {
+    async fn receive(&mut self) -> Value {
+        let Some(Ok(Message::Text(raw))) = self.0.next().await else {
+            panic!("expected management frame")
+        };
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    async fn send(&mut self, msg: Value) {
+        self.0.send(Message::Text(msg.to_string().into())).await.unwrap();
+    }
+
+    async fn expect(&mut self, route: &str, args: Value) -> u64 {
+        let msg = self.receive().await;
+        let id = msg["id"].as_u64().unwrap();
+        assert_eq!(msg, json!({"type":0,"id":id,"route":route,"args":args}));
+        id
+    }
+
+    async fn answer(&mut self, id: u64, result: &Value) {
+        self.send(json!({"type":1,"id":id,"result":result})).await;
+        assert_eq!(self.receive().await, json!({"type":3,"id":id}));
+    }
+
+    async fn snapshot(&mut self, values: &Value) {
+        let id = self.expect("updater/get_version_info", json!([])).await;
+        self.send(json!({"type":1,"id":0,"result":"unrelated"})).await;
+        self.send(json!({"type":5,"event":"loader/plugin_event","args":[{}]})).await;
+        self.answer(id, &values["version"]).await;
+        let id = self.expect("loader/get_plugins", json!([])).await;
+        self.answer(id, &values["plugins"]).await;
+        for key in ["pluginOrder", "hiddenPlugins", "disabled_plugins", "sortPlugins"] {
+            let default = if key == "sortPlugins" { json!(false) } else { json!([]) };
+            let id = self.expect("utilities/settings/get", json!([key, default])).await;
+            self.answer(id, &values[key]).await;
+        }
+    }
+
+    async fn closed(&mut self) {
+        assert!(matches!(self.0.next().await, None | Some(Err(_) | Ok(Message::Close(_)))));
+    }
+}
+
+async fn read(values: &Value) -> Snapshot {
+    let (mut client, mut peer) = sockets().await;
+    let mut wire = Wire {
+        socket: &mut client,
+        expected: None,
+        observed: false,
+    };
+    let (snapshot, ()) = tokio::join!(wire.snapshot(), peer.snapshot(values));
+    snapshot.unwrap()
+}
+
+async fn run(test: impl Future<Output = ()>) {
+    timeout(LIMIT_TEST, test).await.expect("private mock stalled");
+}
+
+#[tokio::test]
+async fn inventory_merges_disabled_flags_keeps_hidden_entries_and_respects_order() {
+    run(async {
+        let mut values = data();
+        values["plugins"][0]["disabled"] = json!(true);
+        let state = read(&values).await;
+        assert_eq!(state.loader_version(), "v3.3.1");
+        assert_eq!(
+            state.plugins().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["C", "B", "A"]
+        );
+        assert!(state.plugins()[0].disabled && state.plugins()[2].disabled);
+        assert!(state.plugins()[1].hidden);
+        values["sortPlugins"] = json!(true);
+        let state = read(&values).await;
+        assert!(state.alphabetical());
+        assert_eq!(state.plugins()[0].name, "A");
+        assert!(state.prepare(&plugin("B"), Action::MoveUp).is_err());
+        assert!(state.set_alphabetical(true).is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plans_reject_stale_versions_invalid_transitions_and_frozen_npu() {
+    run(async {
+        let mut values = data();
+        let state = read(&values).await;
+        let mut stale = plugin("A");
+        stale.version = Some("2".into());
+        assert!(matches!(state.prepare(&stale, Action::Disable), Err(Failure::Version)));
+        for (name, action) in [
+            ("A", Action::Enable),
+            ("B", Action::Hide),
+            ("C", Action::Disable),
+            ("C", Action::Reload),
+            ("C", Action::Hide),
+            ("C", Action::MoveUp),
+            ("A", Action::MoveDown),
+            ("missing", Action::Hide),
+        ] {
+            assert!(state.prepare(&plugin(name), action).is_err());
+        }
+        values["version"]["current"] = json!("v3.3.2");
+        assert!(matches!(read(&values).await.set_alphabetical(true), Err(Failure::Version)));
+        let mut values = data();
+        values["plugins"][0]["name"] = json!("Odin3 NPU Power");
+        let frozen = read(&values).await;
+        for action in [Action::Disable, Action::Enable, Action::Reload] {
+            assert!(matches!(
+                frozen.prepare(&plugin("Odin3 NPU Power"), action),
+                Err(Failure::Rejected)
+            ));
+        }
+    })
+    .await;
+}
+
+#[test]
+fn a_hidden_manifest_cannot_shadow_the_native_target() {
+    let home = tempfile::tempdir().unwrap();
+    let hidden = home.path().join("homebrew/plugins/.backup");
+    std::fs::create_dir_all(&hidden).unwrap();
+    assert_eq!(check_manifest_dirs(home.path()), Ok(()));
+    std::fs::write(hidden.join("plugin.json"), br#"{"name":"A"}"#).unwrap();
+    assert_eq!(check_manifest_dirs(home.path()), Err(Failure::Unavailable));
+}
+
+#[test]
+fn malformed_or_unbounded_preferences_cannot_be_written_back() {
+    for invalid in [
+        json!(null),
+        json!(["A", false]),
+        json!(["A", "A"]),
+        json!([""]),
+        json!(["break\nline"]),
+    ] {
+        assert_eq!(names(invalid), Err(Failure::Invalid));
+    }
+    assert!(names(json!((0..=MAX_NAMES).map(|i| i.to_string()).collect::<Vec<_>>())).is_err());
+}
+
+#[tokio::test]
+async fn local_activation_rechecks_root_manifest_version_and_uniqueness() {
+    run(async {
+        let plan = read(&data()).await.prepare(&plugin("C"), Action::Enable).unwrap();
+        let Change::Lifecycle(target) = plan.change else { panic!() };
+        let mut local = Inventory {
+            plugins: vec![plugin("C")],
+            ..Default::default()
+        };
+        assert_eq!(target.verify_local(&local), Ok(()));
+        local.plugins[0].root = true;
+        assert_eq!(target.verify_local(&local), Err(Failure::Version));
+        local.plugins[0] = plugin("C");
+        local.plugins[0].api_version = None;
+        assert!(target.verify_local(&local).is_err());
+        local.plugins[0] = plugin("C");
+        local.plugins[0].version = None;
+        assert!(target.verify_local(&local).is_err());
+        local.plugins[0] = plugin("C");
+        local.unreadable = 1;
+        assert!(target.verify_local(&local).is_err());
+        local.unreadable = 0;
+        local.plugins.push(plugin("C"));
+        assert!(target.verify_local(&local).is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn preference_changes_each_use_one_fixed_write_then_read_back() {
+    run(async {
+        let values = data();
+        let state = read(&values).await;
+        for (plan, key, value) in [
+            (
+                state.prepare(&plugin("A"), Action::Hide).unwrap(),
+                "hiddenPlugins",
+                json!(["X", "B", "A"]),
+            ),
+            (
+                state.prepare(&plugin("B"), Action::Show).unwrap(),
+                "hiddenPlugins",
+                json!(["X"]),
+            ),
+            (
+                state.prepare(&plugin("A"), Action::MoveUp).unwrap(),
+                "pluginOrder",
+                json!(["C", "A", "X", "B"]),
+            ),
+            (
+                state.prepare(&plugin("C"), Action::MoveDown).unwrap(),
+                "pluginOrder",
+                json!(["B", "C", "X", "A"]),
+            ),
+            (state.set_alphabetical(true).unwrap(), "sortPlugins", json!(true)),
+        ] {
+            let (mut socket, mut peer) = sockets().await;
+            let mut next = values.clone();
+            next[key] = value.clone();
+            let server = async {
+                peer.snapshot(&values).await;
+                let id = peer.expect("utilities/settings/set", json!([key, value])).await;
+                peer.answer(id, &Value::Null).await;
+                peer.snapshot(&next).await;
+            };
+            let (out, ()) = tokio::join!(plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT), server);
+            let Outcome::Verified(after) = out.unwrap() else {
+                panic!("missing readback")
+            };
+            assert_eq!(after, read(&next).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn enable_disable_and_reload_require_matching_event_and_readback() {
+    run(async {
+        let values = data();
+        let state = read(&values).await;
+        for (name, action, route) in [
+            ("C", Action::Enable, "utilities/enable_plugin"),
+            ("A", Action::Disable, "utilities/disable_plugin"),
+            ("B", Action::Reload, "loader/reload_plugin"),
+        ] {
+            let plan = state.prepare(&plugin(name), action).unwrap();
+            let (mut socket, mut peer) = sockets().await;
+            let mut next = values.clone();
+            let server = async {
+                peer.snapshot(&values).await;
+                let id = peer.expect(route, json!([name])).await;
+                if action == Action::Disable {
+                    next["disabled_plugins"] = json!(["C", "A"]);
+                    peer.send(json!({"type":5,"event":"loader/disable_plugin","args":[name]}))
+                        .await;
+                }
+                peer.answer(id, &Value::Null).await;
+                if action != Action::Disable {
+                    if action == Action::Enable {
+                        next["disabled_plugins"] = json!([]);
+                    }
+                    peer.send(json!({"type":5,"event":"loader/import_plugin","args":[name,"1",1,true,15000]}))
+                        .await;
+                }
+                peer.snapshot(&next).await;
+            };
+            let (out, ()) = tokio::join!(plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT), server);
+            let Outcome::Verified(after) = out.unwrap() else {
+                panic!("not verified")
+            };
+            assert_eq!(after, read(&next).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_plan_or_failed_native_gate_never_dispatches() {
+    run(async {
+        let state = read(&data()).await;
+        for stale in [false, true] {
+            let (mut socket, mut peer) = sockets().await;
+            let mut before = data();
+            if stale {
+                before["hiddenPlugins"] = json!([]);
+            }
+            let plan = state.prepare(&plugin("A"), Action::Disable).unwrap();
+            let worker = async {
+                let result = plan
+                    .apply_on(&mut socket, async { Err(Failure::Steam) }, LIMIT_TEST, SHORT)
+                    .await;
+                assert!(matches!(
+                    (stale, result),
+                    (true, Err(Failure::Unavailable)) | (false, Err(Failure::Steam))
+                ));
+                drop(socket);
+            };
+            tokio::join!(worker, async {
+                peer.snapshot(&before).await;
+                peer.closed().await;
+            });
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn queue_ack_alone_is_not_a_verified_reload() {
+    run(async {
+        let state = read(&data()).await;
+        let plan = state.prepare(&plugin("A"), Action::Reload).unwrap();
+        let (mut socket, mut peer) = sockets().await;
+        let worker = async {
+            assert!(matches!(
+                plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT).await,
+                Ok(Outcome::Queued)
+            ));
+            drop(socket);
+        };
+        tokio::join!(worker, async {
+            peer.snapshot(&data()).await;
+            let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
+            peer.answer(id, &Value::Null).await;
+            peer.closed().await;
+        });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lost_error_timeout_and_mismatched_readback_never_repeat_a_write() {
+    run(async {
+        let state = read(&data()).await;
+        for mode in ["lost", "timeout", "rejected", "changed", "wrong-event"] {
+            let plan = state.prepare(&plugin("A"), Action::Hide).unwrap();
+            let (mut socket, mut peer) = sockets().await;
+            let worker = async {
+                let outcome = plan.apply_on(&mut socket, async { Ok(()) }, SHORT, SHORT).await;
+                assert!(matches!(outcome, Ok(Outcome::Unknown)));
+                drop(socket);
+            };
+            let server = async move {
+                peer.snapshot(&data()).await;
+                let id = peer
+                    .expect("utilities/settings/set", json!(["hiddenPlugins", ["X", "B", "A"]]))
+                    .await;
+                match mode {
+                    "lost" => return,
+                    "timeout" => {}
+                    "rejected" => {
+                        peer.send(json!({"type":-1,"id":id,"error":{"traceback":"private"}})).await;
+                        assert_eq!(peer.receive().await, acknowledge(id));
+                    }
+                    "changed" => {
+                        peer.answer(id, &Value::Null).await;
+                        peer.snapshot(&data()).await;
+                    }
+                    _ => {
+                        peer.send(json!({"type":5,"event":"loader/import_plugin","args":["B","1"]}))
+                            .await
+                    }
+                }
+                peer.closed().await;
+            };
+            tokio::join!(worker, server);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_management_respects_shared_socket_lease() {
+    run(async {
+        let _lease = CONNECTION.lock().await;
+        assert!(matches!(inspect().await, Err(Failure::Busy | Failure::Session)));
+    })
+    .await;
+}

@@ -1,0 +1,179 @@
+//! Trusted synthetic controller. Use actual declarations and the unedited
+//! runtime::run (and therefore serve/Queue/rpc/reply) for every scenario.
+use super::{
+    CALL, CANCEL, CLOSED, H, NAME, NORMAL, Result, SERVICE, VERSION, W,
+    inventory::{Plugin, Status},
+    loader, pixels, renderer, services,
+};
+use egui::ColorImage;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::Instant,
+};
+use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
+include!(concat!(env!("OUT_DIR"), "/runtime_module.rs"));
+use runtime::Fault;
+include!(concat!(env!("OUT_DIR"), "/parent.rs"));
+
+pub(super) struct Stale(Sender<Action>, u64);
+type ControllerResult = Result<(Value, Option<Stale>)>;
+
+fn send(actions: &Sender<Action>, action: Action) -> Result<()> {
+    actions.try_send(action).map_err(|_| "controller channel")
+}
+
+async fn review(events: &mut Receiver<Notice>, id: u64, text: &str) -> Result<()> {
+    let Some(Notice::Ask(request)) = events.recv().await else {
+        return Err("expected trusted review");
+    };
+    if request.method != "apply_probe"
+        || request.id != id
+        || request.args != json!([text, 7]).to_string()
+        || request.until <= Instant::now()
+    {
+        return Err("trusted review mismatch");
+    }
+    Ok(())
+}
+
+fn obsolete(tx: &Sender<Action>, id: u64) -> Result<()> {
+    match tx.try_send(Action::Decide(id, true)) {
+        Err(TrySendError::Closed(_)) => Ok(()),
+        _ => Err("stale authorization still reachable"),
+    }
+}
+
+async fn drive(
+    case: &str,
+    actions: Sender<Action>,
+    mut events: Receiver<Notice>,
+    frames: Arc<Mutex<Option<ColorImage>>>,
+    stale: Option<Stale>,
+    png: bool,
+) -> ControllerResult {
+    review(&mut events, 1, "拒绝").await?;
+    match case {
+        CLOSED => {
+            // Close the trusted surface with an unanswered approval. Keep
+            // its sender alive, then try it both now and in the next tab.
+            drop(events);
+            // Queue a late response in the same scheduling turn as closing.
+            // It must not reach Loader even before receiver teardown.
+            let _ = actions.try_send(Action::Decide(1, true));
+            actions.closed().await;
+            obsolete(&actions, 1)?;
+            Ok((json!({"pending_revoked":true}), Some(Stale(actions, 1))))
+        }
+        NORMAL => {
+            let Stale(old, id) = stale.ok_or("missing stale sender")?;
+            obsolete(&old, id)?;
+            send(&actions, Action::Decide(1, false))?;
+            send(&actions, Action::Decide(1, true))?; // already rejected
+            review(&mut events, 2, "确认").await?;
+            send(&actions, Action::Decide(2, true))?;
+            send(&actions, Action::Decide(2, true))?; // already consumed
+            let image = pixels::wait(&frames, png).await?;
+            send(
+                &actions,
+                Action::Page(json!({"action":"key","data":"back"})),
+            )?;
+            if !matches!(events.recv().await, Some(Notice::Back)) {
+                return Err("back not delivered");
+            }
+            actions.closed().await;
+            Ok((
+                json!({"reopened_id_isolated":true,"rejected":1,"approved":1,"replays_ignored":2,"back":true,"frame":image}),
+                None,
+            ))
+        }
+        CANCEL => {
+            send(
+                &actions,
+                Action::Page(json!({"action":"emit","data":{"name":"expire_probe","args":[]}})),
+            )?;
+            if !matches!(events.recv().await, Some(Notice::Expired(1))) {
+                return Err("JS cancellation not seen by controller");
+            }
+            send(&actions, Action::Decide(1, true))?;
+            send(
+                &actions,
+                Action::Page(json!({"action":"key","data":"back"})),
+            )?;
+            if !matches!(events.recv().await, Some(Notice::Back)) {
+                return Err("cannot go back after timeout");
+            }
+            actions.closed().await;
+            Ok((
+                json!({"watchdog":true,"pending_revoked":true,"back":true}),
+                None,
+            ))
+        }
+        CALL | SERVICE => {
+            let kind = if case == CALL { "call" } else { "service" };
+            send(
+                &actions,
+                Action::Page(
+                    json!({"action":"emit","data":{"name":"check_duplicate","args":[1,kind]}}),
+                ),
+            )?;
+            // No further host action, close or approval. The duplicate alone
+            // must cause a Renderer error and revoke the first request.
+            actions.closed().await;
+            if events.try_recv().is_ok() {
+                return Err("duplicate request reached native UI");
+            }
+            obsolete(&actions, 1)?;
+            Ok((
+                json!({"rejected_duplicate":kind,"pending_revoked":true}),
+                None,
+            ))
+        }
+        _ => Err("case"),
+    }
+}
+
+pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> ControllerResult {
+    let plugin = Plugin {
+        name: NAME.into(),
+        version: Some(VERSION.into()),
+        api_version: Some(1),
+        root: false,
+        status: Status::Loaded,
+        loaded_version: Some(VERSION.into()),
+    };
+    let info = json!({"language":"schinese","messages":{},"check_case":case});
+    let (tx, rx) = mpsc::channel(8);
+    let (post, events) = mpsc::channel(8);
+    let frames = Arc::new(Mutex::new(None));
+    let client = runtime::Client {
+        events: post,
+        ctx: egui::Context::default(),
+        frames: frames.clone(),
+    };
+    // fixture=false is intentional. Only the in-memory connector exists in
+    // this binary, so the complete production authorization path executes.
+    let server = runtime::run(plugin, info, false, [W, H], rx, &client);
+    let controller = drive(case, tx, events, frames, stale, png);
+    let (result, control) = tokio::join!(server, controller);
+    let verified = loader::finish(case == NORMAL).await?;
+    let renderer = renderer::RESULT.lock().unwrap().take();
+    if renderer != Some(Ok(())) {
+        eprintln!("renderer status: {renderer:?}");
+        return Err("renderer or disposal");
+    }
+    if services::CALLS.load(Ordering::SeqCst) != 0 {
+        return Err("duplicate service reached native handler");
+    }
+    if !matches!(
+        (case, result),
+        (NORMAL | CLOSED | CANCEL, Ok(())) | (CALL | SERVICE, Err(Fault::Renderer))
+    ) {
+        eprintln!("runtime status: {result:?}");
+        return Err("runtime lifecycle");
+    }
+    let (mut trace, old) = control?;
+    trace["wire"] = verified;
+    trace["dismounted"] = Value::Bool(true);
+    Ok((trace, old))
+}

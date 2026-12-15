@@ -1,5 +1,6 @@
 //! Inspect Decky metadata only. Never import a plugin, start its backend or open its settings.
 
+#[cfg(test)]
 use super::loader::Loaded;
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
@@ -157,6 +158,7 @@ impl Inventory {
 
     // Decky identifies plugins by manifest name, never by the directory name.
     // Only a matched, successful Loader reply can assign a runtime status.
+    #[cfg(test)]
     pub fn match_loaded(&mut self, list: &[Loaded]) {
         for plugin in &mut self.plugins {
             let found = list.iter().find(|p| p.name == plugin.name);

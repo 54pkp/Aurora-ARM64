@@ -1,0 +1,255 @@
+"""Test the offline build driver with inert bytes. No child process is launched."""
+
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+driver = runpy.run_path(str(Path(__file__).with_name("check.py")))
+Invalid = driver["Prerequisite"]
+BIN = driver["BIN"]
+TARGET = driver["TARGET"]
+
+
+class DriverTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        self.source = self.repo / "packaging/odin3/decky"
+        self.host = self.repo / "dist/Aurora/libexec/decky"
+        self.out = self.repo / "synthetic"
+        self.args = SimpleNamespace(host=self.host, out=self.out)
+        self.host.mkdir(parents=True)
+        (self.source / "dist").mkdir(parents=True)
+        self.payload = {
+            "start-host": b"--unshare-all --clearenv --die-with-parent",
+            "bridge.py": b"synthetic bridge",
+            "host.js": b"AuroraDecky fixture",
+            "NOTICE": b"synthetic notice",
+        }
+        for name, data in self.payload.items():
+            folder = (
+                self.source / "dist" if name in ("host.js", "NOTICE") else self.source
+            )
+            (folder / name).write_bytes(data)
+            (self.host / name).write_bytes(data)
+
+    def test_packaged_and_local_frontend_must_agree(self):
+        get = driver["roots"]
+        self.assertEqual(
+            get(self.repo, self.args, self.source / "dist")[1], self.payload
+        )
+        local = SimpleNamespace(host=None, out=self.out)
+        self.assertEqual(get(self.repo, local, self.source / "dist")[1], self.payload)
+        extra = self.host / "extra"
+        extra.write_bytes(b"not shipped")
+        with self.assertRaises(Invalid):
+            get(self.repo, self.args, self.source / "dist")
+        extra.unlink()
+        for name, data in self.payload.items():
+            item = self.host / name
+            item.write_bytes(data + b" stale")
+            with self.subTest(name=name), self.assertRaises(Invalid):
+                get(self.repo, self.args, self.source / "dist")
+            item.write_bytes(data)
+        (self.source / "dist/host.js").unlink()
+        with self.assertRaises(Invalid):
+            get(self.repo, self.args, self.source / "dist")
+
+    def test_rebuild_is_private_and_refuses_mismatched_node_modules(self):
+        for directory in ("ui", "services"):
+            (self.source / directory).mkdir()
+        (self.source / "ui/focus.js").write_bytes(b"fresh source")
+        (self.source / "build.mjs").write_bytes(b"synthetic frontend builder")
+        lock = {}
+        for name in (
+            "esbuild",
+            "react",
+            "react-dom",
+            "scheduler",
+            "@esbuild/linux-arm64",
+        ):
+            rel = "node_modules/" + name
+            lock[rel] = {"version": "1.0.0"}
+            package = self.source / rel
+            package.mkdir(parents=True)
+            (package / "package.json").write_text(json.dumps(lock[rel]))
+        (self.source / "package-lock.json").write_text(json.dumps({"packages": lock}))
+        self.out.mkdir()
+        with (
+            patch.object(shutil, "which", return_value="node"),
+            patch.object(subprocess, "run") as run,
+        ):
+            dest = driver["frontend"](self.repo, self.out)
+            self.assertEqual(dest, self.out / "dist")
+            self.assertFalse(dest.exists())
+            self.assertEqual((self.out / "ui/focus.js").read_bytes(), b"fresh source")
+            self.assertEqual(
+                (self.source / "dist/host.js").read_bytes(), self.payload["host.js"]
+            )
+            self.assertEqual(run.call_args.args[0], ["node", "build.mjs"])
+            self.assertEqual(run.call_args.kwargs["cwd"], self.out)
+            self.assertEqual(run.call_args.kwargs["env"]["npm_config_offline"], "true")
+            (self.source / "node_modules/esbuild/package.json").write_bytes(
+                b'{"version":"2"}'
+            )
+            with self.assertRaises(Invalid):
+                driver["frontend"](self.repo, self.repo / "different")
+            self.assertEqual(run.call_count, 1)
+
+    def test_protect_sources_artifacts_and_existing_directories(self):
+        for name in ("apps/out", "tools/out", "dist/test", "packaging/test", "dist"):
+            self.args.out = self.repo / name
+            with self.subTest(name=name), self.assertRaises(Invalid):
+                driver["roots"](self.repo, self.args, self.source / "dist")
+
+    def test_reject_non_file_empty_and_oversize_content(self):
+        for item in (self.host, self.out):
+            with self.assertRaises(Invalid):
+                driver["regular"](item)
+        self.out.write_bytes(b"")
+        with self.assertRaises(Invalid):
+            driver["regular"](self.out)
+        self.out.write_bytes(b"123")
+        with self.assertRaises(Invalid):
+            driver["regular"](self.out, limit=2)
+
+    def test_cargo_cache_is_separate_and_local_mode_cannot_stage_or_build_for_arm(self):
+        location = driver["build_directory"]
+        target = self.repo / "target"
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}):
+            key = "ODIN3_DECKY_CHECK_TARGET_DIR"
+            os.environ.pop(key, None)
+            expected = target / "odin-decky-check-build"
+            self.assertEqual(location(self.repo), expected)
+            with patch.object(subprocess, "run") as run:
+                driver["build"](self.repo)
+            self.assertEqual(run.call_count, 2)
+            for step, arg in zip(run.call_args_list, ("test", "run")):
+                argv = step.args[0]
+                self.assertIn(arg, argv)
+                self.assertTrue({"--locked", "--offline"} <= set(argv))
+                self.assertNotIn("--target", argv)
+                self.assertEqual(step.kwargs["env"]["CARGO_TARGET_DIR"], str(expected))
+            for denied in (
+                self.repo,
+                target,
+                target / "release",
+                target / TARGET / "debug",
+            ):
+                os.environ[key] = str(denied)
+                with self.assertRaises(Invalid):
+                    location(self.repo)
+
+    def test_wrong_architecture_or_live_loader_marker_fails(self):
+        header = b"\x7fELF\x02\x01" + bytes(12)
+        arm = header + (183).to_bytes(2, "little")
+        driver["verify_elf"](arm)
+        for data in (
+            header + b"\x3e\x00",
+            arm + b"/auth/token",
+            arm + b"127.0.0.1:1337",
+        ):
+            with self.assertRaises(Invalid):
+                driver["verify_elf"](data)
+
+    def test_archive_is_deterministic_and_rejects_changed_inputs(self):
+        stage = driver["stage"]
+        with self.assertRaises(Invalid):
+            stage(b"missing fixture", self.payload, self.out)
+        self.assertFalse(self.out.exists())
+        exe = (driver["HERE"] / "start-host").read_bytes() + b"".join(
+            self.payload.values()
+        )
+        one, first = stage(exe, self.payload, self.out)
+        _, second = stage(
+            exe, dict(reversed(self.payload.items())), self.repo / "alternate"
+        )
+        self.assertEqual(first, second)
+        with tarfile.open(self.out / (BIN + ".tar.gz")) as archive:
+            self.assertEqual(len(archive.getmembers()), 7)
+            for entry in archive:
+                self.assertTrue(entry.isfile())
+                self.assertEqual(
+                    archive.extractfile(entry).read(), (one / entry.name).read_bytes()
+                )
+                self.assertEqual(entry.mtime, 0)
+                expected = (
+                    0o755
+                    if entry.name == BIN or entry.name.endswith("/start-host")
+                    else 0o644
+                )
+                self.assertEqual(entry.mode, expected)
+
+    def test_reports_cannot_pass_by_count_alone(self):
+        verify = driver["verify_result"]
+
+        def idle(name, **kwargs):
+            return dict(
+                case=name,
+                dismounted=True,
+                pending_revoked=True,
+                wire={
+                    "inventories": 1,
+                    "disabled_checks": 1,
+                    "calls": 0,
+                    "acknowledgements": 2,
+                    "emitted": 0,
+                    "closed": True,
+                },
+                **kwargs,
+            )
+
+        good = {
+            "case": "deny_then_allow",
+            "dismounted": True,
+            "approved": 1,
+            "rejected": 1,
+            "reopened_id_isolated": True,
+            "replays_ignored": 2,
+            "back": True,
+            "frame": {"size": [480, 256], "label": "确认回执事件"},
+            "wire": {
+                "inventories": 2,
+                "disabled_checks": 2,
+                "calls": 1,
+                "acknowledgements": 5,
+                "emitted": 2,
+                "closed": True,
+            },
+        }
+        cases = [
+            idle("pending_shutdown"),
+            good,
+            idle("replayed_call", rejected_duplicate="call"),
+            idle("replayed_service", rejected_duplicate="service"),
+            idle("watchdog_cancel", watchdog=True, back=True),
+        ]
+        verify({"passed": True, "cases": cases})
+        for broken in ([], [{}] * 5, cases[:4], cases[::-1]):
+            with self.assertRaises(ValueError):
+                verify({"passed": True, "cases": broken})
+        for node, change in [
+            (good, {"back": False}),
+            (good["wire"], {"acknowledgements": 4}),
+            (cases[2], {"pending_revoked": False}),
+            (cases[0]["wire"], {"calls": 1}),
+            (cases[3], {"dismounted": False}),
+            (cases[4], {"watchdog": False}),
+            (cases[4]["wire"], {"calls": 1}),
+            (good["frame"], {"label": "�"}),
+        ]:
+            with patch.dict(node, change), self.assertRaises(ValueError):
+                verify({"passed": True, "cases": cases})
+
+
+if __name__ == "__main__":
+    unittest.main()

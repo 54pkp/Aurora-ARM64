@@ -1,0 +1,329 @@
+//! Map the single primary contact into the rendered WebKit page. The
+//! compositor can deliver a complete swipe between two egui frames.
+use egui::{Event, InputState, PointerButton, Pos2, Rect, TouchPhase};
+
+type Point = [i32; 2];
+// Match touchSlop in packaging/odin3/decky/ui/focus.js, in CSS pixels.
+const SLOP: i32 = 8;
+// Even a backlog of distinct taps must leave room in the 40-slot host queue.
+const MAX_STARTS: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(super) struct Contact {
+    origin: Point,
+    pub(super) last: Point,
+    rect: Rect,
+    dragged: bool,
+}
+
+impl Contact {
+    pub(super) fn new(origin: Point, rect: Rect) -> Self {
+        Self {
+            origin,
+            last: origin,
+            rect,
+            dragged: false,
+        }
+    }
+
+    fn beyond_slop(&self, [x, y]: Point) -> bool {
+        (x - self.origin[0]).pow(2) + (y - self.origin[1]).pow(2) > SLOP * SLOP
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub(super) events: Vec<(&'static str, Point)>,
+    pub(super) wheel: Option<(Point, f32)>,
+    // None keeps a pending controller gesture. A new contact invalidates it.
+    pub(super) tap: Option<bool>,
+}
+
+impl Batch {
+    fn cancel(&mut self, contact: &mut Option<Contact>) {
+        if let Some(c) = contact.take() {
+            self.events.push(("cancel", c.last));
+            self.tap = Some(false);
+        }
+    }
+}
+
+pub(super) fn collect(
+    contact: &mut Option<Contact>,
+    input: &InputState,
+    rect: Rect,
+    clip: Rect,
+    size: [u32; 2],
+    scale: f32,
+) -> Batch {
+    let mut out = Batch::default();
+    let visible = rect.intersect(clip);
+    if !input.focused
+        || !rect.is_finite()
+        || !visible.is_positive()
+        || input.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
+    {
+        out.cancel(contact);
+        out.tap = Some(false);
+        return out;
+    }
+    // A warning, header resize, or moving drawer can retarget a stationary finger.
+    if contact.is_some_and(|c| c.rect != rect) {
+        out.cancel(contact);
+    }
+    let pixel = |pos: Pos2| {
+        if !visible.contains(pos) {
+            return None;
+        }
+        let p = (pos - rect.min) / rect.size();
+        Some([
+            (p.x * size[0].saturating_sub(1) as f32).round() as i32,
+            (p.y * size[1].saturating_sub(1) as f32).round() as i32,
+        ])
+    };
+    let mut starts = 0;
+    let mut trailing: Option<usize> = None;
+    for event in &input.events {
+        match *event {
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: true,
+                pos,
+                ..
+            } => {
+                out.cancel(contact);
+                trailing = None;
+                out.tap = Some(false);
+                let Some(p) = pixel(pos) else { continue };
+                if starts == MAX_STARTS {
+                    break;
+                }
+                starts += 1;
+                *contact = Some(Contact::new(p, rect));
+                out.events.push(("down", p));
+            }
+            Event::PointerMoved(pos) => {
+                let Some(c) = contact.as_mut() else { continue };
+                let Some(p) = pixel(pos) else {
+                    out.cancel(contact);
+                    continue;
+                };
+                if c.last == p {
+                    continue;
+                }
+                c.last = p;
+                // Preserve the first axis choice even if a swipe returns to
+                // the origin. Coalesce the rest to the final sample.
+                if let Some(i) = trailing {
+                    out.events[i] = ("move", p);
+                } else {
+                    trailing = Some(out.events.len());
+                    out.events.push(("move", p));
+                }
+                if !c.dragged && c.beyond_slop(p) {
+                    c.dragged = true;
+                    trailing = None;
+                }
+            }
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: false,
+                pos,
+                ..
+            } => {
+                if let Some(p) = pixel(pos) {
+                    if let Some(c) = contact.take() {
+                        out.events.push(("up", p));
+                        out.tap = Some(!c.dragged && !c.beyond_slop(p));
+                    }
+                } else {
+                    out.cancel(contact);
+                }
+            }
+            Event::PointerGone
+            | Event::Touch {
+                phase: TouchPhase::Cancel,
+                ..
+            } => {
+                // Odin sends PointerGone after a normal up, and before a
+                // synthetic out-of-bounds release when the touch is cancelled.
+                out.cancel(contact);
+            }
+            _ => {}
+        }
+    }
+    if !input.pointer.primary_down() {
+        out.cancel(contact);
+    }
+    if let Some(p) = input.pointer.latest_pos().and_then(pixel) {
+        let scroll = input.smooth_scroll_delta.y;
+        if scroll.is_finite() && scroll.abs() > 0.1 && scale.is_finite() && scale > 0. {
+            out.wheel = Some((p, (-scroll / scale).clamp(-400., 400.)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, RawInput, pos2, vec2};
+
+    fn button(x: f32, y: f32, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: pos2(x, y),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn pass(ctx: &Context, contact: &mut Option<Contact>, events: Vec<Event>) -> Batch {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 500.));
+        let raw = RawInput {
+            events,
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut batch = Batch::default();
+        ctx.run_ui(raw, |ui| {
+            let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
+            let clip = Rect::from_min_max(pos2(20., 20.), pos2(400., 320.));
+            batch = ui.input(|i| collect(contact, i, rect, clip, [401, 321], 1.));
+        })
+        .textures_delta
+        .clear();
+        batch
+    }
+
+    #[test]
+    fn same_frame_swipe_keeps_its_origin_axis_and_last_move_even_when_returning_to_start() {
+        let mut events = vec![
+            button(50., 50., true),
+            Event::PointerMoved(pos2(50., 58.)),
+            Event::PointerMoved(pos2(50., 59.)),
+        ];
+        events.extend((0..2000).map(|i| Event::PointerMoved(pos2(100. + (i % 100) as f32, 60.))));
+        events.extend([
+            Event::PointerMoved(pos2(51., 51.)),
+            button(50., 50., false),
+            Event::PointerGone,
+        ]);
+        let out = pass(&Context::default(), &mut None, events);
+        assert_eq!(
+            out.events,
+            [("down", [40, 40]), ("move", [40, 49]), ("move", [41, 41]), ("up", [40, 40])]
+        );
+        assert_eq!(out.tap, Some(false));
+    }
+
+    #[test]
+    fn a_finger_that_starts_outside_the_clip_or_leaves_it_cannot_click_inside() {
+        let ctx = Context::default();
+        let mut contact = None;
+        let out = pass(
+            &ctx,
+            &mut contact,
+            vec![
+                button(15., 50., true),
+                Event::PointerMoved(pos2(50., 50.)),
+                button(50., 50., false),
+            ],
+        );
+        assert!(out.events.is_empty());
+        assert_eq!(out.tap, Some(false));
+        let out = pass(
+            &ctx,
+            &mut contact,
+            vec![
+                button(50., 50., true),
+                Event::PointerMoved(pos2(15., 50.)),
+                button(50., 50., false),
+            ],
+        );
+        assert_eq!(out.events, [("down", [40, 40]), ("cancel", [40, 40])]);
+        assert_eq!(out.tap, Some(false));
+        assert!(contact.is_none());
+    }
+
+    #[test]
+    fn release_and_cross_frame_motion_can_each_disqualify_a_tap() {
+        let ctx = Context::default();
+        let mut contact = None;
+        let tap = pass(
+            &ctx,
+            &mut contact,
+            vec![button(30., 30., true), button(38., 30., false), Event::PointerGone],
+        );
+        assert_eq!(tap.tap, Some(true));
+        let swipe = pass(&ctx, &mut contact, vec![button(30., 30., true), button(39., 30., false)]);
+        assert_eq!(swipe.events, [("down", [20, 20]), ("up", [29, 20])]);
+        assert_eq!(swipe.tap, Some(false));
+        pass(&ctx, &mut contact, vec![button(50., 50., true)]);
+        let drag = pass(&ctx, &mut contact, vec![Event::PointerMoved(pos2(150., 150.))]);
+        assert_eq!(drag.events, [("move", [140, 140])]);
+        let up = pass(&ctx, &mut contact, vec![button(50., 50., false), Event::PointerGone]);
+        assert_eq!(up.tap, Some(false));
+    }
+
+    #[test]
+    fn focus_loss_and_odin_touch_cancel_revoke_the_capture_once() {
+        for cancel in [
+            vec![
+                Event::WindowFocused(false),
+                Event::WindowFocused(true),
+                button(50., 50., false),
+            ],
+            vec![Event::PointerGone, button(-100., -100., false), Event::PointerGone],
+        ] {
+            let ctx = Context::default();
+            let mut contact = None;
+            pass(&ctx, &mut contact, vec![button(50., 50., true)]);
+            let out = pass(&ctx, &mut contact, cancel);
+            assert_eq!(out.events, [("cancel", [40, 40])]);
+            assert_eq!(out.tap, Some(false));
+            assert!(pass(&ctx, &mut contact, vec![button(50., 50., false)]).events.is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelling_after_a_drag_preserves_the_last_valid_move() {
+        let out = pass(
+            &Context::default(),
+            &mut None,
+            vec![
+                button(50., 50., true),
+                Event::PointerMoved(pos2(50., 66.)),
+                Event::PointerMoved(pos2(50., 110.)),
+                Event::PointerMoved(pos2(50., 125.)),
+                button(50., 350., false),
+            ],
+        );
+        assert_eq!(
+            out.events,
+            [
+                ("down", [40, 40]),
+                ("move", [40, 56]),
+                ("move", [40, 115]),
+                ("cancel", [40, 115])
+            ]
+        );
+        assert_eq!(out.tap, Some(false));
+    }
+
+    #[test]
+    fn queued_taps_keep_distinct_endpoints_and_a_burst_cannot_flood_the_host() {
+        let events = (30..130)
+            .flat_map(|x| [button(x as f32, 40., true), button(x as f32, 40., false)])
+            .collect();
+        let mut contact = None;
+        let out = pass(&Context::default(), &mut contact, events);
+        assert_eq!(out.events.len(), 2 * MAX_STARTS);
+        assert_eq!(
+            &out.events[..4],
+            &[("down", [20, 30]), ("up", [20, 30]), ("down", [21, 30]), ("up", [21, 30])]
+        );
+        assert_eq!(out.tap, Some(false));
+        assert!(contact.is_none());
+    }
+}

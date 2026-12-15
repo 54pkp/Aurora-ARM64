@@ -6,6 +6,7 @@ mod context;
 mod host;
 mod inventory;
 mod loader;
+mod management;
 mod renderer;
 mod services;
 
@@ -25,10 +26,12 @@ pub(super) fn dedicated_session() -> bool {
 #[derive(Default)]
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
+    management: management::Management,
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, SectionState)>,
     host: Option<host::Host>,
     fixture: bool,
+    bound: Option<(crate::bigpicture::Playback, Option<u32>, model::SteamId, bool)>,
 }
 
 struct Snapshot {
@@ -38,6 +41,7 @@ struct Snapshot {
 
 pub(super) enum Navigation {
     Open(usize),
+    Manage,
     Focus(&'static str),
     Back,
 }
@@ -54,7 +58,9 @@ impl Drop for Panel {
 
 impl Panel {
     pub(super) fn cancel(&mut self) {
+        self.management.close();
         self.host = None;
+        self.bound = None;
         self.fixture = false;
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
@@ -77,7 +83,9 @@ impl Panel {
             let runtime = if isolated {
                 Err(Failure::NoLoader)
             } else {
-                loader::list().await.map(|loaded| local.match_loaded(&loaded))
+                loader::manage::inspect()
+                    .await
+                    .map(|state| management::apply_to_picker(&mut local, &state))
             };
             if tx.send(Snapshot { local, runtime }).is_ok() {
                 ctx.request_repaint();
@@ -112,6 +120,25 @@ impl Panel {
         target: crate::bigpicture::Playback,
         detail_game: Option<u32>,
     ) -> Option<Navigation> {
+        let current = (
+            target,
+            detail_game,
+            f.app.state.steam_id,
+            f.app.state.phase == client::state::Phase::LoggedIn,
+        );
+        if self.management.is_open() {
+            if self.bound.is_some_and(|scope| scope != current) {
+                self.cancel();
+                rows.ui.ctx().request_repaint();
+                return Some(Navigation::Focus("decky-refresh"));
+            }
+            self.bound = Some(current);
+            return self.management.show(rows, f);
+        }
+        let returning = self.management.sync_picker(&mut self.snapshot);
+        if returning {
+            rows.ui.ctx().request_repaint();
+        }
         self.collect();
         if self.snapshot.is_none() && self.pending.is_none() && rows.active {
             self.start(f, rows.ui.ctx().clone());
@@ -122,7 +149,12 @@ impl Panel {
                 return Some(Navigation::Back);
             };
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
+                if self.bound.is_some_and(|scope| scope != current) {
+                    self.cancel();
+                    return Some(Navigation::Back);
+                }
                 if self.host.is_none() && rows.active {
+                    self.bound = Some(current);
                     let info = if self.fixture {
                         serde_json::json!({"language":"schinese","apps":[],"game":null})
                     } else {
@@ -152,7 +184,11 @@ impl Panel {
         if installed.unavailable {
             rows.note(t!("Cannot read the local Decky plugins folder."));
         } else if installed.plugins.is_empty() && installed.unreadable == 0 {
-            rows.note(t!("No Decky plugins are installed."));
+            rows.note(if snapshot.runtime.is_ok() {
+                t!("No plugins are visible.")
+            } else {
+                t!("No Decky plugins are installed.")
+            });
         }
         if installed.unreadable > 0 {
             rows.note(&t!(
@@ -168,17 +204,25 @@ impl Panel {
             t!("Unknown").to_owned()
         } else if snapshot.runtime.is_ok() {
             let loaded = installed.plugins.iter().filter(|p| p.status == Status::Loaded).count();
-            t!("{n} installed · {loaded} loaded", n = count, loaded = loaded)
+            t!("{n} visible · {loaded} loaded", n = count, loaded = loaded)
         } else {
             t!("{n} installed", n = count)
         };
-        if rows.button(qa_id("decky-refresh"), icons::REFRESH, t!("Refresh"), &value, false) {
+        if rows.button(qa_id("decky-refresh"), icons::REFRESH, t!("Refresh"), &value, false) && !returning {
             self.start(f, rows.ui.ctx().clone());
             rows.ui.ctx().request_repaint();
             return None;
         }
+        if dedicated_session()
+            && !self.fixture
+            && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+            && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), "", false)
+            && !returning
+        {
+            return Some(Navigation::Manage);
+        }
         for (i, plugin) in installed.plugins.iter().enumerate() {
-            if plugin_row(rows, plugin) {
+            if plugin_row(rows, plugin) && !returning {
                 return Some(Navigation::Open(i));
             }
         }
@@ -224,7 +268,21 @@ impl Panel {
 
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
+            Navigation::Manage => {
+                if self.detail.is_none()
+                    && self.host.is_none()
+                    && self.pending.is_none()
+                    && !self.fixture
+                    && dedicated_session()
+                    && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+                {
+                    self.management.open(section);
+                }
+            }
             Navigation::Open(i) => {
+                if self.management.is_open() {
+                    return;
+                }
                 self.detail = Some((i, std::mem::take(section)));
                 section.focus.current = Some(qa_id("decky-back"));
             }
@@ -239,8 +297,15 @@ impl Panel {
     }
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
+        if self.management.back(section) {
+            if !self.management.is_open() {
+                self.bound = None;
+            }
+            return true;
+        }
         if let Some((_, list)) = self.detail.take() {
             self.host = None;
+            self.bound = None;
             self.fixture = false;
             *section = list;
             true

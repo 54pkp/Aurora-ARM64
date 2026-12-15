@@ -1,0 +1,119 @@
+//! No real host discovery or inventory. The same fixture is reused for all
+//! runs. The renderer, its Python bridge, WebKit, runtime, and standard RPC
+//! dispatcher are unmodified. The WebSocket terminates in process memory.
+#![allow(dead_code)]
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const NAME: &str = "Aurora API2 Test";
+const VERSION: &str = "0.0.1";
+const PROBE: &str = include_str!("probe.mjs");
+const W: u32 = 480;
+const H: u32 = 256;
+const CANCEL: &str = "watchdog_cancel";
+const CLOSED: &str = "pending_shutdown";
+const NORMAL: &str = "deny_then_allow";
+const CALL: &str = "replayed_call";
+const SERVICE: &str = "replayed_service";
+
+mod host;
+mod loader;
+mod observer;
+mod pixels;
+include!(concat!(env!("OUT_DIR"), "/real_renderer_module.rs"));
+
+mod inventory {
+    include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
+}
+
+mod bundle {
+    use super::{NAME, PROBE, inventory::Plugin};
+    pub(super) struct Bundle {
+        pub source: String,
+    }
+    pub(super) fn load(plugin: &Plugin) -> Result<Bundle, ()> {
+        if plugin.name != NAME {
+            return Err(());
+        }
+        Ok(Bundle {
+            source: PROBE.into(),
+        })
+    }
+}
+mod services {
+    use super::*;
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub fn extend(info: &mut Value) {
+        info["apps"] = json!([]);
+    }
+    pub fn answer(_: &Value, _: &str, _: &Value) -> Option<Value> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+mod renderer {
+    // Preserve both real channels. Observe the join result that runtime::run
+    // otherwise discards to check the bridge really completed its lifecycle.
+    pub(super) use super::real_renderer::Event;
+    use super::{Value, real_renderer};
+    use tokio::sync::mpsc::{Receiver, Sender};
+    pub(super) static RESULT: std::sync::Mutex<Option<Result<(), real_renderer::Error>>> =
+        std::sync::Mutex::new(None);
+    pub(super) async fn run(
+        boot: Value,
+        input: Receiver<Value>,
+        output: Sender<Event>,
+    ) -> Result<(), real_renderer::Error> {
+        let result = real_renderer::run(boot, input, output).await;
+        *RESULT.lock().unwrap() = Some(result);
+        result
+    }
+}
+
+async fn tests(png: bool) -> Result<Value> {
+    observer::verify()?;
+    let mut stale = None;
+    let mut cases = Vec::new();
+    for case in [CLOSED, NORMAL, CALL, SERVICE, CANCEL] {
+        let from = Instant::now();
+        let (mut trace, old) = tokio::time::timeout(
+            Duration::from_secs(24),
+            host::exercise(case, stale.take(), png),
+        )
+        .await
+        .map_err(|_| "controller watchdog")?
+        .inspect_err(|reason| eprintln!("case={case}, failure={reason}"))?;
+        stale = old;
+        trace["case"] = json!(case);
+        trace["elapsed_ms"] = json!(from.elapsed().as_millis());
+        cases.push(trace);
+    }
+    Ok(
+        json!({"passed":true,"cases":cases,"websocket":"in-memory duplex","plugin":"synthetic ESM API2"}),
+    )
+}
+
+fn main() {
+    let mode = std::env::args().skip(1).collect::<Vec<_>>();
+    if mode == ["--observe"] {
+        let ok = observer::run().is_ok();
+        std::process::exit(i32::from(!ok));
+    }
+    if !mode.is_empty() && mode != ["--png"] {
+        eprintln!("usage: odin3-host-check [--png]");
+        std::process::exit(2)
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    match runtime.block_on(tests(!mode.is_empty())) {
+        Ok(report) => println!("{report}"),
+        Err(reason) => {
+            println!("{}", json!({"passed":false,"failure":reason}));
+            std::process::exit(1);
+        }
+    }
+}

@@ -18,9 +18,43 @@ const selector = "button,input,textarea,select,[tabindex],a[href],[role=button]"
 const layers = [];
 let editing, press, marked, virtualFocus = false;
 const observed = new WeakSet();
+let panelTarget, returning = false, suspended;
+const inRoute = () => globalThis.Router?.currentPath != null;
 const scope = () => layers.at(-1)?.node ?? document.querySelector(".plugin-content");
 const usable = node => !!node?.isConnected && !node.closest("[hidden],[inert],[aria-hidden=true],:disabled,[aria-disabled=true]")
   && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
+
+// The host remounts the quick panel after leaving a route. Keep only its
+// control ID or element path and kind, never a detached page or input value.
+function rememberPanelTarget(node) {
+  if (!node || node.tabIndex < 0 || layers.length || returning || inRoute()) return;
+  const root = scope();
+  const path = [];
+  for (let el = node; el !== root; el = el.parentElement) {
+    if (!el.parentElement) return;
+    path.push(Array.prototype.indexOf.call(el.parentElement.children, el));
+  }
+  panelTarget = {path: path.reverse(), id: node.getAttribute("id"), tag: node.tagName, role: node.getAttribute("role")};
+}
+
+function restorePanelTarget(root) {
+  if (layers.length) return false;
+  if (inRoute()) {
+    returning = true;
+    return false;
+  }
+  if (!returning) return false;
+  // Wait for the first actionable render if the panel initially only shows
+  // loading text. A stable ID survives insertions ahead of the old opener.
+  const items = panelTarget && candidates(root);
+  if (items && !items.length) return false;
+  returning = false;
+  if (!panelTarget) return false;
+  const {path, id, tag, role} = panelTarget;
+  const node = id ? items.find(el => el.getAttribute("id") === id) :
+    path.reduce((parent, index) => parent?.children[index], root);
+  return items.includes(node) && node.tagName === tag && node.getAttribute("role") === role && focus(node);
+}
 
 // An offscreen WebKit page can have a DOM focus target without painting
 // :focus. Keep one explicit gamepad target, including across inactive windows.
@@ -30,6 +64,7 @@ function mark(node, virtual = false) {
   const wasVirtual = virtualFocus;
   previous?.removeAttribute("data-decky-focus");
   marked = node;
+  rememberPanelTarget(node);
   virtualFocus = virtual;
   node?.setAttribute("data-decky-focus", "");
   // Only supply gamepad callbacks when the window did not emit native focus.
@@ -58,8 +93,10 @@ function observeFocus(root) {
 
 function candidates(root) {
   if (!root) return [];
-  return Array.from(root.querySelectorAll(selector)).filter(node =>
+  const items = Array.from(root.querySelectorAll(selector)).filter(node =>
     node.tabIndex >= 0 && usable(node));
+  return items.filter(node => !node.hasAttribute("data-decky-group") ||
+    !items.some(child => child !== node && node.contains(child)));
 }
 export function focus(node) {
   if (!visible || !node || !scope()?.contains(node) || !usable(node)) return false;
@@ -77,7 +114,8 @@ export function focus(node) {
 export function takeFocus(root) {
   const items = candidates(root);
   const first = items.find(el => el.hasAttribute("data-decky-preferred")) ?? items[0];
-  return focus(first ?? root?.querySelector("[data-decky-fallback]") ?? root);
+  const fallback = !first && root ? Array.from(root.querySelectorAll("[data-decky-fallback]")).find(usable) : null;
+  return focus(first ?? fallback ?? root);
 }
 // The host calls this after every route render, including after a plugin has
 // already chosen an initial tab or target in its layout effects.
@@ -86,9 +124,15 @@ export function focusFirst() {
   const root = scope();
   if (!root) return false;
   observeFocus(root);
+  if (restorePanelTarget(root)) return true;
   const active = currentFocus(root);
   if (active !== root && root.contains(active) && usable(active)) {
+    if (active.hasAttribute("data-decky-fallback") || active.hasAttribute("data-decky-group")) {
+      const child = candidates(active)[0];
+      if (child) return takeFocus(active);
+    }
     mark(active);
+    active.scrollIntoView({block: "nearest", inline: "nearest"});
     return true;
   }
   if (!root.hasAttribute("tabindex")) root.tabIndex = -1;
@@ -105,7 +149,8 @@ export function scheduleFocus() {
     recoveryPending = false;
     const root = scope();
     const active = currentFocus(root);
-    if (root && (active === root || active === document.body || !usable(active))) focusFirst();
+    if (root && (active === root || !root.contains(active) || !usable(active) ||
+      active.hasAttribute("data-decky-fallback") || active.hasAttribute("data-decky-group"))) focusFirst();
   });
 }
 
@@ -117,7 +162,8 @@ export function enterLayer(node, cancel, dismiss) {
     return;
   }
   const layer = {node, cancel, dismiss, opener: currentFocus(), previous: scope()};
-  editing = press = null;
+  editing = null;
+  cancelPress();
   layers.push(layer);
   if (layer.previous) layer.previous.inert = true;
   focusFirst();
@@ -132,7 +178,8 @@ export function enterLayer(node, cancel, dismiss) {
       return;
     }
     if (layer.previous) layer.previous.inert = false;
-    editing = press = null;
+    editing = null;
+    cancelPress();
     if (visible && !focus(layer.opener)) queueMicrotask(focusFirst);
   };
 }
@@ -140,12 +187,17 @@ export function enterLayer(node, cancel, dismiss) {
 export function setView(value) {
   if (visible === !!value) return;
   updateVisibility(!!value);
-  editing = press = null;
+  editing = null;
+  cancelPress();
   if (!visible) {
+    const node = layers[0]?.opener ?? currentFocus();
+    suspended = node && new WeakRef(node);
     mark(null);
     for (const layer of layers.slice().reverse()) layer.dismiss();
   } else {
-    queueMicrotask(focusFirst);
+    const node = suspended?.deref();
+    suspended = null;
+    queueMicrotask(() => { if (!focus(node)) focusFirst(); });
   }
 }
 
@@ -174,9 +226,27 @@ function secret(node) {
 }
 
 // Use the native setter so React's value tracker sees the edit as an input event.
-function writeValue(node, value) {
+function writeValue(node, value, gesture) {
   const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(prototype, "value").set.call(node, value);
+  const set = Object.getOwnPropertyDescriptor(prototype, "value").set;
+  const before = node.value;
+  set.call(node, value);
+  if (node.type === "range") {
+    // A controlled slider may revert until its owner acknowledges the edit.
+    // Compare browser-normalized steps against this gesture's last report.
+    const step = node.value;
+    const previous = gesture?.reported ?? before;
+    if (step === previous) {
+      set.call(node, before);
+      return;
+    }
+    if (step === before) {
+      // Returning to the original step is still an edit during a drag.
+      node.value = previous;
+      set.call(node, step);
+    }
+    if (gesture) gesture.reported = step;
+  }
   node.dispatchEvent(new Event("input", {bubbles: true}));
   dirty();
 }
@@ -228,7 +298,7 @@ export function back() {
   editing = null;
   const layer = layers.at(-1);
   const current = currentFocus();
-  if (scope()?.contains(current) && dispatch(current, "back")) return true;
+  if (scope()?.contains(current) && usable(current) && dispatch(current, "back")) return true;
   if (!layer) return false;
   layer.cancel();
   return true;
@@ -291,6 +361,12 @@ export function move(key) {
   if (!["up", "down", "left", "right"].includes(key)) return;
   if (current.matches("input[type=range]") && (key === "left" || key === "right")) {
     if (!readOnly && !current.readOnly) {
+      if (current.step?.toLowerCase() === "any") {
+        // Native stepUp/stepDown throw on continuous sliders.
+        const span = Number(current.max || 100) - Number(current.min || 0);
+        writeValue(current, current.valueAsNumber + (key === "left" ? -span : span) / 100);
+        return;
+      }
       const before = current.value;
       if (key === "left") current.stepDown(); else current.stepUp();
       if (before !== current.value) current.dispatchEvent(new Event("input", {bubbles: true}));
@@ -298,61 +374,124 @@ export function move(key) {
     return;
   }
   if (current === root && candidates(root).length) return focusFirst();
+  if (key === "down" && !current.matches("button,input,textarea,select") && candidates(current).length) {
+    return takeFocus(current);
+  }
   if (!focus(neighbor(root, current, key)) && (key === "down" || key === "up")) {
     scroll(current, key === "down" ? 140 : -140);
   }
 }
 
-function rangeAt(node, x) {
+function rangeAt(node, x, gesture) {
+  if (readOnly || node.readOnly || !usable(node)) return;
   const rect = node.getBoundingClientRect();
   if (!rect.width) return;
   const min = Number(node.min || 0), max = Number(node.max || 100);
   const fraction = Math.min(1, Math.max(0, (x - rect.left) / rect.width));
-  writeValue(node, min + fraction * (max - min));
+  writeValue(node, min + fraction * (max - min), gesture);
+}
+
+const touchSlop = 8;
+const touchable = (hit, target) => !!target && usable(target) && scope()?.contains(hit) &&
+  !hit.closest("[hidden],[inert],:disabled,[aria-disabled=true]");
+
+function sendPointer(start, type, x, y) {
+  if (!start.active) return;
+  const end = type === "pointerup" || type === "pointercancel";
+  if (end) start.active = false;
+  return start.hit.dispatchEvent(new PointerEvent(type, {
+    bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1,
+    isPrimary: true, pointerType: "touch", buttons: end ? 0 : 1,
+  }));
+}
+
+function cancelPress(x, y) {
+  const start = press;
+  press = null;
+  if (start) sendPointer(start, "pointercancel",
+    Number.isFinite(x) ? x : start.lastX, Number.isFinite(y) ? y : start.lastY);
+}
+
+// The bridge can coalesce moves. Classify the release too, and keep the
+// initial axis even when a swipe later crosses back over its starting point.
+function drag(start, x, y) {
+  const dx = x - start.x, dy = y - start.y;
+  if (!start.axis && Math.hypot(dx, dy) > touchSlop) {
+    start.axis = !start.custom && Math.abs(dy) >= Math.abs(dx) ? "scroll" : "drag";
+    if (start.axis === "scroll") sendPointer(start, "pointercancel", x, y);
+    else if (start.active && start.range) focus(start.target);
+  }
+  if (start.axis === "scroll") {
+    if (y !== start.lastY) scroll(start.hit, start.lastY - y);
+  } else if (start.axis === "drag" && start.range && start.active && start.lastX !== x) {
+    rangeAt(start.target, x, start);
+  }
+  if (start.axis) {
+    start.lastX = x;
+    start.lastY = y;
+  }
 }
 
 export function pointer({x, y, kind, delta}) {
-  if (!visible || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  if (kind === "cancel") return cancelPress(x, y);
+  if (!visible || !Number.isFinite(x) || !Number.isFinite(y)) {
+    if (kind === "up" || kind === "down") cancelPress();
+    return;
+  }
+  const root = scope();
   const hit = document.elementFromPoint(x, y);
-  const inside = hit && scope()?.contains(hit);
+  const inside = hit && root?.contains(hit);
   if (kind === "wheel" || kind === "scroll") {
     if (inside && Number.isFinite(delta)) scroll(hit, delta);
     return;
   }
-  if (readOnly) return;
   const target = inside ? hit.closest(selector) ?? hit : null;
-  const send = (node, type, buttons) => node.dispatchEvent(new PointerEvent(type, {
-    bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1,
-    isPrimary: true, pointerType: "touch", buttons,
-  }));
   if (kind === "down") {
-    press = null;
-    if (!target || !usable(target)) return;
-    press = {hit, target, x, y};
-    if (target.matches(selector)) focus(target);
-    if (target.matches("input[type=range]")) rangeAt(target, x);
-    send(hit, "pointerdown", 1);
+    cancelPress();
+    if (!target) return;
+    // Disabled controls and read-only panels can still be scrolled. Never
+    // focus, activate, or change a range just because a finger landed on it.
+    const start = {
+      hit, target, x, y, lastX: x, lastY: y,
+      active: !readOnly && touchable(hit, target), range: target.matches("input[type=range]"),
+    };
+    press = start;
+    if (start.active) {
+      const accepted = sendPointer(start, "pointerdown", x, y);
+      // Explicitly claimed gestures (e.g. a draggable SVG point) remain
+      // with the original control. Range inputs use our axis lock instead.
+      start.custom = !start.range && (!accepted || getComputedStyle(hit).touchAction === "none");
+    }
     return;
   }
-  if (kind === "move" && press) {
-    if (Math.hypot(x - press.x, y - press.y) > 8) press.dragged = true;
-    if (press.target.matches("input[type=range]")) rangeAt(press.target, x);
-    send(press.hit, "pointermove", 1);
-    return;
-  }
-  if (kind === "up" || kind === "cancel") {
+  if (kind === "move" || kind === "up") {
     const start = press;
-    press = null;
     if (!start) return;
-    send(start.hit, kind === "up" ? "pointerup" : "pointercancel", 0);
-    if (kind === "cancel" || start.dragged || start.target !== target) return;
+    if (!root?.contains(start.hit) || (start.active && (readOnly || !touchable(start.hit, start.target)))) {
+      return cancelPress(x, y);
+    }
+    if (kind === "up") press = null;
+    drag(start, x, y);
+    if (!start.active) return;
+    if (kind === "move") {
+      sendPointer(start, "pointermove", x, y);
+      return;
+    }
+    sendPointer(start, "pointerup", x, y);
+    if (start.axis || start.target !== target) return;
   } else if (kind !== "click" && kind !== "tap") return;
-  if (!target || !usable(target)) return;
-  if (target.matches(selector)) focus(target);
-  if (target.matches("input[type=range]")) {
-    if (kind !== "up") rangeAt(target, x);
+  if (readOnly || !touchable(hit, target)) return;
+  if (target.matches(selector) && !flushSync(() => focus(target))) return;
+  // A focus handler can synchronously disable or replace the tapped control.
+  if (!touchable(hit, target)) return;
+  if (target.hasAttribute("data-decky-ok")) {
+    dispatch(target, "accept");
+  } else if (target.matches("input[type=range]")) {
+    rangeAt(target, x);
   } else {
-    hit.dispatchEvent(new MouseEvent("click", {bubbles: true, cancelable: true, clientX: x, clientY: y}));
+    flushSync(() => hit.dispatchEvent(new MouseEvent("click", {
+      bubbles: true, cancelable: true, clientX: x, clientY: y,
+    })));
   }
   dirty();
 }

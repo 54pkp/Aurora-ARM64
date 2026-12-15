@@ -4,6 +4,8 @@
 
 ## 离线复跑
 
+[原装模块离线预览](../tools/odin3-decky-preview/README.zh-CN.md)可用显式指定的本地插件和合成回复复核 WebKit 内容，和下方静态审计分开运行。插件包与截图不随源码分发。
+
 [审计工具](../tools/odin3-decky-audit.py)和[回归测试](../tools/test_odin3_decky_audit.py)只用 Python 3.9+ 标准库。从仓库根目录执行，最后一条需要本地已备好的九份原样本。
 
 ```sh

@@ -10,10 +10,12 @@ use super::super::{
     renderer, services,
 };
 use super::{Action, Notice, Review};
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -22,6 +24,12 @@ use tokio::{
 };
 const REVIEW: Duration = Duration::from_secs(17);
 const PENDING: usize = 16;
+// Each additional question needs time on the one trusted input surface.
+// Bound the whole queue even under constant arrivals. The JS watchdog leaves
+// another 18 seconds to dispatch, run a 10 second Loader operation and reply.
+const REVIEW_STEP: Duration = Duration::from_secs(5);
+const REVIEW_MAX: Duration = Duration::from_secs(92);
+const ENTRY_MAX: Duration = Duration::from_secs(110);
 const MAX_ID: u64 = (1 << 53) - 1;
 
 pub(super) struct Client {
@@ -75,7 +83,10 @@ impl Queue {
             return None;
         }
         let pretty = reviewable(&req.args)?;
-        let until = now + REVIEW;
+        let until = match self.pending.last_key_value() {
+            None => now + REVIEW,
+            Some((_, prior)) => (now + REVIEW).max(prior.until + REVIEW_STEP).min(now + REVIEW_MAX),
+        };
         let review = Review {
             id: req.id,
             method: req.method.clone(),
@@ -84,6 +95,14 @@ impl Queue {
         };
         self.pending.insert(req.id, Wait { req, until });
         Some(review)
+    }
+    fn cancel(&mut self, msg: &Value) -> R<u64> {
+        let id = msg["id"]
+            .as_u64()
+            .filter(|id| (1..=self.last_id).contains(id))
+            .ok_or(Fault::Renderer)?;
+        self.pending.remove(&id);
+        Ok(id)
     }
     fn decide(&mut self, id: u64, allow: bool, now: Instant) -> Option<(Request, Option<Approval>)> {
         let wait = self.pending.remove(&id)?;
@@ -123,8 +142,23 @@ async fn reply(tx: &mpsc::Sender<Value>, id: u64, result: Result<Value, &'static
     send(tx, json!({"action":"reply","data":data})).await
 }
 
-async fn rpc(session: &Session, req: Request, approval: Approval) -> (u64, Result<Value, loader::Failure>) {
-    (req.id, session.call(&req.method, req.args, approval).await)
+// Keep the actual futures, not spawned tasks. Dropping one closes its
+// oneshot receiver immediately. The Loader worker skips queued calls with
+// closed receivers and checks again before sending a validated request.
+async fn completed<F: Future>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -> (u64, F::Output) {
+    poll_fn(|cx| {
+        for (&id, future) in calls.iter_mut() {
+            if let Poll::Ready(answer) = future.as_mut().poll(cx) {
+                return Poll::Ready((id, answer));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn rpc(session: &Session, req: Request, approval: Approval) -> Result<Value, loader::Failure> {
+    session.call(&req.method, req.args, approval).await
 }
 
 async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Failure> {
@@ -160,8 +194,15 @@ pub(super) async fn run(
     let session = if fixture {
         None
     } else {
-        Some(standard::open(&plugin).await.map_err(Fault::Loader)?)
+        tokio::select! {
+            biased;
+            _=client.events.closed()=>return Ok(()),
+            ready=standard::open(&plugin)=>Some(ready.map_err(Fault::Loader)?),
+        }
     };
+    if client.events.is_closed() {
+        return Ok(());
+    }
     info["name"] = json!(plugin.name);
     info["version"] = json!(plugin.version);
     info["visible"] = Value::Bool(true);
@@ -173,14 +214,23 @@ pub(super) async fn run(
     let (write, reader) = mpsc::channel(32);
     let (output, mut receive) = mpsc::channel(3);
     // The renderer drains stdout through disposal when these channels drop.
-    let child = tokio::spawn(renderer::run(boot, reader, output));
-    let result = serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive).await;
+    let mut child = tokio::spawn(renderer::run(boot, reader, output));
+    // A queued confirmation is only valid while its owning view exists.
+    // Prioritize revocation even when both the loader and UI queue are ready.
+    let result = tokio::select! {
+        biased;
+        _=client.events.closed()=>Ok(()),
+        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive)=>result,
+    };
     drop(write);
     drop(receive);
     if let Some(session) = session {
         session.close().await;
     }
-    let _ = timeout(Duration::from_secs(3), child).await;
+    if timeout(Duration::from_secs(3), &mut child).await.is_err() {
+        child.abort();
+        let _ = child.await;
+    }
     result
 }
 
@@ -192,15 +242,22 @@ async fn serve(
     write: &mpsc::Sender<Value>,
     receive: &mut mpsc::Receiver<renderer::Event>,
 ) -> R<()> {
-    let mut calls = FuturesUnordered::new();
+    let mut calls = BTreeMap::new();
     let mut requests = Queue::default();
-    let start = Instant::now() + Duration::from_secs(12);
+    let mut start = Instant::now() + Duration::from_secs(12);
+    let mut entry_waited = false;
     let mut mounted = false;
     let mut painted = false;
     let mut warnings = 0_u8;
     loop {
+        if client.events.is_closed() {
+            return Ok(());
+        }
         let first = requests.pending.first_key_value().map(|(id, w)| (*id, w.until));
         let deadline = first.map_or(start, |(_, d)| d);
+        // Process a cancellation already in the bounded renderer queue before
+        // polling a newly approved RPC for the first time.
+        let can_dispatch = receive.is_empty();
         tokio::select! {
             _=client.events.closed()=>return Ok(()),
             _=sleep_until(start.into()), if !mounted||!painted =>return Err(Fault::Renderer),
@@ -216,9 +273,10 @@ async fn serve(
                     None=>return Ok(()),
                     Some(Action::Page(value))=>send(write,value).await?,
                     Some(Action::Decide(id,allow))=>{
+                        if client.events.is_closed(){return Ok(())}
                         if let Some((req,approval))=requests.decide(id,allow,Instant::now()){
                             match (session,approval){
-                                (Some(s),Some(a)) if calls.len()<PENDING=>calls.push(rpc(s,req,a)),
+                                (Some(s),Some(a)) if calls.len()<PENDING=>{calls.insert(id,Box::pin(rpc(s,req,a)));},
                                 _=>reply(write,id,Err("Not approved")).await?,
                             }
                         }
@@ -229,7 +287,8 @@ async fn serve(
                 let event=event.map_err(Fault::Loader)?;
                 send(write,json!({"action":"emit","data":event})).await?;
             }
-            Some((id,answer))=calls.next(), if !calls.is_empty()=>{
+            (id,answer)=completed(&mut calls), if can_dispatch && !calls.is_empty()=>{
+                calls.remove(&id);
                 let result=match answer{
                     Ok(v)=>Ok(v),
                     Err(loader::Failure::Timeout)=>Err("Plugin timed out. Check the result before retrying."),
@@ -262,6 +321,11 @@ async fn serve(
                         }
                     }
                     Some("keyboard")=>client.post(Notice::Keyboard(msg))?,
+                    Some("cancel")=>{
+                        let id=requests.cancel(&msg)?;
+                        calls.remove(&id);
+                        client.post(Notice::Expired(id))?;
+                    }
                     Some("service")=>{
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
@@ -283,9 +347,15 @@ async fn serve(
                         let req=Request{id,method,args};
                         match s.access(&req.method,&req.args){
                             Access::Denied=>reply(write,id,Err("Permission denied")).await?,
-                            Access::ReadOnly=>calls.push(rpc(s,req,Approval::Automatic)),
+                            Access::ReadOnly=>{calls.insert(id,Box::pin(rpc(s,req,Approval::Automatic)));},
                             Access::Confirm=>{
                                 if let Some(review)=requests.ask(req,Instant::now()){
+                                    // An async plugin may await a reviewed call in its entry point.
+                                    // Allow a single extension, bounded by the JS RPC deadline.
+                                    if !mounted && !entry_waited {
+                                        start=Instant::now()+ENTRY_MAX;
+                                        entry_waited=true;
+                                    }
                                     client.post(Notice::Ask(review))?;
                                 } else {
                                     reply(write,id,Err("Cannot review this request")).await?;
@@ -343,6 +413,56 @@ mod tests {
             assert_eq!(seq, id - 2);
             assert!(q.decide(id, true, now).is_none());
         }
+    }
+
+    #[test]
+    fn a_burst_of_calls_leaves_time_for_each_question_but_never_waits_forever() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        for id in 1..=PENDING as u64 {
+            let review = q.ask(req(id), now).unwrap();
+            assert_eq!(review.until.duration_since(now), REVIEW + REVIEW_STEP * (id as u32 - 1));
+        }
+        assert!(q.ask(req(17), now).is_none());
+        assert_eq!(q.pending[&16].until, now + REVIEW_MAX);
+        for id in 1..=PENDING as u64 {
+            let (_, approval) = q.decide(id, true, now + Duration::from_secs(3 * id)).unwrap();
+            assert!(matches!(approval, Some(Approval::Confirmed(seq)) if seq==id));
+        }
+    }
+
+    #[test]
+    fn cancellation_is_local_and_cannot_suppress_future_calls() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        for id in 1..=3 {
+            q.id(&json!({"id":id})).unwrap();
+            q.ask(req(id), now).unwrap();
+        }
+        for id in [json!(4), json!(0), json!("2"), json!(-1)] {
+            assert!(q.cancel(&json!({"id":id})).is_err());
+        }
+        for _ in 0..2 {
+            assert_eq!(q.cancel(&json!({"id":2})).unwrap(), 2);
+        }
+        assert!(q.decide(2, true, now).is_none());
+        assert!(q.decide(1, true, now).unwrap().1.is_some());
+        assert!(q.decide(3, true, now).unwrap().1.is_some());
+        assert_eq!(q.id(&json!({"id":4})).unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn removing_a_call_immediately_closes_only_its_response_channel() {
+        let (first, a) = tokio::sync::oneshot::channel::<u64>();
+        let (last, b) = tokio::sync::oneshot::channel();
+        let mut calls = BTreeMap::from([(1, Box::pin(a)), (2, Box::pin(b))]);
+        assert!(!first.is_closed());
+        calls.remove(&1);
+        assert!(first.is_closed());
+        assert!(!last.is_closed());
+        last.send(22).unwrap();
+        let (id, value) = completed(&mut calls).await;
+        assert_eq!((id, value.unwrap()), (2, 22));
     }
 
     #[test]

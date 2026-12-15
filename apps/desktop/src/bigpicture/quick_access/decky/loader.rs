@@ -1,17 +1,23 @@
 //! Decky Loader 3.3.x transport. Inventory and standard plugin sessions share
 //! one foreground frontend slot. Never reconnect or replay a lost request.
 
+pub(super) mod manage;
 pub(super) mod standard;
 
 use super::inventory::valid_label;
+#[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
+#[cfg(test)]
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+#[cfg(test)]
 use tracing::instrument::WithSubscriber;
 
 const LIMIT: usize = 256 * 1024;
@@ -145,6 +151,7 @@ fn decode_inventory(result: Value) -> Result<Vec<Loaded>, Failure> {
 }
 
 // Ignore unrelated events and never expose backend tracebacks in the UI.
+#[cfg(test)]
 fn reply(text: &str, id: u64) -> Option<Result<Value, Failure>> {
     let Ok(mut msg) = serde_json::from_str::<Value>(text) else {
         return Some(Err(Failure::Invalid));
@@ -232,6 +239,7 @@ async fn connect() -> Result<Socket, Failure> {
 
 // The short-lived inventory connection can only query the plugin list.
 // Plugin calls and events belong to a single bound standard::Session.
+#[cfg(test)]
 async fn inventory_exchange(ws: &mut Socket) -> Result<Vec<Loaded>, Failure> {
     let id = request_id();
     ws.send(Message::Text(inventory_call(id).to_string().into()))
@@ -255,6 +263,7 @@ async fn inventory_exchange(ws: &mut Socket) -> Result<Vec<Loaded>, Failure> {
     Err(Failure::Interrupted)
 }
 
+#[cfg(test)]
 pub(super) async fn list() -> Result<Vec<Loaded>, Failure> {
     let _lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
     let query = async {

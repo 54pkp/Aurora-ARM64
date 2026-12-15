@@ -1,0 +1,385 @@
+{
+  "Armada Control": {
+    "get_initial_config": {
+      "tweaks": {
+        "global": {
+          "autoApplyCompat": false
+        },
+        "games": {}
+      },
+      "tweaksDefaults": {
+        "global": {
+          "autoApplyCompat": false
+        },
+        "games": {}
+      },
+      "fexProfiles": {},
+      "turnipDrivers": [],
+      "envPresets": [],
+      "perf": {},
+      "cpuDeviceClass": "synthetic",
+      "rgbSupported": false,
+      "hdrSupported": false,
+      "autoHdrSupported": false,
+      "protonDefaults": [],
+      "installedGames": []
+    },
+    "get_installed_games": [],
+    "get_compat_applied": {
+      "appids": [],
+      "protonDefault": ""
+    },
+    "get_device_config": {
+      "panelCalibrationSupported": false,
+      "chargingFanSupported": false,
+      "chargingFanPwm": 0
+    },
+    "get_controller_config": {
+      "gyro": {
+        "supported": false,
+        "enabled": false,
+        "orientation": "default"
+      },
+      "controllerType": "deck-uhid",
+      "controllerTypes": [
+        {
+          "data": "deck-uhid",
+          "label": "Synthetic"
+        }
+      ],
+      "calibratedAt": null,
+      "hasCalibration": false
+    },
+    "get_profiles_config": {
+      "power": {
+        "profiles": {},
+        "fan_curves": {}
+      },
+      "powerDefaults": {
+        "profiles": {},
+        "fan_curves": {}
+      },
+      "freqLimits": {
+        "cpuPolicies": [],
+        "gpuMhz": []
+      }
+    },
+    "get_experimental_config": {
+      "bottomScreenSupported": false,
+      "bottomScreenEnabled": false,
+      "bottomScreenBrightnessSupported": false,
+      "bottomScreenActive": false,
+      "bottomScreenBrightness": 0,
+      "swipeGesturesEnabled": false,
+      "mtpEnabled": false,
+      "desktopMode": "desktop",
+      "desktopModes": [],
+      "sleepMode": "",
+      "sleepModes": []
+    },
+    "get_about_config": {
+      "osVersion": "Synthetic",
+      "ablVersion": "Synthetic",
+      "sshEnabled": false
+    },
+    "get_fans_state": {
+      "profiles": {},
+      "fanCurves": {},
+      "activeProfile": ""
+    },
+    "get_sleep_logs_status": {
+      "directory": "",
+      "enabled": false
+    }
+  },
+  "Armada Emulation": {
+    "get_catalog": {
+      "revision": 1,
+      "categories": [
+        {
+          "id": "other",
+          "name": "Offline",
+          "icon": ""
+        }
+      ],
+      "apps": []
+    },
+    "get_status": {
+      "catalogRevision": 1,
+      "jobs": [],
+      "reload": [],
+      "pending": [],
+      "installed": {},
+      "updates": {},
+      "shortcuts": {},
+      "updateCheck": "complete"
+    },
+    "check_updates": null
+  },
+  "Armada Store": {
+    "get_catalog": {
+      "revision": 1,
+      "categories": [
+        {
+          "id": "other",
+          "name": "Offline",
+          "icon": ""
+        }
+      ],
+      "apps": []
+    },
+    "get_status": {
+      "catalogRevision": 1,
+      "jobs": [],
+      "reload": [],
+      "pending": [],
+      "installed": {},
+      "updates": {},
+      "shortcuts": {},
+      "updateCheck": "complete"
+    },
+    "check_updates": null
+  },
+  "Wine Cellar": {},
+  "Decky Clash ARM64": {
+    "get_version": "0.0.0-test",
+    "get_config": {
+      "status": false,
+      "current": null,
+      "override_dns": false,
+      "enhanced_mode": "redir-host",
+      "allow_remote_access": false,
+      "autostart": false,
+      "skip_steam_download": false,
+      "dashboard": null,
+      "controller_port": 0
+    },
+    "get_subscription_list": {},
+    "get_dashboard_list": [],
+    "get_ip": "",
+    "check_update": null
+  },
+  "LSFG-VK + SGSR": {
+    "get_panel_state": {
+      "ui_language": "zh",
+      "app_id": 0,
+      "app_name": "",
+      "has_app_override": false,
+      "profile": {
+        "fg_enabled": false,
+        "fg_backend": "odin",
+        "odin_model": "r38_h1",
+        "passthrough_only": false,
+        "multiplier": 2,
+        "flow_scale": 0.75,
+        "fp16_enabled": false,
+        "sgsr_enabled": false,
+        "sgsr_sharpness": 1.0,
+        "scale_mode": "auto",
+        "pipeline_order": "post_fg",
+        "sgsr_edge_dir": false,
+        "vela_override_sgsr": false,
+        "cpu_boost_enabled": false,
+        "steam_tamer_enabled": false,
+        "thermal_target_c": null
+      },
+      "global_profile": {
+        "fg_enabled": false,
+        "fg_backend": "odin",
+        "odin_model": "r38_h1",
+        "passthrough_only": false,
+        "multiplier": 2,
+        "flow_scale": 0.75,
+        "fp16_enabled": false,
+        "sgsr_enabled": false,
+        "sgsr_sharpness": 1.0,
+        "scale_mode": "auto",
+        "pipeline_order": "post_fg",
+        "sgsr_edge_dir": false,
+        "vela_override_sgsr": false,
+        "cpu_boost_enabled": false,
+        "steam_tamer_enabled": false,
+        "thermal_target_c": null
+      },
+      "section_overrides": {
+        "lsfg": false,
+        "sgsr": false,
+        "opt": false
+      },
+      "override_details": [],
+      "telemetry": null,
+      "panel": {
+        "supported": false,
+        "measured_hz": null,
+        "live": {
+          "frame_len_120": null
+        },
+        "saved": {
+          "frame_len_120": null
+        },
+        "defaults": {
+          "frame_len_120": null
+        },
+        "is_calibrated": false
+      },
+      "runtime": {
+        "ready": false
+      },
+      "dll": {
+        "found": false
+      },
+      "vela": {
+        "active_for_game": false,
+        "vela_installed": false
+      },
+      "cpu_boost": {
+        "active": false,
+        "supported": false,
+        "boosted_threads": []
+      },
+      "thermal": {
+        "supported": false
+      },
+      "system_opt": {
+        "memory": {
+          "total_mb": 0,
+          "avail_mb": 0,
+          "cached_mb": 0,
+          "used_pct": 0
+        },
+        "tamed_thread_count": 0,
+        "last_cleanup": null
+      }
+    }
+  },
+  "Odin3 NPU Power": {
+    "get_npu_status": {
+      "settings": {
+        "preset": "auto",
+        "core_max": 128,
+        "bus_max": 96,
+        "sleep_enable": true
+      },
+      "services": {
+        "vela_npu_active": false,
+        "vela_hooked": false,
+        "fg_installed": false,
+        "fg_hooked": false,
+        "shim_installed": false
+      },
+      "sensors": {
+        "hmx_temp_c": null,
+        "hvx_temp_c": null,
+        "ddr_temp_c": null,
+        "sys_power_w": null,
+        "power_source": "--",
+        "battery_pct": null
+      },
+      "clients": []
+    }
+  },
+  "Tech Collections": {
+    "dataset": {
+      "schema": 1,
+      "games": [],
+      "generated_at": "2000-01-01T00:00:00Z",
+      "partial": false
+    }
+  },
+  "Vela": {
+    "get_settings": {
+      "ok": true,
+      "data": {
+        "lang": "zh-CN",
+        "npu_power_mode": "auto",
+        "auto_eco_battery": true,
+        "paused_all": false,
+        "os_warning": null
+      }
+    },
+    "update_state": {
+      "ok": true,
+      "data": {
+        "available": false,
+        "managed_by_store": false,
+        "enabled": false
+      }
+    },
+    "npu_update_status": {
+      "ok": true,
+      "data": {
+        "installed_pkg": null,
+        "latest_pkg": null,
+        "has_update": false,
+        "can_migrate": false,
+        "job": {
+          "state": "idle",
+          "lines": []
+        }
+      }
+    },
+    "check_npu_update": {
+      "ok": true,
+      "data": {
+        "has_update": false
+      }
+    },
+    "game_state": {
+      "ok": true,
+      "data": {
+        "lang": "zh-CN",
+        "npu_power_mode": "auto",
+        "auto_eco_battery": true,
+        "paused_all": false,
+        "os_warning": null,
+        "running": true,
+        "check": {
+          "kind": "none",
+          "reason": "no_inputs"
+        },
+        "models": [],
+        "model": "off",
+        "sgsr3": {
+          "installed": false,
+          "npu": {
+            "service": {
+              "installed": false,
+              "running": false
+            }
+          }
+        },
+        "scan": {
+          "inputs": []
+        },
+        "launch_warnings": [],
+        "npu_extra": {
+          "sr": "off",
+          "fg": false,
+          "sr_ready": false,
+          "fg_ready": false,
+          "sr_layer": false,
+          "fg_layer": false,
+          "conflicts": []
+        },
+        "layer_on": false,
+        "llfg_on": false,
+        "launch_fix": false,
+        "window_fix": false,
+        "npu_has_update": false
+      }
+    }
+  },
+  "services": {
+    "get_resolution": "Default",
+    "get_app_details": {
+      "appid": 11,
+      "app_type": 1,
+      "display_name": "Aurora 演示",
+      "installed": true,
+      "launch_options": "",
+      "compat_tool": "",
+      "compat_priority": 0
+    },
+    "get_compat_tools": []
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "game": {
+    "appid": 11,
+    "app_type": 1,
+    "display_name": "Aurora 演示",
+    "installed": true
+  },
+  "language": "schinese",
+  "readOnly": false,
+  "settings": {
+    "gamescope_game_resolution_global": "Default",
+    "system_enable_low_power_downloads": false,
+    "system_allow_battery_low_power_downloads": false
+  }
+}

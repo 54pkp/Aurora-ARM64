@@ -1,0 +1,166 @@
+{
+  "Armada Control": {
+    "get_initial_config": [
+      []
+    ],
+    "get_installed_games": [
+      []
+    ],
+    "get_compat_applied": [
+      []
+    ],
+    "get_device_config": [
+      []
+    ],
+    "get_controller_config": [
+      []
+    ],
+    "get_profiles_config": [
+      []
+    ],
+    "get_experimental_config": [
+      []
+    ],
+    "get_about_config": [
+      []
+    ],
+    "get_fans_state": [
+      []
+    ],
+    "get_sleep_logs_status": [
+      []
+    ]
+  },
+  "Armada Emulation": {
+    "get_catalog": [
+      []
+    ],
+    "get_status": [
+      []
+    ],
+    "check_updates": [
+      [
+        false
+      ]
+    ]
+  },
+  "Armada Store": {
+    "get_catalog": [
+      []
+    ],
+    "get_status": [
+      []
+    ],
+    "check_updates": [
+      [
+        false
+      ]
+    ]
+  },
+  "Wine Cellar": {},
+  "Decky Clash ARM64": {
+    "get_version": [
+      [
+        "plugin"
+      ],
+      [
+        "core"
+      ]
+    ],
+    "get_config": [
+      []
+    ],
+    "get_subscription_list": [
+      []
+    ],
+    "get_dashboard_list": [
+      []
+    ],
+    "get_ip": [
+      []
+    ],
+    "check_update": [
+      []
+    ]
+  },
+  "LSFG-VK + SGSR": {
+    "get_panel_state": [
+      [
+        0
+      ],
+      [
+        11
+      ]
+    ]
+  },
+  "Odin3 NPU Power": {
+    "get_npu_status": [
+      []
+    ]
+  },
+  "Tech Collections": {
+    "dataset": [
+      []
+    ]
+  },
+  "Vela": {
+    "get_settings": [
+      []
+    ],
+    "update_state": [
+      [
+        true
+      ]
+    ],
+    "npu_update_status": [
+      [
+        false
+      ]
+    ],
+    "check_npu_update": [
+      [
+        3600
+      ]
+    ],
+    "game_state": [
+      [
+        "11",
+        "Default",
+        ""
+      ],
+      [
+        "11",
+        "Default",
+        null
+      ],
+      [
+        "11",
+        null,
+        ""
+      ],
+      [
+        "11",
+        null,
+        null
+      ]
+    ]
+  },
+  "services": {
+    "get_resolution": [
+      {
+        "appid": 11
+      }
+    ],
+    "get_app_details": [
+      {
+        "appid": 11
+      }
+    ],
+    "get_compat_tools": [
+      {},
+      {
+        "appid": 11
+      }
+    ]
+  }
+}

@@ -7,7 +7,7 @@ import {DialogButton, Field, Focusable, domProps} from "./controls.jsx";
 
 const Dialog = React.createContext(null);
 
-function Layer({close, children}) {
+function Layer({close, select, children}) {
   const node = React.useRef(null);
   const options = React.useRef({});
   function cancel(background) {
@@ -21,7 +21,7 @@ function Layer({close, children}) {
   const dismiss = React.useRef(close);
   dismiss.current = close;
   React.useLayoutEffect(() => enterLayer(node.current, () => cancel(false), () => dismiss.current()), []);
-  return <Dialog.Provider value={{close, options}}>
+  return <Dialog.Provider value={{close, select, options}}>
     <div className="dfl-layer" ref={node} tabIndex={-1} role="dialog" aria-modal="true"
       onClick={event => {
         event.stopPropagation();
@@ -45,14 +45,15 @@ class PopupBoundary extends React.Component {
 
 // Host-rendered plugin content is immutable. Imperative Decky popups own a
 // separate root and release it exactly once, including when closed from a hook.
-export function showModal(view, parent, options = {}) {
+let menuRevision = 0;
+function showPopup(view, options, menu) {
   if (!visible || readOnly || !React.isValidElement(view)) return;
   const node = document.createElement("div");
   document.body.appendChild(node);
   const root = createRoot(node);
   let closed = false;
   function close() {
-    if (closed) return;
+    if (closed) return false;
     closed = true;
     // Prevent a second key/pointer event from selecting the same item while
     // React is still finishing the first click and the root awaits unmount.
@@ -62,13 +63,32 @@ export function showModal(view, parent, options = {}) {
       finally { node.remove(); options?.fnOnClose?.(); }
     });
   }
+  // A menu opened synchronously by an item is its child. Keep the parent
+  // mounted so B returns to that item. Ordinary selections close once.
+  if (menu) menuRevision++;
+  let choosing = false;
+  function select(action) {
+    if (closed || choosing || node.closest("[inert]")) return;
+    const before = menuRevision;
+    choosing = true;
+    try { action(); }
+    finally {
+      choosing = false;
+      if (before === menuRevision) close();
+    }
+  }
   const content = typeof view.type === "string" || view.type === React.Fragment ?
     view : React.cloneElement(view, {closeModal: close});
-  root.render(<Layer close={close}><PopupBoundary close={close}>{content}</PopupBoundary></Layer>);
+  root.render(<Layer close={close} select={menu ? select : undefined}>
+    <PopupBoundary close={close}>{content}</PopupBoundary>
+  </Layer>);
   return {Close: close};
 }
+export function showModal(view, parent, options = {}) {
+  return showPopup(view, options, view?.type === Menu);
+}
 export function showContextMenu(menu) {
-  return showModal(menu);
+  return showPopup(menu, undefined, true);
 }
 
 export function ModalRoot({children, className, modalClassName, onCancel, bCancelDisabled,
@@ -149,8 +169,9 @@ export function MenuItem({onSelected, onClick, tone, className, children, ...pro
     className={classes("dfl-menu-item", tone === "destructive" && "dfl-danger", className)}
     onClick={event => {
       event.stopPropagation();
-      dialog?.close();
-      (onClick ?? onSelected)?.(event);
+      const action = () => (onClick ?? onSelected)?.(event);
+      if (dialog?.select) return dialog.select(action);
+      if (dialog?.close() !== false) action();
     }}>{children}</DialogButton>;
 }
 
@@ -158,15 +179,23 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
   onMenuClosed, renderButtonValue, disabled, label, ...props}) {
   const [open, setOpen] = React.useState(false);
   const [waiting, setWaiting] = React.useState(false);
-  const selected = rgOptions.find(option => option === selectedOption || Object.is(option.data, selectedOption));
+  const options = Array.isArray(rgOptions) ? rgOptions.filter(item => item != null) : [];
+  const selected = options.find(option => option === selectedOption ||
+    (selectedOption !== undefined && Object.is(option.data, selectedOption)));
   const value = selected?.label ?? strDefaultLabel ?? text("Select");
   const current = React.useRef(null);
-  const loading = React.useRef(0);
+  const session = React.useRef(null);
+  const first = options.find(item => !item.disabled);
+  const available = open && !!first;
+  // Opening a formerly empty list should focus an option. Refreshing an
+  // existing list must not override a manual choice, including Cancel.
   React.useLayoutEffect(() => {
-    if (open && current.current) focus(current.current);
-  }, [open, waiting, rgOptions.length]);
+    if (available && current.current) focus(current.current);
+  }, [available]);
+  React.useLayoutEffect(() => () => { session.current = null; }, []);
   function close() {
-    loading.current++;
+    if (!session.current) return false;
+    session.current = null;
     setOpen(false);
     setWaiting(false);
     onMenuClosed?.();
@@ -175,15 +204,32 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     if (disabled && open) close();
   }, [disabled, open]);
   async function show() {
-    const request = ++loading.current;
+    if (disabled || open || session.current) return;
+    const request = {};
+    session.current = request;
     setOpen(true);
     if (!onMenuWillOpen) return;
     setWaiting(true);
     try { await onMenuWillOpen(); }
-    catch { toast("Unable to open this view"); }
-    finally { if (request === loading.current) setWaiting(false); }
+    catch { if (request === session.current) toast("Unable to open this view"); }
+    finally { if (request === session.current) setWaiting(false); }
   }
-  const first = rgOptions.find(item => !item.disabled);
+  // Reuse the DOM node for the same option, even during a pointer gesture.
+  // Object-valued data is matched by reference without serializing it.
+  const keys = React.useRef(new WeakMap());
+  const nextKey = React.useRef(0);
+  const occurrences = new Map();
+  function optionKey(item) {
+    const value = item.data === undefined ? item : item.data;
+    let id;
+    if (value !== null && (typeof value === "object" || typeof value === "function")) {
+      if (!keys.current.has(value)) keys.current.set(value, ++nextKey.current);
+      id = "ref:" + keys.current.get(value);
+    } else id = typeof value + ":" + String(value);
+    const count = occurrences.get(id) ?? 0;
+    occurrences.set(id, count + 1);
+    return count + ":" + id;
+  }
   return <>
     <DialogButton {...props} className={classes("dfl-dropdown", props.className)}
       aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={show}>
@@ -191,10 +237,10 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     </DialogButton>
     {open && !disabled && createPortal(<Layer close={close}>
       <Menu label={label}>
-        {!rgOptions.length && <div className="dfl-message">{text(waiting ? "Loading" : "No options")}</div>}
-        {rgOptions.map((item, i) => {
+        {!options.length && <div className="dfl-message">{text(waiting ? "Loading" : "No options")}</div>}
+        {options.map(item => {
           const preferred = item === (selected && !selected.disabled ? selected : first);
-          return <MenuItem key={i} role="menuitemradio" aria-checked={item === selected}
+          return <MenuItem key={optionKey(item)} role="menuitemradio" aria-checked={item === selected}
             preferredFocus={preferred} ref={preferred ? current : undefined} disabled={item.disabled}
             onSelected={() => onChange?.(item)}>
             {item.label}{item === selected && <span aria-hidden="true"> ✓</span>}

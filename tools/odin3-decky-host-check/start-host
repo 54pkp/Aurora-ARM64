@@ -1,0 +1,5 @@
+#!/bin/sh
+# Transparent test wire observer; the original sandbox script is in real/.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+exec "$here/../../odin3-host-check" --observe

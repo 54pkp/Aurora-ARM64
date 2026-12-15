@@ -20,7 +20,7 @@ function eligible(node) {
   const hint = (node.getAttribute("autocomplete") || "").trim().toLowerCase();
   if (!["", "on", "off"].includes(hint)) return false;
   // Check field purpose before reading the value, even for plain text inputs.
-  const sensitive = /password|passcode|user.?name|account|login|one.?time|api.?key|token|secret|(?:^|\W)(?:pin|otp|cvv|cvc)(?:$|\W)|密码|口令|密钥|令牌|验证码|账号|账户|用户名/i;
+  const sensitive = /password|passcode|mot[ -]?de[ -]?passe|contrase(?:ñ|n)a|парол[ьяею]|user.?name|account|login|one.?time|api.?key|token|secret|(?:^|\W)(?:pin|otp|cvv|cvc)(?:$|\W)|密码|口令|密钥|令牌|验证码|账号|账户|用户名/i;
   return ![node.name, node.id, node.placeholder, node.getAttribute("aria-label")].some(s => s && sensitive.test(s));
 }
 

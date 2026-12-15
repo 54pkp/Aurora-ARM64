@@ -117,7 +117,7 @@ mod codec {
                 let count = meta["bytes"].as_u64().filter(|n| (1..=MAX_PNG as u64).contains(n));
                 Ok(Header::Frame(count.ok_or(Error::Protocol)? as usize))
             }
-            Some("call" | "service" | "back" | "close" | "keyboard" | "mounted" | "error" | "warning") => {
+            Some("call" | "cancel" | "service" | "back" | "close" | "keyboard" | "mounted" | "error" | "warning") => {
                 Ok(Header::Message(meta))
             }
             _ => Err(Error::Protocol),

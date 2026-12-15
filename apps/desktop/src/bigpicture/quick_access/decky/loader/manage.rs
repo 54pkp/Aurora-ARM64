@@ -1,0 +1,565 @@
+//! Native management UI only, based on Decky Loader v3.3.1. These types are
+//! deliberately not deserializable. Never bridge them to a plugin or WebKit.
+//! See backend/decky_loader/{loader,utilities,updater}.py and frontend/src/
+//! components/settings/pages/plugin_list/index.tsx at the v3.3.1 tag.
+
+use super::super::inventory::{Inventory, MAX_PLUGINS, Plugin};
+use super::{
+    CONNECTION, Failure, LIMIT, Socket, acknowledge, check_session, connect, decode_inventory, inventory_call, request_id,
+    valid_label,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::Duration;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber;
+
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(16);
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NAMES: usize = MAX_PLUGINS * 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) struct Entry {
+    pub name: String,
+    pub version: Option<String>,
+    pub hidden: bool,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Settings {
+    order: Vec<String>,
+    hidden: Vec<String>,
+    disabled: Vec<String>,
+    alphabetical: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) struct Snapshot {
+    version: String,
+    plugins: Vec<Entry>,
+    settings: Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum Action {
+    MoveUp,
+    MoveDown,
+    Hide,
+    Show,
+    Enable,
+    Disable,
+    Reload,
+}
+
+#[derive(Debug)]
+pub(in super::super) enum Outcome {
+    /// Confirmed by the Loader's settings and inventory. This is not proof
+    /// that a plugin's own initialization or shutdown succeeded.
+    Verified(Snapshot),
+    /// The reload RPC returned, but no matching import was observed.
+    Queued,
+    /// A write may already have happened. Refresh manually, never replay.
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Enable,
+    Disable,
+    Reload,
+}
+
+struct Target {
+    operation: Operation,
+    name: String,
+    version: String,
+    root: bool,
+    api: Option<u32>,
+}
+
+enum Change {
+    Order(Vec<String>),
+    Hidden(Vec<String>),
+    Alphabetical(bool),
+    Lifecycle(Target),
+}
+
+/// Keep the exact non-cloneable plan pending in the native confirmation
+/// dialog. On cancel, focus loss or page replacement, drop it.
+pub(in super::super) struct Plan {
+    before: Snapshot,
+    change: Change,
+}
+
+impl Snapshot {
+    pub(in super::super) fn loader_version(&self) -> &str {
+        &self.version
+    }
+
+    pub(in super::super) fn alphabetical(&self) -> bool {
+        self.settings.alphabetical
+    }
+
+    /// All Loader entries, including hidden and disabled ones.
+    pub(in super::super) fn plugins(&self) -> &[Entry] {
+        &self.plugins
+    }
+
+    fn plan(&self, change: Change) -> Result<Plan, Failure> {
+        if !matches!(self.version.as_str(), "v3.3.1" | "3.3.1") {
+            return Err(Failure::Version);
+        }
+        // A change must never leave behind a list we cannot read back.
+        match &change {
+            Change::Order(names) | Change::Hidden(names) if names.len() > MAX_NAMES => return Err(Failure::Invalid),
+            Change::Lifecycle(target) if target.operation == Operation::Disable && self.settings.disabled.len() >= MAX_NAMES => {
+                return Err(Failure::Invalid);
+            }
+            _ => {}
+        }
+        Ok(Plan {
+            before: self.clone(),
+            change,
+        })
+    }
+
+    pub(in super::super) fn set_alphabetical(&self, value: bool) -> Result<Plan, Failure> {
+        if self.alphabetical() == value {
+            return Err(Failure::Unavailable);
+        }
+        self.plan(Change::Alphabetical(value))
+    }
+
+    pub(in super::super) fn prepare(&self, plugin: &Plugin, action: Action) -> Result<Plan, Failure> {
+        let index = self
+            .plugins
+            .iter()
+            .position(|p| p.name == plugin.name)
+            .ok_or(Failure::Unavailable)?;
+        let entry = &self.plugins[index];
+        let version = entry.version.as_deref().ok_or(Failure::Version)?;
+        if plugin.version.as_deref() != Some(version) || plugin.loaded_version.as_deref().is_some_and(|v| v != version) {
+            return Err(Failure::Version);
+        }
+        let change = match action {
+            Action::MoveUp | Action::MoveDown => {
+                if self.alphabetical() {
+                    return Err(Failure::Unavailable);
+                }
+                let other = if action == Action::MoveUp {
+                    index.checked_sub(1)
+                } else {
+                    Some(index + 1)
+                }
+                .and_then(|i| self.plugins.get(i))
+                .ok_or(Failure::Unavailable)?;
+                // Decky sorts unlisted plugins first (indexOf returns -1).
+                // Preserve settings for temporarily absent plugins.
+                let mut order: Vec<_> = self
+                    .plugins
+                    .iter()
+                    .filter(|p| !self.settings.order.contains(&p.name))
+                    .map(|p| p.name.clone())
+                    .collect();
+                order.extend_from_slice(&self.settings.order);
+                let at = |name: &str| order.iter().position(|n| n == name).ok_or(Failure::Invalid);
+                let positions = (at(&entry.name)?, at(&other.name)?);
+                order.swap(positions.0, positions.1);
+                Change::Order(order)
+            }
+            Action::Hide | Action::Show => {
+                if entry.disabled || entry.hidden == (action == Action::Hide) {
+                    return Err(Failure::Unavailable);
+                }
+                let mut hidden = self.settings.hidden.clone();
+                if entry.hidden {
+                    hidden.retain(|s| s != &entry.name);
+                } else {
+                    hidden.push(entry.name.clone());
+                }
+                Change::Hidden(hidden)
+            }
+            Action::Enable | Action::Disable | Action::Reload => {
+                if entry.name == "Odin3 NPU Power" {
+                    return Err(Failure::Rejected);
+                }
+                let operation = match action {
+                    Action::Enable if entry.disabled => Operation::Enable,
+                    Action::Disable if !entry.disabled => Operation::Disable,
+                    Action::Reload if !entry.disabled => Operation::Reload,
+                    _ => return Err(Failure::Unavailable),
+                };
+                Change::Lifecycle(Target {
+                    operation,
+                    name: entry.name.clone(),
+                    version: version.to_owned(),
+                    root: plugin.root,
+                    api: plugin.api_version,
+                })
+            }
+        };
+        self.plan(change)
+    }
+}
+
+impl Plan {
+    /// Call exactly once from an explicit native confirmation for this plan.
+    /// An Err is a preflight failure. After dispatch only Outcome is returned.
+    pub(in super::super) async fn apply_confirmed(self) -> Result<Outcome, Failure> {
+        protected(async {
+            let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+            let result = self.apply_on(&mut ws, self.check_local(), WRITE_TIMEOUT, EVENT_TIMEOUT).await;
+            close(&mut ws).await;
+            result
+        })
+        .await
+    }
+
+    async fn check_local(&self) -> Result<(), Failure> {
+        if let Change::Lifecycle(target) = &self.change {
+            // enable_plugin searches the disk by manifest name. Recheck the
+            // native inventory and reject ambiguous or incomplete scans.
+            let local = tokio::task::spawn_blocking(|| {
+                let dirs = directories::BaseDirs::new().ok_or(Failure::Unavailable)?;
+                check_manifest_dirs(dirs.home_dir())?;
+                Ok::<_, Failure>(Inventory::scan())
+            })
+            .await
+            .map_err(|_| Failure::Session)??;
+            target.verify_local(&local)?;
+        }
+        check_session().await
+    }
+
+    async fn apply_on(
+        &self,
+        socket: &mut Socket,
+        gate: impl Future<Output = Result<(), Failure>>,
+        write_limit: Duration,
+        event_limit: Duration,
+    ) -> Result<Outcome, Failure> {
+        let mut wire = Wire {
+            socket,
+            expected: None,
+            observed: false,
+        };
+        timeout(READ_TIMEOUT, async {
+            if wire.snapshot().await? != self.before {
+                return Err(Failure::Unavailable);
+            }
+            gate.await
+        })
+        .await
+        .map_err(|_| Failure::Timeout)??;
+        if let Change::Lifecycle(target) = &self.change {
+            wire.expected = Some(target);
+        }
+        let write = async {
+            if !wire.call(Request::Write(&self.change)).await?.is_null() {
+                return Err(Failure::Invalid);
+            }
+            if let Some(target) = wire.expected {
+                // reload_plugin puts an item on a queue. Its null reply alone
+                // is never evidence of a completed import.
+                let wait = async {
+                    while !wire.observed {
+                        wire.receive(None).await?;
+                    }
+                    Ok::<_, Failure>(())
+                };
+                match timeout(event_limit, wait).await {
+                    Ok(result) => result?,
+                    Err(_) if target.operation == Operation::Reload => return Ok(Outcome::Queued),
+                    Err(_) => return Err(Failure::Timeout),
+                }
+                wire.expected = None;
+            }
+            let after = wire.snapshot().await?;
+            if self.matches(&after) {
+                Ok(Outcome::Verified(after))
+            } else {
+                Ok(Outcome::Unknown)
+            }
+        };
+        Ok(match timeout(write_limit, write).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => Outcome::Unknown,
+        })
+    }
+
+    fn matches(&self, after: &Snapshot) -> bool {
+        let mut expected = self.before.settings.clone();
+        match &self.change {
+            Change::Order(names) => expected.order.clone_from(names),
+            Change::Hidden(names) => expected.hidden.clone_from(names),
+            Change::Alphabetical(value) => expected.alphabetical = *value,
+            Change::Lifecycle(target) => match target.operation {
+                Operation::Disable => expected.disabled.push(target.name.clone()),
+                Operation::Enable => expected.disabled.retain(|name| name != &target.name),
+                Operation::Reload => {}
+            },
+        }
+        self.before.version == after.version
+            && after.settings == expected
+            && self.before.plugins.len() == after.plugins.len()
+            && self.before.plugins.iter().all(|old| {
+                let disabled = match &self.change {
+                    Change::Lifecycle(target) if old.name == target.name => target.operation == Operation::Disable,
+                    _ => old.disabled,
+                };
+                after
+                    .plugins
+                    .iter()
+                    .any(|p| p.name == old.name && p.version == old.version && p.disabled == disabled)
+            })
+    }
+}
+
+// Decky's browser.find_plugin_folder searches *all* directories by name.
+// Inventory::scan deliberately skips dot entries. A shadow installation
+// there could otherwise be started in place of the approved plugin.
+fn check_manifest_dirs(home: &std::path::Path) -> Result<(), Failure> {
+    use std::fs;
+    let homebrew = home.join("homebrew");
+    let plugins = homebrew.join("plugins");
+    for dir in [&homebrew, &plugins] {
+        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return Err(Failure::Unavailable);
+        }
+    }
+    for (i, item) in fs::read_dir(plugins).map_err(|_| Failure::Unavailable)?.enumerate() {
+        if i >= MAX_PLUGINS * 4 {
+            return Err(Failure::Unavailable);
+        }
+        let item = item.map_err(|_| Failure::Unavailable)?;
+        let kind = item.file_type().map_err(|_| Failure::Unavailable)?;
+        if kind.is_symlink() {
+            return Err(Failure::Unavailable);
+        }
+        if kind.is_dir() && item.file_name().as_encoded_bytes().starts_with(b".") {
+            match fs::symlink_metadata(item.path().join("plugin.json")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(Failure::Unavailable),
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Target {
+    fn verify_local(&self, local: &Inventory) -> Result<(), Failure> {
+        if local.unavailable || local.truncated || local.unreadable != 0 {
+            return Err(Failure::Unavailable);
+        }
+        let mut matching = local.plugins.iter().filter(|p| p.name == self.name);
+        let plugin = matching.next().ok_or(Failure::Unavailable)?;
+        if matching.next().is_some()
+            || plugin.version.as_deref() != Some(&self.version)
+            || plugin.root != self.root
+            || plugin.api_version != self.api
+        {
+            return Err(Failure::Version);
+        }
+        Ok(())
+    }
+}
+
+pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
+    protected(async {
+        timeout(READ_TIMEOUT, async {
+            let mut socket = connect().await?;
+            let result = Wire {
+                socket: &mut socket,
+                expected: None,
+                observed: false,
+            }
+            .snapshot()
+            .await;
+            close(&mut socket).await;
+            result
+        })
+        .await
+        .map_err(|_| Failure::Timeout)?
+    })
+    .await
+}
+
+async fn protected<T>(query: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    if std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1") {
+        return Err(Failure::Session);
+    }
+    let _lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
+    query.with_subscriber(tracing::subscriber::NoSubscriber::default()).await
+}
+
+async fn close(socket: &mut Socket) {
+    let _ = timeout(Duration::from_millis(300), socket.close(None)).await;
+}
+
+enum Request<'a> {
+    Version,
+    Plugins,
+    Order,
+    Hidden,
+    Disabled,
+    Alphabetical,
+    Write(&'a Change),
+}
+
+impl Request<'_> {
+    fn message(self, id: u64) -> Value {
+        let (route, args) = match self {
+            Self::Version => ("updater/get_version_info", json!([])),
+            Self::Plugins => return inventory_call(id),
+            Self::Order => ("utilities/settings/get", json!(["pluginOrder", []])),
+            Self::Hidden => ("utilities/settings/get", json!(["hiddenPlugins", []])),
+            Self::Disabled => ("utilities/settings/get", json!(["disabled_plugins", []])),
+            Self::Alphabetical => ("utilities/settings/get", json!(["sortPlugins", false])),
+            Self::Write(change) => match change {
+                Change::Order(names) => ("utilities/settings/set", json!(["pluginOrder", names])),
+                Change::Hidden(names) => ("utilities/settings/set", json!(["hiddenPlugins", names])),
+                Change::Alphabetical(enabled) => ("utilities/settings/set", json!(["sortPlugins", enabled])),
+                Change::Lifecycle(target) => {
+                    let route = match target.operation {
+                        Operation::Enable => "utilities/enable_plugin",
+                        Operation::Disable => "utilities/disable_plugin",
+                        Operation::Reload => "loader/reload_plugin",
+                    };
+                    (route, json!([target.name]))
+                }
+            },
+        };
+        json!({"type":0, "id":id, "route":route, "args":args})
+    }
+}
+
+fn names(value: Value) -> Result<Vec<String>, Failure> {
+    let names: Vec<String> = serde_json::from_value(value).map_err(|_| Failure::Invalid)?;
+    let mut seen = HashSet::new();
+    if names.len() > MAX_NAMES || names.iter().any(|n| !valid_label(n) || !seen.insert(n)) {
+        return Err(Failure::Invalid);
+    }
+    Ok(names)
+}
+
+struct Wire<'a> {
+    socket: &'a mut Socket,
+    expected: Option<&'a Target>,
+    observed: bool,
+}
+
+impl Wire<'_> {
+    async fn snapshot(&mut self) -> Result<Snapshot, Failure> {
+        let info = self.call(Request::Version).await?;
+        let version = info["current"]
+            .as_str()
+            .filter(|s| valid_label(s))
+            .ok_or(Failure::Version)?
+            .to_owned();
+        let loaded = decode_inventory(self.call(Request::Plugins).await?)?;
+        if loaded.len() > MAX_PLUGINS {
+            return Err(Failure::Invalid);
+        }
+        let settings = Settings {
+            order: names(self.call(Request::Order).await?)?,
+            hidden: names(self.call(Request::Hidden).await?)?,
+            disabled: names(self.call(Request::Disabled).await?)?,
+            alphabetical: self.call(Request::Alphabetical).await?.as_bool().ok_or(Failure::Invalid)?,
+        };
+        let mut plugins: Vec<_> = loaded
+            .into_iter()
+            .map(|plugin| Entry {
+                hidden: settings.hidden.contains(&plugin.name),
+                disabled: plugin.disabled || settings.disabled.contains(&plugin.name),
+                name: plugin.name,
+                version: plugin.version,
+            })
+            .collect();
+        if settings.alphabetical {
+            // Approximate the JS localeCompare ordering without modifying
+            // the persisted manual order. The host can apply locale collation.
+            plugins.sort_by_cached_key(|p| p.name.to_lowercase());
+        } else {
+            plugins.sort_by_cached_key(|p| settings.order.iter().position(|n| *n == p.name));
+        }
+        Ok(Snapshot {
+            version,
+            plugins,
+            settings,
+        })
+    }
+
+    async fn call(&mut self, request: Request<'_>) -> Result<Value, Failure> {
+        let id = request_id();
+        let text = request.message(id).to_string();
+        if text.len() > LIMIT {
+            return Err(Failure::Invalid);
+        }
+        self.socket
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|_| Failure::Interrupted)?;
+        loop {
+            if let Some(result) = self.receive(Some(id)).await? {
+                return Ok(result);
+            }
+        }
+    }
+
+    async fn receive(&mut self, active: Option<u64>) -> Result<Option<Value>, Failure> {
+        let text = match self.socket.next().await {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Ping(_))) => {
+                self.socket.flush().await.map_err(|_| Failure::Interrupted)?;
+                return Ok(None);
+            }
+            Some(Ok(Message::Pong(_))) => return Ok(None),
+            _ => return Err(Failure::Interrupted),
+        };
+        let mut msg: Value = serde_json::from_str(&text).map_err(|_| Failure::Invalid)?;
+        if msg["type"] == 5 {
+            if matches!(
+                msg["event"].as_str(),
+                Some("loader/import_plugin" | "loader/unload_plugin" | "loader/disable_plugin")
+            ) {
+                let target = self.expected.ok_or(Failure::Interrupted)?;
+                let event = if target.operation == Operation::Disable {
+                    "loader/disable_plugin"
+                } else {
+                    "loader/import_plugin"
+                };
+                if self.observed
+                    || msg["event"] != event
+                    || msg["args"][0] != target.name
+                    || (target.operation != Operation::Disable && msg["args"][1] != target.version)
+                {
+                    return Err(Failure::Interrupted);
+                }
+                self.observed = true;
+            }
+            return Ok(None);
+        }
+        let id = msg["id"].as_u64().ok_or(Failure::Invalid)?;
+        if active != Some(id) {
+            return Ok(None);
+        }
+        let result = match msg["type"].as_i64() {
+            Some(1) if msg.get("result").is_some() => Ok(Some(msg["result"].take())),
+            Some(-1) => Err(Failure::Rejected),
+            Some(2) => Err(Failure::Interrupted),
+            _ => return Err(Failure::Invalid),
+        };
+        self.socket
+            .send(Message::Text(acknowledge(id).to_string().into()))
+            .await
+            .map_err(|_| Failure::Interrupted)?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

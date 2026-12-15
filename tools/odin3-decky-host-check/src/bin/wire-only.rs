@@ -1,0 +1,55 @@
+//! Portable unit check for the isolated WebSocket pair, distinct from WebKit.
+#![allow(dead_code, unused_crate_dependencies)]
+use serde_json::json;
+const NAME: &str = "Aurora API2 Test";
+const VERSION: &str = "0.0.1";
+type Result<T> = std::result::Result<T, &'static str>;
+mod inventory {
+    include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
+}
+#[path = "../loader.rs"]
+mod loader;
+use loader::standard::{self, Access, Approval};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let plugin = inventory::Plugin {
+            name: NAME.into(),
+            version: Some(VERSION.into()),
+            api_version: Some(1),
+            root: false,
+            status: inventory::Status::Loaded,
+            loaded_version: Some(VERSION.into()),
+        };
+        for enabled in [false, true] {
+            let s = standard::open(&plugin).await.unwrap();
+            let args = vec![json!("确认"), json!(7)];
+            assert_eq!(s.access("apply_probe", &args), Access::Confirm);
+            assert_eq!(
+                s.call("apply_probe", args.clone(), Approval::Automatic)
+                    .await,
+                Err(loader::Failure::Rejected)
+            );
+            if enabled {
+                let (answer, event) = tokio::join!(
+                    s.call("apply_probe", args.clone(), Approval::Confirmed(1)),
+                    s.next_event()
+                );
+                assert_eq!(answer.unwrap(), json!({"text":"确认回执"}));
+                assert_eq!(
+                    json!(event.unwrap()),
+                    json!({"name":"progress","args":["事件",17]})
+                );
+                assert_eq!(
+                    s.call("apply_probe", args, Approval::Confirmed(1)).await,
+                    Err(loader::Failure::Rejected)
+                );
+            }
+            s.close().await;
+            println!("{}", loader::finish(enabled).await.unwrap());
+        }
+    })
+    .await
+    .expect("memory-only test timeout");
+}

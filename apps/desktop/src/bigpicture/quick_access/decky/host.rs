@@ -1,6 +1,7 @@
 //! One instance per open plugin. The native header, confirmation sheet and
 //! text editor never share a DOM or an input queue with plugin content.
 mod runtime;
+mod touch;
 use super::super::{Dir, Press};
 use super::{DrawerRows, Frame, Navigation, error_text, inventory::Plugin, paint, qa_id};
 use crate::bigpicture::web_input::WebInput;
@@ -40,6 +41,7 @@ pub(super) struct Host {
     frames: Arc<Mutex<Option<ColorImage>>>,
     image: Option<TextureHandle>,
     reviews: VecDeque<Review>,
+    focused_review: Option<u64>,
     failure: Option<Fault>,
     size: [u32; 2],
     socket_warning: bool,
@@ -50,7 +52,7 @@ pub(super) struct Host {
     editor: WebInput,
     keys: Vec<Press>,
     gesture: Option<Instant>,
-    pointer: Option<[i32; 2]>,
+    pointer: Option<touch::Contact>,
 }
 
 fn draw_size(width: f32, height: f32) -> [u32; 2] {
@@ -102,6 +104,7 @@ impl Host {
             frames,
             image: None,
             reviews: VecDeque::default(),
+            focused_review: None,
             failure: None,
             size,
             socket_warning: false,
@@ -126,6 +129,7 @@ impl Host {
     fn fail(&mut self, fault: Fault) {
         self.failure.get_or_insert(fault);
         self.editor.cancel();
+        self.keys.clear();
         self.events.close();
         self.image = None;
         self.reviews.clear();
@@ -149,10 +153,20 @@ impl Host {
         if p == Press::QuickAccess || self.failure.is_some() {
             return false;
         }
+        // A new consent sheet or changed field can be in the inbox between
+        // controller polling and this frame. Consume those notices first.
+        if !self.events.is_empty() {
+            return true;
+        }
         if self.editing() {
             if self.keys.len() < 32 {
                 self.keys.push(p);
             }
+            return true;
+        }
+        // A second press from the same input batch must not be able to click
+        // an approval left selected on the previous sheet.
+        if self.focused_review != self.reviews.front().map(|r| r.id) {
             return true;
         }
         if !self.reviews.is_empty() {
@@ -208,8 +222,12 @@ impl Host {
                 && self.reviews.is_empty()
                 && self.gesture.take().is_some_and(|t| t.elapsed() < Duration::from_millis(1400)))
         {
+            let was_open = self.editing();
             if let Some(result) = self.editor.message(&v) {
                 self.page("input", result);
+            }
+            if was_open != self.editing() || (self.editing() && v["cancel"] != true) {
+                self.keys.clear();
             }
         } else if let Some(id) = v["id"].as_u64() {
             self.page("input", json!({"id":id,"cancel":true}));
@@ -219,7 +237,6 @@ impl Host {
         if self.failure.is_some() {
             return None;
         }
-        let previous = self.reviews.front().map(|r| r.id);
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Notice::Back => return Some(Navigation::Back),
@@ -238,7 +255,7 @@ impl Host {
                 Notice::Keyboard(v) => self.keyboard_request(v),
             }
         }
-        if self.events.is_closed() {
+        if self.events.is_closed() && self.events.is_empty() {
             self.fail(Fault::Renderer);
             return None;
         }
@@ -253,8 +270,10 @@ impl Host {
                 self.probe_changed = Some(true);
             }
         }
-        if previous != self.reviews.front().map(|r| r.id) {
-            self.pointer = None;
+        let current = self.reviews.front().map(|r| r.id);
+        if self.focused_review != current {
+            self.focused_review = current;
+            self.cancel_touch();
             self.gesture = None;
             return Some(Navigation::Focus(if self.reviews.is_empty() {
                 "decky-back"
@@ -265,56 +284,47 @@ impl Host {
         None
     }
 
-    fn point(&mut self, rows: &DrawerRows<'_>, rect: Rect) {
-        if !rows.active || self.editing() {
-            return;
-        }
-        let (pos, down, release, held, scroll) = rows.ui.input(|i| {
-            (
-                i.pointer.interact_pos(),
-                i.pointer.primary_pressed(),
-                i.pointer.primary_released(),
-                i.pointer.primary_down(),
-                i.smooth_scroll_delta.y,
-            )
-        });
-        let inside = pos.is_some_and(|p| rect.intersect(rows.clip).contains(p));
-        if self.pointer.is_none() && !inside {
-            return;
-        }
-        let pt = pos
-            .map(|p| {
-                let p = (p - rect.min) / rect.size();
-                [
-                    (p.x.clamp(0., 1.) * (self.size[0] - 1) as f32).round() as i32,
-                    (p.y.clamp(0., 1.) * (self.size[1] - 1) as f32).round() as i32,
-                ]
-            })
-            .or(self.pointer);
-        let Some([x, y]) = pt else { return };
-        if down && inside {
-            self.pointer = pt;
-            self.page("pointer", json!({"kind":"down","x":x,"y":y}));
-        }
-        if self.pointer.is_some() {
-            if release || !held {
-                self.pointer = None;
-                if inside {
-                    self.gesture = Some(Instant::now());
-                }
-                self.page("pointer", json!({"kind":"up","x":x,"y":y}));
-            } else if pt != self.pointer {
-                self.pointer = pt;
-                self.page("pointer", json!({"kind":"move","x":x,"y":y}));
-            }
-        }
-        if inside && scroll.abs() > 0.1 {
-            self.page(
-                "pointer",
-                json!({"kind":"wheel","x":x,"y":y,"delta":(-scroll/rows.s).clamp(-400.,400.)}),
-            );
+    fn cancel_touch(&mut self) {
+        self.gesture = None;
+        if let Some(contact) = self.pointer.take() {
+            let [x, y] = contact.last;
+            self.page("pointer", json!({"kind":"cancel","x":x,"y":y}));
         }
     }
+
+    fn point(&mut self, rows: &DrawerRows<'_>, rect: Rect) {
+        if !rows.active || self.editing() {
+            self.cancel_touch();
+            return;
+        }
+        if rows.ui.ctx().current_pass_index() != 0 {
+            return;
+        }
+        let mut next = self.pointer;
+        let batch = rows
+            .ui
+            .input(|input| touch::collect(&mut next, input, rect, rows.clip, self.size, rows.s));
+        // Never enqueue only the beginning of a batch. Keep one slot for
+        // cancelling a captured contact if the renderer is falling behind.
+        let reserve = usize::from(next.is_some());
+        if batch.events.len() + reserve > self.actions.capacity() {
+            self.cancel_touch();
+            return;
+        }
+        self.pointer = next;
+        if let Some(tap) = batch.tap {
+            self.gesture = (tap && !self.read_only).then(Instant::now);
+        }
+        for (kind, [x, y]) in batch.events {
+            self.page("pointer", json!({"kind":kind,"x":x,"y":y}));
+        }
+        if let Some(([x, y], delta)) = batch.wheel
+            && self.actions.capacity() > reserve
+        {
+            self.page("pointer", json!({"kind":"wheel","x":x,"y":y,"delta":delta}));
+        }
+    }
+
     fn review(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
         let review = self.reviews.front()?;
         rows.heading(t!("Plugin request"));
@@ -340,14 +350,13 @@ impl Host {
         rows.y = msg.bottom() + 16. * rows.s;
         let can_approve = Instant::now() < review.until && self.failure.is_none();
         let declined = rows.button(qa_id("decky-deny"), icons::BACK, t!("Deny"), "", false);
-        let allow = can_approve && rows.button(qa_id("decky-allow"), icons::CHECK, t!("Allow once"), "", true);
+        let allow = can_approve
+            && self.focused_review == Some(review.id)
+            && rows.button(qa_id("decky-allow").with(review.id), icons::CHECK, t!("Allow once"), "", true);
         if declined || allow {
             self.decide(!declined && allow);
-            return Some(Navigation::Focus(if self.reviews.is_empty() {
-                "decky-back"
-            } else {
-                "decky-deny"
-            }));
+            rows.ui.ctx().request_repaint();
+            return None;
         }
         rows.ui.ctx().request_repaint_after(
             review
@@ -405,6 +414,142 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn harness() -> (Host, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
+        let (actions, input) = mpsc::channel(8);
+        let (sender, events) = mpsc::channel(8);
+        let host = Host {
+            actions,
+            events,
+            frames: Arc::default(),
+            image: None,
+            reviews: VecDeque::new(),
+            focused_review: None,
+            failure: None,
+            size: [400, 320],
+            socket_warning: false,
+            warning: false,
+            read_only: false,
+            fixture: true,
+            probe_changed: None,
+            editor: WebInput::default(),
+            keys: Vec::new(),
+            gesture: None,
+            pointer: None,
+        };
+        (host, sender, input)
+    }
+
+    #[test]
+    fn reject_then_accept_does_not_approve_the_next_request() {
+        let (mut h, events, mut input) = harness();
+        let ctx = egui::Context::default();
+        for id in 1..=2 {
+            assert!(
+                events
+                    .try_send(Notice::Ask(Review {
+                        id,
+                        method: "test".into(),
+                        args: "[]".into(),
+                        until: Instant::now() + Duration::from_secs(5)
+                    }))
+                    .is_ok()
+            );
+        }
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert!(h.input(Press::B));
+        assert!(h.input(Press::A));
+        assert!(matches!(input.try_recv(), Ok(Action::Decide(1, false))));
+        assert!(input.try_recv().is_err());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(h.focused_review, Some(2));
+        assert!(events.try_send(Notice::Expired(2)).is_ok());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-back"))));
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn field_revocation_drops_queued_controller_input_only_for_that_editor() {
+        let (mut h, _events, _input) = harness();
+        let request = |id| json!({"type":"keyboard","id":id,"value":"","secret":false,"inputType":"text","selectionStart":0,"selectionEnd":0,"maxLength":-1});
+        h.gesture = Some(Instant::now());
+        h.keyboard_request(request(5));
+        assert!(h.editing());
+        assert!(h.input(Press::B));
+        h.keyboard_request(json!({"type":"keyboard","id":4,"cancel":true}));
+        assert_eq!(h.keys, vec![Press::B]);
+        h.keyboard_request(json!({"type":"keyboard","id":5,"cancel":true}));
+        assert!(h.keys.is_empty());
+        h.gesture = Some(Instant::now());
+        h.keyboard_request(request(6));
+        assert!(h.editing());
+        assert!(h.keys.is_empty());
+    }
+    #[test]
+    fn cancelled_touch_cannot_activate_the_nearest_edge_button() {
+        let (mut h, _events, mut input) = harness();
+        h.pointer = Some(touch::Contact::new([42, 20], Rect::EVERYTHING));
+        h.cancel_touch();
+        h.cancel_touch();
+        let Ok(Action::Page(v)) = input.try_recv() else { panic!() };
+        assert_eq!(v["data"]["kind"], "cancel");
+        assert!(h.gesture.is_none() && input.try_recv().is_err());
+    }
+
+    #[test]
+    fn swipes_and_read_only_panels_cannot_open_the_keyboard() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
+        let button = |y, pressed| Event::PointerButton {
+            pos: pos2(100., y),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for (read_only, end, granted) in [
+            (false, 100., true),
+            (false, 150., false),
+            (true, 100., false),
+            (true, 150., false),
+        ] {
+            let (mut h, _events, mut input) = harness();
+            h.read_only = read_only;
+            h.gesture = Some(Instant::now());
+            let raw = RawInput {
+                screen_rect: Some(rect),
+                events: vec![button(100., true), button(end, false), Event::PointerGone],
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                h.point(
+                    &DrawerRows {
+                        ui,
+                        theme: &Theme::default(),
+                        focus: &mut Focus::default(),
+                        clip: rect,
+                        span: rect.x_range(),
+                        y: 0.,
+                        s: 1.,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    },
+                    rect,
+                );
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(h.gesture.is_some(), granted);
+            for kind in ["down", "up"] {
+                let Ok(Action::Page(v)) = input.try_recv() else { panic!() };
+                assert_eq!(v["data"]["kind"], kind);
+            }
+            assert!(input.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn key_map_reserves_system_buttons() {
         assert_eq!(key(Press::B), Some("back"));

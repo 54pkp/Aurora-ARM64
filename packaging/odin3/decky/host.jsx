@@ -7,13 +7,15 @@ import {createRoot} from "react-dom/client";
 import {components, move, setView, change, focusFirst, pointer, back as closePopup} from "./ui.jsx";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import {installTransport} from "./transport.js";
+import {requests} from "./requests.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
-let services,closing=0;
+let services,observer,closing=0;
 
 const send=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
-const pending=new Map(), listeners=new Map(), routes=new Map();
-let seq=0,plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
+const rpc=requests(send), {request,reply}=rpc;
+const listeners=new Map(), routes=new Map();
+let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
 let dirty=false,ready=false;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
@@ -23,27 +25,11 @@ const changed=()=>{
   queueMicrotask(()=>{dirty=false; if(alive)send({type:"dirty"})});
 };
 function fault(error,kind="error"){
+  if(!alive)return;
   const message=String(error?.message??error??"").slice(0,200);
   send({type:kind,message});
 }
-function request(method,args,type="call"){
-  if(!alive || pending.size>=64 || !/^[a-zA-Z][a-zA-Z0-9_]{0,95}$/.test(method)){
-    return Promise.reject(new Error("Decky method unavailable"));
-  }
-  const id=++seq;
-  return new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{pending.delete(id);reject(new Error("Decky request timed out"))},30000);
-    pending.set(id,{resolve,reject,timer});
-    try{send({type,id,method,args})}catch(e){clearTimeout(timer);pending.delete(id);reject(e)}
-  });
-}
 const call=(method,...args)=>request(method,args);
-function reply({id,result,error}){
-  const target=pending.get(id);
-  if(!target)return;
-  clearTimeout(target.timer);pending.delete(id);
-  if(error)target.reject(new Error(error));else target.resolve(result);
-}
 const on=(name,cb)=>{
   if(!listeners.has(name))listeners.set(name,new Set());
   listeners.get(name).add(cb);
@@ -76,6 +62,7 @@ function closeSoon(){
   queueMicrotask(()=>{if(alive && tag===closing)send({type:"close"})});
 }
 function navigate(path){
+  if(!alive)return;
   closing++;
   if(path!=null&&!matchRoute(path)){
     toasts({title:"此页面需要更多 Steam 界面接口"});
@@ -129,7 +116,7 @@ function back(){
   send({type:"back"});
 }
 async function boot(data){
-  if(started)return;
+  if(started||!alive)return;
   started=true;
   const {source,...config}=data;
   context=Object.freeze(config);
@@ -138,24 +125,35 @@ async function boot(data){
   root=createRoot(document.getElementById("root"));
   url=URL.createObjectURL(new Blob([source],{type:"text/javascript"}));
   const entry=(await import(url)).default;
+  if(!alive)return;
   if(typeof entry!=="function")throw new Error("No Decky default export");
-  plugin=await entry();
+  const instance=await entry();
+  if(!alive){instance?.onDismount?.();return}
+  plugin=instance;
   if(!plugin || !("content" in plugin))throw new Error("No Decky panel");
   render();
   ready=true;
-  new MutationObserver(changed).observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
+  observer=new MutationObserver(changed);
+  observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
   for(const evt of ["scroll","input","change","focusin","focusout"])document.addEventListener(evt,changed,true);
   send({type:"mounted",routeCount:routes.size,alwaysRender:!!plugin.alwaysRender});
   changed();
 }
 function dispose(){
-  cancelWebKeyboard();alive=false;
-  try{setView(false);root?.unmount();plugin?.onDismount?.()}finally{
-    for(const item of pending.values())clearTimeout(item.timer);
-    services?.dispose();pending.clear();listeners.clear();routes.clear();
-    if(url)URL.revokeObjectURL(url);
-    send({type:"disposed"});
-  }
+  if(!alive)return;
+  alive=false;
+  rpc.dispose();
+  observer?.disconnect();
+  for(const evt of ["scroll","input","change","focusin","focusout"])document.removeEventListener(evt,changed,true);
+  cancelWebKeyboard();
+  const cleanup=fn=>{try{fn()}catch{/* Finish disposing even when a plugin throws. */}};
+  cleanup(()=>setView(false));
+  cleanup(()=>root?.unmount());
+  cleanup(()=>plugin?.onDismount?.());
+  cleanup(()=>services?.dispose());
+  listeners.clear();routes.clear();
+  if(url)URL.revokeObjectURL(url);
+  send({type:"disposed"});
 }
 window.AuroraDecky=Object.freeze({
   boot:data=>boot(data).catch(e=>fault(e)),

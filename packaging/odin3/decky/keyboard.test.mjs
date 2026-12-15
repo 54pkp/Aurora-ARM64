@@ -84,7 +84,8 @@ test("posts a UTF-16 selection and applies the matching Rust reply once", () => 
 
 test("password, protected and read-only fields are refused before reading value", () => {
   for (const props of [{type: "password"}, {readOnly: true}, {disabled: true}, {mask: "disc"},
-    {type: "hidden"}, {name: "apiKey"}, {placeholder: "验证码"}, {id: "account"}]) {
+    {type: "hidden"}, {name: "apiKey"}, {placeholder: "验证码"}, {id: "account"},
+      {placeholder: "Mot de passe"}, {placeholder: "Contraseña"}, {placeholder: "Пароль"}]) {
     const field = Object.assign(new Field(), props);
     Object.defineProperty(field, "value", {get: () => assert.fail("read protected value")});
     assert.equal(requestWebKeyboard(field), false);

@@ -76,6 +76,7 @@ class Element {
   hasAttribute(key) { return this.attrs.has(key); }
   matches(selector) {
     return selector.split(",").some(part => {
+      if (part === "input[type=range]") return this.tagName === "INPUT" && this.type === "range";
       if (part === ":disabled") return this.hasAttribute("disabled");
       if (part === "[inert]") return this.inert;
       if (part.startsWith(".")) return this.getAttribute("class")?.split(" ").includes(part.slice(1));
@@ -92,7 +93,7 @@ class Element {
   getClientRects() { return this.isConnected ? [this.getBoundingClientRect()] : []; }
   getBoundingClientRect() {
     const [left, top] = this.position ?? [0, 0];
-    return {left, top, right: left + 100, bottom: top + 32};
+    return {left, top, right: left + 100, bottom: top + 32, width: 100, height: 32};
   }
   scrollIntoView() { this.revealed = true; }
   addEventListener(name, fn, capture = false) {
@@ -125,10 +126,32 @@ class Element {
   click() { this.dispatchEvent(new UIEvent("click", {button: 0})); }
 }
 
+// Model browser normalization separately from React's controlled value tracker.
+class Input extends Element {
+  get tabIndex() { return Number(this.getAttribute("tabindex") ?? 0); }
+  get min() { return this.getAttribute("min") ?? ""; }
+  get max() { return this.getAttribute("max") ?? ""; }
+  get step() { return this.getAttribute("step") ?? ""; }
+  get value() { return this.currentValue ?? ""; }
+  get valueAsNumber() { return Number(this.value); }
+  set value(next) {
+    const min = Number(this.min || 0), max = Number(this.max || 100);
+    const step = Number(this.step || 1);
+    const snapped = step > 0 ? min + Math.round((Number(next) - min) / step) * step : Number(next);
+    this.currentValue = String(Number(Math.max(min, Math.min(max, snapped)).toFixed(8)));
+  }
+  stepUp(direction = 1) {
+    if (this.step === "any") throw new Error("continuous sliders have no native step");
+    Object.getOwnPropertyDescriptor(Input.prototype, "value").set.call(
+      this, this.valueAsNumber + Number(this.step || 1) * direction);
+  }
+  stepDown() { this.stepUp(-1); }
+}
+
 function setup(t, context = {}) {
   const document = new Element("#document");
   document.nodeType = 9;
-  document.createElement = name => new Element(name, document);
+  document.createElement = name => name === "input" ? new Input(name, document) : new Element(name, document);
   document.createTextNode = value => Object.assign(document.createElement("#text"), {nodeValue: value});
   document.body = document.activeElement = document.createElement("body");
   document.appendChild(document.body);
@@ -136,16 +159,21 @@ function setup(t, context = {}) {
   const env = {
     console, queueMicrotask, setTimeout, clearTimeout, setImmediate, performance,
     CustomEvent: UIEvent, FocusEvent: UIEvent, HTMLIFrameElement: class {},
-    getComputedStyle: () => ({visibility: "visible"}),
+    Event: UIEvent, PointerEvent: UIEvent, MouseEvent: UIEvent,
+    HTMLInputElement: Input, HTMLTextAreaElement: class {},
+    getComputedStyle: node => ({visibility: "visible", ...node.style}),
   };
   env.window = env;
-  script.runInNewContext(env);
   env.document = document;
+  env.navigator = {userAgent: "UI fixture"};
   document.defaultView = env;
+  document.oninput = null;
+  script.runInNewContext(env);
   const {components, createRoot, flushSync, h, move, back, setView, focusFirst} = env.fixture;
   const root = createRoot(host);
   let dirty = 0;
   const router = {currentPath: "/pages/two", Navigate(path) { this.currentPath = path; }};
+  env.Router = router;
   const api = components({router, changed: () => dirty++, context: {language: "schinese", ...context}});
   const mount = content => {
     flushSync(() => root.render(h("div", {className: "plugin-content"}, content)));
@@ -434,4 +462,452 @@ test("changing locale selects translated shared captions with an English fallbac
     mount(h(api.Dropdown));
     assert.ok(active().textContent.startsWith(caption), language);
   }
+});
+
+function touchPanel(t, {readOnly = false, disabled = false, range = false} = {}) {
+  const {api, h, mount, document, buttons, pointer, dirty, show} = setup(t, {readOnly});
+  const events = [];
+  mount(h(api.Focusable, null, h(api.DialogButton, {disabled, onClick: () => events.push("click")}, "操作")));
+  const panel = document.querySelector(".plugin-content");
+  const nested = document.querySelector(".dfl-focus");
+  for (const node of [panel, nested]) {
+    Object.assign(node, {clientHeight: 120, scrollHeight: 600});
+    let top = 100;
+    Object.defineProperty(node, "scrollTop", {
+      get: () => top,
+      set: value => { top = Math.min(node.scrollHeight - node.clientHeight, Math.max(0, value)); },
+    });
+    node.style.overflowY = "auto";
+  }
+  const hit = range ? nested.appendChild(new Input("input", document)) : buttons()[0];
+  if (range) {
+    Object.assign(hit, {type: "range", value: 50});
+    hit.addEventListener("input", () => events.push(Number(hit.value)));
+  }
+  for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) {
+    hit.addEventListener(type, () => events.push(type));
+  }
+  document.elementFromPoint = () => hit;
+  const send = (kind, x, y) => pointer({kind, x, y});
+  return {panel, nested, hit, events, send, dirty, show};
+}
+
+test("up alone detects a 19px swipe on one button and cancels its click", t => {
+  const {send, events, panel, nested, dirty} = touchPanel(t);
+  const before = dirty();
+  send("down", 25, 28);
+  send("up", 25, 9);
+  assert.deepEqual(events, ["pointerdown", "pointercancel"]);
+  assert.equal(nested.scrollTop, 119);
+  assert.equal(panel.scrollTop, 100);
+  assert.equal(dirty(), before + 1);
+});
+
+test("swipe at the inner scroll boundary continues in its scrollable parent", t => {
+  const {send, events, panel, nested} = touchPanel(t);
+  nested.scrollTop = 0;
+  send("down", 5, 4);
+  send("up", 5, 24);
+  assert.equal(nested.scrollTop, 0);
+  assert.equal(panel.scrollTop, 80);
+  assert.deepEqual(events, ["pointerdown", "pointercancel"]);
+});
+
+test("swipe uses finger deltas including release and never turns back into a tap", t => {
+  const {send, events, nested} = touchPanel(t);
+  send("down", 25, 30);
+  send("move", 25, 26);
+  assert.equal(nested.scrollTop, 100);
+  send("move", 25, 18);
+  assert.equal(nested.scrollTop, 112);
+  send("move", 25, 10);
+  assert.equal(nested.scrollTop, 120);
+  send("up", 25, 29);
+  assert.equal(nested.scrollTop, 101);
+  assert.equal(events.filter(e => e === "pointercancel").length, 1);
+  assert.ok(!events.includes("pointerup") && !events.includes("click"));
+});
+
+test("small jitter still taps but cancel and horizontal swipes cannot click", t => {
+  const {send, events, nested} = touchPanel(t);
+  send("down", 10, 10);
+  send("up", 13, 12);
+  assert.deepEqual(events, ["pointerdown", "pointerup", "click"]);
+  events.length = 0;
+  send("down", 20, 10);
+  send("cancel", 20, 10);
+  send("up", 20, 10);
+  assert.deepEqual(events, ["pointerdown", "pointercancel"]);
+  send("down", 25, 10);
+  send("up", 44, 11);
+  assert.ok(!events.includes("click"));
+  assert.equal(nested.scrollTop, 100);
+});
+
+test("read-only and disabled targets still scroll without pointer callbacks or clicks", t => {
+  for (const options of [{readOnly: true}, {disabled: true}]) {
+    const {send, nested, events} = touchPanel(t, options);
+    send("down", 20, 10);
+    send("move", 19, 20);
+    send("up", 19, 29);
+    assert.equal(nested.scrollTop, 81);
+    send("down", 25, 20);
+    send("up", 25, 20);
+    send("tap", 25, 20);
+    assert.deepEqual(events, []);
+  }
+});
+
+test("a vertical range swipe or canceled press never edits a slider", t => {
+  const {send, nested, hit, events} = touchPanel(t, {range: true});
+  send("down", 15, 26);
+  send("move", 18, 23);
+  send("move", 20, 13);
+  send("up", 80, 6);
+  assert.equal(hit.value, "50");
+  assert.equal(nested.scrollTop, 120);
+  send("down", 15, 10);
+  send("cancel", 15, 10);
+  assert.equal(hit.value, "50");
+  assert.ok(!events.some(Number.isFinite));
+});
+
+test("range taps and horizontal drags include final x without scrolling or duplicate input", t => {
+  const {send, nested, hit, events} = touchPanel(t, {range: true});
+  send("down", 25, 10);
+  send("up", 25, 10);
+  send("down", 25, 10);
+  send("move", 55, 11);
+  send("up", 75, 27);
+  send("down", 75, 10);
+  send("up", 95, 10);
+  send("down", 95, 10);
+  send("move", 50, 10);
+  send("up", 50, 10);
+  assert.equal(hit.value, "50");
+  assert.deepEqual(events.filter(Number.isFinite), [25, 55, 75, 95, 50]);
+  assert.equal(nested.scrollTop, 100);
+});
+
+
+test("cancel without coordinates, replacement down and hiding release the pointer once", t => {
+  const {send, events, show} = touchPanel(t);
+  send("down", 40, 20);
+  send("cancel");
+  send("cancel");
+  send("down", 40, 20);
+  send("down", 40, 20);
+  show(false);
+  show(true);
+  send("up", 40, 20);
+  assert.deepEqual(events, [
+    "pointerdown", "pointercancel", "pointerdown", "pointercancel", "pointerdown", "pointercancel",
+  ]);
+});
+
+test("claimed vertical drag stays with the control and does not activate it", t => {
+  const {hit, send, events, nested} = touchPanel(t);
+  hit.style.touchAction = "none";
+  send("down", 40, 29);
+  send("move", 40, 16);
+  send("up", 40, 4);
+  assert.deepEqual(events, ["pointerdown", "pointermove", "pointerup"]);
+  assert.equal(nested.scrollTop, 100);
+});
+
+test("read-only range never writes during an axis change, tap or horizontal drag", t => {
+  const {send, hit, events, nested} = touchPanel(t, {readOnly: true, range: true});
+  send("down", 10, 30);
+  send("move", 10, 10);
+  send("up", 80, 10);
+  send("down", 10, 10);
+  send("up", 60, 10);
+  send("tap", 90, 10);
+  assert.equal(hit.value, "50");
+  assert.equal(nested.scrollTop, 120);
+  assert.deepEqual(events, []);
+});
+
+test("controlled sliders snap once per drag step even if state acknowledgement is delayed", t => {
+  const {api, h, mount, pointer, document} = setup(t);
+  const values = [];
+  mount(h(api.SliderField, {min: 0, max: 10, step: 1, value: 0, onChange: n => values.push(n)}));
+  const range = document.querySelector("input");
+  document.elementFromPoint = () => range;
+  const send = (kind, x) => pointer({kind, x, y: 14});
+  send("down", 0);
+  send("move", 50);
+  send("move", 51);
+  send("up", 0);
+  assert.deepEqual(values, [5, 0]);
+});
+
+test("step any, fractional steps and discrete slider values work with a controller", t => {
+  const {api, h, mount, key, useState} = setup(t);
+  const values = [];
+  function Slider({initial, ...props}) {
+    const [value, setValue] = useState(initial);
+    return h(api.SliderField, {...props, value, onChange: next => { values.push(next); setValue(next); }});
+  }
+  mount(h(Slider, {key: "any", initial: 1, step: "any", max: 10}));
+  key("right");
+  mount(h(Slider, {key: "decimal", initial: 0.25, min: 0, max: 0.5, step: 0.25}));
+  key("right");
+  key("right");
+  key("left");
+  mount(h(Slider, {key: "list", initial: 10, validValues: [5, 10, 25]}));
+  key("right");
+  key("left");
+  assert.deepEqual(values, [1.1, 0.5, 0.25, 25, 10]);
+});
+
+function picker(t) {
+  const ui = setup(t);
+  const {mount, api, h, document, pointer} = ui;
+  const events = [];
+  const render = (ids, props = {}) => mount(h(api.Dropdown, {
+    selectedOption: "a", rgOptions: ids.map(data => ({data, label: data})),
+    onMenuClosed: () => events.push("close"), onChange: option => events.push(option.data),
+    ...props,
+  }));
+  const items = () => document.querySelectorAll("[role=menuitemradio]");
+  const touch = (kind, node) => {
+    document.elementFromPoint = () => node;
+    pointer({kind, x: 10, y: 50});
+  };
+  return {...ui, events, render, items, touch};
+}
+
+test("dropdown refresh preserves the focused option across reorder and async completion", async t => {
+  const {render, key, items, active, events} = picker(t);
+  let ready;
+  render(["a", "b", "c"], {onMenuWillOpen: () => new Promise(resolve => { ready = resolve; })});
+  key("accept");
+  items()[1].position = [0, 40];
+  key("down");
+  render(["a", "c", "b", "d"]);
+  ready();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(active(), items()[2]);
+  key("accept");
+  assert.deepEqual(events, ["close", "b"]);
+});
+
+test("a pressed option cannot turn into another option before touch release", t => {
+  const {render, key, items, touch, events} = picker(t);
+  render(["a", "b", "c"]);
+  key("accept");
+  touch("down", items()[1]);
+  render(["a", "c", "b"]);
+  touch("up", items()[1]);
+  assert.deepEqual(events, []);
+});
+
+test("a repeated tap or a reentrant close callback cannot commit twice", async t => {
+  const {render, active, touch, items, events} = picker(t);
+  render(["a", "b"], {
+    onMenuWillOpen: () => events.push("open"),
+    onMenuClosed: () => { events.push("close"); if (events.length === 2) items()[0].click(); },
+  });
+  const opener = active();
+  touch("tap", opener);
+  touch("tap", opener);
+  await new Promise(resolve => setImmediate(resolve));
+  const option = items()[1];
+  touch("tap", option);
+  touch("tap", option);
+  assert.deepEqual(events, ["open", "close", "b"]);
+});
+
+test("cancel is not stolen by refreshed options and consumes pending selection", t => {
+  const {render, key, document, active, events, back, move} = picker(t);
+  render(["a", "b"]);
+  key("accept");
+  const cancel = document.querySelector(".dfl-cancel");
+  cancel.focus();
+  render(["a", "b", "c"]);
+  assert.equal(active(), cancel);
+  back();
+  move("accept");
+  assert.deepEqual(events, ["close"]);
+});
+
+test("passive focusable groups yield to children, and nested actions run once", t => {
+  const {api, h, mount, active, key, document, pointer} = setup(t);
+  const actions = [];
+  const child = h(api.DialogButton, {onClick: () => actions.push("child")}, "执行");
+  mount(h(api.Focusable, {tabIndex: 0}, child));
+  assert.equal(active().tagName, "BUTTON");
+  mount(h(api.Focusable, {onActivate: () => actions.push("outer"), onOKButton: () => actions.push("outer OK")}, child));
+  key("accept");
+  document.elementFromPoint = () => document.querySelector("button");
+  pointer({kind: "tap", x: 2, y: 2});
+  assert.deepEqual(actions, ["child", "child"]);
+});
+
+test("disabled controls cannot steal B, and becoming disabled on focus cancels touch", t => {
+  const {api, h, mount, active, cancel, pointer, buttons, document} = setup(t);
+  const events = [];
+  mount(h(api.PanelSection, null,
+    h(api.DialogButton, {onCancelButton: () => events.push("back")}, "开始"),
+    h(api.DialogButton, {onClick: () => events.push("click")}, "操作")));
+  active().setAttribute("aria-disabled", "true");
+  assert.equal(cancel(), false);
+  const target = buttons()[1];
+  target.addEventListener("focusin", () => target.setAttribute("aria-disabled", "true"));
+  document.elementFromPoint = () => target;
+  pointer({kind: "tap", x: 1, y: 1});
+  assert.deepEqual(events, []);
+});
+
+test("asynchronous modal content supersedes the empty fallback and B pops a single menu", async t => {
+  const {api, h, mount, active, key, cancel, document, flushSync, useState} = setup(t);
+  const events = [];
+  let load;
+  function Content() {
+    const [loaded, setLoaded] = useState(false);
+    load = () => setLoaded(true);
+    return h(api.ModalRoot, {onOK: () => events.push("fallback")},
+      loaded && h(api.DialogButton, {
+        preferredFocus: true,
+        onClick: () => api.showContextMenu(h(api.Menu, null, h(api.MenuItem, null, "选择"))),
+      }, "更多"));
+  }
+  mount(h(api.DialogButton, {onClick: () => api.showModal(h(Content))}, "打开"));
+  const opener = active();
+  key("accept");
+  flushSync(load);
+  await Promise.resolve();
+  assert.equal(active().textContent, "更多");
+  key("accept");
+  assert.equal(document.querySelectorAll("[role=dialog]").length, 2);
+  assert.equal(cancel(), true);
+  await Promise.resolve();
+  assert.equal(active().textContent, "更多");
+  assert.equal(cancel(), true);
+  await Promise.resolve();
+  assert.equal(active(), opener);
+  assert.equal(cancel(), false);
+  assert.deepEqual(events, []);
+});
+
+test("returning from a remounted route restores and reveals the quick-panel opener", t => {
+  const {api, h, mount, active, key, buttons, router} = setup(t);
+  const panel = disabled => h(api.PanelSection, {key: "quick"},
+    h(api.ButtonItem, null, "第一项"), h(api.ButtonItem, {disabled}, "打开详细设置"));
+  router.currentPath = null;
+  mount(panel(false));
+  buttons()[1].position = [0, 1200];
+  key("down");
+  assert.equal(active().textContent, "打开详细设置");
+  for (const disabled of [false, true]) {
+    router.currentPath = "/detail";
+    mount(h(api.ButtonItem, {key: "detail"}, "子页"));
+    router.currentPath = null;
+    mount(panel(disabled));
+    assert.equal(active().textContent, disabled ? "第一项" : "打开详细设置");
+    assert.equal(active().revealed, true);
+  }
+});
+
+
+test("a synchronous submenu keeps its parent for B and rejects input through the child", async t => {
+  const {api, h, mount, active, key, cancel, document, pointer} = setup(t);
+  const actions = [];
+  const submenu = () => {
+    actions.push("submenu");
+    api.showContextMenu(h(api.Menu, null, h(api.MenuItem, {onSelected: () => actions.push("leaf")}, "子项")));
+  };
+  mount(h(api.DialogButton, {onClick: () => api.showContextMenu(h(api.Menu, null,
+    h(api.MenuItem, {onSelected: submenu}, "更多")))}, "菜单"));
+  const opener = active();
+  key("accept");
+  const parent = active();
+  document.elementFromPoint = () => parent;
+  pointer({kind: "tap", x: 3, y: 4});
+  pointer({kind: "tap", x: 3, y: 4});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(active().textContent, "子项");
+  assert.equal(cancel(), true);
+  await Promise.resolve();
+  assert.equal(active().textContent, "更多");
+  assert.equal(cancel(), true);
+  await Promise.resolve();
+  assert.ok(active() === opener);
+  assert.equal(cancel(), false);
+  assert.deepEqual(actions, ["submenu"]);
+
+  key("accept");
+  key("accept");
+  const leaf = active();
+  document.elementFromPoint = () => leaf;
+  pointer({kind: "tap", x: 3, y: 4});
+  key("accept");
+  await Promise.resolve();
+  assert.deepEqual(actions, ["submenu", "submenu", "leaf"]);
+  assert.equal(active().textContent, "更多");
+  assert.equal(cancel(), true);
+  await Promise.resolve();
+  assert.ok(active() === opener);
+});
+
+test("touch honors React disabling a control on focus and maps a bare OK action once", t => {
+  const {api, h, mount, document, pointer, useState} = setup(t);
+  const events = [];
+  function Panel() {
+    const [disabled, disable] = useState(false);
+    return h(api.PanelSection, null,
+      h(api.Focusable, {onOKButton: () => events.push("ok")}, "切换"),
+      h(api.DialogButton, {disabled, onFocus: () => disable(true), onClick: () => events.push("blocked")}, "操作"));
+  }
+  mount(h(Panel));
+  for (const selector of ["button", "[data-decky-ok]"]) {
+    document.elementFromPoint = () => document.querySelector(selector);
+    for (const kind of ["down", "up"]) pointer({kind, x: 4, y: 4});
+  }
+  assert.deepEqual(events, ["ok"]);
+});
+
+test("revealing the panel after hiding a menu scrolls its opener into view again", async t => {
+  const {api, h, mount, key, active, buttons, show, document} = setup(t);
+  mount(h(api.PanelSection, null,
+    h(api.DialogButton, null, "常规"), h(api.Dropdown, {rgOptions: [{label: "开", data: true}]})));
+  const opener = buttons()[1];
+  opener.position = [0, 1200];
+  key("down");
+  key("accept");
+  show(false);
+  opener.revealed = false;
+  show(true);
+  await Promise.resolve();
+  assert.equal(document.querySelectorAll("[role=dialog]").length, 0);
+  assert.ok(active() === opener);
+  assert.ok(opener.revealed);
+});
+
+test("panel restoration waits for async controls and follows an opener ID across insertions", async t => {
+  const {api, h, mount, active, key, buttons, router, useState, flushSync} = setup(t);
+  let finish;
+  function Panel({loading}) {
+    const [ready, setReady] = useState(!loading);
+    finish = () => setReady(true);
+    if (!ready) return h(api.Spinner);
+    return h(api.PanelSection, null,
+      loading && h(api.ButtonItem, {id: "new"}, "新增项"),
+      h(api.ButtonItem, {id: "main"}, "常规"),
+      h(api.ButtonItem, {id: "detail"}, "详细设置"));
+  }
+  router.currentPath = null;
+  mount(h(Panel));
+  buttons()[1].position = [0, 1200];
+  key("down");
+  router.currentPath = "/detail";
+  mount(h(api.ButtonItem, null, "子页"));
+  router.currentPath = null;
+  mount(h(Panel, {loading: true}));
+  await Promise.resolve();
+  flushSync(finish);
+  await Promise.resolve();
+  assert.equal(active().textContent, "详细设置");
+  assert.ok(active().revealed);
 });

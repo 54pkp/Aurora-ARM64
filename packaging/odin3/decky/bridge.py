@@ -207,6 +207,7 @@ def main():
                 loop.quit()
             elif kind in (
                 "call",
+                "cancel",
                 "service",
                 "back",
                 "close",

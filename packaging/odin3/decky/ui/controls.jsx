@@ -4,8 +4,13 @@ import {clearInput, focusWithin, padEvent, requestKeyboard, scheduleFocus, takeF
 
 const directions = {up: "onMoveUp", down: "onMoveDown", left: "onMoveLeft", right: "onMoveRight"};
 const actions = {accept: "onOKButton", back: "onCancelButton", x: "onSecondaryButton", y: "onOptionsButton"};
+function childAction(event) {
+  const action = event.target.closest("button,input,textarea,select,a[href],[data-decky-action]");
+  return action && action !== event.currentTarget && event.currentTarget.contains(action);
+}
 function handlePad(props, event) {
   const key = event.detail.key;
+  if (key === "accept" && childAction(event)) return;
   const consume = () => { event.preventDefault(); event.stopPropagation(); };
   if (props.onButtonDown?.(event) === true || event.defaultPrevented || event.cancelBubble) return consume();
   if (directions[key]) {
@@ -34,7 +39,8 @@ function Pad({element: Tag, base, props, children}) {
   const node = React.useRef(null);
   const [focused, setFocused] = React.useState(false);
   const button = Tag === "button";
-  const disabled = !!props.disabled || (button && readOnly);
+  const disabled = !!props.disabled || props["aria-disabled"] === true ||
+    props["aria-disabled"] === "true" || (button && readOnly);
   const click = props.onClick ?? props.onActivate;
   const interactive = props.focusable ?? !!(click || props.onOKButton);
   const tabIndex = disabled || props.focusable === false ? -1 :
@@ -42,7 +48,7 @@ function Pad({element: Tag, base, props, children}) {
   React.useLayoutEffect(() => {
     scheduleFocus();
     return scheduleFocus;
-  }, [disabled, tabIndex]);
+  }, [disabled, tabIndex, props.hidden, props["aria-hidden"]]);
   React.useImperativeHandle(props.ref, () => node.current, []);
   React.useImperativeHandle(props.navRef, () => ({
     TakeFocus: () => takeFocus(node.current),
@@ -74,13 +80,18 @@ function Pad({element: Tag, base, props, children}) {
   return <Tag {...domProps(props)} ref={node} tabIndex={tabIndex}
     type={button ? "button" : undefined} disabled={button && disabled || undefined}
     aria-disabled={disabled || props["aria-disabled"]}
+    data-decky-action={!!(click || props.onOKButton) || undefined}
+    data-decky-ok={props.onOKButton && !click && tabIndex >= 0 ? true : undefined}
+    data-decky-group={!button && !click && !props.onOKButton && tabIndex >= 0 || undefined}
     data-decky-fallback={props.focusableIfEmpty || undefined}
     data-decky-flow={flow} data-decky-preferred={props.preferredFocus || undefined}
     data-decky-no-ring={props.noFocusRing || undefined}
     className={classes(base, props.className, focused && "gpfocus", focused && props.focusClassName)}
     onFocus={event => { props.onFocus?.(event); gained(event); }}
     onBlur={event => { props.onBlur?.(event); lost(event); }}
-    onClick={!disabled && !readOnly ? click : undefined}>
+    onClick={!disabled && !readOnly && click ? event => {
+      if (!childAction(event)) click(event);
+    } : undefined}>
     {children}
   </Tag>;
 }

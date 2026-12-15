@@ -1,0 +1,42 @@
+# Decky 原装 ESM 离线预览
+
+[预览脚本](../odin3-decky-preview.py)只读显式指定的本地输入，逐个运行已打包的隔离 `start-host`。不用真实 Loader、账号、图形会话或设备。三个 JSON 只供测试，不进入产品。只使用自己核对过的前端、清单和宿主。SHA-256 只能证明输入与清单一致，不能证明来源可信。
+
+## 准备清单
+
+自行在仓库外的私密目录准备 UTF-8 JSON 数组。以下仅为格式示例，需替换文件名、版本和摘要。路径相对于显式指定的根目录。脚本不会搜索 HOME、枚举插件或读取 source map。
+
+```json
+[
+  {
+    "file": "sample.mjs",
+    "name": "Wine Cellar",
+    "version": "test",
+    "sha256": "<64 位十六进制 SHA-256>",
+    "steps": ["accept", "down", "back"]
+  }
+]
+```
+
+也接受早期五列数组 `[目录名, 摘要, 名称, 版本, 文件清单]`，只读取目录下的 `dist/index.js`。文件名不得为绝对路径、跨目录或经过符号链接。最多 64 项，每项最多 32 步。插件名对应 fixtures 与 arguments 的同名表，`services` 为保留名称。
+
+## 运行
+
+Python 3.9+ 标准库。先跑独立单测和预检。命令中的变量均由调用者显式指定。预检读取并核对文件，不启动任何宿主。
+
+```sh
+python3 -B tools/test_odin3_decky_preview.py -v
+python3 -B tools/odin3-decky-preview.py --check --root "$ESM_ROOT" --manifest "$INVENTORY"
+```
+
+实际预览仅供普通用户在 Linux 上运行。指定可信发布包内的 `start-host` 可执行文件，旁边必须有配套的 host.js 和 bridge.py。宿主依赖 bubblewrap、GTK4 Broadway 与 WebKit 等运行组件。启动失败不会改用桌面浏览器或放宽隔离。
+
+```sh
+python3 -B tools/odin3-decky-preview.py --root "$ESM_ROOT" --manifest "$INVENTORY" --host "$START_HOST"
+```
+
+- 默认不保存截图。可加 `--screenshots "$NEW_PRIVATE_DIR"`，须是尚不存在的目录。目录权限 0700，文件权限 0600。文件按零起始清单序号与步骤编号命名，00 步为首屏。只保存该步最后一张新帧。截图含界面内容，勿上传或提交。
+- `--timeout 8` 限制单个面板交互总秒数，`--settle 0.45` 控制首次挂载并收到帧后和每个动作后的等待。步骤可用方向键、accept、back、a、x、y、lb、rb、lt、rt、start、select，或 `{"x":40,"y":80}` 点击 590×694 视图，或 `["visible",false]` 更改可见性。可选 `--keyboard` 只给空白、明确非敏感的文本或搜索框输入固定测试词。其余请求取消。
+- 默认使用本目录的三个文件。可用 `--data "$SYNTHETIC_DIR"` 指定另一套**纯合成**数据。fixtures 按表和方法给出解析值，null 是合法结果。arguments 给出可接受的参数变体列表，插件调用为数组，服务为对象。类型、字段和值必须一致，布尔与数字不互换。context 只含合成游戏、语言、设置及只读标记。演示 ID 为 11，改动时同步修改服务详情与参数。Odin3 NPU Power 始终只读。所有回复均为内存匹配，未知请求拒绝。
+- 标准输出只有一份摘要 JSON，用 id 定位清单序号。call、service、warnings、errors、rejected 为次数。mount_ms 与 first_frame_ms 从创建进程前计时，exit_ms 包含排空和退出，total_ms 包含整个渲染过程。只报告计数、耗时及固定状态，不回显参数、名称、路径、源码、异常正文或宿主标准错误。返回码 0 为预检成功或全部预览通过，1 为某项失败，2 为配置无效或运行环境不可用。
+- 预览通过要求挂载、至少一个结构与尺寸正确的 PNG、无报错和被拒请求、完成动作并正常退出。警告单独计数。Wine Cellar 私有 WebSocket 仍受隔离，进入 Preparing 也可能通过首帧检查。该结果不能证明页面内容、真实后端行为、硬件或手柄操作已通过。

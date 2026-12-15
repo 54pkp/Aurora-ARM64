@@ -1,0 +1,42 @@
+[workspace]
+
+[package]
+name = "odin3-host-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+
+# Only the pure contact mapper belongs in the cfg(test) build. The end-to-end
+# binaries never bring in the production integration tests or any TCP peers.
+[lib]
+path = "src/touch_checks.rs"
+doctest = false
+bench = false
+
+[[bin]]
+name = "odin3-host-check"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "wire-only"
+path = "src/bin/wire-only.rs"
+test = false
+bench = false
+
+[dependencies]
+base64 = "0.22"
+egui = "0.37"
+futures-util = {version = "0.3", default-features = false, features = ["sink", "std"]}
+image = {version = "0.25", default-features = false, features = ["png"]}
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+tokio = {version = "1", features = ["macros","rt","sync","io-util","process","signal","time"]}
+tokio-tungstenite = {version = "0.30", default-features = false}
+tracing = {version = "0.1", default-features = false, features = ["std"]}
+
+[build-dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
