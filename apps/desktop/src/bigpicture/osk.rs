@@ -2824,12 +2824,17 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = OskState::default();
         let mut text = String::from("旧");
+        // Switching layouts clears any old selection. Select the draft in
+        // the active layout before composing its replacement.
+        state.allow_pinyin(true);
         state.selected_all = true;
         preedit(&mut state, "nihaoyouxi");
+        assert!(state.selected_all);
         state.focus.current = Some(submit_key_id());
         ctx.input_mut(|i| i.events.extend([space(), Event::Text(" ".into())]));
         assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
         assert_eq!(text, "你好");
+        assert!(!state.selected_all);
         assert_eq!(state.pinyin.preedit(), "youxi");
         assert_eq!(state.focus.current, Some(submit_key_id()));
 
