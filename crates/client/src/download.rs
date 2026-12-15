@@ -268,7 +268,7 @@ pub(crate) async fn run_tracked(
 ) -> Result<depot::Report, Failure> {
     progress.set_phase(depot::Phase::Preparing);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let placement = odin::open(&req)?;
+    let (placement, writer) = odin::open_writer(&req)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (folder, common) = (placement.folder.clone(), placement.apps.join("common"));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -365,7 +365,7 @@ pub(crate) async fn run_tracked(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let result = {
         let check = req.clone();
-        depot::install::install_checked(cdn, &dir, jobs, progress, move |parts| odin::before_write(&check, parts)).await
+        depot::install::install_pinned(cdn, &dir, jobs, progress, writer.clone(), move |parts| odin::before_write(&check, parts)).await
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let result = depot::install(cdn, &dir, jobs, progress).await;

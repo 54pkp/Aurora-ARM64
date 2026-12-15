@@ -145,6 +145,8 @@ impl GameTarget {
 /// Keep failures structured so the caller can localize the reason and retry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum StorageError {
+    #[error("A download is in progress")]
+    DownloadBusy,
     #[error("The selected library is unavailable")]
     Unavailable,
     #[error("The original game folder is unavailable")]

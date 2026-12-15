@@ -277,7 +277,7 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, None).await
+    install_inner(cdn, dir, jobs, progress, None, None).await
 }
 
 // Only the caller knows which drive was confirmed. Pass the final set of
@@ -289,17 +289,32 @@ pub async fn install_checked(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight))).await
+    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), None).await
 }
 
-async fn install_inner(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>, preflight: Option<Preflight>) -> Result<Report> {
+/// Keep the locked directory descriptor and its FD-relative paths valid
+/// until the last blocking task exits, even if its async parent is dropped.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub async fn install_pinned(
+    cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
+    writer: Arc<File>, preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
+) -> Result<Report> {
+    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer)).await
+}
+
+async fn install_inner(
+    cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
+    preflight: Option<Preflight>, writer: Option<Arc<File>>,
+) -> Result<Report> {
     progress.set_phase(Phase::Checking);
     let dir_buf = dir.to_path_buf();
     let progress_plan = progress.clone();
 
     // Run blocking manifest validation, existing-file SHA-1 checking, and `.sirpart`
     // preallocation on a blocking thread so tokio's async workers stay responsive.
+    let plan_writer = writer.clone();
     let (jobs, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _pin = plan_writer;
         let dir = dir_buf.as_path();
         let mut report = Report::default();
         ensure_real_dir(dir)?;
@@ -466,6 +481,7 @@ async fn install_inner(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress:
             dir_buf.clone(),
         );
         let writes = writes.clone();
+        let chunk_writer = writer.clone();
         async move {
             loop {
                 if progress.cancel.load(Ordering::Relaxed) {
@@ -482,7 +498,9 @@ async fn install_inner(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress:
                     let off = *off;
                     let size = w.chunk.size as usize;
                     let sha = w.chunk.sha.clone();
+                    let read_pin = chunk_writer.clone();
                     let reused_data = tokio::task::spawn_blocking(move || {
+                        let _pin = read_pin;
                         read_range(&src, off, size).filter(|d| chunk::verify(d, &sha))
                     })
                     .await
@@ -506,6 +524,7 @@ async fn install_inner(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress:
             let chunk_offset = w.chunk.offset;
             let permit = writes.acquire_owned().await.expect("write semaphore is never closed");
             tokio::task::spawn_blocking(move || -> Result<()> {
+                let _pin = chunk_writer;
                 let _permit = permit;
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
@@ -568,6 +587,7 @@ async fn install_inner(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress:
     progress.set_phase(Phase::Finishing);
     let dir_finish = dir.to_path_buf();
     let removed = tokio::task::spawn_blocking(move || -> usize {
+        let _pin = writer;
         let dir = dir_finish.as_path();
         let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
         let mut removed = 0usize;

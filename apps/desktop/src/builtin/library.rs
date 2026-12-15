@@ -4268,6 +4268,7 @@ pub(crate) mod install_storage {
     pub(crate) fn message(error: StorageError) -> &'static str {
         use StorageError::*;
         match error {
+            DownloadBusy => t!("A download is in progress"),
             Unavailable => t!("This library is offline"),
             LibraryChanged | ConfirmationRequired => t!("Storage changed. Select the library again."),
             ReadOnly => t!("This drive is read-only"),
@@ -4294,7 +4295,7 @@ pub(crate) mod install_storage {
                 }
             }
         }
-        for error in [Unavailable, GameMissing, Occupied, UnsafeDirectory, ConfirmationRequired, IdentityUnknown, LibraryChanged,
+        for error in [DownloadBusy, Unavailable, GameMissing, Occupied, UnsafeDirectory, ConfirmationRequired, IdentityUnknown, LibraryChanged,
             ReadOnly, PermissionDenied, SpaceUnknown, Full, SizeUnknown, SizeOverflow]
         {
             if error.to_string() == raw {

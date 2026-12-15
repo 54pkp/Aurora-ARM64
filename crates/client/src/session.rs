@@ -3046,7 +3046,29 @@ impl Online {
         });
         tokio::spawn(async move {
             let ended = progress.clone();
-            let result = crate::download::run_tracked(conn, app, owned, req, cell, host, me, progress).await;
+            let task = crate::download::run_tracked(conn, app, owned, req, cell, host, me, progress);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let result = {
+                tokio::pin!(task);
+                tokio::select! {
+                    biased;
+                    _ = done.closed() => {
+                        // A login ended. Never send user cancellation here:
+                        // cancellation removes files. Once finalization has
+                        // begun, finish the manifest commit under the lock.
+                        if matches!(ended.phase(), depot::Phase::Finishing | depot::Phase::Done) {
+                            task.await
+                        } else {
+                            ended.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+                            _ticker.abort();
+                            return;
+                        }
+                    }
+                    result = &mut task => result,
+                }
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let result = task.await;
             ended.ended.store(true, std::sync::atomic::Ordering::Relaxed);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {

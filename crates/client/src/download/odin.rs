@@ -143,6 +143,28 @@ pub(super) fn open(req: &InstallRequest) -> Result<Placement, StorageError> {
     inspect(&req.library, req.app_id, req.target.as_ref().ok_or(StorageError::ConfirmationRequired)?)
 }
 
+// O_PATH pins steamapps but cannot itself be locked. Reopen through
+// that handle, never through a second lookup of the mount path.
+fn lock_directory(directory: &File) -> Result<std::sync::Arc<File>, StorageError> {
+    let anchor = File::open(fd(directory)).map_err(|_| StorageError::Unavailable)?;
+    fs4::FileExt::try_lock(&anchor).map_err(|error| match error {
+        fs4::TryLockError::WouldBlock => StorageError::DownloadBusy,
+        fs4::TryLockError::Error(_) => StorageError::Unavailable,
+    })?;
+    Ok(std::sync::Arc::new(anchor))
+}
+
+pub(super) fn open_writer(req: &InstallRequest) -> Result<(Placement, std::sync::Arc<File>), StorageError> {
+    let expected = req.target.as_ref().map(|t| &t.library);
+    let checked = odin_storage::recheck(&req.library, expected)?;
+    let writer = lock_directory(checked.steamapps())?;
+    // Revalidate the install receipt and manifest under the lock. All paths
+    // passed to blocking workers must use the descriptor shared with them.
+    let mut placement = open(req)?;
+    placement.apps = fd(&writer);
+    Ok((placement, writer))
+}
+
 /// A sparse .sirpart's logical length is not allocated space. Only account
 /// for blocks already allocated to this exact regular, same-length part.
 fn additional(size: u64, old: Option<(u64, u64)>, unit: u64) -> u64 {
@@ -234,6 +256,64 @@ pub(super) fn cache_manifests(req: &InstallRequest, manifests: &[depot::Manifest
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_lock_survives_the_async_owner_and_does_not_create_files() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = File::options().read(true).custom_flags(libc::O_PATH).open(dir.path()).unwrap();
+        let owner = lock_directory(&anchor).unwrap();
+        let blocking = owner.clone();
+        drop(owner);
+        assert_eq!(lock_directory(&anchor).unwrap_err(), StorageError::DownloadBusy);
+        drop(blocking);
+        let _next = lock_directory(&anchor).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn abandoned_installer_keeps_lock_until_blocking_preflight_returns() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let directory = File::open(dir.path()).unwrap();
+        let writer = lock_directory(&directory).unwrap();
+        let root = fd(&writer);
+        let progress = Arc::new(depot::Progress::default());
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, pause) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let worker = tokio::spawn(async move {
+            let game = root.join("game");
+            depot::install::install_pinned(
+                Arc::new(depot::Cdn::new(Vec::new())), &game, Vec::new(), progress, writer,
+                move |_| {
+                    entered.send(()).unwrap();
+                    pause.recv_timeout(limit).unwrap();
+                    // Still the original directory even after the async caller left.
+                    fs::write(root.join("finished"), b"complete")?;
+                    Err(depot::Error::Io(io::Error::other("end of test")))
+                },
+            ).await
+        });
+        timeout(limit, wait).await.unwrap().unwrap();
+        worker.abort();
+        assert!(matches!(timeout(limit, worker).await, Ok(Err(e)) if e.is_cancelled()));
+        assert_eq!(lock_directory(&directory).unwrap_err(), StorageError::DownloadBusy);
+        release.send(()).unwrap();
+        let _next = timeout(limit, async {
+            loop {
+                match lock_directory(&directory) {
+                    Ok(next) => break next,
+                    Err(StorageError::DownloadBusy) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(e) => panic!("writer lock failed {e:?}"),
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(fs::read(dir.path().join("finished")).unwrap(), b"complete");
+    }
 
     #[test]
     fn update_requires_the_original_app_and_folder() {
