@@ -64,6 +64,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
           sh stage-host "$RUNNER_TEMP/packaged/libexec/decky"
+          python3 -I -B "$GITHUB_WORKSPACE/tools/odin3-decky-keyboard/check.py" --check-package "$RUNNER_TEMP/packaged/libexec/decky"
       - name: Prepare the locked Rust test dependencies
         run: |
           rustup toolchain install stable --profile minimal
@@ -136,6 +137,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
           sh stage-host "$RUNNER_TEMP/packaged/libexec/decky"
+          python3 -I -B "$GITHUB_WORKSPACE/tools/odin3-decky-keyboard/check.py" --check-package "$RUNNER_TEMP/packaged/libexec/decky"
       - name: Prepare a Fedora 44 kernel and in-memory root without host mounts
         run: |
           set -euo pipefail

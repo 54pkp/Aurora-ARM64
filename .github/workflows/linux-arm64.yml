@@ -107,6 +107,7 @@ jobs:
           sh -n "dist/$name/libexec/odin3-shell-graphics"
           # Only the runtime bridge, compiled host and its license notices.
           sh packaging/odin3/decky/stage-host "dist/$name/libexec/decky"
+          python3 -I -B tools/odin3-decky-keyboard/check.py --check-package "dist/$name/libexec/decky"
           install -m 755 packaging/odin3/start-aurora-wayland packaging/odin3/start-aurora-sway packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
           sh -n "dist/$name/start-aurora-sway"
           sh -n "dist/$name/start-aurora-wayland"

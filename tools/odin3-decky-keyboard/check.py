@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 # Only the reviewed package launcher may run outside its own sandbox.
 PIN = {
     "start-host": "a0b13e3d2a74955124d906c4fe346a937cf0d04955588f243af4358dac78dae8",
-    "bridge.py": "943ac85c26686175590e82a646b1bed109245440ce607d8c235fde93e8e18651",
+    "bridge.py": "735ef2d9584061dec6c71d45bd926aac1a49d42648ad07d5e984d8f2f097e561",
 }
 PROBE_SHA256 = "c623f4676e574d1d9308ad1b8d09152f5b6fc9cfe549ec7449cc66da0ccf5195"
 MAX_LINE = 192 * 1024 * 12 + 1
@@ -72,7 +72,7 @@ def package(host, expected):
          and host.is_dir() and not host.is_symlink(), "package-directory")
     need({p.name for p in host.iterdir()} == set(PIN) | {"host.js", "NOTICE"}, "package-contents")
     for name, sha in PIN.items():
-        need(digest(regular(host / name, 128 * 1024)) == sha, "package-revision")
+        need(digest(regular(host / name, 128 * 1024)) == sha, "package-revision-" + name)
     regular(host / "NOTICE", 1024 * 1024)
     script = regular(host / "host.js", 8 * 1024 * 1024)
     actual = digest(script)
@@ -488,6 +488,9 @@ async def main(argv):
     try:
         if argv == ["--self-test"]:
             await simulate(report)
+        elif len(argv) == 2 and argv[0] == "--check-package":
+            report["stage"] = "package"
+            _, report["host_js_sha256"] = package(Path(argv[1]), None)
         elif len(argv) == 5 and argv[0] == "--host" and (
                 argv[2] == "--host-js-sha256" and argv[4] == "--tcg"):
             await run_package(Path(argv[1]), argv[3], report, tcg=True)
@@ -495,7 +498,7 @@ async def main(argv):
                 len(argv) == 2 or argv[2] == "--host-js-sha256"):
             await run_package(Path(argv[1]), argv[3] if len(argv) == 4 else None, report)
         else:
-            raise Failure("use --self-test or --host <libexec/decky> [--host-js-sha256 <digest> [--tcg]]")
+            raise Failure("use --self-test, --check-package <libexec/decky> or --host <libexec/decky> [--host-js-sha256 <digest> [--tcg]]")
         report["stage"] = "complete"
     except (Failure, asyncio.TimeoutError, OSError, ValueError, EOFError) as exc:
         status = 2 if report["stage"] in ("arguments", "preflight", "launch") else 1
