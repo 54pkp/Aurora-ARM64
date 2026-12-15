@@ -3087,6 +3087,8 @@ mod colon;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin_display;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use linux::compatibility_build;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_wrapper;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -3184,15 +3186,21 @@ mod linux {
     /// else (the Linux build is what runs without a choice here, the Windows
     /// build is installed too).
     pub fn native_build(app: &OwnedApp, install_dir: &Path) -> Option<(bool, bool)> {
+        compatibility_build(app, install_dir).ok().flatten()
+    }
+
+    /// Keep the legacy native-build tuple. Ok(None) now uniquely identifies a
+    /// Windows-only installation for the ARM picker. Never create a prefix.
+    pub fn compatibility_build(app: &OwnedApp, install_dir: &Path) -> Result<Option<(bool, bool)>, &'static str> {
         let installed = |o: &LaunchOption| installed(install_dir, o);
         let (native, windows) = builds(app, install_dir);
         let native = native.is_some_and(installed);
         let windows = windows.is_some_and(installed);
         if !native {
-            return None;
+            return windows.then_some(None).ok_or(odin_launch::GAME_FILE);
         }
         let steam_forced = local::find_steam_root().is_some_and(|r| compat::forced_tool(&r, app.app_id));
-        Some((use_native(steam_forced, native, windows), windows))
+        Ok(Some((use_native(steam_forced, native, windows), windows)))
     }
 
     pub fn plan(app: &OwnedApp, install_dir: &Path) -> Result<Plan, String> {
@@ -3407,6 +3415,25 @@ mod linux {
             }
             None => Command::new(tool.script()),
         }
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn compatibility_build_requires_the_windows_entry_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("steamapps/common/Fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = OwnedApp {
+            app_id: 4_000_000_023,
+            launch: vec![LaunchOption {
+                executable: "Fixture.exe".into(), os_list: "windows".into(), ..Default::default()
+            }], ..Default::default()
+        };
+        assert!(compatibility_build(&app, &dir).is_err());
+        std::fs::write(dir.join("Fixture.exe"), b"MZ").unwrap();
+        assert_eq!(compatibility_build(&app, &dir), Ok(None));
+        assert!(compatibility_build(&app, &dir.join("Gone")).is_err());
+        assert!(!root.path().join("steamapps/compatdata").exists());
     }
 
     #[test]

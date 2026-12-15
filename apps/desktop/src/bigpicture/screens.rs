@@ -1975,6 +1975,9 @@ fn compatibility_choices<'a>(native: Option<(bool, bool)>, default: Option<&str>
     choices
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod runtime_choice;
+
 #[cfg(target_os = "linux")]
 fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
@@ -1993,6 +1996,14 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let note = t!("Choose how Aurora runs this game. Games handed off to Steam use Steam’s own settings.");
     let note_rect = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
     y = note_rect.bottom() + 24.0 * s;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo {
+        if runtime_choice::show(bp, ui, f, id, &installed.install_dir, &mut y) {
+            display_preference(bp, ui, f, id, &mut y);
+        }
+        return y - top + 24.0 * s;
+    }
 
     // Cache native_build / default_proton / proton_builds per page visit (no per-frame disk I/O).
     let (native, default, builds) = match &bp.compat_cache {

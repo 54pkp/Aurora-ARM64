@@ -564,6 +564,9 @@ impl BigPicture {
             self.home_manage = None;
             self.settings.layout = Default::default();
             self.slot.retire();
+            // Invalidate an uncommitted compatibility draft, including a same-account relogin.
+            self.compat_cache = None;
+            self.odin_display_cache = None;
         }
         self.profile.on_event(event, client, my_id, actions);
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
