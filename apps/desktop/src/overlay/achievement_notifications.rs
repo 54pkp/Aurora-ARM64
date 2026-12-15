@@ -19,9 +19,29 @@ pub(super) struct Notifications {
     quiet: bool,
 }
 
+fn toast_max_width(viewport_width: f32) -> f32 {
+    if viewport_width.is_finite() && viewport_width > 0.0 {
+        (viewport_width - 40.0).clamp(180.0, 310.0)
+    } else {
+        310.0
+    }
+}
+
+fn clean_toast_title(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
         *self = Self { quiet: self.quiet, ..Self::default() };
+        if app_id == 0 {
+            return;
+        }
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.session = Some((app_id, since));
     }
@@ -90,6 +110,8 @@ impl Notifications {
 
     pub(super) fn show(&self, ctx: &egui::Context, theme: &Theme) {
         let Some(achievement) = self.queue.front().filter(|_| self.visible()) else { return };
+        let max_w = toast_max_width(ctx.content_rect().width());
+        let text_w = (max_w - 76.0).max(100.0);
         egui::Area::new(egui::Id::unique("overlay-achievement-notification"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -22.0))
             .interactable(false)
@@ -101,15 +123,19 @@ impl Notifications {
                     .corner_radius(theme.corner_small())
                     .inner_margin(Margin::symmetric(12, 9))
                     .show(ui, |ui| {
-                        ui.set_max_width(310.0);
+                        ui.set_max_width(max_w);
                         ui.horizontal(|ui| {
                             let (icon, _) = ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
                             if !w::paint_cover(ui, icon, &achievement.icon, CornerRadius::same(4)) {
                                 ui.painter().text(icon.center(), Align2::CENTER_CENTER, icons::TROPHY, w::font(24.0), theme.accent);
                             }
                             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
-                                ui.label(w::text(t!("Achievement unlocked"), 12.0, theme.accent));
-                                ui.label(w::text_semibold(&achievement.name, 15.0, theme.text));
+                                ui.set_max_width(text_w);
+                                ui.add(egui::Label::new(w::text(t!("Achievement unlocked"), 12.0, theme.accent)).truncate());
+                                let title = clean_toast_title(&achievement.name);
+                                if !title.is_empty() {
+                                    ui.add(egui::Label::new(w::text_semibold(title, 15.0, theme.text)).truncate());
+                                }
                             });
                         });
                     });
@@ -166,5 +192,27 @@ mod tests {
         notices.expires = Some(Instant::now());
         notices.update(true, &ctx);
         assert!(!notices.visible());
+    }
+
+    #[test]
+    fn a_zero_app_clears_the_overlay_without_a_polling_session() {
+        let mut notices = Notifications::default();
+        notices.start(12);
+        notices.enqueue_stored(12, &[Achievement::default()]);
+        assert_eq!(notices.queue.len(), 1);
+        notices.start(0);
+        notices.enqueue_stored(12, &[Achievement::default()]);
+        assert!(notices.session.is_none() && notices.next_poll.is_none() && notices.queue.is_empty());
+    }
+
+    #[test]
+    fn toast_width_and_title_stay_bounded_for_small_screens_and_long_labels() {
+        assert_eq!(toast_max_width(240.0), 200.0);
+        assert_eq!(toast_max_width(180.0), 180.0);
+        assert_eq!(toast_max_width(1280.0), 310.0);
+        assert_eq!(toast_max_width(0.0), 310.0);
+        assert_eq!(toast_max_width(f32::NAN), 310.0);
+        assert_eq!(clean_toast_title("  Very\n\tLong  Title "), "Very Long Title");
+        assert!(clean_toast_title(" \n\t ").is_empty());
     }
 }

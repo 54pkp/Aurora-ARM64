@@ -56,7 +56,13 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         Some(Ok(l)) if l.is_empty() => return w::empty(ui, t, icons::TROPHY, t!("No achievements"), t!("This game has no achievements.")),
         Some(Ok(l)) => l.clone(),
     };
-    let theirs: Option<Result<HashMap<String, Achievement>, String>> = friend.and_then(|f| io.state.hub.achievements.get(&(f, app))).map(|r| r.as_ref().map(|l| l.iter().map(|a| (key(a), a.clone())).collect()).map_err(|e| e.clone()));
+    let theirs: Option<Result<Vec<Achievement>, String>> = friend
+        .and_then(|f| io.state.hub.achievements.get(&(f, app)))
+        .map(|r| r.as_ref().map(|l| l.to_vec()).map_err(|e| e.clone()));
+    let matched: Vec<Option<&Achievement>> = match &theirs {
+        Some(Ok(list)) => match_friend_achievements(&mine, list),
+        _ => vec![None; mine.len()],
+    };
 
     // Summary bars.
     w::card(t).show(ui, |ui| {
@@ -82,9 +88,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 Some(Err(e)) => {
                     ui.label(w::text(t!("Couldn't load {name}'s achievements: {error}", name = p.name, error = e), 13.0, t.danger));
                 }
-                Some(Ok(map)) => {
-                    let done = map.values().filter(|a| a.unlocked).count();
-                    summary(ui, t, &art::avatar(p.avatar_hash.as_deref()), &p.name, done, mine.len());
+                Some(Ok(list)) => {
+                    let done = list.iter().filter(|a| a.unlocked).count();
+                    summary(ui, t, &art::avatar(p.avatar_hash.as_deref()), &p.name, done, list.len());
                 }
             }
         }
@@ -124,50 +130,120 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     });
     ui.add_space(10.0);
 
-    let mut list: Vec<&Achievement> = mine
+    let mut list: Vec<(usize, &Achievement)> = mine
         .iter()
-        .filter(|a| match hv.ach_filter {
+        .enumerate()
+        .filter(|(_, a)| match hv.ach_filter {
             1 => a.unlocked,
             2 => !a.unlocked,
             _ => true,
         })
         .collect();
     match hv.ach_sort {
-        1 => list.sort_by(|a, b| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
-        2 => list.sort_by(|a, b| a.global_percent.total_cmp(&b.global_percent)),
+        1 => list.sort_by(|(_, a), (_, b)| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
+        2 => list.sort_by(|(_, a), (_, b)| a.global_percent.total_cmp(&b.global_percent)),
         _ => {}
     }
     if list.is_empty() {
-        ui.label(w::text(t!("Nothing to show with this filter."), 13.0, t.text_faint));
+        w::empty(ui, t, icons::TROPHY, t!("Nothing to show with this filter."), "");
+        if hv.ach_filter != 0 {
+            ui.vertical_centered(|ui| {
+                if w::button(ui, t, None, t!("All"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    hv.ach_filter = 0;
+                }
+            });
+        }
+        return;
     }
     let friend_name = friend.map(|f| io.state.persona(f).name);
-    for a in list {
+    for (idx, a) in list {
         if w::skip_offscreen_row(ui, 72.0) {
             ui.add_space(4.0);
             continue;
         }
-        let other = match &theirs {
-            Some(Ok(map)) => map.get(&key(a)),
-            _ => None,
-        };
-        row(ui, t, a, other, friend_name.as_deref());
+        row(ui, t, a, matched[idx], friend_name.as_deref());
         ui.add_space(4.0);
     }
 }
 
-/// Achievements are matched by their picture (names are translated alike).
-fn key(a: &Achievement) -> String {
-    format!("{}|{}", a.icon, a.name)
+/// The model lacks a stable API achievement ID. Only compare an exact
+/// (image, name) pair that uniquely identifies one row on each side.
+fn match_friend_achievements<'a>(mine: &[Achievement], theirs: &'a [Achievement]) -> Vec<Option<&'a Achievement>> {
+    fn key(a: &Achievement) -> (&str, &str) {
+        (&a.icon, &a.name)
+    }
+    let mut counts = HashMap::new();
+    for a in mine {
+        *counts.entry(key(a)).or_insert(0usize) += 1;
+    }
+    let mut candidates = HashMap::new();
+    for a in theirs {
+        candidates.entry(key(a)).and_modify(|v| *v = None).or_insert(Some(a));
+    }
+    mine.iter().map(|a| {
+        if (a.icon.is_empty() && a.name.is_empty()) || counts.get(&key(a)) != Some(&1) {
+            return None;
+        }
+        candidates.get(&key(a)).copied().flatten()
+    }).collect()
+}
+
+fn is_hidden_for_viewer(mine: &Achievement, other: Option<&Achievement>) -> bool {
+    !mine.unlocked && (mine.hidden || other.is_some_and(|o| o.hidden))
+}
+
+fn clean_single_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, PartialEq)]
+struct RowLayout {
+    text_w: f32,
+    bar_w: f32,
+    col_w: f32,
+    divider_offset: f32,
+}
+
+fn row_layout(width: f32, compare: bool) -> RowLayout {
+    let width = width.max(0.0);
+    let cols = if compare { 2.0 } else { 1.0 };
+    let remaining = (width - 80.0 - 60.0 - if compare { 20.0 } else { 12.0 }).max(0.0);
+    let col_w = ((width - 80.0) * if compare { 0.25 } else { 0.34 }).clamp(108.0, 160.0).min(remaining / cols);
+    let right_w = col_w * cols + if compare { 20.0 } else { 12.0 };
+    let text_w = (width - 80.0 - right_w).max(60.0);
+    let pct_reserve = 96.0;
+    let bar_w = if text_w >= pct_reserve + 32.0 {
+        (text_w - pct_reserve - 8.0).min(200.0)
+    } else {
+        0.0
+    };
+    let divider_offset = col_w + 10.0;
+    RowLayout { text_w, bar_w, col_w, divider_offset }
+}
+
+fn truncated_galley(ui: &Ui, text: String, font: egui::FontId, color: egui::Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
+    ui.painter().layout_job(job)
 }
 
 fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: usize) {
+    let done = done.min(all);
     ui.horizontal(|ui| {
         w::avatar(ui, t, avatar, 34.0, None);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             let pct = if all == 0 { 0 } else { done * 100 / all };
             ui.horizontal(|ui| {
-                ui.label(w::text_semibold(who, 13.5, t.text));
+                let name_w = (ui.available_width() - 130.0).max(80.0);
+                ui.allocate_ui_with_layout(vec2(name_w, 0.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(w::text_semibold(who, 13.5, t.text)).truncate());
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(w::text(t!("{done} of {all} ({pct}%)", done = done, all = all, pct = pct), 12.5, t.text_dim));
                 });
@@ -180,26 +256,45 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
 fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, friend: Option<&str>) {
     let width = ui.available_width();
     let compare = friend.is_some();
+    let layout = row_layout(width, compare);
     let (r, resp) = ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
     ui.painter().rect_filled(r, t.corner_small(), if resp.hovered() { t.surface_hover } else { t.surface });
     let icon_rect = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(56.0, 56.0));
-    let icon = if a.unlocked || a.icon_gray.is_empty() { &a.icon } else { &a.icon_gray };
-    w::image_or_skeleton(ui, t, icon_rect, icon, CornerRadius::same(4));
-    let secret = a.hidden && !a.unlocked && !other.is_some_and(|o| o.unlocked);
-    let name = if secret { t!("Hidden achievement").to_string() } else { a.name.clone() };
-    let desc = if secret { t!("Details are revealed once unlocked.").to_string() } else { a.description.clone() };
-    let right_w = if compare { 330.0 } else { 190.0 };
-    let text_w = (width - 80.0 - right_w).max(60.0);
+    let secret = is_hidden_for_viewer(a, other);
+    if secret {
+        ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icons::LOCK_SIMPLE, w::font(22.0), t.text_faint);
+    } else {
+        let icon = if a.unlocked || a.icon_gray.is_empty() { &a.icon } else { &a.icon_gray };
+        w::image_or_skeleton(ui, t, icon_rect, icon, CornerRadius::same(4));
+    }
+    let name = if secret { t!("Hidden achievement").to_string() } else { clean_single_line(&a.name) };
+    let desc = if secret { t!("Details are revealed once unlocked.").to_string() } else { clean_single_line(&a.description) };
+    if !secret && (!name.is_empty() || !desc.is_empty()) {
+        let tip = if desc.is_empty() { name.clone() } else { format!("{name}\n{desc}") };
+        resp.on_hover_text(tip);
+    }
     let x = icon_rect.right() + 12.0;
-    let clip = ui.painter().with_clip_rect(Rect::from_min_size(egui::pos2(x, r.top()), vec2(text_w, r.height())));
-    clip.text(egui::pos2(x, r.top() + 20.0), Align2::LEFT_CENTER, &name, w::font_semibold(14.0), if a.unlocked { t.text } else { t.text_dim });
-    let g = ui.painter().layout(desc, w::font(12.0), t.text_faint, text_w);
-    clip.galley(egui::pos2(x, r.top() + 31.0), g, t.text_faint);
-    // Global rarity bar.
-    let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(text_w.min(220.0), 4.0));
-    ui.painter().rect_filled(bar, CornerRadius::same(2), t.raised);
-    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (a.global_percent / 100.0).clamp(0.0, 1.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
-    ui.painter().text(egui::pos2(bar.right() + 8.0, bar.center().y), Align2::LEFT_CENTER, t!("{pct}% of players", pct = format!("{:.1}", a.global_percent)), w::font(11.0), t.text_faint);
+    let text_rect = Rect::from_min_size(egui::pos2(x, r.top()), vec2(layout.text_w, r.height()));
+    let clip = ui.painter().with_clip_rect(text_rect);
+    let title_color = if a.unlocked { t.text } else { t.text_dim };
+    let title_g = truncated_galley(ui, name, w::font_semibold(14.0), title_color, layout.text_w);
+    clip.galley(egui::pos2(x, r.top() + 11.0), title_g, title_color);
+    let desc_g = truncated_galley(ui, desc, w::font(12.0), t.text_faint, layout.text_w);
+    clip.galley(egui::pos2(x, r.top() + 31.0), desc_g, t.text_faint);
+    // Global rarity bar (bounded inside `text_w` so narrow screens never collide with status columns).
+    let global_pct = if a.global_percent.is_finite() { a.global_percent.clamp(0.0, 100.0) } else { 0.0 };
+    let pct_label = t!("{pct}% of players", pct = format!("{:.1}", global_pct));
+    let label_x = if layout.bar_w > 0.0 {
+        let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));
+        clip.rect_filled(bar, CornerRadius::same(2), t.raised);
+        clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (global_pct / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
+        bar.right() + 8.0
+    } else {
+        x
+    };
+    let pct_w = (x + layout.text_w - label_x).max(1.0);
+    let pct_g = truncated_galley(ui, pct_label, w::font(11.0), t.text_faint, pct_w);
+    clip.galley(egui::pos2(label_x, r.bottom() - 16.0), pct_g, t.text_faint);
     // Your column (and the friend's).
     let status = |unlocked: bool, time: u64| -> (String, egui::Color32) {
         if unlocked {
@@ -209,18 +304,78 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
         }
     };
     let (mine, c) = status(a.unlocked, a.unlock_time);
-    let col = if compare { r.right() - 170.0 } else { r.right() - 12.0 };
-    let align = if compare { Align2::RIGHT_CENTER } else { Align2::RIGHT_CENTER };
-    ui.painter().text(egui::pos2(col, r.center().y - 8.0), align, if a.unlocked { icons::CHECK } else { icons::LOCK_SIMPLE }, w::font(15.0), c);
-    ui.painter().text(egui::pos2(col, r.center().y + 10.0), align, mine, w::font(11.5), c);
+    let col = if compare { r.right() - layout.divider_offset - 10.0 } else { r.right() - 12.0 };
+    let mine_clip = ui.painter().with_clip_rect(Rect::from_min_max(egui::pos2(col - layout.col_w, r.top()), egui::pos2(col, r.bottom())));
+    mine_clip.text(egui::pos2(col, r.center().y - 8.0), Align2::RIGHT_CENTER, if a.unlocked { icons::CHECK } else { icons::LOCK_SIMPLE }, w::font(15.0), c);
+    let mine_g = truncated_galley(ui, mine, w::font(11.5), c, layout.col_w);
+    mine_clip.galley(egui::pos2(col - mine_g.size().x, r.center().y + 3.0), mine_g, c);
     if compare {
         let (theirs, c) = match other {
             Some(o) => status(o.unlocked, o.unlock_time),
             None => ("—".to_string(), t.text_faint),
         };
         let x = r.right() - 12.0;
-        ui.painter().text(egui::pos2(x, r.center().y - 8.0), Align2::RIGHT_CENTER, if other.is_some_and(|o| o.unlocked) { icons::CHECK } else { icons::LOCK_SIMPLE }, w::font(15.0), c);
-        ui.painter().text(egui::pos2(x, r.center().y + 10.0), Align2::RIGHT_CENTER, theirs, w::font(11.5), c);
-        ui.painter().vline(r.right() - 160.0, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
+        let badge = match other {
+            Some(o) if o.unlocked => Some(icons::CHECK),
+            Some(_) => Some(icons::LOCK_SIMPLE),
+            None => None,
+        };
+        let their_clip = ui.painter().with_clip_rect(Rect::from_min_max(egui::pos2(x - layout.col_w, r.top()), egui::pos2(x, r.bottom())));
+        if let Some(glyph) = badge {
+            their_clip.text(egui::pos2(x, r.center().y - 8.0), Align2::RIGHT_CENTER, glyph, w::font(15.0), c);
+        }
+        let their_g = truncated_galley(ui, theirs, w::font(11.5), c, layout.col_w);
+        their_clip.galley(egui::pos2(x - their_g.size().x, r.center().y + 3.0), their_g, c);
+        ui.painter().vline(r.right() - layout.divider_offset, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ach(name: &str, icon: &str, icon_gray: &str, unlocked: bool, hidden: bool) -> Achievement {
+        Achievement {
+            name: name.into(),
+            description: format!("desc-{name}"),
+            icon: icon.into(),
+            icon_gray: icon_gray.into(),
+            unlocked,
+            hidden,
+            ..Achievement::default()
+        }
+    }
+
+    #[test]
+    fn comparison_never_guesses_from_shared_icons_or_reveals_locked_details() {
+        let mine = [ach("Secret", "a", "", false, true), ach("Shared", "b", "", false, false)];
+        let other = [ach("Secret", "a", "", true, true), ach("Different", "b", "", true, false)];
+        let rows = match_friend_achievements(&mine, &other);
+        assert!(rows[0].is_some_and(|o| o.unlocked));
+        assert!(is_hidden_for_viewer(&mine[0], rows[0]));
+        assert!(!is_hidden_for_viewer(&other[0], Some(&mine[0])));
+        assert!(rows[1].is_none());
+        let dup = [other[0].clone(), other[0].clone()];
+        assert!(match_friend_achievements(&mine, &dup).iter().all(Option::is_none));
+        assert!(match_friend_achievements(&dup, &other).iter().all(Option::is_none));
+        let collision = [ach("b|c", "a", "", false, false)];
+        let different = [ach("c", "a|b", "", true, false)];
+        assert!(match_friend_achievements(&collision, &different)[0].is_none());
+    }
+
+    #[test]
+    fn row_layout_keeps_rarity_bar_inside_text_column_on_small_screens_and_cleans_labels() {
+        for compare in [false, true] {
+            for width in [320.0, 480.0, 720.0, 1080.0] {
+                let l = row_layout(width, compare);
+                assert!(l.text_w >= 60.0 && l.col_w >= 80.0);
+                let status = if compare { 2.0 * l.col_w + 20.0 } else { l.col_w + 12.0 };
+                assert!(80.0 + l.text_w + status <= width + 0.01);
+                assert!(l.bar_w == 0.0 || l.bar_w + 8.0 + 96.0 <= l.text_w + 0.01);
+            }
+        }
+        let tiny = row_layout(340.0, true);
+        assert_eq!(tiny.bar_w, 0.0);
+        assert_eq!(clean_single_line("  Long\n\tTitle  Here "), "Long Title Here");
     }
 }

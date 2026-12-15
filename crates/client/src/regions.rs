@@ -35,6 +35,24 @@ fn city(code: &str) -> String {
     name.to_string()
 }
 
+/// Expand previously unknown city codes only after the probe has selected
+/// and deduplicated its targets. Keep the code to distinguish nearby cells.
+fn region_label(code: &str) -> Option<String> {
+    let code = code.trim().to_ascii_lowercase();
+    let name = match code.as_str() {
+        "pkx" => "Beijing", "tfu" => "Chengdu", "tsa" => "Taipei", "khh" => "Kaohsiung", "mfm" => "Macau",
+        "fuk" => "Fukuoka", "pus" => "Busan", "sgn" => "Ho Chi Minh City", "han" => "Hanoi",
+        "blr" => "Bengaluru", "sfo" => "San Francisco",
+        "ckg" => "Chongqing", "hgh" => "Hangzhou", "nkg" => "Nanjing", "tsn" => "Tianjin", "xiy" | "sia" => "Xi'an", "csx" => "Changsha",
+        "cgo" => "Zhengzhou", "tao" => "Qingdao", "tna" => "Jinan", "dlc" => "Dalian", "she" => "Shenyang", "hrb" => "Harbin",
+        "cgq" => "Changchun", "foc" => "Fuzhou", "xmn" => "Xiamen", "kmg" => "Kunming", "nng" => "Nanning", "hfe" => "Hefei",
+        "khn" => "Nanchang", "sjw" => "Shijiazhuang", "tyn" => "Taiyuan", "ngb" => "Ningbo", "wux" => "Wuxi", "urc" => "Urumqi",
+        "lhw" => "Lanzhou", "kwe" => "Guiyang", "hak" => "Haikou",
+        _ => return None,
+    };
+    Some(format!("{name} ({})", code.to_ascii_uppercase()))
+}
+
 /// Steam's partner CDNs, by host name.
 fn cdn_name(host: &str) -> String {
     let partner = ["akamai", "fastly", "google", "alibaba", "edgenext", "cloudflare", "level3"].into_iter().find(|p| host.contains(p)).unwrap_or("CDN");
@@ -183,11 +201,33 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
     // One entry per city: keep the fastest.
     let mut seen = std::collections::HashSet::new();
     out.retain(|r| seen.insert(r.name.clone()));
+    for r in &mut out {
+        if r.cell_id == 0 {
+            match r.name.as_str() {
+                "CDN (CDN)" => r.name = "CDN".into(),
+                "Edgenext (CDN)" => r.name = "EdgeNext (CDN)".into(),
+                _ => {}
+            }
+        } else if let Some(name) = region_label(&r.code) {
+            r.name = name;
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn city_labels_preserve_codes_without_exposing_hosts_or_adding_probe_targets() {
+        assert_eq!(super::region_label(" Hgh ").as_deref(), Some("Hangzhou (HGH)"));
+        assert_eq!(super::region_label("tfu").as_deref(), Some("Chengdu (TFU)"));
+        assert_eq!(super::region_label("PKX").as_deref(), Some("Beijing (PKX)"));
+        assert!(super::region_label("unknown.example.invalid").is_none());
+        assert!(super::region_label("zzz").is_none());
+        assert!(super::code("cache1-cn-sha2.steamcontent.com").is_none());
+        assert_eq!(super::city("sha"), super::city("pvg"));
+    }
+
     #[test]
     fn reads_server_codes() {
         assert_eq!(super::code("cache5-fra2.steamcontent.com").as_deref(), Some("fra"));

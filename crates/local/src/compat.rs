@@ -57,6 +57,19 @@ fn runtime_of(dir: &Path) -> Option<AppId> {
     m.obj("manifest")?.u64("require_tool_appid").map(|v| v as AppId)
 }
 
+// Text only. Never use a translated label or install folder to infer
+// a registration key, host architecture or launch preference.
+fn display_label(name: &str, fallback: &str, arm64: bool) -> String {
+    let name = name.trim();
+    let label = if name.is_empty() { fallback } else { name };
+    let lower = label.to_ascii_lowercase();
+    if arm64 && !lower.contains("arm64") && !lower.contains("aarch64") {
+        format!("{label} (ARM64)")
+    } else {
+        label.to_string()
+    }
+}
+
 /// Every installed tool: Valve's Proton apps in the Steam libraries, then
 /// custom tools in `compatibilitytools.d` (the user's and the system's).
 pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
@@ -96,16 +109,15 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                 let mut tool = CompatTool { app_id, name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir };
                 // Steam's ARM keys use two different separators. Keep the x86
                 // keys intact so explicit selections survive a second install.
-                if tool.arm64() {
+                let native_arm = tool.arm64();
+                if native_arm {
                     if tool.name == "proton_experimental" {
                         tool.name = "proton-experimental-arm64".into();
                     } else {
                         tool.name.push_str("-arm64");
                     }
-                    if !tool.display.to_ascii_lowercase().contains("arm64") {
-                        tool.display.push_str(" (ARM64)");
-                    }
                 }
+                tool.display = display_label(name, &tool.name, native_arm);
                 out.push(tool);
             }
         }
@@ -129,7 +141,7 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                 if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name == name) {
                     continue;
                 }
-                out.push(CompatTool { app_id: None, name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
+                out.push(CompatTool { app_id: None, name: name.to_string(), display: display_label(t.str("display_name").unwrap_or_default(), name, false), runtime_app: runtime_of(&dir), dir });
             }
         }
     }
@@ -173,7 +185,7 @@ fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
 /// Whether the player forced a tool on this game in Steam (e.g. Proton for
 /// a game that also has a Linux version).
 pub fn forced_tool(root: &Path, app: AppId) -> bool {
-    mapped_tool(root, app).is_some_and(|(_, own)| own)
+    app != 0 && mapped_tool(root, app).is_some_and(|(_, own)| own)
 }
 
 /// The tool to run `app` with: its own choice in Steam, else Steam's
@@ -267,6 +279,23 @@ pub fn prefix_user_dir(install_dir: &Path, app: AppId) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localized_tool_labels_do_not_override_explicit_registration() {
+        assert_eq!(display_label("  ", "proton_11-arm64", true), "proton_11-arm64");
+        assert_eq!(display_label("GE aarch64", "tool", true), "GE aarch64");
+        assert_eq!(display_label("  Proton 11.0 ", "tool", true), "Proton 11.0 (ARM64)");
+        assert_eq!(display_label("", "GE-Proton10-34", false), "GE-Proton10-34");
+        let tool = CompatTool {
+            app_id: Some(PROTON_11_ARM64), name: "proton_11-arm64".into(),
+            display: "Localized display only".into(), dir: PathBuf::new(), runtime_app: Some(STEAMRT4_ARM64),
+        };
+        let tools = [tool];
+        assert!(find_tool(&tools, "Localized display only").is_none());
+        assert!(find_tool(&tools, "proton_11").is_none());
+        assert_eq!(find_tool(&tools, "proton11_arm64").unwrap().app_id, Some(PROTON_11_ARM64));
+        assert!(!forced_tool(Path::new(""), 0));
+    }
 
     #[test]
     fn valve_names() {
