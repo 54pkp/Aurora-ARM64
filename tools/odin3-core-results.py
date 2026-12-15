@@ -3,6 +3,12 @@ import re
 import sys
 
 REQUIRED = {
+    "steamclient-default": [
+        "input::tests::maps_pad_to_actions"
+    ],
+    "store": [
+        "events::news_locale_prefers_interface_then_english_and_handles_sparse_images"
+    ],
     "local": [
         "manage::tests::restore_rollback_leaves_replaced_public_names_untouched"
     ],
