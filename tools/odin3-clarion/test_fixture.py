@@ -154,10 +154,7 @@ class Provenance(unittest.TestCase):
         self.assertFalse(f.host_window(tree, 17))
         data = b'{"Ok":{"Windows":[{"pid":800,"title":"/private/data"}]}}\n'
         windows = f.clarion_reply(data, "Windows")
-        self.assertTrue(f.child_window(windows, 799, lambda pid: 799))
-        self.assertFalse(f.child_window(windows, 799, lambda pid: 800))
-        self.assertFalse(f.child_window([dict(pid=True), dict(pid=4, is_minimized=True)], 799,
-                                        lambda pid: 799))
+        self.assertEqual(windows[0]["pid"], 800)
         for invalid in (data[:-1], b'{"Err":"/private/data"}\n', b'{"Ok":{"Windows":{}}}\n',
                         b'{"Ok":{"Layers":[]}}\n', b"x"*2**20 + b"\n"):
             with self.assertRaises(f.Stop):
@@ -171,6 +168,107 @@ class Provenance(unittest.TestCase):
         self.assertFalse(result["xdg_wm_base"])
         self.assertNotIn("private", json.dumps(result))
 
+
+
+def window(focused=True, **kw):
+    data = dict(id=1700000000123456, pid=52, is_focused=focused, is_minimized=False,
+                layout={"window_size": [1280, 720]}, title="/private/data", app_id="secret")
+    data.update(kw)
+    return data
+
+
+def menu(**kw):
+    data = dict(namespace="aurora-game-menu", output="winit", layer="Overlay",
+                keyboard_interactivity="Exclusive")
+    data.update(kw)
+    return data
+
+
+class Focus(unittest.TestCase):
+    def setUp(self):
+        self.info = f.initial()
+        self.data = {"Windows": [window()], "Layers": []}
+        self.calls = []
+
+        def ask(query):
+            self.calls.append(query)
+            raw = json.dumps({"Ok": {query: self.data[query]}}).encode() + b"\n"
+            return f.clarion_reply(raw, query)
+
+        self.inner = f.InnerFocus(self.info, ask, 51, lambda pid: 51)
+
+    def test_same_window_focus_with_independent_ipc_updates(self):
+        self.data["Windows"] = []
+        self.assertFalse(self.inner.sample(False))
+        self.data["Windows"] = [window()]
+        self.assertTrue(self.inner.sample(False))
+        self.data["Layers"] = [menu()]
+        self.assertFalse(self.inner.sample(True))
+        self.assertEqual(self.info["focus"]["pending"], "defocus")
+        self.data["Windows"] = [window(False, title="another title")]
+        self.assertTrue(self.inner.sample(True))
+        self.data["Layers"] = []
+        self.assertFalse(self.inner.sample(False))
+        self.assertEqual(self.info["focus"]["pending"], "focus")
+        self.data["Windows"] = [window()]
+        self.assertTrue(self.inner.sample(False))
+        self.assertNotIn("pending", self.info["focus"])
+        self.assertEqual(self.calls, ["Layers", "Windows", "Layers"] * 6)
+        for token in ("1700000000123456", "private", "secret", "title", "pid"):
+            self.assertNotIn(token, json.dumps(self.info))
+
+    def test_torn_layer_sample_cannot_prove_handoff_or_return(self):
+        self.assertTrue(self.inner.sample(False))
+        for visible in (True, False):
+            items = [menu()]
+            sequence = iter([[] if visible else items, [window(not visible)],
+                             items if visible else []])
+            self.inner.read = lambda _: next(sequence)
+            self.assertFalse(self.inner.sample(visible))
+            self.assertEqual(self.info["focus"]["pending"], "layer-transition")
+
+    def test_invalid_and_replaced_clients(self):
+        self.assertTrue(self.inner.sample(False))
+        for bad in ([], [window(), window(id=4)], [window(id=123)], [window(pid=53)],
+                    [window(is_minimized=True)], [window(pid=True)], [window(pid=None)],
+                    [window(id=True)], [window(id=-1)], [window(id=2**64)],
+                    [window(is_focused=1)], [window(is_minimized=0)], [{}],
+                    [window(layout={"window_size": [0, 600]})],
+                    [window(layout={"window_size": [800, True]})]):
+            self.data["Windows"] = bad
+            with self.subTest(bad=bad), self.assertRaises(f.Stop) as err:
+                self.inner.sample(False)
+            self.assertEqual(f.reason(err.exception), str(err.exception))
+        self.data["Windows"] = [window()]
+        self.inner.session_id = lambda _: 61
+        with self.assertRaisesRegex(f.Stop, "window-owner"):
+            self.inner.sample(False)
+
+        def gone(pid):
+            raise ProcessLookupError("/private/data")
+
+        self.inner.session_id = gone
+        with self.assertRaisesRegex(f.Stop, "window-owner"):
+            self.inner.sample(False)
+
+    def test_exact_exclusive_layer_required(self):
+        self.assertTrue(self.inner.sample(False))
+        self.data["Windows"] = [window(False)]
+        self.assertFalse(self.inner.sample(True))
+        for wrong in ([menu(namespace="aurora-game-keyboard")], [menu(layer="Top")],
+                      [menu(output="HEADLESS-1")], [menu(keyboard_interactivity="None")],
+                      [menu(keyboard_interactivity="OnDemand")], [menu(), menu()],
+                      [{"output": "winit"}], [None]):
+            self.data["Layers"] = wrong
+            with self.subTest(wrong=wrong), self.assertRaises(f.Stop):
+                self.inner.sample(True)
+
+    def test_final_authority_requires_all_observed_states(self):
+        good = dict(initial=True, final=True, exclusive_unfocused=72, restored=5)
+        self.assertTrue(f.focus_complete(good))
+        for change in (dict(initial=1), dict(final=False), dict(exclusive_unfocused=71),
+                       dict(restored=4), dict(restored=5.0), dict(pending="focus")):
+            self.assertFalse(f.focus_complete(dict(good, **change)))
 
 
 class Playback(unittest.TestCase):
@@ -199,13 +297,22 @@ class Playback(unittest.TestCase):
                 progress(route, len(steps))
 
         check = SimpleNamespace(ROUTES=plan, wait=wait, exercise=exercise)
-        f.playback(check, self.info, None, None, None, lambda: int(visible))
+        def ask(query):
+            if query == "Layers":
+                return [menu()] if visible else []
+            return [window(not visible)]
+
+        inner = f.InnerFocus(self.info, ask, 51, lambda _: 51)
+        self.assertTrue(inner.sample(False))
+        f.playback(check, self.info, None, None, None, inner)
 
     def test_all_77_and_five_teardowns(self):
         self.play()
         keys = ("routes", "steps", "presented", "released", "layer_opens")
         self.assertEqual([self.info[key] for key in keys], [5, 77, 72, 5, 5])
         self.assertNotIn("route", self.info)
+        self.assertEqual(self.info["focus"]["exclusive_unfocused"], 72)
+        self.assertEqual(self.info["focus"]["restored"], 5)
 
     def test_incomplete_or_wrong_target_is_never_success(self):
         for case in ("missing-destroy", "wrong-target", "layer-leak", "changed-plan",
@@ -255,7 +362,8 @@ class Privacy(unittest.TestCase):
         def trial(check, info, logs):
             info.update(renderer="gles", host_ready=True, clarion_ready=True,
                         host_window=True, native_wayland=True, client_in_clarion=True,
-                        steps=77, presented=72, released=5, routes=5, layer_opens=5)
+                        steps=77, presented=72, released=5, routes=5, layer_opens=5,
+                        focus=dict(initial=True, exclusive_unfocused=72, restored=restored, final=True))
             logs["app"].write(b"aurora-layer-ui: step 123\n"*77)
             logs["app"].write(b"aurora-layer-present: step 123\n"*present)
             logs["app"].write(b"aurora-layer-release: unmap 123\n"*10 + b"/private/data\n")
@@ -268,10 +376,13 @@ class Privacy(unittest.TestCase):
             stack.enter_context(patch.object(f, "nested_trial", side_effect=trial))
             stack.enter_context(patch.object(f.tempfile, "TemporaryFile", side_effect=lambda **kw: Log()))
             stack.enter_context(patch.object(f.os, "fstat", return_value=SimpleNamespace(st_size=42)))
-            for matches, present in ((0, 72), (1, 72), (0, 71)):
+            for matches, present, restored in ((0, 72, 5), (1, 72, 5), (0, 71, 5), (0, 72, 4)):
                 info = f.initial()
                 if matches:
                     with self.assertRaisesRegex(RuntimeError, "^keyboard privacy$"):
+                        f.run(checker, info)
+                elif restored != 5:
+                    with self.assertRaisesRegex(f.Stop, "^focus-incomplete$"):
                         f.run(checker, info)
                 elif present != 72:
                     with self.assertRaisesRegex(f.Stop, "^incomplete-replay$"):
@@ -281,12 +392,12 @@ class Privacy(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(info))
                 self.assertEqual(info["privacy"]["matched_files"], matches)
                 self.assertEqual(info["events"]["present"], present)
-                self.assertEqual(info["ok"], not matches and present == 72)
+                self.assertEqual(info["ok"], not matches and present == 72 and restored == 5)
 
 
 
 class SyntheticGuest(unittest.TestCase):
-    def test_complete_guest_wiring_without_subprocesses_or_files(self):
+    def simulate(self, issue=""):
         class Log(io.BytesIO):
             def fileno(self):
                 return 15
@@ -312,18 +423,29 @@ class SyntheticGuest(unittest.TestCase):
         def ask(path, nested, query):
             self.assertEqual(path.name, "clarion.wayland-0.45.sock")
             self.assertEqual(nested.pid, 45)
+            focused = not active
+            win = window(focused)
+            if issue == "stolen" and tick == 24:
+                win["is_focused"] = True
+            elif issue == "reopen" and tick == 4:
+                win["id"] += 1
+            elif issue == "close-unfocused" and tick == 11:
+                win["is_focused"] = False
+            elif issue == "outer-only":
+                win["is_focused"] = False
             return {"Outputs": {"winit": {"model": "Winit", "name": "winit"}},
-                    "Windows": [{"pid": 52}], "Layers": [{"output": "winit"}]*active}[query]
+                    "Windows": [win], "Layers": [menu()]*active}[query]
 
-        active = 0
+        active = tick = 0
         plan = {name: [("key", "guide")] + [("key", "step")]*(n-2)
                       + [("key", "closed")] for name, n in f.ROUTES}
 
         def exercise(state, log, app, guard, capture, progress):
-            nonlocal active
+            nonlocal active, tick
             for name, route in plan.items():
                 for _, label in route:
                     guard.poll()
+                    tick += 1
                     active = int(label != "closed")
                     state["steps"] += 1
                     state["presented" if active else "released"] += 1
@@ -346,7 +468,7 @@ class SyntheticGuest(unittest.TestCase):
             mock(f, "request", side_effect=ask)
             mock(f, "is_owned_socket", return_value=True)
             mock(f, "application", side_effect=application)
-            mock(f.time, "sleep")
+            mock(f.time, "sleep", side_effect=AssertionError("fixed delay"))
             mock(f.subprocess, "Popen", side_effect=AssertionError("unexpected launch"))
             registry = mock(f.subprocess, "run", return_value=SimpleNamespace(returncode=0))
             mock(Path, "mkdir")
@@ -356,8 +478,19 @@ class SyntheticGuest(unittest.TestCase):
             self.assertEqual(registry.call_args.args[0], ["/usr/bin/wayland-info"])
         self.assertEqual((report["steps"], report["presented"], report["released"]), (77,72,5))
         self.assertTrue(report["client_in_clarion"] and report["host_window"])
+        self.assertTrue(f.focus_complete(report["focus"]))
         self.assertFalse(report["ok"])  # Privacy audit has not run.
         self.assertEqual(report["stage"], "privacy")
+
+    def test_complete_guest_wiring_without_subprocesses_or_files(self):
+        self.simulate()
+
+    def test_outer_mapping_does_not_mask_stolen_focus_or_window_replacement(self):
+        for issue, code in (("stolen", "menu-focus-lost"), ("reopen", "window-replaced"),
+                            ("close-unfocused", "transition did not arrive"),
+                            ("outer-only", "transition did not arrive")):
+            with self.subTest(issue=issue), self.assertRaisesRegex(RuntimeError, code):
+                self.simulate(issue)
 
 
 if __name__ == "__main__":

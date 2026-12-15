@@ -211,19 +211,80 @@ def request(path, nested, query):
             return clarion_reply(stream.readline(2**20 + 1), query)
 
 
-def child_window(windows, leader, session_id):
-    # Clarion supplies Wayland peer credentials. Accept an exec'd launcher or its
-    # child in the unique private session, never a matching app-id or title alone.
-    for window in windows:
-        pid = window.get("pid")
-        if type(pid) is not int or not 1 < pid < 2**31 or window.get("is_minimized"):
-            continue
+def menu_layer(layers):
+    # This dedicated Winit guest runs no other layer-shell clients. Layers has
+    # no PID, owner ID or focused field. Refuse ambiguous or unrelated layers.
+    if not layers:
+        return False
+    require(len(layers) == 1 and isinstance(layers[0], dict), "layer-count")
+    layer = layers[0]
+    require(layer.get("namespace") == "aurora-game-menu" and layer.get("output") == "winit"
+            and layer.get("layer") == "Overlay", "layer-identity")
+    require(layer.get("keyboard_interactivity") == "Exclusive", "layer-keyboard")
+    return True
+
+
+class InnerFocus:
+    """Bind the first Clarion toplevel to the isolated application session."""
+    def __init__(self, report, read, leader, session_id):
+        self.report = report
+        self.read = read
+        self.leader = leader
+        self.session_id = session_id
+        self.identity = None
+
+    def sample(self, menu):
+        # Layers is read at idle, Windows from the event-stream cache. Bracket
+        # the focus read and retry a transition only on actual IPC evidence.
+        before = menu_layer(self.read("Layers"))
+        windows = self.read("Windows")
+        after = menu_layer(self.read("Layers"))
+        self.report["client_windows"] = len(windows)
+        self.report["client_credentials"] = sum(isinstance(w, dict)
+                                                and type(w.get("pid")) is int for w in windows)
+        focus = self.report["focus"]
+        if not windows:
+            require(self.identity is None, "window-lost")
+            focus["pending"] = "map"
+            return False
+        require(len(windows) == 1 and isinstance(windows[0], dict), "window-count")
+        window = windows[0]
+        wid, pid = window.get("id"), window.get("pid")
+        focused = window.get("is_focused")
+        require(type(wid) is int and 0 <= wid < 2**64 and type(pid) is int and 1 < pid < 2**31
+                and type(focused) is bool and type(window.get("is_minimized")) is bool,
+                "window-schema")
+        require(not window["is_minimized"], "window-minimized")
+        layout = window.get("layout")
+        size = layout.get("window_size") if isinstance(layout, dict) else None
+        require(isinstance(size, list) and len(size) == 2
+                and all(type(n) is int and 0 < n < 2**31 for n in size), "window-geometry")
         try:
-            if session_id(pid) == leader:
-                return True
+            sid = self.session_id(pid)
         except ProcessLookupError:
-            continue
-    return False
+            raise Stop("window-owner") from None
+        require(type(sid) is int and sid == self.leader, "window-owner")
+        if self.identity is None:
+            require(not menu, "window-unbound")
+            self.identity = wid, pid
+        require(self.identity == (wid, pid), "window-replaced")
+        if before != after:
+            focus["pending"] = "layer-transition"
+        elif menu != after:
+            focus["pending"] = "layer-open" if menu else "layer-close"
+        elif focused == menu:
+            focus["pending"] = "defocus" if menu else "focus"
+        else:
+            focus.pop("pending", None)
+            return True
+        return False
+
+
+def focus_complete(focus):
+    return (focus.get("initial") is True and focus.get("final") is True
+            and type(focus.get("exclusive_unfocused")) is int and focus["exclusive_unfocused"] == 72
+            and type(focus.get("restored")) is int and focus["restored"] == 5
+            and "pending" not in focus)
 
 
 def capabilities(data):
@@ -314,14 +375,14 @@ def open_nested(check, report, stack, watch, outer, logs):
     raise Stop("clarion-exit")
 
 
-def playback(check, report, app, guard, log, layers):
+def playback(check, report, app, guard, log, inner):
     require(tuple((name, len(seq)) for name, seq in check.ROUTES.items()) == ROUTES
             and all(seq[0][1] == "guide" and seq[-1][1] == "closed"
                     and all(label != "closed" for _, label in seq[:-1])
                     for seq in check.ROUTES.values()), "route-schema")
     targets = [label for seq in check.ROUTES.values() for _, label in seq]
     state = dict(steps=0, presented=0, released=0)
-    base = layers()
+    focus = report["focus"]
     cursor = 0
     routes = 0
 
@@ -329,16 +390,26 @@ def playback(check, report, app, guard, log, layers):
         nonlocal cursor
         require(cursor < len(targets) and target == targets[cursor]
                 and state["steps"] == cursor + 1, "transition-order")
-        if target == "guide":
-            check.wait(lambda: layers() > base, 5, app, guard)
-            report["layer_opens"] += 1
+        # check.exercise calls this after each fresh presentation or complete
+        # teardown, before its inter-input pacing. No outer-window focus proxy.
+        if target == "closed":
+            check.wait(lambda: inner.sample(False), 5, app, guard)
+            focus["restored"] += 1
+        else:
+            if target == "guide":
+                check.wait(lambda: inner.sample(True), 5, app, guard)
+                report["layer_opens"] += 1
+            else:
+                require(inner.sample(True), "menu-focus-lost")
+            focus["exclusive_unfocused"] += 1
         cursor += 1
 
     def complete(route, count):
         nonlocal routes
         require(routes < len(ROUTES) and ROUTES[routes] == (route, count)
                 and cursor == sum(n for _, n in ROUTES[:routes + 1]), "route-order")
-        check.wait(lambda: layers() == base, 5, app, guard)
+        require(focus["restored"] == routes + 1
+                and focus["exclusive_unfocused"] == cursor - routes - 1, "focus-incomplete")
         routes += 1
         report["routes"] = routes
 
@@ -405,28 +476,22 @@ def nested_trial(check, report, logs):
                    40, app, watch)
         report["native_wayland"] = True
 
-        def owns_window():
-            windows = request(ipc, nested, "Windows")
-            report["client_windows"] = len(windows)
-            report["client_credentials"] = sum(type(w.get("pid")) is int for w in windows)
-            return child_window(windows, app.pid, os.getsid)
-
-        def layers():
-            return sum(item.get("output") == "winit" for item in request(ipc, nested, "Layers"))
-
+        inner = InnerFocus(report, lambda query: request(ipc, nested, query), app.pid, os.getsid)
         report["stage"] = "client-identity"
-        check.wait(owns_window, 15, app, watch)
+        check.wait(lambda: inner.sample(False), 15, app, watch)
         report["client_in_clarion"] = True
+        report["focus"]["initial"] = True
         report["stage"] = "outer-window"
         check.wait(lambda: mapped_by_sway(host, nested), 15, app, watch)
         report["host_window"] = True
         report["stage"] = "probe"
         check.wait(lambda: is_owned_socket(check.PORT), 10, app, watch)
-        time.sleep(1.5)
+        require(inner.sample(False), "initial-focus-lost")
         watch.poll()
-        playback(check, report, app, watch, log, layers)
+        playback(check, report, app, watch, log, inner)
         report["stage"] = "final-identity"
-        require(owns_window() and mapped_by_sway(host, nested), "window-lost")
+        require(inner.sample(False) and mapped_by_sway(host, nested), "window-lost")
+        report["focus"]["final"] = True
         watch.poll()
         report["stage"] = "privacy"
 
@@ -436,7 +501,8 @@ def initial():
                 renderer="unknown", fallback="none", attempts=[], host_ready=False,
                 clarion_ready=False, host_window=False, native_wayland=False,
                 client_in_clarion=False, layer_opens=0, routes=0, steps=0,
-                presented=0, released=0, globals={})
+                presented=0, released=0, globals={},
+                focus=dict(initial=False, exclusive_unfocused=0, restored=0, final=False))
 
 
 def run(check, report):
@@ -461,6 +527,7 @@ def run(check, report):
             require(all(os.fstat(f.fileno()).st_size <= LIMIT for f in logs.values()), "log-limit")
         require(len(report["privacy"]) == len(COUNTS) and counts["matched_files"] == 0
                 and counts["log_files"] == len(logs) and counts["skipped"] == 0, "privacy-incomplete")
+        require(focus_complete(report["focus"]), "focus-incomplete")
         # Never promote a configured backend, a mapped window or a bare
         # probe message to a successful presentation run.
         require(report["renderer"] in ("vulkan", "gles")
@@ -478,7 +545,9 @@ boundary ambiguous-display outer-display renderer-conflict socket-identity socke
 ambiguous-socket short-ipc host-tree-limit host-ipc clarion-size clarion-ipc clarion-schema
 query total-timeout log-limit child-exit clarion-exit missing-socket-log not-winit
 missing-renderer-proof route-schema transition-order route-order incomplete-replay window-lost
-protocol-boundary privacy-incomplete
+protocol-boundary privacy-incomplete window-count window-schema window-minimized window-geometry
+window-owner window-replaced window-unbound layer-count layer-identity layer-keyboard
+initial-focus-lost menu-focus-lost focus-incomplete
 """.split())
 
 
