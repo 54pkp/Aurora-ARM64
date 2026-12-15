@@ -88,7 +88,22 @@ def main():
     web.connect("permission-request", lambda w, q: (q.deny(), True)[1])
     web.connect("run-file-chooser", lambda w, q: (q.cancel(), True)[1])
     web.connect("script-dialog", lambda *_: True)
-    web.connect("web-process-terminated", lambda *_: loop.quit())
+    # A successful process exit is the renderer's final completion signal.
+    # Keep failures out of the wire, which may already contain a partial PNG.
+    # 72 missing receipt, 73 malformed receipt, 74 WebKit exited, 75 bridge I/O.
+    terminal = None
+
+    def settle(status):
+        nonlocal terminal
+        if terminal is None:
+            terminal = status
+            loop.quit()
+        return False
+
+    def terminated(*_):
+        settle(74)
+
+    web.connect("web-process-terminated", terminated)
     started = False
     stopping = False
     changed = False
@@ -171,14 +186,16 @@ def main():
 
     def stop():
         nonlocal stopping
+        if stopping or terminal is not None:
+            return False
         stopping = True
         evaluate("dispose", None)
-        GLib.timeout_add(500, loop.quit)
+        GLib.timeout_add(500, lambda: settle(72))
         return False
 
     def receive(_channel, condition):
         nonlocal buf
-        if stopping:
+        if stopping or terminal is not None:
             return False
         try:
             if condition:
@@ -200,12 +217,14 @@ def main():
                     return stop()
                 evaluate(op, event.get("data"))
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
-            loop.quit()
+            settle(75)
             return False
         return True
 
     def message(_handler, value):
         nonlocal started
+        if terminal is not None:
+            return
         try:
             raw = value.to_string()
             if len(raw) > MAX_POST:
@@ -223,7 +242,9 @@ def main():
                                  type(revoked) is int and 0 < revoked < 2**53)):
                         send({"type": "disposed", "dismounted": item["dismounted"],
                               "revoked": revoked})
-                    loop.quit()
+                        settle(0)
+                    else:
+                        settle(73)
                 return
             if not started and kind != "ready":
                 return
@@ -251,7 +272,7 @@ def main():
             ):
                 send(item)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
-            loop.quit()
+            settle(75)
 
     manager = web.get_user_content_manager()
     manager.connect("script-message-received::aurora", message)
@@ -276,11 +297,12 @@ def main():
     web.load_html(html, "https://aurora.invalid/")
     loop.run()
     window.destroy()
+    return terminal if terminal is not None else 75
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except BrokenPipeError:
         pass
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError) as error:

@@ -11,12 +11,13 @@ here = Path(__file__).resolve().parent
 path = here / "bridge.py"
 source = path.read_text(encoding="utf-8-sig")
 main = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
-names = {"message", "receive", "snapshot_done", "schedule"}
-callbacks = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names | {"stop"}]
+names = {"message", "receive", "snapshot_done", "schedule", "stop", "settle", "terminated"}
+callbacks = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names]
 if not names.issubset({n.name for n in callbacks}):
     raise RuntimeError("bridge callbacks have changed")
 snippet = """def synthetic(buf, boot):
     started = stopping = changed = drawing = scheduled = False
+    terminal = None
     last = 0.0
     def begin_snapshot():
         nonlocal drawing
@@ -24,7 +25,7 @@ snippet = """def synthetic(buf, boot):
 """
 for callback in callbacks:
     snippet += textwrap.indent(ast.get_source_segment(source, callback), "    ") + "\n"
-snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing\n"
+snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing, terminated, lambda: terminal\n"
 compiled = compile(snippet, "isolated-bridge-callbacks", "exec")
 dispose_line = b'{"action":"dispose"}\n'
 
@@ -40,9 +41,15 @@ class Bridge(unittest.TestCase):
             if not ok:
                 raise RuntimeError("invalid frame")
 
+        self.timers = []
+
+        def timeout_add(delay, callback):
+            record("timeout", delay)
+            self.timers.append(callback)
+
         fake_glib = NS(
             IO_IN=1, IO_HUP=2, IO_ERR=4, Error=RuntimeError,
-            timeout_add=lambda delay, callback: record("timeout", delay),
+            timeout_add=timeout_add,
             io_add_watch=lambda *args: record("watch"),
         )
         env = dict(
@@ -56,7 +63,8 @@ class Bridge(unittest.TestCase):
         )
         self.env = env
         exec(compiled, env)
-        self.message, self.receive, self.finish, self.begin, self.drawing = env["synthetic"](
+        (self.message, self.receive, self.finish, self.begin, self.drawing,
+         self.terminated, self.status) = env["synthetic"](
             bytearray(buffered), {"name": "Fixture"}
         )
 
@@ -201,6 +209,58 @@ class Bridge(unittest.TestCase):
         self.finish(NS(get_snapshot_finish=cancelled), object())
         self.assertFalse(self.drawing())
         self.assertEqual(self.trace, [("boot",), ("dispose",), ("timeout", 500)])
+
+    def test_duplicate_request_then_dispose_ack_is_terminal_and_forwarded_once(self):
+        self.start()
+        self.post("ready")
+        self.post("call", id=1)
+        self.post("call", id=1)
+        # Native duplicate detection must still see both messages.
+        self.assertEqual([row[1]["id"] for row in self.trace if row[0] == "send"], [1, 1])
+        self.assertFalse(self.receive(None, 1))
+        self.assertIsNone(self.status())
+        self.post("disposed", dismounted=True, revoked=None)
+        self.assertEqual(self.status(), 0)
+        terminal = list(self.trace)
+        self.post("disposed", dismounted=True, revoked=None)
+        self.post("service", id=2)
+        self.terminated()
+        self.assertFalse(self.timers[0]())
+        self.assertEqual(self.status(), 0)
+        self.assertEqual(self.trace, terminal)
+        self.assertEqual(terminal[-2:], [
+            ("send", {"type": "disposed", "dismounted": True, "revoked": None}, b""),
+            ("quit",),
+        ])
+
+    def test_dispose_timeout_malformed_and_termination_cannot_turn_into_success(self):
+        for code in (72, 73, 74):
+            with self.subTest(code=code):
+                self.start(dispose_line)
+                self.post("ready")
+                if code == 72:
+                    self.assertFalse(self.timers[0]())
+                elif code == 73:
+                    self.post("disposed", dismounted="yes", revoked=None)
+                else:
+                    self.terminated()
+                self.post("disposed", dismounted=True, revoked=None)
+                self.assertFalse(self.receive(None, 1))
+                self.assertFalse(self.timers[0]())
+                self.assertEqual(self.status(), code)
+                self.assertEqual(self.trace, [("boot",), ("dispose",), ("timeout", 500), ("quit",)])
+
+    def test_dispose_pipe_failure_is_not_a_clean_exit(self):
+        self.start(dispose_line)
+        self.post("ready")
+
+        def broken(*_):
+            raise BrokenPipeError()
+
+        self.env["send"] = broken
+        self.post("disposed", dismounted=True, revoked=None)
+        self.assertEqual(self.status(), 75)
+        self.assertEqual(self.trace.count(("quit",)), 1)
 
     def test_invalid_action_cannot_forward_trailing_emit(self):
         self.start(b'{"action":"invalid"}\n{"action":"emit"}\n')
