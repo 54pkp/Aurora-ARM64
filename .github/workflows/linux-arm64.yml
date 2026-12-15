@@ -41,6 +41,7 @@ jobs:
           python3 -I -B tools/test_odin3_decky_capabilities.py
           python3 -B tools/test_odin3_decky_preview.py
           python3 -B tools/test_odin3_compositor_compare.py
+          python3 -B tools/test_odin3_power_window.py
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
           python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
