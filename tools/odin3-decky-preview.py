@@ -319,9 +319,16 @@ async def shutdown(proc, grace=2.0):
         pass
     finally:
         if not normal:
-            # Abort a pending write before attempting close on a stalled pipe.
-            proc.stdin.transport.abort()
+            # If finish() got as far as close(), the POSIX transport may
+            # already have released its event loop. Only abort an open pipe
+            # whose write or drain could still be stalled.
+            if not proc.stdin.is_closing():
+                proc.stdin.transport.abort()
             for hard in (False, True):
+                # The drain task may not yet have run when a peer closes
+                # immediately. An exited peer at EOF needs no signal.
+                if proc.returncode is not None and (reader.done() or proc.stdout.at_eof()):
+                    break
                 with contextlib.suppress(ProcessLookupError):
                     if os.name == "posix":
                         os.killpg(proc.pid, signal.SIGKILL if hard else signal.SIGTERM)

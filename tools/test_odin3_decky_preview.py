@@ -234,6 +234,33 @@ class PipeTests(unittest.TestCase):
         self.assertEqual(self.peer("nonzero")["status"], "exit_failed")
         self.assertEqual(self.peer("slow_exit")["status"], "exit_failed")
 
+    def test_no_abort_after_stdin_has_already_closed(self):
+        class ClosedPipe:
+            def write(self, _):
+                raise BrokenPipeError()
+
+            def is_closing(self):
+                return True
+
+            @property
+            def transport(self):
+                raise AssertionError("closed stream no longer owns a transport")
+
+        class Peer:
+            stdin = ClosedPipe()
+            returncode = 1
+
+            async def wait(self):
+                return self.returncode
+
+        async def exercise():
+            peer = Peer()
+            peer.stdout = asyncio.StreamReader()
+            peer.stdout.feed_eof()
+            self.assertFalse(await preview["shutdown"](peer))
+
+        asyncio.run(exercise())
+
     def test_timeout_during_read_and_write(self):
         for mode in ("hang", "blocked"):
             with self.subTest(mode=mode):
