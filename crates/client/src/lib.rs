@@ -844,7 +844,7 @@ pub struct Client {
 
 #[derive(Clone)]
 enum ClientTx {
-    Engine(mpsc::UnboundedSender<session::Queued>),
+    Engine(mpsc::UnboundedSender<session::Queued>, session::CloudInbox),
     Custom(mpsc::UnboundedSender<Command>),
 }
 
@@ -853,8 +853,9 @@ impl Client {
     /// background thread.
     pub fn spawn(rt: &tokio::runtime::Handle, sink: Sink) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        rt.spawn(session::run(rx, sink));
-        Self { tx: ClientTx::Engine(tx) }
+        let inbox = session::CloudInbox::default();
+        rt.spawn(session::run(rx, sink, inbox.clone()));
+        Self { tx: ClientTx::Engine(tx, inbox) }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
@@ -864,7 +865,7 @@ impl Client {
 
     pub fn send(&self, cmd: Command) {
         match &self.tx {
-            ClientTx::Engine(tx) => { let _ = tx.send(session::Queued::new(cmd)); }
+            ClientTx::Engine(tx, inbox) => { let _ = tx.send(session::Queued::new(cmd, inbox)); }
             ClientTx::Custom(tx) => { let _ = tx.send(cmd); }
         }
     }

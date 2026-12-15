@@ -629,7 +629,43 @@ fn read_for_upload(path: &Path, expected: &str) -> Result<(Vec<u8>, Vec<u8>), St
 
 /// Run a sync. `keep_local` / `keep_cloud` resolve earlier conflicts.
 pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[String], keep_cloud: &[String]) -> CloudReport {
+    sync_if(conn, t, mode, keep_local, keep_cloud, &|| true).await
+}
+
+fn batch_ready(report: &CloudReport) -> bool {
+    report.errors.is_empty() && report.conflicts.is_empty()
+}
+
+const CANCELLED: &str = "Steam Cloud sync stopped because the session or settings changed.";
+
+fn still_allowed(valid: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+    if valid() { Ok(()) } else { Err(CANCELLED.into()) }
+}
+
+// Revocation can race the final response. Never publish success or mark a
+// snapshot current after the caller withdrew its permission.
+fn revoked(report: &mut CloudReport, valid: &(dyn Fn() -> bool + Sync)) -> bool {
+    if valid() {
+        return false;
+    }
+    if report.errors.is_empty() {
+        report.errors.push((String::new(), CANCELLED.into()));
+    }
+    true
+}
+
+pub(crate) async fn sync_if(
+    conn: &Connection,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+) -> CloudReport {
     let mut report = CloudReport { app_id: t.app_id, finished: now(), quota_bytes: t.config.as_ref().map(|c| c.quota).unwrap_or(0), ..Default::default() };
+    if revoked(&mut report, valid) {
+        return report;
+    }
     // What's in the cloud.
     let list: CCloudGetAppFileChangelistResponse = match conn
         .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
@@ -659,6 +695,9 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
     report.cloud_files = remote.len() as u32;
     report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
     report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    if revoked(&mut report, valid) {
+        return report;
+    }
     if let Ok(q) = conn.call::<_, CCloudClientGetAppQuotaUsageResponse>("Cloud.ClientGetAppQuotaUsage#1", &CCloudClientGetAppQuotaUsageRequest { appid: Some(t.app_id) }).await {
         if q.max_num_bytes() > 0 {
             report.quota_bytes = q.max_num_bytes();
@@ -666,6 +705,9 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
         report.cloud_bytes = report.cloud_bytes.max(q.existing_bytes());
     }
 
+    if revoked(&mut report, valid) {
+        return report;
+    }
     // What's on this PC.
     let mut local: BTreeMap<String, PathBuf> = t.scan_local();
     for name in remote.keys() {
@@ -678,8 +720,12 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
     let mut snap = load_snapshot(t);
     let stamp = now();
     let mut uploads: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut downloads = Vec::new();
 
     for (name, path) in &local {
+        if revoked(&mut report, valid) {
+            return report;
+        }
         let input = path.clone();
         let hashed = tokio::task::spawn_blocking(move || hash_local(&input)).await;
         let (local_sha, local_size) = match hashed.map_err(std::io::Error::other).and_then(|result| result) {
@@ -711,13 +757,11 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
                 let r = r.expect("conflict needs a cloud file");
                 report.conflicts.push(CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: r.time, local_size: local_size, cloud_size: r.size });
             }
-            Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => match download(conn, t, r.map(|r| r.raw.as_str()).unwrap_or(name), path, stamp).await {
-                Ok(sha) => {
-                    report.downloaded += 1;
-                    snap.files.insert(name.clone(), sha);
+            Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => {
+                if let Some(remote) = r {
+                    downloads.push((name, path, remote, local_sha));
                 }
-                Err(e) => report.errors.push((name.clone(), e)),
-            },
+            }
             Plan::Upload if matches!(mode, Mode::Upload | Mode::Sync) => {
                 if let Some(sha) = local_sha {
                     uploads.push((name.clone(), path.clone(), sha));
@@ -727,8 +771,27 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
             Plan::Download | Plan::Upload => {}
         }
     }
-    if !uploads.is_empty() {
-        match upload(conn, t, &uploads).await {
+    // Do not transfer part of a multi-file save while another file is
+    // unresolved. A fresh, explicit choice resolves the next plan.
+    if batch_ready(&report) {
+        for (name, path, remote, local_sha) in downloads {
+            if revoked(&mut report, valid) {
+                return report;
+            }
+            match download(conn, t, remote, path, stamp, local_sha.as_deref(), valid).await {
+                Ok(sha) => {
+                    report.downloaded += 1;
+                    snap.files.insert(name.clone(), sha);
+                }
+                Err(e) => {
+                    report.errors.push((name.clone(), e));
+                    break;
+                }
+            }
+        }
+    }
+    if !uploads.is_empty() && batch_ready(&report) && valid() {
+        match upload(conn, t, &uploads, valid).await {
             Ok(done) => {
                 for (name, sha) in done {
                     report.uploaded += 1;
@@ -738,7 +801,7 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
             Err(e) => report.errors.push((String::new(), e)),
         }
     }
-    if mode != Mode::Check {
+    if !revoked(&mut report, valid) && mode != Mode::Check {
         save_snapshot(t, &snap);
     }
     report.finished = now();
@@ -760,7 +823,17 @@ async fn bounded_body(mut response: reqwest::Response, limit: u64) -> Result<Vec
 }
 
 /// Fetch one file from the cloud into place (backing up what was there).
-async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp: u64) -> Result<String, String> {
+async fn download(
+    conn: &Connection,
+    t: &Target,
+    remote: &RemoteFile,
+    path: &Path,
+    stamp: u64,
+    original: Option<&str>,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<String, String> {
+    still_allowed(valid)?;
+    let name = remote.raw.as_str();
     let clean = clean_name(name);
     let (base, segs) = t.resolve_cloud_target(&clean).ok_or_else(|| "Cloud file is not allowed by save rules".to_string())?;
     let expected = resolve_under_root(&base, &segs).ok_or_else(|| "Cloud file path traverses a symlink".to_string())?;
@@ -777,6 +850,10 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
     if r.sha_file().len() != 20 {
         return Err("Steam Cloud file is missing a 20-byte SHA-1 checksum".into());
     }
+    if hex(r.sha_file()) != remote.sha {
+        return Err("Cloud save changed during sync".into());
+    }
+    still_allowed(valid)?;
     let url = cloud_https_url(r.use_https(), r.url_host(), r.url_path())?;
     let mut req = http().get(url);
     for h in &r.request_headers {
@@ -791,6 +868,16 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
     }
     let raw = bounded_body(resp, MAX_CLOUD_UNCOMPRESSED_BYTES).await?;
     let (data, sha) = verify_cloud_download_bytes(&r, raw)?;
+    // The plan is staged. Never replace a file changed while waiting for
+    // a different file, a download or the user's settings.
+    let input = path.to_owned();
+    let current = tokio::task::spawn_blocking(move || hash_local(&input)).await;
+    match current.map_err(std::io::Error::other).and_then(|v| v) {
+        Ok((sha, _)) if Some(sha.as_str()) == original => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && original.is_none() => {}
+        _ => return Err("save changed during sync".into()),
+    }
+    still_allowed(valid)?;
     backup(t, name, path, stamp)?;
     let verified = prepare_parent_under_root(&base, &segs)?;
     let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
@@ -800,6 +887,7 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
     {
         return Err("refusing symlink cloud target".into());
     }
+    still_allowed(valid)?;
     tmp.persist(&verified).map_err(|e| e.to_string())?;
     if r.time_stamp() > 0 {
         if let Ok(f) = std::fs::File::options().write(true).open(&verified) {
@@ -814,6 +902,16 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
 /// again: the last-sync record still knows them, so the next sync treats
 /// them as deleted in the cloud on purpose. Returns the names deleted.
 pub async fn delete(conn: &Connection, t: &Target, names: &[String]) -> Result<Vec<String>, String> {
+    delete_if(conn, t, names, &|| true).await
+}
+
+pub(crate) async fn delete_if(
+    conn: &Connection,
+    t: &Target,
+    names: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<String>, String> {
+    still_allowed(valid)?;
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -835,6 +933,9 @@ pub async fn delete(conn: &Connection, t: &Target, names: &[String]) -> Result<V
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for name in names {
+        if !valid() {
+            break;
+        }
         let r = conn
             .call::<_, CCloudClientDeleteFileResponse>(
                 "Cloud.ClientDeleteFile#1",
@@ -846,12 +947,33 @@ pub async fn delete(conn: &Connection, t: &Target, names: &[String]) -> Result<V
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
+    complete_transfer(conn, t, &batch, done, failed, valid).await
+}
+
+// End an opened batch even if it was cancelled. A failed batch must never
+// be acknowledged as successful, including during the last file's RPC.
+async fn complete_transfer<T>(
+    conn: &Connection,
+    t: &Target,
+    batch: &CCloudBeginAppUploadBatchResponse,
+    done: Vec<T>,
+    failed: Vec<String>,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<T>, String> {
+    let allowed = still_allowed(valid);
+    let success = failed.is_empty() && allowed.is_ok();
     let completion = conn
         .call::<_, CCloudCompleteAppUploadBatchResponse>(
             "Cloud.CompleteAppUploadBatchBlocking#1",
-            &CCloudCompleteAppUploadBatchRequest { appid: Some(t.app_id), batch_id: batch.batch_id, batch_eresult: Some(if failed.is_empty() { 1 } else { 2 }) },
+            &CCloudCompleteAppUploadBatchRequest {
+                appid: Some(t.app_id),
+                batch_id: batch.batch_id,
+                batch_eresult: Some(if success { 1 } else { 2 }),
+            },
         )
         .await;
+    allowed?;
+    still_allowed(valid)?;
     finish_batch(done, failed, completion.map(|_| ()).map_err(|e| e.to_string()))
 }
 
@@ -863,7 +985,8 @@ fn finish_batch<T>(done: Vec<T>, mut errors: Vec<String>, completion: Result<(),
 }
 
 /// Send changed files up in one batch. Returns (name, sha) of each sent file.
-async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String)]) -> Result<Vec<(String, String)>, String> {
+async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String)], valid: &(dyn Fn() -> bool + Sync)) -> Result<Vec<(String, String)>, String> {
+    still_allowed(valid)?;
     let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Aurora".into());
     let batch: CCloudBeginAppUploadBatchResponse = conn
         .call(
@@ -882,15 +1005,22 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for (name, path, expected) in files {
+        if !valid() {
+            break;
+        }
         let (input, hash) = (path.clone(), expected.clone());
         let read = tokio::task::spawn_blocking(move || read_for_upload(&input, &hash)).await;
         let (data, sha) = match read.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(file) => file,
             Err(e) => {
                 failed.push(format!("{name}: {e}"));
-                continue;
+                break;
             }
         };
+        if let Err(e) = still_allowed(valid) {
+            failed.push(e);
+            break;
+        }
         let begin: Result<CCloudClientBeginFileUploadResponse, _> = conn
             .call(
                 "Cloud.ClientBeginFileUpload#1",
@@ -910,13 +1040,17 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
             )
             .await;
         let ok = match begin {
-            Ok(b) => send_blocks(&b, &data).await,
-            Err(e) => Err(e.to_string()),
+            Ok(b) if valid() => send_blocks_if(&b, &data, valid).await.and_then(|_| still_allowed(valid)),
+            Ok(_) => Err(CANCELLED.into()),
+            Err(e) => {
+                failed.push(format!("{name}: {e}"));
+                break;
+            }
         };
         let commit: Result<CCloudClientCommitFileUploadResponse, _> = conn
             .call(
                 "Cloud.ClientCommitFileUpload#1",
-                &CCloudClientCommitFileUploadRequest { transfer_succeeded: Some(ok.is_ok()), appid: Some(t.app_id), file_sha: Some(sha.clone()), filename: Some(name.clone()) },
+                &CCloudClientCommitFileUploadRequest { transfer_succeeded: Some(ok.is_ok() && valid()), appid: Some(t.app_id), file_sha: Some(sha.clone()), filename: Some(name.clone()) },
             )
             .await;
         match (ok, commit) {
@@ -925,14 +1059,11 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
             (_, Err(e)) => failed.push(format!("{name}: {e}")),
             _ => failed.push(format!("{name}: Steam didn't accept the file")),
         }
+        if !failed.is_empty() {
+            break;
+        }
     }
-    let completion = conn
-        .call::<_, CCloudCompleteAppUploadBatchResponse>(
-            "Cloud.CompleteAppUploadBatchBlocking#1",
-            &CCloudCompleteAppUploadBatchRequest { appid: Some(t.app_id), batch_id: batch.batch_id, batch_eresult: Some(if failed.is_empty() { 1 } else { 2 }) },
-        )
-        .await;
-    finish_batch(done, failed, completion.map(|_| ()).map_err(|e| e.to_string()))
+    complete_transfer(conn, t, &batch, done, failed, valid).await
 }
 
 /// Upload a single shared file (e.g. Workshop content or preview image) via Steam Cloud.
@@ -1051,6 +1182,10 @@ fn verify_cloud_download_bytes(r: &CCloudClientFileDownloadResponse, mut data: V
 
 /// Upload the file body to wherever Steam said, block by block.
 async fn send_blocks(b: &CCloudClientBeginFileUploadResponse, data: &[u8]) -> Result<(), String> {
+    send_blocks_if(b, data, &|| true).await
+}
+
+async fn send_blocks_if(b: &CCloudClientBeginFileUploadResponse, data: &[u8], valid: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     for block in &b.block_requests {
         let url = cloud_https_url(block.use_https(), block.url_host(), block.url_path())?;
         // Steam's EHTTPMethod: 3 POST, 4 PUT.
@@ -1068,6 +1203,7 @@ async fn send_blocks(b: &CCloudClientBeginFileUploadResponse, data: &[u8]) -> Re
             let end = start.saturating_add(block.block_length() as usize).min(data.len());
             data.get(start..end).ok_or("bad block range")?.to_vec()
         };
+        still_allowed(valid)?;
         let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
         if resp.url().scheme() != "https" {
             return Err("Refusing non-HTTPS Steam Cloud upload redirect".into());
@@ -1238,8 +1374,71 @@ mod https_tests {
 }
 
 #[cfg(test)]
+mod cloud_policy {
+    use super::*;
+
+    #[test]
+    fn an_index_ready_for_upload_does_not_resolve_a_conflicting_slot() {
+        assert_eq!(decide(Some("index-new"), Some("base"), Some("base")), Plan::Upload);
+        assert_eq!(decide(Some("skipped-run"), Some("other-device"), Some("base")), Plan::Conflict);
+        let mut report = CloudReport::default();
+        report.conflicts.push(CloudConflict { name: "slot".into(), local_time: 1, cloud_time: 2, local_size: 3, cloud_size: 4 });
+        assert!(!batch_ready(&report));
+        assert_eq!((report.uploaded, report.downloaded), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_and_offline_download_never_report_success() {
+        // Closed uses an already disconnected in-memory channel. Neither
+        // path below can reach file enumeration, a socket or an account.
+        let conn = Connection::closed();
+        let t = Target {
+            app_id: 7, steam_id: 17, install_dir: PathBuf::new(), steam_root: None,
+            config: None, cell_id: 0, prefix_user: None,
+        };
+        let denied = || false;
+        let files = [("index".to_string(), PathBuf::new(), "unused".to_string())];
+        let error = upload(&conn, &t, &files, &denied).await.unwrap_err();
+        assert_eq!(Err(error), still_allowed(&denied));
+        let err = delete_if(&conn, &t, &["slot".into()], &denied).await.unwrap_err();
+        assert_eq!(err, CANCELLED);
+        let blocked = sync_if(&conn, &t, Mode::Sync, &[], &[], &denied).await;
+        assert_eq!(blocked.errors, [(String::new(), CANCELLED.to_owned())]);
+        let report = sync_if(&conn, &t, Mode::Download, &[], &[], &|| true).await;
+        assert!(!report.errors.is_empty() && report.conflicts.is_empty());
+        assert!(!batch_ready(&report));
+        assert_eq!((report.uploaded, report.downloaded), (0, 0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_batch_waits_for_all_files_and_permission() {
+        let mut report = CloudReport::default();
+        assert!(batch_ready(&report));
+        assert!(still_allowed(&|| false).is_err());
+        report.errors.push(("index".into(), "read failed".into()));
+        assert!(!batch_ready(&report));
+        report.errors.clear();
+        report.conflicts.push(CloudConflict { name: "slot".into(), local_time: 1, cloud_time: 2, local_size: 3, cloud_size: 4 });
+        assert!(!batch_ready(&report));
+    }
+
+    #[test]
+    fn stopped_sync_reports_cancellation_once_without_masking_a_file_error() {
+        let mut report = CloudReport::default();
+        assert!(!revoked(&mut report, &|| true));
+        assert!(revoked(&mut report, &|| false));
+        assert!(revoked(&mut report, &|| false));
+        assert_eq!(report.errors, [(String::new(), CANCELLED.to_owned())]);
+        assert!(!batch_ready(&report));
+        report.errors = vec![("slot".into(), "changed".into())];
+        assert!(revoked(&mut report, &|| false));
+        assert_eq!(report.errors, [("slot".to_owned(), "changed".to_owned())]);
+    }
 
     #[test]
     fn old_double_slash_names_match() {

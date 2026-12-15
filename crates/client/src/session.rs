@@ -15,6 +15,7 @@ const OS_TYPE_WIN11: u32 = 20;
 const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
 mod cloud_policy;
+pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -28,15 +29,24 @@ type StopScope = ();
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
     command: Command,
+    cloud_revision: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     issued: u64,
 }
 impl Queued {
-    pub(super) fn new(command: Command) -> Self {
+    pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
+        let cloud_revision = match &command {
+            Command::CloudPreferences { account, enabled, disabled, .. } => inbox.issue(Some(*account), *enabled, disabled),
+            Command::CloudSettings { disabled, .. } => inbox.issue(None, true, disabled),
+            Command::CloudSync { .. } | Command::CloudDelete { .. }
+            | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
+            _ => 0,
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let issued = if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
         Self {
             command,
+            cloud_revision,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             issued,
         }
@@ -44,6 +54,7 @@ impl Queued {
 }
 struct Cmds {
     rx: mpsc::UnboundedReceiver<Queued>,
+    cloud: CloudInbox,
     auto_downloads: bool,
 }
 
@@ -260,8 +271,8 @@ fn handle_storage_command(
     }
 }
 
-pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink) {
-    let mut cmds = Cmds { rx, auto_downloads: true };
+pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox) {
+    let mut cmds = Cmds { rx, auto_downloads: true, cloud };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
     let storage: SharedStorageJobs = Default::default();
@@ -472,7 +483,6 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
 
     let info = logon(&conn, &mut events, &account).await?;
     store::upsert(account.clone());
-    sink(Event::LoggedIn { steam_id: info.steam_id, account: account.account_name.clone() });
     online(Some((conn, events, info)), cmds, sink, &account, storage).await
 }
 
@@ -601,6 +611,29 @@ fn steam_handoff_is_per_game_per_launch_and_single_use() {
     assert!(q.answer(42, second, true).is_none());
 }
 
+// Only the online loop can publish a transfer, change the offline queue
+// or resume a launch. Keep the per-game lock until it consumes the result.
+type CloudGuard = tokio::sync::OwnedMutexGuard<()>;
+
+enum CloudWork {
+    Sync(crate::cloud::Mode, Vec<String>, Vec<String>),
+    Delete(Vec<String>),
+    Upload,
+}
+
+enum CloudUpdate {
+    Ready(crate::cloud::Target, cloud_policy::Permit, CloudGuard),
+    Finished {
+        generation: u64,
+        permit: cloud_policy::Permit,
+        guard: CloudGuard,
+        dir: std::path::PathBuf,
+        report: model::CloudReport,
+        work: CloudWork,
+        then_launch: Option<crate::LaunchArgs>,
+    },
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
     handoffs: Handoffs,
@@ -631,6 +664,9 @@ struct Online {
     /// Steam Cloud: where `userdata` is, and games the player turned it off for.
     steam_root: Option<std::path::PathBuf>,
     auto_cloud: cloud_policy::Policy,
+    cloud_tx: mpsc::UnboundedSender<CloudUpdate>,
+    cloud_active: HashMap<AppId, Option<u64>>,
+    cloud_turn: u64,
     /// Install folders of games we started (for the upload after they close).
     launched_dirs: HashMap<AppId, std::path::PathBuf>,
     queue: std::collections::VecDeque<crate::download::InstallRequest>,
@@ -768,6 +804,7 @@ async fn online(
     // Publish family snapshots and accepted preferences in order.
     let family_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let me = info.steam_id;
+    let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let mut st = Online {
         conn: conn.clone(),
         me,
@@ -787,7 +824,10 @@ async fn online(
         nicknames: Default::default(),
         download_host: None,
         steam_root: None,
-        auto_cloud: Default::default(),
+        auto_cloud: cmds.cloud.login(me),
+        cloud_tx,
+        cloud_active: HashMap::new(),
+        cloud_turn: 0,
         launched_dirs: HashMap::new(),
         queue: Default::default(),
         active_req: None,
@@ -831,10 +871,10 @@ async fn online(
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<Vec<OwnedApp>>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
-    // Launches that waited for a Steam Cloud download.
+    // Launches that waited for a prefix or install script.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
     // Launches that waited for Workshop downloads (Steam Cloud comes next).
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs)>();
     // Launches that waited for their shaders to compile.
     let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
     // Verifications that ended.
@@ -848,6 +888,9 @@ async fn online(
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
 
+    if !offline_start {
+        sink(Event::LoggedIn { steam_id: me, account: account.account_name.clone() });
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         st.held = crate::download::held::Queue::load(std::fs::read(st.downloads_path()));
@@ -892,6 +935,19 @@ async fn online(
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
             if st.prefix_setups.running(app_id) {
                 continue;
+            }
+            // Preserve the local-only decision through delayed setup and shader jobs.
+            let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
+            if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
+                let Ok(_guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                    sink(Event::Error("Steam Cloud is already syncing this game.".into()));
+                    continue;
+                };
+                st.auto_cloud.started(app_id, false);
+                if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                    sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
+                    continue;
+                }
             }
             let app = st.apps.get(&app_id);
             let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
@@ -1052,7 +1108,7 @@ async fn online(
                         continue;
                     }
                 };
-                match st.cloud_target(app_id, &install_dir).filter(|_| sync) {
+                match st.cloud_target(app_id, &install_dir).filter(|_| sync && !args.skip_cloud_upload) {
                     // Offline: play with the saves on this PC; they go up once online.
                     Some(_) if st.link != Link::Online && !st.running.contains_key(&app_id) => {
                         sink(Event::CloudSkipped { app_id });
@@ -1063,17 +1119,12 @@ async fn online(
                             sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                             continue;
                         };
-                        sink(Event::CloudSyncing { app_id });
-                        let (conn, sink, tx) = (st.conn.clone(), sink.clone(), launch_tx.clone());
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            let report = crate::cloud::sync(&conn, &target, crate::cloud::Mode::Download, &[], &[]).await;
-                            let blocked = !report.conflicts.is_empty();
-                            sink(Event::CloudReport { report, held_launch: blocked.then(|| args.clone()) });
-                            if !blocked {
-                                let _ = tx.send((app_id, install_dir, args));
-                            }
-                        });
+                        let Some(permit) = st.auto_cloud.preflight(app_id) else {
+                            sink(Event::Error("Steam Cloud settings changed. Please press Play again.".into()));
+                            continue;
+                        };
+                        let work = CloudWork::Sync(crate::cloud::Mode::Download, vec![], vec![]);
+                        st.start_cloud(target, permit, guard, work, Some(args), sink);
                     }
                     _ => launch_now!(app_id, install_dir, args),
                 }
@@ -1085,6 +1136,7 @@ async fn online(
         let conn = st.conn.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut issued = 0;
+        let mut cloud_revision = 0;
         tokio::select! {
             p = events.recv() => match p {
                 Some(p) => {
@@ -1099,6 +1151,7 @@ async fn online(
                 None => lost!("the server closed the connection"),
             },
             cmd = cmds.recv() => match cmd.map(|item| {
+                cloud_revision = item.cloud_revision;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { issued = item.issued; }
                 item.command
@@ -1143,6 +1196,12 @@ async fn online(
                     st.launched_dirs.insert(app_id, install_dir);
                     let token = st.ipc.register(app_id);
                     sink(Event::GameAttached { app_id, env: st.ipc.env_value(&token) });
+                }
+                Some(Command::CloudSync { .. } | Command::CloudDelete { .. }
+                    | Command::Launch { .. } | Command::LaunchWithoutCloud { .. })
+                    if !st.auto_cloud.belongs(cloud_revision) => continue,
+                Some(Command::CloudSync { .. } | Command::CloudDelete { .. }) if st.link != Link::Online => {
+                    sink(Event::StoreError("Steam is offline".into()));
                 }
                 // A second Play during Proton setup must not start another
                 // sync or fall through to the game in the same prefix.
@@ -1205,6 +1264,8 @@ async fn online(
                     }
                 }
                 Some(Command::Launch { app_id, install_dir, args }) => {
+                    st.cloud_turn += 1;
+                    let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
                     if let Err(e) = launch::safe_connect_args(&args.connect) {
                         sink(Event::Error(e));
                     } else {
@@ -1234,10 +1295,11 @@ async fn online(
                         let library = crate::workshop::library_of(&install_dir).filter(|_| sync && st.link == Link::Online && !st.running.contains_key(&app_id));
                         match library {
                             Some(library) => {
-                                let (conn, sink, tx, me, cell, opts) = (
+                                let (conn, sink, tx, turn, me, cell, opts) = (
                                     st.conn.clone(),
                                     sink.clone(),
                                     ws_tx.clone(),
+                                    st.cloud_turn,
                                     st.me,
                                     st.download_cell.unwrap_or(st.cell_id),
                                     st.workshop_options(),
@@ -1247,7 +1309,7 @@ async fn online(
                                     if !matches!(&result, Ok(r) if r.downloaded.is_empty() && r.failed.is_empty()) {
                                         sink(Event::WorkshopSync { app_id, result });
                                     }
-                                    let _ = tx.send((app_id, install_dir, args));
+                                    let _ = tx.send((turn, app_id, install_dir, args));
                                 });
                             }
                             None => launch_cloud!(app_id, install_dir, args),
@@ -1306,9 +1368,15 @@ async fn online(
                         sink(Event::StoreError("This game is being updated, verified, or moved. You can play when that finishes.".into()));
                         continue;
                     }
+                    st.cloud_turn += 1;
                     let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference)));
                 }
                 Some(Command::LaunchWithoutCloud { app_id, install_dir, args }) => {
+                    st.cloud_turn += 1;
+                    if args.skip_cloud_upload && !st.auto_cloud.same_revision(cloud_revision) {
+                        sink(Event::Error("Steam Cloud settings changed. Please press Play again.".into()));
+                        continue;
+                    }
                     if !st.running.contains_key(&app_id) {
                         sink(Event::GameLaunching { app_id });
                     }
@@ -1330,61 +1398,47 @@ async fn online(
                     st.download_host = host;
                 }
                 Some(Command::CloudSettings { steam_root, disabled }) => {
-                    st.steam_root = steam_root;
-                    st.auto_cloud.configure(true, disabled);
+                    if st.auto_cloud.apply(cloud_revision, true, disabled) {
+                        st.steam_root = steam_root;
+                        st.flush_cloud(sink);
+                    }
                 }
                 Some(Command::CloudPreferences { account, steam_root, enabled, disabled }) => {
-                    if account != st.me { continue; }
-                    st.steam_root = steam_root;
-                    st.auto_cloud.configure(enabled, disabled);
+                    if account == st.me && st.auto_cloud.apply(cloud_revision, enabled, disabled) {
+                        st.steam_root = steam_root;
+                        st.flush_cloud(sink);
+                    }
                 }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
+                    let permit = if then_launch.is_some() {
+                        st.cloud_turn += 1;
+                        let Some(permit) = st.auto_cloud.preflight(app_id).filter(|_| st.auto_cloud.current(cloud_revision, app_id)) else {
+                            sink(Event::Error("Steam Cloud settings changed. Please press Play again.".into()));
+                            continue;
+                        };
+                        permit
+                    } else { st.auto_cloud.manual() };
                     if let Some(Err(e)) = then_launch.as_ref().map(|a| launch::safe_connect_args(&a.connect)) {
                         sink(Event::Error(e));
-                    } else if mode != crate::cloud::Mode::Check && (st.playing == Some(app_id) || st.pending_play.contains(&app_id)) {
+                    } else if mode != crate::cloud::Mode::Check && st.cloud_files_busy(app_id) {
                         sink(Event::Error("Close the game before syncing Steam Cloud.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
                             sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                             continue;
                         };
-                        // A manual sync works even when automatic sync is off.
-                        sink(Event::CloudSyncing { app_id });
-                        let (conn, sink, tx, me) = (conn.clone(), sink.clone(), launch_tx.clone(), st.me);
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            let report = crate::cloud::sync(&conn, &target, mode, &keep_local, &keep_cloud).await;
-                            let blocked = !report.conflicts.is_empty();
-                            if matches!(mode, crate::cloud::Mode::Upload | crate::cloud::Mode::Sync) && report.errors.is_empty() && !blocked {
-                                offline::remove_cloud_pending(me, app_id);
-                                sink(Event::CloudPending(offline::cloud_pending(me).iter().map(|p| p.0).collect()));
-                            }
-                            sink(Event::CloudReport { report, held_launch: then_launch.clone().filter(|_| blocked) });
-                            if let (Some(args), false) = (then_launch, blocked) {
-                                let _ = tx.send((app_id, install_dir, args));
-                            }
-                        });
+                        st.start_cloud(target, permit, guard, CloudWork::Sync(mode, keep_local, keep_cloud), then_launch, sink);
                     }
                 }
                 Some(Command::CloudDelete { app_id, install_dir, names }) => {
-                    if st.playing == Some(app_id) || st.pending_play.contains(&app_id) {
+                    if st.cloud_files_busy(app_id) {
                         sink(Event::Error("Close the game before deleting Steam Cloud files.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
                             sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                             continue;
                         };
-                        sink(Event::CloudSyncing { app_id });
-                        let (conn, sink) = (conn.clone(), sink.clone());
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            let deleted = crate::cloud::delete(&conn, &target, &names).await;
-                            let mut report = crate::cloud::sync(&conn, &target, crate::cloud::Mode::Check, &[], &[]).await;
-                            if let Err(e) = deleted {
-                                report.errors.push((String::new(), format!("Couldn't delete from Steam Cloud: {e}")));
-                            }
-                            sink(Event::CloudReport { report, held_launch: None });
-                        });
+                        st.start_cloud(target, st.auto_cloud.manual(), guard, CloudWork::Delete(names), None, sink);
                     }
                 }
                 Some(Command::StopGame { app_id }) => {
@@ -2188,7 +2242,16 @@ async fn online(
                 st.shader_jobs.remove(&app_id);
                 let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None);
             }
-            Some((app_id, dir, args)) = ws_rx.recv() => launch_cloud!(app_id, dir, args),
+            Some((turn, app_id, dir, args)) = ws_rx.recv() => {
+                if turn == st.cloud_turn {
+                    launch_cloud!(app_id, dir, args);
+                }
+            }
+            Some(result) = cloud_rx.recv() => {
+                if let Some((app_id, dir, args)) = st.finish_cloud(result, sink) {
+                    launch_now!(app_id, dir, args);
+                }
+            }
             Some((app_id, report)) = vf_rx.recv() => {
                 st.verifying.remove(&app_id);
                 sink(Event::VerifyFinished { app_id, result: Ok(report) });
@@ -2231,6 +2294,9 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 st.stop_routes.remove(&app_id);
                 let upload_allowed = st.auto_cloud.finished(app_id);
+                if !upload_allowed && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                    sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
+                }
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
                 st.official.remove(&app_id);
@@ -2266,13 +2332,11 @@ async fn online(
                 // Like Steam: send changed saves up after the game closes,
                 // or remember to once back online.
                 if let Some(dir) = st.launched_dirs.remove(&app_id).or(host_cloud_dir).filter(|_| upload_allowed) {
-                    if let Some(target) = st.cloud_target(app_id, &dir) {
-                        if st.link == Link::Online {
-                            st.upload_saves(app_id, target, sink, false);
-                        } else {
-                            offline::add_cloud_pending(st.me, app_id, &dir);
-                            st.send_offline_lists(sink);
-                        }
+                    if st.link != Link::Online || !st.auto_cloud.ready() {
+                        offline::add_cloud_pending(st.me, app_id, &dir);
+                        st.send_offline_lists(sink);
+                    } else if let Some(target) = st.cloud_target(app_id, &dir) {
+                        st.upload_saves(app_id, target, sink, false);
                     }
                 }
                 if st.playing == Some(app_id) {
@@ -3754,6 +3818,14 @@ impl Online {
         let probe = None;
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let automatic = !args.skip_cloud_upload && mode.uses_aurora_sync() && app.cloud.is_some();
+        let Ok(_cloud_guard) = cloud_lock(self.me, app_id).try_lock_owned() else {
+            sink(Event::Error("Steam Cloud is already syncing this game.".into()));
+            return Ok(());
+        };
+        if app.cloud.is_some() && (!automatic || !self.auto_cloud.enabled(app_id)) && offline::hold_cloud_pending(self.me, app_id).is_err() {
+            sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
+            return Ok(());
+        }
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
                 // The official client runs it; we only follow along. No
@@ -4574,6 +4646,10 @@ impl Online {
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+        self.auto_cloud.disconnect();
+        for (app_id, turn) in std::mem::take(&mut self.cloud_active) {
+            self.cancel_cloud(app_id, turn, sink);
+        }
         if self.cache_dirty {
             self.save_cache();
         }
@@ -4610,6 +4686,7 @@ impl Online {
         self.auth = crate::ipc::Auth::new(info.public_ip);
         self.web = Default::default();
         self.record_active_unconnected_play();
+        self.auto_cloud.reconnect();
         self.set_link(Link::Online, sink);
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         self.connected(sink);
@@ -4620,7 +4697,6 @@ impl Online {
             }
         }
         self.flush_offline(sink);
-        self.flush_cloud(sink);
         self.send_offline_lists(sink);
     }
 
@@ -4704,45 +4780,137 @@ impl Online {
         tokio::task::spawn_blocking(move || offline::save_account(&cache));
     }
 
-    /// Send a game's changed saves up; if that fails, try again once online.
-    fn upload_saves(&self, app_id: AppId, target: crate::cloud::Target, sink: &Sink, retry: bool) {
-        let Some(permit) = self.auto_cloud.permit(app_id) else { return };
-        let lock = cloud_lock(self.me, app_id);
-        let guard = lock.clone().try_lock_owned().ok();
-        // A retry remains pending when busy. A newly finished game must upload
-        // even when another task is already syncing an older version.
-        if retry && guard.is_none() {
-            return;
-        }
-        let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
+    /// A game may be preparing or attached before it appears in the
+    /// running list. Only read-only checks are safe during those transitions.
+    fn cloud_files_busy(&self, app_id: AppId) -> bool {
+        self.running.contains_key(&app_id)
+            || self.playing == Some(app_id)
+            || self.pending_play.contains(&app_id)
+            || self.prefix_setups.running(app_id)
+            || self.shader_jobs.contains_key(&app_id)
+    }
+
+    fn start_cloud(
+        &mut self, target: crate::cloud::Target, permit: cloud_policy::Permit, guard: CloudGuard,
+        work: CloudWork, then_launch: Option<crate::LaunchArgs>, sink: &Sink,
+    ) {
+        let app_id = target.app_id;
+        self.cloud_active.insert(app_id, then_launch.as_ref().map(|_| self.cloud_turn));
+        sink(Event::CloudSyncing { app_id });
+        let (conn, tx, generation) = (self.conn.clone(), self.cloud_tx.clone(), self.generation);
         tokio::spawn(async move {
-            let _guard = match guard { Some(guard) => guard, None => lock.lock_owned().await };
-            // A waiting job may outlive the setting or its login session.
-            if !permit.valid() {
-                return;
-            }
-            sink(Event::CloudSyncing { app_id });
-            let dir = target.install_dir.clone();
-            let report = crate::cloud::sync(&conn, &target, crate::cloud::Mode::Upload, &[], &[]).await;
-            if report.errors.is_empty() && report.conflicts.is_empty() {
-                offline::remove_cloud_pending(me, app_id);
+            use crate::cloud::{Mode, delete_if, sync_if};
+            let valid = || permit.valid();
+            let report = if !valid() {
+                model::CloudReport { app_id, ..Default::default() }
             } else {
-                // Not reachable, or the player must pick a side first.
-                offline::add_cloud_pending(me, app_id, &dir);
-            }
-            sink(Event::CloudPending(offline::cloud_pending(me).into_iter().map(|p| p.0).collect()));
-            sink(Event::CloudReport { report, held_launch: None });
+                match &work {
+                    CloudWork::Sync(mode, local, remote) => sync_if(&conn, &target, *mode, local, remote, &valid).await,
+                    CloudWork::Upload => sync_if(&conn, &target, Mode::Upload, &[], &[], &valid).await,
+                    CloudWork::Delete(names) => {
+                        let deleted = delete_if(&conn, &target, names, &valid).await;
+                        let mut report = if valid() {
+                            sync_if(&conn, &target, Mode::Check, &[], &[], &valid).await
+                        } else {
+                            model::CloudReport { app_id, ..Default::default() }
+                        };
+                        if let Err(e) = deleted {
+                            report.errors.push((String::new(), format!("Couldn't delete from Steam Cloud: {e}")));
+                        }
+                        report
+                    }
+                }
+            };
+            let _ = tx.send(CloudUpdate::Finished {
+                generation, permit, guard, dir: target.install_dir, report, work, then_launch,
+            });
         });
     }
 
+    fn cancel_cloud(&self, app_id: AppId, turn: Option<u64>, sink: &Sink) {
+        let report = model::CloudReport {
+            app_id, finished: unix_now(), errors: vec![(String::new(), "Steam Cloud sync was interrupted.".into())], ..Default::default()
+        };
+        sink(Event::CloudReport { report, held_launch: None });
+        self.cloud_launch_failed(app_id, turn, sink);
+    }
+
+    fn cloud_launch_failed(&self, app_id: AppId, turn: Option<u64>, sink: &Sink) {
+        // Event::Error targets the current launch popup, regardless of AppId.
+        if turn == Some(self.cloud_turn) && self.pending_play.is_empty() && !self.running.contains_key(&app_id) {
+            sink(Event::Error("Steam Cloud did not finish. Please press Play again.".into()));
+        }
+    }
+
+    fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
+        use crate::cloud::Mode;
+        let CloudUpdate::Finished { generation, permit, guard, dir, mut report, work, then_launch } = update else {
+            if let CloudUpdate::Ready(target, permit, guard) = update
+                && permit.valid() && self.link == Link::Online && !self.cloud_files_busy(target.app_id)
+            {
+                self.start_cloud(target, permit, guard, CloudWork::Upload, None, sink);
+            }
+            return None;
+        };
+        if generation != self.generation || self.link != Link::Online {
+            return None;
+        }
+        let app_id = report.app_id;
+        let turn = self.cloud_active.remove(&app_id)?;
+        if !permit.valid() {
+            self.cancel_cloud(app_id, turn, sink);
+            return None;
+        }
+        let launch = then_launch.filter(|_| turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
+        let changed = matches!(work, CloudWork::Upload | CloudWork::Sync(Mode::Sync | Mode::Upload, ..));
+        if changed && report.errors.is_empty() && report.conflicts.is_empty() {
+            offline::complete_cloud_pending(self.me, app_id, &dir);
+        }
+        if (changed || launch.is_some()) && !report.conflicts.is_empty() && offline::hold_cloud_pending(self.me, app_id).is_err() {
+            report.errors.push((String::new(), "Could not pause an earlier Steam Cloud upload.".into()));
+        }
+        if changed {
+            sink(Event::CloudPending(offline::cloud_pending(self.me).into_iter().map(|p| p.0).collect()));
+        }
+        let failed = !report.errors.is_empty();
+        let conflict = !report.conflicts.is_empty();
+        sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| conflict && !failed) });
+        drop(guard);
+        if failed || !permit.valid() {
+            self.cloud_launch_failed(app_id, turn, sink);
+            return None;
+        }
+        launch.filter(|_| !conflict).map(|args| (app_id, dir, args))
+    }
+
+    /// Queue a fresh upload before dispatch so disconnect or logout cannot
+    /// lose the retry if its worker is waiting for an earlier operation.
+    fn upload_saves(&mut self, app_id: AppId, target: crate::cloud::Target, sink: &Sink, retry: bool) {
+        if !retry {
+            offline::add_cloud_pending(self.me, app_id, &target.install_dir);
+            sink(Event::CloudPending(offline::cloud_pending(self.me).into_iter().map(|p| p.0).collect()));
+        }
+        let Some(permit) = self.auto_cloud.permit(app_id) else { return };
+        let lock = cloud_lock(self.me, app_id);
+        if let Ok(guard) = lock.clone().try_lock_owned() {
+            self.start_cloud(target, permit, guard, CloudWork::Upload, None, sink);
+        } else if !retry {
+            let tx = self.cloud_tx.clone();
+            tokio::spawn(async move {
+                let guard = lock.lock_owned().await;
+                let _ = tx.send(CloudUpdate::Ready(target, permit, guard));
+            });
+        }
+    }
+
     /// Upload the saves of games played while offline.
-    fn flush_cloud(&self, sink: &Sink) {
+    fn flush_cloud(&mut self, sink: &Sink) {
         // Needs the cloud settings of the library (and where userdata is).
         if self.link != Link::Online || self.apps.is_empty() || self.steam_root.is_none() {
             return;
         }
         for (app_id, dir) in offline::cloud_pending(self.me) {
-            if self.running.contains_key(&app_id) || !self.auto_cloud.can_retry(app_id) {
+            if self.cloud_files_busy(app_id) || !self.auto_cloud.can_retry(app_id) || !offline::retry_cloud_pending(self.me, app_id) {
                 continue; // keep pending data while disabled or explicitly skipped
             }
             match self.cloud_target(app_id, &dir) {

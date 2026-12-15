@@ -555,6 +555,7 @@ impl Extension for Library {
                 Err(e) => ctx.toast(i18n::tr_dyn(e)),
             },
             client::Event::LoggedIn { steam_id, .. } => {
+                self.cloud_hold = None;
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
@@ -625,15 +626,23 @@ impl Extension for Library {
                     }
                 }
             }
+            client::Event::CloudSyncing { app_id } | client::Event::GameLaunching { app_id } | client::Event::GameStarted { app_id } => {
+                if self.cloud_hold.as_ref().is_some_and(|hold| hold.app == *app_id) {
+                    self.cloud_hold = None;
+                }
+            }
             client::Event::CloudReport { report, held_launch } => {
+                if self.cloud_hold.as_ref().is_some_and(|hold| hold.app == report.app_id) {
+                    self.cloud_hold = None;
+                }
                 let name = ctx.state.app_name(report.app_id).unwrap_or_default().to_string();
                 if let Some(args) = held_launch {
-                    if self.cloud_enabled(report.app_id) {
+                    if self.cloud_enabled(report.app_id) && !report.conflicts.is_empty() && report.errors.is_empty() {
                         self.cloud_hold = Some(CloudHold { app: report.app_id, args: args.clone(), report: report.clone() });
                     }
-                } else if report.uploaded > 0 {
+                } else if report.errors.is_empty() && report.uploaded > 0 {
                     ctx.toast(t!("{name}: saves uploaded to Steam Cloud", name = name));
-                } else if report.downloaded > 0 {
+                } else if report.errors.is_empty() && report.downloaded > 0 {
                     ctx.toast(t!("{name}: newer saves downloaded from Steam Cloud", name = name));
                 }
                 if let Some((_, e)) = report.errors.first() {
@@ -1025,6 +1034,9 @@ impl Library {
 
     /// Saves changed both here and in the cloud: ask which to keep, like Steam.
     fn cloud_conflict_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        if self.cloud_hold.as_ref().is_some_and(|hold| !self.cloud_enabled(hold.app)) {
+            self.cloud_hold = None;
+        }
         let Some(hold) = &self.cloud_hold else { return };
         let app = hold.app;
         let name = ctx.state.app_name(app).unwrap_or_default().to_string();

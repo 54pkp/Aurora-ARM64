@@ -146,20 +146,121 @@ pub fn cloud_pending(steam_id: SteamId) -> Vec<(AppId, PathBuf)> {
     read(&cloud_path(steam_id)).unwrap_or_default()
 }
 
+// A queue entry points at a live directory. After a local-only run that
+// directory no longer represents the session which requested the upload.
+// Keep the old queue (including its path) visible. A separate per-account
+// marker suppresses unattended retries until a successful, authorized sync.
+static CLOUD_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pending_checked(steam_id: SteamId) -> std::io::Result<Vec<(AppId, PathBuf)>> {
+    match std::fs::read(cloud_path(steam_id)) {
+        Ok(data) => serde_json::from_slice(&data).map_err(std::io::Error::other),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn pending_write(steam_id: SteamId, list: &[(AppId, PathBuf)]) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(list).map_err(std::io::Error::other)?;
+    crate::store::write_private(&cloud_path(steam_id), &bytes)
+}
+
+fn hold_path(steam_id: SteamId, app_id: AppId) -> PathBuf {
+    dir(steam_id).join(format!("cloud-pending-{app_id}.hold"))
+}
+
+fn retry_allowed(marker: std::io::Result<Vec<u8>>) -> bool {
+    match marker {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(v) => v == b"clear",
+    }
+}
+
+pub(crate) fn retry_cloud_pending(steam_id: SteamId, app_id: AppId) -> bool {
+    retry_allowed(std::fs::read(hold_path(steam_id, app_id)))
+}
+
+pub(crate) fn hold_cloud_pending(steam_id: SteamId, app_id: AppId) -> std::io::Result<()> {
+    let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
+    if pending_checked(steam_id)?.iter().any(|(a, _)| *a == app_id) {
+        crate::store::write_private(&hold_path(steam_id, app_id), b"held")?;
+    }
+    Ok(())
+}
+
 pub fn add_cloud_pending(steam_id: SteamId, app_id: AppId, install_dir: &Path) {
-    let mut list = cloud_pending(steam_id);
+    let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(mut list) = pending_checked(steam_id) else {
+        tracing::warn!("Could not read the cloud queue. Keeping it unchanged.");
+        return;
+    };
+    // Never replace an earlier, paused directory with a different library.
+    if !retry_cloud_pending(steam_id, app_id) && list.iter().any(|(a, _)| *a == app_id) {
+        return;
+    }
     list.retain(|(a, _)| *a != app_id);
     list.push((app_id, install_dir.to_path_buf()));
-    write(&cloud_path(steam_id), &list);
+    if let Err(e) = pending_write(steam_id, &list) {
+        tracing::warn!("Could not update the cloud queue: {e}");
+    }
 }
 
 pub fn remove_cloud_pending(steam_id: SteamId, app_id: AppId) {
-    let mut list = cloud_pending(steam_id);
+    finish_pending(steam_id, app_id, None);
+}
+
+pub(crate) fn complete_cloud_pending(steam_id: SteamId, app_id: AppId, dir: &Path) {
+    finish_pending(steam_id, app_id, Some(dir));
+}
+
+fn finish_pending(steam_id: SteamId, app_id: AppId, dir: Option<&Path>) {
+    let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(mut list) = pending_checked(steam_id) else { return };
+    if list.iter().any(|(a, d)| *a == app_id && dir.is_some_and(|p| d != p)) {
+        return;
+    }
     let before = list.len();
     list.retain(|(a, _)| *a != app_id);
-    if list.len() != before {
-        write(&cloud_path(steam_id), &list);
+    if list.len() != before && pending_write(steam_id, &list).is_err() {
+        return;
     }
+    if !retry_cloud_pending(steam_id, app_id) {
+        if let Err(e) = crate::store::write_private(&hold_path(steam_id, app_id), b"clear") {
+            tracing::warn!("Cloud retry remains paused: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cloud_policy {
+    use super::{AppId, PathBuf, retry_allowed};
+
+    #[test]
+    fn old_queue_remains_visible_but_a_paused_directory_is_not_replayed() {
+        let bytes = br#"[[7,"fixture-a"],[8,"fixture-b"]]"#;
+        let queue: Vec<(AppId, PathBuf)> = serde_json::from_slice(bytes).unwrap();
+        let retry: Vec<_> = queue.iter().filter_map(|(app, _)| {
+            let marker = if *app == 7 { Ok(b"held".to_vec()) } else { Err(std::io::ErrorKind::NotFound.into()) };
+            retry_allowed(marker).then_some(*app)
+        }).collect();
+        assert_eq!(retry, [8]);
+        assert_eq!(serde_json::to_vec(&queue).unwrap().as_slice(), bytes.as_slice());
+        for invalid in [b"clear\n".as_slice(), b"cle", b"", b"unknown"] {
+            assert!(!retry_allowed(Ok(invalid.to_vec())));
+        }
+        assert!(!retry_allowed(Err(std::io::ErrorKind::PermissionDenied.into())));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cloud_pending_marker_fails_closed_and_preserves_legacy_queues() {
+    use std::io::ErrorKind;
+    assert!(retry_allowed(Err(ErrorKind::NotFound.into())));
+    assert!(retry_allowed(Ok(b"clear".to_vec())));
+    assert!(!retry_allowed(Ok(b"held".to_vec())));
+    assert!(!retry_allowed(Ok(Vec::new())));
+    assert!(!retry_allowed(Err(ErrorKind::PermissionDenied.into())));
 }
 
 /// A game's stats as last loaded from Steam, plus changes made offline.
