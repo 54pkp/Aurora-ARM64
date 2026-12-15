@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Synthetic Decky keyboard test. No Loader, RPC acknowledgements or plugin paths."""
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import stat
+import struct
+import sys
+import zlib
+
+HERE = Path(__file__).resolve().parent
+# Only the reviewed package launcher may run outside its own sandbox.
+PIN = {
+    "start-host": "a0b13e3d2a74955124d906c4fe346a937cf0d04955588f243af4358dac78dae8",
+    "bridge.py": "9dff4349bfbba53327da9705864e86b0f525f4b8aaddd26398569832c4082fa7",
+}
+PROBE_SHA256 = "c623f4676e574d1d9308ad1b8d09152f5b6fc9cfe549ec7449cc66da0ccf5195"
+MAX_LINE = 192 * 1024 * 12 + 1
+MAX_PNG = 6 * 1024 * 1024
+PNG = b"\x89PNG\r\n\x1a\n"
+SIZE = (480, 256)
+
+
+class Failure(Exception):
+    pass
+
+
+def need(test, code):
+    if not test:
+        raise Failure(code)
+
+
+def wire(obj):
+    return (json.dumps(obj, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+
+
+def packet(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        need(len(obj) == len(pairs), "duplicate-key")
+        return obj
+
+    def invalid(_):
+        raise Failure("invalid-number")
+
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                         parse_constant=invalid, parse_float=invalid)
+        need(type(obj) is dict, "invalid-object")
+        return obj
+    except (ValueError, RecursionError):
+        raise Failure("invalid-json") from None
+
+
+def regular(path, limit):
+    info = path.lstat()
+    need(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, "invalid-file")
+    data = path.read_bytes()
+    need(len(data) == info.st_size, "file-changed")
+    return data
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def package(host, expected):
+    need(host.name == "decky" and host.parent.name == "libexec"
+         and host.is_dir() and not host.is_symlink(), "package-directory")
+    need({p.name for p in host.iterdir()} == set(PIN) | {"host.js", "NOTICE"}, "package-contents")
+    for name, sha in PIN.items():
+        need(digest(regular(host / name, 128 * 1024)) == sha, "package-revision")
+    regular(host / "NOTICE", 1024 * 1024)
+    script = regular(host / "host.js", 8 * 1024 * 1024)
+    actual = digest(script)
+    need(expected is None or expected.lower() == actual, "frontend-revision")
+    need(b"AuroraDecky" in script and b"keyboard" in script, "missing-keyboard")
+    launcher = host / "start-host"
+    need(os.access(launcher, os.X_OK), "launcher-permissions")
+    return launcher, actual
+
+
+def boot():
+    source = regular(HERE / "probe.mjs", 32 * 1024).replace(b"\r\n", b"\n")
+    need(digest(source) == PROBE_SHA256, "fixture-revision")
+    return {"action": "boot", "width": SIZE[0], "height": SIZE[1], "data": {
+        "name": "Aurora API2 Test", "version": "0.0.1", "language": "schinese",
+        "apps": [], "messages": {}, "game": None, "visible": True, "readOnly": False,
+        "source": source.decode("utf-8")}}
+
+
+def plan():
+    """Fixed ordered pairs of host commands and required page acknowledgements."""
+    steps = []
+
+    def send(action, data, *messages):
+        cmd = {"action": action}
+        if data is not None:
+            cmd["data"] = data
+        steps.append((case, cmd, messages))
+
+    def revoke(i):
+        return {"type": "keyboard", "id": i, "cancel": True}
+
+    def marker(code):
+        return {"type": "warning", "code": code}
+
+    def check(stage):
+        send("emit", {"name": "check_keyboard", "args": [stage]}, marker("ime_" + stage))
+
+    def start(i, value="A😀中", previous=None):
+        search = value == "NEXT"
+        request = {"type": "keyboard", "id": i, "secret": False, "value": value,
+                   "selectionStart": 1, "selectionEnd": 1 if search else 3,
+                   "maxLength": 12, "inputType": "search" if search else "text"}
+        messages = [request] if previous is None else [revoke(previous), request]
+        send("key", "accept", *messages)
+
+    def cancel(i):
+        send("input", {"id": i, "cancel": True})
+
+    def stale(i):
+        send("input", {"id": i, "value": "STALE", "caret": 1})
+
+    case = "cancel"
+    start(1)
+    check("zero")  # The native editor retains all in-progress composition.
+    check("zero")
+    cancel(1)
+    stale(1)
+    check("zero")
+
+    case = "focus-loss"
+    start(2)
+    send("key", "down", revoke(2))
+    stale(2)
+    check("zero")
+
+    case = "reopen"
+    start(3, "NEXT")
+    start(4, "NEXT", previous=3)
+    stale(3)
+    check("zero")
+    cancel(4)
+    check("zero")
+    send("key", "up")
+
+    case = "chinese"
+    start(5)
+    stale(4)  # The next valid reply must still work.
+    check("zero")
+    check("zero")
+    send("input", {"id": 5, "value": "A你好中", "caret": 3})
+    check("one")
+    stale(5)
+    check("one")
+
+    case = "route"
+    start(6, "A你好中")
+    send("emit", {"name": "check_keyboard", "args": ["route"]}, revoke(6))
+    check("routed")
+    start(7, "ROUTE")
+    stale(6)
+    check("routed")
+    cancel(7)
+    check("routed")
+
+    case = "protected"
+    check("guard")
+    check("routed")
+
+    case = "hide-dispose"
+    send("key", "back")
+    start(8)
+    send("visible", False, revoke(8))
+    stale(8)
+    send("visible", True)
+    check("restored")
+    start(9)
+    send("dispose", None, revoke(9), marker("host_check_dismounted"))
+    return steps
+
+
+def check_frame(data):
+    need(data.startswith(PNG), "frame-signature")
+    pos, pixels = 8, False
+    while pos + 12 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, pos)
+        end = pos + 8 + length
+        need(end + 4 <= len(data), "frame-length")
+        need(zlib.crc32(data[pos + 4:end]) == struct.unpack_from(">I", data, end)[0], "frame-crc")
+        if pos == 8:
+            need(kind == b"IHDR" and length == 13
+                 and struct.unpack_from(">II", data, pos + 8) == SIZE, "frame-geometry")
+        if kind == b"IDAT" and length:
+            pixels = True
+        if kind == b"IEND":
+            need(pixels and not length and end + 4 == len(data), "frame-end")
+            return
+        pos = end + 4
+    raise Failure("frame-incomplete")
+
+
+MOUNT = {"type": "mounted", "routeCount": 1, "alwaysRender": False}
+
+
+async def drive(reader, writer, report):
+    report.update(stage="mount", frames=0, commands=0, messages=0)
+    counts = dict(opens=0, revoked=0, cancelled=0, chinese_commits=0, stale_ignored=0)
+
+    async def send(cmd):
+        writer.write(wire(cmd))
+        await writer.drain()
+
+    async def receive(first_frame=False):
+        while True:
+            raw = await reader.readline()
+            if not raw:
+                return None
+            need(len(raw) <= MAX_LINE and raw.endswith(b"\n"), "line-boundary")
+            item = packet(raw)
+            if item.get("type") != "frame":
+                report["messages"] += 1
+                return item
+            size = item.get("bytes")
+            need(len(item) == 2 and type(size) is int and 0 < size <= MAX_PNG, "frame-header")
+            report["frames"] += 1
+            need(report["frames"] <= 256, "excess-frames")
+            check_frame(await reader.readexactly(size))
+            if first_frame:
+                return "snapshot"
+
+    async def expect(expected):
+        item = await receive()
+        need(item is not None, "early-exit")
+        # JSON canonicalisation also distinguishes true from 1.
+        need(wire(item) == wire(expected), "unexpected-message")
+        if item["type"] == "keyboard":
+            counts["revoked" if item.get("cancel") else "opens"] += 1
+
+    await send(boot())
+    await expect(MOUNT)
+    if not report["frames"]:
+        report["stage"] = "first-frame"
+        need(await receive(first_frame=True) == "snapshot", "missing-first-frame")
+    for case, cmd, messages in plan():
+        report["stage"] = case
+        report["commands"] += 1
+        await send(cmd)
+        if cmd["action"] == "input":
+            reply = cmd["data"]
+            if reply.get("cancel"):
+                counts["cancelled"] += 1
+            elif reply["value"] == "STALE":
+                counts["stale_ignored"] += 1
+            else:
+                counts["chinese_commits"] += 1
+        for expected in messages:
+            await expect(expected)
+    report["stage"] = "shutdown"
+    writer.close()
+    need(await receive() is None, "message-after-dispose")
+    need(report["commands"] == 43 and report["messages"] == 32, "incomplete-test")
+    need(counts == dict(opens=9, revoked=5, cancelled=3, chinese_commits=1, stale_ignored=7),
+         "session-counts")
+    report.update(counts)
+
+
+async def run_package(host, expected, report):
+    report["stage"] = "preflight"
+    need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
+         and os.getuid() == os.geteuid() != 0, "requires-unprivileged-arm64-linux")
+    boot()
+    launcher, report["host_js_sha256"] = package(host.absolute(), expected)
+    report["stage"] = "launch"
+    proc = await asyncio.create_subprocess_exec(
+        str(launcher), cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        close_fds=True, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, limit=MAX_LINE)
+    report["webkit"] = "failed"
+    try:
+        await asyncio.wait_for(drive(proc.stdout, proc.stdin, report), 24)
+        need(await asyncio.wait_for(proc.wait(), 2) == 0, "renderer-exit")
+    finally:
+        proc.stdin.close()
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            # Drain any paused binary pipe as well as reaping the child.
+            await asyncio.wait_for(proc.communicate(), 3)
+    report.update(webkit="passed", checks=list(dict.fromkeys(case for case, _, _ in plan())),
+                  protected_fields=13, protected_requests=0)
+
+
+def snapshot():
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    header = struct.pack(">IIBBBBB", *SIZE, 8, 0, 0, 0, 0)
+    body = zlib.compress(bytes((SIZE[0] + 1) * SIZE[1]))
+    image = PNG + chunk(b"IHDR", header) + chunk(b"IDAT", body) + chunk(b"IEND", b"")
+    return wire({"type": "frame", "bytes": len(image)}) + image
+
+
+async def simulate(report):
+    """Only memory streams. No helper startup, package access or JS execution."""
+    report["stage"] = "self-test"
+    steps = plan()
+    # Independent digest of the ordered keyboard exchange, including the
+    # extra old-ID reply before the valid Chinese commit.
+    need(digest(wire(steps)) == "f74829290aa298818d04ab6dbfeaa5947d6420c8c570d5b6bfb43a3c93d46911",
+         "recording-revision")
+    commands = [wire(boot())] + [wire(cmd) for _, cmd, _ in steps]
+    pages = [wire(MOUNT)] + [wire(m) for _, _, messages in steps for m in messages]
+    snap = snapshot()
+
+    class Sink:
+        def __init__(self):
+            self.output = []
+
+        def write(self, data):
+            self.output.append(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    async def run(data):
+        reader = asyncio.StreamReader(limit=MAX_LINE)
+        reader.feed_data(data)
+        reader.feed_eof()
+        sink, counts = Sink(), {}
+        await drive(reader, sink, counts)
+        need(sink.output == commands, "command-order")
+        return counts
+
+    normal = pages[0] + snap + b"".join(pages[1:])
+    valid = [normal, snap + b"".join(pages), snap.join(pages) + snap]
+    for data in valid:
+        counts = await run(data)
+        need(counts["frames"] > 0, "missing-frame")
+    guard = wire({"type": "warning", "code": "ime_guard"})
+    leak = wire({"type": "keyboard", "id": 10, "secret": False, "value": "SYNTHETIC_ONLY"})
+    request = pages[1]
+    bad = [
+        normal.replace(guard, leak + guard),
+        normal.replace(guard, wire({"type": "service", "id": 1})),
+        normal.replace(guard, wire({"type": "call", "id": 1})),
+        normal.replace(request, b"", 1),
+        normal.replace(request, request * 2, 1),
+        normal.replace(request, pages[3], 1),
+        normal.replace(request, request.replace(b'"id":1', b'"id":true'), 1),
+        normal.replace(request, request.replace(b'"id":1', b'"id":1,"id":1'), 1),
+        normal.replace(request, request.replace(b'"id":1', b'"id":NaN'), 1),
+        normal.replace(request, request.replace(b'"selectionEnd":3', b'"selectionEnd":2'), 1),
+        normal.replace(pages[-1], b""),
+        normal + leak,
+        normal.replace(snap, b""),
+        normal.replace(snap, snap[:-1] + b"!"),
+        pages[0] + snap[:-1],
+        pages[0] + wire({"type": "frame", "bytes": MAX_PNG + 1}),
+        b"x" * (MAX_LINE + 1) + b"\n",
+    ]
+    for i, data in enumerate(bad):
+        try:
+            await run(data)
+        except (Failure, asyncio.IncompleteReadError, ValueError):
+            continue
+        raise Failure("invalid-stream-accepted-" + str(i))
+    report.update(valid_streams=len(valid), rejected_streams=len(bad),
+                  commands=counts["commands"], messages=counts["messages"])
+
+
+async def main(argv):
+    report = {"test": "odin3-decky-keyboard", "webkit": "not-run", "stage": "arguments"}
+    status = 0
+    try:
+        if argv == ["--self-test"]:
+            await simulate(report)
+        elif len(argv) in (2, 4) and argv[0] == "--host" and (
+                len(argv) == 2 or argv[2] == "--host-js-sha256"):
+            await run_package(Path(argv[1]), argv[3] if len(argv) == 4 else None, report)
+        else:
+            raise Failure("use --self-test or --host <libexec/decky> [--host-js-sha256 <digest>]")
+        report["stage"] = "complete"
+    except (Failure, asyncio.TimeoutError, OSError, ValueError, EOFError) as exc:
+        status = 2 if report["stage"] in ("arguments", "preflight", "launch") else 1
+        report["error"] = (str(exc) if isinstance(exc, Failure) else
+                           "timeout" if isinstance(exc, asyncio.TimeoutError) else "transport-or-file")
+    report["ok"] = status == 0
+    print(json.dumps(report, sort_keys=True))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main(sys.argv[1:])))
