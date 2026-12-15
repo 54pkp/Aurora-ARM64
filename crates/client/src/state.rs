@@ -242,6 +242,7 @@ impl State {
                     self.group_bans.clear();
                     self.group_member_search.clear();
                     self.notifications = None;
+                    self.reset_account_catalog();
                     self.cloud.clear();
                     self.cloud_syncing.clear();
                     self.cloud_pending.clear();
@@ -914,6 +915,39 @@ impl State {
         self.link == crate::Link::Online
     }
 
+    // A replacement login may arrive without a separate logout. Mark
+    // unknown data as absent until the new account publishes its own.
+    fn reset_account_catalog(&mut self) {
+        self.country.clear();
+        self.level = None;
+        self.email = None;
+        self.wallet = None;
+        self.wallet_pending = 0;
+        self.fee_rules = Default::default();
+        self.market_prices.clear();
+        self.my_listings = None;
+        self.profile_edit = None;
+        self.inventories.clear();
+        self.inventory_apps.clear();
+        self.my_reviews.clear();
+        self.followed_apps.clear();
+        self.ignored_apps.clear();
+        self.wishlist = None;
+        self.cart = None;
+        self.store_recs = None;
+        self.points_balance = None;
+        self.purchases = None;
+        self.licenses = None;
+        self.license_count = 0;
+        self.apps = None;
+        self.achievements.clear();
+        self.achievement_list.clear();
+        self.player_games.clear();
+        self.account_security = None;
+        self.support_tickets = None;
+        self.support_messages.clear();
+    }
+
     pub fn me(&self) -> Option<&Persona> {
         self.personas.get(&self.steam_id)
     }
@@ -1192,6 +1226,32 @@ mod notification_tests {
 mod group_tests {
     use super::*;
     use model::{ChatGroup, ChatRoomChannel, GroupMessage};
+
+    #[test]
+    fn reconnect_preserves_catalog_but_an_identity_replacement_clears_account_data() {
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        state.apply(&login(8));
+        state.apply(&Event::Wishlist(vec![(42, 123)]));
+        state.apply(&Event::Cart(vec![]));
+        state.apply(&Event::Wallet { balance: 123, currency: 5, pending: 9 });
+        state.apply(&Event::PointsBalance(Ok(70)));
+        state.apply(&Event::Apps(vec![]));
+        state.country = "test".into();
+        state.followed_apps.insert(42);
+        state.ignored_apps.insert(18);
+        state.achievements.insert(17, (3, 4));
+        state.apply(&login(8));
+        assert_eq!(state.wallet, Some((123, 5)));
+        assert_eq!(state.wishlist.as_deref(), Some(&[(42, 123)][..]));
+        assert!(state.apps.is_some() && state.cart.is_some());
+        state.apply(&login(9));
+        assert!(state.wallet.is_none() && state.points_balance.is_none());
+        assert_eq!(state.wallet_pending, 0);
+        assert!(state.country.is_empty() && state.wishlist.is_none());
+        assert!(state.cart.is_none() && state.apps.is_none());
+        assert!(state.achievements.is_empty() && state.ignored_apps.is_empty() && state.followed_apps.is_empty());
+    }
 
     #[test]
     fn reconnect_preserves_chat_but_changed_identity_evicts_it() {

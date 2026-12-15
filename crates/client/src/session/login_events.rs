@@ -65,6 +65,39 @@ fn account_event(event: &Event) -> bool {
             | ConnectionError { .. }
             | Link(_)
             | AccountInfo { .. }
+            | Wallet { .. }
+            | Apps(_)
+            | Licenses { .. }
+            | Level(_)
+            | Email { .. }
+            | Wishlist(_)
+            | WishlistChanging { .. }
+            | StoreError(_)
+            | Cart(_)
+            | StoreRecommendations(_)
+            | DiscoveryQueue(_)
+            | FollowedApps(_)
+            | AppFollowed { .. }
+            | AppIgnored { .. }
+            | FreeLicense { .. }
+            | PointsBalance(_)
+            | MyReview { .. }
+            | ReviewSaved { .. }
+            | Purchases { .. }
+            | LicenseList(_)
+            | AccountSecurity(_)
+            | ProfileEdit(_)
+            | ProfileSaved { .. }
+            | SupportTickets(_)
+            | SupportTicket { .. }
+            | Inventory(_)
+            | InventoryApps { .. }
+            | MyListings(_)
+            | MarketPrice { .. }
+            | FeeRules(_)
+            | PlayerGames { .. }
+            | Achievements { .. }
+            | AchievementProgress(_)
             | Download(_)
             | DownloadQueue(_)
             | DownloadFinished { .. }
@@ -114,6 +147,32 @@ mod tests {
     fn recorder() -> (Sink, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         (Arc::new(move |e| tx.send(e).unwrap()), rx)
+    }
+
+    #[test]
+    fn retired_store_responses_cannot_repopulate_even_a_reopened_account() {
+        let (out, rx) = recorder();
+        let old = {
+            let login = LoginEvents::new(&out);
+            login.events.clone()
+        };
+        let next = LoginEvents::new(&out);
+        for event in [
+            Event::Apps(vec![]),
+            Event::Wallet { balance: 1, currency: 1, pending: 0 },
+            Event::Wishlist(vec![(17, 0)]),
+            Event::WishlistChanging { app_id: 17, add: true },
+            Event::DiscoveryQueue(Ok(vec![17])),
+            Event::StoreError("old".into()),
+            Event::Cart(vec![]),
+            Event::PointsBalance(Ok(1)),
+            Event::AccountSecurity(Err("old".into())),
+        ] {
+            old(event);
+        }
+        (next.events)(Event::Wishlist(vec![(42, 0)]));
+        assert!(matches!(rx.try_recv(), Ok(Event::Wishlist(list)) if list == [(42, 0)]));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

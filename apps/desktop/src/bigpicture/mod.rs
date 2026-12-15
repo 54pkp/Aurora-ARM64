@@ -527,6 +527,17 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collections::reset(self);
         // The model is applied before on_event. Logout and failed login reset its id to zero.
+        self.asked.clear();
+        self.query.clear();
+        self.query_changed = 0.0;
+        self.submitted.clear();
+        self.search_osk_open = false;
+        self.library_query.clear();
+        self.library_search_open = false;
+        self.library_cache = None;
+        self.install_plan_cache = None;
+        self.install = None;
+        self.shortcut_picker = None;
         self.chat_for = None;
         self.chat_layout_cache = None;
         self.chat_nudge = 0.0;
@@ -541,10 +552,10 @@ impl BigPicture {
         self.focus = Default::default();
         self.memory.clear();
         self.scroll.clear();
-        if self.tab == Tab::Friends || self.stack.iter().any(|p| matches!(p, Page::Friend(_) | Page::Chat(_) | Page::Group(_) | Page::Notifications)) {
-            self.stack.clear();
-            self.tab = Tab::Home;
-        }
+        // The stack may contain account-specific search, media or installation pages.
+        // Leave video_on intact until the screen dispatcher stops the player.
+        self.stack.clear();
+        self.tab = Tab::Home;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.odin.close_for_account_change();
     }
@@ -2435,6 +2446,26 @@ mod layout_tests {
         bp.bind_chat_account(5);
         bp.open(Page::Chat(b), 4.0);
         assert!(bp.drafts.text.is_empty() && !bp.drafts.has(a));
+    }
+
+    #[test]
+    fn search_and_page_requests_survive_reconnect_but_not_an_identity_change() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(1);
+        bp.tab = Tab::Store;
+        bp.open(Page::Search, 1.0);
+        bp.query = "查询".into();
+        bp.submitted = bp.query.clone();
+        bp.library_query = "游戏库".into();
+        bp.library_search_open = true;
+        bp.asked.extend([0, 123]);
+        bp.bind_chat_account(1);
+        assert!(bp.search_osk_open && !bp.query.is_empty() && !bp.asked.is_empty());
+        assert_eq!(bp.page(), Page::Search);
+        bp.bind_chat_account(2);
+        assert!(bp.query.is_empty() && bp.submitted.is_empty() && bp.library_query.is_empty());
+        assert!(!bp.search_osk_open && !bp.library_search_open && bp.asked.is_empty());
+        assert!(bp.stack.is_empty() && bp.tab == Tab::Home);
     }
 
     #[test]
