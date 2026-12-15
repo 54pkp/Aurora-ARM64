@@ -137,6 +137,11 @@ impl ExploreQuery {
 }
 
 
+// This endpoint pages backwards using Unix timestamps.
+fn older_cursor(start: u64, next: u64) -> u64 {
+    if start != 0 && next >= start { 0 } else { next }
+}
+
 /// A page of your friends' activity.
 pub async fn activity(web: &Web, me: SteamId, start: u64, language: &str) -> Result<Feed, String> {
     let mut url = reqwest::Url::parse(&format!("{COMMUNITY}/profiles/{me}/ajaxgetusernews/")).map_err(|e| e.to_string())?;
@@ -145,7 +150,9 @@ pub async fn activity(web: &Web, me: SteamId, start: u64, language: &str) -> Res
     }
     url.query_pairs_mut().append_pair("l", language);
     let body = crate::market::page(web, url.as_str()).await?;
-    parse_activity(&body)
+    let mut feed = parse_activity(&body)?;
+    feed.next = older_cursor(start, feed.next);
+    Ok(feed)
 }
 
 /// A page of Steam's community-wide feed, or of one game's hub.
@@ -250,6 +257,14 @@ pub async fn post_status(web: &Web, me: SteamId, text: &str, app: model::AppId) 
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn stops_non_advancing_activity_cursor() {
+        assert_eq!(older_cursor(0, 80), 80);
+        assert_eq!(older_cursor(80, 79), 79);
+        assert_eq!(older_cursor(80, 80), 0);
+        assert_eq!(older_cursor(80, 81), 0);
+    }
 
     #[test]
     fn builds_the_status_post() {

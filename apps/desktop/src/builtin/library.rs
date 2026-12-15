@@ -459,6 +459,7 @@ pub struct Library {
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
     news_language: &'static str,
+    news_selection: Option<AppId>,
     /// Games whose news and player counts are kept (above the 10 "What's new" reads).
     recent: super::RecentApps,
     /// People playing each game right now: (last asked, count).
@@ -613,6 +614,8 @@ impl Extension for Library {
         let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
             if self.account.is_some_and(|owner| owner != *steam_id));
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.reader = None;
+            self.news_selection = None;
             self.cloud_hold = None;
             self.cloud_checked.clear();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

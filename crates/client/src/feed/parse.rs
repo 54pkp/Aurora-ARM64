@@ -16,13 +16,13 @@ pub fn parse_activity(body: &str) -> Result<Feed, String> {
     if v.get("success").and_then(|s| s.as_bool()) != Some(true) {
         return Err("Steam didn't send the activity feed".into());
     }
-    let next = v
-        .get("next_request")
-        .and_then(|n| n.as_str())
-        .and_then(|n| n.split("start=").nth(1))
-        .and_then(|n| n.split('&').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+    // Read the exact query field. A timestamp named timestart is a different field.
+    let next = v.get("next_request").and_then(|n| n.as_str()).and_then(|url| {
+        let decoded = decode(url);
+        let url = decoded.split('#').next()?;
+        let query = url.split_once('?').map_or(url, |(_, query)| query);
+        query.split('&').find_map(|part| part.strip_prefix("start=")?.parse::<u64>().ok())
+    }).unwrap_or(0);
     let html = v.get("blotter_html").and_then(|h| h.as_str()).unwrap_or_default();
     Ok(Feed { posts: parse_blotter(html), next })
 }
@@ -189,9 +189,14 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
 /// A review card's parts (a review in the feed, or on the community home).
 fn review_fields(p: &mut Post, c: &str) {
     if let Some(t) = div_inner(c, "title") {
-        p.recommended = Some(!text(t).to_lowercase().starts_with("not "));
+        let title = text(t).to_lowercase();
+        if !title.is_empty() {
+            let negative = ["not ", "不推荐", "不推薦", "no recomendado", "non recommandé",
+                            "не рекомендую", "nicht empfohlen"];
+            p.recommended = Some(!negative.iter().any(|prefix| title.starts_with(*prefix)));
+        }
     }
-    if c.contains("icon_thumbsDown") {
+    if c.to_ascii_lowercase().contains("icon_thumbsdown") {
         p.recommended = Some(false);
     }
     p.hours = div_inner(c, "hours").map(text).unwrap_or_default();
@@ -207,7 +212,7 @@ fn review_fields(p: &mut Post, c: &str) {
     }
     if let Some(h) = div_inner(c, "found_helpful") {
         // "579 people found this review helpful<br>6 people found this review funny"
-        let h = h.split("<div").next().unwrap_or_default();
+        let h = h.split("<div").next().unwrap_or_default().replace("<br/>", "<br>").replace("<br />", "<br>");
         for line in h.split("<br>") {
             let line = text(line);
             if line.contains("funny") {
@@ -256,7 +261,8 @@ fn explore_card(card: &str) -> Option<Post> {
         }
     }
     let label = div_inner(card, "apphub_CardContentType").map(text).unwrap_or_default();
-    if let Some((game, _)) = label.rsplit_once(": ") {
+    let parts = label.rsplit_once('：').or_else(|| label.rsplit_once(": "));
+    if let Some((game, _)) = parts {
         if p.game.is_empty() {
             p.game = game.trim().to_string();
         }
@@ -264,7 +270,7 @@ fn explore_card(card: &str) -> Option<Post> {
     // The kind from the card's markup: Steam writes the label in the
     // reader's language. Screenshots and artwork look the same; the label
     // tells them apart in English, Steam's file details in any language.
-    let kind = label.rsplit(": ").next().unwrap_or_default().to_lowercase();
+    let kind = parts.map_or(label.as_str(), |(_, k)| k).trim().to_lowercase();
     let classes = attr(head, "class").unwrap_or_default();
     let has_class = |c: &str| classes.split_whitespace().any(|x| x == c);
     p.kind = if has_class("Announcement_Card") || card.contains("apphub_CardContentNewsTitle") {
@@ -281,7 +287,7 @@ fn explore_card(card: &str) -> Option<Post> {
         PostKind::Video
     } else if classes_of(card, "apphub_CardBG").iter().any(|c| c == "workshop") {
         PostKind::Workshop
-    } else if kind.contains("artwork") {
+    } else if kind.contains("artwork") || matches!(kind.as_str(), "艺术作品" | "藝術作品") {
         PostKind::Artwork
     } else if card.contains("apphub_CardContentPreviewImage") {
         PostKind::Screenshot
@@ -311,7 +317,9 @@ fn explore_card(card: &str) -> Option<Post> {
                 p.app_id = id.and_then(|a| a.parse().ok()).unwrap_or(0);
             }
             if let Some(body) = div_inner(card, "apphub_CardTextContent") {
-                p.images = img_srcs(body).into_iter().take(1).collect();
+                if let Some(image) = img_srcs(body).into_iter().next() {
+                    p.images = vec![image];
+                }
                 p.text = shorten(&text_lines(body), 600);
             }
         }
@@ -525,3 +533,23 @@ fn first_number(s: &str) -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn exact_activity_cursor_and_localized_review() {
+    let feed = parse_activity(r#"{"success":true,"next_request":"?timestart=99&amp;start=52#start=1"}"#).unwrap();
+    assert_eq!(feed.next, 52);
+    let mut review = Post::default();
+    review_fields(&mut review, r#"<div class="title">不推荐</div>"#);
+    assert_eq!(review.recommended, Some(false));
+}
+
+#[test]
+fn localized_cards_keep_distinct_images_even_without_ids() {
+    let card = r#"<div class="apphub_Card"><div class="apphub_CardContentType">游戏：艺术作品</div>
+        <img class="apphub_CardContentPreviewImage" src="https://example.invalid/a.jpg"></div>"#;
+    let rows = parse_explore(&format!("{card}{}", card.replace("a.jpg", "b.jpg")));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, PostKind::Artwork);
+    assert_eq!(rows[0].game, "游戏");
+    assert_ne!(rows[0].images, rows[1].images);
+}

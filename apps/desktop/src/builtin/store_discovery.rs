@@ -18,8 +18,15 @@ const QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Sample discovery queue apps when offline `--demo` is rebuilt locally.
 const DEMO_QUEUE: [AppId; 6] = [1145360, 413150, 367520, 646570, 268910, 477160];
 
+pub(super) fn sanitize_queue(mut ids: Vec<AppId>) -> Vec<AppId> {
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|&id| id != 0 && seen.insert(id));
+    ids
+}
+
 impl Store {
     pub(super) fn ask_queue(&mut self, ctx: &Ctx, rebuild: bool) {
+        self.discovery_skip = None;
         if ctx.state.account == "demo" {
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -33,7 +40,7 @@ impl Store {
                 }
                 _ => DEMO_QUEUE.to_vec(),
             };
-            self.discovery = Some(Ok(next));
+            self.discovery = Some(Ok(sanitize_queue(next)));
             return;
         }
         self.discovery_wait = true;
@@ -116,6 +123,7 @@ impl Store {
         let queue: Vec<AppId> = match self.queue_state(ctx) {
             Some(Ok(q)) => q,
             Some(Err(e)) => {
+                self.discovery_skip = None;
                 egui::Frame::new().inner_margin(Margin::same(32)).show(ui, |ui| {
                     w::empty(ui, t, icons::WARNING, t!("Couldn't load your discovery queue"), &e);
                     ui.add_space(10.0);
@@ -134,12 +142,13 @@ impl Store {
             }
         };
         let Some(&id) = queue.get(pos) else {
+            self.discovery_skip = None;
             self.discovery_done(ui, t, ctx, queue.len());
             return;
         };
 
         if let Some((request, started)) = &self.discovery_skip
-            && started.elapsed() >= QUEUE_WAIT {
+            && (!ctx.state.online() || started.elapsed() >= QUEUE_WAIT) {
             self.finish_skip(ctx, &request.clone(), false);
         }
         let demo = ctx.state.account == "demo";
@@ -244,4 +253,11 @@ impl Store {
             });
         });
     }
+}
+
+#[test]
+fn discovery_indices_agree_after_removing_invalid_entries() {
+    let ids = sanitize_queue(vec![0, 1001, 1001, 0, 1002]);
+    assert_eq!(ids, vec![1001, 1002]);
+    assert!(sanitize_queue(vec![0, 0]).is_empty());
 }

@@ -694,7 +694,8 @@ impl Extension for Store {
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
-            self.discovery = Some(r.clone());
+            // Page content, background, navigation and copied URL share these indices.
+            self.discovery = Some(r.clone().map(discovery::sanitize_queue));
         }
         if matches!(event, client::Event::Apps(_)) {
             // Equal-size catalog refreshes can still change the app IDs.

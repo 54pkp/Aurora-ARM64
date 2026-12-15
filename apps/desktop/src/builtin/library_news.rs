@@ -32,7 +32,23 @@ pub fn date(unix: u64) -> String {
     ui::date(unix)
 }
 
+fn display_title<'a>(title: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = title.trim();
+    if trimmed.is_empty() { fallback } else { trimmed }
+}
+
 impl Library {
+    // A context menu can open news for another game without selecting it.
+    // Only retire an existing reader on an actual page transition.
+    fn sync_reader_selection(&mut self) {
+        if self.news_selection != self.selected {
+            self.news_selection = self.selected;
+            if self.reader.as_ref().is_some_and(|r| Some(r.app) != self.selected) {
+                self.reader = None;
+            }
+        }
+    }
+
     fn bind_news_language(&mut self, language: &'static str) {
         if self.news_language == language { return; }
         if !self.news_language.is_empty() {
@@ -124,7 +140,7 @@ impl Library {
             let text = Rect::from_min_max(egui::pos2(img.right() + 16.0, rect.top() + 14.0), rect.max - vec2(14.0, 12.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
             c.label(w::text_bold(i18n::tr_dyn(e.kind.label()).to_uppercase(), 11.0, kind_color(t, e.kind)));
-            c.add(egui::Label::new(w::text_bold(&e.title, 17.0, t.text)).truncate());
+            c.add(egui::Label::new(w::text_bold(display_title(&e.title, &i18n::tr_dyn(e.kind.label())), 17.0, t.text)).truncate());
             c.add_space(2.0);
             let summary: String = e.summary.chars().take(260).collect();
             c.add(egui::Label::new(w::text(summary, 13.0, t.text_dim)).wrap());
@@ -141,6 +157,8 @@ impl Library {
 
     /// Full-window post reader with up/down navigation, like Steam's.
     pub(super) fn reader(&mut self, ui: &mut Ui, t: &Theme, _ctx: &mut Ctx) {
+        self.sync_reader_selection();
+        self.bind_news_language(i18n::language().steam_name());
         let Some((app, wanted)) = self.reader.as_ref().map(|r| (r.app, r.index)) else { return };
         let Some(events) = self.events(app) else { return };
         if events.is_empty() {
@@ -148,6 +166,9 @@ impl Library {
             return;
         }
         let index = wanted.min(events.len() - 1);
+        if let Some(r) = &mut self.reader {
+            r.index = index;
+        }
         let e = &events[index];
         let mut close = false;
         let mut step: i32 = 0;
@@ -173,7 +194,7 @@ impl Library {
                         ui.label(w::caption_text(&t, t!("PUBLISHED")));
                         ui.label(w::text(date(e.time), 12.0, t.text_faint));
                     });
-                    ui.add(egui::Label::new(w::text_bold(&e.title, 24.0, t.accent)).wrap());
+                    ui.add(egui::Label::new(w::text_bold(display_title(&e.title, &i18n::tr_dyn(e.kind.label())), 24.0, t.accent)).wrap());
                 });
                 c.add_space(10.0);
                 egui::ScrollArea::vertical().id_salt(("reader", app, index)).auto_shrink([false, false]).show(&mut c, |ui| {
@@ -253,4 +274,19 @@ fn news_locale_switch_retires_pending_slots_and_reader() {
     lib.events.insert(3, EventsSlot::default());
     *zh.lock().unwrap() = Some(Arc::new(vec![]));
     assert!(lib.events[&3].lock().unwrap().is_none());
+}
+
+#[test]
+fn news_reader_tracks_page_changes_but_allows_other_titles() {
+    let mut lib = Library::default();
+    lib.selected = Some(10);
+    lib.sync_reader_selection();
+    lib.reader = Some(Reader { app: 20, index: 2 });
+    lib.sync_reader_selection();
+    assert_eq!(lib.reader.as_ref().map(|r| r.app), Some(20));
+    lib.selected = Some(30);
+    lib.sync_reader_selection();
+    assert!(lib.reader.is_none());
+    assert_eq!(display_title("  ", "更新"), "更新");
+    assert_eq!(display_title("  Patch  ", "Update"), "Patch");
 }
