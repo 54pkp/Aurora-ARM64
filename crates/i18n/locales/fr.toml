@@ -3478,3 +3478,4 @@
 "These older screenshots have no account information. Open the folder to back them up manually." = "Ces anciennes captures ne sont associées à aucun compte. Ouvrez le dossier pour les sauvegarder manuellement."
 "Screenshot folder unavailable. Check the account or storage and refresh." = "Dossier des captures indisponible. Vérifiez le compte ou le stockage, puis actualisez la vue."
 "Preview unavailable" = "Aperçu indisponible"
+"Cloud timestamps are newer. Review {n} saves before syncing." = "Les dates dans le cloud sont plus récentes. Vérifiez les {n} sauvegardes avant de synchroniser."

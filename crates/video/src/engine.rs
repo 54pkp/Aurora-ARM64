@@ -145,7 +145,7 @@ pub fn video_thread(sh: Arc<Shared>) {
 /// Convert a decoded picture and queue it (waiting for room).
 fn emit(sh: &Shared, epoch: u64, target: f64, t: &Track, pic: mf::Picture, px: &mut Vec<egui::Color32>) {
     // Pictures between the key frame and a seek target are only decoded.
-    if pic.pts < target - 0.02 {
+    if sh.stopped() || pic.pts < target - 0.02 {
         return;
     }
     let (w, h) = (t.width as usize, t.height as usize);
@@ -168,6 +168,10 @@ fn emit(sh: &Shared, epoch: u64, target: f64, t: &Track, pic: mf::Picture, px: &
     let mut st = sh.lock();
     while st.epoch == epoch && st.frames.len() >= MAX_FRAMES && !sh.stopped() {
         st = sh.wait(st, 100);
+    }
+    // Player drop also releases a producer waiting on a full queue.
+    if sh.stopped() {
+        return;
     }
     if st.epoch != epoch {
         if st.free_px.len() < 4 {

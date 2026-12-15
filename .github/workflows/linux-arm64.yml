@@ -290,8 +290,10 @@ jobs:
             advisory_release_requires offline_saved_library_play profile_batch_ only_the_selected_account_is \
             shared_legacy_is old_decodes_cannot account_web:: catalog_empty_page catalog_game_filter \
             no_game_keeps_preview matching_connection_and another_games_session late_stop_keeps \
-            drain_stops_at_empty another_renderer_cannot stale_notifications_cannot notification_browser_
-          checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events
+            drain_stops_at_empty another_renderer_cannot stale_notifications_cannot notification_browser_ \
+            newer_cloud_notice_requires_complete review_counts_assets_not_inventory_rows
+          checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
+            reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
           checked video -p video --lib -- broadcast_eof_distinguishes checks_probe_exit empty_decode_cannot_loop requires_media_segments
           checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_

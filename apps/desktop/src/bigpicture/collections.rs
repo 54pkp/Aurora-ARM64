@@ -34,8 +34,10 @@ impl Local {
 
     pub(super) fn deleting(&self) -> bool { matches!(self.mode, Mode::Delete(_)) }
 
+    fn editing(&self) -> bool { self.mode != Mode::Browse || !self.draft.is_empty() }
+
     pub(super) fn cancel(&mut self) -> bool {
-        if self.mode == Mode::Browse { return false; }
+        if !self.editing() { return false; }
         self.discard_editor();
         true
     }
@@ -137,7 +139,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         hit.activated && !bp.library_search_open
     };
     let error = bp.local_groups.shelf.is_none();
-    if row(bp, 0, 0, icons::CARET_LEFT, if mode == Mode::Browse { t!("Back") } else { t!("Cancel") }, if error { message(Error::Storage) } else { "" }) {
+    let back = if bp.local_groups.editing() { t!("Cancel") } else { t!("Back") };
+    if row(bp, 0, 0, icons::CARET_LEFT, back, if error { message(Error::Storage) } else { "" }) {
         bp.back(f.now);
         return 0.0;
     }
@@ -274,6 +277,15 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_cancels_new_collection_before_leaving_page() {
+        let mut local = Local { owner: 41, draft: "周末".into(), ..Default::default() };
+        assert!(local.cancel());
+        assert!(local.draft.is_empty());
+        assert_eq!(local.owner, 41);
+        assert!(!local.cancel());
+    }
 
     #[test]
     fn cache_projection_never_writes_missing_or_hidden_members_back() {

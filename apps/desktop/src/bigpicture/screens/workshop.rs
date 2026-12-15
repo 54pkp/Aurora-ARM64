@@ -103,6 +103,11 @@ impl History {
     pub(crate) fn has(&self, app: AppId) -> bool {
         self.errors.contains_key(&app) || self.items.values().any(|r| r.app == app)
     }
+
+    fn detail(&self, app: AppId, id: u64) -> Option<&Record> {
+        if app == 0 || id == 0 { return None; }
+        self.items.get(&id).filter(|r| r.app == app)
+    }
 }
 
 fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
@@ -113,7 +118,8 @@ fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
-    if f.app.demo || owner == 0 || owner != f.app.state.steam_id || owner != bp.workshop.owner || app == 0 {
+    if f.app.demo || owner == 0 || owner != f.app.state.steam_id || owner != bp.workshop.owner || app == 0
+        || selected.is_some_and(|id| bp.workshop.detail(app, id).is_none()) {
         bp.back(f.now);
         return 0.0;
     }
@@ -132,26 +138,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         caption(ui, f, &mut y, t!("Last Workshop check failed."));
     }
     if let Some(id) = selected {
-        if let Some(item) = bp.workshop.items.get(&id).filter(|r| r.app == app) {
+        if let Some(item) = bp.workshop.detail(app, id) {
             caption(ui, f, &mut y, &format!("#{id} · {}  {}", item.status(), item.title));
             if let Some(ok) = item.download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
             caption(ui, f, &mut y, t!("Known related items only. Missing dependencies cannot be verified."));
             for (child, name) in &item.related {
-                let state = bp.workshop.items.get(child).filter(|r| r.app == app)
-                    .map_or(t!("Subscription unknown"), Record::summary);
+                let cached = bp.workshop.detail(app, *child);
+                let state = cached.map_or(t!("Subscription unknown"), Record::summary);
                 let bounds = rect(y);
                 let key = Id::unique(("ws-related", owner, app, id, child));
                 let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
+                if hit.activated && cached.is_some() {
+                    // Dependencies can form cycles. Keep a single detail page above the list.
+                    let target = Page::Workshop(owner, app, Some(*child));
+                    bp.replace_top(target, f.now);
+                    return 0.0;
+                }
                 if hit.focused { bp.focus.ring_around(bounds, 8.0 * s); }
                 paint::wrapped(ui.painter(), pos2(bounds.left() + 10.0 * s, y + 6.0 * s),
-                    &format!("#{child} · {state}  {name}"), w::font(19.0 * s), f.t.text,
+                    &format!("#{child} · {state}  {name}"), w::font(19.0 * s), if cached.is_some() { f.t.accent } else { f.t.text },
                     bounds.width() - 20.0 * s, 2);
                 y += 72.0 * s;
             }
-        } else {
-            caption(ui, f, &mut y, t!("No cached Workshop records."));
         }
     } else {
         let mut ids: Vec<_> = bp.workshop.items.iter().filter(|(_, r)| r.app == app)
@@ -246,5 +256,32 @@ mod tests {
         assert_eq!(history.items.get(&8).unwrap().subscription(), Some(true));
         history.bind(0);
         assert!(!history.has(11));
+    }
+
+    #[test]
+    fn navigation_scopes_filtered_game_dependencies_and_rejects_stale_items() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        assert!(h.detail(11, 7).is_some());
+        assert!(h.detail(12, 7).is_none());
+        assert!(h.detail(11, 8).is_none());
+
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![], failed: vec![(8, "b".into(), "err".into())],
+        }) });
+        h.event(&Event::WorkshopSync { app_id: 12, result: Ok(client::workshop::Report {
+            downloaded: vec![(20, "c".into())], failed: vec![],
+        }) });
+        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Last download failed"));
+        assert!(h.detail(12, 20).is_some());
+        assert!(h.detail(11, 20).is_none());
+
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: file(8, 11), banned: true, ..Default::default()
+        }) }));
+        assert!(h.detail(11, 8).is_none());
+        h.bind(42);
+        assert!(h.detail(11, 7).is_none());
     }
 }

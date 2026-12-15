@@ -3448,3 +3448,4 @@
 "These older screenshots have no account information. Open the folder to back them up manually." = "这些旧截图没有账号信息。可打开所在文件夹，手动备份。"
 "Screenshot folder unavailable. Check the account or storage and refresh." = "截图文件夹不可用。请检查账号或存储设备后刷新。"
 "Preview unavailable" = "预览不可用"
+"Cloud timestamps are newer. Review {n} saves before syncing." = "云端时间戳较新，请在同步前核对 {n} 个存档。"

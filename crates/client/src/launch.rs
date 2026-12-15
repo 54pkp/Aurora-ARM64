@@ -131,7 +131,7 @@ fn checked_mode_with_host(
             return Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() });
         }
         return match plan {
-            Ok(p) if linux::client_dll(&p, install_dir).is_some() => Ok(LaunchMode::Aurora),
+            Ok(p) if !STANDALONE_ARM && linux::client_dll(&p, install_dir).is_some() => Ok(LaunchMode::Aurora),
             Ok(p) => Ok(LaunchMode::NoSteam { reason: p.describe() }),
             Err(e) if STANDALONE_ARM => Err(e),
             Err(_) => Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() }),
@@ -503,6 +503,11 @@ fn pe_is_64bit(path: &Path) -> Option<bool> {
 /// `steamclient32.dll`; while developing, also the cargo i686 build output
 /// (`target/i686-pc-windows-gnu/<profile>/steamclient.dll`).
 pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
+    // The standalone package ships no guest DLL. A legacy environment
+    // variable or a matching file name cannot establish its origin.
+    if STANDALONE_ARM {
+        return None;
+    }
     let var = if is64 { "STEAMINRUST_STEAMCLIENT64" } else { "STEAMINRUST_STEAMCLIENT32" };
     if let Some(p) = std::env::var_os(var).map(PathBuf::from) {
         return (pe_is_64bit(&p) == Some(is64)).then_some(p);
@@ -4077,6 +4082,8 @@ mod tests {
         let fallback = mode_with_host(&app, &dir, 2, false);
         std::fs::remove_dir_all(dir).unwrap();
         if STANDALONE_ARM {
+            assert!(steamclient_dll(false).is_none());
+            assert!(steamclient_dll(true).is_none());
             assert!(steamhost_bin().is_none());
             assert!(!headless_host_available());
             assert!(matches!(regular, LaunchMode::NoSteam { .. }));

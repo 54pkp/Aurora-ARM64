@@ -169,33 +169,41 @@ pub fn parse(html: &str) -> Vec<Block> {
         runs.clear();
     }
 
+    fn push_heading(blocks: &mut Vec<Block>, buf: &mut String) {
+        let text = decode(buf).split_whitespace().collect::<Vec<_>>().join(" ");
+        buf.clear();
+        if !text.is_empty() {
+            blocks.push(Block::Heading(text));
+        }
+    }
+
     let mut rest = html;
     while !rest.is_empty() {
         if let Some(start) = rest.find('<') {
             buf.push_str(&rest[..start]);
-            let Some(end) = rest[start..].find('>') else { break };
+            let Some(end) = rest[start..].find('>') else {
+                buf.push_str(&rest[start..]);
+                break;
+            };
             let tag = &rest[start + 1..start + end];
             rest = &rest[start + end + 1..];
             let lower = tag.to_ascii_lowercase();
             let name = lower.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
             let closing = lower.starts_with('/');
             match name {
-                "b" | "strong" => {
+                "b" | "strong" if !in_heading => {
                     push_text(&mut runs, &mut buf, bold > 0);
                     bold += if closing { -1 } else { 1 };
                     bold = bold.max(0);
                 }
                 "h1" | "h2" | "h3" | "h4" => {
                     if closing {
-                        let t = decode(&buf).trim().to_string();
-                        buf.clear();
-                        if !t.is_empty() {
-                            blocks.push(Block::Heading(t));
-                        }
+                        push_heading(&mut blocks, &mut buf);
                         in_heading = false;
                     } else {
                         push_text(&mut runs, &mut buf, bold > 0);
                         flush(&mut blocks, &mut runs, in_li);
+                        in_li = false;
                         in_heading = true;
                     }
                 }
@@ -207,6 +215,9 @@ pub fn parse(html: &str) -> Vec<Block> {
                 "br" | "p" | "ul" | "ol" | "div" if !in_heading => {
                     push_text(&mut runs, &mut buf, bold > 0);
                     flush(&mut blocks, &mut runs, in_li);
+                    if closing && matches!(name, "ul" | "ol") {
+                        in_li = false;
+                    }
                 }
                 "img" => {
                     push_text(&mut runs, &mut buf, bold > 0);
@@ -222,8 +233,12 @@ pub fn parse(html: &str) -> Vec<Block> {
             break;
         }
     }
-    push_text(&mut runs, &mut buf, bold > 0);
-    flush(&mut blocks, &mut runs, in_li);
+    if in_heading {
+        push_heading(&mut blocks, &mut buf);
+    } else {
+        push_text(&mut runs, &mut buf, bold > 0);
+        flush(&mut blocks, &mut runs, in_li);
+    }
     blocks
 }
 
@@ -246,5 +261,20 @@ mod tests {
             r#"<img src="file://attacker/share/pwn.png" /><img src="file:///etc/passwd" /><img src="javascript:alert(1)" /><img src="//attacker/p.png" /><img src="https://" /><img src="http:\\attacker\share\a.png" /><img src="http://ok.example/a.png" />"#,
         );
         assert_eq!(b, vec![Block::Image("http://ok.example/a.png".into())]);
+    }
+
+    #[test]
+    fn preserves_formatted_headings_list_order_and_unclosed_text() {
+        assert_eq!(parse("<h3>结尾 <b>标题</b>"), vec![Block::Heading("结尾 标题".into())]);
+        let b = parse(r#"<h2><strong>核心特性</strong></h2><ul><li>第一项<li>第二项</ul><p>普通段落 HP < 50%"#);
+        assert_eq!(
+            b,
+            vec![
+                Block::Heading("核心特性".into()),
+                Block::Bullet(vec![("第一项".into(), false)]),
+                Block::Bullet(vec![("第二项".into(), false)]),
+                Block::Paragraph(vec![("普通段落 HP < 50%".into(), false)]),
+            ]
+        );
     }
 }

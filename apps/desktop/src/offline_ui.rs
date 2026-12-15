@@ -517,7 +517,13 @@ pub(crate) fn cloud_review_summary(report: &model::CloudReport) -> Option<String
         return Some(i18n::tr_dyn(reason));
     }
     if report.conflicts.is_empty() { return None; }
-    Some(if can_restore_cloud(report) {
+    let complete = can_restore_cloud(report);
+    if complete && report.review.is_some() && !report.review_changed
+        && report.conflicts.iter().all(|c| c.local_time > 0 && c.cloud_time > c.local_time)
+    {
+        return Some(t!("Cloud timestamps are newer. Review {n} saves before syncing.", n = report.conflicts.len()));
+    }
+    Some(if complete {
         t!("Review {n} saves before syncing.", n = report.conflicts.len())
     } else {
         t!("Some saves exist only on this device. Verify the account before uploading.").to_string()
@@ -548,6 +554,33 @@ fn pending_cloud_notices_do_not_claim_ownership_or_success() {
     assert_ne!(local, failed);
     r.files.push(CloudFile { name: "slot".into(), ..Default::default() });
     assert_ne!(notice(&r), local);
+}
+
+#[test]
+fn newer_cloud_notice_requires_complete_comparable_conflicts() {
+    let mut r = model::CloudReport::default();
+    r.review = Some(std::sync::Arc::new(()));
+    r.conflicts.push(model::CloudConflict { name: "slot".into(), local_time: 10, cloud_time: 20, ..Default::default() });
+    r.files.push(model::CloudFile { name: "slot".into(), time: 20, ..Default::default() });
+    let newer = t!("Cloud timestamps are newer. Review {n} saves before syncing.", n = 1);
+    let notice = |r: &model::CloudReport| cloud_notice(true, false, true, Some(r)).unwrap();
+    assert_eq!(notice(&r), newer);
+    assert_ne!(cloud_notice(false, false, true, Some(&r)).unwrap(), newer);
+    let generic = t!("Review {n} saves before syncing.", n = 1);
+    r.review_changed = true;
+    assert_eq!(notice(&r), generic);
+    r.review_changed = false;
+    for local_time in [0, 20, 30] {
+        r.conflicts[0].local_time = local_time;
+        assert_eq!(notice(&r), generic);
+    }
+    r.conflicts[0].local_time = 10;
+    r.files.clear();
+    assert_ne!(notice(&r), newer);
+    r.files.push(model::CloudFile { name: "slot".into(), time: 20, ..Default::default() });
+    r.files.push(model::CloudFile { name: "other".into(), time: 10, ..Default::default() });
+    r.conflicts.push(model::CloudConflict { name: "other".into(), local_time: 20, cloud_time: 10, ..Default::default() });
+    assert_eq!(notice(&r), t!("Review {n} saves before syncing.", n = 2));
 }
 
 #[test]

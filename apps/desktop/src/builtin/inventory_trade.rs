@@ -314,10 +314,9 @@ impl Inventory {
                         (partner, &review.take, t!("You ask for ({n})", n = review.take.len())),
                     ] {
                         ui.label(w::text_semibold(label, 13.0, t.text));
-                        if let Some(inv) = ctx.state.inventories.get(&(who, d.app, d.context)) {
-                            for item in inv.items.iter().filter(|i| i.context_id == d.context && picked.contains(&i.asset_id)) {
-                                ui.label(w::text(format!("1 × {}  #{}", item.name, item.asset_id), 13.0, t.text_dim));
-                            }
+                        let items = ctx.state.inventories.get(&(who, d.app, d.context)).map(|inv| inv.items.as_slice()).unwrap_or_default();
+                        for line in review_lines(picked, d.context, items) {
+                            ui.label(w::text(line, 13.0, t.text_dim));
                         }
                     }
                     ui.label(w::text(&review.message, 13.0, t.text_dim));
@@ -406,6 +405,32 @@ impl Inventory {
             Err(_) => self.unknown_result(),
         }
     }
+}
+
+// One unit per selected asset. Inventory rows may repeat or lack a name.
+fn review_lines(picked: &BTreeSet<u64>, context: u64, items: &[InventoryItem]) -> Vec<String> {
+    if picked.is_empty() { return Vec::new(); }
+    let mut names = std::collections::BTreeMap::new();
+    for i in items.iter().filter(|i| i.context_id == context && i.tradable && i.amount > 0 && picked.contains(&i.asset_id)) {
+        let name = i.name.trim();
+        names.entry(i.asset_id).and_modify(|old| {
+            if *old != name { *old = ""; }
+        }).or_insert(name);
+    }
+    picked.iter().map(|id| match names.get(id) {
+        Some(name) if !name.is_empty() => format!("1 × {name}  #{id}"),
+        _ => format!("1 × #{id}"),
+    }).collect()
+}
+
+#[test]
+fn review_counts_assets_not_inventory_rows() {
+    let item = |asset_id, name: &str| InventoryItem {
+        asset_id, context_id: 2, name: name.into(), amount: 8, tradable: true, ..Default::default()
+    };
+    let picked = BTreeSet::from([7, 9, 11]);
+    let rows = [item(7, "蓝"), item(7, "蓝"), item(9, "甲"), item(9, "乙"), item(11, " ")];
+    assert_eq!(review_lines(&picked, 2, &rows), ["1 × 蓝  #7", "1 × #9", "1 × #11"]);
 }
 
 /// Friends to trade with, or a trade URL for anyone else.

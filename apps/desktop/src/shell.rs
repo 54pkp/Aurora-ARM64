@@ -1290,7 +1290,7 @@ pub(crate) fn friends_drawer(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions
 /// Grouped friend list, shared by the drawer and the Community page.
 /// Returns the friend that was clicked.
 pub fn friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, list: &[Persona], selected: Option<u64>) -> Option<u64> {
-    let filter = app.friend_filter.to_lowercase();
+    let filter = app.friend_filter.trim().to_lowercase();
     let mut favorites = Vec::new();
     let mut in_game = Vec::new();
     let mut online = Vec::new();

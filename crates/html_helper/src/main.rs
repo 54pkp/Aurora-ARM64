@@ -405,7 +405,8 @@ mod linux {
                     let boxed = Box::into_raw(Box::new(cmd)).cast::<c_void>();
                     unsafe { (API.get().unwrap().g_idle_add)(handle_cmd_on_main, boxed) };
                     if is_close {
-                        break;
+                        // CLOSE is already queued. Only EOF or a read error needs the fallback.
+                        return;
                     }
                 }
             }

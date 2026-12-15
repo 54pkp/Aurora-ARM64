@@ -3587,3 +3587,4 @@
 "These older screenshots have no account information. Open the folder to back them up manually." = "В этих старых снимках нет сведений об аккаунте. Откройте папку, чтобы вручную создать резервную копию."
 "Screenshot folder unavailable. Check the account or storage and refresh." = "Папка снимков недоступна. Проверьте аккаунт или накопитель и обновите список."
 "Preview unavailable" = "Предпросмотр недоступен"
+"Cloud timestamps are newer. Review {n} saves before syncing." = "Дата изменения в облаке более поздняя. Проверьте сохранения перед синхронизацией ({n})."

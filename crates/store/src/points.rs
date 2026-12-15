@@ -58,7 +58,7 @@ struct Raw {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawResponse {
-    definitions: Vec<RawDef>,
+    definitions: Option<Vec<RawDef>>,
     total_count: u64,
     next_cursor: Option<String>,
 }
@@ -68,20 +68,22 @@ struct RawResponse {
 struct RawDef {
     appid: AppId,
     defid: u64,
+    name: Option<String>,
+    active: Option<bool>,
     community_item_class: u32,
-    point_cost: String,
-    community_item_data: RawData,
+    point_cost: Option<String>,
+    community_item_data: Option<RawData>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawData {
-    item_title: String,
-    item_name: String,
-    item_description: String,
-    item_image_large: String,
-    item_image_small: String,
-    animated: bool,
+    item_title: Option<String>,
+    item_name: Option<String>,
+    item_description: Option<String>,
+    item_image_large: Option<String>,
+    item_image_small: Option<String>,
+    animated: Option<bool>,
 }
 
 impl StoreClient {
@@ -104,23 +106,32 @@ impl StoreClient {
     }
 }
 
+fn first_non_empty(candidates: &[Option<&str>]) -> String {
+    candidates.iter().copied().flatten().map(str::trim).find(|s| !s.is_empty()).unwrap_or_default().to_owned()
+}
+
 fn page(r: RawResponse) -> RewardPage {
     let items = r
         .definitions
+        .unwrap_or_default()
         .into_iter()
-        .map(|d| {
-            let data = d.community_item_data;
-            let file = if data.item_image_large.is_empty() { data.item_image_small } else { data.item_image_large };
-            RewardItem {
+        .filter_map(|d| {
+            if d.active == Some(false) {
+                return None;
+            }
+            let cost = d.point_cost.as_deref()?.trim().parse::<u64>().ok()?;
+            let data = d.community_item_data.unwrap_or_default();
+            let file = first_non_empty(&[data.item_image_large.as_deref(), data.item_image_small.as_deref()]);
+            Some(RewardItem {
                 defid: d.defid,
                 app_id: d.appid,
                 class: d.community_item_class,
-                name: if data.item_title.is_empty() { data.item_name } else { data.item_title },
-                description: data.item_description,
-                cost: d.point_cost.parse().unwrap_or(0),
-                image: if file.is_empty() { String::new() } else { format!("{IMAGES}/{}/{file}", d.appid) },
-                animated: data.animated,
-            }
+                name: first_non_empty(&[data.item_title.as_deref(), data.item_name.as_deref(), d.name.as_deref()]),
+                description: data.item_description.as_deref().unwrap_or_default().trim().to_owned(),
+                cost,
+                image: if file.is_empty() || d.appid == 0 { String::new() } else { format!("{IMAGES}/{}/{file}", d.appid) },
+                animated: data.animated.unwrap_or(false),
+            })
         })
         .collect();
     RewardPage { items, total: r.total_count, next: r.next_cursor.filter(|c| !c.is_empty()) }
@@ -140,5 +151,23 @@ mod tests {
         let i = &p.items[0];
         assert_eq!((i.app_id, i.class, i.cost, i.name.as_str()), (2986370, class::BACKGROUND, 500, "Golden Hour"));
         assert!(i.image.ends_with("/2986370/62e7.jpg"));
+    }
+
+    #[test]
+    fn reads_localized_incomplete_free_and_unavailable_entries() {
+        assert!(serde_json::from_str::<Raw>("{}").is_err());
+        let json = r#"{"response":{"definitions":[
+            {"appid":440,"defid":1,"community_item_class":14,"point_cost":"0","active":true,"community_item_data":{"item_title":"  ","item_name":"Free Frame","item_description":"  Nice  ","item_image_large":" ","item_image_small":"s.png","animated":null}},
+            {"appid":570,"defid":2,"name":"Bundle Name","community_item_class":8,"point_cost":"2000","community_item_data":null},
+            {"appid":440,"defid":3,"community_item_class":3,"point_cost":"500","active":false,"community_item_data":{"item_title":"Retired"}},
+            {"appid":440,"defid":4,"community_item_class":3,"community_item_data":{"item_title":"Missing Cost"}},
+            {"appid":440,"defid":5,"community_item_class":3,"point_cost":"bad","community_item_data":{"item_title":"Bad Cost"}}
+        ],"total_count":5,"next_cursor":"c2"}}"#;
+        let raw: Raw = serde_json::from_str(json).unwrap();
+        let p = page(raw.response);
+        assert_eq!((p.total, p.next.as_deref(), p.items.len()), (5, Some("c2"), 2));
+        assert_eq!((p.items[0].defid, p.items[0].cost, p.items[0].name.as_str(), p.items[0].description.as_str()), (1, 0, "Free Frame", "Nice"));
+        assert!(p.items[0].image.ends_with("/440/s.png") && !p.items[0].animated);
+        assert_eq!((p.items[1].defid, p.items[1].cost, p.items[1].name.as_str(), p.items[1].image.as_str()), (2, 2000, "Bundle Name", ""));
     }
 }

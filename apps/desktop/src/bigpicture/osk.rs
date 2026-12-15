@@ -674,8 +674,12 @@ pub fn apply_overlay_action(
             out.changed = delete_after_caret(state, text);
         }
         OverlayAction::CaretLeft => {
+            state.caret = if state.selected_all {
+                0
+            } else {
+                state.caret.min(text.chars().count()).saturating_sub(1)
+            };
             state.selected_all = false;
-            state.caret = state.caret.min(text.chars().count()).saturating_sub(1);
         }
         OverlayAction::CaretRight => {
             let len = text.chars().count();
@@ -2595,6 +2599,17 @@ mod tests {
         let cut = apply_overlay_action(&mut state, &mut text, OverlayAction::Char('x'), None, false);
         assert!(cut.copy && cut.cut);
         assert_eq!(text, "z");
+    }
+
+    #[test]
+    fn left_after_select_all_inserts_before_committed_phrase() {
+        let mut state = OskState::default();
+        let mut text = String::from("你好世界");
+        apply_overlay_action(&mut state, &mut text, OverlayAction::SelectAll, None, false);
+        apply_overlay_action(&mut state, &mut text, OverlayAction::CaretLeft, None, false);
+        assert!(insert_text_at_caret(&mut state, &mut text, "早安，", None, false));
+        assert_eq!(text, "早安，你好世界");
+        assert_eq!(state.caret, 3);
     }
 
     #[test]
