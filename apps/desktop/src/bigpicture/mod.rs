@@ -1566,7 +1566,7 @@ impl BigPicture {
         // - Search debounce timer
         if self.page() == Page::Search {
             let q = self.query.trim();
-            if q != self.submitted && (q.chars().count() >= 2 || q.is_empty()) {
+            if q != self.submitted && screens::store_auto_query(q) {
                 let wait = (0.6 - (now - self.query_changed)).max(0.05);
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             }

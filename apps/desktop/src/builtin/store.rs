@@ -112,7 +112,7 @@ pub struct Store {
     demo_ignored: HashMap<AppId, bool>,
     demo_wish_removed: HashSet<AppId>,
     demo_wish_added: Vec<(AppId, u64)>,
-    search: Option<(String, Shared<Arc<[Item]>>)>,
+    search: Option<(View, Shared<Arc<[Item]>>)>,
     view: View,
     hero: usize,
     hero_changed: f64,
@@ -122,6 +122,8 @@ pub struct Store {
     shot_centered: Option<usize>,
     /// Games on your account (library + installed), for "In library" marks.
     owned: HashSet<AppId>,
+    owned_source: Option<(model::SteamId, usize)>,
+    owned_installed: Vec<AppId>,
     /// The trailer playing in the media area: (source URL, player).
     trailer: Option<(String, video::Player)>,
     /// Frame counters for freeing trailer/microtrailer players when leaving Store.
@@ -215,6 +217,8 @@ impl Store {
             shot: 0,
             shot_centered: None,
             owned: Default::default(),
+            owned_source: None,
+            owned_installed: Vec::new(),
             trailer: None,
             frames: 0,
             drawn_frame: 0,
@@ -361,17 +365,42 @@ impl Store {
         if (self.locale.0.as_str(), self.locale.1.as_str()) != (country.as_str(), language) {
             self.api = self.api.with_locale(&country, language);
             self.locale = (country, language.to_string());
-            self.front = None;
-            self.details.clear();
-            self.browse.clear();
-            self.recent.clear();
-            // Browse results carry prices too: load them again in the new currency.
-            self.query = None;
-            self.tv_search = None;
-            self.tags = None;
-            self.ratings.lock().unwrap().clear();
+            self.reset_locale_cache();
         }
         true
+    }
+
+    fn reset_locale_cache(&mut self) {
+        self.front = None;
+        self.details.clear();
+        self.browse.clear();
+        self.recent.clear();
+        self.history.clear();
+        self.wish_items = None;
+        self.cart_names = None;
+        self.recs = None;
+        self.trailer = None;
+        self.micro = Default::default();
+        self.shot = 0;
+        self.shot_centered = None;
+        self.query = None;
+        self.tv_search = None;
+        self.search = None;
+        let open = self.suggest.open;
+        self.suggest = Default::default();
+        self.suggest.open = open;
+        self.tags = None;
+        self.tags_asked = None;
+        // A worker keeps both Arcs. Clearing a map in place would allow its
+        // late completion to write old descriptors or mark a new request idle.
+        self.ratings = Default::default();
+        self.ratings_busy = Default::default();
+        self.ratings_pending.clear();
+    }
+
+    fn take_ratings_batch(&mut self) -> Vec<AppId> {
+        let count = self.ratings_pending.len().min(100);
+        self.ratings_pending.drain(..count).collect()
     }
 
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
@@ -392,7 +421,7 @@ impl Store {
             return;
         }
         *self.ratings_busy.lock().unwrap() = true;
-        let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
+        let ids = self.take_ratings_batch();
         let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
             match api.browse(&ids).await {
@@ -429,10 +458,7 @@ impl Store {
     }
 
     pub(super) fn start_search(&mut self, q: String) {
-        let api = self.api.clone();
-        let qq = q.clone();
-        let slot = self.fetch(async move { api.search(&qq).await.map(Arc::from) });
-        self.search = Some((q.clone(), slot));
+        self.search = None;
         self.open(View::Search(q));
     }
 
@@ -498,9 +524,7 @@ impl Store {
 
     /// A developer's or publisher's games, like their store page.
     fn open_creator(&mut self, kind: &str, name: &str) {
-        let (api, k, n) = (self.api.clone(), kind.to_string(), name.to_string());
-        let slot = self.fetch(async move { api.creator(&k, &n).await.map(Arc::from) });
-        self.search = Some((format!("{kind}:{name}"), slot));
+        self.search = None;
         self.open(View::Creator(kind.to_string(), name.to_string()));
     }
 
@@ -613,7 +637,28 @@ impl Extension for Store {
             self.discovery_asked = None;
             self.discovery = Some(r.clone());
         }
-        if let client::Event::LoggedIn { .. } = event {
+        if matches!(event, client::Event::Apps(_)) {
+            // Equal-size catalog refreshes can still change the app IDs.
+            self.owned_source = None;
+        }
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }) {
+            self.owned_source = None;
+            self.owned.clear();
+            self.allowed.clear();
+            self.lists_requested = false;
+            self.wish = Default::default();
+            self.cart_popup = None;
+            self.gift = None;
+            self.free_pending = None;
+            self.reviews = None;
+            self.points = Default::default();
+            self.bar_query.clear();
+            if matches!(self.view, View::Search(_) | View::Creator(_, _) | View::Discovery(_)) {
+                self.view = View::Home;
+                self.nav_out = None;
+            }
+            self.suggest = Default::default();
+            self.reset_locale_cache();
             // A new account: its own picks and discovery queue.
             self.recs_asked = false;
             self.recs = None;
@@ -692,12 +737,13 @@ impl Extension for Store {
             ctx.navigate("store", arg);
         }
         let t = ctx.theme.clone();
-        self.personal(ctx);
-        // Refresh the owned set only when the library changes size.
-        let count = ctx.state.apps.as_ref().map(|a| a.len()).unwrap_or(0) + ctx.local.games.len();
-        if count != self.owned.len() {
+        let source = (ctx.state.steam_id, ctx.state.apps.as_ref().map_or(0, |a| a.len()));
+        let installed = ctx.local.games.iter().map(|g| g.app_id);
+        if self.owned_source != Some(source) || !self.owned_installed.iter().copied().eq(installed.clone()) {
+            self.owned_source = Some(source);
+            self.owned_installed = installed.collect();
             self.owned = ctx.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default();
-            self.owned.extend(ctx.local.games.iter().map(|g| g.app_id));
+            self.owned.extend(self.owned_installed.iter().copied());
         }
         if !self.sync_locale(ctx) {
             // Don't load prices in the wrong currency while sign-in finishes.
@@ -705,6 +751,7 @@ impl Extension for Store {
             w::skeleton(ui, &t, r.shrink(28.0), t.corner());
             return;
         }
+        self.personal(ctx);
         if !self.lists_requested && ctx.state.steam_id != 0 {
             self.lists_requested = true;
             ctx.send(client::Command::LoadWishlist);
@@ -901,14 +948,14 @@ impl Store {
         if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
             self.open(View::Points);
         }
-        if let Some((q, _)) = &self.search {
-            let q = q.clone();
-            let (label, view) = match q.split_once(':') {
-                Some((kind, name)) if kind == "developer" || kind == "publisher" => (name.to_string(), View::Creator(kind.to_string(), name.to_string())),
-                _ => (format!("“{q}”"), View::Search(q.clone())),
+        if let Some((view, _)) = &self.search {
+            let label = match view {
+                View::Creator(_, name) => name.clone(),
+                View::Search(q) => format!("“{q}”"),
+                _ => unreachable!("only search views own a search slot"),
             };
-            if ui.available_width() > 540.0 && w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, self.view == view, 34.0).clicked() {
-                self.open(view);
+            if ui.available_width() > 540.0 && w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, &self.view == view, 34.0).clicked() {
+                self.open(view.clone());
             }
         }
 
@@ -1249,8 +1296,26 @@ impl Store {
         }
     }
 
+    // Only fetch after page() has resolved the wallet country and UI language.
+    // A locale change also invalidates results while the same view stays open.
+    fn ensure_search(&mut self) {
+        if self.search.as_ref().is_some_and(|(key, _)| key == &self.view) {
+            return;
+        }
+        let api = self.api.clone();
+        let slot = match self.view.clone() {
+            View::Search(q) => self.fetch(async move { api.search(&q).await.map(Arc::from) }),
+            View::Creator(kind, name) => {
+                self.fetch(async move { api.creator(&kind, &name).await.map(Arc::from) })
+            }
+            _ => return,
+        };
+        self.search = Some((self.view.clone(), slot));
+    }
+
     fn search_results(&mut self, ui: &mut Ui, t: &Theme, title: &str) {
         w::page_title(ui, t, title, None);
+        self.ensure_search();
         let Some((_, slot)) = &self.search else { return };
         let items = match &*slot.lock().unwrap() {
             Load::Loading => None,
@@ -2047,6 +2112,66 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
 mod tests {
     use super::{View, view_arg};
 
+    fn offline_store() -> (tokio::runtime::Runtime, super::Store) {
+        // The current-thread runtime is never driven. Requests must remain
+        // pending for the duration of these deterministic interleavings.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        (rt, store)
+    }
+
+    #[test]
+    fn stale_locale_workers_cannot_replace_new_ratings_or_clear_new_busy_flag() {
+        let (_rt, mut store) = offline_store();
+        let old = store.ratings.clone();
+        let busy = store.ratings_busy.clone();
+        *busy.lock().unwrap() = true;
+        store.ratings_pending.push(5);
+        store.suggest.open = true;
+        store.suggest.sel = Some(4);
+        store.sync_locale_to("jp".into());
+        assert!(!*store.ratings_busy.lock().unwrap());
+        assert!(store.ratings_pending.is_empty() && store.suggest.open && store.suggest.sel.is_none());
+        *store.ratings_busy.lock().unwrap() = true;
+        old.lock().unwrap().insert(5, vec![3]);
+        *busy.lock().unwrap() = false;
+        assert_eq!(store.safe(5), None);
+        assert!(*store.ratings_busy.lock().unwrap());
+        assert!(store.ratings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn locale_change_invalidates_results_and_keeps_creator_search_distinct() {
+        let (_rt, mut store) = offline_store();
+        store.start_search("developer:雪".into());
+        assert!(store.search.is_none());
+        store.sync_locale_to("jp".into());
+        store.ensure_search();
+        let (view, pending) = store.search.as_ref().unwrap().clone();
+        assert!(view == View::Search("developer:雪".into()));
+        store.ensure_search();
+        assert!(std::sync::Arc::ptr_eq(&store.search.as_ref().unwrap().1, &pending));
+        store.sync_locale_to("cn".into());
+        assert!(store.search.is_none());
+        store.ensure_search();
+        assert!(!std::sync::Arc::ptr_eq(&store.search.as_ref().unwrap().1, &pending));
+        store.open_creator("developer", "雪");
+        assert!(store.search.is_none());
+        store.ensure_search();
+        assert!(store.search.unwrap().0 == View::Creator("developer".into(), "雪".into()));
+    }
+
+    #[test]
+    fn ratings_batch_keeps_the_tail_without_reordering() {
+        let (_rt, mut store) = offline_store();
+        store.ratings_pending = (1..=211).collect();
+        for n in [0, 100] {
+            assert_eq!(store.take_ratings_batch(), (n + 1..=n + 100).collect::<Vec<_>>());
+        }
+        assert_eq!(store.take_ratings_batch(), (201..=211).collect::<Vec<_>>());
+        assert!(store.take_ratings_batch().is_empty());
+    }
+
     #[test]
     fn encodes_discovery_routes() {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
@@ -2067,9 +2192,17 @@ impl Store {
 
     /// Play trailer `i` of a game in `rect` (started if it isn't the one
     /// playing). True when it ended.
-    pub(crate) fn play_trailer(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, id: AppId, i: usize) -> bool {
+    pub(crate) fn play_trailer(&mut self, ctx: &Ctx, ui: &mut Ui, t: &Theme, rect: Rect, id: AppId, i: usize) -> bool {
+        // Indices only belong to the browse response used on the details page.
+        if !self.sync_locale(ctx) || !self.browse.contains_key(&id) {
+            self.stop_trailer();
+            return true;
+        }
         let trailers = self.trailers_for(id);
-        let Some(tr) = trailers.get(i) else { return false };
+        let Some(tr) = trailers.get(i) else {
+            self.stop_trailer();
+            return true;
+        };
         let Some(src) = tr.hls.clone().map(video::Source::Hls).or_else(|| tr.micro_mp4.clone().map(video::Source::Mp4)) else {
             w::image_or_skeleton(ui, t, rect, &tr.thumbnail, t.corner());
             return false;

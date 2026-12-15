@@ -2254,7 +2254,7 @@ fn video_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usi
     let w_ = area.width().min(area.height() * 16.0 / 9.0);
     let rect = Rect::from_center_size(area.center(), vec2(w_, w_ * 9.0 / 16.0));
     let t = f.t.clone();
-    let ended = with_store(f.app, f.actions, |st, _| st.play_trailer(ui, &t, rect, id, i)).unwrap_or(false);
+    let ended = with_store(f.app, f.actions, |st, cx| st.play_trailer(cx, ui, &t, rect, id, i)).unwrap_or(true);
     if ended {
         bp.back(f.now);
     }
@@ -2537,6 +2537,52 @@ fn shots(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usize) -
 
 // ---------- Search with the shared on-screen keyboard ----------
 
+/// Keep the debounce timer and the visible results on the same rule.
+/// A single ideograph can be a complete title. Explicit submission still
+/// allows any short query, including a one-letter Latin title.
+pub(super) fn store_auto_query(q: &str) -> bool {
+    let mut chars = q.chars();
+    let Some(first) = chars.next() else { return false };
+    chars.next().is_some() || matches!(first as u32,
+        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f | 0x30000..=0x323af)
+}
+
+fn debounce_store_query(submitted: &mut String, query: &str, elapsed: f64) {
+    if submitted.as_str() == query {
+        return;
+    }
+    // Never present the old title's tiles as choices for different text.
+    submitted.clear();
+    if elapsed >= 0.6 && store_auto_query(query) {
+        submitted.push_str(query);
+    }
+}
+
+#[cfg(test)]
+mod store_search_tests {
+    use super::debounce_store_query;
+
+    #[test]
+    fn editing_hides_the_previous_title_until_the_new_query_is_ready() {
+        let mut last = "英雄".to_owned();
+        debounce_store_query(&mut last, "英", 0.1);
+        assert!(last.is_empty());
+        debounce_store_query(&mut last, "英", 0.6);
+        assert_eq!(last, "英");
+        debounce_store_query(&mut last, "𠮷", 0.7);
+        assert_eq!(last, "𠮷");
+        debounce_store_query(&mut last, "v", 2.0);
+        assert!(last.is_empty());
+        last.push('v');
+        debounce_store_query(&mut last, "v", 2.5);
+        assert_eq!(last, "v");
+        debounce_store_query(&mut last, "", 0.0);
+        assert!(last.is_empty());
+        debounce_store_query(&mut last, "vv", 0.9);
+        assert_eq!(last, "vv");
+    }
+}
+
 pub(super) fn search_input_id() -> Id {
     Id::unique("bp-search-box")
 }
@@ -2547,10 +2593,7 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     // Search a moment after typing stops.
-    let q = bp.query.trim().to_string();
-    if q != bp.submitted && f.now - bp.query_changed > 0.6 && (q.chars().count() >= 2 || q.is_empty()) {
-        bp.submitted = q;
-    }
+    debounce_store_query(&mut bp.submitted, bp.query.trim(), f.now - bp.query_changed);
 
     // The search box: focusable & clickable to reopen the overlay OSK after browsing results.
     let box_id = search_input_id();
