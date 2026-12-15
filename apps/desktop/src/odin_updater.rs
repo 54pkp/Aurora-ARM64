@@ -20,8 +20,32 @@ fn identity(workflow: Option<&str>, sha: Option<&'static str>) -> (&'static str,
     }
 }
 
+// Workflow counters distinguish builds that share the same package version.
+// They are labels, never a version ordering or proof of an available update.
+fn run_label(number: Option<&str>, attempt: Option<&str>) -> Option<String> {
+    fn counter(value: &str) -> Option<u64> {
+        let n = value.parse::<u64>().ok()?;
+        (n > 0 && value == n.to_string()).then_some(n)
+    }
+    let run = counter(number?)?;
+    let attempt = counter(attempt?)?;
+    Some(t!("Run #{run} (attempt {attempt})", run = run, attempt = attempt))
+}
+
+pub fn manual_check() -> [(&'static str, &'static str); 3] {
+    [
+        ("GitHub Actions", REPOSITORY),
+        ("Linux ARM64", "codex/linux-arm64"),
+        (t!("Base client archive"), "Aurora-Linux-aarch64.tar.gz"),
+    ]
+}
+
 pub fn details() -> [(String, String); 3] {
     let (source, revision) = identity(option_env!("GITHUB_WORKFLOW_REF"), option_env!("GITHUB_SHA"));
+    let source = match revision.and_then(|_| run_label(option_env!("GITHUB_RUN_NUMBER"), option_env!("GITHUB_RUN_ATTEMPT"))) {
+        Some(label) => format!("{source} · {label}"),
+        None => source.to_owned(),
+    };
     let version = env!("CARGO_PKG_VERSION");
     let build = match revision {
         Some(short) => format!("{version} · {short}"),
@@ -29,7 +53,7 @@ pub fn details() -> [(String, String); 3] {
     };
     [
         (format!("{} · Linux ARM64", t!("Aurora version")), build),
-        (t!("Build source").into(), source.into()),
+        (t!("Build source").into(), source),
         (t!("Updates").into(), t!("Manual updates only").into()),
     ]
 }
@@ -55,6 +79,15 @@ pub fn settings_ui(ui: &mut Ui, t: &Theme) {
             ui.label(w::text(format!("{label} · {value}"), 13.0, t.text));
         }
         ui.add_space(6.0);
+        for (label, value) in manual_check() {
+            ui.label(w::text(format!("{label} · {value}"), 13.0, t.text));
+        }
+        ui.add(egui::Label::new("github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml").wrap().selectable(true));
+        ui.label(w::text(
+            t!("Check successful runs manually. Compare the commit and confirm the archive is still available. Aurora does not check online or install updates."),
+            12.5,
+            t.text_dim,
+        ));
         ui.label(w::text(
             t!("The Linux ARM64 workflow in 54pkp/Aurora-ARM64 publishes the base client. Verify the build and SHA-256. Keep your current bundle for rollback."),
             12.5,
@@ -87,6 +120,19 @@ mod tests {
             assert!(identity(invalid.0, invalid.1).1.is_none());
         }
         assert_ne!(identity(None, None).0, REPOSITORY);
+    }
+
+    #[test]
+    fn run_and_attempt_are_canonical_positive_counters() {
+        let first = run_label(Some("42"), Some("1")).unwrap();
+        assert!(first.contains("42"));
+        assert_ne!(Some(first), run_label(Some("42"), Some("2")));
+        for bad in [None, Some(""), Some("0"), Some("-1"), Some("+4"), Some("04"),
+            Some("1 "), Some("1\n"), Some("18446744073709551616")] {
+            assert!(run_label(bad, Some("1")).is_none());
+            assert!(run_label(Some("42"), bad).is_none());
+        }
+        assert_eq!(manual_check()[2].1, "Aurora-Linux-aarch64.tar.gz");
     }
 
     #[test]

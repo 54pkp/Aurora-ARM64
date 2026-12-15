@@ -3280,3 +3280,8 @@
 "Upload local saves" = "上传本地存档"
 "Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud." = "请确认这些存档属于当前账号。上传本地存档可能覆盖 Steam 云端的文件。"
 "No cloud copy" = "无云端副本"
+"Waiting for your store region. Prices will appear when Steam provides it." = "正在等待 Steam 提供商店地区信息，收到后将显示价格。"
+"Steam didn't confirm this queue step. Try again." = "Steam 未确认本次队列操作，请重试。"
+"Run #{run} (attempt {attempt})" = "第 {run} 次运行（第 {attempt} 次尝试）"
+"Base client archive" = "基础客户端压缩包"
+"Check successful runs manually. Compare the commit and confirm the archive is still available. Aurora does not check online or install updates." = "请手动查看成功的构建，核对提交并确认压缩包仍可下载。Aurora 不会联网检查或安装更新。"

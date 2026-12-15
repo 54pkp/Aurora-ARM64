@@ -314,7 +314,7 @@ pub enum Command {
     /// Load your Steam Points Shop balance.
     LoadPointsBalance,
     /// Mark a game in your discovery queue as seen ("Next in queue").
-    SkipDiscoveryQueueItem { app_id: AppId },
+    SkipDiscoveryQueueItem { app_id: AppId, owner: SteamId, request: std::sync::Weak<()> },
     /// "Not interested" (or undo it) on a store game.
     IgnoreApp { app_id: AppId, ignore: bool },
     /// Follow or unfollow a game's store hub.
@@ -551,7 +551,7 @@ impl std::fmt::Debug for Command {
             }
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadPointsBalance => write!(f, "LoadPointsBalance"),
-            Command::SkipDiscoveryQueueItem { app_id } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
+            Command::SkipDiscoveryQueueItem { app_id, .. } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
             Command::IgnoreApp { app_id, ignore } => f.debug_struct("IgnoreApp").field("app_id", app_id).field("ignore", ignore).finish(),
             Command::FollowApp { app_id, follow } => f.debug_struct("FollowApp").field("app_id", app_id).field("follow", follow).finish(),
             Command::LoadMyReview { app_id } => f.debug_struct("LoadMyReview").field("app_id", app_id).finish(),
@@ -778,6 +778,7 @@ pub enum Event {
     AppReviews { app_id: AppId, filter: model::ReviewFilter, more: bool, result: Result<model::AppReviews, String> },
     /// Your store discovery queue (app ids, next to see first).
     DiscoveryQueue(Result<Vec<AppId>, String>),
+    DiscoverySkipped { request: Arc<()>, confirmed: bool },
     /// Your Steam Points Shop balance.
     PointsBalance(Result<u64, String>),
     /// "Not interested" was saved (or reverted if `result.is_err()`).

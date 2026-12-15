@@ -1406,12 +1406,13 @@ impl SteamApp {
                 && (self.overlay.is_visible() || self.overlay.game_has_focus(&self.local));
             if in_game {
                 self.overlay.open_for_game_request(ctx);
-                self.pending_links.push(request.arg);
             } else {
                 self.show_window(ctx, frame, request.activation_token);
-                if request.arg != "show" {
-                    self.pending_links.push(request.arg);
-                }
+            }
+            // A startup link can also arrive via forwarding before login.
+            // Keep activation independent and allow the same link again after dispatch.
+            if request.arg != "show" && self.pending_links.last() != Some(&request.arg) {
+                self.pending_links.push(request.arg);
             }
         }
         // Allow Big Picture / Steam Deck launch requests even while on the login screen.
@@ -1711,7 +1712,14 @@ impl eframe::App for SteamApp {
             && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
             self.show_window(ctx, frame, None);
         }
-        if frame.is_window_attached() || self.tray.available() {
+        if frame.is_window_attached() {
+            self.tray_restore_retry_at = None;
+            // X11 hides the native window without detaching it. If the tray
+            // host goes away, the hidden window has no remaining restore menu.
+            if self.hidden && !self.tray.available() {
+                self.show_window(ctx, frame, None);
+            }
+        } else if self.tray.available() {
             self.tray_restore_retry_at = None;
         } else {
             let now = std::time::Instant::now();

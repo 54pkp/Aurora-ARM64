@@ -360,7 +360,7 @@ impl State {
                 self.app_reviews.retain(|(id, _), _| id != app_id);
             }
             Event::ReviewSaved { .. } => {}
-            Event::DiscoveryQueue(_) => {}
+            Event::DiscoveryQueue(_) | Event::DiscoverySkipped { .. } => {}
             Event::PointsBalance(Ok(pts)) => {
                 self.points_balance = Some(*pts);
             }

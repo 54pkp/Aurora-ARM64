@@ -86,17 +86,25 @@ impl Plugins {
 
     fn start(&mut self, id: &str) {
         let Some(approved) = self.enabled.get(id).cloned() else { return };
-        let storage = self.storage(id);
-        if let Some(p) = self.list.iter_mut().find(|p| p.manifest.id == id) {
-            if permissions_approved(&p.manifest.permissions, &approved) {
-                p.start(&approved, storage);
-            } else {
-                p.stop();
-                self.enabled.remove(id);
-                if self.consent.is_none() {
-                    self.consent = Some(id.to_string());
-                }
+        let Some(index) = self.list.iter().position(|p| p.manifest.id == id) else { return };
+        let declared = &self.list[index].manifest.permissions;
+        if !permissions_approved(declared, &approved) {
+            self.list[index].stop();
+            self.enabled.remove(id);
+            if self.consent.is_none() {
+                self.consent = Some(id.to_string());
             }
+            return;
+        }
+        let storage = if declared.contains(&Permission::Storage) { self.storage(id) } else { BTreeMap::new() };
+        let p = &mut self.list[index];
+        p.start(&approved, storage);
+        if !p.is_running() {
+            // Keep the diagnostic visible, but don't retry a broken startup on every login.
+            self.enabled.remove(id);
+        } else if let Some(saved) = self.enabled.get_mut(id) {
+            // A removed permission must require fresh consent if added back later.
+            saved.retain(|permission| p.manifest.permissions.contains(permission));
         }
     }
 
@@ -492,6 +500,35 @@ mod tests {
         assert!(!priv_p.is_running(), "privileged plugin must not start from legacy BTreeSet JSON");
         assert!(!host.enabled.contains_key("priv"));
         assert_eq!(host.consent.as_deref(), Some("priv"));
+    }
+
+    #[test]
+    fn failed_start_and_retired_permissions_do_not_survive_save() {
+        let mut host = temp_host();
+        let dir = host.dir.join("probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = "id = \"probe\"\nname = \"Probe\"\n";
+        std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(dir.join("main.rhai"), "fn on_load() {}").unwrap();
+        host.load(r#"{"probe":["storage"]}"#);
+        host.ensure_loaded();
+        let saved = host.save().unwrap();
+        assert!(parse_enabled(&saved)["probe"].is_empty());
+
+        let mut restored = temp_host();
+        restored.dir = host.dir.clone();
+        std::fs::write(dir.join("plugin.toml"), format!("{manifest}permissions = [\"storage\"]\n")).unwrap();
+        restored.load(&saved);
+        restored.ensure_loaded();
+        assert_eq!(restored.consent.as_deref(), Some("probe"));
+        assert!(!restored.enabled.contains_key("probe"));
+
+        std::fs::write(dir.join("main.rhai"), r#"fn on_load() { throw "failed"; }"#).unwrap();
+        restored.enabled.insert("probe".into(), BTreeSet::from([Permission::Storage]));
+        restored.start("probe");
+        let p = restored.list.iter().find(|p| p.manifest.id == "probe").unwrap();
+        assert!(!p.is_running() && p.error.is_some());
+        assert!(!parse_enabled(&restored.save().unwrap()).contains_key("probe"));
     }
 
     #[test]

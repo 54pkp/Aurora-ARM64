@@ -104,6 +104,7 @@ pub struct Store {
     points: points::Points,
     /// Discovery Queue walkthrough state.
     discovery: Option<Result<Vec<AppId>, String>>,
+    discovery_skip: Option<(Arc<()>, std::time::Instant)>,
     discovery_wait: bool,
     discovery_late: bool,
     discovery_asked: Option<std::time::Instant>,
@@ -184,6 +185,7 @@ impl Store {
             micro: Default::default(),
             points: Default::default(),
             discovery: None,
+            discovery_skip: None,
             discovery_wait: false,
             discovery_late: false,
             discovery_asked: None,
@@ -444,6 +446,7 @@ impl Store {
     }
 
     fn open(&mut self, view: View) {
+        self.discovery_skip = None;
         self.cart_browser = None;
         self.gift = None;
         self.cart_popup = None;
@@ -671,6 +674,13 @@ impl Extension for Store {
                 self.cart_names = None;
             }
         }
+        if matches!(event, client::Event::Link(_) | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) | client::Event::DiscoveryQueue(_)) {
+            self.discovery_skip = None;
+        }
+        if let client::Event::DiscoverySkipped { request, confirmed } = event {
+            self.finish_skip(ctx, request, *confirmed);
+        }
         if let client::Event::DiscoveryQueue(r) = event {
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -813,8 +823,10 @@ impl Extension for Store {
         }
         if !self.sync_locale(ctx) {
             // Don't load prices in the wrong currency while sign-in finishes.
-            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-            w::skeleton(ui, &t, r.shrink(28.0), t.corner());
+            ui.label(w::text(t!("Waiting for your store region. Prices will appear when Steam provides it."), 15.0, t.text));
+            if w::button(ui, &t, Some(icons::BACK), t!("Back to Library"), w::Kind::Secondary, w::Size::Md).clicked() {
+                ctx.navigate("library", None);
+            }
             return;
         }
         self.personal(ctx);
@@ -1455,6 +1467,9 @@ impl Store {
                         self.open(View::Home);
                     }
                     w::empty(ui, t, icons::WARNING, t!("This game isn't available"), &e);
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                        self.retry_details(id);
+                    }
                 });
                 return;
             }

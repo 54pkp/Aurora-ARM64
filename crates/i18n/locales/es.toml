@@ -3310,3 +3310,8 @@
 "Upload local saves" = "Subir partidas locales"
 "Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud." = "Comprueba que estas partidas pertenecen a esta cuenta. Subirlas puede reemplazar los archivos de Steam Cloud."
 "No cloud copy" = "Sin copia en la nube"
+"Waiting for your store region. Prices will appear when Steam provides it." = "Esperando la región de la tienda. Los precios aparecerán cuando Steam indique la región."
+"Steam didn't confirm this queue step. Try again." = "Steam no confirmó este paso de la lista. Inténtalo de nuevo."
+"Run #{run} (attempt {attempt})" = "Ejecución #{run} (intento {attempt})"
+"Base client archive" = "Archivo del cliente base"
+"Check successful runs manually. Compare the commit and confirm the archive is still available. Aurora does not check online or install updates." = "Consulta manualmente las ejecuciones correctas. Compara el commit y comprueba que el archivo siga disponible. Aurora no busca actualizaciones en línea ni las instala."

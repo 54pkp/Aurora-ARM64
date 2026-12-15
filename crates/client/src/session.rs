@@ -2424,12 +2424,13 @@ async fn online(
                         sink(Event::PointsBalance(res));
                     });
                 }
-                Some(Command::SkipDiscoveryQueueItem { app_id }) => {
-                    let conn = conn.clone();
+                Some(Command::SkipDiscoveryQueueItem { app_id, owner, request }) => {
+                    let (conn, sink) = (conn.clone(), sink.clone());
+                    let live = owner != 0 && owner == st.me && st.link == Link::Online;
                     tokio::spawn(async move {
-                        if let Err(e) = crate::discovery::skip(&conn, app_id).await {
-                            tracing::warn!("discovery skip {app_id}: {e}");
-                        }
+                        let Some(request) = request.upgrade() else { return };
+                        let confirmed = live && crate::discovery::skip(&conn, app_id).await.is_ok();
+                        sink(Event::DiscoverySkipped { request, confirmed });
                     });
                 }
                 Some(Command::IgnoreApp { app_id, ignore }) => st.with_web(sink, move |web, sink| async move {

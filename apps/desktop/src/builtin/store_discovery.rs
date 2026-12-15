@@ -62,6 +62,37 @@ impl Store {
         self.discovery.clone()
     }
 
+    fn next_in_queue(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) {
+        if ctx.state.account == "demo" {
+            self.open(View::Discovery(pos + 1));
+        } else if !ctx.state.online() || ctx.state.steam_id == 0 {
+            ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
+        } else if self.discovery_skip.is_none() {
+            let request = std::sync::Arc::new(());
+            self.discovery_skip = Some((request.clone(), std::time::Instant::now()));
+            ctx.send(Command::SkipDiscoveryQueueItem {
+                app_id: id, owner: ctx.state.steam_id, request: std::sync::Arc::downgrade(&request),
+            });
+            self.egui.request_repaint_after(QUEUE_WAIT);
+        }
+    }
+
+    pub(super) fn finish_skip(&mut self, ctx: &mut Ctx, request: &std::sync::Arc<()>, confirmed: bool) {
+        let Some((current, started)) = &self.discovery_skip else { return };
+        if !std::sync::Arc::ptr_eq(current, request) {
+            return;
+        }
+        let success = confirmed && ctx.state.online() && started.elapsed() < QUEUE_WAIT;
+        self.discovery_skip = None;
+        if let View::Discovery(pos) = self.view {
+            if success {
+                self.open(View::Discovery(pos + 1));
+            } else {
+                ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
+            }
+        }
+    }
+
     fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
         if ctx.state.account == "demo" {
             if let Some(&v) = self.demo_followed.get(&id) {
@@ -107,6 +138,10 @@ impl Store {
             return;
         };
 
+        if let Some((request, started)) = &self.discovery_skip
+            && started.elapsed() >= QUEUE_WAIT {
+            self.finish_skip(ctx, &request.clone(), false);
+        }
         let demo = ctx.state.account == "demo";
         w::centered(ui, 1200.0, 28.0, |ui| {
             egui::Frame::new()
@@ -127,11 +162,13 @@ impl Store {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                             let last = pos + 1 == queue.len();
                             let label = if last { t!("Finish queue") } else { t!("Next in queue") };
+                            if self.discovery_skip.is_some() {
+                                ui.label(w::text(t!("Saving…"), 14.0, t.text_dim));
+                                return;
+                            }
                             if w::button(ui, t, Some(icons::ARROW_RIGHT), label, w::Kind::Primary, w::Size::Md).clicked() {
-                                if !demo {
-                                    ctx.send(Command::SkipDiscoveryQueueItem { app_id: id });
-                                }
-                                self.open(View::Discovery(pos + 1));
+                                self.next_in_queue(ctx, pos, id);
+                                return;
                             }
                             let wished = self.is_wishlisted(ctx, id);
                             let owned = self.owned.contains(&id);
@@ -157,12 +194,9 @@ impl Store {
                                     self.demo_ignored.insert(id, !ignored);
                                 } else {
                                     ctx.send(Command::IgnoreApp { app_id: id, ignore: !ignored });
-                                    if !ignored {
-                                        ctx.send(Command::SkipDiscoveryQueueItem { app_id: id });
-                                    }
                                 }
                                 if !ignored {
-                                    self.open(View::Discovery(pos + 1));
+                                    self.next_in_queue(ctx, pos, id);
                                 }
                             }
                             if pos > 0 && w::button(ui, t, Some(icons::ARROW_LEFT), t!("Previous"), w::Kind::Ghost, w::Size::Md).clicked() {

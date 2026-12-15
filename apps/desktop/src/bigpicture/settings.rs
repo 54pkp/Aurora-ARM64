@@ -1277,6 +1277,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             ];
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
+                out.extend(crate::updater::manual_check().map(|(label, value)| Row::Info {
+                    label: label.into(), value: value.into(),
+                }));
                 out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
                 out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
             }

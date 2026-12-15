@@ -3419,3 +3419,8 @@
 "Upload local saves" = "Загрузить локальные сохранения"
 "Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud." = "Убедитесь, что сохранения принадлежат этому аккаунту. Загрузка с устройства может заменить файлы в Steam Cloud."
 "No cloud copy" = "Нет облачной копии"
+"Waiting for your store region. Prices will appear when Steam provides it." = "Ожидание данных о регионе магазина. Цены появятся, когда Steam сообщит регион."
+"Steam didn't confirm this queue step. Try again." = "Steam не подтвердил этот шаг в очереди. Повторите попытку."
+"Run #{run} (attempt {attempt})" = "Запуск №{run} (попытка {attempt})"
+"Base client archive" = "Архив базового клиента"
+"Check successful runs manually. Compare the commit and confirm the archive is still available. Aurora does not check online or install updates." = "Вручную проверьте успешные сборки. Сравните коммит и убедитесь, что архив ещё доступен. Aurora не проверяет обновления в сети и не устанавливает их."

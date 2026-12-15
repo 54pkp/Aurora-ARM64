@@ -375,19 +375,21 @@ impl Plugin {
         }
         match self.engine.compile(&src) {
             Ok(ast) => {
-                self.scope = Scope::new();
                 if let Err(e) = self.engine.run_ast_with_scope(&mut self.scope, &ast) {
                     self.error = Some(e.to_string());
-                    self.host.lock().unwrap().granted.clear();
+                    self.stop();
                     return;
                 }
                 self.ast = Some(ast);
                 self.running = true;
                 self.error = None;
                 self.call("on_load", ());
+                if self.error.is_some() {
+                    self.stop();
+                }
             }
             Err(e) => {
-                self.host.lock().unwrap().granted.clear();
+                self.stop();
                 self.error = Some(format!("{e}"));
             }
         }
@@ -396,8 +398,13 @@ impl Plugin {
     pub fn stop(&mut self) {
         self.running = false;
         self.ast = None;
+        self.scope = Scope::new();
         let mut h = self.host.lock().unwrap();
+        // No partial initialization may reach a later event or storage flush.
         h.granted.clear();
+        h.snapshot = Snapshot::default();
+        h.storage.clear();
+        h.storage_dirty = false;
         h.outbox.clear();
         h.hook_outbox = 0;
     }
@@ -763,6 +770,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_initialization_discards_uncommitted_work() {
+        let manifest = "id = \"init\"\nname = \"Init\"\npermissions = [\"storage\", \"notifications\"]\n";
+        let grants = BTreeSet::from([Permission::Storage, Permission::Notifications]);
+        for source in [
+            r#"storage_set("key", "partial"); notify("pending"); throw "failed";"#,
+            r#"fn on_load() { storage_set("key", "partial"); notify("pending"); throw "failed"; }"#,
+        ] {
+            let mut p = plugin(manifest, source);
+            p.start(&grants, Default::default());
+            assert!(!p.is_running());
+            assert!(p.error.as_deref().is_some_and(|s| s.contains("failed")));
+            assert!(p.drain().is_empty());
+            assert!(p.take_storage().is_none());
+            assert!(p.host.lock().unwrap().granted.is_empty());
+            std::fs::write(p.dir.join("main.rhai"), r#"fn on_load() { storage_set("key", "ready"); }"#).unwrap();
+            p.start(&grants, Default::default());
+            assert!(p.is_running() && p.error.is_none());
+            assert_eq!(p.take_storage().unwrap()["key"], "ready");
+            assert!(p.drain().is_empty());
+        }
+    }
+
+    #[test]
     fn runaway_script_is_stopped() {
         let mut p = plugin("id = \"t3\"\nname = \"T\"\n", "fn on_load() { loop { } }");
         p.start(&BTreeSet::new(), Default::default());
@@ -906,9 +936,10 @@ mod tests {
     fn outbox_is_capped_at_32_per_hook() {
         let mut p = plugin(
             "id = \"spam\"\nname = \"S\"\npermissions = [\"notifications\"]\n",
-            "fn on_load() { for i in 0..100 { notify(\"x\"); } }",
+            "fn on_click(id) { for i in 0..100 { notify(\"x\"); } }",
         );
         p.start(&BTreeSet::from([Permission::Notifications]), Default::default());
+        p.click("test");
         assert_eq!(p.drain().len(), 32, "outbox must cap at 32 items");
     }
 }

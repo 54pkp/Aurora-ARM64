@@ -89,6 +89,7 @@ fn account_event(event: &Event) -> bool {
             | ControllerLayouts { .. }
             | ControllerLayoutDownloaded { .. }
             | DiscoveryQueue(_)
+            | DiscoverySkipped { .. }
             | FollowedApps(_)
             | AppFollowed { .. }
             | AppIgnored { .. }
@@ -208,6 +209,7 @@ mod tests {
             Event::WishlistStatus(crate::WishlistStatus::Unconfirmed(Arc::new(()))),
             Event::WishlistChanging { app_id: 17, add: true },
             Event::DiscoveryQueue(Ok(vec![17])),
+            Event::DiscoverySkipped { request: Arc::new(()), confirmed: true },
             Event::StoreError("old".into()),
             Event::Cart(vec![]),
             Event::CartStatus(crate::CartStatus::Ready(Arc::new(()))),

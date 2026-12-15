@@ -11,8 +11,8 @@ pub async fn queue(conn: &Connection, country: &str, rebuild: bool) -> Result<Ve
     if rebuild {
         // Like going through the queue on Steam: the games in it count as
         // seen, so the new set doesn't hand the same ones back.
-        for app_id in fetch(conn, country, false).await.unwrap_or_default() {
-            let _ = skip(conn, app_id).await;
+        for app_id in fetch(conn, country, false).await? {
+            skip(conn, app_id).await?;
         }
     }
     fetch(conn, country, rebuild).await
@@ -40,7 +40,7 @@ pub async fn skip(conn: &Connection, app_id: AppId) -> Result<(), String> {
     match conn.call::<_, proto::CStoreSkipDiscoveryQueueItemResponse>("Store.SkipDiscoveryQueueItem#1", &req).await {
         Ok(_) => Ok(()),
         // EResult::DuplicateRequest (29) means this queue item was already marked skipped (e.g. Previous -> Next).
-        Err(e) if e.to_string().contains("Steam error 29") => Ok(()),
+        Err(net::Error::EResult(29, _)) => Ok(()),
         Err(e) => Err(e.to_string()),
     }
 }
