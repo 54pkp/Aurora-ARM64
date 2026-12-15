@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+FROM registry.fedoraproject.org/fedora@sha256:348d4f7da78e2e32ab65e74de059745e9ddbaf853ee557bf47dd4c4d5f9f9fdb AS dependencies
+RUN test "$(uname -m)" = aarch64 && test "$(rpm -E %fedora)" = 44 && \
+    dnf install -y --setopt=install_weak_deps=false --setopt=tsflags=nodocs \
+      --setopt=max_parallel_downloads=10 --setopt=retries=4 --setopt=timeout=25 \
+      rust cargo gcc gcc-c++ clang clang-devel lld binutils git-core pkgconf-pkg-config \
+      make tar gzip wayland-devel libxkbcommon-devel libinput-devel libseat-devel \
+      systemd-devel mesa-libgbm-devel mesa-libEGL-devel libglvnd-devel dbus-devel \
+      pipewire-devel cairo-gobject-devel pango-devel libdisplay-info-devel \
+      mesa-dri-drivers mesa-vulkan-drivers libglvnd-gles vulkan-loader \
+      python3 python3-pillow dbus-daemon dbus-tools wayland-utils sway \
+      google-noto-sans-cjk-vf-fonts fontconfig libxdo libxkbcommon-x11 \
+      libXi libXcursor libXrandr gtk3 openssl-libs shadow-utils && \
+    dnf clean all && fc-cache -f && rustc -V && cargo -V
+RUN groupadd -g 12121 fixture && useradd -u 12121 -g 12121 -d /work -M -s /bin/false fixture \
+    && mkdir /work /evidence && chown 12121:12121 /work /evidence
+USER 12121:12121
+ENV HOME=/work CARGO_HOME=/work/cargo CARGO_NET_RETRY=5 CARGO_HTTP_TIMEOUT=90
+WORKDIR /work/source
+COPY --chown=12121:12121 ./source.tar.gz /work/source.tar.gz
+RUN cd /work && mkdir unpacked && tar xzf source.tar.gz --strip-components=1 -C unpacked && \
+    cd unpacked && cargo fetch --locked --target aarch64-unknown-linux-gnu
+
+# No network while executing build scripts, third-party binaries or tests.
+FROM dependencies AS build
+WORKDIR /work/unpacked
+ENV CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+RUN --network=none cargo build --frozen -p clarion --bin clarion && \
+    readelf -h target/debug/clarion | grep -E 'Machine: +AArch64$' && \
+    sha256sum target/debug/clarion
+RUN --network=none cargo test --frozen -p clarion-core -p clarion-timing --lib --no-fail-fast
+
+FROM dependencies AS test
+COPY --from=build /work/unpacked/target/debug/clarion /app/clarion
+COPY ./fixture.kdl /ci/fixture.kdl
+ENV HOME=/tmp/home
+WORKDIR /app
+RUN --network=none /app/clarion --version && /app/clarion validate -c /ci/fixture.kdl

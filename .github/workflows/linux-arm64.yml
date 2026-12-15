@@ -9,6 +9,8 @@ on:
       - 'tools/odin3-decky-vm/**'
       - '.github/workflows/odin3-wayland-ui.yml'
       - 'tools/odin3-wayland-ui/**'
+      - '.github/workflows/odin3-clarion.yml'
+      - 'tools/odin3-clarion/**'
   workflow_dispatch:
 
 permissions:

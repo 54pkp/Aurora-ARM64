@@ -1,0 +1,35 @@
+name: Odin 3 Clarion ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 42
+    env:
+      CLARION_REV: a75893039c983f555b82240ce90ca14abe3e606f
+      CLARION_SHA256: 348432e9b680ea0623ab30626675764f247533dee6def74511ca55dc6d8f77b7
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch the reviewed source archive without credentials
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          box="$RUNNER_TEMP/clarion"
+          mkdir -m700 "$box"
+          cp tools/odin3-clarion/{Dockerfile,fixture.kdl} "$box/"
+          cd "$box"
+          curl -fLsS --retry 3 --max-time 120 "https://codeload.github.com/123llyrr/clarion/tar.gz/$CLARION_REV" -o source.tar.gz
+          echo "$CLARION_SHA256  source.tar.gz" | sha256sum -c -
+      - name: Build the unmodified compositor and run offline core and timing tests
+        run: |
+          set -euo pipefail
+          docker build --progress plain -t clarion-arm "$RUNNER_TEMP/clarion"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 256 --memory=2g clarion-arm /app/clarion validate -c /ci/fixture.kdl
