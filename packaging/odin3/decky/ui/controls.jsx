@@ -23,7 +23,7 @@ function handlePad(props, event) {
 }
 
 const attributes = new Set([
-  "id", "role", "style", "title", "lang", "dir", "hidden", "name", "draggable",
+  "id", "role", "style", "title", "lang", "dir", "hidden", "inert", "name", "draggable",
   "onKeyDown", "onKeyUp", "onMouseDown", "onMouseUp", "onMouseEnter", "onMouseLeave",
   "onPointerDown", "onPointerUp", "onPointerMove", "onPointerCancel", "onContextMenu", "onScroll",
 ]);
@@ -33,6 +33,16 @@ export function domProps(props) {
     if (attributes.has(key) || /^(aria-|data-)/.test(key)) result[key] = value;
   }
   return result;
+}
+
+// Folding a group can hide a still-mounted control without changing any
+// of its own props. Recheck focus after the commit, keeping a valid target.
+function useFocusRecovery(props, disabled, tabIndex) {
+  React.useLayoutEffect(() => {
+    scheduleFocus();
+    return scheduleFocus;
+  }, [disabled, tabIndex, props.hidden, props.inert, props["aria-hidden"], props["aria-disabled"],
+    props.style?.display, props.style?.visibility]);
 }
 
 function Pad({element: Tag, base, props, children}) {
@@ -45,10 +55,7 @@ function Pad({element: Tag, base, props, children}) {
   const interactive = props.focusable ?? !!(click || props.onOKButton);
   const tabIndex = disabled || props.focusable === false ? -1 :
     props.tabIndex ?? (button || interactive ? 0 : props.focusableIfEmpty ? -1 : undefined);
-  React.useLayoutEffect(() => {
-    scheduleFocus();
-    return scheduleFocus;
-  }, [disabled, tabIndex, props.hidden, props["aria-hidden"]]);
+  useFocusRecovery(props, disabled, tabIndex);
   React.useImperativeHandle(props.ref, () => node.current, []);
   React.useImperativeHandle(props.navRef, () => ({
     TakeFocus: () => takeFocus(node.current),
@@ -106,12 +113,14 @@ export function DialogButtonPrimary(props) {
   return <DialogButton {...props} className={classes("dfl-primary", props.className)}/>;
 }
 export function PanelSection({title, children, className, ...props}) {
+  useFocusRecovery(props);
   return <section {...domProps(props)} className={classes("dfl-section", className)}>
     {title != null && <div className="dfl-section-title">{title}</div>}
     {children}
   </section>;
 }
 export function PanelSectionRow({children, className, ...props}) {
+  useFocusRecovery(props);
   return <div {...domProps(props)} className={classes("dfl-row", className)}>{children}</div>;
 }
 

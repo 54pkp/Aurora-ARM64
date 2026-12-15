@@ -78,7 +78,7 @@ class Element {
     return selector.split(",").some(part => {
       if (part === "input[type=range]") return this.tagName === "INPUT" && this.type === "range";
       if (part === ":disabled") return this.hasAttribute("disabled");
-      if (part === "[inert]") return this.inert;
+      if (part === "[inert]") return this.inert || this.hasAttribute("inert");
       if (part.startsWith(".")) return this.getAttribute("class")?.split(" ").includes(part.slice(1));
       const match = /^\[([\w-]+)(?:="?([\w-]+)"?)?\]$/.exec(part);
       if (match) return match[2] ? this.getAttribute(match[1]) === match[2] : this.hasAttribute(match[1]);
@@ -451,6 +451,83 @@ test("spatial focus skips disabled and hidden targets and never wraps vertically
   key("up");
   assert.equal(active(), items[0]);
   assert.deepEqual(document.querySelectorAll("[data-decky-focus]"), [items[0]]);
+});
+
+for (const [group, flag] of [
+  ["PanelSection", "hidden"], ["PanelSectionRow", "aria-hidden"],
+  ["PanelSectionRow", "aria-disabled"], ["Focusable", "inert"], ["Field", "display"],
+]) {
+  test(group + " returns focus after a child folds its group with " + flag, async t => {
+    const {api, h, mount, key, buttons, active, useState, document} = setup(t);
+    const actions = [];
+    function Panel() {
+      const [folded, fold] = useState(false);
+      const props = flag === "display" ? {style: {display: folded ? "none" : "block"}} : {[flag]: folded};
+      return h(api.PanelSection, null,
+        h(api.DialogButton, {onClick: () => { actions.push("expand"); fold(false); }}, "展开"),
+        h(api[group], props, h(api.DialogButton, {
+          onClick: () => { actions.push("fold"); fold(true); },
+        }, "收起")));
+    }
+    mount(h(Panel));
+    await Promise.resolve();
+    const [opener, item] = buttons();
+    item.position = [0, 60];
+    if (flag === "display") {
+      const field = item.closest(".dfl-field");
+      item.getClientRects = () => field.style.display === "none" ? [] : [item.getBoundingClientRect()];
+    }
+    key("down");
+    assert.ok(active() === item);
+    key("accept");
+    await Promise.resolve();
+    assert.ok(active() === opener);
+    assert.equal(document.querySelectorAll("[data-decky-focus]").length, 1);
+    key("accept");
+    await Promise.resolve();
+    assert.deepEqual(actions, ["fold", "expand"]);
+    assert.ok(active() === opener);
+  });
+}
+
+test("revealing a section with the only available action restores focus without a spare press", async t => {
+  const {api, h, mount, active, useState, flushSync} = setup(t);
+  let expand;
+  function Panel() {
+    const [hidden, hide] = useState(true);
+    expand = () => hide(false);
+    return h(api.PanelSection, {hidden}, h(api.DialogButton, null, "操作"));
+  }
+  mount(h(Panel));
+  await Promise.resolve();
+  flushSync(expand);
+  await Promise.resolve();
+  assert.equal(active().tagName, "BUTTON");
+  assert.ok(active().revealed);
+});
+
+test("an inert section in a modal is skipped by gamepad and sequential keyboard focus", async t => {
+  const {api, h, mount, active, key, cancel, document} = setup(t);
+  const actions = [];
+  mount(h(api.DialogButton, {onClick: () => api.showModal(h(api.ModalRoot, null,
+    h(api.PanelSection, {inert: true},
+      h(api.DialogButton, {onClick: () => actions.push("inactive")}, "折叠内容")),
+    h(api.DialogButton, {onClick: () => actions.push("save")}, "保存"),
+    h(api.DialogButton, null, "下一项")))}, "入口"));
+  const opener = active();
+  key("accept");
+  assert.equal(active().textContent, "保存");
+  // Model native Tab and Shift-Tab eligibility, without a browser layout engine.
+  const stops = document.querySelectorAll("button").filter(button =>
+    button.tabIndex >= 0 && !button.closest("[inert],[hidden],:disabled"));
+  assert.deepEqual(stops.map(button => button.textContent), ["保存", "下一项"]);
+  stops[stops.indexOf(active()) + 1].focus();
+  stops[stops.indexOf(active()) - 1].focus();
+  key("accept");
+  assert.deepEqual(actions, ["save"]);
+  assert.equal(cancel(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(active() === opener);
 });
 
 test("a plugin can consume direction and cancel, and navRef restores the target", t => {
@@ -997,6 +1074,83 @@ test("cancel is not stolen by refreshed options and consumes pending selection",
   back();
   move("accept");
   assert.deepEqual(events, ["close"]);
+});
+
+test("a transient empty dropdown refresh cannot turn Cancel into a selection", t => {
+  const {render, key, document, active, events, items} = picker(t);
+  render([]);
+  key("accept");
+  render(["a", "b"]);
+  assert.ok(active() === items()[0]);
+  const cancel = document.querySelector(".dfl-cancel");
+  cancel.position = [0, 80];
+  key("down");
+  assert.ok(active() === cancel);
+  render([]);
+  render(["a", "b"]);
+  key("accept");
+  assert.deepEqual(events, ["close"]);
+  key("accept");
+  assert.ok(active() === items()[0]);
+});
+
+for (const [attr, value] of [["aria-disabled", true], ["aria-disabled", "true"], ["hidden", true], ["aria-hidden", true]]) {
+  test("a pending dropdown closes once when its opener becomes " + attr + " (" + typeof value + ")", async t => {
+    const {api, h, mount, document, key, pointer, active, cancel} = setup(t);
+    const log = [];
+    let resolve;
+    const render = props => mount(h(api.PanelSection, null,
+      h(api.DropdownItem, {...props, label: "设备", rgOptions: [{label: "选项", data: 1}],
+        onMenuWillOpen: () => new Promise(done => { resolve = done; }),
+        onMenuClosed: () => log.push("close"), onChange: () => log.push("change")}),
+      h(api.DialogButton, null, "返回")));
+    render({});
+    key("accept");
+    const option = document.querySelector("[role=menuitemradio]");
+    assert.ok(option);
+    document.elementFromPoint = () => option;
+    pointer({kind: "down", x: 5, y: 5});
+    render({[attr]: value});
+    pointer({kind: "up", x: 5, y: 5});
+    resolve();
+    await new Promise(done => setImmediate(done));
+    assert.deepEqual(log, ["close"]);
+    assert.equal(document.querySelector("[role=dialog]"), null);
+    assert.equal(active().textContent, "返回");
+    assert.equal(cancel(), false);
+  });
+}
+
+test("dropdown focus follows the exact selected option when duplicate data is reordered", t => {
+  const {render, key, active, touch} = picker(t);
+  const a = {label: "启用", data: 1}, b = {label: "应用", data: 1};
+  const changes = [];
+  const show = rgOptions => render([], {rgOptions, selectedOption: b, onChange: item => changes.push(item)});
+  show([a, b]);
+  key("accept");
+  const pressed = active();
+  touch("down", pressed);
+  show([b, a]);
+  key("accept");
+  touch("up", pressed);
+  assert.equal(changes.length, 1);
+  assert.ok(changes[0] === b);
+});
+
+test("a dropdown can reuse its last onChange object across refreshed options", t => {
+  const {render, key, active} = picker(t);
+  let selected;
+  render([], {rgOptions: [{label: "原名称", data: 0}], onChange: item => { selected = item; }});
+  key("accept");
+  key("accept");
+  const current = {label: "新名称", data: 0};
+  render([], {rgOptions: [current], selectedOption: selected});
+  assert.match(active().textContent, /新名称/);
+  const wrapper = {label: "原对象", data: selected};
+  render([], {rgOptions: [current, wrapper], selectedOption: selected});
+  assert.match(active().textContent, /原对象/);
+  render([], {rgOptions: [wrapper, selected], selectedOption: selected});
+  assert.match(active().textContent, /原名称/);
 });
 
 test("passive focusable groups yield to children, and nested actions run once", t => {

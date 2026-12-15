@@ -180,8 +180,18 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
   const [open, setOpen] = React.useState(false);
   const [waiting, setWaiting] = React.useState(false);
   const options = Array.isArray(rgOptions) ? rgOptions.filter(item => item != null) : [];
-  const selected = options.find(option => option === selectedOption ||
-    (selectedOption !== undefined && Object.is(option.data, selectedOption)));
+  const blocked = disabled || !!props.hidden || [props["aria-disabled"], props["aria-hidden"]]
+    .some(flag => flag === true || flag === "true");
+  const counts = new Map();
+  for (const {data} of options) counts.set(data, (counts.get(data) ?? 0) + 1);
+  const byData = data => data === undefined ? undefined : options.find(item => Object.is(item.data, data));
+  // Prefer exact identities. An owner may keep the object returned by
+  // onChange even when a refresh recreates all the option objects.
+  let selected = options.find(item => item === selectedOption) ?? byData(selectedOption);
+  if (!selected && selectedOption && typeof selectedOption === "object" &&
+    Object.hasOwn(selectedOption, "label") && counts.get(selectedOption.data) === 1) {
+    selected = byData(selectedOption.data);
+  }
   const value = selected?.label ?? strDefaultLabel ?? text("Select");
   const current = React.useRef(null);
   const session = React.useRef(null);
@@ -190,7 +200,11 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
   // Opening a formerly empty list should focus an option. Refreshing an
   // existing list must not override a manual choice, including Cancel.
   React.useLayoutEffect(() => {
-    if (available && current.current) focus(current.current);
+    const request = session.current;
+    if (available && request && !request.focused && current.current) {
+      request.focused = true;
+      focus(current.current);
+    }
   }, [available]);
   React.useLayoutEffect(() => () => { session.current = null; }, []);
   function close() {
@@ -201,10 +215,10 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     onMenuClosed?.();
   }
   React.useLayoutEffect(() => {
-    if (disabled && open) close();
-  }, [disabled, open]);
+    if (blocked && open) close();
+  }, [blocked, open]);
   async function show() {
-    if (disabled || open || session.current) return;
+    if (blocked || open || session.current) return;
     const request = {};
     session.current = request;
     setOpen(true);
@@ -220,7 +234,8 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
   const nextKey = React.useRef(0);
   const occurrences = new Map();
   function optionKey(item) {
-    const value = item.data === undefined ? item : item.data;
+    // Equal data does not make two different choices interchangeable.
+    const value = item.data === undefined || counts.get(item.data) > 1 ? item : item.data;
     let id;
     if (value !== null && (typeof value === "object" || typeof value === "function")) {
       if (!keys.current.has(value)) keys.current.set(value, ++nextKey.current);
@@ -235,7 +250,7 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
       aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={show}>
       <span>{renderButtonValue ? renderButtonValue(value) : value}</span><span aria-hidden="true">▾</span>
     </DialogButton>
-    {open && !disabled && createPortal(<Layer close={close}>
+    {open && !blocked && createPortal(<Layer close={close}>
       <Menu label={label}>
         {!options.length && <div className="dfl-message">{text(waiting ? "Loading" : "No options")}</div>}
         {options.map(item => {
