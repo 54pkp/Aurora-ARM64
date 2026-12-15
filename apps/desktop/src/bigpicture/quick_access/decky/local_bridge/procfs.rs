@@ -462,6 +462,48 @@ fn verify_with(
     Ok(BackendIdentity { pid, inode })
 }
 
+struct Established {
+    local_ip: String,
+    local_port: u16,
+    rem_ip: String,
+    rem_port: u16,
+    uid: u32,
+    inode: u64,
+}
+
+fn parse_established(table: &str) -> Result<Vec<Established>, VerifyError> {
+    let mut lines = table.lines();
+    let header = lines.next().ok_or(VerifyError::Unreadable)?;
+    if !header.contains("local_address") || !header.contains("rem_address") {
+        return Err(VerifyError::Unreadable);
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let row: Vec<&str> = line.split_ascii_whitespace().collect();
+        if row.len() < 10 {
+            return Err(VerifyError::Unreadable);
+        }
+        if row[3] != "01" {
+            continue;
+        }
+        let (local_ip, local_port_hex) = row[1].rsplit_once(':').ok_or(VerifyError::Unreadable)?;
+        let (rem_ip, rem_port_hex) = row[2].rsplit_once(':').ok_or(VerifyError::Unreadable)?;
+        let local_port = u16::from_str_radix(local_port_hex, 16).map_err(|_| VerifyError::Unreadable)?;
+        let rem_port = u16::from_str_radix(rem_port_hex, 16).map_err(|_| VerifyError::Unreadable)?;
+        let uid = row[7].parse::<u32>().map_err(|_| VerifyError::Unreadable)?;
+        let inode = row[9].parse::<u64>().map_err(|_| VerifyError::Unreadable)?;
+        out.push(Established {
+            local_ip: local_ip.to_ascii_uppercase(),
+            local_port,
+            rem_ip: rem_ip.to_ascii_uppercase(),
+            rem_port,
+            uid,
+            inode,
+        });
+    }
+    Ok(out)
+}
+
 pub(super) fn verify(
     view: &ProcView,
     declaration: &Declaration,
@@ -476,6 +518,78 @@ pub(super) fn verify(
         return Err(VerifyError::Changed);
     }
     Ok(identity)
+}
+
+fn verify_connected_peer_with(
+    view: &ProcView,
+    local_port: u16,
+    target_port: u16,
+    expected_pid: u32,
+) -> Result<(), VerifyError> {
+    if local_port == 0 || target_port == 0 || local_port == target_port {
+        return Err(VerifyError::Ambiguous);
+    }
+    let table = view.read_string("net/tcp").map_err(|_| VerifyError::Unreadable)?;
+    let mut candidate = None;
+    for row in parse_established(&table)? {
+        if row.local_ip != "0100007F"
+            || row.local_port != target_port
+            || row.rem_ip != "0100007F"
+            || row.rem_port != local_port
+        {
+            continue;
+        }
+        if candidate.is_some() {
+            return Err(VerifyError::Ambiguous);
+        }
+        if row.uid != euid() {
+            return Err(VerifyError::WrongOwner);
+        }
+        if row.inode == 0 {
+            return Err(VerifyError::Unreadable);
+        }
+        candidate = Some(row.inode);
+    }
+    let inode = candidate.ok_or(VerifyError::NotRunning)?;
+    let fds = view.read_dir(&format!("{expected_pid}/fd")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            VerifyError::WrongOwner
+        } else {
+            VerifyError::Unreadable
+        }
+    })?;
+    let expected_socket = format!("socket:[{inode}]");
+    let mut any_unreadable = false;
+    for fd in fds {
+        let Some(fd) = fd.to_str() else {
+            continue;
+        };
+        match view.read_link(&format!("{expected_pid}/fd/{fd}")) {
+            Ok(target) => {
+                if target.to_string_lossy() == expected_socket {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => any_unreadable = true,
+        }
+    }
+    Err(if any_unreadable {
+        VerifyError::Unreadable
+    } else {
+        VerifyError::WrongOwner
+    })
+}
+
+/// Verify after connect/handshake that the established loopback server socket
+/// (`local = 127.0.0.1:target_port`, `rem = 127.0.0.1:local_port`) belongs to
+/// the verified backend process `expected_pid`.
+pub(super) fn verify_connected_peer(
+    local_port: u16,
+    target_port: u16,
+    expected_pid: u32,
+) -> Result<(), VerifyError> {
+    verify_connected_peer_with(&ProcView::real(), local_port, target_port, expected_pid)
 }
 
 #[cfg(test)]
@@ -577,8 +691,22 @@ mod tests {
         }
 
         fn hold(&self, pid: u32, inode: u64) {
+            self.hold_fd(pid, 7, inode);
+        }
+
+        fn hold_fd(&self, pid: u32, fd: u32, inode: u64) {
             fs::create_dir_all(self.proc_root.join(format!("{pid}/fd"))).unwrap();
-            symlink(format!("socket:[{inode}]"), self.proc_root.join(format!("{pid}/fd/7"))).unwrap();
+            symlink(format!("socket:[{inode}]"), self.proc_root.join(format!("{pid}/fd/{fd}"))).unwrap();
+        }
+
+        fn tcp_raw(&self, rows: &[(&str, &str, &str, &str, &str, u32, u64)]) {
+            let mut table = String::from("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            for (index, (loc_ip, loc_port, rem_ip, rem_port, state, uid, inode)) in rows.iter().enumerate() {
+                table.push_str(&format!(
+                    "  {index}: {loc_ip}:{loc_port} {rem_ip}:{rem_port} {state} 00000000:00000000 00:00000000 00000000 {uid} 0 {inode}\n"
+                ));
+            }
+            self.write("net/tcp", table);
         }
 
         fn runs_exe(&self, pid: u32, exe: &Path) {
@@ -600,7 +728,7 @@ mod tests {
                 Some(&[("DECKY_PLUGIN_NAME", name), ("DECKY_PLUGIN_DIR", dir.to_str().unwrap())]),
             );
             let backend = self.backend_path.display();
-            self.cmdline(2000, &format!("/usr/bin/FEX {backend} {backend}"));
+            self.cmdline(2000, &format!("/usr/bin/FEX\0{backend}\0{backend}\0"));
             self.runs_exe(2000, Path::new("/usr/bin/FEX"));
             let mapped = self.backend_path.to_string_lossy().replace(' ', "\\040");
             self.write(
@@ -791,7 +919,7 @@ mod tests {
         f.tcp6(&[]);
         let env = [("DECKY_PLUGIN_NAME", "Wine Cellar"), ("DECKY_PLUGIN_DIR", f.plugin_dir.to_str().unwrap())];
         f.process(2000, 1500, "backend", Some(env.as_slice()));
-        f.cmdline(2000, &format!("/usr/bin/FEX {} {}", f.backend_path.display(), f.backend_path.display()));
+        f.cmdline(2000, &format!("/usr/bin/FEX\0{}\0{}\0", f.backend_path.display(), f.backend_path.display()));
         f.runs_exe(2000, Path::new("/usr/bin/FEX"));
         f.process_opaque(1500, 1000, "Decky Clash ARM", euid());
         f.cmdline(1500, "Decky Clash ARM64 (/var/home/armada/homebrew/plugins/Decky Clash ARM64/main.py)\0");
@@ -806,7 +934,7 @@ mod tests {
         f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), inode)]);
         f.tcp6(&[]);
         f.process(2000, 1000, "backend", Some(env.as_slice()));
-        f.cmdline(2000, &format!("/usr/bin/FEX {}", f.backend_path.display()));
+        f.cmdline(2000, &format!("/usr/bin/FEX\0{}\0", f.backend_path.display()));
         f.runs_exe(2000, Path::new("/usr/bin/FEX"));
         f.process_opaque(1000, 0, "PluginLoader", 0);
         f.cmdline(1000, "/var/home/armada/homebrew/services/PluginLoader\0");
@@ -904,6 +1032,92 @@ mod tests {
                 Some(&changed_pid)
             ),
             Err(VerifyError::Changed)
+        );
+    }
+
+    #[test]
+    fn post_connect_peer_check_verifies_established_socket_owner() {
+        let local_port: u16 = 54321; // 0xD431
+        let target_port: u16 = 8887; // 0x22B7
+        let local_hex = format!("{local_port:04X}");
+        let target_hex = format!("{target_port:04X}");
+
+        let f = Fixture::new();
+        // Include listener, client-side established socket, and server-side
+        // established socket; only the server-side established socket inode
+        // (9002) belongs to the expected backend pid 2000.
+        f.tcp_raw(&[
+            ("0100007F", &target_hex, "00000000", "0000", "0A", euid(), 4242),
+            ("0100007F", &local_hex, "0100007F", &target_hex, "01", euid(), 9001),
+            ("0100007F", &target_hex, "0100007F", &local_hex, "01", euid(), 9002),
+        ]);
+        f.hold_fd(2000, 7, 4242);
+        f.hold_fd(2000, 8, 9002);
+        let view = ProcView::at(f.proc_root.clone());
+        assert_eq!(verify_connected_peer_with(&view, local_port, target_port, 2000), Ok(()));
+
+        // Expected pid does not hold the established socket (another pid hijacked it).
+        f.hold_fd(3000, 8, 9002);
+        assert_eq!(
+            verify_connected_peer_with(&view, local_port, target_port, 2001),
+            Err(VerifyError::WrongOwner)
+        );
+        // Existing pid with only the listener fd (not the accepted fd) is rejected.
+        f.hold_fd(2002, 7, 4242);
+        assert_eq!(
+            verify_connected_peer_with(&view, local_port, target_port, 2002),
+            Err(VerifyError::WrongOwner)
+        );
+
+        // Established socket owned by another uid is rejected.
+        let f_uid = Fixture::new();
+        f_uid.tcp_raw(&[(
+            "0100007F",
+            &target_hex,
+            "0100007F",
+            &local_hex,
+            "01",
+            euid().wrapping_add(1),
+            9002,
+        )]);
+        f_uid.hold_fd(2000, 8, 9002);
+        assert_eq!(
+            verify_connected_peer_with(&ProcView::at(f_uid.proc_root.clone()), local_port, target_port, 2000),
+            Err(VerifyError::WrongOwner)
+        );
+
+        // Non-ESTABLISHED state (e.g. SYN_RECV 03 or LISTEN 0A) does not match.
+        let f_state = Fixture::new();
+        f_state.tcp_raw(&[(
+            "0100007F",
+            &target_hex,
+            "0100007F",
+            &local_hex,
+            "03",
+            euid(),
+            9002,
+        )]);
+        f_state.hold_fd(2000, 8, 9002);
+        assert_eq!(
+            verify_connected_peer_with(&ProcView::at(f_state.proc_root.clone()), local_port, target_port, 2000),
+            Err(VerifyError::NotRunning)
+        );
+
+        // Missing/unreadable /proc/net/tcp fails closed.
+        let f_empty = Fixture::new();
+        assert_eq!(
+            verify_connected_peer_with(&ProcView::at(f_empty.proc_root.clone()), local_port, target_port, 2000),
+            Err(VerifyError::Unreadable)
+        );
+
+        // Zero or self-connect ports are rejected.
+        assert_eq!(
+            verify_connected_peer_with(&view, 0, target_port, 2000),
+            Err(VerifyError::Ambiguous)
+        );
+        assert_eq!(
+            verify_connected_peer_with(&view, target_port, target_port, 2000),
+            Err(VerifyError::Ambiguous)
         );
     }
 }

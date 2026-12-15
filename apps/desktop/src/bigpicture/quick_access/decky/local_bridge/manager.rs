@@ -157,6 +157,14 @@ impl ManagerConfig {
     }
 }
 
+fn snapshot_tools(info: &Value) -> Option<Value> {
+    services::answer(info, "get_compat_tools", &json!({}))
+}
+
+fn request_state_payload(tools: Option<&Value>) -> Option<String> {
+    protocol::build_request_state(tools?)
+}
+
 /// Decide whether this plugin gets a read-only local bridge. The feature is
 /// default off for the first phase (`AURORA_DECKY_LOCAL_BRIDGE=1` enables it
 /// for an isolated private session); the target and identities are compiled
@@ -196,7 +204,7 @@ pub(in super::super) fn prepare(
         _ => None,
     };
     let persistent = declaration::persistent_allowed(declaration, backend.as_deref()) && grant.is_some();
-    let tools = services::answer(info, "get_compat_tools", &json!({}));
+    let tools = snapshot_tools(info);
     Prepared::Ready(ManagerConfig {
         declaration,
         plugin_dir,
@@ -240,6 +248,7 @@ enum ConnEvent {
     Opened(u64),
     Frame(u64, String),
     Binary(u64),
+    PeerChanged(u64),
     Closed(u64),
 }
 
@@ -347,6 +356,12 @@ impl Manager {
             }
             ConnEvent::Frame(id, text) => self.frame(id, text).await,
             ConnEvent::Binary(id) => self.fail_handle(id, BridgeStatus::ProtocolError).await,
+            ConnEvent::PeerChanged(id) => {
+                self.senders.remove(&id);
+                if self.handles.contains_key(&id) {
+                    self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                }
+            }
             ConnEvent::Closed(id) => {
                 self.senders.remove(&id);
                 if let Some(handle) = self.handles.remove(&id) {
@@ -395,8 +410,11 @@ impl Manager {
             return;
         }
         self.opens += 1;
-        match verify_backend(&self.config, self.last_identity.as_ref()).await {
-            Ok(identity) => self.last_identity = Some(identity),
+        let identity = match verify_backend(&self.config, self.last_identity.as_ref()).await {
+            Ok(identity) => {
+                self.last_identity = Some(identity.clone());
+                identity
+            }
             Err(VerifyError::Changed) => {
                 let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
                 self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
@@ -407,7 +425,7 @@ impl Manager {
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
                 return;
             }
-        }
+        };
         self.handles.insert(id, Handle { state: HandleState::AwaitingReview });
         match self.auth {
             Auth::Once | Auth::Saved => {
@@ -417,7 +435,7 @@ impl Manager {
                     BridgeStatus::AuthorizedOnce
                 };
                 let _ = self.output.send(BridgeOutput::Status(status)).await;
-                self.spawn_connection(id);
+                self.spawn_connection(id, identity.pid);
             }
             Auth::Unknown => {
                 if self.review.is_none() {
@@ -485,11 +503,7 @@ impl Manager {
                 if !allowed {
                     return;
                 }
-                let Some(tools) = self.config.tools.clone() else {
-                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
-                    return;
-                };
-                let Some(text) = protocol::build_request_state(&tools) else {
+                let Some(text) = request_state_payload(self.config.tools.as_ref()) else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
@@ -702,8 +716,11 @@ impl Manager {
         if !self.handles.contains_key(&id) {
             return;
         }
-        match verify_backend(&self.config, self.last_identity.as_ref()).await {
-            Ok(identity) => self.last_identity = Some(identity),
+        let identity = match verify_backend(&self.config, self.last_identity.as_ref()).await {
+            Ok(identity) => {
+                self.last_identity = Some(identity.clone());
+                identity
+            }
             Err(VerifyError::Changed) => {
                 let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
                 self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
@@ -714,13 +731,13 @@ impl Manager {
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
                 return;
             }
-        }
+        };
         if self.handles.contains_key(&id) {
-            self.spawn_connection(id);
+            self.spawn_connection(id, identity.pid);
         }
     }
 
-    fn spawn_connection(&mut self, id: u64) {
+    fn spawn_connection(&mut self, id: u64, expected_pid: u32) {
         let (tx, rx) = mpsc::channel(8);
         self.senders.insert(id, tx);
         if let Some(handle) = self.handles.get_mut(&id) {
@@ -730,7 +747,7 @@ impl Manager {
         let url = self.config.declaration.url;
         let events = self.conn_tx.clone();
         self.tasks.spawn(async move {
-            connection(id, target, url, rx, events).await;
+            connection(id, target, url, expected_pid, rx, events).await;
         });
     }
 
@@ -832,12 +849,20 @@ async fn connection(
     id: u64,
     target: (&'static str, u16),
     url: &'static str,
+    expected_pid: u32,
     mut commands: mpsc::Receiver<ConnCommand>,
     events: mpsc::Sender<ConnEvent>,
 ) {
     let address = format!("{}:{}", target.0, target.1);
     let stream = match tokio::time::timeout(CONNECT_TIME, tokio::net::TcpStream::connect(address)).await {
         Ok(Ok(stream)) => stream,
+        _ => {
+            let _ = events.send(ConnEvent::Closed(id)).await;
+            return;
+        }
+    };
+    let local_port = match stream.local_addr() {
+        Ok(addr) if addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) => addr.port(),
         _ => {
             let _ = events.send(ConnEvent::Closed(id)).await;
             return;
@@ -855,6 +880,28 @@ async fn connection(
             return;
         }
     };
+    // Prove after handshake (when the server has accept()ed the connection)
+    // that the established loopback server socket still belongs to the
+    // verified backend process before sending RequestState or accepting frames.
+    let target_port = target.1;
+    let peer_check = tokio::task::spawn_blocking(move || {
+        procfs::verify_connected_peer(local_port, target_port, expected_pid)
+    })
+    .await
+    .unwrap_or(Err(VerifyError::Unreadable));
+    match peer_check {
+        Ok(()) => {}
+        Err(VerifyError::WrongOwner | VerifyError::Changed | VerifyError::Ambiguous) => {
+            drop(ws);
+            let _ = events.send(ConnEvent::PeerChanged(id)).await;
+            return;
+        }
+        Err(_) => {
+            drop(ws);
+            let _ = events.send(ConnEvent::Closed(id)).await;
+            return;
+        }
+    }
     // We did not request a subprotocol or any extension; reject a server that
     // supplies one rather than accepting an unknown framing.
     if response.headers().contains_key("sec-websocket-protocol") || response.headers().contains_key("sec-websocket-extensions") {
@@ -908,7 +955,8 @@ async fn connection(
 
 #[cfg(test)]
 mod tests {
-    use super::enabled;
+    use super::{enabled, protocol, request_state_payload, snapshot_tools};
+    use serde_json::{Value, json};
 
     #[test]
     fn bridge_is_default_off_and_never_enabled_for_fixtures_demos_or_previews() {
@@ -919,5 +967,43 @@ mod tests {
         assert!(!enabled(false, true, Some("0")));
         assert!(!enabled(false, true, Some("true")));
         assert!(!enabled(true, false, Some("1")));
+    }
+
+    #[test]
+    fn verified_empty_compat_tools_builds_request_state_while_unavailable_fails_closed() {
+        // Verified empty array from a real Steam root with 0 custom tools.
+        let empty_verified = json!({"readOnly": true, "game": null, "compatTools": []});
+        let tools = snapshot_tools(&empty_verified);
+        assert_eq!(tools, Some(json!([])));
+        let text = request_state_payload(tools.as_ref()).expect("empty verified compatTools must be accepted");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["type"], "RequestState");
+        assert_eq!(parsed["available_compat_tools"], json!([]));
+
+        // Non-empty valid tools also rebuild cleanly.
+        let populated = json!({
+            "readOnly": true,
+            "compatTools": [{"strToolName": "GE-Proton10-34", "strDisplayName": "GE Proton 10", "path": "/private"}]
+        });
+        let tools = snapshot_tools(&populated);
+        let text = request_state_payload(tools.as_ref()).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed["available_compat_tools"],
+            json!([{"strToolName": "GE-Proton10-34", "strDisplayName": "GE Proton 10"}])
+        );
+
+        // Missing, invalid, or oversized compatTools still fail closed (ToolsUnavailable).
+        for bad in [
+            json!({"readOnly": true, "game": null}),
+            json!({"compatTools": null}),
+            json!({"compatTools": "not-an-array"}),
+            json!({"compatTools": [{"strToolName": "bad name", "strDisplayName": "x"}]}),
+            json!({"compatTools": [{"strToolName": "ProtonGE", "strDisplayName": "bad\u{00ad}name"}]}),
+            json!({"compatTools": (0..=protocol::MAX_TOOLS).map(|i| json!({"strToolName": format!("Tool{i}"), "strDisplayName": "Tool"})).collect::<Vec<_>>()}),
+        ] {
+            let tools = snapshot_tools(&bad);
+            assert!(request_state_payload(tools.as_ref()).is_none(), "{bad}");
+        }
     }
 }

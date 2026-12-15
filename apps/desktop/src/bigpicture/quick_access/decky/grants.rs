@@ -12,7 +12,7 @@
 use super::inventory::{Plugin, Status, displayable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind, Read, Write};
@@ -39,6 +39,7 @@ const OWNER_DOMAIN: &[u8] = b"aurora.decky.grants.owner.v1\0";
 const RECORD_DOMAIN: &[u8] = b"aurora.decky.grants.record.v1\0";
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+static TAINTED_OWNERS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static REVOCATIONS: OnceLock<broadcast::Sender<Revocation>> = OnceLock::new();
 #[cfg(test)]
@@ -146,18 +147,51 @@ pub(super) fn list(owner: u64) -> Option<Vec<Entry>> {
     list_in(&client::store::config_dir(), owner)
 }
 
+#[allow(dead_code)]
 pub(super) fn revoke(owner: u64, id: &str) -> bool {
+    matches!(revoke_outcome(owner, id), RevokeOutcome::Removed)
+}
+
+pub(super) fn revoke_outcome(owner: u64, id: &str) -> RevokeOutcome {
     if client::store::preview_root().is_some() {
-        return false;
+        return RevokeOutcome::Failed;
     }
-    revoke_in(&client::store::config_dir(), owner, id)
+    revoke_in_outcome(&client::store::config_dir(), owner, id)
+}
+
+fn is_owner_tainted(owner: u64) -> bool {
+    match TAINTED_OWNERS.lock() {
+        Ok(tainted) => tainted.contains(&owner),
+        // Fail closed if the process-level circuit breaker was poisoned.
+        Err(_) => true,
+    }
+}
+
+fn mark_owner_tainted(owner: u64) {
+    if owner == 0 {
+        return;
+    }
+    match TAINTED_OWNERS.lock() {
+        Ok(mut tainted) => {
+            tainted.insert(owner);
+        }
+        Err(poisoned) => {
+            poisoned.into_inner().insert(owner);
+        }
+    }
+}
+
+fn clear_owner_taint(owner: u64) {
+    if let Ok(mut tainted) = TAINTED_OWNERS.lock() {
+        tainted.remove(&owner);
+    }
 }
 
 impl Scope {
     /// True only for a record that binds exactly this owner, plugin identity
     /// and version, verified code fingerprint, method and canonical arguments.
     pub(super) fn allowed(&self, method: &str, args: &[serde_json::Value]) -> bool {
-        if self.preview_blocked() {
+        if self.preview_blocked() || is_owner_tainted(self.owner) {
             return false;
         }
         let Some(id) = self.record_id(method, args) else {
@@ -166,6 +200,9 @@ impl Scope {
         let Ok(_guard) = STORE_LOCK.lock() else {
             return false;
         };
+        if is_owner_tainted(self.owner) {
+            return false;
+        }
         let Ok(Some(locked)) = open_locked_dir(&self.config_root, false, false) else {
             return false;
         };
@@ -425,8 +462,18 @@ fn revoke_in_outcome(config_root: &Path, owner: u64, id: &str) -> RevokeOutcome 
         return RevokeOutcome::Failed;
     }
     let Ok(_guard) = STORE_LOCK.lock() else {
+        mark_owner_tainted(owner);
         return RevokeOutcome::Failed;
     };
+    let outcome = revoke_in_outcome_locked(config_root, owner, id);
+    match outcome {
+        RevokeOutcome::Failed => mark_owner_tainted(owner),
+        RevokeOutcome::Removed | RevokeOutcome::NotFound => clear_owner_taint(owner),
+    }
+    outcome
+}
+
+fn revoke_in_outcome_locked(config_root: &Path, owner: u64, id: &str) -> RevokeOutcome {
     let Ok(Some(locked)) = open_locked_dir(config_root, true, true) else {
         return RevokeOutcome::Failed;
     };
@@ -482,6 +529,7 @@ fn revoke_in_outcome(config_root: &Path, owner: u64, id: &str) -> RevokeOutcome 
     }
 }
 
+#[cfg(test)]
 fn revoke_in(config_root: &Path, owner: u64, id: &str) -> bool {
     matches!(revoke_in_outcome(config_root, owner, id), RevokeOutcome::Removed)
 }
@@ -501,17 +549,27 @@ fn valid_method(method: &str) -> bool {
 }
 
 // Reject identifiers that could address the read-only NPU plugin or its
-// power/profile controls, including camelCase variants. The only "npu" that
-// is allowed is the one inside the common word "input" (preceded by "i").
+// power/profile controls: case-insensitive `npu` at token boundaries (start/end
+// of string, non-alphabetic separator, or camelCase boundary) and camelCase
+// `Npu`, while allowing ordinary words such as `input`/`inputs`, `unpublish`,
+// and `runPublic`.
 fn has_npu_token(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 3 {
         return false;
     }
     for i in 0..=bytes.len() - 3 {
-        if bytes[i..i + 3].eq_ignore_ascii_case(b"npu")
-            && (i == 0 || !bytes[i - 1].eq_ignore_ascii_case(&b'i'))
-        {
+        if !bytes[i..i + 3].eq_ignore_ascii_case(b"npu") {
+            continue;
+        }
+        let starts_token = i == 0
+            || !bytes[i - 1].is_ascii_alphabetic()
+            || (bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase())
+            || (bytes[i] == b'N' && bytes[i + 1] == b'p' && bytes[i + 2] == b'u');
+        let ends_token = i + 3 == bytes.len()
+            || !bytes[i + 3].is_ascii_alphabetic()
+            || (bytes[i + 3].is_ascii_uppercase() && bytes[i + 2].is_ascii_lowercase());
+        if starts_token || ends_token {
             return true;
         }
     }
@@ -1254,65 +1312,67 @@ mod tests {
         let root = tmp.path().join("config");
         let p = plugin("FanControl", Some("2.1"), true);
         let args = [json!(60)];
+        let owner = 9901u64;
+        let other_owner = 9902u64;
 
-        let s = scope_at(&root, 99, &p, &code_a());
+        let s = scope_at(&root, owner, &p, &code_a());
         let first_basis = s.epoch().unwrap();
         assert_eq!(s.remember("set_fan", &args, first_basis, || true), Ok(Saved::Added));
 
-        let reloaded = scope_at(&root, 99, &p, &code_a());
+        let reloaded = scope_at(&root, owner, &p, &code_a());
         assert!(reloaded.allowed("set_fan", &args));
-        let entries = list_in(&root, 99).unwrap();
+        let entries = list_in(&root, owner).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "FanControl");
         assert_eq!(entries[0].version, "2.1");
         assert_eq!(entries[0].method, "set_fan");
         assert!(entries[0].root);
 
-        assert!(revoke_in(&root, 99, &entries[0].id));
-        assert!(!revoke_in(&root, 99, &entries[0].id));
+        assert!(revoke_in(&root, owner, &entries[0].id));
+        assert!(!revoke_in(&root, owner, &entries[0].id));
         assert!(!reloaded.allowed("set_fan", &args));
-        assert!(list_in(&root, 99).unwrap().is_empty());
+        assert!(list_in(&root, owner).unwrap().is_empty());
 
         // Cross-owner file copy fails closed (owner tag and record id differ).
         let basis = reloaded.epoch().unwrap();
         assert!(reloaded.remember("set_fan", &args, basis, || true).is_ok());
-        let path_99 = owner_path(&root, 99);
-        let path_100 = owner_path(&root, 100);
-        fs::copy(&path_99, &path_100).unwrap();
-        fs::set_permissions(&path_100, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(list_in(&root, 100).is_none());
+        let path_owner = owner_path(&root, owner);
+        let path_other = owner_path(&root, other_owner);
+        fs::copy(&path_owner, &path_other).unwrap();
+        fs::set_permissions(&path_other, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(list_in(&root, other_owner).is_none());
 
         // Permissive grant file fails closed.
-        fs::set_permissions(&path_99, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(list_in(&root, 99).is_none());
+        fs::set_permissions(&path_owner, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(list_in(&root, owner).is_none());
         assert!(!reloaded.allowed("set_fan", &args));
         assert!(reloaded.remember("set_fan", &[json!(70)], basis, || true).is_err());
 
         // Corrupt JSON fails closed without wiping.
-        fs::set_permissions(&path_99, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(&path_99, b"{corrupt").unwrap();
-        assert!(list_in(&root, 99).is_none());
+        fs::set_permissions(&path_owner, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path_owner, b"{corrupt").unwrap();
+        assert!(list_in(&root, owner).is_none());
         assert!(!reloaded.allowed("set_fan", &args));
-        assert_eq!(revoke_in_outcome(&root, 99, &entries[0].id), RevokeOutcome::Failed);
+        assert_eq!(revoke_in_outcome(&root, owner, &entries[0].id), RevokeOutcome::Failed);
 
         // Symlinked grant file fails closed.
         let decoy = tmp.path().join("decoy.json");
         fs::write(&decoy, b"{}").unwrap();
-        fs::remove_file(&path_99).unwrap();
-        symlink(&decoy, &path_99).unwrap();
-        assert!(list_in(&root, 99).is_none());
+        fs::remove_file(&path_owner).unwrap();
+        symlink(&decoy, &path_owner).unwrap();
+        assert!(list_in(&root, owner).is_none());
         assert!(reloaded.remember("set_fan", &args, basis, || true).is_err());
 
         // Permissive grant directory fails closed.
-        fs::remove_file(&path_99).unwrap();
+        fs::remove_file(&path_owner).unwrap();
         fs::set_permissions(&root.join("decky-grants"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(list_in(&root, 99).is_none());
+        assert!(list_in(&root, owner).is_none());
         assert!(reloaded.remember("set_fan", &args, basis, || true).is_err());
         fs::set_permissions(&root.join("decky-grants"), fs::Permissions::from_mode(0o700)).unwrap();
 
         // Permissive config root fails closed.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(list_in(&root, 99).is_none());
+        assert!(list_in(&root, owner).is_none());
         assert!(reloaded.remember("set_fan", &args, basis, || true).is_err());
 
         // Symlinked config root fails closed.
@@ -1320,8 +1380,8 @@ mod tests {
         DirBuilder::new().mode(0o700).create(&real_dir).unwrap();
         let link_root = tmp.path().join("link-config");
         symlink(&real_dir, &link_root).unwrap();
-        let s_link = scope_in(link_root.clone(), 99, &p, &code_a(), false).unwrap();
-        assert!(list_in(&link_root, 99).is_none());
+        let s_link = scope_in(link_root.clone(), owner, &p, &code_a(), false).unwrap();
+        assert!(list_in(&link_root, owner).is_none());
         assert!(s_link.remember("set_fan", &args, basis, || true).is_err());
     }
 
@@ -1444,15 +1504,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
         let p = plugin("FanControl", Some("2.1"), true);
-        let s = scope_at(&root, 99, &p, &code_a());
+        let owner = 9903u64;
+        let s = scope_at(&root, owner, &p, &code_a());
         let basis = s.epoch().unwrap();
         assert_eq!(s.remember("set_fan", &[json!(50)], basis, || true), Ok(Saved::Added));
 
         FAIL_NEXT_REVOKE.with(|flag| flag.set(true));
         assert_eq!(s.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::Failed);
-        // The failed call must not look like success; the record is still there
-        // for the caller to fail closed on (runtime disables grants).
-        assert!(s.allowed("set_fan", &[json!(50)]));
+        // The failed call must not look like success: the record remains on
+        // disk with the original epoch, while the process-level circuit breaker
+        // taints the owner so `allowed` fails closed until a clean revoke.
+        assert!(!s.allowed("set_fan", &[json!(50)]));
+        assert_eq!(list_in(&root, owner).unwrap().len(), 1);
         assert_eq!(s.epoch(), Some(basis));
 
         assert_eq!(s.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::Removed);
@@ -1460,6 +1523,100 @@ mod tests {
         assert_ne!(after, basis);
         assert!(!s.allowed("set_fan", &[json!(50)]));
         assert_eq!(s.rollback_created("set_fan", &[json!(50)]), RevokeOutcome::NotFound);
+    }
+
+    #[test]
+    fn failed_revoke_taints_owner_across_reopens_until_clean_revoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("FanControl", Some("2.1"), true);
+        let owner_a = 9904u64;
+        let owner_b = 9905u64;
+        let sa = scope_at(&root, owner_a, &p, &code_a());
+        let sb = scope_at(&root, owner_b, &p, &code_a());
+
+        let basis_a = sa.epoch().unwrap();
+        assert_eq!(sa.remember("set_fan", &[json!(50)], basis_a, || true), Ok(Saved::Added));
+        assert_eq!(sa.remember("set_fan", &[json!(60)], basis_a, || true), Ok(Saved::Added));
+        let basis_b = sb.epoch().unwrap();
+        assert_eq!(sb.remember("set_fan", &[json!(50)], basis_b, || true), Ok(Saved::Added));
+
+        assert!(sa.allowed("set_fan", &[json!(50)]));
+        assert!(sa.allowed("set_fan", &[json!(60)]));
+        assert!(sb.allowed("set_fan", &[json!(50)]));
+
+        // A failed cleanup/revocation taints owner_a in-process across fresh
+        // Scope instances (host reopens), without affecting owner_b.
+        FAIL_NEXT_REVOKE.with(|flag| flag.set(true));
+        assert_eq!(sa.rollback_created("set_fan", &[json!(50)]), RevokeOutcome::Failed);
+        assert!(!sa.allowed("set_fan", &[json!(50)]));
+        assert!(!sa.allowed("set_fan", &[json!(60)]));
+
+        let reopened_a = scope_at(&root, owner_a, &p, &code_a());
+        assert!(!reopened_a.allowed("set_fan", &[json!(50)]));
+        assert!(!reopened_a.allowed("set_fan", &[json!(60)]));
+        let reopened_b = scope_at(&root, owner_b, &p, &code_a());
+        assert!(reopened_b.allowed("set_fan", &[json!(50)]));
+
+        // An unbindable no-op must not clear the taint.
+        assert_eq!(reopened_a.revoke_method_outcome("set_*", &[json!(50)]), RevokeOutcome::NotFound);
+        assert!(!reopened_a.allowed("set_fan", &[json!(60)]));
+
+        // A clean Removed revoke clears owner_a's taint for remaining grants.
+        assert_eq!(reopened_a.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::Removed);
+        let after_removed = scope_at(&root, owner_a, &p, &code_a());
+        assert!(!after_removed.allowed("set_fan", &[json!(50)]));
+        assert!(after_removed.allowed("set_fan", &[json!(60)]));
+
+        // A clean NotFound barrier also clears a subsequent taint.
+        FAIL_NEXT_REVOKE.with(|flag| flag.set(true));
+        assert_eq!(after_removed.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::Failed);
+        let re_tainted = scope_at(&root, owner_a, &p, &code_a());
+        assert!(!re_tainted.allowed("set_fan", &[json!(60)]));
+        assert_eq!(re_tainted.revoke_method_outcome("set_fan", &[json!(50)]), RevokeOutcome::NotFound);
+        let recovered = scope_at(&root, owner_a, &p, &code_a());
+        assert!(recovered.allowed("set_fan", &[json!(60)]));
+    }
+
+    #[test]
+    fn has_npu_token_catches_npu_identifiers_without_rejecting_ordinary_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let p = plugin("Controls", Some("1.0"), false);
+        let s = scope_at(&root, 9906, &p, &code_a());
+        let basis = s.epoch().unwrap();
+
+        for rejected in [
+            "npu",
+            "NPU",
+            "iNpu",
+            "npu_clock",
+            "setNpuMode",
+            "Odin3Npu",
+            "setNpuPower",
+            "setNPUClock",
+            "GPUNpuMode",
+            "set_inputnpu",
+        ] {
+            assert!(has_npu_token(rejected), "expected NPU rejection for {rejected}");
+            assert!(!s.bindable(rejected, &[json!(1)]), "expected unbindable for {rejected}");
+        }
+
+        for allowed in [
+            "unpublish",
+            "runPublic",
+            "input",
+            "inputs",
+            "set_input",
+            "set_inputs",
+            "set_input_mode",
+            "InputPlumber",
+        ] {
+            assert!(!has_npu_token(allowed), "expected ordinary word allowed for {allowed}");
+            assert!(s.bindable(allowed, &[json!(1)]), "expected bindable for {allowed}");
+            assert_eq!(s.remember(allowed, &[json!(1)], basis, || true), Ok(Saved::Added), "{allowed}");
+            assert!(s.allowed(allowed, &[json!(1)]), "{allowed}");
+        }
     }
 
     #[test]

@@ -103,7 +103,10 @@ struct GrantReview {
 
 enum GrantReply {
     Listed(Option<Vec<GrantItem>>),
-    Revoked { ok: bool, entries: Option<Vec<GrantItem>> },
+    Revoked {
+        outcome: grants::RevokeOutcome,
+        entries: Option<Vec<GrantItem>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,15 +315,21 @@ impl Grants {
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
             if !available() {
-                if tx.send(GrantReply::Revoked { ok: false, entries: None }).is_ok() {
+                if tx
+                    .send(GrantReply::Revoked {
+                        outcome: grants::RevokeOutcome::Failed,
+                        entries: None,
+                    })
+                    .is_ok()
+                {
                     ctx.request_repaint();
                 }
                 return;
             }
             let reply = run_grants(move || {
-                let ok = grants::revoke(owner, &id);
+                let outcome = grants::revoke_outcome(owner, &id);
                 let entries = grants::list(owner).map(normalize_entries);
-                GrantReply::Revoked { ok, entries }
+                GrantReply::Revoked { outcome, entries }
             })
             .await;
             if let Some(reply) = reply {
@@ -391,7 +400,7 @@ impl Grants {
                 }
             }
             GrantReply::Revoked {
-                ok: true,
+                outcome: grants::RevokeOutcome::Removed | grants::RevokeOutcome::NotFound,
                 entries: Some(entries),
             } => {
                 self.entries = Some(entries);
@@ -399,14 +408,17 @@ impl Grants {
                 self.notice = GrantNotice::Revoked;
             }
             GrantReply::Revoked {
-                ok: true,
+                outcome: grants::RevokeOutcome::Removed | grants::RevokeOutcome::NotFound,
                 entries: None,
             } => {
                 self.entries = None;
                 self.refresh_error = false;
                 self.notice = GrantNotice::RevokedUnverified;
             }
-            GrantReply::Revoked { ok: false, entries } => {
+            GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Failed,
+                entries,
+            } => {
                 self.entries = entries;
                 self.refresh_error = false;
                 self.notice = GrantNotice::RevokeFailed;
@@ -1010,7 +1022,13 @@ mod grants_tests {
         assert!(page.grants.entries.is_none());
         assert!(page.grants.pending.is_none());
         assert_eq!(page.grants.notice, GrantNotice::Unknown);
-        assert!(tx.send(GrantReply::Revoked { ok: true, entries: Some(vec![]) }).is_err());
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![]),
+            })
+            .is_err()
+        );
 
         // Switching account resets notice/entries and ignores stale replies from the old owner.
         let (stale, tx) = grant_job(101, false);
@@ -1031,7 +1049,54 @@ mod grants_tests {
 
         let (job, tx) = grant_job(55, true);
         page.grants.pending = Some(job);
-        assert!(tx.send(GrantReply::Revoked { ok: false, entries: Some(vec![sample_item("1111222233334444", false)]) }).is_ok());
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![]),
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(55)));
+        assert_eq!(page.grants.notice, GrantNotice::Revoked);
+        assert_eq!(page.grants.entries.as_ref().map(Vec::len), Some(0));
+
+        // An already-absent grant (NotFound) still ran a clean barrier and must
+        // refresh cleanly without showing a false failure banner.
+        let (job, tx) = grant_job(55, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::NotFound,
+                entries: Some(vec![sample_item("aaaa1111bbbb2222", false)]),
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(55)));
+        assert_eq!(page.grants.notice, GrantNotice::Revoked);
+        assert_eq!(page.grants.entries.as_ref().map(Vec::len), Some(1));
+
+        let (job, tx) = grant_job(55, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::NotFound,
+                entries: None,
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(55)));
+        assert_eq!(page.grants.notice, GrantNotice::RevokedUnverified);
+        assert!(page.grants.entries.is_none());
+
+        let (job, tx) = grant_job(55, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Failed,
+                entries: Some(vec![sample_item("1111222233334444", false)]),
+            })
+            .is_ok()
+        );
         assert!(page.grants.collect(Some(55)));
         assert_eq!(page.grants.notice, GrantNotice::RevokeFailed);
         assert_eq!(page.grants.entries.as_ref().map(Vec::len), Some(1));
@@ -1049,6 +1114,26 @@ mod grants_tests {
         assert!(page.grants.collect(Some(55)));
         assert_eq!(page.grants.notice, GrantNotice::Unknown);
         assert!(page.grants.refresh_error);
+    }
+
+    #[test]
+    fn local_bridge_read_grant_renders_friendly_label() {
+        let friendly = t!("Local read-only connection");
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        assert_eq!(controls::grant_method_label("local_bridge_read"), friendly);
+        assert!(!controls::grant_method_label("local_bridge_read").contains("local_bridge_read"));
+        assert_eq!(
+            controls::grant_scope_detail("local_bridge_read", id),
+            format!("{friendly} · #01234567")
+        );
+
+        assert_eq!(controls::grant_method_label("apply_profile"), "apply_profile");
+        assert_eq!(
+            controls::grant_scope_detail("apply_profile", id),
+            t!("Method {method} · #{hash}", method = "apply_profile", hash = "01234567")
+        );
+        assert_eq!(controls::grant_method_label("bad\u{202e}x"), t!("Unknown"));
     }
 
     #[tokio::test]
@@ -1163,7 +1248,13 @@ mod grants_tests {
         assert_eq!(page.grants.owner, Some(8));
         assert!(page.grants.entries.is_none() && page.grants.review.is_none() && page.grants.pending.is_none());
         assert_eq!(page.grants.notice, GrantNotice::Start);
-        assert!(tx.send(GrantReply::Revoked { ok: true, entries: Some(vec![]) }).is_err());
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![]),
+            })
+            .is_err()
+        );
 
         assert_eq!(page.prepare_frame(None, true, false, true), FrameAction::FocusBack);
         assert!(!page.grants.open);

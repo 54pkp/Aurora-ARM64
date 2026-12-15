@@ -47,6 +47,28 @@ pub(super) fn grant_id(id: &str) -> Id {
     qa_id("decky-manage-grant").with(id)
 }
 
+const LOCAL_BRIDGE_READ: &str = "local_bridge_read";
+
+pub(super) fn grant_method_label(method: &str) -> &str {
+    if method == LOCAL_BRIDGE_READ {
+        t!("Local read-only connection")
+    } else if displayable(method) {
+        method
+    } else {
+        t!("Unknown")
+    }
+}
+
+pub(super) fn grant_scope_detail(method: &str, id: &str) -> String {
+    let label = grant_method_label(method);
+    let hash = short_hash(id);
+    if method == LOCAL_BRIDGE_READ {
+        format!("{label} · #{hash}")
+    } else {
+        t!("Method {method} · #{hash}", method = label, hash = hash)
+    }
+}
+
 pub(super) fn short_hash(id: &str) -> String {
     if id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return id[..8].to_ascii_lowercase();
@@ -603,11 +625,7 @@ pub(super) fn grants_list(
         } else {
             t!("Unknown")
         };
-        let method = if displayable(&entry.method) {
-            entry.method.as_str()
-        } else {
-            t!("Unknown")
-        };
+        let method = grant_method_label(&entry.method);
         let hash = short_hash(&entry.id);
         let scope = if entry.root { t!("Root access") } else { t!("Standard") };
         let detail = t!(
@@ -642,15 +660,9 @@ impl GrantReview {
         } else {
             t!("Unknown")
         };
-        let method = if displayable(&self.entry.method) {
-            self.entry.method.as_str()
-        } else {
-            t!("Unknown")
-        };
-        let hash = short_hash(&self.entry.id);
         let identity = t!("{name} · {version}", name = name, version = version);
         detail_text(rows, &identity);
-        let scope = t!("Method {method} · #{hash}", method = method, hash = hash);
+        let scope = grant_scope_detail(&self.entry.method, &self.entry.id);
         detail_text(rows, &scope);
         if self.entry.root {
             rows.note(t!("This plugin requests root access."));

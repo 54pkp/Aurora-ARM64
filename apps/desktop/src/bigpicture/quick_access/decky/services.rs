@@ -64,7 +64,7 @@ fn tool(name: &str, display: &str) -> Option<Value> {
     Some(json!({"strToolName":title(name)?,"strDisplayName":title(display)?}))
 }
 
-fn registered(builds: impl IntoIterator<Item = (String, String)>) -> Option<Value> {
+fn registered(builds: impl IntoIterator<Item = (String, String)>, verified_root: bool) -> Option<Value> {
     let mut list = Vec::new();
     for (name, display) in builds {
         let Some(item) = tool(&name, &display) else { continue };
@@ -79,9 +79,9 @@ fn registered(builds: impl IntoIterator<Item = (String, String)>) -> Option<Valu
         }
         list.push(item);
     }
-    // A failed discovery and a truly empty installation have the same
-    // return value. Don't advertise an empty list as a successful scan.
-    (!list.is_empty()).then_some(Value::Array(list))
+    // Only advertise an empty tool list when a real Steam root was verified;
+    // otherwise an empty discovery result still fails closed as unavailable.
+    (!list.is_empty() || verified_root).then_some(Value::Array(list))
 }
 
 fn details(snapshot: &Value, row: &Value) -> Option<Value> {
@@ -125,7 +125,7 @@ pub(super) fn answer(snapshot: &Value, method: &str, args: &Value) -> Option<Val
                 }
             }
             let list = snapshot.get(TOOLS)?.as_array()?;
-            if list.is_empty() || list.len() > MAX_TOOLS {
+            if list.len() > MAX_TOOLS {
                 return None;
             }
             let rows = list
@@ -209,19 +209,48 @@ fn add_tools(snapshot: &mut Value, tools: Value, pins: &BTreeMap<u32, String>, l
     snapshot[TOOLS] = tools;
 }
 
+fn has_steam_root() -> bool {
+    local::find_steam_root().is_some_and(|root| root.join("steamapps").is_dir())
+}
+
+fn eligible(snapshot: &Value) -> bool {
+    snapshot.is_object()
+        && snapshot["syntheticOnly"] != true
+        && snapshot.get(TOOLS).is_none()
+        && (snapshot["readOnly"] == true
+            || snapshot["apps"].is_array()
+            || snapshot["game"].is_object())
+}
+
+fn extend_with(
+    snapshot: &mut Value,
+    verified_root: bool,
+    builds: impl IntoIterator<Item = (String, String)>,
+    pins: &BTreeMap<u32, String>,
+    limit: usize,
+) {
+    if !eligible(snapshot) {
+        return;
+    }
+    if let Some(tools) = registered(builds, verified_root) {
+        add_tools(snapshot, tools, pins, limit);
+    }
+}
+
 /// Call once on the host's blocking worker before exposing a real plugin.
 /// proton_builds checks installed manifests and caches its read-only scan.
 /// Never call on a paint or service-request path, or in a fixture session.
 pub(super) fn extend(snapshot: &mut Value) {
-    if snapshot["syntheticOnly"] == true
-        || snapshot.get(TOOLS).is_some()
-        || (!snapshot["apps"].is_array() && !snapshot["game"].is_object())
-    {
+    if !eligible(snapshot) {
         return;
     }
-    if let Some(tools) = registered(client::proton_builds()) {
-        add_tools(snapshot, tools, &client::app_protons(), MAX_BYTES);
-    }
+    extend_with(
+        snapshot,
+        has_steam_root(),
+        client::proton_builds(),
+        &client::app_protons(),
+        MAX_BYTES,
+    );
 }
 
 #[cfg(test)]
@@ -241,10 +270,13 @@ mod tests {
     }
 
     fn tools() -> Value {
-        registered([
-            ("proton_11-arm64".into(), "Proton 11.0 (ARM64)".into()),
-            ("GE-Proton10-34".into(), "GE Proton 10".into()),
-        ])
+        registered(
+            [
+                ("proton_11-arm64".into(), "Proton 11.0 (ARM64)".into()),
+                ("GE-Proton10-34".into(), "GE Proton 10".into()),
+            ],
+            false,
+        )
         .unwrap()
     }
 
@@ -347,7 +379,8 @@ mod tests {
     fn unverified_compatibility_is_not_inferred_from_the_global_tool_list() {
         let mut ctx = base();
         assert!(answer(&ctx, "get_compat_tools", &json!({})).is_none());
-        assert!(registered(Vec::new()).is_none());
+        assert!(registered(Vec::new(), false).is_none());
+        assert_eq!(registered(Vec::new(), true), Some(json!([])));
         add_tools(&mut ctx, tools(), &BTreeMap::new(), MAX_BYTES);
         assert_eq!(answer(&ctx, "get_compat_tools", &json!({})), Some(tools()));
         assert_eq!(answer(&ctx, "get_compat_tools", &json!({"appid":10})), Some(tools()));
@@ -358,22 +391,82 @@ mod tests {
 
     #[test]
     fn tool_inventory_drops_paths_secrets_and_unbounded_or_duplicate_rows() {
-        let rows = registered([
-            ("tool".into(), "Tool".into()),
-            ("TOOL".into(), "Duplicate".into()),
-            ("../bin/p".into(), "Path".into()),
-            ("bad".into(), "user@example.invalid".into()),
-            ("bad2".into(), "https://site.invalid".into()),
-            ("bad3".into(), "SteamID:123456".into()),
-            ("@native".into(), "Native".into()),
-        ]);
+        let rows = registered(
+            [
+                ("tool".into(), "Tool".into()),
+                ("TOOL".into(), "Duplicate".into()),
+                ("../bin/p".into(), "Path".into()),
+                ("bad".into(), "user@example.invalid".into()),
+                ("bad2".into(), "https://site.invalid".into()),
+                ("bad3".into(), "SteamID:123456".into()),
+                ("@native".into(), "Native".into()),
+            ],
+            false,
+        );
         assert_eq!(rows, Some(json!([{"strToolName":"tool","strDisplayName":"Tool"}])));
-        assert!(registered((0..=MAX_TOOLS).map(|i| (format!("p{i}"), "Proton".into()))).is_none());
+        assert!(registered((0..=MAX_TOOLS).map(|i| (format!("p{i}"), "Proton".into())), false).is_none());
+        assert!(registered((0..=MAX_TOOLS).map(|i| (format!("p{i}"), "Proton".into())), true).is_none());
         let mut ctx = base();
         ctx[TOOLS] = json!([{"strToolName":"tool","strDisplayName":"Tool","path":"/private"}]);
         assert_eq!(answer(&ctx, "get_compat_tools", &json!({})), rows);
         ctx[TOOLS] = json!([]);
+        assert_eq!(answer(&ctx, "get_compat_tools", &json!({})), Some(json!([])));
+        ctx[TOOLS] = Value::Null;
         assert!(answer(&ctx, "get_compat_tools", &json!({})).is_none());
+        ctx[TOOLS] = json!([{"strToolName":"bad name","strDisplayName":"Tool"}]);
+        assert!(answer(&ctx, "get_compat_tools", &json!({})).is_none());
+    }
+
+    #[test]
+    fn verified_empty_steam_root_and_omitted_apps_still_add_compat_tools() {
+        // Real snapshot shape when `apps` was omitted due to MAX_BYTES and no game is running.
+        let omitted_apps = json!({
+            "readOnly": true,
+            "language": "english",
+            "game": null,
+            "viewedAppId": null,
+            "runtime": {"running": false}
+        });
+
+        let mut verified_empty = omitted_apps.clone();
+        extend_with(&mut verified_empty, true, Vec::new(), &BTreeMap::new(), MAX_BYTES);
+        assert_eq!(verified_empty.get(TOOLS), Some(&json!([])));
+        assert_eq!(answer(&verified_empty, "get_compat_tools", &json!({})), Some(json!([])));
+
+        let mut unverified_empty = omitted_apps.clone();
+        extend_with(&mut unverified_empty, false, Vec::new(), &BTreeMap::new(), MAX_BYTES);
+        assert!(unverified_empty.get(TOOLS).is_none());
+        assert!(answer(&unverified_empty, "get_compat_tools", &json!({})).is_none());
+
+        let mut populated = omitted_apps.clone();
+        extend_with(
+            &mut populated,
+            true,
+            [("GE-Proton10-34".into(), "GE Proton 10".into())],
+            &BTreeMap::new(),
+            MAX_BYTES,
+        );
+        assert_eq!(
+            answer(&populated, "get_compat_tools", &json!({})),
+            Some(json!([{"strToolName":"GE-Proton10-34","strDisplayName":"GE Proton 10"}]))
+        );
+
+        // Oversized or over-budget tool lists still fail closed (no compatTools added).
+        let mut oversized = omitted_apps.clone();
+        extend_with(
+            &mut oversized,
+            true,
+            (0..=MAX_TOOLS).map(|i| (format!("p{i}"), "Proton".into())),
+            &BTreeMap::new(),
+            MAX_BYTES,
+        );
+        assert!(oversized.get(TOOLS).is_none());
+        assert!(answer(&oversized, "get_compat_tools", &json!({})).is_none());
+
+        let mut over_budget = omitted_apps;
+        extend_with(&mut over_budget, true, Vec::new(), &BTreeMap::new(), 16);
+        assert!(over_budget.get(TOOLS).is_none());
+        assert!(answer(&over_budget, "get_compat_tools", &json!({})).is_none());
     }
 
     #[test]

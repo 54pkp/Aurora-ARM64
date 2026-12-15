@@ -67,16 +67,21 @@ pub(super) enum ProtocolError {
     UnknownType,
 }
 
-// Only newline/tab/CR are allowed inside Markdown bodies; everything else that
-// is a control, line separator or bidirectional/zero-width character is refused.
+// Only newline/tab/CR and emoji joiner/variation-selector codepoints
+// (U+200D, U+FE0F) are allowed inside Markdown bodies; everything else that is
+// a control, line separator or bidirectional/zero-width character is refused.
 fn inert_text(text: &str, max_chars: usize, multiline: bool) -> bool {
     text.chars().count() <= max_chars
         && !text.chars().any(|c| {
             (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
+                || (!multiline && matches!(c, '\u{200d}' | '\u{fe0f}'))
                 || matches!(
                     c,
                     '\u{061c}'
-                        | '\u{200b}'..='\u{200f}'
+                        | '\u{200b}'
+                        | '\u{200c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
                         | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}'
                         | '\u{feff}'
@@ -274,11 +279,18 @@ fn project_progress(value: &Value) -> Result<Value, ProtocolError> {
     if name.is_empty() {
         return Err(ProtocolError::Invalid);
     }
-    let progress = map.get("progress").and_then(Value::as_u64).filter(|value| *value <= 100).ok_or(ProtocolError::Invalid)?;
+    let progress = match map.get("progress") {
+        None | Some(Value::Null) if state == "Extracting" => Value::Null,
+        Some(value) => {
+            let pct = value.as_u64().filter(|value| *value <= 100).ok_or(ProtocolError::Invalid)?;
+            json!(pct)
+        }
+        None => return Err(ProtocolError::Invalid),
+    };
     let mut out = Map::new();
     out.insert("name".into(), Value::String(name));
     out.insert("state".into(), Value::String(state.to_owned()));
-    out.insert("progress".into(), json!(progress));
+    out.insert("progress".into(), progress);
     if let Some(flavor) = string(map, "flavor") {
         if !valid_flavor(flavor) {
             return Err(ProtocolError::Invalid);
@@ -398,11 +410,12 @@ fn tool_name_ok(name: &str) -> bool {
 }
 
 /// Rebuild the only client -> backend frame from the host's trusted snapshot.
-/// Returns None when the trusted list is missing, empty or malformed; the
-/// caller must show a native error and must not send an empty list.
+/// Accepts a verified empty `[]` array (real Steam root with 0 custom tools).
+/// Returns None when the trusted list is missing, non-array, oversized, or
+/// malformed; the caller must show a native error.
 pub(super) fn build_request_state(tools: &Value) -> Option<String> {
     let list = tools.as_array()?;
-    if list.is_empty() || list.len() > MAX_TOOLS {
+    if list.len() > MAX_TOOLS {
         return None;
     }
     let mut out = Vec::with_capacity(list.len());
@@ -571,8 +584,14 @@ mod tests {
         assert_eq!(value["available_compat_tools"].as_array().unwrap().len(), 2);
         assert_eq!(value["available_compat_tools"][0]["strToolName"], "ProtonGE");
         assert!(value.get("available_compat_tools").is_some());
-        // The page's own list is never used; only the host snapshot builds this.
-        assert_eq!(build_request_state(&json!([])), None);
+        // Verified empty array from a real Steam root with 0 tools is accepted.
+        let empty_text = build_request_state(&json!([])).unwrap();
+        let empty_value: Value = serde_json::from_str(&empty_text).unwrap();
+        assert_eq!(empty_value["type"], "RequestState");
+        assert_eq!(empty_value["available_compat_tools"], json!([]));
+
+        // Missing/non-array, malformed, or oversized tool lists still fail closed.
+        assert_eq!(build_request_state(&Value::Null), None);
         assert_eq!(build_request_state(&json!("not-an-array")), None);
         assert_eq!(build_request_state(&json!([{"strToolName": "bad name", "strDisplayName": "x"}])), None);
         assert_eq!(build_request_state(&json!([{"strToolName": "ProtonGE"}])), None);
@@ -744,5 +763,97 @@ mod tests {
             assert!(requests.allow(now + Duration::from_secs(10 + 2 * u64::from(i))));
         }
         assert!(!requests.allow(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn release_body_allows_emoji_zwj_and_variation_selector_only_in_multiline_text() {
+        let mut ok = empty_state();
+        let body = "Release notes \u{1f469}\u{200d}\u{1f4bb} and \u{26a0}\u{fe0f}\n- fixed";
+        ok["app_state"]["available_flavors"] = json!([{
+            "flavor": "ProtonGE",
+            "releases": [{"url": "https://github.com/x/y/releases/tag/1", "tag_name": "GE-1", "name": "GE", "body": body}]
+        }]);
+        let BackendFrame::UpdateState(projected) = backend_frame(&ok.to_string()).unwrap() else {
+            panic!("expected UpdateState");
+        };
+        assert_eq!(projected["app_state"]["available_flavors"][0]["releases"][0]["body"], body);
+
+        // Other zero-width and bidi control characters remain rejected even in multiline bodies.
+        for bad_char in ['\u{200b}', '\u{200c}', '\u{200e}', '\u{200f}', '\u{202e}'] {
+            let mut bad = empty_state();
+            bad["app_state"]["available_flavors"] = json!([{
+                "flavor": "ProtonGE",
+                "releases": [{"url": "https://github.com/x/y/releases/tag/1", "tag_name": "GE-1", "name": "GE", "body": format!("bad{bad_char}body")}]
+            }]);
+            assert_eq!(backend_frame(&bad.to_string()).err(), Some(ProtocolError::Invalid), "{bad_char:?}");
+        }
+
+        // ZWJ and variation selector are rejected in single-line fields.
+        for ch in ['\u{200d}', '\u{fe0f}'] {
+            let mut bad_tool = empty_state();
+            bad_tool["app_state"]["installed_compatibility_tools"] = json!([{
+                "flavor": "ProtonGE",
+                "display_name": format!("GE{ch}Proton"),
+                "requires_restart": false,
+                "used_by_games": []
+            }]);
+            assert_eq!(backend_frame(&bad_tool.to_string()).err(), Some(ProtocolError::Invalid));
+
+            let mut bad_release_name = empty_state();
+            bad_release_name["app_state"]["available_flavors"] = json!([{
+                "flavor": "ProtonGE",
+                "releases": [{"url": "https://github.com/x/y/releases/tag/1", "tag_name": "GE-1", "name": format!("GE{ch}1"), "body": ""}]
+            }]);
+            assert_eq!(backend_frame(&bad_release_name.to_string()).err(), Some(ProtocolError::Invalid));
+
+            let notif = json!({"type": "Notification", "notification": format!("Done{ch}")});
+            assert_eq!(backend_frame(&notif.to_string()).err(), Some(ProtocolError::Invalid));
+
+            assert_eq!(
+                build_request_state(&json!([{"strToolName": "ProtonGE", "strDisplayName": format!("GE{ch}Proton")}])),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn extracting_progress_allows_null_or_missing_but_other_states_require_percent() {
+        for extracting in [
+            json!({"name": "GE-Proton10-1", "state": "Extracting", "progress": null}),
+            json!({"name": "GE-Proton10-1", "state": "Extracting"}),
+        ] {
+            let mut frame = empty_state();
+            frame["app_state"]["in_progress"] = extracting;
+            let BackendFrame::UpdateState(projected) = backend_frame(&frame.to_string()).unwrap() else {
+                panic!("expected UpdateState");
+            };
+            assert_eq!(projected["app_state"]["in_progress"]["state"], "Extracting");
+            assert!(projected["app_state"]["in_progress"]["progress"].is_null());
+        }
+
+        // Numeric percentage during Extracting is still accepted and preserved.
+        let mut with_pct = empty_state();
+        with_pct["app_state"]["in_progress"] = json!({"name": "GE-Proton10-1", "state": "Extracting", "progress": 50});
+        let BackendFrame::UpdateState(projected) = backend_frame(&with_pct.to_string()).unwrap() else {
+            panic!("expected UpdateState");
+        };
+        assert_eq!(projected["app_state"]["in_progress"]["progress"], 50);
+
+        // Non-number progress during Extracting still fails closed.
+        let mut bad_type = empty_state();
+        bad_type["app_state"]["in_progress"] = json!({"name": "GE-Proton10-1", "state": "Extracting", "progress": "50"});
+        assert_eq!(backend_frame(&bad_type.to_string()).err(), Some(ProtocolError::Invalid));
+
+        // Non-Extracting states still require a valid 0..=100 progress integer.
+        for state in ["Waiting", "Downloading", "Cancelling"] {
+            for in_progress in [
+                json!({"name": "GE-Proton10-1", "state": state, "progress": null}),
+                json!({"name": "GE-Proton10-1", "state": state}),
+            ] {
+                let mut bad = empty_state();
+                bad["app_state"]["in_progress"] = in_progress;
+                assert_eq!(backend_frame(&bad.to_string()).err(), Some(ProtocolError::Invalid), "{state}");
+            }
+        }
     }
 }
