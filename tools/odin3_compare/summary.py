@@ -289,6 +289,28 @@ def phase_summary(phases):
     return result
 
 
+def menu_path(run):
+    """One deduplicated ID alone says nothing about the menu's scanout path."""
+    menu = run["phases"]["menu"]
+    if menu["zero"]:
+        return menu["consistent"]
+    planes = menu.get("planes", [])
+    if (menu.get("verdict") != "no-zero-copy" or not menu["presented"]
+            or type(menu.get("observations")) is not int or menu["observations"] < 3
+            or len(planes) != 1 or len(planes[0]) != 8):
+        return False
+    plane, fmt, rotation, modifier, w, h, dw, dh = planes[0]
+    # The compositor may present a portrait menu over a landscape workload.
+    transform = run["conditions"]["output_transform"]
+    return (all(type(x) is int for x in (plane, rotation, w, h, dw, dh))
+            and 0 < plane < 2**32 and isinstance(fmt, str) and len(fmt.strip()) == 4
+            and isinstance(modifier, str) and bool(modifier.strip())
+            and (dw, dh) == (1080, 1920)
+            and ((w, h, rotation) == (1080, 1920, 1)
+                 or ((w, h) == (1920, 1080) and rotation in (2, 8)
+                     and (transform is None or rotation == 1 << transform))))
+
+
 def aggregate(runs):
     first = runs[0]
     warnings = list(dict.fromkeys(w for r in runs for w in r["warnings"]))
@@ -325,8 +347,7 @@ def aggregate(runs):
         row["zero_copy_interruption_runs"] = sum(r["zero_copy_interruption"] is True for r in runs)
         row["menu_all_zero_copy_runs"] = sum(r["zero_copy_interruption"] is False for r in runs)
         row["recovered_runs"] = sum(r["phases"]["full"]["consistent"]
-                                    and r["phases"]["menu"]["presented"] > 0
-                                    and len(r["phases"]["menu"].get("planes", [])) == 1
+                                    and menu_path(r)
                                     and (r["conditions"]["trace"] == "off"
                                          or aligned(r["phases"]["menu"]))
                                     and r["phases"]["resumed"]["consistent"] for r in runs)

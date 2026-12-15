@@ -38,7 +38,16 @@ original=${XDG_CONFIG_HOME:-$HOME/.config}
 export XDG_CONFIG_HOME="$original/aurora-odin/kwin"
 (umask 077; mkdir -p "$XDG_CONFIG_HOME")
 if [ "$AURORA_WAYLAND_SESSION" = drm ] && [ -f "$original/kwinoutputconfig.json" ] && [ ! -e "$XDG_CONFIG_HOME/kwinoutputconfig.json" ]; then
-  (umask 077; set -C; cat "$original/kwinoutputconfig.json" > "$XDG_CONFIG_HOME/kwinoutputconfig.json")
+  # Publish only a complete seed. A failed copy must not block the next login.
+  (
+    umask 077
+    seed=$(mktemp -- "$XDG_CONFIG_HOME/.kwinoutputconfig.XXXXXX")
+    trap 'rm -f -- "$seed"' 0
+    trap 'exit 1' HUP INT TERM
+    cat "$original/kwinoutputconfig.json" > "$seed" || exit 1
+    [ -s "$seed" ] || { echo "Empty KWin output configuration" >&2; exit 1; }
+    ln -T -- "$seed" "$XDG_CONFIG_HOME/kwinoutputconfig.json"
+  )
 fi
 # KWin splits this argument as a command. The constant relative path avoids
 # interpreting names from the installation path as command arguments.

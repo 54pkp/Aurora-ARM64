@@ -98,6 +98,44 @@ class RankingTests(unittest.TestCase):
         doc["runs"].append({"compositor": "kwin", "exit_code": 1})
         self.assertEqual(review(doc)["status"], "order_unknown")
 
+    def test_menu_needs_a_complete_observed_plane(self):
+        for change in (dict(planes=[[47]]), dict(observations=0), dict(verdict="conflicting"),
+                       dict(hardware=59), dict(planes=[[47, "XR24", 8, "0x1", 1080, 1920, 1080, 1920]])):
+            with self.subTest(change=change):
+                doc = pilot()
+                doc["runs"][1]["phases"]["menu"].update(change)
+                case = review(doc)
+                self.assertIsNone(case["choice"])
+                self.assertIn("physical_path", case["gaps"])
+
+    def test_losses_in_stable_segments_do_not_count_as_complete(self):
+        for stage in ("full", "menu", "resumed", None):
+            with self.subTest(stage=stage):
+                doc = pilot()
+                for r in doc["runs"]:
+                    r["totals"].update(submitted=181, discarded=1)
+                    if stage:
+                        r["phases"][stage]["submitted"] += 1
+                self.assertEqual(review(doc)["choice"], None if stage else "sway-vk.on")
+
+    def test_continuous_menu_has_no_recovery_advantage(self):
+        doc = pilot()
+        for r in doc["runs"]:
+            r["zero_copy_interruption"] = True
+        self.assertEqual(review(doc)["choice"], "sway-vk.on")
+        for i, r in enumerate(doc["runs"]):
+            r["phases"]["menu"] = copy.deepcopy(r["phases"]["full"])
+            r["totals"]["zero_copy"] = 180
+            r["zero_copy_interruption"] = False
+            if i == 0:
+                self.assertIn("physical_path", review(doc)["gaps"])
+        # A post-close delay cannot reverse a comparison with no interruption.
+        doc["runs"][1].update(sustained_zero_after_close_ms=80, paced_zero_after_close_ms=80)
+        self.assertEqual(review(doc)["choice"], "sway-vk.on")
+        for r in doc["runs"]:
+            r["selection"]["input_to_photon_ms"] = 12
+        self.assertIsNone(review(doc)["choice"])
+
     def test_missing_phase_timing_is_not_a_win(self):
         for key in ("interval_ms", "latency_ms"):
             doc = pilot()

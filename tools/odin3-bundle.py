@@ -166,10 +166,21 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
                 recorded[new] = info
 
 
+def publish(archive, outpath, sums, sha):
+    # Finish both writes before exposing either name. Links never overwrite.
+    checksum = archive.with_name("checksum")
+    line = f"{sha}  {outpath.name}\n".encode("utf8")
+    with checksum.open("xb") as fp:
+        require(fp.write(line) == len(line), "short checksum write")
+    os.link(archive, outpath)
+    os.link(checksum, sums)
+
+
 def build(args):
     outpath = args.output
     sums = outpath.with_name(outpath.name + ".sha256")
-    require(not outpath.exists() and not sums.exists(), "output already exists")
+    for path in (outpath, sums):
+        require(not path.exists() and not path.is_symlink(), "output already exists")
     recorded = {}
     with tempfile.TemporaryDirectory(dir=outpath.parent) as stage:
         archive = Path(stage) / "bundle"
@@ -243,9 +254,7 @@ def build(args):
             require(recorded[PurePosixPath("Aurora", f)].isfile(), "missing notices")
         with archive.open("rb") as fp:
             sha = digest(fp)
-        os.link(archive, outpath)
-        with sums.open("x", encoding="utf8", newline="\n") as fp:
-            fp.write(f"{sha}  {outpath.name}\n")
+        publish(archive, outpath, sums, sha)
         print(sha, len(recorded), outpath.stat().st_size)
 
 

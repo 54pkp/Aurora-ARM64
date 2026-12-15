@@ -631,6 +631,22 @@ class SyntheticComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare([dict(doc, runs=[dict(r, panel_timing={})])])
 
+    def test_panel_timing_rejects_out_of_range_exact_rates(self):
+        doc = self.panel()
+        row = doc["runs"][0]
+        for h, v, hz in ((65535, 2000, 120), (1250, 65535, 60),
+                         (65536, 2000, 120), (1250, 65536, 120), (1250, 2000, 90)):
+            with self.subTest(h=h, v=v, hz=hz):
+                row.update(output_hz=hz, panel_timing=dict(
+                    width=1080, height=1920, htotal=h, vtotal=v,
+                    clock_khz=h * v * hz // 1000, refresh_mhz=hz * 1000))
+                if max(h, v) == 65535:
+                    self.assertEqual(compare([doc])["groups"][0]["conditions"]["panel_timing"],
+                                     row["panel_timing"])
+                else:
+                    with self.assertRaises(ValueError):
+                        compare([doc])
+
     def test_virtual_feedback_is_not_panel_latency(self):
         kwin = self.egl(name="kwin", interval=[16.667]*3, reported_ns=[16666666])
         sway = self.egl(reported_ns=[0], interval=[16.667, 16.7, 16.8])

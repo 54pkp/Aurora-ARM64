@@ -306,6 +306,48 @@ def verify_shell_graphics(pid, env):
     )
 
 
+def finish_kwin(game, server, names, blocked, info):
+    errors = []
+    try:
+        if game and game.poll() is None:
+            game.terminate()
+            game.wait(2)
+    except (OSError, subprocess.TimeoutExpired):
+        errors.append("game_stop")
+
+    try:
+        for pid, name in names().items():
+            try:
+                if name == "aurora" and proc(pid, "exe").resolve() == root / "aurora":
+                    os.kill(pid, 15)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                errors.append("client_stop")
+    except OSError:
+        errors.append("client_stop")
+
+    try:
+        try:
+            info["exit"] = server.wait(4)
+        except subprocess.TimeoutExpired:
+            errors.append("server_timeout")
+            server.terminate()
+            info["exit"] = server.wait(2)
+    except (OSError, subprocess.TimeoutExpired):
+        errors.append("server_stop")
+
+    try:
+        remaining = ({"aurora", "kwin_wayland"} | blocked).intersection(names().values())
+        info["clean"] = not remaining and "game_stop" not in errors and "exit" in info
+    except OSError:
+        errors.append("process_check")
+        info["clean"] = False
+    if errors:
+        info["cleanup_errors"] = errors
+    return info["clean"] and not errors and info.get("exit") == 0
+
+
 def kwin_session(args, probe):
     names = probe["processes"]
     blocked = prohibited - {"kwin_wayland"} | {"sway"}
@@ -394,21 +436,7 @@ def kwin_session(args, probe):
             ][-6:]
             info["result"] = trace(output)[:100]
         finally:
-            if game and game.poll() is None:
-                game.terminate()
-                game.wait(2)
-            for pid, name in names().items():
-                if name == "aurora" and proc(pid, "exe").resolve() == root / "aurora":
-                    os.kill(pid, 15)
-            try:
-                info["exit"] = server.wait(4)
-            except subprocess.TimeoutExpired:
-                server.terminate()
-                server.wait(2)
-                ok = False
-            info["clean"] = not ({"aurora", "kwin_wayland"} | blocked).intersection(
-                names().values()
-            )
+            ok = finish_kwin(game, server, names, blocked, info) and ok
             print(json.dumps(info, sort_keys=True))
     return 0 if ok and info["clean"] else 1
 

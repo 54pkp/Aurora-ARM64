@@ -223,7 +223,11 @@ def timed(row, scope, *sources):
         mode = {k: count(src[k], True) for k in
                 ("width", "height", "refresh_mhz", "clock_khz", "htotal", "vtotal")}
         h, v = mode["htotal"], mode["vtotal"]
-        require((mode["width"], mode["height"]) == (1080, 1920) and h >= 1080 and v >= 1920
+        # Mirror the physical collector's KMS field widths, even for exact rates.
+        require((mode["width"], mode["height"]) == (1080, 1920)
+                and 1080 <= h <= 65535 and 1920 <= v <= 65535
+                and conditions["output_hz"] in (60, 120)
+                and all(value < 2**32 for value in mode.values())
                 and abs(mode["refresh_mhz"] - conditions["output_hz"] * 1000) < 500
                 and mode["refresh_mhz"] == (mode["clock_khz"] * 1000000 // h + v // 2) // v,
                 "内屏活动模式与目标或像素时钟不符")

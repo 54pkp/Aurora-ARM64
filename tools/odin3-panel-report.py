@@ -238,6 +238,13 @@ def summarize(trial):
         }
         require("interval_ms" in entry, "missing phase percentiles")
         intervals(entry, stats)
+        # wp_presentation refresh periods, never the absolute presentation times.
+        if "refresh_ns" in entry:
+            periods = entry["refresh_ns"]
+            require(isinstance(periods, list) and 0 < len(periods) <= entry["presented"]
+                    and all(count(t) and t < 2**32 for t in periods)
+                    and periods == sorted(set(periods)), "invalid refresh periods")
+            stats["refresh_ns"] = periods
         losses = stats["submitted"] - stats["presented"]
         for key in ("discarded", "timed_out"):
             if key in entry:

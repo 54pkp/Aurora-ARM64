@@ -48,6 +48,19 @@ def example_trial():
 
 
 class PanelEvidence(unittest.TestCase):
+    def test_refresh_periods_survive_without_feedback_timestamps(self):
+        trial = example_trial()
+        phase = trial["report"]["phases"]["menu"]
+        self.assertNotIn("refresh_ns", panel["summarize"](trial)["phases"]["menu"])
+        phase["refresh_ns"] = [0, 8333333]
+        out = panel["summarize"](trial)["phases"]["menu"]
+        self.assertEqual(out["refresh_ns"], [0, 8333333])
+        self.assertFalse({"window_ns", "_feedback", "spacing"} & out.keys())
+        for bad in ([], [True], [-1], [2**32], [1.0], [1, 1], [2, 1], list(range(31))):
+            phase["refresh_ns"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                panel["summarize"](trial)
+
     def test_only_verified_progressive_panel_timing_is_retained(self):
         mode = dict(width=1080, height=1920, refresh_mhz=120160,
                     clock_khz=288384, htotal=1200, vtotal=2000)

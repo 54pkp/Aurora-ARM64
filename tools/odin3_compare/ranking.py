@@ -64,11 +64,13 @@ def _energy(record):
 def _timing(r, evidence):
     pace = r.get("pacing", {})
     gaps = [pace.get("long"), r["totals"]["discarded"], r["totals"]["missed_slots"]]
-    times = [r.get("opening_ms"), r.get("sustained_zero_after_close_ms"),
+    times = [r.get("opening_ms"), r.get("teardown_ms"),
              pace.get("max_interval_ms"), evidence.get("input_to_photon_ms")]
+    if not r["phases"]["menu"]["zero"]:
+        times.extend([r.get("sustained_zero_after_close_ms"), r.get("paced_zero_after_close_ms")])
     if not pace.get("interval_ms"):
         return None
-    times.extend([r.get("paced_zero_after_close_ms"), r.get("teardown_ms"), *pace["interval_ms"][1:]])
+    times.extend(pace["interval_ms"][1:])
     for stage in STAGES:
         p = r["phases"][stage]
         if not p.get("interval_ms") or not p.get("latency_ms") or None in p["latency_ms"]:
@@ -113,7 +115,13 @@ def _review(group, doc, games, margin_ms):
     if not games or not all(verified):
         gaps.append("per_game_scanout")
         result["missing_game_numbers"] = [i for i, ok in enumerate(verified, 1) if not ok]
-    if (not c.get("panel_timing") or group["unknown"] or not c.get("versions")
+    # Match the collector's interruption test, including legacy rows without
+    # the flag. A continuous path and a recovered path have different anchors.
+    menu_paths = {bool(r["phases"]["menu"]["zero"]) for r in runs}
+    if (len(menu_paths) != 1
+            or any(p["submitted"] != p["presented"] or p.get("hardware") != p["presented"]
+                   for r in runs for p in (r["phases"][s] for s in STAGES))
+            or not c.get("panel_timing") or group["unknown"] or not c.get("versions")
             or not c.get("warmup") or c["fps"] != c["output_hz"]
             or not all(c["versions"].get(k) for k in ("client_version", "probe_version"))
             or group.get("kwin_timing_runs") != result["paired_rounds"]
