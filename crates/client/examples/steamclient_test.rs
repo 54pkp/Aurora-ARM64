@@ -57,7 +57,7 @@ fn main() {
                     (Some(args), Ok(side @ ("local" | "cloud"))) => {
                         println!("settling {} conflict(s): keeping the {side} copy", names.len());
                         let (keep_local, keep_cloud) = if side == "local" { (names, vec![]) } else { (vec![], names) };
-                        c.send(Command::CloudSync { app_id, install_dir: dir.clone(), mode: client::cloud::Mode::Sync, keep_local, keep_cloud, then_launch: Some(args) });
+                        c.resolve_cloud(&report, dir.clone(), keep_local, keep_cloud, Some(args));
                     }
                     (Some(_), _) => println!("launch held by a cloud conflict (set STEAMINRUST_TEST_CLOUD=local or cloud)"),
                     _ => {}

@@ -636,6 +636,9 @@ impl Extension for Library {
                     self.cloud_hold = None;
                 }
                 let name = ctx.state.app_name(report.app_id).unwrap_or_default().to_string();
+                if report.review_changed && !report.conflicts.is_empty() {
+                    ctx.toast(t!("The saves changed. Review the latest versions and choose again."));
+                }
                 if let Some(args) = held_launch {
                     if self.cloud_enabled(report.app_id) && !report.conflicts.is_empty() && report.errors.is_empty() {
                         self.cloud_hold = Some(CloudHold { app: report.app_id, args: args.clone(), report: report.clone() });
@@ -1093,8 +1096,8 @@ impl Library {
         let hold = self.cloud_hold.take().expect("checked above");
         let Some(dir) = dir else { return };
         match choice {
-            1 => ctx.send(Command::CloudSync { app_id: app, install_dir: dir, mode: client::cloud::Mode::Sync, keep_local: vec![], keep_cloud: names, then_launch: Some(hold.args) }),
-            2 => ctx.send(Command::CloudSync { app_id: app, install_dir: dir, mode: client::cloud::Mode::Sync, keep_local: names, keep_cloud: vec![], then_launch: Some(hold.args) }),
+            1 => ctx.resolve_cloud(&hold.report, dir, vec![], names, Some(hold.args)),
+            2 => ctx.resolve_cloud(&hold.report, dir, names, vec![], Some(hold.args)),
             3 => ctx.send(Command::LaunchWithoutCloud { app_id: app, install_dir: dir, args: hold.args.without_automatic_cloud() }),
             _ => {}
         }

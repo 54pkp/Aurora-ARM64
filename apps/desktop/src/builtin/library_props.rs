@@ -272,10 +272,10 @@ impl Library {
                 ui.horizontal(|ui| {
                     let names: Vec<String> = r.conflicts.iter().map(|c| c.name.clone()).collect();
                     if w::button(ui, t, Some(icons::DOWNLOAD), t!("Use the cloud's saves"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        ctx.send(Command::CloudSync { app_id: app, install_dir: g.install_dir.clone(), mode: client::cloud::Mode::Sync, keep_local: vec![], keep_cloud: names.clone(), then_launch: None });
+                        ctx.resolve_cloud(r, g.install_dir.clone(), vec![], names.clone(), None);
                     }
                     if w::button(ui, t, Some(icons::DESKTOP), t!("Keep this PC's saves"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        ctx.send(Command::CloudSync { app_id: app, install_dir: g.install_dir.clone(), mode: client::cloud::Mode::Sync, keep_local: names, keep_cloud: vec![], then_launch: None });
+                        ctx.resolve_cloud(r, g.install_dir.clone(), names, vec![], None);
                     }
                 });
             }

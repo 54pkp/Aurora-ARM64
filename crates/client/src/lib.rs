@@ -141,8 +141,8 @@ pub enum Command {
     /// Complete settings for the current account. Global off applies to future
     /// library entries too and never discards per-title exclusions.
     CloudPreferences { account: SteamId, steam_root: Option<PathBuf>, enabled: bool, disabled: Vec<AppId> },
-    /// Sync a game's saves now. Conflicts listed in `keep_local` are uploaded,
-    /// in `keep_cloud` downloaded. `then_launch` starts the game afterwards.
+    /// Sync a game's saves now. Use Client::resolve_cloud to attach the
+    /// report for side choices. Bare names alone cannot authorize writes.
     CloudSync { app_id: AppId, install_dir: PathBuf, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String>, then_launch: Option<LaunchArgs> },
     /// Delete files from a game's Steam Cloud (`CloudFile::raw` names),
     /// then report the cloud again.
@@ -864,8 +864,29 @@ impl Client {
     }
 
     pub fn send(&self, cmd: Command) {
+        self.send_with_review(cmd, None);
+    }
+
+    /// Answer the exact report the player saw, even if newer reports are queued.
+    pub fn resolve_cloud(
+        &self, report: &model::CloudReport, install_dir: PathBuf, keep_local: Vec<String>,
+        keep_cloud: Vec<String>, then_launch: Option<LaunchArgs>,
+    ) {
+        let cmd = Command::CloudSync {
+            app_id: report.app_id, install_dir, mode: cloud::Mode::Sync, keep_local, keep_cloud, then_launch,
+        };
+        // A deserialized or synthetic report must still be treated as an
+        // attempted answer, never as an unqualified "Sync now" request.
+        self.send_with_review(cmd, Some(report.review.clone().unwrap_or_default()));
+    }
+
+    fn send_with_review(&self, cmd: Command, review: Option<Arc<()>>) {
         match &self.tx {
-            ClientTx::Engine(tx, inbox) => { let _ = tx.send(session::Queued::new(cmd, inbox)); }
+            ClientTx::Engine(tx, inbox) => {
+                let mut queued = session::Queued::new(cmd, inbox);
+                queued.cloud_review = review;
+                let _ = tx.send(queued);
+            }
             ClientTx::Custom(tx) => { let _ = tx.send(cmd); }
         }
     }

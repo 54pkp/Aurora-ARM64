@@ -3286,3 +3286,7 @@
 "Adapter unavailable" = "Адаптер недоступен"
 "Wi-Fi" = "Wi-Fi"
 "Steam offline" = "Steam не в сети"
+"Could not recheck these saves. Check Steam Cloud again." = "Не удалось повторно проверить сохранения. Снова проверьте Steam Cloud."
+"Could not verify the conflicting save versions." = "Не удалось проверить версии конфликтующих сохранений."
+"The saves changed. Review the latest versions and choose again." = "Сохранения изменились. Сравните последние версии и выберите заново."
+"The saves changed while you were deciding. Check Steam Cloud again." = "Пока вы выбирали, сохранения изменились. Снова проверьте Steam Cloud."

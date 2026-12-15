@@ -3147,3 +3147,7 @@
 "Adapter unavailable" = "无线网卡不可用"
 "Wi-Fi" = "Wi-Fi"
 "Steam offline" = "Steam 离线"
+"Could not recheck these saves. Check Steam Cloud again." = "无法重新核对存档，请再次检查 Steam 云。"
+"Could not verify the conflicting save versions." = "无法确认有冲突的存档版本。"
+"The saves changed. Review the latest versions and choose again." = "存档已有变化，请查看最新版本后重新选择。"
+"The saves changed while you were deciding. Check Steam Cloud again." = "你选择期间存档发生了变化，请再次检查 Steam 云。"

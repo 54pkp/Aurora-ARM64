@@ -19,6 +19,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod review;
+pub(crate) use review::Review;
+
 /// What to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -627,7 +630,8 @@ fn read_for_upload(path: &Path, expected: &str) -> Result<(Vec<u8>, Vec<u8>), St
     Ok((data, sha))
 }
 
-/// Run a sync. `keep_local` / `keep_cloud` resolve earlier conflicts.
+/// Run an unbound sync. Side choices require Client::resolve_cloud with
+/// the original report. An unbound attempt only returns the current state.
 pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[String], keep_cloud: &[String]) -> CloudReport {
     sync_if(conn, t, mode, keep_local, keep_cloud, &|| true).await
 }
@@ -661,6 +665,19 @@ pub(crate) async fn sync_if(
     keep_local: &[String],
     keep_cloud: &[String],
     valid: &(dyn Fn() -> bool + Sync),
+) -> CloudReport {
+    let mut review = Review::new(t, None, None);
+    sync_reviewed(conn, t, mode, keep_local, keep_cloud, valid, &mut review).await
+}
+
+pub(crate) async fn sync_reviewed(
+    conn: &Connection,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+    review: &mut Review,
 ) -> CloudReport {
     let mut report = CloudReport { app_id: t.app_id, finished: now(), quota_bytes: t.config.as_ref().map(|c| c.quota).unwrap_or(0), ..Default::default() };
     if revoked(&mut report, valid) {
@@ -721,6 +738,7 @@ pub(crate) async fn sync_if(
     let stamp = now();
     let mut uploads: Vec<(String, PathBuf, String)> = Vec::new();
     let mut downloads = Vec::new();
+    let mut conflicts = Vec::new();
 
     for (name, path) in &local {
         if revoked(&mut report, valid) {
@@ -737,14 +755,7 @@ pub(crate) async fn sync_if(
             }
         };
         let r = remote.get(name);
-        let mut plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
-        if plan == Plan::Conflict {
-            if keep_local.contains(name) {
-                plan = Plan::Upload;
-            } else if keep_cloud.contains(name) {
-                plan = Plan::Download;
-            }
-        }
+        let plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
         match plan {
             Plan::Same => {
                 report.up_to_date += 1;
@@ -755,7 +766,13 @@ pub(crate) async fn sync_if(
             Plan::Skip => {}
             Plan::Conflict => {
                 let r = r.expect("conflict needs a cloud file");
-                report.conflicts.push(CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: r.time, local_size: local_size, cloud_size: r.size });
+                let local = local_sha.expect("conflict needs a local file");
+                let row = CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: r.time, local_size, cloud_size: r.size };
+                if !review.observe(&row, path, &local, r, snap.files.get(name)) {
+                    report.errors.push((name.clone(), "Could not verify the conflicting save versions.".into()));
+                }
+                conflicts.push((name, path, r, local));
+                report.conflicts.push(row);
             }
             Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => {
                 if let Some(remote) = r {
@@ -769,6 +786,32 @@ pub(crate) async fn sync_if(
             }
             // Check mode, or the other direction: just count.
             Plan::Download | Plan::Upload => {}
+        }
+    }
+    if revoked(&mut report, valid) || !report.errors.is_empty() {
+        return report;
+    }
+    match review.decide(mode, keep_local, keep_cloud) {
+        review::Decision::Inspect => { if !report.conflicts.is_empty() { return report; } }
+        review::Decision::Refresh => {
+            // Removal or convergence can turn a conflict into an ordinary
+            // upload/download. Even then, never apply the stale answer.
+            report.review_changed = true;
+            if report.conflicts.is_empty() {
+                report.errors.push((String::new(), review::CHANGED.into()));
+            }
+            return report;
+        }
+        review::Decision::Apply => {
+            for (name, path, remote, sha) in conflicts {
+                if keep_local.contains(name) {
+                    // Use exactly the cloud name that was shown and rechecked.
+                    uploads.push((remote.raw.clone(), path.clone(), sha));
+                } else {
+                    downloads.push((name, path, remote, Some(sha)));
+                }
+            }
+            report.conflicts.clear();
         }
     }
     // Do not transfer part of a multi-file save while another file is
@@ -795,7 +838,7 @@ pub(crate) async fn sync_if(
             Ok(done) => {
                 for (name, sha) in done {
                     report.uploaded += 1;
-                    snap.files.insert(name, sha);
+                    snap.files.insert(clean_name(&name), sha);
                 }
             }
             Err(e) => report.errors.push((String::new(), e)),

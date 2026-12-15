@@ -3177,3 +3177,7 @@
 "Adapter unavailable" = "Adaptador no disponible"
 "Wi-Fi" = "Wi-Fi"
 "Steam offline" = "Steam sin conexión"
+"Could not recheck these saves. Check Steam Cloud again." = "No se pudieron volver a verificar las partidas. Vuelve a consultar Steam Cloud."
+"Could not verify the conflicting save versions." = "No se pudieron verificar las versiones en conflicto."
+"The saves changed. Review the latest versions and choose again." = "Las partidas han cambiado. Revisa las últimas versiones y vuelve a elegir."
+"The saves changed while you were deciding. Check Steam Cloud again." = "Las partidas han cambiado mientras decidías. Vuelve a consultar Steam Cloud."

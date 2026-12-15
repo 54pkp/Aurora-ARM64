@@ -213,6 +213,12 @@ impl<'a> Ctx<'a> {
     pub fn send(&self, cmd: Command) {
         self.client.send(cmd);
     }
+    pub fn resolve_cloud(
+        &self, report: &model::CloudReport, install_dir: std::path::PathBuf, keep_local: Vec<String>,
+        keep_cloud: Vec<String>, then_launch: Option<client::LaunchArgs>,
+    ) {
+        self.client.resolve_cloud(report, install_dir, keep_local, keep_cloud, then_launch);
+    }
     pub fn act(&mut self, a: Action) {
         self.actions.push(a);
     }

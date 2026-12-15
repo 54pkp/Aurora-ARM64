@@ -169,6 +169,11 @@ pub struct CloudReport {
     pub up_to_date: u32,
     /// Files changed both here and in the cloud since the last sync.
     pub conflicts: Vec<CloudConflict>,
+    /// Identity of this presentation only. No hashes or paths in the receipt.
+    #[serde(skip)]
+    pub review: Option<std::sync::Arc<()>>,
+    #[serde(skip)]
+    pub review_changed: bool,
     /// Files that couldn't be synced, with the reason.
     pub errors: Vec<(String, String)>,
     pub cloud_files: u32,

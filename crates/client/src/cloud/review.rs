@@ -1,0 +1,300 @@
+//! A side choice belongs to one observed set of saves. Only an opaque,
+//! process-local receipt leaves the engine. Never log or persist this table.
+use super::{CloudConflict, CloudReport, Mode, RemoteFile, Target};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub(super) const CHANGED: &str = "The saves changed while you were deciding. Check Steam Cloud again.";
+
+#[derive(PartialEq, Eq)]
+struct Version {
+    path: PathBuf,
+    raw: String,
+    local: String,
+    remote: String,
+    base: Option<String>,
+    metadata: [u64; 4],
+}
+
+type Files = BTreeMap<String, Version>;
+
+pub(crate) struct Review {
+    receipt: Arc<()>,
+    account: u64,
+    app: u32,
+    dir: PathBuf,
+    root: Option<PathBuf>,
+    prefix: Option<PathBuf>,
+    files: Files,
+    previous: Option<Files>,
+    answering: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    Inspect,
+    Apply,
+    Refresh,
+}
+
+impl Review {
+    pub(crate) fn new(t: &Target, previous: Option<Self>, receipt: Option<&Arc<()>>) -> Self {
+        let previous = previous.filter(|old| {
+            receipt.is_some_and(|id| Arc::ptr_eq(id, &old.receipt))
+                && old.account == t.steam_id
+                && old.app == t.app_id
+                && old.dir == t.install_dir
+                && old.root == t.steam_root
+                && old.prefix == t.prefix_user
+        });
+        Self {
+            receipt: Arc::new(()),
+            account: t.steam_id,
+            app: t.app_id,
+            dir: t.install_dir.clone(),
+            root: t.steam_root.clone(),
+            prefix: t.prefix_user.clone(),
+            files: Files::new(),
+            previous: previous.map(|old| old.files),
+            answering: receipt.is_some(),
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        c: &CloudConflict,
+        path: &Path,
+        local: &str,
+        remote: &RemoteFile,
+        base: Option<&String>,
+    ) -> bool {
+        // A missing cloud digest cannot authenticate a later choice, even
+        // when both size and timestamp are identical.
+        if [local, remote.sha.as_str()]
+            .iter()
+            .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+        self.files
+            .insert(
+                c.name.clone(),
+                Version {
+                    path: path.to_owned(),
+                    raw: remote.raw.clone(),
+                    local: local.to_owned(),
+                    remote: remote.sha.clone(),
+                    base: base.cloned(),
+                    metadata: [c.local_time, c.local_size, c.cloud_time, c.cloud_size],
+                },
+            )
+            .is_none()
+    }
+
+    pub(super) fn decide(&self, mode: Mode, local: &[String], cloud: &[String]) -> Decision {
+        if !self.answering && local.is_empty() && cloud.is_empty() {
+            return Decision::Inspect;
+        }
+        // Check the whole set, including conflicts which have disappeared,
+        // before allowing even an unrelated file in this batch to move.
+        let names: BTreeSet<_> = local.iter().chain(cloud).collect();
+        if mode == Mode::Sync
+            && !self.files.is_empty()
+            && self.previous.as_ref() == Some(&self.files)
+            && names.len() == local.len() + cloud.len()
+            && names.into_iter().eq(self.files.keys())
+        {
+            Decision::Apply
+        } else {
+            Decision::Refresh
+        }
+    }
+
+    /// Called by the session loop only after its generation and grant checks.
+    pub(crate) fn publish(mut self, report: &mut CloudReport) -> Option<Self> {
+        if report.app_id != self.app
+            || !report.errors.is_empty()
+            || self.files.is_empty()
+            || report.conflicts.len() != self.files.len()
+            || !report.conflicts.iter().all(|c| self.files.contains_key(&c.name))
+        {
+            return None;
+        }
+        self.previous = None;
+        report.review = Some(self.receipt.clone());
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+mod cloud_policy {
+    use super::*;
+
+    fn target() -> Target {
+        Target {
+            app_id: 7,
+            steam_id: 17,
+            install_dir: "library".into(),
+            steam_root: Some("root".into()),
+            config: None,
+            cell_id: 0,
+            prefix_user: Some("prefix".into()),
+        }
+    }
+
+    fn add(review: &mut Review, name: &str, path: &str, local: &str, remote: &str, raw: &str) -> CloudConflict {
+        let row = CloudConflict {
+            name: name.into(),
+            local_time: 1,
+            cloud_time: 2,
+            local_size: 8,
+            cloud_size: 8,
+        };
+        let file = RemoteFile {
+            raw: raw.into(),
+            sha: remote.repeat(40),
+            time: 2,
+            size: 8,
+        };
+        assert!(review.observe(&row, Path::new(path), &local.repeat(40), &file, None));
+        row
+    }
+
+    fn first() -> (Review, CloudReport) {
+        let mut a = Review::new(&target(), None, None);
+        let row = add(&mut a, "slot", "save", "a", "b", "slot");
+        let mut report = CloudReport {
+            app_id: 7,
+            conflicts: vec![row],
+            ..Default::default()
+        };
+        (a.publish(&mut report).unwrap(), report)
+    }
+
+    #[test]
+    fn changed_bytes_or_mapping_with_same_name_size_and_time_never_reuses_an_answer() {
+        for (path, local, remote, raw) in [
+            ("save", "c", "b", "slot"),
+            ("save", "a", "c", "slot"),
+            ("other", "a", "b", "slot"),
+            ("save", "a", "b", "//slot"),
+        ] {
+            let (old, report) = first();
+            let mut now = Review::new(&target(), Some(old), report.review.as_ref());
+            add(&mut now, "slot", path, local, remote, raw);
+            assert_eq!(now.decide(Mode::Sync, &["slot".into()], &[]), Decision::Refresh);
+            assert_eq!(now.decide(Mode::Sync, &[], &["slot".into()]), Decision::Refresh);
+        }
+    }
+
+    #[test]
+    fn a_different_owner_game_directory_prefix_or_dialog_invalidates_the_answer() {
+        for index in 0..8 {
+            let (old, mut report) = first();
+            let mut t = target();
+            match index {
+                0 => t.steam_id += 1,
+                1 => t.app_id += 1,
+                2 => t.install_dir = "other".into(),
+                3 => t.prefix_user = None,
+                4 => t.steam_root = None,
+                5 => report.review = None,
+                6 => report.review = first().1.review,
+                _ => {}
+            }
+            let mut now = Review::new(&t, (index != 7).then_some(old), report.review.as_ref());
+            add(&mut now, "slot", "save", "a", "b", "slot");
+            assert_eq!(now.decide(Mode::Sync, &[], &["slot".into()]), Decision::Refresh);
+        }
+    }
+
+    #[test]
+    fn vanished_or_new_conflicts_and_duplicate_names_need_fresh_review() {
+        let (old, report) = first();
+        let mut now = Review::new(&target(), Some(old), report.review.as_ref());
+        let names = ["slot".into()];
+        assert_eq!(now.decide(Mode::Sync, &names, &[]), Decision::Refresh);
+        add(&mut now, "slot", "save", "a", "b", "slot");
+        assert_eq!(now.decide(Mode::Sync, &names, &names), Decision::Refresh);
+        assert_eq!(now.decide(Mode::Sync, &[], &[]), Decision::Refresh);
+        assert_eq!(now.decide(Mode::Sync, &["other".into()], &[]), Decision::Refresh);
+        assert_eq!(now.decide(Mode::Sync, &names, &[]), Decision::Apply);
+        assert_eq!(now.decide(Mode::Sync, &[], &names), Decision::Apply);
+        add(&mut now, "extra", "save2", "c", "d", "extra");
+        assert_eq!(now.decide(Mode::Sync, &names, &[]), Decision::Refresh);
+    }
+
+    #[test]
+    fn mixed_explicit_choices_work_only_against_the_exact_report() {
+        let mut a = Review::new(&target(), None, None);
+        let rows = vec![
+            add(&mut a, "slot", "save", "a", "b", "slot"),
+            add(&mut a, "other", "save2", "c", "d", "other"),
+        ];
+        let mut report = CloudReport {
+            app_id: 7,
+            conflicts: rows,
+            ..Default::default()
+        };
+        let old = a.publish(&mut report);
+        let mut now = Review::new(&target(), old, report.review.as_ref());
+        add(&mut now, "other", "save2", "c", "d", "other");
+        add(&mut now, "slot", "save", "a", "b", "slot");
+        assert_eq!(now.decide(Mode::Sync, &["slot".into()], &["other".into()]), Decision::Apply);
+        assert_eq!(
+            now.decide(Mode::Check, &["slot".into()], &["other".into()]),
+            Decision::Refresh
+        );
+    }
+
+    #[test]
+    fn failed_or_incomplete_previews_never_issue_a_receipt() {
+        let mut now = Review::new(&target(), None, None);
+        let row = add(&mut now, "slot", "save", "a", "b", "slot");
+        let mut report = CloudReport {
+            app_id: 7,
+            conflicts: vec![row.clone()],
+            errors: vec![("index".into(), "read failed".into())],
+            ..Default::default()
+        };
+        assert!(now.publish(&mut report).is_none() && report.review.is_none());
+        let mut now = Review::new(&target(), None, None);
+        let missing = RemoteFile {
+            raw: "slot".into(),
+            sha: String::new(),
+            time: 2,
+            size: 8,
+        };
+        assert!(!now.observe(&row, Path::new("save"), &"a".repeat(40), &missing, None));
+        report.errors.clear();
+        assert!(now.publish(&mut report).is_none() && report.review.is_none());
+    }
+
+    #[test]
+    fn changed_sync_base_and_same_named_fabricated_receipt_cannot_write() {
+        let names = ["slot".into()];
+        for forged in [true, false] {
+            let (old, mut report) = first();
+            if forged {
+                report.review = Some(Arc::new(()));
+            }
+            let mut now = Review::new(&target(), Some(old), report.review.as_ref());
+            let remote = RemoteFile {
+                raw: "slot".into(),
+                sha: "b".repeat(40),
+                time: 2,
+                size: 8,
+            };
+            let base = "c".repeat(40);
+            assert!(now.observe(
+                &report.conflicts[0],
+                Path::new("save"),
+                &"a".repeat(40),
+                &remote,
+                (!forged).then_some(&base)
+            ));
+            assert_eq!(now.decide(Mode::Sync, &names, &[]), Decision::Refresh);
+        }
+    }
+}

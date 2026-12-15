@@ -352,14 +352,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     None,
                 );
                 if use_cloud.activated && !cloud_locked {
-                    f.app.client.send(Command::CloudSync {
-                        app_id: id,
-                        install_dir: g.install_dir.clone(),
-                        mode: client::cloud::Mode::Sync,
-                        keep_local: vec![],
-                        keep_cloud: names.clone(),
-                        then_launch: None,
-                    });
+                    f.app.client.resolve_cloud(rep, g.install_dir.clone(), vec![], names.clone(), None);
                 }
                 bx = r2.right() + 16.0 * s;
                 let (_, keep_local) = button(
@@ -375,14 +368,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     None,
                 );
                 if keep_local.activated && !cloud_locked {
-                    f.app.client.send(Command::CloudSync {
-                        app_id: id,
-                        install_dir: g.install_dir.clone(),
-                        mode: client::cloud::Mode::Sync,
-                        keep_local: names,
-                        keep_cloud: vec![],
-                        then_launch: None,
-                    });
+                    f.app.client.resolve_cloud(rep, g.install_dir.clone(), names, vec![], None);
                 }
             }
             y += 88.0 * s;
