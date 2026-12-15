@@ -36,6 +36,7 @@ jobs:
           python3 -B tools/test_odin3_compositor_compare.py
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
           python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
+          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
           python3 -B tools/test_odin3_layer.py
       - uses: actions/setup-node@v7
         with:
@@ -106,6 +107,10 @@ jobs:
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
           if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.(so|dll))$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          box="$RUNNER_TEMP/odin3-bundle-check-ci"
+          mkdir -m 700 "$box"
+          cp "$name.tar.gz" "$name.tar.gz.sha256" "$box/"
+          python3 -I -B ../tools/odin3-bundle-check/check.py --sandbox "$box"
       - name: Check the Decky bridge against an in-memory Loader and build the ARM64 test
         env:
           CARGO_BUILD_JOBS: "3"
