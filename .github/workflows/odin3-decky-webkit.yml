@@ -79,6 +79,12 @@ jobs:
           digest=$(sha256sum "$host/host.js" | cut -d ' ' -f 1)
           python3 -I -B tools/odin3-decky-keyboard/check.py --host "$host" \
             --host-js-sha256 "$digest" | tee "$RUNNER_TEMP/keyboard.json"
+      - name: Identify the last working stage with a private blank WebKit view on failure
+        if: ${{ failure() && steps.stage.outcome == 'success' }}
+        run: |
+          umask 077
+          python3 -I -B tools/odin3-decky-keyboard/diagnose.py --self-test
+          python3 -I -B tools/odin3-decky-keyboard/diagnose.py "$RUNNER_TEMP/packaged/libexec/decky"
       - name: Confirm both checks used the staged frontend
         run: |
           digest=$(sha256sum "$RUNNER_TEMP/packaged/libexec/decky/host.js" | cut -d ' ' -f 1)

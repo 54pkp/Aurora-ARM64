@@ -278,6 +278,37 @@ def diagnostic_tags(data):
         "broadway": (b"broadway", b"cannot open display"),
         "bus": (b"dbus", b"d-bus"),
         "fonts": (b"fontconfig", b"pango"),
+        # Static diagnoses only. Keep even synthetic CI stderr private.
+        "bus-proxy": (b"xdg-dbus-proxy", b"dbus proxy"),
+        "bus-exit": (b"dbus-run-session: child",),
+        "bwrap-error": (b"bwrap: ",),
+        "glib-fatal": (b"glib-error", b"glib-gio-error", b"g_error", b"** error"),
+        "child-signal": (b"signal 6", b"signal 11", b"signal 5"),
+        "bus-config": (b"configuration file", b"auth failed", b"busconfig"),
+        "launcher-abort": (b"unexpectedly", b"aborted", b"abort trap"),
+        "assertion": (b"assertion", b"release_assert", b"assert failed"),
+        "socket": (b"connect(", b"connection refused", b"socket"),
+        "child-io": (b"failed to read", b"failed to write", b"short read", b"broken pipe"),
+        "child-exec": (b"execvp", b"cannot execute", b"failed to execute", b"exec "),
+        "library": (b"shared object", b"shared libraries", b"symbol lookup"),
+        "namespace-policy": (b"no permissions", b"user namespaces", b"userns", b"unshare"),
+        "uid-map": (b"uid_map", b"gid_map", b"uid map", b"gid map"),
+        "resource-limit": (b"limit", b"no space", b"out of memory", b"cannot allocate"),
+        "invalid": (b"invalid argument", b"bad file descriptor", b"invalid option"),
+        "conflict": (b"already exists", b"file exists", b"not a directory", b"is a directory"),
+        "read-only": (b"read-only", b"read only"),
+        "mount": (b"mount", b"bind ", b"mkdir", b"symlink", b"source path"),
+        "seccomp": (b"seccomp", b"prctl"),
+        "network-namespace": (b"loopback", b"netlink", b"network namespace"),
+        "path-dev": (b"/dev/", b"/proc/"),
+        "path-lib": (b"/lib64", b"/lib/", b"/usr/lib"),
+        "path-sys": (b"/sys/",),
+        "path-etc": (b"/etc/",),
+        "path-usr-bin": (b"/usr/bin", b"/usr/sbin"),
+        "path-run": (b"/run/", b"/tmp/run"),
+        "path-home": (b"/tmp/home",),
+        "path-var": (b"/var/",),
+        "flatpak": (b"flatpak",),
         "python": (b"traceback", b"importerror", b"typelib"),
         "webkit": (b"webkit", b"webprocess"),
         "gtk": (b"gtk-", b"gdk-"),
@@ -352,7 +383,11 @@ async def simulate(report):
     diagnostic = asyncio.StreamReader()
     diagnostic.feed_data(b"bwrap: permission denied /private-path\n" + bytes(40000) + b"glib Gtk-")
     diagnostic.feed_eof()
-    need(await diagnostics(diagnostic) == ["permissions", "sandbox"], "diagnostic-redaction")
+    need(await diagnostics(diagnostic) == ["bwrap-error", "permissions", "sandbox"], "diagnostic-redaction")
+    need(diagnostic_tags(b"bwrap: Can't make symlink /usr/lib/a-data: Read-only file system")
+         == ["bwrap-error", "mount", "path-lib", "read-only", "sandbox"], "mount-diagnostic-redaction")
+    need(diagnostic_tags(b"bwrap: setting up uid map: Invalid argument")
+         == ["bwrap-error", "invalid", "sandbox", "uid-map"], "namespace-diagnostic-redaction")
     steps = plan()
     # Independent digest of the ordered keyboard exchange, including the
     # extra old-ID reply before the valid Chinese commit.
