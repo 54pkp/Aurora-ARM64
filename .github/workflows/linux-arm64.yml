@@ -45,6 +45,7 @@ jobs:
           python3 -I -B tools/test_odin3_core_results.py
           python3 -I -B tools/test_odin3_test_target.py
           python3 -I -B tools/test_odin3_guest_pair.py
+          python3 -I -B tools/test_odin3_guest_source.py
           python3 -I -B tools/test_odin3_package_guide.py
           python3 -B tools/test_odin3_hdr_report.py
           python3 tools/test_odin3_scanout.py
@@ -278,7 +279,9 @@ jobs:
             launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
             same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run \
             community_preview_ launch_mount_accepts_read_only session::odin_observer::receipts:: \
-            session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts::)
+            session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts:: \
+            recheck_only_forgets check_path_distinguishes disappeared_native_game proton_architecture_runtime_command \
+            cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change)
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
@@ -319,11 +322,15 @@ jobs:
             overlay_primary_button_does_not_stop_or_replace_the_current_game family_copy_ a_mismatched_layout_receipt \
             keeping_the_current_layout_only_retires_the_displayed_request \
             saved_login_ returning_to_saved_accounts saved_account_grid reachable_rows_keep_first \
-            support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller::
+            support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller:: \
+            app::odin_protocol::tests:: protocol_detail_cannot_retarget launch_args_for_carries_controller_override \
+            qr_pitch_ qr_retry_ qr_unreadable_ qr_after_guard_cancel saved_offline_splash_ connection_choice_is_local \
+            broadcast_focus_loss broadcast_retry_has_one renderer_reopen_ renderer_close_cancels renderer_back_only \
+            queue_is_not_clear publish_is_neither queue_snapshot_ transfer_click_ queue_input_ storage_route_requires
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
-          checked video -p video --lib -- broadcast_eof_distinguishes checks_probe_exit empty_decode_cannot_loop requires_media_segments
+          checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments
           checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
       - uses: actions/upload-artifact@v7
         with:
