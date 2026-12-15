@@ -189,7 +189,7 @@ jobs:
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
           cargo test --release --locked -p local -p client -p depot --lib -- login_events:: reconnect_preserves_chat cloud_policy:: cloud_operations_share_a_lock cloud_pending_marker cloud::tests::cloud_batch_ cloud::tests::stopped_sync_ odin_install:: odin_uri:: odin_storage:: download::odin:: download::failure:: odin_preflight_ odin_stop:: non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_tracking:: odin_observer::integration:: odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder pads::platform::fallback_read_distinguishes_idle_from_lost_input
-          cargo test --release --locked -p steamclient --lib -- input::tests::action_set_ game_language_
+          cargo test --release --locked -p steamclient --lib -- input::tests::action_set_ input::identity_tests:: game_language_
           cargo test --release --locked -p aurora --bin aurora -- bigpicture:: builtin::library::themed_library_tests::plugin_metadata_ shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer::
       - uses: actions/upload-artifact@v7
         with:

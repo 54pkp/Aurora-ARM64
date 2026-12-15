@@ -32,7 +32,8 @@ pub fn imp(name: &str) -> Option<Fp> {
     }
     match name {
         "Init" => f!(init),
-        "Shutdown" | "BNewDataAvailable" | "BWaitForData" => f!(yes),
+        "Shutdown" => f!(shutdown),
+        "BNewDataAvailable" | "BWaitForData" => f!(yes),
         "SetInputActionManifestFilePath" => f!(set_manifest_path),
         "RunFrame" => f!(run_frame),
         "GetConnectedControllers" => f!(connected),
@@ -329,6 +330,7 @@ struct Input {
     load_state: LoadState,
     waited_once: bool,
     disabled_logged: bool,
+    stopped: bool,
     /// Interned names: handle = index + 1.
     sets: Vec<String>,
     actions: Vec<String>,
@@ -431,6 +433,7 @@ fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
 pub(crate) fn load() {
     if !crate::pads::steam_input_enabled() {
         let mut s = st();
+        s.clear_actions();
         if !s.disabled_logged {
             s.disabled_logged = true;
             crate::log!("input: Steam Input disabled for this game");
@@ -522,6 +525,9 @@ pub(crate) fn load() {
 }
 
 fn active_bindings(s: &Input) -> Option<&Bindings> {
+    if s.stopped {
+        return None;
+    }
     s.bindings
         .as_ref()
         .filter(|b| !b.presets.is_empty())
@@ -549,16 +555,26 @@ fn has_bindings(s: &Input) -> bool {
 }
 
 /// Read the pads (pads.rs asks empty XInput slots only once a second).
-fn poll(s: &mut Input) {
-    if !crate::pads::steam_input_enabled() {
-        s.pads = [None; 4];
-        return;
+fn poll(s: &mut Input) -> bool {
+    if s.stopped || !crate::pads::steam_input_enabled() {
+        s.clear_actions();
+        return false;
     }
-    if s.polled.is_some_and(|t| t.elapsed() < Duration::from_millis(2)) {
-        return;
+    if s.polled.is_none_or(|t| t.elapsed() >= Duration::from_millis(2)) {
+        s.polled = Some(Instant::now());
+        s.replace_pads(crate::pads::steam_input_pads());
     }
-    s.polled = Some(Instant::now());
-    s.pads = crate::pads::steam_input_pads();
+    true
+}
+
+// Action getters and setters can run without an intervening RunFrame.
+// Do not recreate an override for a disconnected controller.
+fn action_input(handle: u64) -> Option<MutexGuard<'static, Input>> {
+    let mut s = st();
+    if !poll(&mut s) || (handle != ALL && slot_for(&s.pads, handle).is_none()) {
+        return None;
+    }
+    Some(s)
 }
 
 fn intern(list: &mut Vec<String>, name: &str) -> u64 {
@@ -597,6 +613,29 @@ enum ActionUpdate {
 }
 
 impl Input {
+    // Retire only runtime state. Names, saved layouts and the game's
+    // manifest must remain intact across controller changes.
+    fn clear_actions(&mut self) {
+        self.active.clear();
+        self.pads = [None; 4];
+        self.polled = None;
+        self.cal = None;
+    }
+
+    fn replace_pads(&mut self, next: [Option<SteamInputPad>; 4]) {
+        // A known device can move between slots. For an anonymous XInput
+        // slot, even one observed empty sample ends its previous lifetime.
+        for (index, old) in self.pads.iter().enumerate() {
+            if let Some(pad) = *old {
+                let handle = pad_handle(index, pad);
+                if slot_for(&next, handle).is_none() {
+                    self.active.remove(&handle);
+                }
+            }
+        }
+        self.pads = next;
+    }
+
     fn action_state(&self, handle: u64) -> Option<&(u64, Vec<u64>)> {
         self.active.get(&handle).or_else(|| self.active.get(&ALL))
     }
@@ -652,7 +691,15 @@ fn context(s: &mut Input, handle: u64) -> Option<(Pad, bool, PadCalibration, Str
 
 // ----------------------------------------------------------------- exports
 
+extern "C" fn shutdown(_t: This) -> bool {
+    let mut s = st();
+    s.stopped = true;
+    s.clear_actions();
+    true
+}
+
 extern "C" fn init(_t: This) -> bool {
+    st().stopped = false;
     load();
     true
 }
@@ -684,12 +731,16 @@ extern "C" fn set_manifest_path(_t: This, path: *const c_char) -> bool {
 
 extern "C" fn connected(_t: This, out: *mut u64) -> i32 {
     if !crate::pads::steam_input_enabled() {
+        st().clear_actions();
         return 0;
     }
     load();
     let mut s = st();
     // Avoid returning 0 on the very first frame right after Init() while the
     // background IPC fetch is still in flight.
+    if s.stopped {
+        return 0;
+    }
     if !has_bindings(&s) && matches!(s.load_state, LoadState::Loading(_)) && !s.waited_once {
         s.waited_once = true;
         let deadline = Instant::now() + Duration::from_millis(400);
@@ -724,27 +775,35 @@ extern "C" fn set_handle(_t: This, name: *const c_char) -> u64 {
 }
 
 extern "C" fn activate_set(_t: This, handle: u64, set: u64) {
-    st().update_actions(handle, ActionUpdate::Set(set));
+    if let Some(mut s) = action_input(handle) {
+        s.update_actions(handle, ActionUpdate::Set(set));
+    }
 }
 
 extern "C" fn current_set(_t: This, handle: u64) -> u64 {
-    st().action_state(handle).map_or(0, |a| a.0)
+    action_input(handle).and_then(|s| s.action_state(handle).map(|a| a.0)).unwrap_or(0)
 }
 
 extern "C" fn activate_layer(_t: This, handle: u64, layer: u64) {
-    st().update_actions(handle, ActionUpdate::Activate(layer));
+    if let Some(mut s) = action_input(handle) {
+        s.update_actions(handle, ActionUpdate::Activate(layer));
+    }
 }
 
 extern "C" fn deactivate_layer(_t: This, handle: u64, layer: u64) {
-    st().update_actions(handle, ActionUpdate::Deactivate(layer));
+    if let Some(mut s) = action_input(handle) {
+        s.update_actions(handle, ActionUpdate::Deactivate(layer));
+    }
 }
 
 extern "C" fn deactivate_layers(_t: This, handle: u64) {
-    st().update_actions(handle, ActionUpdate::ClearLayers);
+    if let Some(mut s) = action_input(handle) {
+        s.update_actions(handle, ActionUpdate::ClearLayers);
+    }
 }
 
 extern "C" fn active_layers(_t: This, handle: u64, out: *mut u64) -> i32 {
-    let s = st();
+    let Some(s) = action_input(handle) else { return 0 };
     let layers = s.reported_layers(handle);
     for (i, l) in layers.iter().enumerate() {
         if !out.is_null() {
@@ -815,6 +874,10 @@ extern "C" fn analog_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *
 
 /// Origins bound to an action in a set (at most 8, like k_unMaxOrigins).
 fn origins(set: u64, action: u64, analog: bool, out: *mut i32) -> i32 {
+    if !crate::pads::steam_input_enabled() {
+        st().clear_actions();
+        return 0;
+    }
     let s = st();
     let (Some(b), Some(set), Some(name)) = (active_bindings(&s), s.sets.get(set.saturating_sub(1) as usize), s.actions.get(action.saturating_sub(1) as usize)) else { return 0 };
     let mut list = Vec::new();
@@ -895,6 +958,7 @@ fn family_input_type(family: u8) -> i32 {
 
 extern "C" fn input_type(_t: This, handle: u64) -> i32 {
     if !crate::pads::steam_input_enabled() {
+        st().clear_actions();
         return 0;
     }
     let mut s = st();
@@ -925,6 +989,54 @@ mod identity_tests {
         assert_eq!(slot_for(&[Some(fallback), None, Some(p), None], handle), Some(2));
         assert_eq!(slot_for(&[Some(p), None, None, None], handle), Some(0));
         assert_eq!(slot_for(&[Some(fallback), None, None, None], handle), None);
+    }
+
+    #[test]
+    fn recycled_slot_inherits_only_broadcast_actions() {
+        use ActionUpdate::*;
+        let mut s = Input::default();
+        let pad = Some(SteamInputPad::default());
+        s.replace_pads([pad, None, None, None]);
+        s.update_actions(ALL, Set(3));
+        s.update_actions(ALL, Activate(4));
+        s.update_actions(1, Set(5));
+        s.update_actions(1, Activate(6));
+        s.replace_pads([None; 4]);
+        s.replace_pads([pad, None, None, None]);
+        assert!(!s.active.contains_key(&1));
+        assert_eq!(s.action_state(1).unwrap().0, 3);
+        assert_eq!(s.reported_layers(1), &[4]);
+    }
+
+    #[test]
+    fn moving_a_pad_keeps_its_layers_but_replacing_one_drops_them() {
+        let mut s = Input::default();
+        let pad = |device_id| SteamInputPad { device_id, ..Default::default() };
+        let handle = pad_handle(0, pad(9));
+        s.replace_pads([Some(pad(9)), None, None, None]);
+        s.update_actions(handle, ActionUpdate::Activate(12));
+        s.replace_pads([None, Some(pad(9)), None, None]);
+        assert_eq!(s.reported_layers(handle), &[12]);
+        s.replace_pads([None, Some(pad(10)), None, None]);
+        assert!(s.active.is_empty());
+        s.replace_pads([Some(pad(9)), None, None, None]);
+        assert!(s.reported_layers(handle).is_empty());
+    }
+
+    #[test]
+    fn disabling_forgets_all_runtime_actions_without_losing_names() {
+        let mut s = Input::default();
+        s.sets.push("Driving".into());
+        s.actions.push("Shift".into());
+        s.polled = Some(Instant::now());
+        s.replace_pads([Some(SteamInputPad::default()), None, None, None]);
+        s.update_actions(ALL, ActionUpdate::Set(3));
+        s.update_actions(1, ActionUpdate::Activate(4));
+        s.clear_actions();
+        assert!(s.pads.iter().all(Option::is_none) && s.polled.is_none());
+        assert!(s.active.is_empty());
+        assert_eq!(s.sets, ["Driving"]);
+        assert_eq!(s.actions, ["Shift"]);
     }
 
     #[test]
