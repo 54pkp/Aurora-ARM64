@@ -8,7 +8,8 @@ import subprocess
 import sys
 
 STEPS = ("init", "package", "start-blank", "blank", "start-keyboard",
-         "keyboard", "start-gallery", "gallery", "start-loader", "loader", "complete")
+         "keyboard", "start-gallery", "gallery", "start-loader", "loader",
+         "start-handoff", "handoff", "complete")
 PREFIX = b"AURORA-VM "
 
 
@@ -27,18 +28,19 @@ class Results:
         name = STEPS[self.index]
         if step != name.encode("ascii"):
             raise ValueError("unexpected VM stage after " + str(self.index))
-        if name in ("package", "blank", "keyboard", "gallery", "loader"):
+        if name in ("package", "blank", "keyboard", "gallery", "loader", "handoff"):
             data = json.loads(payload)
             if type(data) is not dict:
                 raise ValueError("unexpected VM response")
             ok = data.get("ok") is True
             if name == "package":
                 ok &= data.get("digest") == self.digest
-            if name == "gallery":
+            if name in ("gallery", "handoff"):
+                steps, minimum = (14, 14) if name == "gallery" else (7, 6)
                 ok &= (set(data) == {"ok", "steps", "frames", "disposed", "host_js_sha256"}
                        and data["disposed"] is True and data["host_js_sha256"] == self.digest
-                       and type(data["steps"]) is int and data["steps"] == 14
-                       and type(data["frames"]) is int and 14 <= data["frames"] <= 160)
+                       and type(data["steps"]) is int and data["steps"] == steps
+                       and type(data["frames"]) is int and minimum <= data["frames"] <= 160)
             if name == "loader":
                 ok &= data.get("cases") == 5
             if name == "keyboard":

@@ -57,7 +57,73 @@ def verify(i, event, positions):
     return x, y
 
 
-async def drive(reader, writer, state):
+HANDOFF_PIN = "8208e3730b488f3b53919c8a331bc69dd5d83488c3722cc8614ab46c21ad4561"
+HANDOFF_CLICKS = ((0, 0), (0, 1), (0, 1), (1, 1), (1, 1), (1, 1), (1, 2))
+
+
+def handoff_boot():
+    raw = helpers["regular"](HERE / "handoff.mjs", 32768).replace(b"\r\n", b"\n")
+    need(helpers["digest"](raw) == HANDOFF_PIN, "handoff-revision")
+    return {"action": "boot", "width": 590, "height": 700, "data": {
+        "name": "Aurora Handoff", "version": "1", "language": "schinese", "accountScope": "sample-a",
+        "apps": [], "messages": {}, "game": None, "visible": True, "readOnly": False,
+        "source": raw.decode()}}
+
+
+async def handoff(send, receive, reader, state):
+    await send(handoff_boot())
+    need(wire(await receive()) == wire(dict(type="mounted", routeCount=0, alwaysRender=False)), "mount")
+    contact = {}
+
+    def pointer(kind):
+        return dict(action="pointer", data=dict(kind=kind, **contact))
+
+    def key(value):
+        return dict(action="key", data=value)
+
+    def inspect(i):
+        return dict(action="emit", data=dict(name="handoff", args=[i]))
+
+    for i, clicks in enumerate(HANDOFF_CLICKS):
+        state["step"] = i
+        if i == 1:
+            await send(pointer("down"), pointer("up"))
+        elif i == 2:
+            await send(dict(action="update", data=dict(language="spanish")))
+        elif i == 3:
+            await send(key("up"), key("accept"))
+        elif i == 4:
+            await send(pointer("down"), dict(action="visible", data=False), key("accept"), key("back"))
+        elif i == 5:
+            await send(dict(action="visible", data=True), pointer("up"))
+        elif i == 6:
+            await send(key("down"), key("accept"))
+        await send(inspect(i))
+        event = await receive()
+        need(type(event) is dict, "early-exit")
+        expected = dict(type="warning", code="handoff", index=i, ok=True, clicks=clicks)
+        if i != 4:
+            for k, limit in (("x", 590), ("y", 700), ("tx", 590), ("ty", 700)):
+                n = event.get(k)
+                need(type(n) is int and 0 <= n < limit, "geometry")
+                expected[k] = n
+            contact = dict(x=event["tx"], y=event["ty"])
+        need(wire(event) == wire(expected), "handoff-state")
+        if i != 4:
+            need(await receive((event["x"], event["y"])) == "painted", "handoff-ring")
+
+    # Wait for the page's terminal fault before asking GTK to stop. Commands
+    # following dispose in the same write must not reach a retired instance.
+    state["step"] = len(HANDOFF_CLICKS)
+    await send(dict(action="update", data=dict(accountScope="sample-b")),
+               key("accept"), pointer("down"), pointer("up"), inspect(7))
+    need(await receive() == {"type": "error", "message": "Decky session changed"}, "handoff-identity")
+    await send(dict(action="dispose"), inspect(8), key("accept"))
+    need(wire(await receive()) == wire(dict(type="disposed", dismounted=True, revoked=None)), "handoff-cleanup")
+    need(await reader.read(1) == b"", "handoff-late-output")
+
+
+async def drive(reader, writer, state, *, check_handoff=False):
     frames = 0
     positions = []
 
@@ -83,6 +149,10 @@ async def drive(reader, writer, state):
             if pixel and rgb and all(abs(a-b) <= 3 for a, b in zip(rgb, (20+15*state["step"], 205, 127))):
                 return "painted"
 
+    if check_handoff:
+        await handoff(send, receive, reader, state)
+        return frames
+
     await send(boot())
     need(wire(await receive()) == wire(dict(type="mounted", routeCount=0, alwaysRender=False)), "mount")
     for i, keys in enumerate(KEYS):
@@ -106,14 +176,15 @@ async def drive(reader, writer, state):
 async def run(args, state):
     need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
          and os.getuid() == os.geteuid() != 0, "private-arm64-only")
-    boot()
+    handoff_boot() if args.handoff else boot()
     launcher, sha = helpers["package"](args.host.absolute(), args.host_js_sha256)
     proc = await asyncio.create_subprocess_exec(
         str(launcher), cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=4096)
     try:
-        frames = await asyncio.wait_for(drive(proc.stdout, proc.stdin, state), 132 if args.tcg else 35)
+        seconds = (90 if args.handoff else 132) if args.tcg else 35
+        frames = await asyncio.wait_for(drive(proc.stdout, proc.stdin, state, check_handoff=args.handoff), seconds)
         need(await asyncio.wait_for(proc.wait(), 3) == 0, "renderer-exit")
     finally:
         proc.stdin.close()
@@ -125,7 +196,8 @@ async def run(args, state):
             while await asyncio.wait_for(proc.stdout.read(65536), 3):
                 pass
             await asyncio.wait_for(proc.wait(), 3)
-    return dict(ok=True, steps=len(KEYS), frames=frames, disposed=True, host_js_sha256=sha)
+    steps = len(HANDOFF_CLICKS) if args.handoff else len(KEYS)
+    return dict(ok=True, steps=steps, frames=frames, disposed=True, host_js_sha256=sha)
 
 
 if __name__ == "__main__":
@@ -133,6 +205,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--host-js-sha256", required=True)
     parser.add_argument("--tcg", action="store_true")
+    parser.add_argument("--handoff", action="store_true")
     state = {"step": -1}
     try:
         result = asyncio.run(run(parser.parse_args(), state))

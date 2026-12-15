@@ -106,6 +106,19 @@ def main():
                             "durations_ms": [c["elapsed_ms"] for c in cases],
                             "over_native": [c["tcg"]["over_native"] for c in cases],
                             "frame_over_native": cases[1]["frame"]["tcg"]["over_native"]})
+    handoff = run("handoff", [*py, "gallery/check.py", "--host", str(HOST),
+                             "--host-js-sha256", digest, "--handoff", "--tcg"], seconds=100)
+    data = report("handoff", handoff, keyboard)
+    if data is not None:
+        if (handoff.returncode == 0 and set(data) == {"ok", "steps", "frames", "disposed", "host_js_sha256"}
+                and data["ok"] is True and data["disposed"] is True and data["host_js_sha256"] == digest
+                and type(data["steps"]) is int and data["steps"] == 7
+                and type(data["frames"]) is int and 6 <= data["frames"] <= 160):
+            emit("handoff", data)
+        else:
+            step = data.get("step")
+            emit("handoff", {"ok": False, "code": handoff.returncode,
+                             "step": step if type(step) is int and 0 <= step <= 7 else -1})
     return 0
 
 

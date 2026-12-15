@@ -20,6 +20,8 @@ class Check(unittest.TestCase):
                                     "protected_requests": 0},
                        "gallery": {"ok": True, "steps": 14, "frames": 14, "disposed": True,
                                    "host_js_sha256": "a"*64},
+                       "handoff": {"ok": True, "steps": 7, "frames": 6, "disposed": True,
+                                   "host_js_sha256": "a"*64},
                        "loader": {"ok": True, "cases": 5}}.get(name)
                 payload = b""
                 if row is not None:
@@ -62,6 +64,14 @@ class Check(unittest.TestCase):
         for field in ("ok", "steps", "frames", "disposed", "host_js_sha256"):
             with self.subTest(missing=field):
                 changed = self.simulate(lambda name, row: row.pop(field) if name == "gallery" else None)
+                self.assertFalse(changed.success)
+
+    def test_handoff_must_check_six_rings_and_dispose(self):
+        self.assertEqual(run["STEPS"][-4:], ("loader", "start-handoff", "handoff", "complete"))
+        for field, value in (("steps", 6), ("steps", 7.0), ("frames", 5), ("frames", 161),
+                             ("frames", True), ("disposed", 1), ("host_js_sha256", "b"*64)):
+            with self.subTest(field=field, value=value):
+                changed = self.simulate(lambda name, row: row.update({field: value}) if name == "handoff" else None)
                 self.assertFalse(changed.success)
 
     def test_partial_failure_and_fixture_mismatch(self):
