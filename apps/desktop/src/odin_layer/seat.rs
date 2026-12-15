@@ -22,6 +22,18 @@ pub(super) struct Input {
     finger: Option<(i32, Pos2)>,
 }
 
+impl Input {
+    // A touch owns the UI pointer, but wl_pointer still reports its own
+    // surface-local position. Keep it current for the next mouse click.
+    fn pointer_position(&mut self, next: Option<Pos2>) -> Option<Event> {
+        self.position = next;
+        if self.finger.is_some() {
+            return None;
+        }
+        Some(next.map_or(Event::PointerGone, Event::PointerMoved))
+    }
+}
+
 fn pos(x: f64, y: f64) -> Pos2 {
     Pos2::new(x as f32, y as f32)
 }
@@ -168,9 +180,6 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(s: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use wl_pointer::Event::*;
-        if s.seat.finger.is_some() {
-            return;
-        }
         match event {
             Enter {
                 surface_x: x,
@@ -182,14 +191,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_y: y,
                 ..
             } => {
-                let p = pos(x, y);
-                s.seat.position = Some(p);
-                s.input(Event::PointerMoved(p));
+                if let Some(event) = s.seat.pointer_position(Some(pos(x, y))) {
+                    s.input(event);
+                }
             }
             Leave { .. } => {
-                s.seat.position = None;
-                s.input(Event::PointerGone);
+                if let Some(event) = s.seat.pointer_position(None) {
+                    s.input(event);
+                }
             }
+            _ if s.seat.finger.is_some() => {}
             Button {
                 button,
                 state: WEnum::Value(status),
@@ -231,6 +242,22 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn touch_masks_pointer_events_but_not_motion_or_leave_tracking() {
+        let mut seat = Input::default();
+        let first = pos(0.5, 0.5);
+        let next = pos(1919.5, 1079.5);
+        assert!(matches!(seat.pointer_position(Some(first)), Some(Event::PointerMoved(p)) if p == first));
+        seat.finger = Some((1, pos(30.0, 40.0)));
+        assert!(seat.pointer_position(Some(next)).is_none());
+        assert_eq!(seat.position, Some(next));
+        assert!(seat.pointer_position(None).is_none());
+        assert_eq!(seat.position, None);
+        assert_eq!(seat.finger, Some((1, pos(30.0, 40.0))));
+        seat.finger = None;
+        assert!(matches!(seat.pointer_position(None), Some(Event::PointerGone)));
+    }
+
     #[test]
     fn map_only_menu_navigation() {
         assert_eq!(nav(103), Some(Key::ArrowUp));
