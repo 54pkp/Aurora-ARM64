@@ -29,6 +29,9 @@ def conditions(c):
     fields = [f"目标 {fmt(c['fps'])} 帧/秒", f"预热 {fmt(c['warmup'])} 帧",
               f"每轮提交 {c['submitted']}", f"输出变换 {fmt(c['output_transform'])}",
               f"缓冲变换 {fmt(c['wl_transform'])}"]
+    fields.append(f"标称输出周期 {fmt(1000 / c['output_hz'])} ms")
+    if c["fps"]:
+        fields.append(f"长间隔阈值 > {fmt(1500 / c['fps'])} ms")
     if c["buffer"]:
         fields.append("×".join(map(str, c["buffer"])))
     if "rgb_bits" in c:
@@ -52,7 +55,7 @@ def table(lines, labels, records):
 
 def phase_values(r, key, index=None):
     values = [r["phases"][s][key] for s in STAGES if s in r["phases"]]
-    return " / ".join(fmt(v if index is None else v[index]) for v in values)
+    return " / ".join(fmt(v if index is None or v is None else v[index]) for v in values)
 
 
 def metrics(lines, rows, c):
@@ -81,8 +84,12 @@ def metrics(lines, rows, c):
                        + fmt(r["sustained_zero_after_close_ms"])]
             records.append(values)
         table(lines, labels, records)
-    labels = ["后端", "轮", "呈现/提交", "丢弃/超时/漏时隙", "P95 ms", "P99 ms",
-              "长间隔", "提交等待 P95 ms", "间隔有效轮", "等待有效轮"]
+    table(lines, ["后端", "阶段呈现数", "间隔有效轮", "间隔 P95 ms", "间隔 P99 ms",
+                  "单轮最高 P99 ms", "长间隔数"],
+          [(name(r), phase_values(r, "presented"), phase_values(r, "interval_ms_runs"),
+            phase_values(r, "interval_ms", 1), phase_values(r, "interval_ms", 2),
+            phase_values(r, "p99_range_ms", 1), phase_values(r, "long")) for r in rows])
+    labels = ["后端", "轮", "呈现/提交", "丢弃/超时/漏时隙", "提交到呈现 P95 ms", "等待有效轮"]
     if c["workload"] == "guide":
         labels += ["开菜单 ms"]
     labels += ["CPU %", "PSS MiB（有效轮）"]
@@ -90,9 +97,7 @@ def metrics(lines, rows, c):
     for r in rows:
         values = [name(r), r["runs"], f"{r['presented']}/{r['submitted']}",
                   f"{r['discarded']}/{r['timed_out']}/{r['missed_slots']}",
-                  phase_values(r, "interval_ms", 1), phase_values(r, "interval_ms", 2),
-                  phase_values(r, "long"), phase_values(r, "latency_ms", 1),
-                  phase_values(r, "interval_ms_runs"), phase_values(r, "latency_ms_runs")]
+                  phase_values(r, "latency_ms", 1), phase_values(r, "latency_ms_runs")]
         if c["workload"] == "guide":
             values.append(fmt(r["opening_ms"]))
         records.append(values + [fmt(r["cpu"]), pss(r)])
@@ -124,8 +129,12 @@ def render(result):
              "先核验功能完整性。窗口探针未验收手柄、菜单焦点、插件、HDR 或真实游戏，虚拟结果不能替代 KWin 内屏基线。",
              "再核验普通横屏缓冲在实体内屏的直出与菜单恢复。仅在同条件下比较帧间隔、丢弃和延迟，提交等待不能替代输入至亮屏。",
              "功能通过且帧时间与延迟接近时，再在相同亮度和热状态下比较平均功耗，并用整机能耗除以同期呈现帧数，计算每帧能耗。当前缺少这些实测数据，暂不排名。",
-             "三段依次为全屏、菜单稳定、关闭恢复。呈现总数含过渡期。分位数取逐轮值的中位数，长间隔超过 1.5 个应用周期。",
-             "提交等待从交换缓冲前算至呈现。恢复从检测到菜单关闭算至首个或持续零拷贝序列起点。破折号表示缺失或不适用。", ""]
+             "三段依次为全屏、菜单稳定、关闭恢复。呈现总数含过渡期。阶段呈现数包括缺少分位数的轮次。"
+             "间隔取同轮同阶段相邻两次呈现的时间差，100 次呈现最多提供 99 个间隔。",
+             "P95、P99 取各有效轮分位数的中位数。单轮最高 P99 也可能漏掉少量长帧，不能当作最长间隔。"
+             "长间隔数累计各轮超过 1.5 个应用周期的次数。",
+             "标称输出周期按目标刷新率换算，协议刷新周期由后端反馈。提交到呈现从交换缓冲前算至呈现。"
+             "恢复从检测到菜单关闭算至首个或持续零拷贝序列起点。破折号表示缺失或不适用。", ""]
     for f in result["failures"]:
         lines.append(f"- 批次 {f['source']} 的 {f['compositor']} 失败，退出码 {f['exit_code']}，未计分。")
     lines.extend("- " + w + "。" for w in result["warnings"])
@@ -136,12 +145,14 @@ def render(result):
             continue
         if scope == "panel":
             lines += ["## 实体内屏", "",
+                      "内屏呈现反馈仍不能测出输入到亮屏的延迟。"
                       "主平面一致仅表示采集器判据与现有摘要吻合，仍需核验实际缓冲归属、四角与触摸。"
                       "三阶段 PSS 取完整三点的最大值。", ""]
             coverage(lines, groups)
         else:
             lines += ["## 隔离虚拟屏", "",
-                      "各虚拟时钟不同，提交等待不能跨合成器解释为输入延迟。虚拟零拷贝和硬件标志不能证明实体直出。"
+                      "虚拟后端的反馈时钟和调度方式可能不同。间隔更整齐或提交等待更短，均不能证明实体内屏输入延迟更低。"
+                      "虚拟零拷贝和硬件标志不能证明实体直出。"
                       "演示 PSS 取界面稳定后，定步 EGL 取退出后，菜单试验取完整三点最大值。", ""]
         for i, g in enumerate(groups, 1):
             c = g["conditions"]

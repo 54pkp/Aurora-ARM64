@@ -14,6 +14,18 @@ python -B tools/test_odin3_compositor_compare.py
 
 默认输出中文 Markdown。[命令行入口](../tools/odin3-compositor-compare.py)使用的[分析库](../tools/odin3_compare/)也可单独调用，在 `tools` 目录导入 `from odin3_compare import compare, render`，调用 `render(compare([document]))`。输入格式、字段类型、采样口径或计数矛盾时命令返回 2。正常生成报告返回 0，即使报告中有失败轮次。自动化还需检查 `failures`、各级 `warnings` 和 `groups[].unknown`。
 
+### 同一对帧的时间拆分
+
+[报告](../tools/odin3_compare/report.py)同时列出每段的呈现样本数、有效轮数、间隔 P95、P99、各轮最高的 P99 和独立统计的长间隔数。报告按照应用提交频率定义长间隔，阈值为 1.5 个应用周期。标称输出周期和合成器在协议中报告的周期另计。协议报 0 表示未指定。某个稳定段只有 212 个帧间隔时，最近秩 P99 取第 210 个，最慢两次都可能被漏掉。
+
+给隔离的五秒 [虚拟菜单对照](../tools/odin3-scanout-test.py)加上 `--explain-timing`，即可在探针结束后生成 `report.virtual_timing`。需在测试脚本旁保留 `odin3_compare/virtual_timing.py`。脚本在临时环境里只读挂载该模块，不向实体采集或压力测试开放此选项。诊断同时覆盖整轮与三个稳定段，不把过渡帧混入稳定段。每段的 `p50`、`p95`、`p99` 和 `worst` 均记录对应的相邻两次呈现，`rank` 是该间隔的排序位置，`ties` 是相同间隔的个数。有并列时只展示其中一对。
+
+- 两次呈现的间隔等于提交间隔 `submit_gap_ns` 加上两次提交至呈现等待时长的差 `delta_wait_ns`。两次提交之间如有丢弃或跳过提交时隙，分别记在 `discarded_between` 和 `skipped_slots`。
+- 提交间隔可进一步分成预定时隙间距 `scheduled_ns`、应用相对预定时刻的迟到量变化 `delta_late_ns` 和两处读钟造成的差额 `sampling_residual_ns`。时间单位为纳秒。缓冲交换可能与提交后的等待重叠，不能再把 `swap_ns` 直接加上去。
+- 同一次呈现的等待包含后端调度和反馈打点差异。该分解不能单凭等待增长确认 GPU 瓶颈，也无法测出输入到亮屏的延迟。虚拟输出、实际内屏的结果分开解释。历史汇总缺少逐帧对应关系，无法据此重建。
+
+如已有受控的原始虚拟探针输出，可以离线运行 `python -I -B tools/odin3_compare/virtual_timing.py < probe.json`，或传入带 `probe` 和对应 `scanout` 的对象一起核对阶段。此诊断的输出不包含绝对时间戳、原始帧列表或路径。输入不完整、时钟不同、阶段不符或只有汇总时会拒绝处理。可用 `python -B tools/test_odin3_virtual_timing.py` 复核相同帧间隔由不同阶段产生的合成案例。
+
 ### 现有证据能说明什么
 
 | 来源 | 复算结果 | 适用范围 |

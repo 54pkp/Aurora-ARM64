@@ -532,6 +532,46 @@ class SyntheticComparison(unittest.TestCase):
                                     "height", "dst_width", "dst_height"],
                     comparison=PROTOCOL.copy(), runs=[trial])
 
+    def test_virtual_feedback_is_not_panel_latency(self):
+        kwin = self.egl(name="kwin", interval=[16.667]*3, reported_ns=[16666666])
+        sway = self.egl(reported_ns=[0], interval=[16.667, 16.7, 16.8])
+        report = render(compare([[kwin, sway], self.panel()]))
+        for text in ("隔离虚拟屏", "实体内屏", "标称输出周期 16.667 ms",
+                     "协议刷新周期含 0", "提交到呈现 P95 ms", "不能证明实体内屏输入延迟更低"):
+            self.assertIn(text, report)
+        missing = render(compare([self.egl(reported_ns=None)]))
+        self.assertIn("未记录协议刷新周期", missing)
+        self.assertNotIn("协议刷新周期含 0", missing)
+
+    def test_threshold_follows_app_not_output(self):
+        doc = self.panel()
+        doc["runs"][0]["output_hz"] = 60
+        for phase in doc["runs"][0]["phases"].values():
+            phase["refresh_ns"] = [16_666_667]
+        report = render(compare([doc]))
+        self.assertIn("标称输出周期 16.667 ms", report)
+        self.assertIn("长间隔阈值 > 12.5 ms", report)
+
+    def test_p99_can_miss_one_long_interval_in_a_hundred(self):
+        # Nearest rank 99 of 100 stays at 16 ms even with one 32 ms interval.
+        trial = self.egl(submitted=101, presented=101, interval=[16]*3, long=1)
+        result = compare([trial])
+        before = copy.deepcopy(result)
+        report = render(result)
+        self.assertEqual(result, before)
+        self.assertIn("单轮最高 P99", report)
+        self.assertIn("漏掉少量长帧", report)
+        self.assertIn("长间隔阈值 > 25 ms", report)
+        self.assertIn("| 101 | 1 | 16 | 16 | 16 | 1 |", report)
+
+    def test_highest_run_p99_and_missing_percentiles(self):
+        normal = self.egl(interval=[16]*3)
+        tail = self.egl(interval=[16, 16, 32], long=2)
+        report = render(compare([[normal, normal, tail]]))
+        self.assertIn("| 540 | 3 | 16 | 16 | 32 | 2 |", report)
+        missing = render(compare([dict(tail, interval=None)]))
+        self.assertIn("| 180 | 0 | — | — | — | 2 |", missing)
+
     def test_empty_round_does_not_pollute_latency(self):
         empty = self.egl(presented=0, discarded=180, interval=[600]*3,
                          submit_to_present=[500]*3)

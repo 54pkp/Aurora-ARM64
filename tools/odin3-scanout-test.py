@@ -1009,6 +1009,14 @@ def stress_trial(args, app, pad, log, out, game_log, env, check=None):
     print(json.dumps({"result": result}), flush=True)
 
 
+def explain_timing(probe, result, args):
+    path = SCRIPT.with_name("odin3_compare") / "virtual_timing.py"
+    diagnose = runpy.run_path(str(path))["diagnose"]
+    return diagnose(probe, dict(
+        scope="virtual", report=result, pre_rotate=args.pre_rotate, control_no_menu=args.control
+    ))
+
+
 def client(args):
     sandbox_check()
     display = os.environ["WAYLAND_DISPLAY"]
@@ -1147,10 +1155,15 @@ def client(args):
         phase("resumed")
         require(game.wait(timeout=5) == 0, "test surface failed")
         out.seek(0)
+        probe = json.load(out)
         result = summarize(
-            json.load(out), [start, opened, close_sent, closed],
+            probe, [start, opened, close_sent, closed],
             collect_keys=args.flips, control=args.control,
         )
+        if args.explain_timing:
+            # Replay only after the measured client has exited. The raw rows
+            # stay in this private process and never leave its namespace.
+            result["virtual_timing"] = explain_timing(probe, result, args)
         if args.rgba8:
             require(
                 result["rgb_bits"] == [8, 8, 8] and result["alpha_bits"] == 8,
@@ -1289,6 +1302,11 @@ def sandbox(root, args, display=None):
     ]:
         require(f.resolve(strict=True) == f, "invalid test artifact")
         cmd += ["--ro-bind", str(f), dest]
+    if args.explain_timing:
+        timing = SCRIPT.with_name("odin3_compare") / "virtual_timing.py"
+        require(not display and args.rehearse and timing.is_file() and not timing.is_symlink(),
+                "virtual timing needs its offline analyzer")
+        cmd += ["--ro-bind", str(timing), "/app/odin3_compare/virtual_timing.py"]
     if args.color:
         fixture = root / "color.json"
         require(
@@ -1374,6 +1392,7 @@ def switches(args):
         + (["--flips"] if args.flips else [])
         + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
         + (["--control"] if args.control else [])
+        + (["--explain-timing"] if args.explain_timing else [])
     )
 
 
@@ -2055,6 +2074,11 @@ def main():
         help="vary Sway headless refresh independently from the app clock",
     )
     p.add_argument(
+        "--explain-timing",
+        action="store_true",
+        help="include same-pair interval diagnostics after a virtual timed trial",
+    )
+    p.add_argument(
         "--control",
         action="store_true",
         help="virtual no-menu control with matching phase windows",
@@ -2188,7 +2212,7 @@ def main():
             not (args.panel or args.decky or args.flips), "color replay is virtual only"
         )
         args.pages = True
-    if args.control or args.virtual_hz:
+    if args.control or args.virtual_hz or args.explain_timing:
         require(
             not (args.panel or args.stress or args.decky or args.pages or args.flips)
             and (not args.virtual_hz or args.compositor.startswith("sway")),

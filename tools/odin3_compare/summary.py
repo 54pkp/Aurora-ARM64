@@ -145,8 +145,10 @@ def inspect(run):
         if p["long"]:
             warnings.append("稳定窗口含长间隔，不能只看 P99")
         periods = p.get("refresh_ns")
-        if not periods or 0 in periods:
-            warnings.append("协议刷新周期缺失或未指定")
+        if not periods:
+            warnings.append("摘要未记录协议刷新周期，不能用标称周期补齐")
+        elif 0 in periods:
+            warnings.append("协议刷新周期含 0，表示未指定，不能视为 0 ms")
         if periods and any(count(t) and abs(t * c["output_hz"] - 1e9) > 1e7 for t in periods):
             run["separate"] = True
             warnings.append("反馈周期偏离目标超过 1%")
