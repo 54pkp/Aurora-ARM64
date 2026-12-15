@@ -932,6 +932,7 @@ struct Online {
     /// The offline cache needs writing; when it was last written.
     cache_dirty: bool,
     cache_refresh: offline::CacheRefresh,
+    cache_gaps: std::sync::Arc<pics::Gaps>,
     cache_saved: std::time::Instant,
     active_groups: crate::chat_groups::ActiveGroups,
     /// Games compiling their shaders before launch; set to skip the rest.
@@ -1070,6 +1071,7 @@ async fn online(
         auto_downloads: !cfg!(all(target_os = "linux", target_arch = "aarch64")) || cmds.auto_downloads,
         cache_dirty: false,
         cache_refresh: offline::CacheRefresh::default(),
+        cache_gaps: Default::default(),
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
         shader_jobs: Default::default(),
@@ -1077,7 +1079,7 @@ async fn online(
         from_offline: false,
     };
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
-    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<(u64, Vec<OwnedApp>)>();
+    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<(u64, pics::Catalog)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     // Launches that waited for a prefix or install script.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
@@ -2491,7 +2493,7 @@ async fn online(
                     }
                 }
             },
-            Some((catalog_generation, apps)) = apps_rx.recv() => {
+            Some((catalog_generation, pics::Catalog { apps, gaps })) = apps_rx.recv() => {
                 if st.link != Link::Online || !st.cache_refresh.received(catalog_generation) {
                     continue;
                 }
@@ -2500,6 +2502,7 @@ async fn online(
                     st.held.catalog_ready = true;
                     st.publish_held(sink);
                 }
+                st.cache_gaps = std::sync::Arc::new(gaps);
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
                 sink(Event::Apps(apps));
                 // Installs queued while the saved library was showing go now.
@@ -2633,11 +2636,14 @@ async fn online(
                 // Like Steam: send changed saves up after the game closes,
                 // or remember to once back online.
                 if let Some(dir) = st.launched_dirs.remove(&app_id).or(host_cloud_dir).filter(|_| upload_allowed) {
-                    if st.link != Link::Online || !st.auto_cloud.ready() {
+                    // The saved list can still point to last session's platform rules.
+                    if st.cache_refresh.can_publish(st.link == Link::Online)
+                        && let Some(target) = st.cloud_target(app_id, &dir)
+                    {
+                        st.upload_saves(app_id, target, sink, false);
+                    } else {
                         offline::add_cloud_pending(st.me, app_id, &dir);
                         st.send_offline_lists(sink);
-                    } else if let Some(target) = st.cloud_target(app_id, &dir) {
-                        st.upload_saves(app_id, target, sink, false);
                     }
                 }
                 if st.playing == Some(app_id) {
@@ -2818,7 +2824,7 @@ impl Online {
         &mut self,
         p: Packet,
         sink: &Sink,
-        apps_tx: &mpsc::UnboundedSender<(u64, Vec<OwnedApp>)>,
+        apps_tx: &mpsc::UnboundedSender<(u64, pics::Catalog)>,
     ) -> Result<Option<Ended>, Error> {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
@@ -2844,8 +2850,8 @@ impl Online {
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
                 tokio::spawn(async move {
                     match pics::resolve(&conn, &licenses, me).await {
-                        Ok(apps) => {
-                            let _ = tx.send((catalog_generation, apps));
+                        Ok(catalog) => {
+                            let _ = tx.send((catalog_generation, catalog));
                         }
                         Err(e) => sink(Event::Error(format!("Could not load library: {e}"))),
                     }
@@ -5103,7 +5109,7 @@ impl Online {
                 .collect(),
             saved: unix_now(),
         };
-        offline::save_online_snapshot(cache);
+        offline::save_online_snapshot(cache, self.cache_gaps.clone());
     }
 
     /// A game may be preparing or attached before it appears in the
@@ -5179,8 +5185,11 @@ impl Online {
         use crate::cloud::Mode;
         let CloudUpdate::Finished { generation, permit, guard, dir, mut report, review, work, then_launch } = update else {
             if let CloudUpdate::Ready(target, permit, guard) = update
-                && permit.valid() && self.link == Link::Online && !self.cloud_files_busy(target.app_id)
-                && !self.cloud_reviews.contains_key(&target.app_id)
+                && permit.valid() && self.cache_refresh.can_publish(self.link == Link::Online)
+                && !self.cloud_files_busy(target.app_id) && !self.cloud_reviews.contains_key(&target.app_id)
+                // The catalog or userdata root may have changed while waiting for the lock.
+                // If unresolved, keep the pending record for a later authorized flush.
+                && let Some(target) = self.cloud_target(target.app_id, &target.install_dir)
             {
                 self.start_cloud(target, permit, guard, CloudWork::Upload, None, sink);
             }
@@ -5248,8 +5257,9 @@ impl Online {
 
     /// Upload the saves of games played while offline.
     fn flush_cloud(&mut self, sink: &Sink) {
-        // Needs the cloud settings of the library (and where userdata is).
-        if self.link != Link::Online || self.apps.is_empty() || self.steam_root.is_none() {
+        // The cached library may predate new platform rules. Preferences alone
+        // do not authorize replay until this connection resolved its own catalog.
+        if !self.cache_refresh.can_publish(self.link == Link::Online) || self.apps.is_empty() || self.steam_root.is_none() {
             return;
         }
         for (app_id, dir) in offline::cloud_pending(self.me) {

@@ -3260,3 +3260,4 @@
 "Steam Input off for this type" = "此类型已关闭 Steam Input"
 "Detection order only. Game order unknown." = "仅为检测顺序，游戏内顺序未知"
 "In-game layout support depends on the game and launch method." = "游戏内布局支持取决于游戏和启动方式。"
+"Could not read local saves. Check the game drive and try syncing again." = "无法读取本地存档。请检查游戏所在的存储设备，然后重试同步。"

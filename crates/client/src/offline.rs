@@ -96,7 +96,7 @@ pub(super) fn load_account_for(steam_id: SteamId, account: &str) -> Option<Accou
 pub fn save_account(cache: &AccountCache) {
     // Keep the existing public entry point conservative. Only the session
     // can attest that an empty library came from a completed online refresh.
-    if !cache.apps.is_empty() { save_confirmed_account(cache, snapshot_number()); }
+    if !cache.apps.is_empty() { save_confirmed_account(cache, snapshot_number(), &Default::default()); }
 }
 
 fn can_replace(cache: &AccountCache, text: &str) -> bool {
@@ -119,11 +119,11 @@ fn snapshot_number() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn save_online_snapshot(cache: AccountCache) {
+pub(super) fn save_online_snapshot(cache: AccountCache, gaps: std::sync::Arc<crate::pics::Gaps>) {
     // Assign before scheduling. Blocking tasks may start in reverse order
     // and the historical on-disk timestamp has only second granularity.
     let order = snapshot_number();
-    tokio::task::spawn_blocking(move || save_confirmed_account(&cache, order));
+    tokio::task::spawn_blocking(move || save_confirmed_account(&cache, order, &gaps));
 }
 
 fn publish_in_order(
@@ -137,7 +137,7 @@ fn publish_in_order(
     }
 }
 
-fn save_confirmed_account(cache: &AccountCache, order: u64) {
+fn save_confirmed_account(cache: &AccountCache, order: u64, gaps: &crate::pics::Gaps) {
     if !cache.belongs_to(cache.steam_id) { return; }
     let path = dir(cache.steam_id).join("account.json");
     let Ok(json) = serde_json::to_vec(cache) else { return };
@@ -148,7 +148,15 @@ fn save_confirmed_account(cache: &AccountCache, order: u64) {
     publish_in_order(&mut writes, cache.steam_id, order, || {
         match std::fs::read_to_string(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(text) if can_replace(cache, &text) => {}
+            Ok(text) if can_replace(cache, &text) => {
+                // Check under the existing publication lock, including delayed
+                // writes for persona updates after a partial catalog refresh.
+                if !gaps.is_empty() && !decode_account(cache.steam_id, &text)
+                    .is_some_and(|old| gaps.preserves(&old.apps, &cache.apps))
+                {
+                    return false;
+                }
+            }
             _ => return false,
         }
         match crate::store::write_private(&path, &json) {

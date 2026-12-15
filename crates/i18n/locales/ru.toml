@@ -3399,3 +3399,4 @@
 "Steam Input off for this type" = "Steam Input отключён для этого типа"
 "Detection order only. Game order unknown." = "Порядок обнаружения. В игре порядок неизвестен."
 "In-game layout support depends on the game and launch method." = "Поддержка раскладок зависит от игры и способа запуска."
+"Could not read local saves. Check the game drive and try syncing again." = "Не удалось прочитать локальные сохранения. Проверьте диск с игрой и повторите синхронизацию."

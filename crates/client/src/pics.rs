@@ -20,8 +20,9 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-// Only Linux changed which platform rules it stores for single-platform games.
-const PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
+// Preserve the Linux/Windows split when migrating the old negative cache.
+const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 2;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -44,6 +45,52 @@ struct Cache {
     others: BTreeSet<AppId>,
 }
 
+// Transport gaps are properties of this refresh, never ownership grants.
+// They do not belong in account.json or pics.json.
+pub(super) struct Catalog {
+    pub(super) apps: Vec<OwnedApp>,
+    pub(super) gaps: Gaps,
+}
+
+#[derive(Default)]
+pub(super) struct Gaps {
+    packages: bool,
+    apps: HashSet<AppId>,
+}
+
+impl Gaps {
+    fn from_cache(cache: &Cache, licenses: &[(u32, u64)]) -> Self {
+        let known: HashSet<_> = cache.apps.iter().map(|a| a.app_id)
+            .chain(cache.others.iter().copied()).collect();
+        Self {
+            packages: licenses.iter().any(|(id, _)| !cache.packages.contains_key(id)),
+            apps: cache.packages.values().flatten().copied().filter(|id| !known.contains(id)).collect(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        !self.packages && self.apps.is_empty()
+    }
+
+    pub(super) fn preserves(&self, previous: &[OwnedApp], fresh: &[OwnedApp]) -> bool {
+        let visible: HashSet<_> = fresh.iter().map(|a| a.app_id).collect();
+        previous.iter().all(|a| visible.contains(&a.app_id)
+            || (!self.packages && !self.apps.contains(&a.app_id)))
+    }
+}
+
+// Older clients cached a missing reply as either a non-game or an
+// empty package. Replay only that uncertain subset once. Keep the
+// platform-specific entries and the PICS change number for incrementals.
+fn compatible_cache(mut cache: Cache) -> Option<Cache> {
+    if cache.parse_version == PREVIOUS_PARSE_VERSION {
+        cache.others.clear();
+        cache.packages.retain(|_, ids| !ids.is_empty());
+        cache.parse_version = PARSE_VERSION;
+    }
+    (cache.parse_version == PARSE_VERSION).then_some(cache)
+}
+
 fn cache_path(steam_id: model::SteamId) -> std::path::PathBuf {
     crate::offline::dir(steam_id).join("pics.json")
 }
@@ -54,12 +101,13 @@ fn unix_now() -> u64 {
 
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
-pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model::SteamId) -> Result<Vec<OwnedApp>> {
+pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model::SteamId) -> Result<Catalog> {
     let started = std::time::Instant::now();
     let path = cache_path(steam_id);
     let saved: Option<Cache> = crate::offline::read(&path)
-        .filter(|c: &Cache| c.parse_version == PARSE_VERSION && c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0)
-        .filter(|c| unix_now().saturating_sub(c.full_at) < FULL_EVERY);
+        .filter(|c: &Cache| c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0)
+        .filter(|c| unix_now().saturating_sub(c.full_at) < FULL_EVERY)
+        .and_then(compatible_cache);
     let changes = changes_since(conn, saved.as_ref().map_or(0, |c| c.change_number)).await;
     let current = changes.as_ref().map(|c| c.current_change_number()).unwrap_or(0);
     let (cache, how) = match (saved, changes) {
@@ -73,13 +121,14 @@ pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model
     cache.change_number = current;
     cache.parse_version = PARSE_VERSION;
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
+    let gaps = Gaps::from_cache(&cache, licenses);
     let mut apps = cache.apps.clone();
     if current != 0 {
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
     }
     apps.sort_by_key(|a| a.name.to_lowercase());
     tracing::info!("library: {} apps in {:.1} s ({how})", apps.len(), started.elapsed().as_secs_f32());
-    Ok(apps)
+    Ok(Catalog { apps, gaps })
 }
 
 async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsChangesSinceResponse> {
@@ -103,9 +152,7 @@ async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch
     let stale = stale_packages(&mut cache, licenses, &changed_packages);
     if !stale.is_empty() {
         let fresh = package_apps(conn, &stale).await?;
-        for (p, _) in &stale {
-            cache.packages.insert(*p, fresh.get(p).cloned().unwrap_or_default());
-        }
+        record_packages(&mut cache, &stale, fresh);
     }
     let changed_apps: HashSet<AppId> = ch.app_changes.iter().map(|a| a.appid()).collect();
     let fetch = apps_to_fetch(&mut cache, &changed_apps);
@@ -134,20 +181,36 @@ fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
     fetch
 }
 
-/// Fetch these apps' info into the cache: library apps, and the rest as
-/// "seen" so they aren't asked for again until they change.
-async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>) -> Result<()> {
-    let tokens = app_tokens(conn, &ids).await?;
-    let apps = app_info(conn, &ids, &tokens).await?;
-    let got: HashSet<AppId> = apps.iter().map(|a| a.app_id).collect();
+// Only a positive non-library classification or an explicit unknown id
+// can enter the negative cache. Failed downloads and malformed metadata
+// must remain eligible for the very next incremental refresh.
+fn record_apps(cache: &mut Cache, apps: Vec<OwnedApp>, unknown: BTreeSet<AppId>) {
+    cache.others.extend(unknown);
     for a in apps {
         if LIBRARY_TYPES.contains(&a.kind.as_str()) {
+            cache.others.remove(&a.app_id);
             cache.apps.push(a);
-        } else {
+        } else if !a.kind.trim().is_empty() {
             cache.others.insert(a.app_id);
         }
     }
-    cache.others.extend(ids.into_iter().filter(|id| !got.contains(id)));
+}
+
+fn record_packages(cache: &mut Cache, stale: &[(u32, u64)], fresh: BTreeMap<u32, Vec<AppId>>) {
+    // Missing is different from an explicit, successfully decoded empty package.
+    for (id, _) in stale {
+        if let Some(ids) = fresh.get(id) {
+            cache.packages.insert(*id, ids.clone());
+        } else {
+            cache.packages.remove(id);
+        }
+    }
+}
+
+async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>) -> Result<()> {
+    let tokens = app_tokens(conn, &ids).await?;
+    let (apps, unknown) = app_info_status(conn, &ids, &tokens).await?;
+    record_apps(cache, apps, unknown);
     Ok(())
 }
 
@@ -179,6 +242,9 @@ async fn package_apps(conn: &Connection, licenses: &[(u32, u64)]) -> Result<BTre
             ..Default::default()
         };
         for resp in product_info(conn, &req).await? {
+            for id in resp.unknown_packageids {
+                out.entry(id).or_default();
+            }
             for pkg in resp.packages {
                 // Buffer is a u32 package id followed by binary KV.
                 let id = pkg.packageid();
@@ -215,6 +281,14 @@ async fn app_info(
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
 ) -> Result<Vec<OwnedApp>> {
+    app_info_status(conn, ids, tokens).await.map(|(apps, _)| apps)
+}
+
+async fn app_info_status(
+    conn: &Connection,
+    ids: &[AppId],
+    tokens: &HashMap<AppId, u64>,
+) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
     let http = crate::http();
     // A few batches at once instead of one after another.
@@ -242,7 +316,9 @@ async fn app_info(
         .await?;
     let mut out = Vec::new();
     let mut remote = Vec::new();
+    let mut unknown = BTreeSet::new();
     for resp in replies.into_iter().flatten() {
+        unknown.extend(resp.unknown_appids);
         let host = resp.http_host.clone().filter(|h| !h.is_empty());
         for app in resp.apps {
             let id = app.appid();
@@ -270,7 +346,7 @@ async fn app_info(
     .collect()
     .await;
     out.extend(fetched.into_iter().flatten());
-    Ok(out)
+    Ok((out, unknown))
 }
 
 /// One app's whole PICS app info (the `appinfo` object), with its access token.
@@ -737,6 +813,77 @@ mod cache_tests {
 
     fn app(id: AppId) -> OwnedApp {
         OwnedApp { app_id: id, kind: "game".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn migrate_only_old_negative_cache_entries_on_this_platform() {
+        let mut c = compatible_cache(Cache {
+            parse_version: PREVIOUS_PARSE_VERSION,
+            app_version: "fixture".into(), full_at: 42, change_number: 100,
+            packages: BTreeMap::from([(1, vec![10, 11]), (2, vec![])]),
+            apps: vec![app(10)], others: BTreeSet::from([11]),
+        }).unwrap();
+        assert_eq!(c.parse_version, PARSE_VERSION);
+        assert_eq!((c.change_number, c.full_at), (100, 42));
+        assert_eq!(c.app_version, "fixture");
+        assert_eq!(stale_packages(&mut c, &[(1, 0), (2, 0)], &HashSet::new()), vec![(2, 0)]);
+        assert_eq!(apps_to_fetch(&mut c, &HashSet::new()), vec![11]);
+        assert_eq!(c.apps[0].app_id, 10);
+        c.others.insert(11);
+        c.packages.insert(2, vec![]);
+        let second = compatible_cache(c).unwrap();
+        assert!(second.others.contains(&11));
+        assert!(second.packages.contains_key(&2));
+        // Old Linux-only rules and Windows-only rules must never be mixed.
+        for version in [0, PREVIOUS_PARSE_VERSION - 1, PREVIOUS_PARSE_VERSION + 1, PARSE_VERSION + 1] {
+            assert!(compatible_cache(Cache { parse_version: version, ..Default::default() }).is_none());
+        }
+    }
+
+    #[test]
+    fn gaps_retry_without_turning_a_partial_library_into_an_offline_replacement() {
+        let mut cache = Cache {
+            packages: BTreeMap::from([(1, vec![10, 11, 12, 13, 14])]),
+            ..Default::default()
+        };
+        let mut non_game = app(12);
+        non_game.kind = "config".into();
+        let mut no_type = app(14);
+        no_type.kind.clear();
+        record_apps(&mut cache, vec![app(10), non_game, no_type], BTreeSet::from([13]));
+        let gaps = Gaps::from_cache(&cache, &[(1, 0)]);
+        assert!(!gaps.is_empty());
+        // 11 had a transient HTTP failure. 14 had no usable type.
+        assert_eq!(apps_to_fetch(&mut cache, &HashSet::new()), vec![11, 14]);
+        assert_eq!(cache.others, BTreeSet::from([12, 13]));
+        assert!(!gaps.preserves(&[app(10), app(11)], &cache.apps));
+        // A change in count alone is not an error. 20 was refunded.
+        assert!(gaps.preserves(&[app(10), app(20)], &cache.apps));
+        // A new successful title cannot disguise a missing older title.
+        assert!(!gaps.preserves(&[app(10), app(11)], &[app(10), app(30)]));
+        record_apps(&mut cache, vec![app(11), app(14)], BTreeSet::new());
+        let recovered = Gaps::from_cache(&cache, &[(1, 0)]);
+        assert!(recovered.is_empty());
+        assert!(recovered.preserves(&[app(10), app(11)], &cache.apps));
+        assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_missing_package_is_retried_but_an_explicit_empty_one_is_not() {
+        let owned = [(1, 0), (2, 0), (3, 0)];
+        let mut cache = Cache {
+            packages: BTreeMap::from([(1, vec![10]), (2, vec![20])]),
+            apps: vec![app(10), app(20)], ..Default::default()
+        };
+        record_packages(&mut cache, &owned[1..], BTreeMap::from([(3, vec![])]));
+        assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
+        assert_eq!(stale_packages(&mut cache, &owned, &HashSet::new()), vec![(2, 0)]);
+        assert_eq!(cache.apps.len(), 1);
+        let gaps = Gaps::from_cache(&cache, &owned);
+        assert!(!gaps.preserves(&[app(10), app(20)], &cache.apps));
+        assert!(gaps.preserves(&[app(10)], &cache.apps));
+        record_packages(&mut cache, &owned[1..2], BTreeMap::from([(2, vec![20])]));
+        assert_eq!(apps_to_fetch(&mut cache, &HashSet::new()), vec![20]);
     }
 
     #[test]

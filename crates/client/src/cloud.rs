@@ -174,10 +174,10 @@ impl Target {
 
     /// Files on this PC that belong in the cloud: everything in the API
     /// folder plus files matching the Auto-Cloud rules. Cloud name -> path.
-    fn scan_local(&self) -> BTreeMap<String, PathBuf> {
+    fn scan_local(&self) -> std::io::Result<BTreeMap<String, PathBuf>> {
         let mut out = BTreeMap::new();
         let remote = self.remote_dir();
-        for file in walk(&remote, true) {
+        for file in walk(&remote, true, true)? {
             if let Ok(rel) = file.strip_prefix(&remote)
                 && !rel.to_string_lossy().starts_with('%')
             {
@@ -187,8 +187,8 @@ impl Target {
         for rule in self.config.iter().flat_map(|c| c.save_files.iter()) {
             let Some(base) = self.root_dir(&rule.root) else { continue };
             let sub = self.expand(&rule_dir(&rule.path));
-            let Some(dir) = scan_folder(&base, &sub) else { continue };
-            for file in walk(&dir, rule.recursive) {
+            let Some(dir) = scan_folder(&base, &sub)? else { continue };
+            for file in walk(&dir, rule.recursive, true)? {
                 let Some(fname) = file.file_name().and_then(|n| n.to_str()) else { continue };
                 if !glob(&rule.pattern, fname) {
                     continue;
@@ -203,7 +203,7 @@ impl Target {
                 out.insert(name, file);
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -217,18 +217,73 @@ fn rule_dir(path: &str) -> String {
 
 // Validate every rule component before walking. A regular leaf directory
 // can otherwise hide a redirected ancestor. Never rewrite ".." by omission.
-fn scan_folder(base: &Path, sub: &str) -> Option<PathBuf> {
+fn scan_folder(base: &Path, sub: &str) -> std::io::Result<Option<PathBuf>> {
     let mut dir = base.to_path_buf();
     if !sub.is_empty() {
-        for part in safe_rel_segments(sub)? {
-            let meta = std::fs::symlink_metadata(&dir).ok()?;
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return None;
+        let Some(parts) = safe_rel_segments(sub) else { return Ok(None) };
+        for part in parts {
+            if !scan_directory(&dir, true)? {
+                return Ok(None);
             }
             dir.push(part);
         }
     }
-    Some(dir) // walk checks the final directory itself.
+    Ok(Some(dir)) // walk checks the final directory itself.
+}
+
+// A first-run folder may not exist. Losing an enumerated entry mid-scan
+// means the result is incomplete, even if the rest of the tree was readable.
+fn scan_directory(dir: &Path, optional: bool) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    if is_symlink_or_reparse(&meta) {
+        return Ok(false);
+    }
+    if !meta.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    Ok(true)
+}
+
+const SCAN_FAILED: &str = "Could not read local saves. Check the game drive and try syncing again.";
+
+// An installation and the selected roots must already exist. Do not let
+// a download recreate a missing mount as an ordinary directory.
+struct Storage(Vec<(PathBuf, std::fs::Metadata)>);
+
+impl Storage {
+    fn capture(t: &Target) -> std::io::Result<Self> {
+        let mut roots = Vec::new();
+        for path in std::iter::once(&t.install_dir).chain(&t.steam_root).chain(&t.prefix_user) {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            roots.push((path.clone(), meta));
+        }
+        Ok(Self(roots))
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        for (path, original) in &self.0 {
+            let current = std::fs::metadata(path).map_err(|_| SCAN_FAILED.to_string())?;
+            if !current.is_dir() {
+                return Err(SCAN_FAILED.into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+                    return Err(SCAN_FAILED.into());
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = original;
+        }
+        Ok(())
+    }
 }
 
 fn slashes(p: &Path) -> String {
@@ -424,33 +479,32 @@ fn canonical_root(root: &str) -> String {
     }
 }
 
-fn walk(dir: &Path, recursive: bool) -> Vec<PathBuf> {
+fn walk(dir: &Path, recursive: bool, optional: bool) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let Ok(meta) = std::fs::symlink_metadata(dir) else { return out };
-    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return out;
+    if !scan_directory(dir, optional)? {
+        return Ok(out);
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return out };
-    for e in entries.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let e = entry?;
         // A failed download may leave a .sircloud file. Its bytes must
         // never be treated as a save, even under a recursive "*" rule.
         if !e.file_name().to_str().is_some_and(is_valid_cloud_segment) {
             continue;
         }
         let p = e.path();
-        let Ok(em) = std::fs::symlink_metadata(&p) else { continue };
+        let em = std::fs::symlink_metadata(&p)?;
         if is_symlink_or_reparse(&em) {
             continue;
         }
         if em.is_dir() {
             if recursive {
-                out.extend(walk(&p, true));
+                out.extend(walk(&p, true, false)?);
             }
         } else if em.is_file() {
             out.push(p);
         }
     }
-    out
+    Ok(out)
 }
 
 /// `*` and `?` wildcards, case-insensitive (Windows file names).
@@ -698,6 +752,13 @@ pub(crate) async fn sync_reviewed(
     if revoked(&mut report, valid) {
         return report;
     }
+    // Bind the roots before waiting for a remote listing. Check mode can
+    // still display remote names when the local drive is unavailable.
+    let target = t.clone();
+    let roots = tokio::task::spawn_blocking(move || Storage::capture(&target)).await;
+    if revoked(&mut report, valid) {
+        return report;
+    }
     // What's in the cloud.
     let list: CCloudGetAppFileChangelistResponse = match conn
         .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
@@ -741,10 +802,21 @@ pub(crate) async fn sync_reviewed(
         return report;
     }
     // What's on this PC.
-    let mut local: BTreeMap<String, PathBuf> = t.scan_local();
+    let target = t.clone();
+    let scan = tokio::task::spawn_blocking(move || {
+        let storage = roots.ok()?.ok()?;
+        storage.verify().ok()?;
+        Some((storage, target.scan_local().ok()?))
+    }).await;
+    let Ok(Some((storage, mut local))) = scan else {
+        report.errors.push((String::new(), SCAN_FAILED.into()));
+        return report;
+    };
+    let mut absent = std::collections::HashSet::new();
     for name in remote.keys() {
         if !local.contains_key(name) {
             if let Some(p) = t.local_path(name) {
+                absent.insert(name.as_str());
                 local.insert(name.clone(), p);
             }
         }
@@ -763,7 +835,7 @@ pub(crate) async fn sync_reviewed(
         let hashed = tokio::task::spawn_blocking(move || hash_local(&input)).await;
         let (local_sha, local_size) = match hashed.map_err(std::io::Error::other).and_then(|result| result) {
             Ok((sha, size)) => (Some(sha), size),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && absent.contains(name.as_str()) => (None, 0),
             Err(e) => {
                 report.errors.push((name.clone(), e.to_string()));
                 continue;
@@ -806,6 +878,10 @@ pub(crate) async fn sync_reviewed(
     if revoked(&mut report, valid) || !report.errors.is_empty() {
         return report;
     }
+    if let Err(e) = storage.verify() {
+        report.errors.push((String::new(), e));
+        return report;
+    }
     match review.decide(mode, keep_local, keep_cloud) {
         review::Decision::Inspect => { if !report.conflicts.is_empty() { return report; } }
         review::Decision::Refresh => {
@@ -836,7 +912,7 @@ pub(crate) async fn sync_reviewed(
             if revoked(&mut report, valid) {
                 return report;
             }
-            match download(conn, t, remote, path, stamp, local_sha.as_deref(), valid).await {
+            match download(conn, t, remote, path, stamp, local_sha.as_deref(), valid, &storage).await {
                 Ok(sha) => {
                     report.downloaded += 1;
                     snap.files.insert(name.clone(), sha);
@@ -860,7 +936,13 @@ pub(crate) async fn sync_reviewed(
         }
     }
     if !revoked(&mut report, valid) && mode != Mode::Check {
-        save_snapshot(t, &snap);
+        if let Err(e) = storage.verify() {
+            report.errors.push((String::new(), e));
+            return report;
+        }
+        if !revoked(&mut report, valid) {
+            save_snapshot(t, &snap);
+        }
     }
     report.finished = now();
     report
@@ -900,6 +982,7 @@ async fn download(
     stamp: u64,
     original: Option<&str>,
     valid: &(dyn Fn() -> bool + Sync),
+    storage: &Storage,
 ) -> Result<String, String> {
     still_allowed(valid)?;
     let name = remote.raw.as_str();
@@ -940,8 +1023,11 @@ async fn download(
     // The plan is staged. Never replace a file changed while waiting for
     // a different file, a download or the user's settings.
     verify_destination(path, original).await?;
+    storage.verify()?;
     still_allowed(valid)?;
     backup(t, name, path, stamp)?;
+    storage.verify()?;
+    still_allowed(valid)?;
     let verified = prepare_parent_under_root(&base, &segs)?;
     let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut tmp, &data).map_err(|e| e.to_string())?;
@@ -953,10 +1039,12 @@ async fn download(
     }
     let file = if original.is_some() {
         verify_destination(&verified, original).await?;
+        storage.verify()?;
         still_allowed(valid)?;
         tmp.persist(&verified)
     } else {
         // No original means no authority to overwrite a newly created slot.
+        storage.verify()?;
         still_allowed(valid)?;
         tmp.persist_noclobber(&verified)
     }.map_err(|e| e.to_string())?;
@@ -1522,6 +1610,39 @@ mod tests {
     }
 
     #[test]
+    fn storage_loss_is_not_a_first_run() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("installed");
+        let t = Target {
+            app_id: 7, steam_id: 17, install_dir: game.clone(),
+            steam_root: Some(root.path().to_owned()), config: None, cell_id: 0, prefix_user: None,
+        };
+        assert!(Storage::capture(&t).is_err());
+        std::fs::create_dir(&game).unwrap();
+        let storage = Storage::capture(&t).unwrap();
+        assert!(t.scan_local().unwrap().is_empty());
+        assert!(!t.remote_dir().exists());
+        std::fs::rename(&game, root.path().join("retired")).unwrap();
+        assert!(storage.verify().is_err());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&game).unwrap();
+            assert!(storage.verify().is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_folders_are_not_empty_results() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("not-created");
+        assert!(walk(&missing, true, true).unwrap().is_empty());
+        assert!(walk(&missing, true, false).is_err());
+        std::fs::write(&missing, b"occupied").unwrap();
+        assert!(walk(&missing, true, true).is_err());
+        assert!(scan_folder(root.path(), "not-created/sub").is_err());
+    }
+
+    #[test]
     fn cloud_scans_exclude_aborted_transfers_and_invalid_folders() {
         let root = tempfile::tempdir().unwrap();
         let t = Target {
@@ -1543,7 +1664,7 @@ mod tests {
             std::fs::write(dir.join("ok.sav"), b"save").unwrap();
             std::fs::write(dir.join(".aurora-leftover.sircloud"), b"partial").unwrap();
         }
-        let files = t.scan_local();
+        let files = t.scan_local().unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files["ok.sav"], api.join("ok.sav"));
         assert_eq!(files["%GameInstall%slots/{Steam3AccountID}/ok.sav"], slots.join("ok.sav"));
@@ -1570,7 +1691,7 @@ mod tests {
                 }],
             }),
         };
-        assert!(t.scan_local().is_empty());
+        assert!(t.scan_local().unwrap().is_empty());
     }
 
     #[test]
