@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-15 23:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-16 02:39（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》和《TUNIC》已在奥丁 3 上进入菜单，玩家确认两款游戏的手柄输入有效。**《讨鬼传 2》经授权交给官方 Steam 启动后卡在标题画面之前。现阶段建议保留原有启动入口。
 
@@ -20,9 +20,13 @@
 
 **掌机游戏模式**的[首轮实体屏复测](docs/odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测)使用[构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552)，临时禁用 Gamescope WSI 图层并指定简体中文。
 
-[构建 `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) 的 ARM64 测试有 1469 项通过，3 项忽略。新版在 120 Hz 内屏启动时，自动登录早于网络就绪而失败。手动重试一次后，Aurora 识别到 SD 卡 109 款游戏、机身 13 款，无需刷新存储。
+[构建 `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) 的 ARM64 测试有 1469 项通过，3 项忽略。新版在 120 Hz 内屏启动时，自动登录早于网络就绪而失败。手动重试一次后，Aurora 识别到 SD 卡 109 条安装记录、机身 13 条。卡上有一张原声带，游戏库的「已安装」显示 121 款游戏。
 
-**当前限制**　《VVVVVV》经 FEX 进入标题画面后与 Aurora 各占半屏，调整窗口和退出后恢复界面仍需人工操作。早期《TUNIC》测试中 Steam API 初始化失败。真实游戏直出、成就、联机和云存档仍未通过验收。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
+**本轮实机结果**　86 个操作场景中，58 个通过、17 个失败、8 个受阻，另有 3 项观察记录。下轮只复测这 17 个失败场景，全部通过后再做完整回归。下表的 118 项按完整流程独立计数。
+
+**开发构建**　[构建 `6d19219`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49608074956) 已通过 Linux ARM64 工作流：修正手柄布局分组测试，并本地化商店免费价格。[K06/K07 权限批次](https://github.com/54pkp/Aurora-ARM64/commit/dd44af5) 加入可逐项撤销的 Decky 持久授权；随后[对齐 host-check](https://github.com/54pkp/Aurora-ARM64/commit/608a4c6) 的步骤已通过，但完整工作流仍需修正重复按键测试夹具，独立复审发现的 P1 问题正在修复。另一个批次正在合并 Btrfs 子卷、原声带识别、系统电源菜单和 Sway 焦点恢复，并在 P1 修复后推送。K09 的 Wine Cellar 本机桥第一阶段已实现并默认关闭（需 `AURORA_DECKY_LOCAL_BRIDGE=1`）；复审发现整页只读冻结了标签导航、新翻译键尚未并入、真实进程树与归属校验不符，相关修订正在进行。Sway 占位窗口改动仍默认关闭。
+
+**当前限制**　《VVVVVV》经 FEX 进入标题画面后与 Aurora 各占半屏，调整窗口和退出后恢复界面仍需人工操作。早期《TUNIC》测试中 Steam API 初始化失败。真实游戏直出、成就、联机和云存档仍未通过验收。首轮之后尚未进行新的实体屏测试；掌机仍保留 `7bc2aea`、官方游戏模式与原启动入口。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
 
 <!-- odin3-progress:begin -->
 
@@ -56,16 +60,16 @@
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。实机库内离线拼音输入 `nihao` 可选「你好」，能双向翻页，取消后续拼音会保留已提交文字 | 核对开机网络延迟下的自动登录和游戏输入 |
-| [游戏库与存储](docs/odin3-library.zh-CN.md) | [延迟挂载检测](apps/desktop/src/app/odin_boot_media.rs)在重试登录后识别到 SD 卡上的游戏。中文存储页两块盘的可用空间都被截断。旧收藏保留在本机，快捷方式导入不写回 Steam | 测试全自动冷启动、空间显示、拔卡和双副本 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 《VVVVVV》使用 FEX，《TUNIC》使用 Proton 11 ARM64，两款均已验证手柄输入。本轮《VVVVVV》进入全屏后不到 40 毫秒便退出全屏 | 验证自动全屏、退出焦点及 Steamworks |
+| [游戏库与存储](docs/odin3-library.zh-CN.md) | [延迟挂载检测](apps/desktop/src/app/odin_boot_media.rs)在重试登录后识别到 SD 卡上的游戏。一个复审批次加入机身 Btrfs 子卷识别，并在库、下载和存储视图中区分原声带与游戏。中文页两行可用空间曾被截断，该修复仍待实体屏复测 | 复测机身目标、可用空间和原声带分类，保留换盘保护 |
+| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 《VVVVVV》使用 FEX，《TUNIC》使用 Proton 11 ARM64，两款均已验证手柄输入。本轮《VVVVVV》进入全屏后不到 40 毫秒便退出全屏。一个复审批次让启动器在焦点和输出变化时保持停放 | 验证自动全屏、退出焦点及 Steamworks |
 | [官方 Steam 启动](crates/client/src/launch/steam_watch.rs) | 《讨鬼传 2》依赖安装结束后，Aurora 继续等待实际游戏。小窗口占满屏幕后游戏无响应。再次启动时选择取消，官方客户端没有重开 | 排查卡住原因，保护退出时的云同步 |
 | [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | Aurora 自研的 32 位和 64 位 Windows 组件在较早版本中各通过 33 项离线测试，常规 ARM64 包未包含这两份 DLL。新增[离线工具](tools/odin3-guest-pair.py)比对配对文件、架构与来源记录 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
 | [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 重启后 Aurora 自动打开 InputPlumber 临时手柄，实测《TUNIC》方向键和《VVVVVV》A 键有效 | 热插拔、重映射、触控、震动和焦点归还 |
-| [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind 休眠通知。模拟测试覆盖唤醒后首击、键盘取消、音量和亮度回读 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
+| [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind。退出账号、大屏和应用均可取消。一个复审批次加入锁定、睡眠（logind suspend）、重启和关机入口，逐次确认并说明原因；锁定依赖真实的会话锁屏处理者 | 核对授权、取消、锁定可用性和唤醒恢复 |
 | [云存档](docs/odin3-cloud-chat.zh-CN.md) | 更换 SD 卡后，即使新卡同名存档与云端一致，也会复核原待传版本。查看待传列表不会启动上传 | 用两个库的隔离样本检查冲突处理和取消 |
-| [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 群聊按可见消息确认已读。购物车刷新失败时保留未确认变更。新的[家庭副本选择页](apps/desktop/src/bigpicture/manage/family_copy.rs)先对比 DLC，玩家确认后才向 Steam 提交 | 用测试数据复核重连、网页跳转和通知 |
-| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Loader 3.3.1 显示 8 个可见插件、1 个隐藏插件。拒绝轮询请求后出现重复弹窗 | 验证拒绝、用户主动选择持久授权和撤销 |
-| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | NPU Power 原界面只读显示动态温度和功耗。拒绝 Vela 的请求后可见原面板。Wine Cellar 能显示菜单，独立连接不可用 | 核对 Wine Cellar 的真实状态和其他插件获准后的调用 |
+| [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 商店实测可分段拼音选词，返回保留搜索焦点。免费项目现使用本地化的免费价格标签。好友、新闻和直播列表均可加载 | 复测免费价格本地化，再核对重连和通知 |
+| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Loader 3.3.1 显示 8 个可见插件、1 个隐藏插件。一个权限批次加入单次/持久授权选择、逐项撤销和清理路径；独立复审发现的 P1 问题正在修复。拒绝轮询请求后曾出现重复弹窗 | 验证拒绝、持久授权、复用、撤销和生命周期 |
+| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | NPU Power 原界面只读显示动态温度和功耗。拒绝 Vela 的请求后可见原面板。Wine Cellar 的 x86-64 后端已通过 FEX 监听。一个默认关闭的本机 WebSocket 桥正在复审；真实工具状态尚未验证 | 核对 Wine Cellar 的真实状态和其他插件获准后的调用 |
 
 更新[验收清单](docs/odin3-game-mode.zh-CN.md)后运行 `python tools/odin3-progress.py`，可同步生成中英文进度表。加上 `--check` 只检查两份表格，不修改文件。
 
