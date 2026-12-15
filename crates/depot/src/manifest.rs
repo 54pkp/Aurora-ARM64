@@ -6,6 +6,8 @@ use crate::{Error, Result, crypto};
 use prost::Message;
 use std::io::Read;
 
+pub mod audit;
+
 const PAYLOAD: u32 = 0x71F6_17D0;
 const METADATA: u32 = 0x1F48_12BE;
 const SIGNATURE: u32 = 0x1B81_B817;

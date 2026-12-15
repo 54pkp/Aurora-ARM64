@@ -4,7 +4,7 @@ use crate::{Error, Result, crypto};
 use sha1::{Digest, Sha1};
 use std::io::Read;
 
-const MAX_CHUNK_SIZE: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 const MAX_PREALLOC: usize = 1024 * 1024;
 /// Upper bound on LZMA dictionary + probability model memory (KiB).
 const MAX_LZMA_MEM_KB: u32 = 64 * 1024;
