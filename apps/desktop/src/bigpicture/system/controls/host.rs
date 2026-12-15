@@ -85,13 +85,27 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
     let sinks: serde_json::Value = serde_json::from_str(json).ok()?;
     let mut outputs = vec![];
     let mut active = None;
+    let mut names = std::collections::HashSet::new();
+    let mut indices = std::collections::HashSet::new();
     for sink in sinks.as_array()? {
         let name = sink.get("name")?.as_str()?;
         if !sane_name(name) {
             continue;
         }
         let index = u32::try_from(sink.get("index")?.as_u64()?).ok()?;
-        let target = Target::Pulse { name: name.into(), index };
+        if !names.insert(name) || !indices.insert(index) {
+            return None;
+        }
+        let target = match sink.get("active_port") {
+            None | Some(serde_json::Value::Null) => Target::Pulse { name: name.into(), index },
+            Some(value) => {
+                let port = value.as_str().or_else(|| value.get("name")?.as_str())?;
+                if port.trim().is_empty() {
+                    return None;
+                }
+                Target::PulsePort { name: name.into(), index, port: port.into() }
+            }
+        };
         let output = Output { target, label: label(sink.get("description").and_then(|v| v.as_str()), name) };
         if name == default {
             if active.is_some() {
@@ -149,8 +163,9 @@ fn wire_levels(text: &str) -> Option<(u16, bool)> {
 }
 
 impl<E: Executor> Host<E> {
-    fn pulse_text(&mut self, default: &str) -> Option<Audio> {
-        // Older pactl builds may support get-default-sink but not JSON.
+    fn pulse_outputs(&mut self) -> Option<Vec<Output>> {
+        let mut names = std::collections::HashSet::new();
+        let mut indices = std::collections::HashSet::new();
         let list = self.exec.command("pactl", &["list", "short", "sinks"])?;
         let mut outputs = vec![];
         for row in list.lines().filter(|s| !s.trim().is_empty()) {
@@ -160,14 +175,19 @@ impl<E: Executor> Host<E> {
             if !sane_name(name) {
                 continue;
             }
+            if !names.insert(name) || !indices.insert(index) {
+                return None;
+            }
             let target = Target::Pulse { name: name.into(), index };
             outputs.push(Output { target, label: name.to_owned() });
         }
-        let mut matching = outputs.iter().filter(|o| matches!(&o.target,Target::Pulse{name,..} if name==default));
-        let current = matching.next()?.clone();
-        if matching.next().is_some() {
-            return None;
-        }
+        Some(outputs)
+    }
+
+    fn pulse_text(&mut self, default: &str) -> Option<Audio> {
+        // A same-name replacement can occur between the separate level reads.
+        let outputs = self.pulse_outputs()?;
+        let current = outputs.iter().find(|o| matches!(&o.target, Target::Pulse { name, .. } if name == default))?.clone();
         let raw = self.exec.command("pactl", &["get-sink-volume", default])?;
         let volume = raw
             .strip_prefix("Volume:")?
@@ -183,6 +203,9 @@ impl<E: Executor> Host<E> {
             "Mute: no" => false,
             _ => return None,
         };
+        if self.pulse_outputs()? != outputs {
+            return None;
+        }
         Some(Audio { current, outputs, volume, muted })
     }
 
@@ -232,7 +255,9 @@ impl<E: Executor> Host<E> {
             let (left, tail) = text.trim_start_matches('*').trim().split_once(". ")?;
             let id = left.parse::<u32>().ok()?;
             let name = tail.split_whitespace().next()?;
-            if choices.len() >= 8 || !sane_name(name) {
+            if choices.len() >= 8 || !sane_name(name)
+                || choices.iter().any(|o: &Output| matches!(o.target, Target::Wire { id: other, .. } if other == id))
+            {
                 return None;
             }
             let item = if text.starts_with('*') {
@@ -244,7 +269,7 @@ impl<E: Executor> Host<E> {
             } else {
                 wire_output(&self.exec.command("wpctl", &["inspect", &id.to_string()])?)?
             };
-            if !matches!(&item.target,Target::Wire{id:i,name:n,..} if *i==id && n==name) || choices.contains(&item) {
+            if !matches!(&item.target,Target::Wire{id:i,name:n,..} if *i==id && n==name) {
                 return None;
             }
             choices.push(item);
@@ -274,7 +299,9 @@ impl<E: Executor> Host<E> {
     }
     fn write(&mut self, target: &Target, operation: &str, value: &str) -> bool {
         match target {
-            Target::Pulse { name, .. } => self.exec.command("pactl", &[operation, name, value]).is_some(),
+            Target::Pulse { name, .. } | Target::PulsePort { name, .. } => {
+                self.exec.command("pactl", &[operation, name, value]).is_some()
+            }
             Target::Wire { id, .. } => {
                 let op = match operation {
                     "set-sink-volume" => "set-volume",
@@ -322,7 +349,9 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn select(&mut self, target: &Target) -> bool {
         match target {
-            Target::Pulse { name, .. } => self.exec.command("pactl", &["set-default-sink", name]).is_some(),
+            Target::Pulse { name, .. } | Target::PulsePort { name, .. } => {
+                self.exec.command("pactl", &["set-default-sink", name]).is_some()
+            }
             Target::Wire { id, .. } => self.exec.command("wpctl", &["set-default", &id.to_string()]).is_some(),
         }
     }

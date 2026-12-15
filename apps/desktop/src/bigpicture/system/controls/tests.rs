@@ -3,7 +3,7 @@ fn execute(host: &mut impl Backend, job: &Job) -> Report {
     super::execute(host, job, || true)
 }
 fn adjust_audio(host: &mut impl Backend, req: &Request) -> (Option<Audio>, bool) {
-    super::adjust_audio(host, req, &|| true)
+    super::adjust_audio(host, req, false, &|| true)
 }
 use std::collections::VecDeque;
 
@@ -258,6 +258,9 @@ fn pulse_text_requires_a_stable_named_target_and_recognized_mute() {
         script.push("pactl list short sinks", Some("7\tspeakers\tPipeWire\n9\tphones\tPipeWire\n"));
         script.push("pactl get-sink-volume speakers", Some("Volume: front-left: 50% front-right: 52%"));
         script.push("pactl get-sink-mute speakers", mute);
+        if expected.is_some() {
+            script.push("pactl list short sinks", Some("7\tspeakers\tPipeWire\n9\tphones\tPipeWire\n"));
+        }
         script.push("pactl get-default-sink", Some("speakers"));
         if expected.is_none() {
             script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", None);
@@ -648,4 +651,185 @@ fn invalidation_during_audio_preflight_cancels_the_detached_write() {
     drop(monitor);
     worker.join().unwrap();
     done.expect("worker must continue with a fresh read after invalidation");
+}
+
+#[test]
+fn observed_change_revokes_only_stale_audio_even_if_the_old_route_returns() {
+    for failure in [false, true] {
+        let mut script = Script::default();
+        script.pulse("speakers");
+        script.pulse("phones");
+        script.pulse("speakers");
+        let mut host = script.host();
+        let mut s = State::default();
+        s.report.audio = host.audio();
+        s.queued.read_audio = true;
+        s.next();
+        s.queued.levels(&speaker(), Some(85), false);
+        s.queued.light = Some((panel(), 40));
+        let other = host.audio();
+        s.complete(Report { audio: if failure { None } else { other }, ..Default::default() });
+        assert!(s.report.audio_error);
+        assert!(s.queued.audio.is_none());
+        assert_eq!(s.queued.light.take(), Some((panel(), 40)));
+        s.queued.read_audio = true;
+        let report = execute(&mut host, &s.next());
+        s.complete(report);
+        assert_eq!(s.cached().volume_percent, Some(97));
+        assert!(host.exec.0.is_empty());
+    }
+}
+
+#[test]
+fn disappearing_destination_cancels_switch_during_refresh() {
+    let mut script = Script::default();
+    script.pulse("speakers");
+    let mut audio = script.host().audio().unwrap();
+    audio.outputs.retain(|o| o.target != phones());
+    let mut s = State::default();
+    s.queued.read_audio = true;
+    s.next();
+    s.queued.audio = Some(Request::Switch { from: speaker(), to: phones() });
+    s.complete(Report { audio: Some(audio), ..Default::default() });
+    assert!(s.queued.audio.is_none());
+    assert!(s.cached().controls.audio_error);
+    assert!(!s.cached().controls.switching);
+}
+
+#[test]
+fn failed_mute_cannot_turn_a_queued_volume_step_into_a_loud_write() {
+    let mut script = Script::default();
+    script.pulse("phones");
+    script.pulse("phones");
+    script.push("pactl set-sink-mute phones 1", None);
+    script.pulse("phones");
+    let mut host = script.host();
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true; // Test owns the queue. Never start the live adapter.
+    let audio = host.audio().unwrap();
+    let current = audio.current.clone();
+    monitor.shared.0.lock().unwrap().report.audio = Some(audio);
+    let ctx = egui::Context::default();
+    monitor.set_levels(&current, None, true, &ctx);
+    let job = monitor.shared.0.lock().unwrap().next();
+    monitor.set_levels(&current, Some(95), false, &ctx);
+    let mut s = std::mem::take(&mut *monitor.shared.0.lock().unwrap());
+    assert!(s.queued.audio.is_some());
+    s.complete(execute(&mut host, &job));
+    assert!(s.queued.audio.is_none());
+    assert_eq!(s.cached().volume_percent, Some(12));
+    assert!(s.cached().controls.audio_error);
+    assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn external_unmute_between_ui_and_preflight_must_not_raise_volume() {
+    for changed_before_enqueue in [false, true] {
+        let mut script = Script::default();
+        script.pulse("speakers");
+        script.push("pactl get-default-sink", Some("speakers"));
+        script.push("pactl --format=json list sinks", Some(&SINKS.replace("true", "false")));
+        script.push("pactl get-default-sink", Some("speakers"));
+        let mut host = script.host();
+        let mut monitor = SystemMonitor::default();
+        monitor.started = true;
+        monitor.shared.0.lock().unwrap().report.audio = host.audio();
+        let shown = monitor.snapshot(false, None);
+        assert!(shown.volume_muted);
+        {
+            let mut s = monitor.shared.0.lock().unwrap();
+            s.queued = Job::default();
+            if changed_before_enqueue {
+                s.report.audio.as_mut().unwrap().muted = false;
+            }
+        }
+        monitor.set_levels(shown.controls.current.as_ref().unwrap(), Some(100), false, &egui::Context::default());
+        let job = monitor.shared.0.lock().unwrap().next();
+        let report = execute(&mut host, &job);
+        assert!(report.audio_error);
+        assert!(!report.audio.unwrap().muted);
+        assert!(host.exec.0.is_empty());
+    }
+}
+
+#[test]
+fn same_sink_different_port_rejects_old_volume_and_unmute() {
+    for volume in [false, true] {
+        let mut script = Script::default();
+        for port in ["analog-output-speaker", "analog-output-headphones"] {
+            let json = SINKS.replace("\"index\":7", &format!("\"index\":7,\"active_port\":\"{port}\""));
+            script.push("pactl get-default-sink", Some("speakers"));
+            script.push("pactl --format=json list sinks", Some(&json));
+            script.push("pactl get-default-sink", Some("speakers"));
+        }
+        let mut host = script.host();
+        let target = host.audio().unwrap().current.target;
+        let request = if volume {
+            Request::Levels { target, volume: Some(100), mute: false }
+        } else {
+            Request::Unmute { target, seen: 97 }
+        };
+        let (read, ok) = adjust_audio(&mut host, &request);
+        assert!(!ok);
+        assert!(read.unwrap().muted);
+        assert!(host.exec.0.is_empty());
+    }
+}
+
+#[test]
+fn text_pulse_does_not_mix_old_index_with_reconnected_device() {
+    let mut script = Script::default();
+    script.push("pactl get-default-sink", Some("phones"));
+    script.push("pactl --format=json list sinks", None);
+    script.push("pactl list short sinks", Some("7 phones"));
+    script.push("pactl get-sink-volume phones", Some("Volume: mono: 12%"));
+    script.push("pactl get-sink-mute phones", Some("Mute: no"));
+    script.push("pactl list short sinks", Some("23 phones"));
+    script.push("pactl get-default-sink", Some("phones"));
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", None);
+    assert!(script.host().audio().is_none());
+}
+
+#[test]
+fn ambiguous_non_default_sink_cannot_be_selected() {
+    for entry in [r#"{"name":"phones","index":99}"#, r#"{"name":"other","index":9}"#] {
+        let mut script = Script::default();
+        let data = format!("{},{}]", SINKS.trim_end_matches(']'), entry);
+        script.push("pactl get-default-sink", Some("speakers"));
+        script.push("pactl --format=json list sinks", Some(&data));
+        script.push("pactl get-default-sink", Some("speakers"));
+        script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", None);
+        assert!(script.host().audio().is_none());
+    }
+    let mut script = Script::default();
+    script.push("pactl get-default-sink", None);
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(NODE));
+    script.push("wpctl get-volume 38", Some("Volume: 0.33"));
+    script.push("wpctl status -n", Some("Audio\n Sinks:\n * 38. usb\n 38. hdmi\n Sources:"));
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(NODE));
+    assert!(script.host().audio().unwrap().outputs.is_empty());
+}
+#[test]
+fn new_output_switch_does_not_inherit_an_expired_read_timestamp() {
+    let mut script = Script::default();
+    script.pulse("speakers");
+    script.pulse("speakers");
+    script.push("pactl set-default-sink phones", Some(""));
+    script.pulse("phones");
+    let mut host = script.host();
+    let audio = host.audio().unwrap();
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true;
+    {
+        let mut s = monitor.shared.0.lock().unwrap();
+        s.report.audio = Some(audio.clone());
+        s.queued.read_audio = true;
+        s.queued.queued_at = Some(Instant::now() - Duration::from_secs(3));
+    }
+    monitor.switch_output(&audio.current, &audio.outputs[1], &egui::Context::default());
+    let job = monitor.shared.0.lock().unwrap().next();
+    let report = execute(&mut host, &job);
+    assert!(!report.audio_error);
+    assert_eq!(report.audio.unwrap().current.target, phones());
+    assert!(host.exec.0.is_empty());
 }

@@ -13,6 +13,8 @@ mod tests;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Target {
     Pulse { name: String, index: u32 },
+    // A speaker and jack may share the same sink name and index.
+    PulsePort { name: String, index: u32, port: String },
     Wire { id: u32, serial: u64, name: String },
 }
 
@@ -76,6 +78,8 @@ struct Job {
     audio: Option<Request>,
     light: Option<(Backlight, u8)>,
     read_audio: bool,
+    require_muted: bool,
+    audio_queued_at: Option<Instant>,
     read_sysfs: bool,
     read_clock: bool,
     queued_at: Option<Instant>,
@@ -119,16 +123,30 @@ struct Report {
     light_error: bool,
 }
 
-fn adjust_audio(backend: &mut impl Backend, request: &Request, allowed: &dyn Fn() -> bool) -> (Option<Audio>, bool) {
+impl Request {
+    fn valid_for(&self, audio: &Audio, require_muted: bool) -> bool {
+        match self {
+            Self::Switch { from, to } => {
+                audio.current.target == *from && audio.outputs.iter().any(|o| o.target == *to)
+            }
+            Self::Unmute { target, seen } => audio.current.target == *target && audio.muted && audio.volume == *seen,
+            Self::Levels { target, mute, .. } => audio.current.target == *target && (!require_muted || *mute || audio.muted),
+        }
+    }
+}
+
+fn adjust_audio(
+    backend: &mut impl Backend,
+    request: &Request,
+    require_muted: bool,
+    allowed: &dyn Fn() -> bool,
+) -> (Option<Audio>, bool) {
     let Some(before) = backend.audio() else { return (None, false) };
-    if !allowed() {
+    if !allowed() || !request.valid_for(&before, require_muted) {
         return (Some(before), false);
     }
     match request {
-        Request::Switch { from, to } => {
-            if before.current.target != *from || !before.outputs.iter().any(|o| o.target == *to) {
-                return (Some(before), false);
-            }
+        Request::Switch { to, .. } => {
             let wrote = allowed() && backend.select(to);
             // Never reuse the old device's volume or mute after a switch.
             let after = backend.audio();
@@ -136,9 +154,6 @@ fn adjust_audio(backend: &mut impl Backend, request: &Request, allowed: &dyn Fn(
             (after, ok)
         }
         Request::Unmute { target, seen } => {
-            if before.current.target != *target || before.volume != *seen || !before.muted {
-                return (Some(before), false);
-            }
             let wrote = allowed() && backend.set_mute(target, false);
             let after = backend.audio();
             let ok =
@@ -146,9 +161,6 @@ fn adjust_audio(backend: &mut impl Backend, request: &Request, allowed: &dyn Fn(
             (after, ok)
         }
         Request::Levels { target, volume, mute } => {
-            if before.current.target != *target {
-                return (Some(before), false);
-            }
             // Honor explicit mute first. Unmute is a separate, verified action.
             if *mute {
                 let wrote = allowed() && backend.set_mute(target, true);
@@ -192,7 +204,9 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
         report.light = backend.light();
     }
     if let Some(req) = &job.audio {
-        let (audio, ok) = adjust_audio(backend, req, &fresh);
+        let queued = job.audio_queued_at.or(job.queued_at).unwrap_or(started);
+        let audio_fresh = || running() && queued.elapsed() < Duration::from_secs(2);
+        let (audio, ok) = adjust_audio(backend, req, job.require_muted, &audio_fresh);
         report.audio = audio;
         report.audio_error = !ok;
     } else if job.read_audio {
@@ -238,7 +252,17 @@ impl State {
         let job = std::mem::take(&mut self.active);
         if job.read_audio || job.audio.is_some() {
             self.report.audio = report.audio;
-            self.report.audio_error = report.audio_error;
+            // A disappearing route must revoke queued writes now. A later
+            // preflight can see the same sink again after a hotplug cycle.
+            let revoked = self.queued.audio.as_ref().is_some_and(|request| {
+                !self.report.audio.as_ref().is_some_and(|a| request.valid_for(a, self.queued.require_muted))
+            });
+            if revoked {
+                self.queued.audio = None;
+                self.queued.require_muted = false;
+                self.queued.audio_queued_at = None;
+            }
+            self.report.audio_error = report.audio_error || revoked;
             self.audio_at = Some(Instant::now());
         }
         if job.read_sysfs || job.light.is_some() {
@@ -342,11 +366,12 @@ fn run(shared: Shared, mut host: impl Backend) {
 pub struct SystemMonitor {
     shared: Shared,
     started: bool,
+    shown_muted: bool,
 }
 
 impl Default for SystemMonitor {
     fn default() -> Self {
-        Self { shared: Shared::default(), started: false }
+        Self { shared: Shared::default(), started: false, shown_muted: false }
     }
 }
 
@@ -415,7 +440,12 @@ impl SystemMonitor {
             return;
         }
         let was_idle = s.queued.empty();
+        let first_audio = s.queued.audio.is_none();
         f(&mut s);
+        // Never inherit the age of a queued read or renew a merged write.
+        if first_audio && s.queued.audio.is_some() {
+            s.queued.audio_queued_at = Some(Instant::now());
+        }
         if !s.queued.empty() || !s.active.empty() {
             if let Some(ctx) = ctx
                 && !s.wake.contains(ctx)
@@ -463,6 +493,7 @@ impl SystemMonitor {
         status.is_steam_deck = self.is_steam_deck();
         status.has_touchscreen = self.has_touchscreen();
         status.display_ppi = self.display_ppi();
+        self.shown_muted = status.volume_muted;
         status
     }
 
@@ -499,12 +530,17 @@ impl SystemMonitor {
     }
 
     pub fn set_levels(&mut self, output: &Output, volume: Option<u8>, mute: bool, ctx: &egui::Context) {
+        let shown_muted = self.shown_muted;
         self.update(Some(ctx), |s| {
             if !s.switching()
                 && !matches!(s.queued.audio, Some(Request::Unmute { .. }))
                 && !matches!(s.active.audio, Some(Request::Unmute { .. }))
                 && s.report.audio.as_ref().is_some_and(|a| a.current.target == output.target)
             {
+                // A volume step made while muted must never become an audible
+                // step if the mute fails or an external mixer unmutes first.
+                s.queued.require_muted |= shown_muted || s.report.audio.as_ref().is_some_and(|a| a.muted)
+                    || matches!(s.active.audio, Some(Request::Levels { mute: true, .. }));
                 s.queued.levels(&output.target, volume.map(|v| v.min(100)), mute);
             }
         });

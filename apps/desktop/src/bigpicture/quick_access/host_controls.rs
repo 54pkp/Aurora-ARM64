@@ -70,7 +70,14 @@ impl Panel {
         // An activation belongs to the values seen on the preceding frame.
         // A new default or reversed mute action must not inherit that press.
         let current_mute = (sys.volume_muted, controls.raw_volume, controls.pending_audio);
-        let same_output = self.last_output == controls.current;
+        // Validate even when the row is clipped and choose() is not called.
+        let lost = self.preview.as_ref().is_some_and(|(from, to)| {
+            controls.current.as_ref() != Some(from) || !controls.outputs.contains(to)
+        });
+        if lost {
+            self.cancel();
+        }
+        let same_output = !lost && self.last_output == controls.current;
         let same_mute = same_output && self.last_mute == Some(current_mute);
         let same_light = self.last_light == controls.light;
         self.last_output = controls.current.clone();
@@ -279,6 +286,22 @@ mod tests {
         assert!(!p.ready(&ctx));
         assert!(p.ready(&ctx));
     }
+    #[test]
+    fn preview_is_revoked_even_while_the_row_is_clipped() {
+        let mut p = Panel::default();
+        let mut sys = super::super::super::system::SystemStatus::default();
+        sys.controls.current = Some(output(1));
+        sys.controls.outputs = vec![output(1), output(2)];
+        p.observe(&sys);
+        p.choose(&output(1), &sys.controls.outputs, 1, false);
+        sys.controls.outputs[1] = output(3);
+        assert!(!p.observe(&sys).0);
+        assert!(p.preview.is_none());
+        sys.controls.outputs[1] = output(2);
+        p.observe(&sys);
+        assert!(p.choose(&output(1), &sys.controls.outputs, 0, true).is_none());
+    }
+
     #[test]
     fn output_selection_never_follows_a_reused_slot_or_label() {
         let mut p = Panel::default();
