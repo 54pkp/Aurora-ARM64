@@ -1173,7 +1173,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     t!("Disconnect from Steam and play installed games offline."),
                     !online,
                     act(move |_, f, _| {
-                        f.app.prefs.wants_offline = online;
+                        if !f.app.login.offline_once.protected() {
+                            f.app.prefs.wants_offline = online;
+                        }
                         f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
                     }),
                 ));

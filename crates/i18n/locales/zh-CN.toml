@@ -3490,3 +3490,5 @@
 "Edit sale" = "修改出售详情"
 "Market details changed. Review the entry again." = "市场信息已变化，请重新核对此条目。"
 "Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout." = "预估价格 · {name} 所在地区 {theirs}，你所在地区 {yours}（{diff}）。Steam 会在结账时检查能否赠送。"
+"Start offline once" = "本次离线启动"
+"Choose an account for this offline session." = "选择本次要离线使用的账号。"

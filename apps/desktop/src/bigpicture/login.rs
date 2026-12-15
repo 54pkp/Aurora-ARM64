@@ -61,10 +61,10 @@ fn err_auto_id() -> Id {
 fn splash_cancel_id() -> Id {
     Id::unique("bp-login-splash-cancel")
 }
-fn saved_tile_id(i: usize) -> Id {
-    Id::unique(("bp-login-saved", i))
+fn saved_tile_id(owner: Option<u64>, offline: bool) -> Id {
+    Id::unique(("bp-login-saved", owner, offline))
 }
-fn saved_forget_id(i: usize) -> Id {
+fn saved_forget_id(i: u64) -> Id {
     Id::unique(("bp-login-forget", i))
 }
 fn form_account_id() -> Id {
@@ -272,7 +272,19 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
-    let presses = bp.drain_pad_and_keys(&ctx, typing);
+    let mut presses = bp.drain_pad_and_keys(&ctx, typing);
+    // A queued Select/Remove must not land on the page revealed by Back.
+    if screen_kind == LoginScreen::Saved && presses.iter().any(|(p, _)| *p == Press::B) {
+        presses.clear();
+        if app.login.bp_forget_confirm.take().is_none() && app.login.offline_picker() {
+            app.login.offline_focus = app.saved.iter()
+                .find(|a| bp.focus.current == Some(saved_tile_id(Some(a.steam_id), true)))
+                .map(|a| a.steam_id);
+            app.login.toggle_offline();
+            app.state.last_error = None;
+            ctx.request_repaint();
+        }
+    }
     let mut dir: Option<Dir> = None;
     let mut press = false;
     let (mut x, mut y, mut lt, mut rt) = (false, false, false, false);
@@ -623,10 +635,13 @@ fn build_hints(screen: LoginScreen, f: &Frame) -> Vec<(Press, String)> {
     let mut hints = vec![(Press::A, t!("Select").into())];
     match screen {
         LoginScreen::Saved => {
-            if f.app.login.bp_forget_confirm.is_some() {
+            if f.app.login.offline_picker() {
+                hints.push((Press::B, t!("Back").into()));
+            } else if f.app.login.bp_forget_confirm.is_some() {
                 hints.push((Press::B, t!("Cancel").into()));
                 hints.push((Press::X, t!("Remove from this PC").into()));
             } else if !f.app.saved.is_empty() {
+                hints.push((Press::Y, t!("Start offline once").into()));
                 hints.push((Press::X, t!("Remove").into()));
             }
         }
@@ -1099,7 +1114,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     match &who {
         Some(acc) => {
             let av_r = Rect::from_center_size(pos2(f.view.center().x, y + 48.0 * s), vec2(96.0 * s, 96.0 * s));
-            if !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(48.0 * s)) {
+            if f.app.login.offline_once.protected() || !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(48.0 * s)) {
                 p.circle_filled(av_r.center(), 48.0 * s, f.t.raised);
             }
             p.circle_stroke(av_r.center(), 50.0 * s, Stroke::new(2.5 * s, f.t.accent));
@@ -1149,8 +1164,15 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
     paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Who's playing?"), w::font_bold(38.0 * s), f.t.text, avail_w);
     y += 48.0 * s;
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Choose an account to sign in."), w::font(20.0 * s), f.t.text_dim, avail_w);
+    let offline = f.app.login.offline_picker();
+    let hint = if offline { t!("Choose an account for this offline session.") } else { t!("Choose an account to sign in.") };
+    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, hint, w::font(20.0 * s), f.t.text_dim, avail_w);
     y += 36.0 * s;
+    let toggle_id = Id::unique(("bp-login-offline", offline));
+    let toggle_rect = Rect::from_center_size(pos2(f.view.center().x, y + 22.0 * s), vec2((348.0 * s).min(avail_w), 44.0 * s));
+    let label = if offline { t!("Back") } else { t!("Start offline once") };
+    let toggle = compact_btn(bp, ui, f, toggle_id, toggle_rect, Some(icons::PLUGS), label, offline);
+    y += 56.0 * s;
 
     if let Some(e) = &f.app.state.last_error {
         paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(18.0 * s), f.t.danger, avail_w);
@@ -1161,9 +1183,21 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let tile = vec2(204.0 * s, 248.0 * s);
     let gap = 22.0 * s;
     let accounts = f.app.saved.clone();
-    let count = accounts.len() + 1;
+    let count = accounts.len() + usize::from(!offline);
     let per_row = (((avail_w + gap) / (tile.x + gap)).floor() as usize).max(1);
     let rows = count.div_ceil(per_row);
+    let restored = f.app.login.offline_focus.take()
+        .filter(|id| accounts.iter().any(|a| a.steam_id == *id));
+    if let Some(owner) = restored {
+        bp.focus.current = Some(saved_tile_id(Some(owner), offline));
+    }
+    // Keep registering offscreen rows for directional navigation.
+    let clip = Rect::from_min_max(pos2(f.view.left(), y), f.view.max);
+    let visible_rows = (((clip.height() + gap) / (tile.y + gap)).floor() as usize).max(1);
+    let focused_row = (0..count).position(|i| {
+        bp.focus.current == Some(saved_tile_id(accounts.get(i).map(|a| a.steam_id), offline))
+    }).unwrap_or(0) / per_row;
+    let first_row = (focused_row + 1).saturating_sub(visible_rows);
     let grid_h = rows as f32 * tile.y + (rows.saturating_sub(1)) as f32 * gap;
     let rem_h = (f.view.bottom() - y).max(tile.y);
     if grid_h < rem_h {
@@ -1175,6 +1209,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let mut add = false;
     let mut focused_account: Option<String> = None;
 
+    y -= first_row as f32 * (tile.y + gap);
     for row_idx in 0..rows {
         let start = row_idx * per_row;
         let end = (start + per_row).min(count);
@@ -1184,8 +1219,13 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
         for i in start..end {
             let rect = Rect::from_min_size(pos2(rx, y), tile);
-            let tid = saved_tile_id(i);
-            let hit = bp.focus.item(ui, tid, rect, f.view, Place::Page);
+            let tid = saved_tile_id(accounts.get(i).map(|a| a.steam_id), offline);
+            let visible = (first_row..first_row + visible_rows).contains(&row_idx);
+            let hit = bp.focus.item(ui, tid, rect, if visible { clip } else { Rect::NOTHING }, Place::Page);
+            rx += tile.x + gap;
+            if !visible {
+                continue;
+            }
             let shown = paint::grow(rect, 1.0 + 0.05 * hit.glow);
             let r = 16.0 * s;
 
@@ -1209,7 +1249,9 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                 );
 
                 let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + 86.0 * s), vec2(124.0 * s, 124.0 * s));
-                if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(14.0 * s)) {
+                if offline {
+                    p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUGS, w::font(48.0 * s), f.t.accent);
+                } else if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(14.0 * s)) {
                     paint::skeleton(ui, &f.t, pic, paint::radius(14.0 * s));
                 }
 
@@ -1221,9 +1263,18 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                     paint::line(&p, pos2(shown.center().x, pic.bottom() + 50.0 * s), Align2::CENTER_CENTER, &acc.account_name, w::font(15.0 * s), f.t.text_faint, shown.width() - 20.0 * s);
                 }
 
+                if offline {
+                    if hit.focused {
+                        bp.focus.ring_around(shown, r);
+                    }
+                    if hit.activated && !bp.focus.moved && restored.is_none() {
+                        login = Some((acc.account_name.clone(), acc.steam_id));
+                    }
+                    continue;
+                }
                 // Direct touch/mouse remove icon on top-right corner of the tile.
                 let xr = Rect::from_center_size(shown.right_top() + vec2(-18.0 * s, 18.0 * s), vec2(30.0 * s, 30.0 * s));
-                let x_resp = ui.interact(xr, saved_forget_id(i), egui::Sense::click());
+                let x_resp = ui.interact(xr, saved_forget_id(acc.steam_id), egui::Sense::click());
                 if hit.focused || x_resp.hovered() || armed {
                     let xbg = if armed || x_resp.hovered() { f.t.danger } else { f.t.surface };
                     p.circle_filled(xr.center(), 15.0 * s, xbg);
@@ -1232,7 +1283,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                 if x_resp.clicked() {
                     forget_click = Some(acc.account_name.clone());
                 } else if hit.activated {
-                    login = Some(acc.account_name.clone());
+                    login = Some((acc.account_name.clone(), acc.steam_id));
                 }
             } else {
                 p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
@@ -1249,7 +1300,6 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
             if hit.focused {
                 bp.focus.ring_around(shown, r);
             }
-            rx += tile.x + gap;
         }
         y += tile.y + gap;
     }
@@ -1262,11 +1312,18 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     }
 
     let mut trigger_forget = forget_click;
-    if f.x && trigger_forget.is_none() {
+    if !offline && f.x && trigger_forget.is_none() {
         trigger_forget = focused_account;
     }
 
-    if let Some(account) = trigger_forget {
+    if toggle || (!offline && f.y && f.app.login.bp_forget_confirm.is_none()) {
+        f.app.login.offline_focus = accounts.iter()
+            .find(|a| bp.focus.current == Some(saved_tile_id(Some(a.steam_id), offline)))
+            .map(|a| a.steam_id);
+        f.app.login.toggle_offline();
+        f.app.state.last_error = None;
+        ui.ctx().request_repaint();
+    } else if let Some(account) = trigger_forget {
         let confirmed = f
             .app
             .login
@@ -1280,13 +1337,11 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         } else {
             f.app.login.bp_forget_confirm = Some((account, f.now + FORGET_CONFIRM_SECS));
         }
-    } else if let Some(account) = login {
-        f.app.login.bp_forget_confirm = None;
-        f.app.login.submitted = true;
-        f.app.login.signing_in = Some(account.clone());
-        f.app.client.send(crate::login::saved_login(
-            account, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline,
-        ));
+    } else if let Some((account, owner)) = login {
+        if let Some(cmd) = f.app.login.begin_saved(account, owner, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline) {
+            f.app.state.last_error = None;
+            f.app.client.send(cmd);
+        }
     } else if add {
         f.app.login.bp_forget_confirm = None;
         f.app.login.adding = true;
@@ -1296,7 +1351,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         f.app.login.osk_field = Some(LoginField::Account);
     }
 
-    Some(saved_tile_id(0))
+    Some(accounts.first().map_or(toggle_id, |a| saved_tile_id(Some(a.steam_id), offline)))
 }
 
 // ---------- 6. Sign-in form + QR ----------

@@ -846,7 +846,9 @@ fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>
         let online = f.app.state.online();
         let label = if online { t!("Go offline") } else { t!("Go online") };
         if rows.button(qa_id("offline"), icons::GLOBE, label, "", false) {
-            f.app.prefs.wants_offline = online;
+            if !f.app.login.offline_once.protected() {
+                f.app.prefs.wants_offline = online;
+            }
             f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
         }
     }

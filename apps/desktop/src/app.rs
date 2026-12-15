@@ -947,6 +947,7 @@ impl SteamApp {
                     self.toasts.push(toast);
                 }
             }
+            let once = self.login.offline_once;
             crate::offline_ui::on_event(self, &e, now);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.bigpicture.before_decky_event(&e, &self.state);
@@ -957,7 +958,7 @@ impl SteamApp {
                     // A late success can precede the queued switch. Preserve
                     // the new selection until its own result arrives.
                     if self.login.signing_in.is_none() || self.login.awaiting_saved(account) {
-                        if !self.demo {
+                        if !self.demo && !once.protected() {
                             self.prefs.auto_login = Some(account.clone());
                         }
                         self.login = Default::default();
@@ -971,7 +972,7 @@ impl SteamApp {
                     }
                     self.window_mode = None;
                     self.monitor_clamped = false;
-                    if reason == "Logged out" {
+                    if reason == "Logged out" && !once.protected() {
                         self.prefs.auto_login = None;
                     }
                     self.saved = client::store::load();
@@ -989,7 +990,7 @@ impl SteamApp {
                 Event::LoginFailed(msg) => {
                     // A background QR refresh or a different account failing
                     // must not erase the saved offline account selection.
-                    if self.prefs.auto_login.as_deref().is_some_and(|last| self.login.awaiting_saved(last)) {
+                    if !once.protected() && self.prefs.auto_login.as_deref().is_some_and(|last| self.login.awaiting_saved(last)) {
                         self.prefs.auto_login = None;
                     }
                     self.saved = client::store::load();
@@ -1090,6 +1091,9 @@ impl SteamApp {
                     }
                 }
                 _ => {}
+            }
+            if once.protected() {
+                self.login.offline_once = once.after(&e);
             }
             let env = Env {
                 state: &self.state,

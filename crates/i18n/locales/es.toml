@@ -3520,3 +3520,5 @@
 "Edit sale" = "Modificar venta"
 "Market details changed. Review the entry again." = "Los datos del mercado han cambiado. Revisa de nuevo la entrada."
 "Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout." = "Precios estimados para {name}: {theirs} en su región y {yours} en la tuya ({diff}). Steam comprobará si se puede enviar el regalo al finalizar la compra."
+"Start offline once" = "Iniciar sin conexión esta vez"
+"Choose an account for this offline session." = "Elige una cuenta para esta sesión sin conexión."

@@ -36,6 +36,34 @@ pub(crate) enum LoginField {
     GuardCode,
 }
 
+/// Volatile only. The event pump keeps this across the successful form reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OfflineOnce {
+    #[default]
+    Normal,
+    Picker,
+    Starting,
+    Cancelling,
+    Active,
+}
+
+impl OfflineOnce {
+    pub(crate) const fn protected(self) -> bool {
+        matches!(self, Self::Starting | Self::Cancelling | Self::Active)
+    }
+
+    pub(crate) const fn after(self, event: &client::Event) -> Self {
+        use client::Event;
+        match (self, event) {
+            (Self::Starting, Event::LoggedIn { .. }) => Self::Active,
+            (Self::Starting | Self::Cancelling, Event::LoginFailed(_) | Event::LoginCancelled)
+            | (Self::Cancelling, Event::LoggedOut { .. }) => Self::Picker,
+            (Self::Active, Event::LoggedOut { .. } | Event::LoginFailed(_)) => Self::Normal,
+            _ => self,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LoginForm {
     pub account: String,
@@ -62,10 +90,40 @@ pub struct LoginForm {
     pub(crate) osk: crate::bigpicture::login::OskState,
     pub(crate) show_password: bool,
     pub(crate) bp_osk_open: bool,
+    pub(crate) offline_once: OfflineOnce,
+    pub(crate) offline_focus: Option<u64>,
     pub(crate) bp_forget_confirm: Option<(String, f64)>,
 }
 
 impl LoginForm {
+    pub(crate) fn offline_picker(&self) -> bool {
+        self.offline_once == OfflineOnce::Picker
+    }
+
+    pub(crate) fn toggle_offline(&mut self) {
+        if self.signing_in.is_some() || self.offline_once.protected() {
+            return;
+        }
+        self.bp_forget_confirm = None;
+        self.offline_once = if self.offline_picker() { OfflineOnce::Normal } else { OfflineOnce::Picker };
+    }
+
+    pub(crate) fn begin_saved(&mut self, account: String, owner: u64, previous: Option<&str>, wants_offline: bool) -> Option<Command> {
+        if self.signing_in.is_some() || self.offline_once.protected() {
+            return None;
+        }
+        self.bp_forget_confirm = None;
+        self.signing_in = Some(account.clone());
+        self.submitted = true;
+        if self.offline_picker() {
+            self.offline_focus = Some(owner);
+            self.offline_once = OfflineOnce::Starting;
+            Some(Command::StartOffline { account })
+        } else {
+            Some(saved_login(account, previous, wants_offline))
+        }
+    }
+
     pub(crate) fn awaiting_saved(&self, account: &str) -> bool {
         self.signing_in.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(account))
     }
@@ -75,6 +133,8 @@ impl LoginForm {
         *self = Self {
             account: std::mem::take(&mut self.account),
             adding: self.adding,
+            offline_focus: self.offline_focus,
+            offline_once: if self.offline_once.protected() { OfflineOnce::Cancelling } else { OfflineOnce::Normal },
             qr_failed: self.signing_in.is_none(),
             ..Default::default()
         };
@@ -90,7 +150,9 @@ impl LoginForm {
     pub fn on_failed(&mut self, msg: &str) {
         self.code.clear();
         self.qr_cache = None;
-        if self.submitted {
+        if self.offline_once.protected() {
+            self.offline_once = OfflineOnce::Picker;
+        } else if self.submitted {
             self.password_error = Some(msg.to_string());
         } else {
             self.qr_failed = true;
@@ -124,11 +186,12 @@ pub(crate) fn saved_login(account: String, previous: Option<&str>, wants_offline
 
 /// Which window the sign-in needs: the small splash or the sign-in window.
 pub fn wants_splash(app: &SteamApp) -> bool {
-    app.state.phase == Phase::Connecting && !shows_form(app)
+    matches!(app.login.offline_once, OfflineOnce::Starting | OfflineOnce::Cancelling)
+        || (app.state.phase == Phase::Connecting && !shows_form(app))
 }
 
 pub(crate) fn shows_form(app: &SteamApp) -> bool {
-    app.saved.is_empty() || app.login.adding
+    app.login.offline_once == OfflineOnce::Normal && (app.saved.is_empty() || app.login.adding)
 }
 
 pub(crate) fn desktop_osk_visible(app: &SteamApp) -> bool {
@@ -250,7 +313,11 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         ui.add_space(8.0);
         match &who {
             Some(acc) => {
-                w::avatar(ui, t, &model::art::avatar(acc.avatar_hash.as_deref()), 56.0, None);
+                if app.login.offline_once.protected() {
+                    w::logo(ui, t, 56.0);
+                } else {
+                    w::avatar(ui, t, &model::art::avatar(acc.avatar_hash.as_deref()), 56.0, None);
+                }
                 ui.add_space(8.0);
                 let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
                 ui.label(w::text_semibold(t!("Signing in as {name}", name = name), 15.0, t.text));
@@ -280,18 +347,29 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
 
 /// Saved accounts as avatar tiles, like Steam's account switcher.
 fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(10.0);
+    let offline = app.login.offline_picker();
+    let back = offline && ui.input(|i| i.key_pressed(Key::Escape));
+    let toggle = ui.vertical_centered(|ui| {
         ui.label(w::text_bold(t!("Who's playing?"), 22.0, t.text));
-        ui.label(w::text(t!("Choose an account to sign in."), 13.5, t.text_dim));
-    });
-    ui.add_space(22.0);
+        let hint = if offline { t!("Choose an account for this offline session.") } else { t!("Choose an account to sign in.") };
+        ui.label(w::text(hint, 13.5, t.text_dim));
+        let label = if offline { t!("Back") } else { t!("Start offline once") };
+        ui.link(label).clicked()
+    }).inner;
+    if toggle || back {
+        app.login.toggle_offline();
+        app.state.last_error = None;
+        ui.ctx().request_repaint();
+        return;
+    }
+    let restore = app.login.offline_focus.take();
+    ui.add_space(8.0);
     if let Some(e) = &app.state.last_error {
         ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 13.0, t.danger)));
         ui.add_space(8.0);
     }
     let tile = vec2(124.0, 150.0);
-    let count = app.saved.len() + 1;
+    let count = app.saved.len() + usize::from(!offline);
     let gap = 14.0;
     let per_row = (((ui.available_width() + gap) / (tile.x + gap)).floor() as usize).max(1);
     let row_w = per_row.min(count) as f32 * (tile.x + gap) - gap;
@@ -305,19 +383,33 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                 ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
                 ui.spacing_mut().item_spacing.x = gap;
                 for &i in chunk {
-                    let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
+                    let (_, rect) = ui.allocate_space(tile);
+                    let owner = accounts.get(i).map(|a| a.steam_id);
+                    let resp = ui.interact(rect, egui::Id::unique(("saved-account", offline, owner)), Sense::click());
+                    if restore.is_some() && owner == restore {
+                        resp.request_focus();
+                        resp.scroll_to_me(None);
+                    }
                     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                     // Every account sits in a grey box; its border lights up on hover.
                     ui.painter().rect_filled(rect, t.corner(), t.raised);
                     ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.5, w::mix(t.border, t.accent, hover)), egui::StrokeKind::Inside);
                     let pic = Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0), vec2(92.0, 92.0));
                     if let Some(acc) = accounts.get(i) {
-                        if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), CornerRadius::same(8)) {
+                        if offline {
+                            ui.painter().text(pic.center(), Align2::CENTER_CENTER, icons::PLUGS, w::font(32.0), t.accent);
+                        } else if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), CornerRadius::same(8)) {
                             w::skeleton(ui, t, pic, CornerRadius::same(8));
                         }
                         let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
                         ui.painter().text(pos2(rect.center().x, pic.bottom() + 18.0), Align2::CENTER_CENTER, name, w::font_semibold(13.5), t.text);
                         ui.painter().text(pos2(rect.center().x, pic.bottom() + 35.0), Align2::CENTER_CENTER, &acc.account_name, w::font(11.5), t.text_faint);
+                        if offline {
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                login = Some((acc.account_name.clone(), acc.steam_id));
+                            }
+                            continue;
+                        }
                         // Remove from this PC, shown on hover.
                         let x = Rect::from_center_size(pic.right_top() + vec2(-2.0, 2.0), vec2(22.0, 22.0));
                         let xr = ui.interact(x, egui::Id::unique(("forget", i)), Sense::click());
@@ -328,7 +420,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                         if xr.on_hover_text(t!("Remove from this PC")).clicked() {
                             forget = Some(acc.account_name.clone());
                         } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            login = Some(acc.account_name.clone());
+                            login = Some((acc.account_name.clone(), acc.steam_id));
                         }
                     } else {
                         ui.painter().rect_filled(pic, CornerRadius::same(8), t.surface_hover);
@@ -343,12 +435,11 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             ui.add_space(gap);
         }
     });
-    if let Some(account) = login {
-        app.login.submitted = true;
-        app.login.signing_in = Some(account.clone());
-        app.client.send(saved_login(
-            account, app.prefs.auto_login.as_deref(), app.prefs.wants_offline,
-        ));
+    if let Some((account, owner)) = login
+        && let Some(cmd) = app.login.begin_saved(account, owner, app.prefs.auto_login.as_deref(), app.prefs.wants_offline)
+    {
+        app.state.last_error = None;
+        app.client.send(cmd);
     }
     if let Some(account) = forget {
         client::store::remove(&account);
@@ -705,6 +796,51 @@ mod tests {
         form.code = "ABC".into();
         assert!(matches!(form.cancel_login(), Command::CancelLogin));
         assert!(form.adding && form.qr_failed && !form.submitted && form.code.is_empty());
+    }
+
+    #[test]
+    fn offline_once_uses_selected_account_only_and_keeps_failure_local() {
+        let mut form = LoginForm { bp_forget_confirm: Some(("first".into(), 1.0)), ..Default::default() };
+        form.toggle_offline();
+        assert!(form.bp_forget_confirm.is_none());
+        assert!(matches!(form.begin_saved("second".into(), 22, Some("first"), false),
+            Some(Command::StartOffline { account }) if account == "second"));
+        assert!(form.begin_saved("first".into(), 11, Some("first"), true).is_none());
+        form.on_failed("No offline data for this account");
+        assert!(form.offline_picker());
+        assert_eq!(form.offline_focus, Some(22));
+        assert!(!form.qr_failed && form.password_error.is_none());
+        form.toggle_offline();
+        assert!(matches!(form.begin_saved("second".into(), 22, Some("first"), true),
+            Some(Command::LoginSaved { account }) if account == "second"));
+    }
+
+    #[test]
+    fn offline_once_protects_preferences_until_logout_even_with_empty_apps() {
+        use client::Event;
+        let mut mode = OfflineOnce::Starting;
+        for event in [
+            Event::Link(client::Link::Offline),
+            Event::LoggedIn { steam_id: 22, account: "second".into() },
+            Event::Apps(Vec::new()),
+            Event::LoggedOut { reason: "Logged out".into() },
+        ] {
+            assert!(mode.protected());
+            mode = mode.after(&event);
+        }
+        assert_eq!(mode, OfflineOnce::Normal);
+    }
+
+    #[test]
+    fn offline_once_cancel_does_not_rearm_on_late_success() {
+        let mut form = LoginForm::default();
+        form.toggle_offline();
+        let _ = form.begin_saved("second".into(), 22, None, false);
+        assert!(matches!(form.cancel_login(), Command::CancelLogin));
+        let late = client::Event::LoggedIn { steam_id: 22, account: "second".into() };
+        assert_eq!(form.offline_once.after(&late), OfflineOnce::Cancelling);
+        assert_eq!(form.offline_once.after(&client::Event::LoginCancelled), OfflineOnce::Picker);
+        assert_eq!(form.offline_once.after(&client::Event::LoggedOut { reason: String::new() }), OfflineOnce::Picker);
     }
 
     #[test]

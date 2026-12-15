@@ -124,18 +124,20 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             }
         }
         Event::LoggedIn { .. } => app.login.connection_error = None,
-        Event::LoggedOut { .. } => app.prefs.wants_offline = false,
+        Event::LoggedOut { .. } if !app.login.offline_once.protected() => app.prefs.wants_offline = false,
         Event::Link(link) => {
             let before = app.state.link;
             match link {
                 // Offline mode sticks until "Go online", like Steam's.
                 Link::Offline => {
-                    if !app.demo {
+                    if !app.demo && !app.login.offline_once.protected() {
                         app.prefs.wants_offline = true;
                     }
                 }
                 Link::Online => {
-                    app.prefs.wants_offline = false;
+                    if !app.login.offline_once.protected() {
+                        app.prefs.wants_offline = false;
+                    }
                     if before != Link::Online && app.state.phase == client::state::Phase::LoggedIn {
                         app.toast(now, t!("Back online"), t!("Connected to Steam again."));
                     }

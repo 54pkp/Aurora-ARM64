@@ -3629,3 +3629,5 @@
 "Edit sale" = "Изменить параметры продажи"
 "Market details changed. Review the entry again." = "Данные торговой площадки изменились. Проверьте запись ещё раз."
 "Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout." = "Ориентировочные цены для {name} — {theirs} в регионе получателя и {yours} у вас ({diff}). Steam проверит возможность отправки подарка при оформлении заказа."
+"Start offline once" = "Запустить офлайн на этот раз"
+"Choose an account for this offline session." = "Выберите аккаунт для этого автономного сеанса."
