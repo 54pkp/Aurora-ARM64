@@ -39,7 +39,7 @@ impl GameMenu {
 
 enum ProbeEvent {
     Key(Press),
-    PluginFixture(&'static str),
+    LsfgFixture,
     PanelInfo,
     Language(bool),
     Pinyin,
@@ -70,8 +70,6 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
         && env::var("HOME").as_deref() == Ok("/tmp/home") && !Path::new("/dev/dri/card1").exists();
     let language = language_probe::enabled();
     let fixture = env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home");
-    let power = env::var("AURORA_POWER_FIXTURE").as_deref() == Ok("1")
-        && env::var("HOME").as_deref() == Ok("/tmp/home") && !Path::new("/dev/dri/card1").exists();
     let panel = env::var("AURORA_COLOR_FIXTURE").as_deref() == Ok("1")
         && !Path::new("/dev/dri/card1").exists() && Path::new("/app/color.json").is_file();
     let socket = UnixDatagram::bind("/tmp/run/aurora-menu-probe").ok()?;
@@ -101,15 +99,7 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
                 } else if panel && &buf[..len] == b"panel" {
                     ProbeEvent::PanelInfo
                 } else if fixture && &buf[..len] == b"lsfg" {
-                    ProbeEvent::PluginFixture("LSFG-VK + SGSR")
-                } else if power && &buf[..len] == b"armada" {
-                    ProbeEvent::PluginFixture("Armada Control")
-                } else if power && matches!(&buf[..len], b"power" | b"high" | b"eco") {
-                    ProbeEvent::Preview(match &buf[..len] {
-                        b"high" => "high",
-                        b"eco" => "eco",
-                        _ => "power",
-                    })
+                    ProbeEvent::LsfgFixture
                 } else {
                     ProbeEvent::Key(match &buf[..len] {
                         b"guide" => Press::Guide,
@@ -144,7 +134,7 @@ struct Drawer {
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     sheet: Box<BigPicture>,
-    plugin_fixture: Option<&'static str>,
+    lsfg_fixture: bool,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
     started: Instant,
@@ -190,7 +180,7 @@ impl Drawer {
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             editor: keyboard.map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
-            plugin_fixture: None,
+            lsfg_fixture: false,
             ime: Default::default(),
             started,
             last_label: None,
@@ -283,7 +273,7 @@ impl Drawer {
         let bp = &mut *self.sheet;
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
-        bp.playback = if probe && self.plugin_fixture == Some("LSFG-VK + SGSR") {
+        bp.playback = if probe && self.lsfg_fixture {
             Playback::Steam(999901)
         } else {
             root.playback
@@ -528,7 +518,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 ProbeEvent::Preview(action) => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
-                        && drawer.plugin_fixture.is_some()
+                        && drawer.lsfg_fixture
                         && drawer.keys.is_empty()
                         && drawer.sheet.quick_access.as_mut().is_some_and(|q| q.preview_action(action))
                     {
@@ -563,16 +553,16 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         drawer.dirty = true;
                     }
                 }
-                ProbeEvent::PluginFixture(name) => {
+                ProbeEvent::LsfgFixture => {
                     if let Some(drawer) = &mut state.drawer
                         && drawer.last_label == Some("decky")
                         && drawer
                             .sheet
                             .quick_access
                             .as_mut()
-                            .is_some_and(|q| q.open_demo_plugin(name))
+                            .is_some_and(quick_access::QuickAccess::open_demo_lsfg)
                     {
-                        drawer.plugin_fixture = Some(name);
+                        drawer.lsfg_fixture = true;
                         drawer.dirty = true;
                     }
                 }

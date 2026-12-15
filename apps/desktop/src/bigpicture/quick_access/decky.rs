@@ -5,7 +5,6 @@ mod inventory;
 mod loader;
 mod lsfg;
 mod npu;
-mod power;
 mod turnip;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
@@ -27,7 +26,6 @@ pub(super) struct Panel {
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, SectionState)>,
     npu: npu::Panel,
-    power: Option<power::Panel>,
     lsfg: lsfg::Panel,
     turnip: Option<turnip::Panel>,
 }
@@ -40,7 +38,6 @@ struct Snapshot {
 pub(super) enum Navigation {
     Open(usize),
     Turnip,
-    Power,
     Focus(&'static str),
     Back,
 }
@@ -117,7 +114,6 @@ impl Drop for Panel {
 impl Panel {
     pub(super) fn cancel(&mut self) {
         self.turnip = None;
-        self.power = None;
         self.npu.cancel_read();
         self.lsfg.leave();
         if let Some((_, handle)) = self.pending.take() {
@@ -173,9 +169,6 @@ impl Panel {
             };
             if let Some(page) = self.turnip.as_mut() {
                 return page.show(rows, f, turnip::Target::resolve(target, detail_game), &snapshot.local.plugins);
-            }
-            if let Some(page) = self.power.as_mut() {
-                return page.show(rows, f);
             }
             if Route::of(&plugin.name) == Route::Npu {
                 return self.npu.show(rows, f, plugin);
@@ -234,9 +227,9 @@ impl Panel {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(super) fn open_demo_plugin(&mut self, section: &mut SectionState, name: &str) -> bool {
+    pub(super) fn open_demo_lsfg(&mut self, section: &mut SectionState) -> bool {
         if self.detail.is_some() || !self.snapshot.as_ref().is_some_and(|s| {
-            matches!(s.local.plugins.as_slice(), [item] if item.name == name && item.status == Status::Unknown)
+            matches!(s.local.plugins.as_slice(), [item] if item.name == "LSFG-VK + SGSR" && item.status == Status::Unknown)
         }) {
             return false;
         }
@@ -250,23 +243,11 @@ impl Panel {
         if let Some(page) = self.turnip.as_ref() {
             return page.label();
         }
-        if let Some(page) = &self.power {
-            return page.label();
-        }
-        if self.detail.as_ref().is_some_and(|(i, _)| {
-            self.snapshot.as_ref().and_then(|s| s.local.plugins.get(*i)).is_some_and(|p| p.name == "Armada Control")
-        }) {
-            return Some("armada");
-        }
         self.lsfg.sample_label()
     }
 
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
-            Navigation::Power => {
-                self.power = Some(power::Panel::default());
-                self.navigate(Navigation::Focus(power::BACK), section);
-            }
             Navigation::Turnip => {
                 self.turnip = Some(turnip::Panel::default());
                 self.navigate(Navigation::Focus(turnip::BACK), section);
@@ -292,15 +273,6 @@ impl Panel {
             } else {
                 self.turnip = None;
                 self.navigate(Navigation::Focus(turnip::BUTTON), section);
-            }
-            return true;
-        }
-        if let Some(page) = self.power.as_mut() {
-            if let Some(key) = page.back() {
-                self.navigate(Navigation::Focus(key), section);
-            } else {
-                self.power = None;
-                self.navigate(Navigation::Focus(power::BUTTON), section);
             }
             return true;
         }
@@ -386,9 +358,6 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
         rows.note(error_text(reason));
     }
     if Route::of(&plugin.name) == Route::ArmadaControl {
-        if power::open(rows) {
-            return Some(Navigation::Power);
-        }
         if turnip::open(rows) {
             return Some(Navigation::Turnip);
         }
