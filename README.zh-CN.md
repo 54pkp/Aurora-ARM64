@@ -18,7 +18,9 @@
 
 **上游功能移植**方面，[19 项上游功能](docs/odin3-core-coverage.zh-CN.md)在 ARM64 源码中已有入口或实现，涵盖登录、库管理、游戏启动和云存档等。各项完整流程仍需验收。上游明确未支持远程畅玩和游戏录制。
 
-**掌机游戏模式**单独按下表验收。[最近一次通过的 Linux ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49514574415)中，921 项 Rust 测试通过，2 项跳过。下一项里程碑是在掌机上跑通一次从启动游戏到退出的完整流程。[新合入的改动](https://github.com/54pkp/Aurora-ARM64/commit/bf95c5a360fa128ae21d47b0f5e7e040c25aa1e7)已完成本地交叉检查，等待 ARM64 合并测试。
+**掌机游戏模式**按下表单独验收。[构建 `1f969bb`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49525133853) 的 Rust 测试有 1,121 项通过、3 项跳过。[Sway 虚拟屏](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526675148)在 720p 和 1080p 下各通过 77 个动作，覆盖拼音、游戏语言和焦点归还。[Decky 虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526663155)在重复调用检查中失败。掌机完整游戏流程仍待实测。
+
+**正在开发**的[下一版](https://github.com/54pkp/Aurora-ARM64/commit/613750afa8c2a01c34e6358ac395881d637c24d0)已通过本地 ARM64 交叉检查，新增本次离线登录、取消启动准备、本机手柄布局选择及家庭共享副本确认。
 
 <!-- odin3-progress:begin -->
 
@@ -48,19 +50,19 @@
 
 | 模块 | 已实现或已观察到的行为 | 下一项验收 |
 | --- | --- | --- |
-| [构建与会话](docs/odin3-wayland.zh-CN.md) | [构建 `d0b007e`](https://github.com/54pkp/Aurora-ARM64/commit/d0b007e464efb2945b8fafe02261a31f177ee539)已附中英文快速入门，基础包和掌机测试整包均已[校验](tools/odin3-bundle-check/README.zh-CN.md)并核对两份说明 | 冷启动、升级失败回退、注销与会话恢复 |
+| [构建与会话](docs/odin3-wayland.zh-CN.md) | [构建 `1f969bb`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49525133853) 附中英文快速入门，基础包和掌机测试整包均通过[归档检查](tools/odin3-bundle-check/README.zh-CN.md)。Sway 与 Decky 使用同一构建产物 | 冷启动、升级失败回退、注销与会话恢复 |
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
-| [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。资料草稿和排队操作会核对账号。离线拼音支持整词与翻页，默认不记录输入。[游戏搜索](apps/desktop/src/bigpicture/screens/library_search.rs)支持拼音分隔符和 zh、ch、sh 声母 | 验证离线账号重连和游戏命名框 |
-| [游戏库与存储](docs/odin3-library.zh-CN.md) | 在首页选中游戏按 Y 可进入管理。两块存储都有同一款游戏时，可[指定启动副本](apps/desktop/src/bigpicture/slot.rs)。恢复会复核备份来源与目标文件。无归属收藏留在本机，手选导入快捷方式不写回 Steam | 中断更新、重挂 SD 卡并核验两个库。断电后整款游戏的恢复仍待验证 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 已做启动命令检查、FEX 与 Proton 图形样例、[多窗口焦点修复](docs/odin3-window-focus.zh-CN.md)和[前缀清理](docs/odin3-prefix-helper.zh-CN.md)。私有 Sway 会话开始核对游戏窗口和进程归属 | 先测 SD 卡上的《VVVVVV》和机身的《TUNIC》，验证标题画面、手柄、快捷菜单、退出 |
-| [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | 自研 Windows 32 位和 64 位组件分别通过 33 项离线测试。常规 ARM64 包不含这两份 DLL，也不自动选用未核验的同名文件。[可选合包检查](tools/odin3_client.py)要求构建记录和文件摘要匹配 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
-| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 布局和震动绑定所选手柄。返回键每次只关闭一层菜单。切换游戏时隔离叠加层和截图回执。已加入[文本输入](docs/odin3-web-input.zh-CN.md)及受保护字段测试 | 实体按键、触控、震动、重连和游戏间输入交接 |
+| [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。新[离线选择器](apps/desktop/src/bigpicture/login.rs)保留原默认账号。离线拼音支持整词和翻页，默认不记历史。游戏沿用各自语言 | 验证离线账号重连和游戏命名框 |
+| [游戏库与存储](docs/odin3-library.zh-CN.md) | 在首页按 Y 管理游戏，双库安装时可[选择副本](apps/desktop/src/bigpicture/slot.rs)。无账号标记的旧收藏仅在本机查看。手动导入快捷方式保留启动参数，不写回 Steam | 中断更新、重挂 SD 卡并核验两个库。断电后整款游戏的恢复仍待验证 |
+| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 新的[启动检查](crates/client/src/launch.rs)在云冲突处理期间保留选中的卷。准备阶段可取消后续启动，已运行的游戏有独立停止操作 | 先测 SD 卡上的《VVVVVV》和机身的《TUNIC》，验证标题画面、手柄、快捷菜单、退出 |
+| [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | Aurora 自研的 32 位和 64 位 Windows 组件在较早版本中各通过 33 项离线测试，常规 ARM64 包未包含这两份 DLL。新增[离线工具](tools/odin3-guest-pair.py)比对配对文件、架构与来源记录 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
+| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 新增[布局选择器](apps/desktop/src/bigpicture/screens/controller_layout.rs)可预览本机配置。确认修改后，本机各账号按游戏共用该偏好。设备标识重复时禁用振动测试 | 实体按键、触控、震动、重连和游戏间输入交接 |
 | [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind 休眠通知。模拟测试覆盖唤醒后首击、键盘取消、音量和亮度回读 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
-| [云存档](docs/odin3-cloud-chat.zh-CN.md) | 游戏库和大屏设置可查看本账号待传存档。查看列表不会触发上传。延迟上传前复核账号、本机内容和远端版本 | 用两个库的隔离样本检查冲突处理和取消 |
-| [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 商店与创意工坊按界面语言筛选结果。退订工坊项目保留已下载文件。市场确认复核物品与币种。过期通知仅供查看，无法打开链接或标为已读 | 用测试数据复核重连、网页跳转和通知 |
+| [云存档](docs/odin3-cloud-chat.zh-CN.md) | 更换 SD 卡后，即使新卡同名存档与云端一致，也会复核原待传版本。查看待传列表不会启动上传 | 用两个库的隔离样本检查冲突处理和取消 |
+| [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 群聊按可见消息确认已读。购物车刷新失败时保留未确认变更。新的[家庭副本选择页](apps/desktop/src/bigpicture/manage/family_copy.rs)先对比 DLC，玩家确认后才向 Steam 提交 | 用测试数据复核重连、网页跳转和通知 |
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 使用插件原装 `dist/index.js` 界面。宿主提示跟随界面语言，隐藏后忽略返回键。合成插件已在掌机通过 30 次[授权和撤销测试](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭) | 真实 Loader 管理与事件回读、安装升级和失败回滚 |
-| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 9 个原装前端均能用合成回复显示内容。[离线 ARM64 虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49498112524)另测了键盘和手柄导航。NPU Power 保持只读 | 逐项核对真实设置读回、跨插件联动、Wine Cellar 的独立连接和 Vela 的分辨率数据 |
+| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 9 个原装前端均能用合成回复显示内容。[本轮虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526663155)的键盘、图库和输入交接通过，Loader 在重复调用检查期间退出。NPU Power 保持只读 | 先验证重复调用拒绝与正常关页，再测试真实交互、Wine Cellar 和 Vela |
 
 更新[验收清单](docs/odin3-game-mode.zh-CN.md)后运行 `python tools/odin3-progress.py`，可同步生成中英文进度表。加上 `--check` 只检查两份表格，不修改文件。
 

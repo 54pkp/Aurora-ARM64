@@ -12,7 +12,7 @@
 
 ## 如何记录
 
-对照[上游功能与 ARM64 入口](odin3-core-coverage.zh-CN.md)，以下清单只统计掌机游戏模式。[构建 d0b007e](https://github.com/54pkp/Aurora-ARM64/actions/runs/49514574415)运行的 Rust 测试有 921 项通过、2 项跳过。开发中的条目记录已实现的部分和剩余验收范围，离线、桌面和虚拟机结果不计入实机通过数。
+对照[上游功能与 ARM64 入口](odin3-core-coverage.zh-CN.md)，以下清单只统计掌机游戏模式。[构建 1f969bb](https://github.com/54pkp/Aurora-ARM64/actions/runs/49525133853) 的 Rust 测试有 1,121 项通过、3 项跳过。[虚拟 Sway](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526675148) 两种分辨率各 77 步通过，[WebKit 客体](https://github.com/54pkp/Aurora-ARM64/actions/runs/49526663155)的插件重复调用测试未通过。开发中的条目记录已实现的部分和剩余验收范围，离线、桌面和虚拟机结果不计入实机通过数。
 
 | 状态 | 证据要求 |
 | --- | --- |
