@@ -119,6 +119,11 @@ impl State {
 pub(super) const PREPARED: u8 = 204;
 pub(super) const TAKING: u8 = 205;
 pub(super) const RELEASED: u8 = 206;
+pub(super) const PAUSE: u8 = 207;
+pub(super) const RESYNC: u8 = 208;
+pub(super) const INVALIDATED: u8 = 209;
+// Logical close starts returning controls while EGL still owns the surface.
+pub(super) const RETIRE: u8 = 210;
 const MAX_RECEIPT: usize = 8192;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -338,9 +343,19 @@ impl Lease {
             // composite device, D-Bus target and exact per-game profile.
             let s = self.identified().await?;
             if self.original_map(&s) {
+                // The profile can settle before the interception mode. Our
+                // tag is gone, so touching that mode would risk taking over
+                // another frontend. Verify convergence without any write.
+                if s.mode != self.original.mode {
+                    if round < 11 {
+                        continue;
+                    }
+                    return Err("original profile restored, input interception release unconfirmed".into());
+                }
                 if round < 2 && !requested {
                     continue;
                 }
+                self.owns_mode = false;
                 self.attempted = false;
                 return Ok(());
             }
@@ -384,13 +399,57 @@ impl Lease {
         let mut changes = d.receive_signal_with_args("NameOwnerChanged", &[(0, BUS)]).await?;
         timeout(Duration::from_secs(3), self.arm()).await??;
         let mut gate = Gate::default();
+        let mut paused = false;
+        let mut retiring = false;
+        let mut cutoff = None;
         loop {
             let next = gate.deadline();
             let step = tokio::select! {
+                biased;
                 _=changes.next()=>return Err("InputPlumber left".into()),
                 result=channel.read_u8()=>match result{
+                    Ok(command @ (PAUSE | RESYNC)) => {
+                        // EGL teardown may finish before the closing button
+                        // is up. Keep the original bounded release deadline.
+                        let finishing = std::mem::take(&mut retiring);
+                        if finishing && command == RESYNC && gate.draining() {
+                            channel.write_u8(INVALIDATED).await?;
+                            continue;
+                        }
+                        gate.invalidate();
+                        paused = command == PAUSE;
+                        // Use the existing lease exclusively. No write when
+                        // idle, no re-arm, and never release another owner.
+                        timeout(Duration::from_secs(2), async {
+                            if self.owns_mode {
+                                self.capture(false, None).await?;
+                                channel.write_u8(RELEASED).await?;
+                            }
+                            if !paused {
+                                let current = self.current().await?;
+                                if !self.owns(&current) || current.mode != 0 {
+                                    return Err("menu ownership changed during sleep".into());
+                                }
+                                // The reply and InputEvent share one bus
+                                // sequence. Ignore signals queued before it.
+                                let reply = d.call_method("GetNameOwner", &(BUS,)).await?;
+                                if reply.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus")
+                                    || reply.body().deserialize::<String>()? != self.unique {
+                                    return Err("InputPlumber owner changed during sleep".into());
+                                }
+                                cutoff = Some(reply.recv_position());
+                            }
+                            channel.write_u8(INVALIDATED).await?;
+                            Ok::<_, Box<dyn std::error::Error>>(())
+                        }).await??;
+                        continue;
+                    }
                     Ok(MAPPED)=>{gate.mapped();continue;}
                     Ok(ACK)=>{gate.ack();continue;}
+                    Ok(RETIRE)=>{
+                        retiring = true;
+                        gate.closed(Instant::now())
+                    }
                     Ok(CLOSED)=>gate.closed(Instant::now()),
                     _=>return Ok(()),
                 },
@@ -404,6 +463,10 @@ impl Lease {
                     let m=m.ok_or("event stream ended")?;
                     let body=m.body();
                     let (action,value):(&str,f64)=body.deserialize()?;
+                    if paused || (retiring && !gate.draining()) || cutoff.is_some_and(|at| m.recv_position() <= at) {
+                        gate.discard(action, value);
+                        continue;
+                    }
                     gate.event(action,value,Instant::now())
                 },
             };

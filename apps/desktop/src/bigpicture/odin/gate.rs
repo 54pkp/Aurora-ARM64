@@ -70,6 +70,7 @@ pub(super) enum Step {
 #[derive(Default, Debug)]
 pub(super) struct Gate {
     held: u32,
+    blocked: u32,
     captured: bool,
     draining: bool,
     guide_chord: bool,
@@ -81,6 +82,26 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    /// Cancel every deadline, including the long-Guide escape and pending
+    /// mapping ACK. A release from this generation must never open a drawer.
+    pub fn invalidate(&mut self) {
+        let blocked = self.blocked | self.held;
+        *self = Self { blocked, ..Self::default() };
+    }
+
+    /// Account for releases while dropping pre-resume and paused signals.
+    pub fn discard(&mut self, action: &str, value: f64) {
+        if let Some(key) = Key::from_action(action)
+            && (0.0..=1.0).contains(&value)
+        {
+            if value >= 0.5 {
+                self.blocked |= key.mask();
+            } else {
+                self.blocked &= !key.mask();
+            }
+        }
+    }
+
     pub fn event(&mut self, action: &str, value: f64, now: Instant) -> Step {
         let Some(key) = Key::from_action(action) else {
             return Step::Ignore;
@@ -90,6 +111,15 @@ impl Gate {
         }
         let down = value >= 0.5;
         let mask = key.mask();
+        if down && self.blocked & Key::Guide.mask() != 0 && matches!(key, Key::South | Key::East | Key::West) {
+            self.blocked |= mask;
+        }
+        if self.blocked & mask != 0 {
+            if !down {
+                self.blocked &= !mask;
+            }
+            return Step::Ignore;
+        }
         if (self.held & mask != 0) == down {
             return Step::Ignore;
         }
@@ -181,7 +211,7 @@ impl Gate {
     }
 
     pub fn closed(&mut self, now: Instant) -> Step {
-        if !self.captured {
+        if !self.captured || self.draining {
             return Step::Ignore;
         }
         if self.held == 0 {
@@ -196,8 +226,12 @@ impl Gate {
         Step::Ignore
     }
 
+    pub fn draining(&self) -> bool {
+        self.draining
+    }
+
     fn release(&mut self) -> Step {
-        *self = Self::default();
+        *self = Self { blocked: self.blocked, ..Self::default() };
         Step::Release
     }
 
@@ -233,6 +267,32 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalidation_cancels_held_repeats_chords_and_stale_releases() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert_eq!(gate.event("ui_guide", 1.0, now), Step::Acquire);
+        assert_eq!(gate.event("ui_accept", 1.0, now), Step::Key(Key::Quick));
+        gate.invalidate();
+        gate.mapped();
+        gate.ack();
+        assert_eq!(gate.deadline(), None);
+        assert_eq!(gate.due(now + Duration::from_secs(10)), Step::Ignore);
+        assert_eq!(gate.event("ui_guide", 1.0, now), Step::Ignore);
+        assert_eq!(gate.event("ui_guide", 0.0, now), Step::Ignore);
+        gate.discard("ui_accept", 0.0);
+        gate.discard("ui_quick", 1.0);
+        gate.invalidate();
+        assert_eq!(gate.event("ui_quick", 0.0, now), Step::Ignore);
+        assert_eq!(gate.event("ui_guide", 1.0, now), Step::Acquire);
+        assert_eq!(gate.event("ui_guide", 0.0, now), Step::Key(Key::Guide));
+        gate.mapped();
+        assert_eq!(gate.event("ui_down", 1.0, now), Step::Key(Key::Down));
+        gate.invalidate();
+        assert_eq!(gate.deadline(), None);
+        assert_eq!(gate.due(now + Duration::from_secs(5)), Step::Ignore);
+    }
     #[test]
     fn never_consume_play_inputs_or_wake_a_timer_while_idle() {
         let now = Instant::now();
@@ -261,7 +321,10 @@ mod tests {
         assert_eq!(gate.closed(now), Step::Ignore);
         gate.ack();
         gate.mapped();
+        assert!(gate.draining());
+        assert_eq!(gate.closed(now + Duration::from_millis(840)), Step::Ignore);
         assert_eq!(gate.due(now + Duration::from_millis(850)), Step::Release);
+        assert!(!gate.draining());
         assert_eq!(gate.deadline(), None);
     }
     #[test]

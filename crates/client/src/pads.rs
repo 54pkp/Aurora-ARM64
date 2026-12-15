@@ -848,7 +848,28 @@ static SUMMARY: OnceLock<Mutex<ConnectedPadSummary>> = OnceLock::new();
 static UI_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FORCE_RESCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static LAUNCHER_SUB: OnceLock<Mutex<Option<std::sync::mpsc::Sender<LauncherPadFrame>>>> = OnceLock::new();
+enum LauncherSubscriber {
+    Plain(std::sync::mpsc::Sender<LauncherPadFrame>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Stamped {
+        needs_initial: bool,
+        forward: Box<dyn FnMut(Option<LauncherPadFrame>) -> bool + Send>,
+    },
+}
+
+impl LauncherSubscriber {
+    fn send(&mut self, frame: LauncherPadFrame) -> bool {
+        match self {
+            Self::Plain(tx) => tx.send(frame).is_ok(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            // A subscription installed in mid-sample must wait for a frame
+            // that actually started with this subscriber.
+            Self::Stamped { needs_initial, forward } => *needs_initial || forward(Some(frame)),
+        }
+    }
+}
+
+static LAUNCHER_SUB: OnceLock<Mutex<Option<LauncherSubscriber>>> = OnceLock::new();
 static VPAD_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static VPAD_INCLUDE_XBOX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -864,12 +885,27 @@ fn rumble_lock() -> &'static Mutex<Option<String>> {
     TEST_RUMBLE_ID.get_or_init(|| Mutex::new(None))
 }
 
-fn launcher_sub_lock() -> &'static Mutex<Option<std::sync::mpsc::Sender<LauncherPadFrame>>> {
+fn launcher_sub_lock() -> &'static Mutex<Option<LauncherSubscriber>> {
     LAUNCHER_SUB.get_or_init(|| Mutex::new(None))
 }
 
 fn has_launcher_subscriber() -> bool {
     launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+// Called by the single host reader before any device I/O. Neither the
+// subscription lock nor the watch borrow survives the start of a sample.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn begin_launcher_sample(output: &mut inspection::LauncherOutput) {
+    let mut guard = launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(LauncherSubscriber::Stamped { needs_initial, forward }) = guard.as_mut() {
+        if std::mem::take(needs_initial) {
+            // The host may have been running before the UI subscribed.
+            // Start this subscriber with one complete inventory snapshot.
+            output.last = None;
+        }
+        forward(None);
+    }
 }
 
 fn emit_launcher_frame(output: &mut inspection::LauncherOutput, mut frame: LauncherPadFrame) {
@@ -879,8 +915,8 @@ fn emit_launcher_frame(output: &mut inspection::LauncherOutput, mut frame: Launc
         return;
     }
     let mut guard = launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = guard.as_ref() {
-        if tx.send(frame.clone()).is_err() {
+    if let Some(tx) = guard.as_mut() {
+        if !tx.send(frame.clone()) {
             *guard = None;
             return;
         }
@@ -899,7 +935,28 @@ pub fn connected_summary() -> ConnectedPadSummary {
 /// Subscribe to normalized gamepad frames from Aurora's single SDL3 host reader.
 pub fn subscribe_launcher_pads() -> std::sync::mpsc::Receiver<LauncherPadFrame> {
     let (tx, rx) = std::sync::mpsc::channel();
-    *launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    *launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(LauncherSubscriber::Plain(tx));
+    platform::ensure_ui_reader();
+    rx
+}
+
+/// Same change-only stream, tagged before sampling so a delayed reader can
+/// distinguish queued frames from a new press after a sleep transition.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn subscribe_launcher_pads_stamped<T: Copy + Default + Send + Sync + 'static>(
+    generation: Option<tokio::sync::watch::Receiver<T>>,
+) -> std::sync::mpsc::Receiver<(T, LauncherPadFrame)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut stamp = T::default();
+    let forward = move |frame| match frame {
+        None => {
+            stamp = generation.as_ref().map(|rx| *rx.borrow()).unwrap_or_default();
+            true
+        }
+        Some(frame) => tx.send((stamp, frame)).is_ok(),
+    };
+    *launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(LauncherSubscriber::Stamped { needs_initial: true, forward: Box::new(forward) });
     platform::ensure_ui_reader();
     rx
 }
@@ -1854,6 +1911,8 @@ mod platform {
         let mut scanned: Option<Instant> = None;
         let init_flags = sdl_dyn::INIT_GAMEPAD | sdl_dyn::INIT_HAPTIC;
         loop {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            super::begin_launcher_sample(&mut last_launcher);
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
@@ -2581,6 +2640,8 @@ mod platform {
         let mut scanned: Option<Instant> = None;
         let mut last_launcher = super::inspection::LauncherOutput::default();
         loop {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            super::begin_launcher_sample(&mut last_launcher);
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {

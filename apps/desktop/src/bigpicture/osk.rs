@@ -113,7 +113,8 @@ impl OskState {
 
     /// A key can be committed on release. A release from the previous field,
     /// layout or composition must never type into a new one.
-    fn discard_presses(&mut self) {
+    pub(super) fn discard_presses(&mut self) {
+        self.function_key = None;
         self.pad_clicks.clear();
         self.last_hovered_key = [None; 2];
         self.pad_holds = [None; 2];
@@ -131,7 +132,6 @@ impl OskState {
         self.ctrl = false;
         self.alt = false;
         self.shift = false;
-        self.function_key = None;
     }
 
     pub(super) fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
@@ -1922,6 +1922,24 @@ mod tests {
         compose(&mut state, Char('!'), &mut actions);
         assert_eq!(actions, [Char('你'), Char('好'), Char('游'), Char('戏'), Char('!')]);
         assert!(state.pinyin.is_empty());
+    }
+
+    #[test]
+    fn discarding_presses_cancels_function_key_but_preserves_preedit() {
+        let mut state = OskState::default();
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.next_page());
+        held_keys(&mut state);
+        state.queue_function_key(OverlayAction::FunctionKey(2));
+        state.discard_presses();
+        assert!(state.function_key.is_none());
+        assert!(state.confirm_hold.is_none());
+        assert_eq!(state.pinyin.preedit(), "shi");
+        assert_eq!(state.pinyin.page(), 2);
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.raw.focused = true);
+        state.restore_function_key(&ctx);
+        assert!(ctx.input(|i| i.events.is_empty()));
     }
 
     #[test]

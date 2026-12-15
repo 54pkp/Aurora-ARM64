@@ -22,12 +22,26 @@ mod plumber;
 pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<ProbeEvent>>,
     enabled: bool,
+    paused: bool,
     game: Playback,
     controller: Option<bridge::Bridge>,
     drawer: Option<Drawer>,
 }
 
 impl GameMenu {
+    pub(super) fn invalidate_input(&mut self, preparing: bool) {
+        self.paused = preparing;
+        // Retain the receiver until the worker finishes tearing down EGL.
+        // Queued input and plugin permissions are revoked immediately.
+        if let Some(drawer) = &mut self.drawer {
+            drawer.close(None);
+        }
+        if let Some(bridge) = &mut self.controller {
+            // Re-open input only after the old surface is gone.
+            bridge.invalidate(preparing || self.drawer.is_some());
+        }
+    }
+
     pub(super) fn new(ctx: &Context) -> Self {
         Self {
             test: probe_keys(ctx),
@@ -128,6 +142,7 @@ struct Drawer {
     next: Arc<Mutex<Option<Instant>>>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
+    pending_since: Option<Instant>,
     sheet: Box<BigPicture>,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
@@ -136,7 +151,34 @@ struct Drawer {
     damage: damage::Damage,
 }
 
+impl Drop for Drawer {
+    fn drop(&mut self) {
+        // Guard failure, compositor disconnect and app teardown may bypass
+        // close(). Revoke the panel before Host is dropped in field order.
+        self.revoke_input();
+    }
+}
+
 impl Drawer {
+    fn revoke_input(&mut self) {
+        drop(self.sheet.quick_access.take());
+        self.pending_since = None;
+        self.keys.clear();
+        self.events.clear();
+    }
+
+    fn close(&mut self, submission: Option<String>) {
+        self.revoke_input();
+        self.editor = None;
+        self.closing = true;
+        if let Some(text) = submission
+            && self.host.commit_text(text)
+        {
+            return;
+        }
+        self.host.close();
+    }
+
     fn open(main: &Context, app: &SteamApp, press: Press, keyboard: Option<Owner>) -> std::io::Result<Self> {
         let started = Instant::now();
         let host = Host::open(main.clone(), keyboard)?;
@@ -172,6 +214,7 @@ impl Drawer {
             next,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
+            pending_since: None,
             editor: keyboard.map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
             ime: Default::default(),
@@ -209,8 +252,10 @@ impl Drawer {
                     }
                 }
                 Ok(Message::Input(e)) => {
-                    self.events.push(e);
-                    self.dirty = true;
+                    if !self.closing {
+                        self.events.push(e);
+                        self.dirty = true;
+                    }
                 }
             }
         }
@@ -224,10 +269,19 @@ impl Drawer {
         actions: &mut Vec<Action>,
         probe: bool,
     ) -> bool {
+        let was_mapped = self.mapped;
         if !self.receive(main, app) {
             return false;
         }
         if self.closing {
+            return true;
+        }
+        // A missed frame slot must not replay a burst of confirmations.
+        // Keep the first-map allowance separate from normal interaction.
+        if self.keys.len() > 16 || self.pending_since.is_some_and(|at| at.elapsed() >= INPUT_LIMIT)
+            || (!was_mapped && self.started.elapsed() >= Duration::from_secs(4))
+        {
+            self.close(None);
             return true;
         }
         let Some([w, h]) = self.size else { return true };
@@ -247,6 +301,7 @@ impl Drawer {
             *next = None;
         }
         self.dirty = false;
+        self.pending_since = None;
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
         let now = self.started.elapsed().as_secs_f64();
         let mut raw = egui::RawInput {
@@ -399,13 +454,8 @@ impl Drawer {
             self.last_label = label;
         }
         if label.is_none() {
-            self.closing = true;
-            if let Some(text) = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission)
-                && self.host.commit_text(text)
-            {
-                return true;
-            }
-            self.host.close();
+            let submission = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
+            self.close(submission);
             return true;
         }
         if let Some(vp) = out.viewport_output.get(&ViewportId::ROOT)
@@ -459,12 +509,13 @@ impl Drawer {
             ppp,
             textures: out.textures_delta,
         }) {
-            self.closing = true;
-            self.host.close();
+            self.close(None);
         }
         true
     }
 }
+
+const INPUT_LIMIT: Duration = Duration::from_secs(1);
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let playing = app.bigpicture.playback;
@@ -473,14 +524,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let probe = state.test.is_some() && app.demo;
     let target = if state.enabled && active { playing } else { Playback::Idle };
     let mut failed = false;
-    if state.game != target {
+    if state.game != target && (!state.paused || target == Playback::Idle) {
         // The input guard owns the entire play session, not an individual
         // app id. Keep it alive during a hand-off so two profile restores
         // cannot race. Discard a stale drawer before showing another title.
-        if let Some(drawer) = &mut state.drawer {
-            drawer.closing = true;
-            drawer.host.close();
-        }
+        // The same bridge may still hold a queued QuickAccess from the
+        // previous title. Require the guard's bus cutoff before dispatch.
+        state.invalidate_input(state.paused);
         state.game = target;
         if target == Playback::Idle {
             if state.drawer.is_none() {
@@ -558,23 +608,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     if let Some(bridge) = &mut state.controller {
         loop {
-            let press = match bridge.events.try_recv() {
-                Ok(bridge::Event::Press(press)) => press,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Ok(bridge::Event::Ended) | Err(mpsc::TryRecvError::Disconnected) => {
+            let press = match bridge.next_press(app.prefs.bigpicture_swap_ab) {
+                Ok(Some(press)) => press,
+                Ok(None) => break,
+                Err(()) => {
                     failed = true;
                     break;
                 }
             };
-            let mapped = match (app.prefs.bigpicture_swap_ab, press) {
-                (true, Press::A) => Press::B,
-                (true, Press::B) => Press::A,
-                _ => press,
-            };
-            buttons.push(mapped);
-        }
-        if !buttons.is_empty() {
-            bridge.notify(plumber::ACK);
+            buttons.push(press);
         }
     }
     if failed {
@@ -587,7 +629,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         );
         return;
     }
-    if buttons.is_empty() && state.drawer.is_none() {
+    // A wake scheduled while draining the bridge will invalidate the
+    // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
+    if state.paused {
+        // Still drain the closing surface until its worker confirms Closed.
+        buttons.clear();
+    }
+    if app.resume.as_ref().is_some_and(|m| m.has_pending())
+        || (buttons.is_empty() && state.drawer.is_none())
+    {
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
@@ -603,7 +653,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             {
                 continue;
             }
-            if !drawer.closing {
+            if !drawer.closing && drawer.keys.len() <= 16 {
+                if drawer.mapped && drawer.pending_since.is_none() {
+                    drawer.pending_since = Some(Instant::now());
+                    main.request_repaint_after_for(INPUT_LIMIT, ViewportId::ROOT);
+                }
                 drawer.keys.push(key);
                 drawer.dirty = true;
             }
@@ -636,18 +690,30 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
     }
     if let Some(drawer) = &mut layer.drawer {
+        let was_closing = drawer.closing;
         let was_mapped = drawer.mapped;
+        let had_keys = !drawer.keys.is_empty();
         if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
             layer.drawer = None;
             if let Some(bridge) = &mut layer.controller {
-                bridge.notify(plumber::CLOSED);
+                if !was_closing {
+                    // Worker disconnected without a logical close.
+                    bridge.notify(plumber::RETIRE);
+                }
+                if !layer.paused && target != Playback::Idle {
+                    bridge.invalidate(false);
+                }
             }
-        } else if !was_mapped
-            && drawer.mapped
-            && !drawer.closing
-            && let Some(bridge) = &mut layer.controller
-        {
-            bridge.notify(plumber::MAPPED);
+        } else if let Some(bridge) = &mut layer.controller {
+            if drawer.closing {
+                if !was_closing {
+                    bridge.notify(plumber::RETIRE);
+                }
+            } else if !was_mapped && drawer.mapped {
+                bridge.notify(plumber::MAPPED);
+            } else if was_mapped && had_keys && drawer.keys.is_empty() {
+                bridge.notify(plumber::ACK);
+            }
         }
     }
     if target == Playback::Idle && layer.drawer.is_none() {

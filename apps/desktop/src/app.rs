@@ -234,6 +234,12 @@ struct AntiCheatNotice {
 }
 
 pub struct SteamApp {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) resume: Option<crate::odin_resume::Monitor>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    discard_resume_input: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    recheck_viewport: bool,
     pub(crate) _rt: tokio::runtime::Runtime,
     pub client: Client,
     events: mpsc::Receiver<Event>,
@@ -455,6 +461,17 @@ impl SteamApp {
         }
 
         let overlay = crate::overlay::Overlay::new(&cc.egui_ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let resume = {
+            let wake = crate::odin_layer::Wake::new(&cc.egui_ctx);
+            let monitor = crate::odin_resume::start(rt.handle(), move |_| wake.request());
+            // Share the generation with the single SDL reader on this egui
+            // context. No global listener, second subscription or saved data.
+            if let Some(m) = &monitor {
+                cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, m.input()));
+            }
+            monitor
+        };
         let mut bigpicture = crate::bigpicture::BigPicture::new(&cc.egui_ctx);
         let desktop_flag = crate::links::desktop_requested(std::env::args().skip(1));
         let auto_deck_bp = bigpicture.system.is_steam_deck() && !prefs.bigpicture_start_explicit && !desktop_flag;
@@ -463,6 +480,12 @@ impl SteamApp {
         }
         let (local_tx, local_rx) = mpsc::channel();
         let mut app = Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            resume,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            discard_resume_input: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            recheck_viewport: false,
             _rt: rt,
             client,
             events,
@@ -1126,6 +1149,10 @@ impl SteamApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, token: Option<String>) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.hidden || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.bigpicture.discard_hidden_input();
+        }
         self.tray.activate_window(frame, token);
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1135,6 +1162,8 @@ impl SteamApp {
 
     /// Hide the main window while a tray host can bring it back.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.bigpicture.discard_hidden_input();
         ctx.forget_all_images();
         self.pending_memory_trim = 1;
         if self.tray.available() {
@@ -1397,11 +1426,46 @@ fn instant_wheel(raw_input: &mut egui::RawInput, line_points: f32) {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl SteamApp {
+    /// Called even if the launcher is hidden. A wake overtaking sleep still
+    /// clears every local latch before any queued press can raise a window.
+    fn consume_resume(&mut self, ctx: &egui::Context) -> bool {
+        let Some(monitor) = &mut self.resume else { return false };
+        let Some(action) = monitor.take_action() else { return monitor.preparing() };
+        self.bigpicture.invalidate_input(ctx, action.preparing());
+        self.autoscroll.stop();
+        self.discard_resume_input = true;
+        ctx.input_mut(|i| {
+            i.keys_down.clear();
+            i.modifiers = egui::Modifiers::NONE;
+            i.pointer = Default::default();
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+            i.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+            i.raw.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+        });
+        self.recheck_viewport = action.needs_recheck() && !self.exiting;
+        if self.recheck_viewport {
+            // refresh_controllers tears down SDL and virtual pads on Linux.
+            // Read the live inventory; subsequent Connected events refine it.
+            self.bigpicture.pads = client::connected_pad_summary().total;
+            // Ask the existing Wayland viewport for a new frame, never
+            // activate, reposition or remap a launcher hidden behind a game.
+            if !self.hidden {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
+        true
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.consume_resume(ctx);
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
         self.handle_tray(ctx, frame, &mut actions);
@@ -1428,7 +1492,11 @@ impl eframe::App for SteamApp {
         }
         self.apply_actions(ctx, actions);
         let visible = !self.hidden && frame.is_window_attached();
-        if crate::bigpicture::poll(self, ctx, visible) {
+        let show = crate::bigpicture::poll(self, ctx, visible);
+        // A boundary may have arrived while draining the channel.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let show = !self.consume_resume(ctx) && show;
+        if show {
             self.show_window(ctx, frame, None);
             // Winit's Focus command has no implementation on Wayland.
             if self.tray.wayland() && !ctx.input(|i| i.raw.focused) {
@@ -1453,6 +1521,27 @@ impl eframe::App for SteamApp {
     /// Scroll faster than egui's default (Settings → Accessibility → Scroll
     /// speed). Ctrl/Cmd + wheel zooms, so those events stay as they are.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.resume.is_some() {
+            let paused = self.consume_resume(_ctx);
+            // Use the next native viewport update, not egui's cached
+            // pre-sleep geometry. A hidden launcher can defer this check.
+            if self.recheck_viewport && raw_input.viewport_id == egui::ViewportId::ROOT
+                && let Some(viewport) = raw_input.viewports.get(&egui::ViewportId::ROOT)
+            {
+                self.recheck_viewport = false;
+                tracing::debug!(
+                    monitor_size = ?viewport.monitor_size, scale = ?viewport.native_pixels_per_point,
+                    pads = self.bigpicture.pads, "Odin viewport after wake or reconnect"
+                );
+            }
+            let discard = std::mem::take(&mut self.discard_resume_input);
+            if paused || discard {
+                raw_input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+                raw_input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                return;
+            }
+        }
         self.bigpicture.feed_input(raw_input);
         let speed = self.prefs.scroll_speed;
         let scale_scroll = (speed - 1.0).abs() >= f32::EPSILON;
@@ -1908,6 +1997,8 @@ impl eframe::App for SteamApp {
     /// left an invisible process behind, and the next launch handed itself to
     /// that stuck copy. Give the tasks a moment and stop waiting for them.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        drop(self.resume.take());
         if let Some(mut watcher) = self.native_appearance.take() {
             watcher.shutdown();
         }

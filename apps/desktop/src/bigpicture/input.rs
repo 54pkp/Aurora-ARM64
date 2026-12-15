@@ -14,6 +14,91 @@ use std::time::{Duration, Instant};
 
 use super::focus::Dir;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use crate::odin_resume::{Input, InputStamp};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type SampleFrame = (InputStamp, LauncherPadFrame);
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+type SampleFrame = LauncherPadFrame;
+
+// Either the first fresh press or the UI may observe wake first. Give each
+// generation its own queue so a late UI reset never drains that fresh press.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type SharedRoute = std::sync::Arc<std::sync::Mutex<PadRoute>>;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct PadRoute {
+    input: Input,
+    stamp: InputStamp,
+    tx: mpsc::Sender<PadEvent>,
+    pending: Option<mpsc::Receiver<PadEvent>>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PadRoute {
+    fn rotate(&mut self, stamp: InputStamp) {
+        if stamp != self.stamp {
+            let (tx, rx) = mpsc::channel();
+            self.stamp = stamp;
+            self.tx = tx;
+            self.pending = Some(rx);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl super::BigPicture {
+    pub(crate) fn invalidate_input(&mut self, ctx: &egui::Context, preparing: bool) {
+        if let Some(route) = ctx.data(|d| d.get_temp::<SharedRoute>(egui::Id::NULL)) {
+            let mut route = route.lock().unwrap_or_else(|e| e.into_inner());
+            let stamp = route.input.stamp();
+            route.rotate(stamp);
+            if let Some(rx) = route.pending.take() {
+                self.pad = Some(rx);
+            }
+        } else if let Some(rx) = &self.pad {
+            rx.try_iter().for_each(drop);
+        }
+        self.discard_root_input();
+        self.odin.invalidate_input(preparing);
+    }
+
+    // A tray hide must revoke the launcher panel even if it never draws
+    // another frame. The independent in-game layer keeps its own focus.
+    pub(crate) fn discard_hidden_input(&mut self) {
+        self.discard_root_input();
+        if let Some(rx) = &self.pad {
+            for event in rx.try_iter() {
+                if let PadEvent::Connected(n) = event {
+                    self.pads = n;
+                }
+            }
+        }
+    }
+
+    fn discard_root_input(&mut self) {
+        drop(self.quick_access.take());
+        self.menu = None;
+        self.queued.clear();
+        self.send_now = false;
+        self.chat_nudge = 0.0;
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.wheel = 0.0;
+        self.shot_wheel = 0.0;
+        self.key_pop = None;
+        self.focus.pause_frame();
+        self.osk.discard_presses();
+        self.osk.ctrl = false;
+        self.osk.alt = false;
+        self.osk.shift = false;
+        self.osk.focus.pause_frame();
+        self.osk.set_confirm_down(false);
+        self.osk.update_touchpads(Default::default(), false);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Press {
     Move(Dir),
@@ -94,6 +179,21 @@ const BTN_Y: u16 = 0x8000;
 /// Each press wakes the UI.
 pub fn spawn(ctx: egui::Context) -> mpsc::Receiver<PadEvent> {
     let (tx, rx) = mpsc::channel();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let frames = {
+        let input = ctx.data(|d| d.get_temp::<Input>(egui::Id::NULL));
+        if let Some(input) = &input {
+            let route = SharedRoute::new(std::sync::Mutex::new(PadRoute {
+                input: input.clone(),
+                stamp: InputStamp::default(),
+                tx: tx.clone(),
+                pending: None,
+            }));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, route));
+        }
+        client::pads::subscribe_launcher_pads_stamped(input.map(|i| i.receiver()))
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let frames = client::subscribe_launcher_pads();
     let spawned = std::thread::Builder::new().name("gamepads".into()).spawn(move || read_pads(frames, tx, ctx));
     if let Err(e) = spawned {
@@ -170,6 +270,10 @@ const TRACKED_BUTTONS: [u16; 10] = [
 
 #[derive(Default)]
 struct HeldDirections {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    last_raw: client::LauncherPadSample,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    blocked: client::LauncherPadSample,
     prev_buttons: u16,
     prev_misc: bool,
     dpad: [bool; 4],
@@ -191,6 +295,50 @@ const TRIGGER_PRESS_THRESHOLD: f32 = 0.45;
 const TRIGGER_RELEASE_THRESHOLD: f32 = 0.20;
 
 impl HeldDirections {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn baseline(sample: client::LauncherPadSample) -> Self {
+        Self { last_raw: sample, blocked: sample, ..Default::default() }
+    }
+
+    // A held button at wake is not a new press. Release each control
+    // independently, so a drifting axis cannot prevent using Back.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn suppress_held(&mut self, sample: &mut client::LauncherPadSample) {
+        self.last_raw = *sample;
+        let blocked = &mut self.blocked;
+        if blocked.buttons & BTN_GUIDE != 0 {
+            // Never turn an invalidated Guide chord into a bare A or X.
+            // The face button must be released even if Guide lifts first.
+            let confirm = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
+            blocked.buttons |= sample.buttons & (BTN_A | confirm | BTN_X);
+        }
+        blocked.buttons &= sample.buttons;
+        sample.buttons &= !blocked.buttons;
+        blocked.misc &= sample.misc;
+        sample.misc &= !blocked.misc;
+        let (_, off) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
+        for (old, current, threshold) in [
+            (&mut blocked.lx, &mut sample.lx, off),
+            (&mut blocked.ly, &mut sample.ly, off),
+            (&mut blocked.ry, &mut sample.ry, 0.25),
+            (&mut blocked.lt, &mut sample.lt, TRIGGER_RELEASE_THRESHOLD),
+            (&mut blocked.rt, &mut sample.rt, TRIGGER_RELEASE_THRESHOLD),
+        ] {
+            if old.abs() <= threshold || current.abs() <= threshold {
+                *old = 0.0;
+            } else {
+                *current = 0.0;
+            }
+        }
+        for (old, current) in blocked.touchpads.iter_mut().zip(&mut sample.touchpads) {
+            if !current.down && !current.click {
+                *old = Default::default();
+            } else if old.down || old.click {
+                *current = Default::default();
+            }
+        }
+    }
+
     fn update_sample(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
         // Button edges (Guide processed first so Guide+A / Guide+X chording works in one frame).
         let changed = self.prev_buttons ^ sample.buttons;
@@ -262,10 +410,16 @@ impl HeldDirections {
         }
         if self.guide_down {
             let mapped = button_press(bit, swap);
-            if mapped == Some(Press::A) || mapped == Some(Press::X) {
+            // InputPlumber can encode hardware QuickAccess as Guide+South
+            // regardless of the user's swap preference.
+            let physical_quick = cfg!(all(target_os = "linux", target_arch = "aarch64")) && bit == BTN_A;
+            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) {
                 if pressed {
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && self.guide_chorded {
+                        return None;
+                    }
                     self.guide_chorded = true;
-                    return Some(if mapped == Some(Press::A) {
+                    return Some(if physical_quick || mapped == Some(Press::A) {
                         Press::QuickAccess
                     } else {
                         Press::ToggleOsk
@@ -313,40 +467,81 @@ impl HeldDirections {
     fn next_deadline(&self) -> Option<Instant> {
         self.next.into_iter().flatten().chain(self.next_scroll).min()
     }
-
-    fn has_active_hold(&self) -> bool {
-        self.dpad.iter().any(|b| *b) || self.stick.iter().any(|b| *b) || self.scroll_dir != 0
-    }
 }
 
-fn next_poll_timeout(held: &HashMap<u32, HeldDirections>, now: Instant) -> Duration {
-    let earliest = held.values().filter_map(HeldDirections::next_deadline).min();
-    if let Some(deadline) = earliest {
-        return deadline.saturating_duration_since(now).clamp(Duration::from_millis(5), Duration::from_millis(50));
-    }
-    if held.values().any(HeldDirections::has_active_hold) {
-        return Duration::from_millis(16);
-    }
-    // Idle: wake immediately on any incoming pad frame from client::pads.
-    Duration::from_millis(250)
+fn next_repeat(held: &HashMap<u32, HeldDirections>, now: Instant) -> Option<Duration> {
+    held.values().filter_map(HeldDirections::next_deadline).min().map(|at| at.saturating_duration_since(now))
 }
 
-fn read_pads(frames: mpsc::Receiver<LauncherPadFrame>, tx: mpsc::Sender<PadEvent>, ctx: egui::Context) {
-    let send = |e: PadEvent| {
-        let ok = tx.send(e).is_ok();
-        if ok {
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        }
-        ok
-    };
+fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ctx: egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let route = ctx.data(|d| d.get_temp::<SharedRoute>(egui::Id::NULL));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let input = ctx.data(|d| d.get_temp::<Input>(egui::Id::NULL));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut stamp = InputStamp::default();
     let mut held = HashMap::<u32, HeldDirections>::new();
     let mut connected: Option<usize> = None;
     let mut last_touchpads = [client::TouchpadFinger::default(); 2];
     let mut last_confirm_down = false;
     let mut presses = Vec::new();
     loop {
-        let wait = next_poll_timeout(&held, Instant::now());
-        match frames.recv_timeout(wait) {
+        // Block until a sample arrives or an actual repeat is due.
+        let frame = match next_repeat(&held, Instant::now()) {
+            Some(wait) => frames.recv_timeout(wait),
+            None => frames.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let frame = if let Some(input) = &input {
+            let current = input.stamp();
+            if current != stamp {
+                stamp = current;
+                for pad in held.values_mut() {
+                    *pad = HeldDirections::baseline(pad.last_raw);
+                }
+                presses.clear();
+                connected = None;
+                last_touchpads = Default::default();
+                last_confirm_down = false;
+            }
+            // SDL sends changes only. Remember the last raw state even while
+            // paused, never assume the first frame after wake is a baseline.
+            if let Ok((published, raw)) = &frame
+                && (*published != stamp || !input.accepts(stamp))
+            {
+                held.clear();
+                held.extend(raw.pads.iter().map(|p| (p.id, HeldDirections::baseline(*p))));
+                continue;
+            }
+            frame.map(|(_, raw)| raw)
+        } else {
+            frame.map(|(_, raw)| raw)
+        };
+        let send = |e: PadEvent| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let ok = if let Some(input) = &input {
+                // Same lock order as invalidate_input: route, then watch.
+                let mut route = route.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
+                let Some(sent) = input.if_current(stamp, || {
+                    if let Some(route) = &mut route {
+                        route.rotate(stamp);
+                        route.tx.send(e).is_ok()
+                    } else {
+                        tx.send(e).is_ok()
+                    }
+                }) else { return true };
+                sent
+            } else {
+                tx.send(e).is_ok()
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let ok = tx.send(e).is_ok();
+            if ok {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            ok
+        };
+        match frame {
             Ok(mut frame) => {
                 // Drain to the latest frame, processing button edges in order.
                 loop {
@@ -359,8 +554,22 @@ fn read_pads(frames: mpsc::Receiver<LauncherPadFrame>, tx: mpsc::Sender<PadEvent
                     // Drop disconnected pads.
                     held.retain(|id, _| frame.pads.iter().any(|p| p.id == *id));
                     presses.clear();
-                    for sample in &frame.pads {
+                    for sample in &mut frame.pads {
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let state = held.entry(sample.id).or_default();
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        let state = held.entry(sample.id).or_insert_with(|| {
+                            // An empty inventory breaks continuity, including
+                            // when SDL reuses an id. Only a newly attached
+                            // pad needs to establish its first raw baseline.
+                            if stamp == InputStamp::default() {
+                                HeldDirections::default()
+                            } else {
+                                HeldDirections::baseline(*sample)
+                            }
+                        });
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        state.suppress_held(sample);
                         state.update_sample(sample, &mut presses);
                     }
                     for p in presses.drain(..) {
@@ -388,7 +597,15 @@ fn read_pads(frames: mpsc::Receiver<LauncherPadFrame>, tx: mpsc::Sender<PadEvent
                             return;
                         }
                     }
-                    match frames.try_recv() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if input.is_some() {
+                        // Check each published stamp before processing it.
+                        break;
+                    }
+                    let next = frames.try_recv();
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let next = next.map(|(_, raw)| raw);
+                    match next {
                         Ok(next) => frame = next,
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => return,
@@ -456,7 +673,15 @@ pub fn key_map(typing: bool) -> Vec<(Key, Press)> {
 pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
     let mut out = Vec::new();
     ctx.input_mut(|i| {
-        for (key, press) in key_map(typing) {
+        let map = key_map(typing);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        // The compositor can continue repeating a pre-sleep key. Preserve
+        // navigation and text repeats without replaying one-shot actions.
+        i.events.retain(|event| !matches!(event, egui::Event::Key {
+            key, pressed: true, repeat: true, modifiers, ..
+        } if modifiers.matches_logically(Modifiers::NONE)
+            && map.iter().any(|(k, p)| k == key && !matches!(p, Press::Move(_)))));
+        for (key, press) in map {
             if i.consume_key(Modifiers::NONE, key) {
                 out.push(press);
             }
@@ -598,10 +823,100 @@ mod tests {
     }
 
     #[test]
-    fn idle_poll_timeout_relaxes_when_nothing_held() {
-        let held = HashMap::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn resume_requires_release_per_control_without_blocking_back() {
+        let mut sample = client::LauncherPadSample {
+            buttons: BTN_GUIDE | BTN_A | BTN_DPAD_UP,
+            misc: true, lx: 0.9, ry: -0.7, lt: 0.6, rt: 0.8, ..Default::default()
+        };
+        sample.touchpads[0].down = true;
+        let mut pad = HeldDirections { blocked: sample, ..Default::default() };
+        let mut out = Vec::new();
+        let mut held = sample;
+        pad.suppress_held(&mut held);
+        pad.update_sample(&held, &mut out);
+        assert_eq!(held, client::LauncherPadSample::default());
+        assert!(out.is_empty());
+        assert!(!pad.guide_down);
+        assert_eq!(pad.next_deadline(), None);
+        let mut back = sample;
+        back.buttons |= BTN_B;
+        pad.suppress_held(&mut back);
+        pad.update_sample(&back, &mut out);
+        assert_eq!(out, [Press::B]);
+        out.clear();
+        let mut neutral = client::LauncherPadSample::default();
+        pad.suppress_held(&mut neutral);
+        pad.update_sample(&neutral, &mut out);
+        assert!(out.is_empty());
+        let mut fresh = sample;
+        pad.suppress_held(&mut fresh);
+        assert_eq!(fresh, sample);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn changes_only_preserve_first_tap_but_reconnected_pads_need_a_baseline() {
+        use crate::odin_resume::Action;
+        for reconnect in [None, Some(1), Some(2)] {
+            let ctx = egui::Context::default();
+            let (input, publish) = Input::test_pair();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+            let (send, frames) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let sample = |id, buttons| LauncherPadFrame {
+                connected: 1,
+                pads: vec![client::LauncherPadSample { id, buttons, ..Default::default() }],
+            };
+            let before = if reconnect.is_some() { BTN_A } else { 0 };
+            send.send((input.stamp(), sample(1, before))).unwrap();
+            publish(Action::PrepareForSleep);
+            if reconnect.is_some() {
+                send.send((input.stamp(), LauncherPadFrame::default())).unwrap();
+            }
+            publish(Action::Resume);
+            let id = reconnect.unwrap_or(1);
+            send.send((input.stamp(), sample(id, BTN_A))).unwrap();
+            send.send((input.stamp(), sample(id, 0))).unwrap();
+            if reconnect.is_some() {
+                send.send((input.stamp(), sample(id, BTN_A))).unwrap();
+            }
+            drop(send);
+            read_pads(frames, tx, ctx);
+            let presses: Vec<_> = rx.try_iter().filter_map(|e| match e {
+                PadEvent::Press(p) => Some(p),
+                _ => None,
+            }).collect();
+            assert_eq!(presses, [Press::A]);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn invalid_guide_cannot_become_a_bare_confirm_or_x() {
+        for chord in [BTN_A, BTN_X] {
+            for guide in [BTN_GUIDE, 0] {
+                let raw = |buttons| client::LauncherPadSample { buttons, ..Default::default() };
+                let mut pad = HeldDirections::baseline(raw(BTN_GUIDE));
+                for (buttons, expected) in [(guide | chord, 0), (chord, 0), (0, 0), (chord, chord)] {
+                    let mut sample = raw(buttons);
+                    pad.suppress_held(&mut sample);
+                    assert_eq!(sample.buttons, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_reader_waits_indefinitely_and_only_wakes_for_due_repeats() {
+        let mut held = HashMap::new();
         let now = Instant::now();
-        assert_eq!(next_poll_timeout(&held, now), Duration::from_millis(250));
+        assert_eq!(next_repeat(&held, now), None);
+        let mut pad = HeldDirections::default();
+        pad.next[0] = Some(now + Duration::from_millis(380));
+        held.insert(1, pad);
+        assert_eq!(next_repeat(&held, now), Some(Duration::from_millis(380)));
+        assert_eq!(next_repeat(&held, now + Duration::from_secs(2)), Some(Duration::ZERO));
     }
 }
 

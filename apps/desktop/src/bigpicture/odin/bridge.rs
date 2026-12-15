@@ -27,14 +27,47 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) enum Event {
-    Press(Press),
+enum Event {
+    Ready,
+    Invalidated,
+    Press(u8),
     Ended,
 }
 
 pub(super) struct Bridge {
-    pub events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<Event>,
     socket: UnixStream,
+    reset: Reset,
+}
+
+/// Never put a command ahead of the receipt handshake. At most one reset
+/// is in flight. Coalesce later transitions but require their own reply.
+#[derive(Default)]
+struct Reset {
+    ready: bool,
+    paused: bool,
+    pending: bool,
+    sent: bool,
+}
+
+impl Reset {
+    fn invalidate(&mut self, paused: bool) {
+        self.paused = paused;
+        self.pending = true;
+    }
+
+    fn command(&mut self) -> Option<u8> {
+        if !self.ready || self.sent || !self.pending {
+            return None;
+        }
+        self.pending = false;
+        self.sent = true;
+        Some(if self.paused { plumber::PAUSE } else { plumber::RESYNC })
+    }
+
+    fn accepts(&self) -> bool {
+        self.ready && !self.paused && !self.pending && !self.sent
+    }
 }
 
 pub(super) fn enabled() -> bool {
@@ -114,15 +147,24 @@ impl Bridge {
                         }
                     };
                     let mut buf = [0];
-                    let mut sending = true;
+                    let mut sending = receipt.is_some() && tx.try_send(Event::Ready).is_ok();
+                    if sending {
+                        wake.request();
+                    } else {
+                        let _ = receiver.shutdown(std::net::Shutdown::Write);
+                    }
                     while receiver.read_exact(&mut buf).is_ok() {
                         if receipt.as_mut().is_some_and(|r| r.update(buf[0])) || !sending {
                             continue;
                         }
-                        let Some(key) = decode(buf[0]) else {
+                        let event = if buf[0] == plumber::INVALIDATED {
+                            Event::Invalidated
+                        } else if decode(buf[0], false).is_some() {
+                            Event::Press(buf[0])
+                        } else {
                             continue;
                         };
-                        if tx.try_send(Event::Press(key)).is_err() {
+                        if tx.try_send(event).is_err() {
                             // Keep draining ownership notifications, even if
                             // the UI has gone away during an in-flight write.
                             sending = false;
@@ -145,11 +187,36 @@ impl Bridge {
                 wake.request();
             }
         })?;
-        Ok(Self { events, socket })
+        Ok(Self { events, socket, reset: Reset::default() })
+    }
+
+    pub(super) fn invalidate(&mut self, paused: bool) {
+        self.reset.invalidate(paused);
+        self.flush_reset();
+    }
+
+    fn flush_reset(&mut self) {
+        if let Some(command) = self.reset.command() {
+            self.notify(command);
+        }
+    }
+
+    pub(super) fn next_press(&mut self, swap: bool) -> std::result::Result<Option<Press>, ()> {
+        loop {
+            match self.events.try_recv() {
+                Ok(Event::Ready) if !self.reset.ready => self.reset.ready = true,
+                Ok(Event::Invalidated) if self.reset.sent => self.reset.sent = false,
+                Ok(Event::Press(code)) if self.reset.accepts() => return Ok(decode(code, swap)),
+                Ok(Event::Press(_)) => continue,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                _ => return Err(()),
+            }
+            self.flush_reset();
+        }
     }
 
     pub fn notify(&mut self, command: u8) {
-        debug_assert!(matches!(command, plumber::MAPPED | plumber::ACK | plumber::CLOSED));
+        debug_assert!(matches!(command, plumber::MAPPED | plumber::ACK | plumber::CLOSED | plumber::PAUSE | plumber::RESYNC | plumber::RETIRE));
         if self.socket.write_all(&[command]).is_err() {
             let _ = self.socket.shutdown(std::net::Shutdown::Write);
         }
@@ -162,12 +229,12 @@ impl Drop for Bridge {
     }
 }
 
-fn decode(code: u8) -> Option<Press> {
+fn decode(code: u8, swap: bool) -> Option<Press> {
     let button = match code {
         k if k == Key::Guide as u8 => Press::Guide,
         k if k == Key::Quick as u8 => Press::QuickAccess,
-        k if k == Key::South as u8 => Press::A,
-        k if k == Key::East as u8 => Press::B,
+        k if k == Key::South as u8 => if swap { Press::B } else { Press::A },
+        k if k == Key::East as u8 => if swap { Press::A } else { Press::B },
         k if k == Key::North as u8 => Press::Y,
         k if k == Key::West as u8 => Press::X,
         k if k == Key::Up as u8 => Press::Move(Dir::Up),
@@ -192,12 +259,66 @@ fn decode(code: u8) -> Option<Press> {
 mod tests {
     use super::*;
     #[test]
+    fn handshake_and_each_reset_barrier_precede_new_presses() {
+        let mut reset = Reset::default();
+        reset.invalidate(true);
+        assert_eq!(reset.command(), None);
+        reset.ready = true;
+        assert_eq!(reset.command(), Some(plumber::PAUSE));
+        reset.invalidate(false);
+        assert_eq!(reset.command(), None);
+        assert!(!reset.accepts());
+        reset.sent = false;
+        assert_eq!(reset.command(), Some(plumber::RESYNC));
+        assert!(!reset.accepts());
+        reset.sent = false;
+        assert!(reset.accepts());
+        reset.invalidate(true);
+        assert_eq!(reset.command(), Some(plumber::PAUSE));
+        reset.sent = false;
+        assert!(!reset.accepts());
+    }
+    #[test]
     fn channel_distinguishes_controls_from_input() {
-        assert_eq!(decode(Key::Guide as u8), Some(Press::Guide));
-        assert_eq!(decode(Key::Quick as u8), Some(Press::QuickAccess));
-        assert_eq!(decode(Key::R1 as u8), Some(Press::Rb));
-        assert_eq!(decode(Key::Keyboard as u8), Some(Press::ToggleOsk));
-        assert_eq!(decode(plumber::CLOSED), None);
-        assert_eq!(decode(u8::MAX), None);
+        for swap in [false, true] {
+            assert_eq!(decode(Key::Guide as u8, swap), Some(Press::Guide));
+            assert_eq!(decode(Key::Quick as u8, swap), Some(Press::QuickAccess));
+            assert_eq!(decode(Key::R1 as u8, swap), Some(Press::Rb));
+            assert_eq!(decode(Key::Keyboard as u8, swap), Some(Press::ToggleOsk));
+            assert_eq!(decode(Key::Select as u8, swap), Some(Press::B));
+            assert_eq!(decode(Key::South as u8, swap), Some(if swap { Press::B } else { Press::A }));
+            assert_eq!(decode(Key::East as u8, swap), Some(if swap { Press::A } else { Press::B }));
+            assert_eq!(decode(plumber::CLOSED, swap), None);
+            assert_eq!(decode(plumber::INVALIDATED, swap), None);
+            assert_eq!(decode(plumber::RETIRE, swap), None);
+            assert_eq!(decode(u8::MAX, swap), None);
+        }
+    }
+
+    #[test]
+    fn queued_keys_wait_for_the_last_reset_and_end_is_preserved() {
+        let (socket, mut guard) = UnixStream::pair().unwrap();
+        guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge { socket, events, reset: Reset::default() };
+        bridge.invalidate(true);
+        tx.send(Event::Ready).unwrap();
+        tx.send(Event::Press(Key::Guide as u8)).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        let mut command = [0];
+        guard.read_exact(&mut command).unwrap();
+        assert_eq!(command, [plumber::PAUSE]);
+        bridge.invalidate(false);
+        tx.send(Event::Invalidated).unwrap();
+        tx.send(Event::Press(Key::South as u8)).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        guard.read_exact(&mut command).unwrap();
+        assert_eq!(command, [plumber::RESYNC]);
+        tx.send(Event::Invalidated).unwrap();
+        tx.send(Event::Press(Key::Select as u8)).unwrap();
+        assert_eq!(bridge.next_press(true), Ok(Some(Press::B)));
+        bridge.invalidate(true);
+        tx.send(Event::Ended).unwrap();
+        assert_eq!(bridge.next_press(false), Err(()));
     }
 }
