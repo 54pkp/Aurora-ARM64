@@ -11,8 +11,46 @@ use std::time::{Duration, Instant};
 /// `(pipe path, token)` from the environment Aurora gave the game.
 pub fn target() -> Option<(String, String)> {
     let v = std::env::var(ENV_IPC).ok()?;
+    parse_target(&v)
+}
+
+fn parse_target(v: &str) -> Option<(String, String)> {
     let (pipe, token) = v.split_once('|')?;
+    #[cfg(feature = "odin-standalone")]
+    {
+        // This is the exact endpoint format emitted by the Linux host. Never
+        // try a named pipe, a remote host or a registry fallback on this build.
+        let port = |s: &str| {
+            !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+                && s.parse::<u16>().is_ok_and(|n| n != 0)
+        };
+        let ports = pipe.strip_prefix("tcp:127.0.0.1:")?;
+        let (main, overlay) = ports.split_once('/').map_or((ports, None), |(a, b)| (a, Some(b)));
+        if !port(main) || overlay.is_some_and(|s| !port(s))
+            || token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return None;
+        }
+    }
     (!pipe.is_empty() && !token.is_empty()).then(|| (pipe.to_string(), token.to_string()))
+}
+
+#[cfg(all(test, feature = "odin-standalone"))]
+#[test]
+fn odin_guest_accepts_only_the_host_loopback_format() {
+    let token = "ab".repeat(16);
+    for pipe in ["tcp:127.0.0.1:123", "tcp:127.0.0.1:123/456"] {
+        assert_eq!(parse_target(&format!("{pipe}|{token}")), Some((pipe.into(), token.clone())));
+    }
+    for pipe in ["", "name", "tcp:example.invalid:123", "tcp:127.0.0.1:0",
+                 "tcp:127.0.0.1:65536", "tcp:127.0.0.1:1/", "tcp:127.0.0.1:1/2/3",
+                 "tcp:127.0.0.1:1/0", "tcp:127.0.0.1:1/+42"] {
+        assert!(parse_target(&format!("{pipe}|{token}")).is_none());
+    }
+    for invalid in [String::new(), "x".repeat(32), "1".repeat(31), "1".repeat(33)] {
+        assert!(parse_target(&format!("tcp:127.0.0.1:1|{invalid}")).is_none());
+    }
+    assert!(parse_target("tcp:127.0.0.1:1").is_none());
 }
 
 fn request_name(request: &Request) -> &'static str {

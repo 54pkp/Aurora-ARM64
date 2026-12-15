@@ -11,10 +11,9 @@
 //! and token to reach the app. This DLL answers the game from what the app
 //! sends over that pipe.
 //!
-//! Loaded into any other process (no `STEAMINRUST_IPC`, e.g. a game the
-//! official Steam client started while the registry pointed here), it
-//! loads Valve's real steamclient from the Steam folder and forwards every
-//! export to it, so such games (and their anti-cheat) talk to real Steam.
+//! The Odin guest build requires Aurora's loopback endpoint. Without one the
+//! exports return failure and never look for a client in the Steam registry.
+//! The regular desktop build keeps upstream forwarding for other processes.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -82,7 +81,9 @@ macro_rules! log {
 enum Mode {
     /// A game Aurora started: we answer.
     Ours,
-    /// Anything else: Valve's steamclient (module handle, 0 if missing).
+    #[cfg(feature = "odin-standalone")]
+    Unavailable,
+    #[cfg(not(feature = "odin-standalone"))]
     Forward(usize),
 }
 
@@ -93,11 +94,15 @@ fn mode() -> &'static Mode {
             log!("steamclient: answering for Aurora (app {})", state::env_app_id());
             Mode::Ours
         } else {
+            #[cfg(feature = "odin-standalone")]
+            { Mode::Unavailable }
+            #[cfg(not(feature = "odin-standalone"))]
             Mode::Forward(win::load_real_steamclient())
         }
     })
 }
 
+#[cfg(not(feature = "odin-standalone"))]
 type Raw8 = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 
 /// Each export: forward to Valve's DLL in forward mode, else run ours.
@@ -108,6 +113,9 @@ macro_rules! exports {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize) -> usize {
             match mode() {
+                #[cfg(feature = "odin-standalone")]
+                Mode::Unavailable => 0,
+                #[cfg(not(feature = "odin-standalone"))]
                 Mode::Forward(module) => match win::proc_address(*module, stringify!($name)) {
                     0 => 0,
                     p => unsafe { std::mem::transmute::<usize, Raw8>(p)(a, b, c, d, e, f, g, h) },
@@ -129,8 +137,14 @@ macro_rules! exports {
 /// on 32-bit and would shift the generic six-argument form.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Steam_GetAPICallResult(pipe: i32, call: u64, buf: *mut u8, size: i32, expected: i32, failed: *mut bool) -> bool {
+    #[cfg(feature = "odin-standalone")]
+    let _ = pipe;
+    #[cfg(not(feature = "odin-standalone"))]
     type Real = unsafe extern "C" fn(i32, u64, *mut u8, i32, i32, *mut bool) -> bool;
     match mode() {
+        #[cfg(feature = "odin-standalone")]
+        Mode::Unavailable => false,
+        #[cfg(not(feature = "odin-standalone"))]
         Mode::Forward(module) => match win::proc_address(*module, "Steam_GetAPICallResult") {
             0 => false,
             p => unsafe { std::mem::transmute::<usize, Real>(p)(pipe, call, buf, size, expected, failed) },

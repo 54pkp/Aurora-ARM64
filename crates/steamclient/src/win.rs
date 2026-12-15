@@ -7,6 +7,7 @@ use std::ffi::c_void;
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    #[cfg(not(feature = "odin-standalone"))]
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
@@ -18,12 +19,15 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
+#[cfg(not(feature = "odin-standalone"))]
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
 }
 
+#[cfg(not(feature = "odin-standalone"))]
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+#[cfg(not(feature = "odin-standalone"))]
 const RRF_RT_REG_SZ: u32 = 0x2;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -31,6 +35,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// A string value under HKEY_CURRENT_USER.
+#[cfg(not(feature = "odin-standalone"))]
 #[cfg(windows)]
 pub fn reg_string(sub: &str, value: &str) -> Option<String> {
     let (sub, value) = (wide(sub), wide(value));
@@ -44,6 +49,7 @@ pub fn reg_string(sub: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
 }
 
+#[cfg(not(feature = "odin-standalone"))]
 #[cfg(not(windows))]
 pub fn reg_string(_sub: &str, _value: &str) -> Option<String> {
     None
@@ -51,6 +57,7 @@ pub fn reg_string(_sub: &str, _value: &str) -> Option<String> {
 
 /// Load Valve's own steamclient from the Steam folder (for processes we
 /// didn't start, e.g. games the official Steam client runs).
+#[cfg(not(feature = "odin-standalone"))]
 #[cfg(windows)]
 pub fn load_real_steamclient() -> usize {
     let Some(root) = reg_string("Software\\Valve\\Steam", "SteamPath") else { return 0 };
@@ -70,6 +77,7 @@ pub fn load_real_steamclient() -> usize {
     module as usize
 }
 
+#[cfg(not(feature = "odin-standalone"))]
 #[cfg(not(windows))]
 pub fn load_real_steamclient() -> usize {
     0
@@ -136,6 +144,7 @@ pub fn proc_address(module: usize, name: &str) -> usize {
     unsafe { GetProcAddress(module as *mut c_void, n.as_ptr()) as usize }
 }
 
+#[cfg(not(feature = "odin-standalone"))]
 #[cfg(not(windows))]
 pub fn proc_address(_module: usize, _name: &str) -> usize {
     0
