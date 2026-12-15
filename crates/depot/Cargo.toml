@@ -22,3 +22,6 @@ sha1 = "0.10"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "optimization"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 zip.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

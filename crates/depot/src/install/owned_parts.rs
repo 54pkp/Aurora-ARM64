@@ -58,6 +58,25 @@ fn same_dir(a: &File, b: &Path) -> Result<()> {
     }
 }
 
+// Syncing a pinned directory can still succeed after it was moved away
+// from the game's path. In that case the new files are not installed there.
+fn flush_parent((path, dir): (PathBuf, File)) -> Result<()> {
+    dir.sync_all()?;
+    same_dir(&dir, &path.join("."))
+}
+
+// A competing creator must win even in the gap after the last stat.
+// Never fall back to an overwriting rename if the filesystem lacks this flag.
+fn publish_part(part: &Path, target: &Path, previous: Option<Stamp>) -> Result<()> {
+    if previous.is_some() {
+        fs::rename(part, target)?;
+    } else {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, part, CWD, target, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
 struct Stage {
     game: File,
     private: File,
@@ -85,8 +104,7 @@ impl Read for Cancellable<'_> {
 // A same-length installed file may have changed since the old manifest.
 // Preserve cancellation and fail on I/O errors instead of treating them
 // as authorization to replace an unreadable destination.
-fn verified_existing(path: &Path, entry: &super::FileEntry, progress: &Progress) -> Result<Option<Stamp>> {
-    let expected = inspect(path)?.ok_or_else(changed)?;
+fn verified_existing(path: &Path, entry: &super::FileEntry, progress: &Progress, expected: Stamp) -> Result<Option<Stamp>> {
     let mut file = File::open(path)?;
     if stamp(file.metadata()?)? != expected { return Err(changed()); }
     let result = verify_contents(entry, Cancellable(&mut file, progress));
@@ -100,7 +118,7 @@ fn verified_existing(path: &Path, entry: &super::FileEntry, progress: &Progress)
 }
 
 struct Receipt {
-    entry: super::FileEntry,
+    entry: std::sync::Arc<super::FileEntry>,
     written: Vec<bool>,
     previous: Option<Stamp>,
     last: Stamp,
@@ -116,6 +134,7 @@ pub struct Parts {
     entries: Mutex<Vec<Receipt>>,
     // Unchanged files may be replaced while the other depots download.
     skipped: Mutex<Vec<(String, Stamp)>>,
+    planned_files: Mutex<std::collections::VecDeque<(String, Option<Stamp>)>>,
 }
 
 impl Parts {
@@ -127,21 +146,44 @@ impl Parts {
             stage: OnceLock::new(),
             entries: Mutex::new(Vec::new()),
             skipped: Mutex::new(Vec::new()),
+            planned_files: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
+    // A file may be created or edited while the rest of the depots are
+    // checked. Bind even a missing target before preflight or allocation.
     pub(super) fn intact(&self, path: &Path, entry: &super::FileEntry, progress: &Progress, previously_skipped: bool) -> Result<bool> {
-        let Some(verified) = verified_existing(path, entry, progress)? else {
+        if progress.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        let before = inspect(path)?;
+        if let Some(prior) = before.filter(|m| m.len == entry.size) {
+            if let Some(verified) = verified_existing(path, entry, progress, prior)? {
+                self.skipped.lock().map_err(|_| changed())?.push((entry.name.clone(), verified));
+                return Ok(true);
+            }
             // This is not a repair request. A different depot may have
             // owned this path, or the player may have edited it. Neither
             // the size nor an old cached digest can resolve that decision.
             if previously_skipped {
                 return Err(Error::Format("Local file differs from the unchanged manifest. Verify game files before retrying.".into()));
             }
-            return Ok(false);
-        };
-        self.skipped.lock().map_err(|_| changed())?.push((entry.name.clone(), verified));
-        Ok(true)
+        }
+        self.planned_files.lock().map_err(|_| changed())?.push_back((entry.name.clone(), before));
+        Ok(false)
+    }
+
+    // Run after resolving winning depots but before preflight can create
+    // a game folder. Zero writes is valid when all real files were verified.
+    pub(super) fn check_plan(&self, report: &super::Report, writes: usize) -> Result<()> {
+        if report.files == 0 {
+            return Err(Error::Format("No regular files in the selected download.".into()));
+        }
+        if report.skipped.checked_add(writes) != Some(report.files)
+            || report.skipped != self.skipped.lock().map_err(|_| changed())?.len()
+            || writes != self.planned_files.lock().map_err(|_| changed())?.len()
+        {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     pub(super) fn planned(&self, dir: &Path, index: usize) -> PathBuf {
@@ -169,8 +211,8 @@ impl Parts {
         Ok(stage)
     }
 
-    pub(super) fn allocate(&self, index: usize, rel: &str, entry: &super::FileEntry) -> Result<()> {
-        validate_layout(entry)?;
+    pub(super) fn allocate(&self, index: usize, rel: &str, entry: std::sync::Arc<super::FileEntry>) -> Result<()> {
+        validate_layout(&entry)?;
         if rel != entry.name { return Err(changed()); }
         let size = entry.size;
         let stage = self.stage.get().ok_or_else(changed)?;
@@ -179,7 +221,13 @@ impl Parts {
             return Err(changed());
         }
         let dst = resolve_inside(&fd(&stage.game), rel)?;
-        let previous = inspect(&dst)?;
+        let (name, previous) = {
+            let mut planned = self.planned_files.lock().map_err(|_| changed())?;
+            let item = planned.pop_front().ok_or_else(changed)?;
+            if planned.is_empty() { planned.shrink_to_fit(); }
+            item
+        };
+        if name != rel || inspect(&dst)? != previous { return Err(changed()); }
         let file = File::create_new(stage.part(index))?;
         file.set_len(size)?;
         let last = stamp(file.metadata()?)?;
@@ -187,8 +235,8 @@ impl Parts {
             return Err(changed());
         }
         entries.push(Receipt {
-            entry: entry.clone(),
             written: vec![false; entry.chunks.len()],
+            entry,
             previous,
             last,
             published: false,
@@ -244,15 +292,17 @@ impl Parts {
         cancelled()?;
         let stage = self.current()?;
         let mut entries = self.entries.lock().map_err(|_| changed())?;
-        if entries.len() != count {
+        if entries.len() != count || !self.planned_files.lock().map_err(|_| changed())?.is_empty() {
             return Err(changed());
         }
         // Verify every staged file before the first rename. Length alone
         // cannot distinguish unwritten sparse extents from real zero bytes.
         for (i, item) in entries.iter().enumerate() {
             cancelled()?;
-            let (part, _) = Self::validate(stage, i, item)?;
-            if item.written.contains(&false) { return Err(changed()); }
+            let part = stage.part(i);
+            if item.published || item.written.contains(&false) || inspect(&part)? != Some(item.last) {
+                return Err(changed());
+            }
             let mut file = File::open(&part)?;
             if stamp(file.metadata()?)? != item.last { return Err(changed()); }
             let verified = verify_contents(&item.entry, Cancellable(&mut file, progress));
@@ -270,6 +320,12 @@ impl Parts {
                 return Err(changed());
             }
         }
+        // Hashing a large batch can take minutes. Check all destinations
+        // after that work, not just as each file reaches its own rename.
+        for (i, item) in entries.iter().enumerate() {
+            cancelled()?;
+            Self::validate(stage, i, item)?;
+        }
         self.current()?;
         cancelled()?;
         // One commit boundary, one atomic replacement per file. Once begun,
@@ -281,8 +337,8 @@ impl Parts {
             let (part, dst) = Self::validate(stage, i, item)?;
             let dir = dst.parent().ok_or_else(changed)?;
             if parent.as_ref().is_none_or(|(path, _)| path != dir) {
-                if let Some((_, old)) = parent.take() {
-                    old.sync_all()?;
+                if let Some(old) = parent.take() {
+                    flush_parent(old)?;
                 }
                 parent = Some((dir.to_owned(), File::open(dir)?));
             }
@@ -290,12 +346,12 @@ impl Parts {
             same_dir(pin, &dir.join("."))?;
             let target = fd(pin).join(dst.file_name().ok_or_else(changed)?);
             if inspect(&target)? != item.previous { return Err(changed()); }
-            fs::rename(part, target)?;
+            publish_part(&part, &target, item.previous)?;
             item.published = true;
             Ok(())
         });
         // Flush earlier renames even when a later replacement failed.
-        let destination = parent.map(|(_, dir)| dir.sync_all()).transpose();
+        let destination = parent.map(flush_parent).transpose();
         let source = stage.private.sync_all();
         publication?;
         destination?;
@@ -366,8 +422,14 @@ mod tests {
         }
     }
 
+    fn allocate_test_part(p: &Parts, i: usize, file: &super::super::FileEntry) {
+        let root = fd(&p.stage.get().unwrap().game);
+        assert!(!p.intact(&root.join(&file.name), file, &Progress::default(), false).unwrap());
+        p.allocate(i, &file.name, Arc::new(file.clone())).unwrap();
+    }
+
     fn write_part(p: &Parts, i: usize, rel: &str) {
-        p.allocate(i, rel, &entry(rel, b"new")).unwrap();
+        allocate_test_part(p, i, &entry(rel, b"new"));
         let mut f = p.open(i).unwrap();
         p.check(i, &f, None).unwrap();
         f.write_all(b"new").unwrap();
@@ -420,6 +482,63 @@ mod tests {
     }
 
     #[test]
+    fn real_plan_distinguishes_no_files_from_no_new_writes() {
+        example("plan", |dir| {
+            let p = Parts::new(|| panic!("preflight must not open a game here"));
+            let mut report = super::super::Report::default();
+            assert!(p.check_plan(&report, 0).is_err());
+            let dst = dir.join("empty");
+            fs::write(&dst, b"").unwrap();
+            let progress = Progress::default();
+            assert!(p.intact(&dst, &entry("empty", b""), &progress, false).unwrap());
+            report.files = 1;
+            report.skipped = 1;
+            assert!(p.check_plan(&report, 0).is_ok());
+            let next = dir.join("next");
+            assert!(!p.intact(&next, &entry("next", b"new"), &progress, false).unwrap());
+            assert!(p.check_plan(&report, 0).is_err());
+            report.files = 2;
+            assert!(p.check_plan(&report, 1).is_ok());
+            fs::remove_file(dst).unwrap();
+        });
+    }
+
+    #[test]
+    fn fresh_publication_never_replaces_a_late_creator() {
+        example("late-create", |dir| {
+            let target = dir.join("target");
+            let part = dir.join("part");
+            fs::write(&part, b"new").unwrap();
+            let absent = inspect(&target).unwrap();
+            assert!(absent.is_none());
+            fs::write(&target, b"other").unwrap();
+            assert!(publish_part(&part, &target, absent).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"other");
+            assert_eq!(fs::read(&part).unwrap(), b"new");
+            fs::remove_file(&target).unwrap();
+            publish_part(&part, &target, absent).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            fs::remove_file(target).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_destination_created_after_planning_is_not_an_update_target() {
+        example("appeared", |dir| {
+            let p = fixture(dir, Arc::new(AtomicBool::new(true)));
+            let path = dir.join("first");
+            let plan = entry("first", b"new");
+            assert!(!p.intact(&path, &plan, &Progress::default(), false).unwrap());
+            let mut file = File::create_new(&path).unwrap();
+            file.write_all(b"usr").unwrap();
+            assert!(p.allocate(0, "first", Arc::new(plan)).is_err());
+            p.cleanup();
+            assert_eq!(fs::read(&path).unwrap(), b"usr");
+            fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[test]
     fn rejects_gaps_overlap_duplicate_offsets_and_invalid_digests() {
         let valid = entry("data", b"abcdef");
         assert!(validate_layout(&valid).is_ok());
@@ -455,7 +574,7 @@ mod tests {
                 write_part(&p, 0, "first");
                 // A preallocated zero tail even matches the expected digest.
                 // It must not count as a successful write.
-                p.allocate(1, "second", &entry("second", b"abc\0\0\0")).unwrap();
+                allocate_test_part(&p, 1, &entry("second", b"abc\0\0\0"));
                 let mut file = p.open(1).unwrap();
                 file.write_all(b"abc").unwrap();
                 p.check(1, &file, Some((0, 3))).unwrap();
@@ -489,7 +608,7 @@ mod tests {
             drop(first); // like loss of process-local receipts
             let next = fixture(dir, live.clone());
             write_part(&next, 0, "data");
-            next.allocate(1, "empty", &entry("empty", b"")).unwrap();
+            allocate_test_part(&next, 1, &entry("empty", b""));
             let progress = Progress::default();
             progress.cancel.store(true, Ordering::Release);
             assert!(matches!(next.commit(&progress, 2), Err(Error::Cancelled)));

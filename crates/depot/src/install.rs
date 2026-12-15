@@ -366,7 +366,13 @@ async fn install_inner(
         }
 
         // Plan: which files need work, and where each chunk comes from.
-        let mut files: Vec<(PathBuf, String, FileEntry)> = Vec::new();
+        // The ARM commit receipt shares the checked manifest rather than
+        // copying every chunk digest into another independent allocation.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        type Planned = Arc<FileEntry>;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        type Planned = FileEntry;
+        let mut files: Vec<(PathBuf, String, Planned)> = Vec::new();
         let mut work: Vec<Work> = Vec::new();
         // Reuse one 256 KiB buffer across all file checks instead of mmap/munmap per file.
         let mut hash_buf = vec![0u8; 256 * 1024];
@@ -418,18 +424,17 @@ async fn install_inner(
                 report.files += 1;
                 // Only the legacy installer may skip based on manifest and length alone.
                 let same_as_old = old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
-                let size_ok = fs::symlink_metadata(&path)
-                    .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
-                    .unwrap_or(false);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let checked = if let Some(stage) = stage.as_ref().filter(|_| size_ok) {
-                    Some(stage.intact(&path, f, &progress_plan, same_as_old)?)
-                } else { None };
+                let checked = stage.as_ref().map(|parts| parts.intact(&path, f, &progress_plan, same_as_old)).transpose()?;
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let checked: Option<bool> = None;
-                if size_ok && checked.unwrap_or_else(|| same_as_old || sha1_file_with_buf(&path, &mut hash_buf)
-                    .is_some_and(|h| f.sha.len() == 20 && h == f.sha))
-                {
+                if checked.unwrap_or_else(|| {
+                    let size_ok = fs::symlink_metadata(&path)
+                        .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
+                        .unwrap_or(false);
+                    size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf)
+                        .is_some_and(|h| f.sha.len() == 20 && h == f.sha))
+                }) {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
@@ -446,7 +451,10 @@ async fn install_inner(
                     }
                     work.push(Work { file: idx, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from });
                 }
-                files.push((path, f.name.clone(), f.clone()));
+                let planned = f.clone();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let planned = Arc::new(planned);
+                files.push((path, f.name.clone(), planned));
             }
         }
         progress_plan.files_total.store(files.len(), Ordering::Relaxed);
@@ -454,6 +462,10 @@ async fn install_inner(
         if let Some(check) = preflight {
             if progress_plan.cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(stage) = &stage {
+                stage.check_plan(&report, files.len())?;
             }
             let staged: Vec<_> = files.iter().enumerate().map(|(_idx, (path, _, f))| {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -489,7 +501,7 @@ async fn install_inner(
             let checked = resolve_inside(dir, rel)?;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some(stage) = &stage {
-                stage.allocate(_idx, rel, f)?;
+                stage.allocate(_idx, rel, Arc::clone(f))?;
                 continue;
             }
             let part = part_path(&checked);
