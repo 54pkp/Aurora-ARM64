@@ -253,6 +253,11 @@ impl OskState {
         self.touchpads = pads;
     }
 
+    pub(super) fn cancel_confirm(&mut self) {
+        self.confirm_hold = None;
+        self.confirm_down = false;
+    }
+
     pub fn set_confirm_down(&mut self, down: bool) {
         self.confirm_down = down;
     }
@@ -1909,6 +1914,19 @@ mod tests {
         state.pad_holds = [Some(hold); 2];
         state.pad_clicks.push((0, Default::default()));
         state.key_pop = Some((hold.id, 1.0));
+    }
+
+    #[test]
+    fn cancelling_one_source_does_not_commit_or_clear_other_holds() {
+        let mut state = OskState::default();
+        held_keys(&mut state);
+        state.set_confirm_down(true);
+        state.cancel_confirm();
+        assert!(!state.confirm_down && state.confirm_hold.is_none());
+        assert!(state.pointer_hold.is_some() && state.pad_holds[0].is_some());
+        state.update_touchpads(Default::default(), false);
+        assert!(state.pad_clicks.is_empty() && state.pad_holds.iter().all(Option::is_none));
+        assert!(state.pointer_hold.is_some());
     }
 
     fn assert_no_pending_input(state: &OskState) {

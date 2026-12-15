@@ -27,6 +27,33 @@ type SampleFrame = LauncherPadFrame;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 type SharedRoute = std::sync::Arc<std::sync::Mutex<PadRoute>>;
 
+// One writer (launcher poll), one reader. A blur and refocus can both
+// occur between physical samples. A plain focused flag would miss them.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Default)]
+struct PadFocus(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PadFocus {
+    fn stamp(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set(&self, focused: bool) -> bool {
+        let previous = self.stamp();
+        if (previous & 1 == 0) == focused {
+            return false;
+        }
+        self.0.store(previous.wrapping_add(1), Ordering::Release);
+        true
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn pad_focus_changed(ctx: &egui::Context, focused: bool) -> bool {
+    ctx.data(|d| d.get_temp::<PadFocus>(egui::Id::NULL)).is_some_and(|focus| focus.set(focused))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 struct PadRoute {
     input: Input,
@@ -184,6 +211,8 @@ pub enum PadEvent {
     Press(Press),
     /// Live touchpad contacts (`[left, right]` on dual-pad devices such as Steam Deck).
     Touchpads([client::TouchpadFinger; 2]),
+    /// Source vanished or two controllers competed for the same contacts.
+    CancelTouchpads,
     /// Whether the confirm button (A, or B when swapped) is currently held down.
     /// A genuine release carries its physical press time, never a Guide chord or unplug.
     ConfirmDown(bool, Option<Instant>),
@@ -213,6 +242,7 @@ pub fn spawn(ctx: egui::Context) -> mpsc::Receiver<PadEvent> {
     let (tx, rx) = mpsc::channel();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let frames = {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, PadFocus::default()));
         let input = ctx.data(|d| d.get_temp::<Input>(egui::Id::NULL));
         if let Some(input) = &input {
             let route = SharedRoute::new(std::sync::Mutex::new(PadRoute {
@@ -372,6 +402,7 @@ impl HeldDirections {
     }
 
     fn update_sample(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
+        let start = out.len();
         // Button edges (Guide processed first so Guide+A / Guide+X chording works in one frame).
         let changed = self.prev_buttons ^ sample.buttons;
         if changed != 0 {
@@ -385,7 +416,13 @@ impl HeldDirections {
             }
             self.prev_buttons = sample.buttons;
         }
-        if sample.misc && !self.prev_misc {
+        // A single controller can report the same shortcut both ways.
+        // Only coalesce this device's overlapping signals, never another pad.
+        if let Some(at) = out[start..].iter().position(|p| *p == Press::QuickAccess) {
+            if self.prev_misc && sample.misc {
+                out.remove(start + at);
+            }
+        } else if sample.misc && !self.prev_misc && !(self.guide_chorded && sample.buttons & (BTN_A | BTN_B) != 0) {
             out.push(Press::QuickAccess);
         }
         self.prev_misc = sample.misc;
@@ -501,6 +538,76 @@ impl HeldDirections {
     }
 }
 
+#[derive(Default)]
+struct PadTouches {
+    owner: Option<u32>,
+    last: [client::TouchpadFinger; 2],
+    blocked: bool,
+}
+
+impl PadTouches {
+    fn update(&mut self, pads: &[client::LauncherPadSample]) -> Option<PadEvent> {
+        let mut active = pads.iter().filter(|p| p.touchpads.iter().any(|t| t.down || t.click));
+        let first = active.next();
+        let lost = self.owner.is_some_and(|id| !pads.iter().any(|p| p.id == id));
+        let changed = self.owner.zip(first).is_some_and(|(id, p)| id != p.id);
+        self.blocked = first.is_some() && (self.blocked || lost || changed || active.next().is_some());
+        if self.blocked || lost {
+            self.last = Default::default();
+            return self.owner.take().map(|_| PadEvent::CancelTouchpads);
+        }
+        self.owner = first.map(|p| p.id);
+        let current = first.map(|p| p.touchpads).unwrap_or_default();
+        if self.last == current {
+            return None;
+        }
+        self.last = current;
+        Some(PadEvent::Touchpads(current))
+    }
+}
+
+// A tap must start and end on one physical button. Never transfer a
+// pending confirmation to another pad, even when the count is unchanged.
+#[derive(Default)]
+struct ConfirmHold {
+    owner: Option<(u32, u16, Instant)>,
+    wait_neutral: bool,
+}
+
+impl ConfirmHold {
+    fn update(
+        &mut self,
+        pads: &[client::LauncherPadSample],
+        bit: u16,
+        presses: &mut Vec<Press>,
+        now: Instant,
+    ) -> Option<PadEvent> {
+        let mut down = pads.iter().filter(|p| p.buttons & bit != 0);
+        let first = down.next();
+        let single = first.filter(|p| p.buttons & BTN_GUIDE == 0 && down.next().is_none());
+        if let Some((id, original, start)) = self.owner {
+            presses.retain(|p| *p != Press::A);
+            if bit == original && single.is_some_and(|p| p.id == id) {
+                return None;
+            }
+            self.owner = None;
+            self.wait_neutral = first.is_some();
+            let released = original == bit && first.is_none()
+                && pads.iter().any(|p| p.id == id && p.buttons & BTN_GUIDE == 0);
+            return Some(PadEvent::ConfirmDown(false, released.then_some(start)));
+        }
+        // Require a fresh, non-chorded edge. Releasing Guide first or
+        // leaving the second pad held after a collision is not a new A.
+        if !self.wait_neutral && let Some(pad) = single && presses.contains(&Press::A) {
+            self.owner = Some((pad.id, bit, now));
+            return Some(PadEvent::ConfirmDown(true, None));
+        }
+        self.wait_neutral = first.is_some();
+        presses.retain(|p| *p != Press::A);
+        None
+    }
+}
+
 fn next_repeat(held: &HashMap<u32, HeldDirections>, now: Instant) -> Option<Duration> {
     held.values().filter_map(HeldDirections::next_deadline).min().map(|at| at.saturating_duration_since(now))
 }
@@ -512,13 +619,16 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let input = ctx.data(|d| d.get_temp::<Input>(egui::Id::NULL));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut stamp = InputStamp::default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let focus = ctx.data(|d| d.get_temp::<PadFocus>(egui::Id::NULL)).unwrap_or_default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut seen_focus = 0;
     let mut held = HashMap::<u32, HeldDirections>::new();
     let mut connected: Option<usize> = None;
-    let mut last_touchpads = [client::TouchpadFinger::default(); 2];
-    let mut last_confirm_down = false;
-    let mut confirm_start = None;
+    let mut touches = PadTouches::default();
+    let mut confirm = ConfirmHold::default();
     let mut presses = Vec::new();
-    loop {
+    'reader: loop {
         // Block until a sample arrives or an actual repeat is due.
         let frame = match next_repeat(&held, Instant::now()) {
             Some(wait) => frames.recv_timeout(wait),
@@ -534,9 +644,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 }
                 presses.clear();
                 connected = None;
-                last_touchpads = Default::default();
-                last_confirm_down = false;
-                confirm_start = None;
+                touches = PadTouches::default();
+                confirm = ConfirmHold::default();
             }
             // SDL sends changes only. Remember the last raw state even while
             // paused, never assume the first frame after wake is a baseline.
@@ -551,7 +660,26 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         } else {
             frame.map(|(_, raw)| raw)
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let active = {
+            let current = focus.stamp();
+            if current != seen_focus {
+                seen_focus = current;
+                for state in held.values_mut() {
+                    *state = HeldDirections::baseline(state.last_raw);
+                }
+                confirm = ConfirmHold::default();
+                touches = PadTouches::default();
+            }
+            current & 1 == 0
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let active = true;
         let send = |e: PadEvent| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !matches!(e, PadEvent::Connected(_)) && focus.stamp() != seen_focus {
+                return true;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let ok = if let Some(input) = &input {
                 // Same lock order as invalidate_input: route, then watch.
@@ -579,9 +707,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             Ok(mut frame) => {
                 // Drain to the latest frame, processing button edges in order.
                 loop {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let initial = connected.is_none() && stamp == InputStamp::default();
                     if connected != Some(frame.connected) {
                         connected = Some(frame.connected);
-                        confirm_start = None;
                         if !send(PadEvent::Connected(frame.connected)) {
                             return;
                         }
@@ -597,7 +726,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             // An empty inventory breaks continuity, including
                             // when SDL reuses an id. Only a newly attached
                             // pad needs to establish its first raw baseline.
-                            if stamp == InputStamp::default() {
+                            if initial {
                                 HeldDirections::default()
                             } else {
                                 HeldDirections::baseline(*sample)
@@ -606,41 +735,34 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         state.suppress_held(sample);
                         state.update_sample(sample, &mut presses);
+                        if !active {
+                            // Keep Guide edges/chords for background wake, but
+                            // never arm a direction timer in a hidden window.
+                            state.dpad = [false; 4];
+                            state.stick = [false; 4];
+                            state.scroll_dir = 0;
+                        }
                     }
+                    if !active {
+                        for p in presses.drain(..).filter(|p| *p == Press::Guide) {
+                            if !send(PadEvent::Press(p)) {
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                    let bit = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
+                    let transition = confirm.update(&frame.pads, bit, &mut presses, Instant::now());
                     for p in presses.drain(..) {
                         if !send(PadEvent::Press(p)) {
                             return;
                         }
                     }
-                    let touchpads = frame
-                        .pads
-                        .iter()
-                        .find(|p| p.touchpads.iter().any(|t| t.down || t.click))
-                        .map(|p| p.touchpads)
-                        .unwrap_or_default();
-                    if touchpads != last_touchpads {
-                        last_touchpads = touchpads;
-                        if !send(PadEvent::Touchpads(touchpads)) {
-                            return;
-                        }
+                    if let Some(event) = touches.update(&frame.pads) && !send(event) {
+                        return;
                     }
-                    let confirm_bit = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
-                    let confirm_down = frame.pads.iter().any(|p| p.buttons & confirm_bit != 0 && p.buttons & BTN_GUIDE == 0);
-                    if confirm_down != last_confirm_down {
-                        last_confirm_down = confirm_down;
-                        // A lost device or a Guide chord is not a release.
-                        let tap = if confirm_down {
-                            confirm_start = frame.pads.iter().find(|p| p.buttons & confirm_bit != 0 && p.buttons & BTN_GUIDE == 0)
-                                .map(|p| (p.id, Instant::now()));
-                            None
-                        } else {
-                            confirm_start.take().and_then(|(id, at)| {
-                                frame.pads.iter().any(|p| p.id == id && p.buttons & (confirm_bit | BTN_GUIDE) == 0).then_some(at)
-                            })
-                        };
-                        if !send(PadEvent::ConfirmDown(confirm_down, tap)) {
-                            return;
-                        }
+                    if let Some(event) = transition && !send(event) {
+                        return;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if input.is_some() {
@@ -653,12 +775,24 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     match next {
                         Ok(next) => frame = next,
                         Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Disconnected) => continue 'reader,
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // End of the producer is a cancellation, never a release.
+                if confirm.owner.is_some() {
+                    send(PadEvent::ConfirmDown(false, None));
+                }
+                if touches.owner.is_some() {
+                    send(PadEvent::CancelTouchpads);
+                }
+                if connected.is_some_and(|n| n > 0) {
+                    send(PadEvent::Connected(0));
+                }
+                return;
+            }
         }
         let (first, repeat) = repeat_times(REPEAT_LEVEL.load(Ordering::Relaxed));
         let now = Instant::now();
@@ -744,6 +878,114 @@ pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_requires_a_single_continuous_owner_and_an_actual_edge() {
+        let now = Instant::now();
+        let sample = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+        let mut hold = ConfirmHold::default();
+        for end in [
+            vec![sample(1, BTN_A), sample(2, BTN_A)],
+            vec![sample(2, BTN_A)],
+            vec![sample(1, BTN_GUIDE | BTN_A)],
+            vec![],
+        ] {
+            let mut presses = vec![Press::A];
+            assert!(matches!(hold.update(&[sample(1, BTN_A)], BTN_A, &mut presses, now),
+                Some(PadEvent::ConfirmDown(true, None))));
+            assert_eq!(presses, [Press::A]);
+            let mut overlap = vec![Press::A, Press::B];
+            assert!(matches!(hold.update(&end, BTN_A, &mut overlap, now), Some(PadEvent::ConfirmDown(false, None))));
+            assert_eq!(overlap, [Press::B]);
+            assert!(hold.update(&[sample(2, BTN_A)], BTN_A, &mut vec![], now).is_none());
+            assert!(hold.update(&[sample(1, 0), sample(2, 0)], BTN_A, &mut vec![], now).is_none());
+        }
+    }
+
+    #[test]
+    fn overlapping_confirm_sources_need_a_neutral_frame_before_another_owner() {
+        let mut hold = ConfirmHold::default();
+        let now = Instant::now();
+        let a = client::LauncherPadSample { id: 1, buttons: BTN_A, ..Default::default() };
+        let b = client::LauncherPadSample { id: 2, ..a };
+        for frame in [vec![a, b], vec![a], vec![b]] {
+            let mut presses = vec![Press::A];
+            assert!(hold.update(&frame, BTN_A, &mut presses, now).is_none());
+            assert!(presses.is_empty());
+        }
+        assert!(hold.update(&[], BTN_A, &mut vec![], now).is_none());
+        assert!(matches!(hold.update(&[a], BTN_A, &mut vec![Press::A], now), Some(PadEvent::ConfirmDown(true, None))));
+    }
+
+    #[test]
+    fn unrelated_hotplug_preserves_a_real_tap_but_remapping_cancels_it() {
+        let mut hold = ConfirmHold::default();
+        let now = Instant::now();
+        let a = client::LauncherPadSample { id: 7, buttons: BTN_B, ..Default::default() };
+        let b = client::LauncherPadSample { id: 9, ..Default::default() };
+        for bit in [BTN_B, BTN_A] {
+            assert!(hold.update(&[a], BTN_B, &mut vec![Press::A], now).is_some());
+            assert!(hold.update(&[b, a], BTN_B, &mut vec![], now).is_none());
+            let up = client::LauncherPadSample { buttons: 0, ..a };
+            let Some(PadEvent::ConfirmDown(false, tap)) = hold.update(&[up], bit, &mut vec![], now) else { panic!() };
+            assert_eq!(tap, (bit == BTN_B).then_some(now));
+        }
+    }
+
+    #[test]
+    fn duplicate_shortcut_reports_are_local_to_one_pad() {
+        let both = client::LauncherPadSample { misc: true, buttons: BTN_GUIDE | BTN_A, ..Default::default() };
+        let mut pad = HeldDirections::default();
+        let mut out = vec![Press::QuickAccess];
+        pad.update_sample(&both, &mut out);
+        pad.update_sample(&both, &mut out);
+        assert_eq!(out, [Press::QuickAccess, Press::QuickAccess]);
+        pad.update_sample(&Default::default(), &mut out);
+        pad.update_sample(&client::LauncherPadSample { buttons: 0, ..both }, &mut out);
+        pad.update_sample(&both, &mut out);
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn touch_disconnect_and_source_changes_are_not_releases_or_fresh_clicks() {
+        let mut first = client::LauncherPadSample { id: 1, ..Default::default() };
+        first.touchpads[0].click = true;
+        let second = client::LauncherPadSample { id: 2, ..first };
+        let mut source = PadTouches::default();
+        for other in [vec![], vec![second], vec![second, first]] {
+            assert!(matches!(source.update(&[first]), Some(PadEvent::Touchpads(_))));
+            assert!(source.update(&[first]).is_none());
+            assert!(matches!(source.update(&other), Some(PadEvent::CancelTouchpads)));
+            if !other.is_empty() {
+                assert!(source.update(&[second]).is_none());
+            }
+            assert!(source.update(&[]).is_none());
+        }
+        assert!(source.update(&[first]).is_some());
+        first.touchpads = Default::default();
+        assert!(matches!(source.update(&[first]), Some(PadEvent::Touchpads(_))));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn refocus_without_a_sample_is_a_new_boundary() {
+        let focus = PadFocus::default();
+        let original = focus.stamp();
+        assert!(!focus.set(true));
+        assert!(focus.set(false));
+        assert!(!focus.set(false));
+        assert!(focus.set(true));
+        assert_ne!(original, focus.stamp());
+        let raw = client::LauncherPadSample { buttons: BTN_DPAD_UP | BTN_A, ry: 0.8, ..Default::default() };
+        let mut state = HeldDirections::baseline(raw);
+        let mut out = Vec::new();
+        let mut sample = raw;
+        sample.buttons |= BTN_B;
+        state.suppress_held(&mut sample);
+        state.update_sample(&sample, &mut out);
+        assert_eq!(out, [Press::B]);
+        assert_eq!(state.next_deadline(), None);
+    }
 
     #[test]
     fn swapping_a_and_b() {

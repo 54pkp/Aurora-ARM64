@@ -882,6 +882,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let focused = visible && ctx.input(|i| {
         let viewport = i.viewport();
         viewport.focused.unwrap_or(i.raw.focused) && viewport.minimized != Some(true)
+            && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
     });
     // A game launched by Aurora owns Guide while the client is in the background.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -893,6 +894,16 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if input::pad_focus_changed(ctx, focused) && !focused {
+        bp.queued.clear();
+        bp.handoff_tap = None;
+        bp.osk.cancel_confirm();
+        bp.osk.update_touchpads(Default::default(), false);
+        // A blur and regain may share one frame. Re-evaluate final focus
+        // once even when the now-hidden reader has no fresh press to send.
+        ctx.request_repaint();
+    }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -913,9 +924,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 let open = if signed_in { bp.osk_open() } else { app.login.bp_osk_open };
                 bp.osk.update_touchpads(pads, focused && bp.active && open);
             }
+            PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::ConfirmDown(down, tap) => {
-                bp.handoff_tap = tap;
-                bp.osk.set_confirm_down(down);
+                if !focused || (!down && tap.is_none()) {
+                    // A producer cancellation is not a short tap on the OSK.
+                    bp.queued.retain(|p| *p != Press::A);
+                    bp.handoff_tap = None;
+                    bp.osk.cancel_confirm();
+                } else {
+                    bp.handoff_tap = tap;
+                    bp.osk.set_confirm_down(down);
+                }
             }
             PadEvent::Press(press) if signed_in || bp.active => {
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);

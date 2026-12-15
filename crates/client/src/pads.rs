@@ -1789,6 +1789,8 @@ mod platform {
 
     struct SdlPad {
         id: u32,
+        // SDL may recycle its ID after the subsystem is reinitialized.
+        launcher_id: u32,
         gp: Gp,
         name: String,
         family: ControllerFamily,
@@ -1906,6 +1908,7 @@ mod platform {
         sdl_dyn::load_user_mappings(sdl);
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
         let mut pads: Vec<SdlPad> = Vec::new();
+        let mut launcher_serial = 0_u32;
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut scanned: Option<Instant> = None;
@@ -1993,7 +1996,8 @@ mod platform {
                         vendor,
                         product
                     );
-                    pads.push(SdlPad { id, gp, name, family, vendor, product, mapping, has_gyro, vpad: None });
+                    launcher_serial = launcher_serial.wrapping_add(1).max(1);
+                    pads.push(SdlPad { id, launcher_id: launcher_serial, gp, name, family, vendor, product, mapping, has_gyro, vpad: None });
                 }
             }
             let cfg = settings();
@@ -2029,7 +2033,7 @@ mod platform {
                 let rt_f = (triggers[1].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
                 launcher_pads.push(LauncherPadSample {
-                    id: o.id,
+                    id: o.launcher_id,
                     buttons,
                     misc,
                     lx: lx_f,
@@ -2450,26 +2454,63 @@ mod platform {
         }
     }
 
-    fn poll_open_node(node: &mut OpenNode) {
+    // A drained nonblocking queue is still connected. EOF, an incomplete
+    // record or a lost device must retire the old state before publishing.
+    fn input_batch(reader: &mut impl Read, buf: &mut [u8], size: usize) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        match reader.read(buf) {
+            Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) if n % size != 0 => Err(ErrorKind::InvalidData.into()),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            result => result,
+        }
+    }
+
+    #[test]
+    fn fallback_read_distinguishes_idle_from_lost_input() {
+        use std::io::{Error, ErrorKind, Result};
+        struct Failed(ErrorKind);
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> Result<usize> {
+                Err(Error::from(self.0))
+            }
+        }
+        let mut buf = [0_u8; 16];
+        for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+            assert_eq!(input_batch(&mut Failed(kind), &mut buf, 8).unwrap(), 0);
+        }
+        assert!(input_batch(&mut Failed(ErrorKind::BrokenPipe), &mut buf, 8).is_err());
+        assert!(input_batch(&mut &[][..], &mut buf, 8).is_err());
+        assert!(input_batch(&mut &[1_u8; 9][..], &mut buf, 8).is_err());
+        assert_eq!(input_batch(&mut &[1_u8; 16][..], &mut buf, 8).unwrap(), 16);
+    }
+
+    fn poll_open_node(node: &mut OpenNode) -> std::io::Result<()> {
         match node {
             OpenNode::Evdev { file, bounds, raw, is_deck } => {
                 let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 16];
-                while let Ok(n) = file.read(&mut buf) {
-                    let sz = std::mem::size_of::<InputEvent>();
-                    if n < sz {
+                let sz = std::mem::size_of::<InputEvent>();
+                loop {
+                    let n = input_batch(file, &mut buf, sz)?;
+                    if n == 0 {
                         break;
                     }
                     for chunk in buf[..n].chunks_exact(sz) {
                         let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<InputEvent>()) };
+                        // SYN_DROPPED means a release may have been lost.
+                        if ev.kind == 0 && ev.code == 3 {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
                         apply_evdev_event(bounds, raw, *is_deck, ev.kind, ev.code, ev.value);
                     }
                 }
             }
             OpenNode::Js { file, raw } => {
                 let mut buf = [0u8; std::mem::size_of::<JsEvent>() * 16];
-                while let Ok(n) = file.read(&mut buf) {
-                    let sz = std::mem::size_of::<JsEvent>();
-                    if n < sz {
+                let sz = std::mem::size_of::<JsEvent>();
+                loop {
+                    let n = input_batch(file, &mut buf, sz)?;
+                    if n == 0 {
                         break;
                     }
                     for chunk in buf[..n].chunks_exact(sz) {
@@ -2519,6 +2560,7 @@ mod platform {
             }
             OpenNode::MetadataOnly => {}
         }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -2662,8 +2704,10 @@ mod platform {
             let mut launcher_pads = Vec::with_capacity(nodes.len());
             let mut summary = ConnectedPadSummary { sdl_active: false, ..Default::default() };
             let mut any_readonly = false;
+            // Existing periodic discovery will assign a fresh launcher ID
+            // on reopen. Never busy-loop on a permanently failed node.
+            nodes.retain_mut(|(_, node)| poll_open_node(node).is_ok());
             for (idx, (pad, node)) in nodes.iter_mut().enumerate() {
-                poll_open_node(node);
                 let backend = match node {
                     OpenNode::Evdev { .. } => "evdev",
                     OpenNode::Js { .. } => "js",
