@@ -3005,3 +3005,8 @@
 "This plugin needs a separate connection. Its backend is unavailable." = "此插件需要单独连接，暂时无法使用它的后端服务。"
 "Some plugin features are unavailable." = "部分插件功能暂时不可用。"
 "Opening plugin…" = "正在打开插件…"
+"Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept." = "不能通过启动选项自动打开 Steam。请检查启动选项，原设置已保留。"
+"Aurora cannot verify this launch wrapper. Check Launch Options for commands before %command%. Your settings were kept." = "Aurora 无法确认启动程序。请检查启动选项中 %command% 前的命令，原设置已保留。"
+"A launch variable could redirect the game. Check Launch Options and the session environment. Your settings were kept." = "启动变量可能会改用其他程序。请检查启动选项和会话环境，原设置已保留。"
+"A system launch wrapper is missing or untrusted. Check Launch Options. Your settings were kept." = "指定的系统启动工具缺失或来源不可信。请检查启动选项，原设置已保留。"
+"The env wrapper cannot safely pass this executable path. Check Launch Options. Your settings were kept." = "env 无法安全传递这个程序路径。请检查启动选项，原设置已保留。"

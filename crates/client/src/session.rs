@@ -809,7 +809,7 @@ async fn online(
                 continue;
             }
             let app = st.apps.get(&app_id);
-            let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, args.controller)).transpose() {
+            let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
                 Ok(mode) => mode,
                 Err(e) => {
                     sink(Event::Error(e));
@@ -931,7 +931,7 @@ async fn online(
                 sink(Event::Error(e));
             } else {
                 // Like Steam: bring down newer cloud saves first.
-                let sync = match st.apps.get(&app_id).map(|app| st.game_launch_mode(app, &install_dir, args.controller)).transpose() {
+                let sync = match st.apps.get(&app_id).map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
                     Ok(mode) => mode.is_some_and(|m| m.uses_aurora_sync()),
                     Err(e) => {
                         sink(Event::Error(e));
@@ -1088,7 +1088,7 @@ async fn online(
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
                         let sync = if let Some(app) = st.apps.get(&app_id) {
-                            let mode = match st.game_launch_mode(app, &install_dir, args.controller) {
+                            let mode = match st.game_launch_mode(app, &install_dir, &args) {
                                 Ok(mode) => mode,
                                 Err(e) => {
                                     sink(Event::Error(e));
@@ -3335,10 +3335,12 @@ impl Online {
         Some(crate::cloud::Target { app_id, steam_id: self.me, install_dir: install_dir.to_path_buf(), steam_root: self.steam_root.clone(), config: Some(config), cell_id: self.cell_id, prefix_user })
     }
 
-    fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, controller: u8) -> Result<crate::LaunchMode, String> {
+    fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, args: &crate::LaunchArgs) -> Result<crate::LaunchMode, String> {
         // Re-check at every boundary. A removable library or selected
         // compatibility tool can disappear while another async job runs.
-        launch::checked_mode_for_launch(app, dir, controller, self.link == Link::Online)
+        let mode = launch::checked_mode_for_launch(app, dir, args.controller, self.link == Link::Online)?;
+        mode.validate_saved_options(args)?;
+        Ok(mode)
     }
 
     fn launch(
@@ -3365,7 +3367,7 @@ impl Online {
             sink(Event::Error(format!("{} is already running", app.name)));
             return Ok(());
         }
-        let mode = match self.game_launch_mode(app, dir, args.controller) {
+        let mode = match self.game_launch_mode(app, dir, args) {
             Ok(mode) => mode,
             Err(e) => {
                 sink(Event::Error(e));

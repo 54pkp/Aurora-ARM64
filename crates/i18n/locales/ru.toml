@@ -3144,3 +3144,8 @@
 "This plugin needs a separate connection. Its backend is unavailable." = "Плагину нужно отдельное подключение. Его служба недоступна."
 "Some plugin features are unavailable." = "Часть функций плагина недоступна."
 "Opening plugin…" = "Открытие плагина…"
+"Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept." = "Нельзя запускать Steam как промежуточную программу. Проверьте параметры запуска. Настройки сохранены."
+"Aurora cannot verify this launch wrapper. Check Launch Options for commands before %command%. Your settings were kept." = "Aurora не удалось проверить программу запуска. Проверьте команды перед %command% в параметрах запуска. Настройки сохранены."
+"A launch variable could redirect the game. Check Launch Options and the session environment. Your settings were kept." = "Из-за переменной запуска может открыться другая программа. Проверьте параметры запуска и окружение сеанса. Настройки сохранены."
+"A system launch wrapper is missing or untrusted. Check Launch Options. Your settings were kept." = "Системная программа запуска отсутствует или ненадёжна. Проверьте параметры запуска. Настройки сохранены."
+"The env wrapper cannot safely pass this executable path. Check Launch Options. Your settings were kept." = "env не может безопасно передать этот путь к программе. Проверьте параметры запуска. Настройки сохранены."

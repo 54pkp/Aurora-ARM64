@@ -26,6 +26,15 @@ impl LaunchMode {
     pub(crate) fn uses_aurora_sync(&self) -> bool {
         !matches!(self, Self::OfficialSteam { .. } | Self::HeadlessHost { steam_drm: true })
     }
+
+    /// Check before preparing a game. The spawn paths repeat this check on
+    /// the very options they use, even if a caller bypasses the session.
+    pub(crate) fn validate_saved_options(&self, args: &LaunchArgs) -> Result<(), String> {
+        if STANDALONE_ARM && matches!(self, Self::NoSteam { .. } | Self::Aurora) {
+            UserOptions::for_game(&args.user)?;
+        }
+        Ok(())
+    }
 }
 
 /// How Play will start this game. Reads the install folder (anti-cheat
@@ -521,7 +530,7 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
 
 pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
-    let opts = UserOptions::parse(&args.user);
+    let opts = UserOptions::for_game(&args.user)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
     if STANDALONE_ARM {
         apply_sdl_controller_env(&mut cmd, false);
@@ -597,7 +606,7 @@ fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool)
 /// `pads` names the shared memory with the controllers XInput can't see.
 pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str, pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
-    let opts = UserOptions::parse(&args.user);
+    let opts = UserOptions::for_game(&args.user)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
     let id = app.app_id.to_string();
     let overlay_on = app_overlay_enabled(app.app_id);
@@ -810,7 +819,10 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
         let plan = linux::plan(app, install_dir)?;
         let mut cmd = plan.command(app, install_dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        odin_display::apply(&mut cmd, app, install_dir, &plan, opts, _controller);
+        {
+            odin_wrapper::check_target(opts, cmd.get_program())?;
+            odin_display::apply(&mut cmd, app, install_dir, &plan, opts, _controller);
+        }
         cmd.args(&opts.args).args(connect);
         return Ok(cmd);
     }
@@ -877,6 +889,15 @@ pub(crate) struct UserOptions {
 }
 
 impl UserOptions {
+    /// Only installed games launched by Aurora. Shortcuts, confirmed Steam
+    /// handoffs and Aurora's own systemd scope have separate command handling.
+    fn for_game(user: &str) -> Result<Self, String> {
+        let opts = Self::parse(user);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let opts = odin_wrapper::prepare(opts)?;
+        Ok(opts)
+    }
+
     pub(crate) fn parse(s: &str) -> UserOptions {
         let words = shell_words(s);
         let Some(at) = words.iter().position(|w| w.eq_ignore_ascii_case("%command%")) else {
@@ -912,7 +933,12 @@ impl UserOptions {
             cmd.env(k, v);
         }
         let Some((program, rest)) = self.wrapper.split_first() else { return cmd };
-        tracing::info!("launch options: running the game through {}", self.wrapper.join(" "));
+        if STANDALONE_ARM {
+            // An env wrapper can contain private values. Keep its argv local.
+            tracing::info!("launch options: applying a wrapper");
+        } else {
+            tracing::info!("launch options: running the game through {}", self.wrapper.join(" "));
+        }
         let mut w = Command::new(program);
         w.args(rest).arg(cmd.get_program()).args(cmd.get_args());
         for (k, v) in cmd.get_envs() {
@@ -2879,6 +2905,8 @@ mod colon;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin_display;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_wrapper;
 #[cfg(not(windows))]
 mod odin_launch;
 
@@ -4432,9 +4460,17 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             assert!(!out.exists(), "game started despite unsafe connect!");
         }
 
-        // Valid user wrapper + valid remote +connect works and preserves separation.
+        // Arbitrary local scripts remain supported outside standalone ARM.
+        // On ARM use equivalent plain variables for this remote-args check.
+        let user = format!("SAFE_VAR=ok '{}' %command% -novid", good_wrap.display());
+        let user = if STANDALONE_ARM {
+            assert!(UserOptions::for_game(&user).is_err());
+            "SAFE_VAR=ok WRAPPED=1 %command% -novid".into()
+        } else {
+            user
+        };
         let ok_args = LaunchArgs {
-            user: format!("SAFE_VAR=ok '{}' %command% -novid", good_wrap.display()),
+            user,
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
             controller: 0,
         };

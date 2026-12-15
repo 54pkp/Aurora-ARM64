@@ -3035,3 +3035,8 @@
 "This plugin needs a separate connection. Its backend is unavailable." = "Este complemento requiere una conexión independiente. Su servicio no está disponible."
 "Some plugin features are unavailable." = "Algunas funciones del complemento no están disponibles."
 "Opening plugin…" = "Abriendo complemento…"
+"Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept." = "No se puede iniciar Steam como programa intermediario. Revisa las opciones de lanzamiento. Se conservaron tus ajustes."
+"Aurora cannot verify this launch wrapper. Check Launch Options for commands before %command%. Your settings were kept." = "Aurora no puede verificar el programa intermediario. Revisa los comandos anteriores a %command% en las opciones de lanzamiento. Se conservaron tus ajustes."
+"A launch variable could redirect the game. Check Launch Options and the session environment. Your settings were kept." = "Una variable de lanzamiento podría desviar el juego. Revisa las opciones de lanzamiento y el entorno de la sesión. Se conservaron tus ajustes."
+"A system launch wrapper is missing or untrusted. Check Launch Options. Your settings were kept." = "Falta una herramienta del sistema o su origen no es fiable. Revisa las opciones de lanzamiento. Se conservaron tus ajustes."
+"The env wrapper cannot safely pass this executable path. Check Launch Options. Your settings were kept." = "env no puede pasar esta ruta ejecutable de forma segura. Revisa las opciones de lanzamiento. Se conservaron tus ajustes."
