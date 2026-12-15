@@ -211,15 +211,20 @@ def request(path, nested, query):
             return clarion_reply(stream.readline(2**20 + 1), query)
 
 
-def menu_layer(layers):
+def menu_layer(layers, *, closing=False):
     # This dedicated Winit guest runs no other layer-shell clients. Layers has
     # no PID, owner ID or focused field. Refuse ambiguous or unrelated layers.
     if not layers:
         return False
     require(len(layers) == 1 and isinstance(layers[0], dict), "layer-count")
     layer = layers[0]
-    require(layer.get("namespace") == "aurora-game-menu" and layer.get("output") == "winit"
-            and layer.get("layer") == "Overlay", "layer-identity")
+    require(layer.get("namespace") == "aurora-game-menu" and layer.get("output") == "winit",
+            "layer-identity")
+    # Null-buffer commit resets Smithay's cached role before layer_destroyed
+    # removes the map entry. It is still present, never proof of teardown.
+    if closing and layer.get("layer") == "Background" and layer.get("keyboard_interactivity") == "None":
+        return None
+    require(layer.get("layer") == "Overlay", "layer-identity")
     require(layer.get("keyboard_interactivity") == "Exclusive", "layer-keyboard")
     return True
 
@@ -233,12 +238,12 @@ class InnerFocus:
         self.session_id = session_id
         self.identity = None
 
-    def sample(self, menu):
+    def sample(self, menu, *, closing=False):
         # Layers is read at idle, Windows from the event-stream cache. Bracket
         # the focus read and retry a transition only on actual IPC evidence.
-        before = menu_layer(self.read("Layers"))
+        before = menu_layer(self.read("Layers"), closing=closing and not menu)
         windows = self.read("Windows")
-        after = menu_layer(self.read("Layers"))
+        after = menu_layer(self.read("Layers"), closing=closing and not menu)
         self.report["client_windows"] = len(windows)
         self.report["client_credentials"] = sum(isinstance(w, dict)
                                                 and type(w.get("pid")) is int for w in windows)
@@ -268,7 +273,10 @@ class InnerFocus:
             require(not menu, "window-unbound")
             self.identity = wid, pid
         require(self.identity == (wid, pid), "window-replaced")
-        if before != after:
+        if before is None or after is None:
+            focus["unmap_reset_seen"] = True
+            focus["pending"] = "layer-destroy"
+        elif before != after:
             focus["pending"] = "layer-transition"
         elif menu != after:
             focus["pending"] = "layer-open" if menu else "layer-close"
@@ -393,7 +401,8 @@ def playback(check, report, app, guard, log, inner):
         # check.exercise calls this after each fresh presentation or complete
         # teardown, before its inter-input pacing. No outer-window focus proxy.
         if target == "closed":
-            check.wait(lambda: inner.sample(False), 5, app, guard)
+            require(state["released"] == routes + 1, "incomplete-replay")
+            check.wait(lambda: inner.sample(False, closing=True), 5, app, guard)
             focus["restored"] += 1
         else:
             if target == "guide":

@@ -227,6 +227,40 @@ class Focus(unittest.TestCase):
             self.assertFalse(self.inner.sample(visible))
             self.assertEqual(self.info["focus"]["pending"], "layer-transition")
 
+    def test_unmapped_role_is_pending_only_during_teardown(self):
+        self.assertTrue(self.inner.sample(False))
+        reset = [menu(layer="Background", keyboard_interactivity="None")]
+        for before, after in ((reset, reset), (reset, []), ([], reset), ([menu()], reset)):
+            sequence = iter([before, [window()], after])
+            self.inner.read = lambda _: next(sequence)
+            self.assertFalse(self.inner.sample(False, closing=True))
+            self.assertEqual(self.info["focus"]["pending"], "layer-destroy")
+        self.assertTrue(self.info["focus"]["unmap_reset_seen"])
+        for args in (([window(False)], False), ([window()], True)):
+            rows, expected = args
+            sequence = iter([[], rows, []])
+            self.inner.read = lambda _: next(sequence)
+            self.assertEqual(self.inner.sample(False, closing=True), expected)
+        self.assertNotIn("pending", self.info["focus"])
+
+    def test_unmap_does_not_hide_wrong_identity_or_keyboard(self):
+        self.assertTrue(self.inner.sample(False))
+        reset = menu(layer="Background", keyboard_interactivity="None")
+        self.data["Layers"] = [reset]
+        for visible in (True, False):
+            with self.assertRaisesRegex(f.Stop, "layer-identity"):
+                self.inner.sample(visible)
+        self.data["Windows"] = [window(id=31)]
+        with self.assertRaisesRegex(f.Stop, "window-replaced"):
+            self.inner.sample(False, closing=True)
+        self.data["Windows"] = [window()]
+        for bad in (dict(reset, namespace="other"), dict(reset, output="other"),
+                    dict(reset, layer="Top"), dict(reset, keyboard_interactivity="Exclusive"),
+                    dict(reset, keyboard_interactivity=None), menu(keyboard_interactivity="None")):
+            self.data["Layers"] = [bad]
+            with self.assertRaises(f.Stop):
+                self.inner.sample(False, closing=True)
+
     def test_invalid_and_replaced_clients(self):
         self.assertTrue(self.inner.sample(False))
         for bad in ([], [window(), window(id=4)], [window(id=123)], [window(pid=53)],
@@ -297,14 +331,36 @@ class Playback(unittest.TestCase):
                 progress(route, len(steps))
 
         check = SimpleNamespace(ROUTES=plan, wait=wait, exercise=exercise)
+        reset_seen = False
+
         def ask(query):
+            nonlocal reset_seen
             if query == "Layers":
+                if (issue in ("reset", "reset-stuck") and not visible
+                        and self.info["focus"]["exclusive_unfocused"] == 9
+                        and (not reset_seen or issue == "reset-stuck")):
+                    reset_seen = True
+                    return [menu(layer="Background", keyboard_interactivity="None")]
                 return [menu()] if visible else []
             return [window(not visible)]
 
         inner = f.InnerFocus(self.info, ask, 51, lambda _: 51)
         self.assertTrue(inner.sample(False))
+        if issue in ("reset", "reset-stuck"):
+            check.wait = lambda predicate, *args: wait(lambda: predicate() or predicate(), *args)
         f.playback(check, self.info, None, None, None, inner)
+
+    def test_second_close_requires_removal_and_same_window_focus(self):
+        self.play("reset")
+        self.assertTrue(self.info["focus"]["unmap_reset_seen"])
+        self.assertEqual((self.info["steps"], self.info["presented"], self.info["released"]), (77, 72, 5))
+        self.assertEqual(self.info["focus"]["restored"], 5)
+        self.assertEqual(self.info["focus"]["exclusive_unfocused"], 72)
+        with self.assertRaisesRegex(RuntimeError, "transition did not arrive"):
+            self.play("reset-stuck")
+        self.assertEqual((self.info["steps"], self.info["presented"], self.info["released"]), (11, 9, 2))
+        self.assertEqual(self.info["focus"]["restored"], 1)
+        self.assertEqual(self.info["focus"]["pending"], "layer-destroy")
 
     def test_all_77_and_five_teardowns(self):
         self.play()
