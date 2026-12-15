@@ -1,0 +1,208 @@
+//! File actions belong to one Properties window. An app-wide sync report may
+//! describe the list *before* an upload. Only trust a requested Check cycle.
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(crate) struct Browser {
+    scope: Option<(u64, u32, PathBuf)>,
+    phase: Phase,
+    pub open: bool,
+    pub submitted: bool,
+    pub selection: Option<Selection>,
+    frame: Option<u64>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Sent(Instant),
+    Checking,
+    Listed(u64),
+    Failed,
+}
+
+pub(crate) struct Selection {
+    pub names: Vec<String>,
+    pub label: String,
+    pub frame: u64,
+}
+
+impl Browser {
+    pub fn bind(&mut self, owner: u64, app: u32, dir: &Path, frame: u64, focused: bool) {
+        if !self.scope.as_ref().is_some_and(|(o, a, d)| (*o, *a, d.as_os_str()) == (owner, app, dir.as_os_str())) {
+            *self = Self { scope: Some((owner, app, dir.into())), ..Default::default() };
+        }
+        if !focused || self.frame.is_none_or(|last| frame < last || frame - last > 1) {
+            self.selection = None;
+        }
+        self.frame = Some(frame);
+    }
+
+    pub fn request(&mut self, now: Instant) {
+        self.selection = None;
+        self.open = false;
+        self.submitted = false;
+        self.phase = Phase::Sent(now + Duration::from_secs(12));
+    }
+
+    // The command can be rejected before CloudSyncing, without a report.
+    // Expire only the UI wait. Never resend, or clear an active engine job.
+    pub fn waiting(&mut self, now: Instant) -> Option<Duration> {
+        if let Phase::Sent(deadline) = self.phase {
+            if deadline > now { return Some(deadline - now); }
+            self.phase = Phase::Failed;
+        }
+        None
+    }
+
+    pub fn started(&mut self, app: u32, now: Instant) {
+        if !self.scope.as_ref().is_some_and(|s| s.1 == app) { return; }
+        self.selection = None;
+        self.phase = if matches!(self.phase, Phase::Sent(deadline) if now < deadline) {
+            Phase::Checking
+        } else { Phase::Idle };
+    }
+
+    pub fn finished(&mut self, report: &model::CloudReport) {
+        if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
+        self.selection = None;
+        let mut names = std::collections::HashSet::new();
+        self.phase = if !matches!(self.phase, Phase::Checking) {
+            Phase::Idle
+        } else if report.finished == 0 || !report.errors.is_empty() || report.uploaded != 0
+            || report.downloaded != 0 || report.review_changed
+            || report.files.len() != report.cloud_files as usize
+            || report.files.iter().any(|f| f.raw.is_empty() || !names.insert(&f.raw))
+        {
+            Phase::Failed
+        } else {
+            Phase::Listed(report.finished)
+        };
+    }
+
+    pub fn failed(&self) -> bool { matches!(self.phase, Phase::Failed) }
+
+    pub fn listed(&self, report: &model::CloudReport) -> bool {
+        self.scope.as_ref().is_some_and(|s| s.1 == report.app_id)
+            && matches!(self.phase, Phase::Listed(time) if time == report.finished)
+    }
+
+    pub fn confirm(&mut self, report: &model::CloudReport, frame: u64) -> Option<Vec<String>> {
+        let pick = self.selection.take()?;
+        if !self.open || !self.listed(report) || frame <= pick.frame || !report.conflicts.is_empty()
+            || !report.errors.is_empty() || pick.names.is_empty() { return None; }
+        let matches = if let [raw] = pick.names.as_slice() {
+            report.files.iter().any(|file| file.raw == *raw)
+        } else {
+            report.files.iter().map(|f| &f.raw).eq(&pick.names)
+        };
+        if !matches { return None; }
+        self.phase = Phase::Idle;
+        self.submitted = true;
+        Some(pick.names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> model::CloudReport {
+        model::CloudReport {
+            app_id: 10, finished: 1337, cloud_files: 2,
+            files: ["prefix//one", "prefix/two"].map(|name| model::CloudFile {
+                raw: name.into(), name: name.replace("//", "/"), ..Default::default()
+            }).into(),
+            ..Default::default()
+        }
+    }
+
+    fn selected() -> Browser {
+        let mut b = Browser::default();
+        let now = Instant::now();
+        b.bind(1, 10, Path::new("/a"), 4, true);
+        b.request(now);
+        b.started(10, now);
+        b.finished(&sample());
+        b.open = true;
+        b.selection = Some(Selection { names: vec!["prefix//one".into()], label: "one".into(), frame: 4 });
+        b
+    }
+
+    #[test]
+    fn exact_raw_name_once_after_a_separate_click() {
+        assert!(selected().confirm(&sample(), 4).is_none());
+        let mut b = selected();
+        b.started(11, Instant::now());
+        b.finished(&model::CloudReport { app_id: 11, ..Default::default() });
+        assert_eq!(b.confirm(&sample(), 5).unwrap(), ["prefix//one"]);
+        assert!(b.confirm(&sample(), 6).is_none());
+        assert!(!b.listed(&sample()));
+    }
+
+    #[test]
+    fn any_new_report_or_change_of_context_retires_the_dialog() {
+        for (owner, app, dir, frame, focus) in [
+            (2, 10, "/a", 5, true), (1, 20, "/a", 5, true), (1, 10, "/b", 5, true),
+            (1, 10, "/a", 7, true), (1, 10, "/a", 5, false),
+        ] {
+            let mut b = selected();
+            b.bind(owner, app, Path::new(dir), frame, focus);
+            assert!(b.confirm(&sample(), 8).is_none());
+        }
+        let mut b = selected();
+        b.finished(&sample()); // Even an identical timestamp is another event.
+        assert!(b.confirm(&sample(), 5).is_none());
+        let mut b = selected();
+        b.started(10, Instant::now());
+        assert!(b.confirm(&sample(), 5).is_none());
+    }
+
+    #[test]
+    fn check_requires_start_and_valid_list_and_can_retry_after_timeout() {
+        let mut b = Browser::default();
+        let now = Instant::now();
+        b.bind(1, 10, Path::new("/a"), 4, true);
+        b.request(now);
+        assert!(b.waiting(now).is_some());
+        assert!(b.waiting(now + Duration::from_secs(13)).is_none());
+        assert!(b.failed());
+        b.started(10, now + Duration::from_secs(14));
+        b.finished(&sample());
+        assert!(!b.listed(&sample()));
+        b.request(now);
+        b.finished(&sample());
+        assert!(!b.listed(&sample()));
+        for n in 0..4 {
+            let mut r = sample();
+            match n {
+                0 => r.errors.push(("".into(), "failed".into())),
+                1 => r.files[0].raw = r.files[1].raw.clone(),
+                2 => r.downloaded = 1,
+                _ => r.files.clear(),
+            }
+            b.request(now);
+            b.started(10, now);
+            b.finished(&r);
+            assert!(b.failed() && !b.listed(&r));
+        }
+        b.request(now);
+        b.started(10, now);
+        b.finished(&sample());
+        assert!(b.listed(&sample()));
+    }
+
+    #[test]
+    fn delete_all_must_still_match_the_list() {
+        let mut b = selected();
+        let mut r = sample();
+        b.selection.as_mut().unwrap().names = r.files.iter().map(|f| f.raw.clone()).collect();
+        r.files[1].raw = "different".into();
+        assert!(b.confirm(&r, 5).is_none());
+        let mut r = sample();
+        r.conflicts.push(Default::default());
+        assert!(selected().confirm(&r, 5).is_none());
+    }
+}

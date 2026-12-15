@@ -39,6 +39,7 @@ const TABS: [(PropTab, &str); 9] = [
 
 #[derive(Default)]
 pub struct Props {
+    pub(super) browser: super::cloud_browser::Browser,
     pub app: AppId,
     pub tab: PropTab,
     pub workshop: Option<Arc<Mutex<Option<Vec<RemoteItem>>>>>,
@@ -137,6 +138,7 @@ impl Library {
         ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("props", app_id)), builder, |ui, _| {
             if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
+                return;
             }
             egui::Panel::left("props-nav")
                 .exact_size(210.0)
@@ -148,6 +150,7 @@ impl Library {
                         let r = ui.add(egui::Button::selectable(current == tab, w::text_medium(i18n::tr_dyn(label), 14.0, t.text)).min_size(vec2(ui.available_width(), 34.0)));
                         if r.clicked() {
                             if let Some(p) = &mut self.props {
+                                if p.tab != tab { p.browser = Default::default(); }
                                 p.tab = tab;
                             }
                         }
@@ -200,16 +203,13 @@ impl Library {
     /// Steam Cloud, as in Steam's Properties: toggle, usage, sync now.
     #[allow(clippy::too_many_arguments)]
     fn tab_cloud(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, name: &str, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let Some(cfg) = owned.and_then(|o| o.cloud.clone()) else { return };
-        // Usage comes from a look-only check, once per window.
-        if let Some(g) = installed {
-            if self.cloud_enabled(app) && ctx.state.online() && !ctx.state.cloud.contains_key(&app)
-                && !ctx.state.cloud_syncing.contains(&app) && self.cloud_checked.insert(app) {
-                ctx.send(Command::CloudSync { app_id: app, install_dir: g.install_dir.clone(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
-            }
-        }
+        let Some(cfg) = owned.and_then(|o| o.cloud.clone()) else {
+            if let Some(p) = &mut self.props { p.browser = Default::default(); }
+            return;
+        };
         let report = ctx.state.cloud.get(&app).cloned();
         let syncing = ctx.state.cloud_syncing.contains(&app);
+        let mut sync_clicked = false;
         let mut changed = false;
         ui.label(w::text_semibold(t!("Cloud saves"), 16.0, t.text));
         let description = if self.cloud_global() {
@@ -248,6 +248,7 @@ impl Library {
             if let Some(g) = installed {
                 ui.add_enabled_ui(!syncing, |ui| {
                     if w::button(ui, t, Some(icons::REFRESH), if syncing { t!("Syncing…") } else { t!("Sync now") }, w::Kind::Secondary, w::Size::Sm).clicked() {
+                        sync_clicked = true;
                         ctx.send(Command::CloudSync { app_id: app, install_dir: g.install_dir.clone(), mode: client::cloud::Mode::Sync, keep_local: vec![], keep_cloud: vec![], then_launch: None });
                     }
                 });
@@ -281,8 +282,10 @@ impl Library {
                 });
             }
         }
-        if let (Some(r), Some(g)) = (&report, installed) {
-            self.cloud_file_list(ui, t, ctx, app, r, &g.install_dir, syncing);
+        if let Some(g) = installed.filter(|_| !changed && !sync_clicked) {
+            self.cloud_file_list(ui, t, ctx, app, &g.install_dir);
+        } else if let Some(p) = &mut self.props {
+            p.browser = Default::default();
         }
         ui.add_space(14.0);
         if changed {
@@ -290,83 +293,128 @@ impl Library {
         }
     }
 
-    /// The game's files in Steam Cloud, each with a delete button, like
-    /// Steam's "View Steam Cloud" page but inside Aurora.
-    #[allow(clippy::too_many_arguments)]
-    fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, r: &model::CloudReport, install_dir: &std::path::Path, syncing: bool) {
-        if r.files.is_empty() {
+    /// File management uses the native check, never a browser or a sync.
+    fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
+        use super::cloud_browser::Selection;
+        let state = ctx.state;
+        let report = state.cloud.get(&app);
+        let live = state.online() && state.phase == client::state::Phase::LoggedIn
+            && state.steam_id != 0 && state.account != "demo";
+        let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
+            || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
+        let auto = self.cloud_enabled(app) && report.is_none() && !self.cloud_checked.contains(&app);
+        let Some(props) = self.props.as_mut() else { return };
+        let browser = &mut props.browser;
+        if !live {
+            *browser = Default::default();
+            ui.label(w::text(t!("Cloud files are unavailable offline."), 12.5, t.text_dim));
+            return;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused));
+        browser.bind(state.steam_id, app, dir, frame, focused);
+        let now = std::time::Instant::now();
+        if let Some(wait) = browser.waiting(now) {
+            ui.ctx().request_repaint_after(wait);
+            ui.label(w::text(t!("Checking cloud files…"), 12.5, t.text_dim));
+            return;
+        }
+        if busy {
+            browser.selection = None;
+            if state.cloud_syncing.contains(&app) {
+                ui.label(w::text(t!("Syncing…"), 12.5, t.text_dim));
+            }
             return;
         }
         ui.add_space(8.0);
-        let open = self.cloud_files_open.contains(&app);
+        let refresh = w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked();
+        if auto || refresh {
+            self.cloud_checked.insert(app);
+            browser.request(now);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+            ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
+            return;
+        }
+        if browser.submitted {
+            ui.label(w::text(t!("Refresh the list to check the deletion result."), 12.5, t.text_dim));
+            return;
+        }
+        if browser.failed() || report.is_some_and(|r| !r.errors.is_empty()) {
+            ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
+            return;
+        }
+        let Some(r) = report.filter(|r| browser.listed(r)) else {
+            browser.selection = None;
+            return;
+        };
+        if r.files.is_empty() {
+            ui.label(w::text(t!("No files in Steam Cloud."), 12.5, t.text_dim));
+            return;
+        }
+        let can_delete = focused && r.conflicts.is_empty();
+        if !can_delete { browser.selection = None; }
+        let open = browser.open;
         ui.horizontal(|ui| {
             let label = t!("Files in the cloud ({n})", n = r.files.len());
             if w::button(ui, t, Some(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }), &label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                if open {
-                    self.cloud_files_open.remove(&app);
-                } else {
-                    self.cloud_files_open.insert(app);
-                }
+                browser.open = !open;
+                browser.selection = None;
             }
-            if open {
+            if browser.open {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(!syncing, |ui| {
+                    ui.add_enabled_ui(can_delete, |ui| {
                         if w::button(ui, t, Some(icons::TRASH), t!("Delete all"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             let names = r.files.iter().map(|f| f.raw.clone()).collect();
-                            self.cloud_delete = Some((app, names, t!("all {n} files", n = r.files.len()).to_string()));
+                            browser.selection = Some(Selection { names, label: t!("all {n} files", n = r.files.len()).to_string(), frame });
                         }
                     });
                 });
             }
         });
-        if open {
-            w::panel(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt(("cloud_files", app)).max_height(260.0).show(ui, |ui| {
-                    for f in &r.files {
-                        ui.horizontal(|ui| {
-                            ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
-                            let when = if f.time > 0 { ui::ago(f.time) } else { String::new() };
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(!syncing, |ui| {
-                                    if w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0).clicked() {
-                                        self.cloud_delete = Some((app, vec![f.raw.clone()], f.name.clone()));
-                                    }
-                                });
-                                ui.label(w::text(when, 12.0, t.text_faint));
-                                ui.label(w::text(ui::bytes(f.size), 12.0, t.text_dim));
-                                ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate()).on_hover_text(&f.name);
+        if !browser.open { return; }
+        ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
+        w::panel(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt(("cloud_files", state.steam_id, app)).max_height(260.0).show(ui, |ui| {
+                for f in &r.files {
+                    ui.horizontal(|ui| {
+                        ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
+                        let when = if f.time > 0 { ui::ago(f.time) } else { String::new() };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled_ui(can_delete, |ui| {
+                                if w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0).clicked() {
+                                    browser.selection = Some(Selection { names: vec![f.raw.clone()], label: f.name.clone(), frame });
+                                }
                             });
+                            ui.label(w::text(when, 12.0, t.text_faint));
+                            ui.label(w::text(ui::bytes(f.size), 12.0, t.text_dim));
+                            ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate()).on_hover_text(&f.name);
                         });
-                    }
-                });
+                    });
+                }
             });
-        }
-        // Confirm before anything leaves the cloud: other PCs lose it too.
-        let Some((who, names, what)) = self.cloud_delete.clone() else { return };
-        if who != app {
-            return;
-        }
-        let mut close = false;
-        w::modal(ui.ctx(), egui::Id::unique(("cloud_delete", app))).show(ui.ctx(), |ui| {
+        });
+        let Some(pick) = &browser.selection else { return };
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = w::modal(ui.ctx(), egui::Id::unique(("cloud_delete", state.steam_id, app, pick.frame))).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
-            ui.label(w::text_bold(t!("Delete {what} from Steam Cloud?", what = what), 18.0, t.text));
+            ui.label(w::text_bold(t!("Delete {what} from Steam Cloud?", what = &pick.label), 18.0, t.text));
             ui.add_space(4.0);
             ui.add(egui::Label::new(w::text(t!("Your other PCs won't get it any more. The copy on this PC stays, and Aurora won't upload it again."), 13.0, t.text_dim)).wrap());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if w::button(ui, t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Md).clicked() {
-                    ctx.send(Command::CloudDelete { app_id: app, install_dir: install_dir.to_path_buf(), names: names.clone() });
-                    close = true;
-                }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    close = true;
-                }
+                let back = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                if frame == pick.frame { back.request_focus(); }
+                cancel = back.clicked();
+                confirm = w::button(ui, t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Md).clicked();
             });
         });
-        if close {
-            self.cloud_delete = None;
+        if cancel || modal.should_close() {
+            browser.selection = None;
+        } else if confirm && can_delete && let Some(names) = browser.confirm(r, frame) {
+            ctx.send(Command::CloudDelete { app_id: app, install_dir: dir.to_path_buf(), names });
         }
     }
 

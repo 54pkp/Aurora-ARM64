@@ -6,6 +6,8 @@ use super::{Entry, entries};
 
 #[path = "library_news.rs"]
 mod news;
+#[path = "cloud_browser.rs"]
+mod cloud_browser;
 #[path = "library_props.rs"]
 mod props;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -445,10 +447,6 @@ pub struct Library {
     auto_queued: BTreeSet<AppId>,
     /// Games whose cloud usage was looked up this session.
     cloud_checked: BTreeSet<AppId>,
-    /// Steam Cloud file list shown in Properties for this game.
-    cloud_files_open: BTreeSet<AppId>,
-    /// Cloud files waiting for "Delete" to be confirmed: (game, raw names, what to call them).
-    cloud_delete: Option<(AppId, Vec<String>, String)>,
     /// A right-click menu choice, applied after the frame's drawing.
     menu_request: Option<(AppId, MenuAct)>,
     /// Games to put on the desktop once installed, with their library folder.
@@ -530,13 +528,22 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if let Some(p) = &mut self.props {
+            match event {
+                client::Event::CloudSyncing { app_id } => p.browser.started(*app_id, std::time::Instant::now()),
+                client::Event::CloudReport { report, .. } => p.browser.finished(report),
+                client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginFailed(_)
+                | client::Event::ConnectionError { .. } | client::Event::Link(_) => p.browser = Default::default(),
+                client::Event::GameLaunching { app_id } | client::Event::GameStarted { app_id }
+                    if *app_id == p.app => p.browser = Default::default(),
+                _ => {}
+            }
+        }
         let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
             if self.account.is_some_and(|owner| owner != *steam_id));
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
             self.cloud_hold = None;
             self.cloud_checked.clear();
-            self.cloud_files_open.clear();
-            self.cloud_delete = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.reports.clear();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
