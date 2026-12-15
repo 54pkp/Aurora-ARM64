@@ -453,23 +453,45 @@ fn has_steam_drm(path: &Path) -> bool {
     read().unwrap_or(false)
 }
 
-/// 64-bit Windows executable? `None` if unreadable or not a PE file.
-fn pe_is_64bit(path: &Path) -> Option<bool> {
+enum LaunchImage {
+    Unix,
+    Pe(u16),
+}
+
+fn launch_image(path: &Path) -> Option<LaunchImage> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let mut mz = [0u8; 64];
-    f.read_exact(&mut mz).ok()?;
+    f.read_exact(&mut mz[..4]).ok()?;
+    if &mz[..4] == b"\x7fELF" || &mz[..2] == b"#!" {
+        return Some(LaunchImage::Unix);
+    }
+    f.read_exact(&mut mz[4..]).ok()?;
     if &mz[..2] != b"MZ" {
         return None;
     }
     let pe = u32::from_le_bytes(mz[60..64].try_into().ok()?) as u64;
+    if STANDALONE_ARM && pe < 64 {
+        return None;
+    }
     f.seek(SeekFrom::Start(pe)).ok()?;
-    let mut hdr = [0u8; 6];
+    let mut hdr = [0u8; if STANDALONE_ARM { 24 } else { 6 }];
     f.read_exact(&mut hdr).ok()?;
     if &hdr[..4] != b"PE\0\0" {
         return None;
     }
-    Some(u16::from_le_bytes([hdr[4], hdr[5]]) == 0x8664)
+    Some(LaunchImage::Pe(u16::from_le_bytes([hdr[4], hdr[5]])))
+}
+
+/// The Proton client and display driver candidates are x86 and x86-64.
+/// An unrecognized PE machine must not select the 32-bit DLL on Odin.
+fn pe_is_64bit(path: &Path) -> Option<bool> {
+    match launch_image(path)? {
+        LaunchImage::Pe(0x8664) => Some(true),
+        LaunchImage::Pe(0x014c) => Some(false),
+        LaunchImage::Pe(_) if !STANDALONE_ARM => Some(false),
+        _ => None,
+    }
 }
 
 /// Our steamclient DLL for 64-bit or 32-bit games, next to the app:
@@ -2964,6 +2986,39 @@ mod linux {
     /// The Linux and the Windows launch options, if the game has them.
     fn builds<'a>(app: &'a OwnedApp, install_dir: &Path) -> (Option<&'a LaunchOption>, Option<&'a LaunchOption>) {
         let branch = local::manage::installed_branch_for(app.app_id, install_dir);
+        // An untagged Linux launcher must not double as a Windows build.
+        // Probe only eligible files, once per plan. Keep explicit OS lists
+        // and the original extension fallback for unknown formats.
+        if super::STANDALONE_ARM && app.launch.iter().any(|o| o.os_list.is_empty()) {
+            let mut native = Vec::new();
+            let mut windows = Vec::new();
+            let mut fallback = Vec::new();
+            for o in app.launch.iter().filter(|o| o.matches_branch(&branch)) {
+                if !o.os_list.is_empty() {
+                    if o.os_list.split(',').any(|s| s.trim() == "linux") {
+                        native.push(o);
+                    }
+                    if o.os_list.split(',').any(|s| s.trim() == "windows") {
+                        windows.push(o);
+                    }
+                    continue;
+                }
+                let image = super::safe_install_rel(install_dir, &o.executable)
+                    .filter(|p| p.is_file())
+                    .and_then(|p| super::launch_image(&p));
+                match image {
+                    Some(super::LaunchImage::Unix) => native.push(o),
+                    Some(super::LaunchImage::Pe(_)) => windows.push(o),
+                    None if is_windows_exe(o) => windows.push(o),
+                    None => {
+                        native.push(o);
+                        fallback.push(o);
+                    }
+                }
+            }
+            let select = |opts| super::select_launch_option(opts, install_dir, &branch);
+            return (select(native), select(windows).or_else(|| select(fallback)));
+        }
         let native = super::select_launch_option(
             app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))),
             install_dir,
@@ -4359,6 +4414,46 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         // Online launches leave Steam's offline switches alone.
         let (_, _, online) = plan_auto_login(&users, CONFIG, 76561198000000002, false);
         assert!(online.offline.is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn launch_host_policy_untagged_images_and_x86_clients() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("steamapps/common/Test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("game");
+        let app = OwnedApp {
+            app_id: 4_000_000_227,
+            launch: vec![model::LaunchOption { executable: "game".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let plan = |choice| linux::plan_at(&app, &dir, None, choice, None);
+        for machine in [183u16, 62, 3] {
+            let mut elf = [0u8; 64];
+            elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            elf[4] = if machine == 3 { 1 } else { 2 };
+            elf[18..20].copy_from_slice(&machine.to_le_bytes());
+            std::fs::write(&exe, elf).unwrap();
+            assert!(!plan(None).unwrap().uses_proton());
+            assert_eq!(plan(Some(DEFAULT_PROTON.into())).err().unwrap(), odin_launch::CHOICE);
+        }
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        assert_eq!(plan(Some(DEFAULT_PROTON.into())).err().unwrap(), odin_launch::CHOICE);
+        let mut pe = [0u8; 90];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        for (machine, bits) in [(0x014cu16, Some(false)), (0x8664, Some(true)), (0xaa64, None), (0, None)] {
+            pe[68..70].copy_from_slice(&machine.to_le_bytes());
+            std::fs::write(&exe, pe).unwrap();
+            assert_eq!(pe_is_64bit(&exe), bits);
+            assert_eq!(plan(None).err().unwrap(), odin_launch::ROOT);
+            assert_eq!(plan(Some(NATIVE.into())).err().unwrap(), odin_launch::CHOICE);
+        }
+        std::fs::write(&exe, &pe[..70]).unwrap();
+        assert_eq!(pe_is_64bit(&exe), None);
+        assert!(!temp.path().join("steamapps/compatdata").exists());
     }
 
     #[test]
