@@ -3386,3 +3386,4 @@
 "Save recipient in cart" = "Сохранить получателя в корзине"
 "Stream stopped" = "Трансляция остановлена"
 "No broadcast frames could be decoded." = "Не удалось декодировать ни одного кадра трансляции."
+"Couldn't open the browser. Check your default browser and try again." = "Не удалось открыть браузер. Проверьте браузер по умолчанию и повторите попытку."

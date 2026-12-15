@@ -856,6 +856,16 @@ impl Store {
             }
             return;
         }
+        // The website can change even an empty cart. Re-read only on request,
+        // invalidating any review of the previous snapshot before dispatch.
+        if self.gift.is_none() && self.cart_popup.is_none()
+            && let Some(read) = ctx.state.cart_load(true)
+            && w::button(ui, t, Some(icons::REFRESH), t!("Reload cart"), w::Kind::Secondary, w::Size::Md).clicked() {
+            self.cart_browser = None;
+            self.cart_pending = true;
+            ctx.send(read);
+            return;
+        }
         let Some(lines) = ctx.state.cart.clone() else { return };
         if lines.is_empty() {
             w::empty(ui, t, icons::CART, t!("Your cart is empty"), t!("Add games from the store; it's the same cart as on Steam's website."));
@@ -892,6 +902,8 @@ impl Store {
             }
         } else {
             ui.push_id("cart-browser-review", |ui| {
+                const CART_URL: &str = "https://store.steampowered.com/cart";
+                ui.add(egui::Label::new(CART_URL).selectable(true));
                 ui.label(w::text(t!("Open the Steam cart in your browser? Check the signed-in account before continuing."), 14.0, t.text));
                 ui.horizontal_wrapped(|ui| {
                     let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked()
@@ -899,8 +911,9 @@ impl Store {
                             || i.viewport().minimized == Some(true)
                             || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
                     let confirm = w::button(ui, t, None, t!("Open in browser"), w::Kind::Primary, w::Size::Md).clicked();
-                    if confirm_cart_browser(&mut self.cart_browser, ctx.state.cart_ticket(), confirm, cancel) {
-                        crate::links::open_http("https://store.steampowered.com/cart");
+                    if confirm_cart_browser(&mut self.cart_browser, ctx.state.cart_ticket(), confirm, cancel)
+                        && !crate::links::open_http(CART_URL) {
+                        ctx.toast(t!("Couldn't open the browser. Check your default browser and try again."));
                     }
                 });
             });

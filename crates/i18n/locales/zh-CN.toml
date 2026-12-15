@@ -3247,3 +3247,4 @@
 "Save recipient in cart" = "将收礼人保存到购物车"
 "Stream stopped" = "直播流已停止"
 "No broadcast frames could be decoded." = "未能解码任何直播画面。"
+"Couldn't open the browser. Check your default browser and try again." = "无法打开浏览器。请检查默认浏览器设置后重试。"

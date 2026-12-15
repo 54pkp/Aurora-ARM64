@@ -3277,3 +3277,4 @@
 "Save recipient in cart" = "Guardar destinatario en el carro"
 "Stream stopped" = "Transmisión detenida"
 "No broadcast frames could be decoded." = "No se pudo decodificar ningún fotograma de la transmisión."
+"Couldn't open the browser. Check your default browser and try again." = "No se pudo abrir el navegador. Comprueba tu navegador predeterminado y vuelve a intentarlo."
