@@ -405,3 +405,55 @@ async fn native_management_respects_shared_socket_lease() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_import_during_native_preflight_cannot_verify_a_future_reload() {
+    run(async {
+        let values = data();
+        let state = read(&values).await;
+        let plan = state.prepare(&plugin("A"), Action::Reload).unwrap();
+        let (mut socket, mut peer) = sockets().await;
+        let (started, checking) = tokio::sync::oneshot::channel();
+        let gate = async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        };
+        let worker = async {
+            let result = plan.apply_on(&mut socket, gate, LIMIT_TEST, SHORT).await;
+            assert!(matches!(result, Err(Failure::Interrupted)));
+            drop(socket);
+        };
+        tokio::join!(worker, async {
+            peer.snapshot(&values).await;
+            checking.await.unwrap();
+            peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","1"]}))
+                .await;
+            peer.closed().await;
+        });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_npu_remains_read_only_and_visibility_only_changes_loader_settings() {
+    run(async {
+        let name = "Odin3 NPU Power";
+        let mut values = data();
+        values["plugins"][0]["name"] = json!(name);
+        values["plugins"][0]["version"] = json!("0.1.1");
+        let mut p = plugin(name);
+        p.version = Some("0.1.1".into());
+        let visible = read(&values).await;
+        let plan = visible.prepare(&p, Action::Hide).unwrap();
+        let Change::Hidden(names) = &plan.change else {
+            panic!("expected only a list preference")
+        };
+        assert!(names.iter().any(|n| n == name));
+        values["disabled_plugins"] = json!(["C", name]);
+        let disabled = read(&values).await;
+        for action in [Action::Enable, Action::Disable, Action::Reload] {
+            assert!(matches!(disabled.prepare(&p, action), Err(Failure::Rejected)));
+        }
+    })
+    .await;
+}

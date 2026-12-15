@@ -567,3 +567,147 @@ async fn idle_ping_reload_cancel_and_drop() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_fresh_open_rechecks_after_unavailable_without_replaying_a_call() {
+    run(async {
+        let (socket, mut peer) = sockets(inventory()).await;
+        let opening = start(identity(), socket, CONNECTION.lock().await, allow, std::future::pending());
+        let (failed, ()) = tokio::join!(opening, peer.verify(json!([NAME])));
+        assert!(matches!(failed, Err(Failure::Unavailable)));
+        peer.closed().await;
+        let (session, mut fresh) = pair().await;
+        assert_eq!(session.access("write", &[]), Access::Confirm);
+        assert_eq!(
+            session.call("write", vec![], Approval::Automatic).await,
+            Err(Failure::Rejected)
+        );
+        tokio::join!(session.close(), fresh.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoke_during_initial_verification_releases_the_lease() {
+    run(async {
+        let (socket, mut peer) = sockets(inventory()).await;
+        let (revoke, closed) = oneshot::channel();
+        let opening = start(identity(), socket, CONNECTION.lock().await, allow, async move {
+            let _ = closed.await;
+        });
+        let server = async {
+            assert_eq!(peer.read().await["route"], "loader/get_plugins");
+            revoke.send(()).unwrap();
+            peer.closed().await;
+        };
+        let (result, ()) = tokio::join!(opening, server);
+        assert!(matches!(result, Err(Failure::Interrupted)));
+        let (fresh, mut peer) = pair().await;
+        tokio::join!(fresh.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_view_drops_unbound_progress_but_keeps_live_events() {
+    run(async {
+        let (socket, mut peer) = sockets(inventory()).await;
+        let opening = start(identity(), socket, CONNECTION.lock().await, allow, std::future::pending());
+        let progress = |n| json!({"type":5,"event":"loader/plugin_event","args":[{"plugin":NAME,"event":"progress","args":[n]}]});
+        let (result, ()) = tokio::join!(opening, async {
+            peer.send(progress(1)).await;
+            peer.verify(json!([])).await;
+            peer.send(progress(2)).await;
+        });
+        let session = result.unwrap();
+        assert_eq!(session.next_event().await.unwrap().args, vec![json!(2)]);
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn delayed_reply_is_not_current_after_unload_or_another_view_opening() {
+    run(async {
+        let (old, mut peer) = pair().await;
+        let write = old.call("write", vec![], Approval::Confirmed(1));
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _=&mut write=>panic!("awaiting preflight"),
+            _=std::future::ready(())=>{}
+        }
+        peer.verify(json!([])).await;
+        let id = peer.read().await["id"].as_u64().unwrap();
+        peer.answer(id, json!("old")).await;
+        peer.send(json!({"type":5,"event":"loader/unload_plugin","args":[NAME]}))
+            .await;
+        old.commands.closed().await;
+        peer.closed().await;
+        assert_eq!(write.await, Err(Failure::Interrupted));
+        let (fresh, mut peer) = pair().await;
+        let (answer, ()) = tokio::join!(fresh.call("read", vec![], Approval::Confirmed(1)), async {
+            peer.verify(json!([])).await;
+            let msg = peer.read().await;
+            assert_eq!(msg["args"], json!([NAME, "read"]));
+            let current = msg["id"].as_u64().unwrap();
+            assert_ne!(current, id);
+            for kind in [1, -1, 2] {
+                peer.send(json!({"type":kind,"id":id,"result":"stale"})).await;
+            }
+            peer.answer(current, json!("current")).await;
+        });
+        assert_eq!(answer, Ok(json!("current")));
+        tokio::join!(fresh.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn non_root_npu_cannot_be_promoted_by_the_reviewed_read_table() {
+    run(async {
+        let (mut session, mut peer) = pair_with(Identity {
+            name: NPU.into(),
+            version: "0.1.1".into(),
+            root: false,
+        })
+        .await;
+        session.set_reviewed_reads(&[(NPU, "0.1.1", "get_other"), (NPU, "0.1.1", "set_npu_profile")]);
+        for (n, method) in ["get_other", "set_npu_profile"].into_iter().enumerate() {
+            assert_eq!(session.access(method, &[]), Access::Denied);
+            for approval in [Approval::Automatic, Approval::Confirmed(n as u64 + 1)] {
+                assert_eq!(session.call(method, vec![], approval).await, Err(Failure::Rejected));
+            }
+        }
+        let (out, ()) = tokio::join!(session.call("get_npu_status", vec![], Approval::Automatic), async {
+            peer.verify(json!([])).await;
+            let msg = peer.read().await;
+            assert_eq!(msg["args"], json!([NPU, "get_npu_status"]));
+            peer.answer(msg["id"].as_u64().unwrap(), json!(7)).await;
+        });
+        assert_eq!(out, Ok(json!(7)));
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_a_stuck_worker_returns_only_after_release() {
+    let lock = Arc::new(Mutex::new(()));
+    let lease = lock.clone().lock_owned().await;
+    let (commands, _calls) = mpsc::channel(1);
+    let (_tx, events) = mpsc::channel(1);
+    let session = Session {
+        identity: Arc::new(identity()),
+        reads: &[],
+        last_confirmation: AtomicU64::new(0),
+        commands,
+        events: Mutex::new(events),
+        worker: tokio::spawn(async move {
+            let _lease = lease;
+            std::future::pending::<()>().await;
+        }),
+    };
+    timeout(Duration::from_secs(2), session.close()).await.unwrap();
+    assert!(lock.try_lock().is_ok());
+}

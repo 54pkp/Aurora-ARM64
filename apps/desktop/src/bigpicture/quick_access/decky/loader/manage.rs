@@ -251,7 +251,17 @@ impl Plan {
             if wire.snapshot().await? != self.before {
                 return Err(Failure::Unavailable);
             }
-            gate.await
+            // Events have no transaction ID. During the native checks a
+            // lifecycle event invalidates the plan, even if it would match
+            // the expected event for the write we have not sent yet.
+            tokio::pin!(gate);
+            loop {
+                tokio::select! {
+                    biased;
+                    incoming = wire.receive(None) => { incoming?; }
+                    result = &mut gate => break result,
+                }
+            }
         })
         .await
         .map_err(|_| Failure::Timeout)??;

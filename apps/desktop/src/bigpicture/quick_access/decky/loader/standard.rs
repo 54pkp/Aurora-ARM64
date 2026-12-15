@@ -194,10 +194,16 @@ impl Session {
             mpsc::error::TrySendError::Closed(_) => Failure::Interrupted,
             mpsc::error::TrySendError::Full(_) => Failure::Busy,
         })?;
-        timeout_at(deadline, rx)
+        let reply = timeout_at(deadline, rx)
             .await
             .map_err(|_| Failure::Timeout)?
-            .unwrap_or(Err(Failure::Interrupted))
+            .unwrap_or(Err(Failure::Interrupted));
+        // A reply can sit in the oneshot while its view is revoked. Preserve
+        // failures, but never present an old success as current state.
+        if reply.is_ok() && self.commands.is_closed() {
+            return Err(Failure::Interrupted);
+        }
+        reply
     }
 
     pub(in super::super) async fn next_event(&self) -> Result<Event, Failure> {
@@ -216,7 +222,11 @@ impl Session {
 
     pub(in super::super) async fn close(mut self) {
         self.events.get_mut().close();
-        let _ = timeout(CLOSE_TIME, &mut self.worker).await;
+        if timeout(CLOSE_TIME, &mut self.worker).await.is_err() {
+            // abort() alone does not guarantee the connection lease is free.
+            self.worker.abort();
+            let _ = (&mut self.worker).await;
+        }
     }
 }
 
@@ -259,11 +269,17 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         identity: identity.clone(),
         socket,
         events: tx,
+        bound: false,
     };
-    wire.verify().await?;
+    let mut revoked = Box::pin(revoked);
+    tokio::select! {
+        biased;
+        _ = &mut revoked => return Err(Failure::Interrupted),
+        result = wire.verify() => result?,
+    }
+    wire.bound = true;
     let task = async move {
         let _lease = lease;
-        tokio::pin!(revoked);
         loop {
             tokio::select! {
                 _ = &mut revoked => break,
@@ -317,6 +333,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
             }
         }
         // Invalidate queued events before waiting for the close handshake.
+        drop(rx);
         drop(wire.events);
         let _ = timeout(CLOSE_TIME, wire.socket.close(None)).await;
     };
@@ -335,6 +352,7 @@ struct Wire {
     identity: Arc<Identity>,
     socket: Socket,
     events: mpsc::Sender<Event>,
+    bound: bool,
 }
 
 impl Wire {
@@ -410,7 +428,9 @@ impl Wire {
                     return Err(Failure::Unavailable);
                 }
             }
-            Some("loader/plugin_event") => {
+            // While opening, discard data from any previous view, but keep
+            // watching for unload, disable and import during verification.
+            Some("loader/plugin_event") if self.bound => {
                 let Some([payload]) = msg.get_mut("args").and_then(Value::as_array_mut).map(Vec::as_mut_slice) else {
                     return Err(Failure::Invalid);
                 };
