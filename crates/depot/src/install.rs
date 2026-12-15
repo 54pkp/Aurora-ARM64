@@ -371,6 +371,8 @@ async fn install_inner(
         // Reuse one 256 KiB buffer across all file checks instead of mmap/munmap per file.
         let mut hash_buf = vec![0u8; 256 * 1024];
         for (job_index, job) in jobs.iter().enumerate() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let mut selected = std::collections::HashSet::new();
             let key = Arc::new(crypto::DepotKey::new(&job.key)?);
             let mut old_files: HashMap<String, &FileEntry> = HashMap::new();
             // Index of every verified chunk in the installed version, for reuse.
@@ -405,14 +407,29 @@ async fn install_inner(
                 if f.link.is_some() || owner.get(&fkey) != Some(&job_index) {
                     continue;
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if stage.is_some() {
+                    if !selected.insert(fkey.clone()) {
+                        return Err(Error::Format("duplicate file in depot manifest".into()));
+                    }
+                    crate::manifest::audit::verify_layout(f)?;
+                }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
                 report.files += 1;
-                // Unchanged since the installed version and the size matches: trust it.
+                // Only the legacy installer may skip based on manifest and length alone.
                 let same_as_old = old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
                 let size_ok = fs::symlink_metadata(&path)
                     .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
                     .unwrap_or(false);
-                if size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| f.sha.len() == 20 && h == f.sha)) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let checked = if let Some(stage) = stage.as_ref().filter(|_| size_ok) {
+                    Some(stage.intact(&path, f, &progress_plan, same_as_old)?)
+                } else { None };
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let checked: Option<bool> = None;
+                if size_ok && checked.unwrap_or_else(|| same_as_old || sha1_file_with_buf(&path, &mut hash_buf)
+                    .is_some_and(|h| f.sha.len() == 20 && h == f.sha))
+                {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
@@ -472,10 +489,7 @@ async fn install_inner(
             let checked = resolve_inside(dir, rel)?;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some(stage) = &stage {
-                if f.size != 0 && f.chunks.is_empty() {
-                    return Err(Error::Format("missing file chunks".into()));
-                }
-                stage.allocate(_idx, rel, f.size)?;
+                stage.allocate(_idx, rel, f)?;
                 continue;
             }
             let part = part_path(&checked);
@@ -571,6 +585,10 @@ async fn install_inner(
                 }
                 None => download(&cdn, &w, &progress, &clock).await?,
             };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if stage.is_some() && data.len() != w.chunk.size as usize {
+                return Err(Error::Format("chunk length differs from manifest".into()));
+            }
             let data_len = data.len() as u64;
             let file_idx = w.file;
             let chunk_offset = w.chunk.offset;
@@ -605,10 +623,10 @@ async fn install_inner(
                     }
                 };
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some(stage) = &stage { stage.check(file_idx, &handle, false)?; }
+                if let Some(stage) = &stage { stage.check(file_idx, &handle, None)?; }
                 write_file_at(&handle, chunk_offset, &data)?;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some(stage) = &stage { stage.check(file_idx, &handle, true)?; }
+                if let Some(stage) = &stage { stage.check(file_idx, &handle, Some((chunk_offset, data.len())))?; }
                 drop(handle);
                 progress.disk_done.fetch_add(data_len, Ordering::Relaxed);
                 progress.written.fetch_add(data_len, Ordering::Relaxed);
