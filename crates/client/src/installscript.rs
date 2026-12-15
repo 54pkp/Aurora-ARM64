@@ -22,6 +22,9 @@ use std::sync::Mutex;
 /// (admin rights refused) doesn't hold up every later Play.
 static TRIED: Mutex<BTreeSet<AppId>> = Mutex::new(BTreeSet::new());
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod odin_install;
+
 /// Script work left for a game, found by [`pending`].
 pub struct Pending {
     app: OwnedApp,
@@ -66,10 +69,15 @@ pub fn pending(app: &OwnedApp, install_dir: &Path) -> Option<Pending> {
     if steps.is_empty() {
         return None;
     }
-    // Once a session: a step that fails (admin rights refused) doesn't hold
-    // up every later Play, and Play pressed again doesn't run it twice.
+    let pending = Pending { app: app.clone(), install_dir: install_dir.to_path_buf(), steps };
+    // In the private ARM session, only the supervising ticket can accept
+    // this batch after all steps actually succeeded within the deadline.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if odin_install::enabled() {
+        return Some(pending);
+    }
     tried.insert(app.app_id);
-    Some(Pending { app: app.clone(), install_dir: install_dir.to_path_buf(), steps })
+    Some(pending)
 }
 
 /// Run the steps (blocking). `progress` gets each step's label.
@@ -416,6 +424,8 @@ fn import(app: &OwnedApp, install_dir: &Path, text: &str) -> Result<(), String> 
             let mut cmd = crate::launch::in_prefix(app, install_dir, "reg", &args).ok_or("not a Proton game")?;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             crate::odin_uri::attach(app.app_id, &mut cmd, &[])?;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            odin_install::before_spawn(app.app_id)?;
             let status = quiet(&mut cmd).status().map_err(|e| e.to_string())?;
             if status.success() { Ok(()) } else { Err(format!("reg import exited with {status}")) }
         }
@@ -465,6 +475,8 @@ fn run_process(app: &OwnedApp, install_dir: &Path, exe: &Path, args: &str) -> Re
         cmd.current_dir(&dir);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_uri::attach(app.app_id, &mut cmd, &[])?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        odin_install::before_spawn(app.app_id)?;
         let status = quiet(&mut cmd).status().map_err(|e| e.to_string())?;
         tracing::info!("{} exited with {status}", exe.display());
         if installer_exit_ok(status.code()) {

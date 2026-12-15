@@ -934,10 +934,34 @@ async fn online(
                     let _ = tx.send((app_id, install_dir, args));
                 });
             } else if let Some(p) = script {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let ticket = if crate::installscript::odin_install::enabled() {
+                    match crate::installscript::odin_install::reserve(app_id) {
+                        Ok(ticket) => Some(ticket),
+                        Err(reason) => {
+                            sink(Event::Error(reason.into()));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 sink(Event::InstallScript { app_id, step: Some(String::new()) });
                 let (sink, tx) = (sink.clone(), launch_tx.clone());
                 tokio::task::spawn_blocking(move || {
-                    crate::installscript::run(p, |s| sink(Event::InstallScript { app_id, step: Some(s.to_string()) }));
+                    let progress = |s: &str| sink(Event::InstallScript { app_id, step: Some(s.to_string()) });
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(ticket) = ticket {
+                        if let Err(reason) = ticket.run(p, progress) {
+                            sink(Event::InstallScript { app_id, step: None });
+                            sink(Event::Error(reason.into()));
+                            return;
+                        }
+                    } else {
+                        crate::installscript::run(p, progress);
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    crate::installscript::run(p, progress);
                     sink(Event::InstallScript { app_id, step: None });
                     // Back through launch_now: shaders, then the game.
                     let _ = tx.send((app_id, install_dir, args));
@@ -1099,6 +1123,9 @@ async fn online(
                 // sync or fall through to the game in the same prefix.
                 Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. })
                     if st.prefix_setups.running(app_id) => {}
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. })
+                    if crate::installscript::odin_install::running(app_id) => {}
                 // Like Steam: no playing while the game's files are changing.
                 Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. })
                     if st.verifying.contains_key(&app_id)
@@ -1156,6 +1183,8 @@ async fn online(
                     if let Err(e) = launch::safe_connect_args(&args.connect) {
                         sink(Event::Error(e));
                     } else {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        crate::installscript::odin_install::new_play(app_id);
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
                         let sync = if let Some(app) = st.apps.get(&app_id) {
@@ -3546,6 +3575,8 @@ impl Online {
     fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, args: &crate::LaunchArgs) -> Result<crate::LaunchMode, String> {
         // Re-check at every boundary. A removable library or selected
         // compatibility tool can disappear while another async job runs.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::installscript::odin_install::check(app.app_id)?;
         let mode = launch::checked_mode_for_launch(app, dir, args.controller, self.link == Link::Online)?;
         mode.validate_saved_options(args)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

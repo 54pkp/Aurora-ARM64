@@ -3104,3 +3104,7 @@
 "On (global sync off)" = "Sí (sincronización global desactivada)"
 "Automatic Steam Cloud sync is off in Settings." = "La sincronización automática de Steam Cloud está desactivada en los ajustes."
 "Draft" = "Borrador"
+"A game installation step failed. The game was not started. Check the installer before pressing Play again." = "Falló un paso de instalación y el juego no se inició. Revisa el instalador antes de pulsar Jugar de nuevo."
+"Game installation timed out. The game was not started. Wait for the installer to finish before retrying." = "Se agotó el tiempo de instalación. El juego no se inició. Espera a que termine el instalador antes de reintentar."
+"An installation step for this game is still running." = "Sigue en curso un paso de instalación de este juego."
+"The previous installation did not finish in time or failed. Check its status and press Play again." = "La instalación anterior falló o tardó demasiado. Revisa su estado y vuelve a pulsar Jugar."

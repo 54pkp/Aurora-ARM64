@@ -3213,3 +3213,7 @@
 "On (global sync off)" = "Вкл. (общая синхронизация выкл.)"
 "Automatic Steam Cloud sync is off in Settings." = "Автосинхронизация Steam Cloud отключена в настройках."
 "Draft" = "Черновик"
+"A game installation step failed. The game was not started. Check the installer before pressing Play again." = "Ошибка при установке. Игра не запущена. Проверьте установщик, прежде чем снова нажать «Играть»."
+"Game installation timed out. The game was not started. Wait for the installer to finish before retrying." = "Время установки истекло. Игра не запущена. Дождитесь завершения работы установщика и повторите попытку."
+"An installation step for this game is still running." = "Установка этой игры ещё не завершена."
+"The previous installation did not finish in time or failed. Check its status and press Play again." = "Предыдущая установка не удалась или заняла слишком много времени. Проверьте её состояние и снова нажмите «Играть»."

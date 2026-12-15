@@ -3074,3 +3074,7 @@
 "On (global sync off)" = "开（全局同步已关）"
 "Automatic Steam Cloud sync is off in Settings." = "设置中已关闭 Steam 云自动同步。"
 "Draft" = "草稿"
+"A game installation step failed. The game was not started. Check the installer before pressing Play again." = "安装步骤失败，游戏未启动。请检查安装程序后再点“游玩”。"
+"Game installation timed out. The game was not started. Wait for the installer to finish before retrying." = "安装超时，游戏未启动。请等待安装程序退出后再试。"
+"An installation step for this game is still running." = "这款游戏的安装程序仍在运行。"
+"The previous installation did not finish in time or failed. Check its status and press Play again." = "上次安装超时或失败，请确认安装状态后重新点“游玩”。"
