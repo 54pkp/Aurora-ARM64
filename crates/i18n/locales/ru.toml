@@ -3208,3 +3208,5 @@
 "{name} requested Steam DRM. Aurora will ask before opening Steam." = "{name} запрашивает проверку DRM Steam. Aurora спросит разрешение перед запуском Steam."
 "Ask before opening Steam" = "Спрашивать перед запуском Steam"
 "Required for {name}. Aurora asks each time before opening the official Steam client." = "Требуется для {name}. Aurora каждый раз спрашивает разрешение перед запуском официального клиента Steam."
+"Cannot safely identify this game for closing. Exit from inside the game." = "Не удалось надёжно определить процессы игры. Выйдите через игровое меню."
+"Could not close the verified game processes. Exit from inside the game." = "Не удалось завершить подтверждённые процессы игры. Выйдите через игровое меню."

@@ -14,7 +14,32 @@ const OS_TYPE_WIN11: u32 = 20;
 /// Status | PlayerName | Presence | LastSeen | GameExtraInfo | RichPresence
 const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
-type Cmds = mpsc::UnboundedReceiver<Command>;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_stop;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type StopScope = odin_stop::Scope;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+type StopScope = ();
+
+// Stamp before enqueueing. A StopGame already waiting in the channel
+// must not apply to a later launch of the same AppId.
+pub(super) struct Queued {
+    command: Command,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    issued: u64,
+}
+impl Queued {
+    pub(super) fn new(command: Command) -> Self {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let issued = if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
+        Self {
+            command,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            issued,
+        }
+    }
+}
+type Cmds = mpsc::UnboundedReceiver<Queued>;
 
 // A single FIFO carries both edges. A short game can start and exit before
 // this loop next runs. Separate channels would let exit overtake startup.
@@ -30,7 +55,9 @@ type LaunchProbe = ();
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 enum LaunchUpdate {
     LeaderExited(u32),
-    Started,
+    Started(Option<StopScope>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    StopFailed(u64),
     Failed(&'static str),
     Exited(Option<std::path::PathBuf>),
 }
@@ -217,7 +244,7 @@ fn handle_storage_command(
     }
 }
 
-pub async fn run(mut cmds: Cmds, sink: Sink) {
+pub(super) async fn run(mut cmds: Cmds, sink: Sink) {
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
     let storage: SharedStorageJobs = Default::default();
@@ -225,7 +252,7 @@ pub async fn run(mut cmds: Cmds, sink: Sink) {
         let cmd = match next.take() {
             Some(c) => c,
             None => match cmds.recv().await {
-                Some(c) => c,
+                Some(c) => c.command,
                 None => return,
             },
         };
@@ -459,7 +486,7 @@ async fn guard_flow(
                     }
                 }
             }
-            cmd = cmds.recv() => match cmd {
+            cmd = cmds.recv() => match cmd.map(|item| item.command) {
                 Some(Command::SubmitCode(code)) => match pending.submit_code(conn, &code).await {
                     Ok(()) => {
                         if let Some(t) = pending.poll(conn).await? {
@@ -571,6 +598,8 @@ struct Online {
     running: HashMap<AppId, u32>,
     /// Reserve the slot, input and IPC before the first verified game window.
     pending_play: HashSet<AppId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    stop_routes: HashMap<AppId, odin_stop::Gate<StopScope>>,
     /// Per-game stop flags to cancel launch waits or post-exit grace immediately.
     stop_flags: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cell_id: u32,
@@ -727,6 +756,8 @@ async fn online(
         playing: None,
         running: HashMap::new(),
         pending_play: HashSet::new(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        stop_routes: HashMap::new(),
         stop_flags: HashMap::new(),
         cell_id: info.cell_id,
         download_cell: None,
@@ -1001,6 +1032,8 @@ async fn online(
 
     loop {
         let conn = st.conn.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut issued = 0;
         tokio::select! {
             p = events.recv() => match p {
                 Some(p) => {
@@ -1014,7 +1047,11 @@ async fn online(
                 }
                 None => lost!("the server closed the connection"),
             },
-            cmd = cmds.recv() => match cmd {
+            cmd = cmds.recv() => match cmd.map(|item| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { issued = item.issued; }
+                item.command
+            }) {
                 None => {
                     st.record_active_unconnected_play();
                     return Ok("Shutting down".into());
@@ -1290,6 +1327,32 @@ async fn online(
                     }
                 }
                 Some(Command::StopGame { app_id }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        let Some(route) = st.stop_routes.get_mut(&app_id) else { continue };
+                        match route.request(app_id, st.playing, issued) {
+                            odin_stop::Action::Legacy => {}
+                            odin_stop::Action::Ignore => continue,
+                            odin_stop::Action::Unverified => {
+                                sink(Event::Error(odin_stop::UNVERIFIED.into()));
+                                continue;
+                            }
+                            odin_stop::Action::Run(job) => {
+                                let Some(flag) = st.stop_flags.get(&app_id).cloned() else { continue };
+                                let tx = exit_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let serial = job.serial;
+                                    match job.send() {
+                                        Ok(true) => flag.store(true, std::sync::atomic::Ordering::Release),
+                                        Ok(false) => {}
+                                        Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
+                                    }
+                                });
+                                // Only the normal observer may declare the game closed.
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(flag) = st.stop_flags.get(&app_id) {
                         flag.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -2028,14 +2091,25 @@ async fn online(
                 let (host_cloud_dir, failure) = match update {
                     LaunchUpdate::LeaderExited(pid) => {
                         // Keep the reservation without following a recycled PID.
-                        // kill_tree(0) is inert, including after a PGID switch.
+                        // StopGame on this route uses only its pinned scope.
                         if let Some(root) = st.running.get_mut(&app_id) && *root == pid {
                             *root = 0;
                         }
                         continue;
                     }
-                    LaunchUpdate::Started => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::StopFailed(serial) => {
+                        if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
+                            sink(Event::Error(odin_stop::FAILED.into()));
+                        }
+                        continue;
+                    }
+                    LaunchUpdate::Started(target) => {
                         if st.pending_play.remove(&app_id) && st.running.contains_key(&app_id) {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            st.stop_routes.insert(app_id, odin_stop::Gate::game(target));
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                            let _ = target;
                             st.confirm_play(app_id, sink);
                         }
                         continue;
@@ -2047,6 +2121,8 @@ async fn online(
                 if st.running.remove(&app_id).is_none() {
                     continue;
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                st.stop_routes.remove(&app_id);
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
                 st.official.remove(&app_id);
@@ -3545,6 +3621,8 @@ impl Online {
                 // The official client runs it; we only follow along. No
                 // GamesPlayed from us (Steam sends its own) and no cloud sync.
                 self.running.insert(app_id, 0);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
                 self.stop_flags.insert(app_id, stop_flag);
                 self.official.insert(app_id, dir.to_path_buf());
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
@@ -3568,6 +3646,8 @@ impl Online {
                 let app = app.clone();
                 let (account, token, me, persona) = (self.account.clone(), self.refresh_token.clone(), self.me, self.persona_state);
                 self.running.insert(app_id, 0);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
                 self.stop_flags.insert(app_id, stop_flag.clone());
                 self.official.insert(app_id, dir.to_path_buf());
                 #[cfg(not(windows))]
@@ -3753,6 +3833,8 @@ impl Online {
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = probe;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
         self.confirm_play(app_id, sink);
         let dir_owned = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -3763,6 +3845,11 @@ impl Online {
     }
 
     fn confirm_play(&mut self, app_id: AppId, sink: &Sink) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(old) = self.playing.filter(|&old| old != app_id)
+            && let Some(route) = self.stop_routes.get(&old).filter(|route| route.scoped()) {
+            route.revoke();
+        }
         self.playing = Some(app_id);
         if self.link == Link::Online {
             let _ = games_played(&self.conn, Some(app_id));
@@ -3871,11 +3958,17 @@ impl Online {
             }
             Request::SteamDrm => {
                 let _ = reply.send(Reply::Ok);
-                // Its DRM is about to refuse to start: stop it and start it
-                // again on Valve's engine (remembered for next time).
+                // A private Sway game must close before the existing
+                // relaunch decision is surfaced to the user.
                 if launch::mark_steam_drm(app_id) {
-                    tracing::info!("game {app_id} carries Steam DRM: restarting it on Valve's engine");
+                    tracing::info!("game {app_id} carries Steam DRM: queuing the relaunch decision");
                     self.drm_relaunch.insert(app_id);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if self.pending_play.contains(&app_id) || self.stop_routes.get(&app_id).is_some_and(|route| route.scoped()) {
+                        // A DRM notification is not the user's StopGame.
+                        // Keep the decision queued until an observed exit.
+                        return;
+                    }
                     let (pid, dir) = (self.running.get(&app_id).copied(), self.launched_dirs.get(&app_id).cloned());
                     tokio::task::spawn_blocking(move || {
                         if let Some(pid) = pid {

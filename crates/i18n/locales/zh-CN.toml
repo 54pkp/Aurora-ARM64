@@ -3069,3 +3069,5 @@
 "{name} requested Steam DRM. Aurora will ask before opening Steam." = "《{name}》请求 Steam 授权。Aurora 会在打开 Steam 前征求你的同意。"
 "Ask before opening Steam" = "打开 Steam 前询问"
 "Required for {name}. Aurora asks each time before opening the official Steam client." = "{name} 需要官方 Steam 客户端。Aurora 会在每次打开前征求你的同意。"
+"Cannot safely identify this game for closing. Exit from inside the game." = "无法确认哪些进程属于这次启动，请从游戏内退出。"
+"Could not close the verified game processes. Exit from inside the game." = "已确认游戏进程，但未能将其关闭。请从游戏内退出。"

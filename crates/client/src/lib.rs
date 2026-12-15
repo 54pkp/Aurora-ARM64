@@ -821,7 +821,13 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 /// Handle used to send commands to the running engine. Cheap to clone.
 #[derive(Clone)]
 pub struct Client {
-    tx: mpsc::UnboundedSender<Command>,
+    tx: ClientTx,
+}
+
+#[derive(Clone)]
+enum ClientTx {
+    Engine(mpsc::UnboundedSender<session::Queued>),
+    Custom(mpsc::UnboundedSender<Command>),
 }
 
 impl Client {
@@ -830,16 +836,19 @@ impl Client {
     pub fn spawn(rt: &tokio::runtime::Handle, sink: Sink) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         rt.spawn(session::run(rx, sink));
-        Self { tx }
+        Self { tx: ClientTx::Engine(tx) }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
-        Self { tx }
+        Self { tx: ClientTx::Custom(tx) }
     }
 
     pub fn send(&self, cmd: Command) {
-        let _ = self.tx.send(cmd);
+        match &self.tx {
+            ClientTx::Engine(tx) => { let _ = tx.send(session::Queued::new(cmd)); }
+            ClientTx::Custom(tx) => { let _ = tx.send(cmd); }
+        }
     }
 }
 

@@ -3099,3 +3099,5 @@
 "{name} requested Steam DRM. Aurora will ask before opening Steam." = "{name} demande la protection DRM Steam. Aurora vous demandera votre accord avant d’ouvrir Steam."
 "Ask before opening Steam" = "Demander avant d’ouvrir Steam"
 "Required for {name}. Aurora asks each time before opening the official Steam client." = "Requis pour {name}. Aurora demande toujours votre accord avant d’ouvrir le client Steam officiel."
+"Cannot safely identify this game for closing. Exit from inside the game." = "Impossible d’identifier le jeu à fermer avec certitude. Quittez-le depuis son menu."
+"Could not close the verified game processes. Exit from inside the game." = "Impossible de fermer les processus vérifiés du jeu. Quittez-le depuis son menu."

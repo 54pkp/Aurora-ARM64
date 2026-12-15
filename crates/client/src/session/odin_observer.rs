@@ -1,7 +1,7 @@
 //! Only for the launcher's private Sway session. Run in the existing
 //! blocking game waiter, never on the session loop. No process-list scan.
 use super::{
-    AppId, LaunchTx, LaunchUpdate,
+    AppId, LaunchTx, LaunchUpdate, odin_stop,
     odin_tracking::{Change, Leader, Scope, State, Views, Windows, owned_path, populated},
 };
 use serde_json::Value;
@@ -174,6 +174,7 @@ impl Probe {
         let mut warned = false;
         let mut leader = Leader::Live;
         let app_id = self.app_id;
+        let mut owned = None;
         while !tx.is_closed() {
             let mut just_exited = false;
             if !matches!(leader, Leader::Exited(_)) {
@@ -196,6 +197,12 @@ impl Probe {
                 };
             }
             let scope = self.scope((leader == Leader::Live).then_some(child.id()));
+            // Piggyback on the existing launch observation. A live and
+            // unreaped Child cannot have its PID recycled. Never mint a
+            // stop capability from the fallback unit path alone.
+            if !state.started() && owned.is_none() && leader == Leader::Live && scope == Scope::Active {
+                owned = odin_stop::Scope::capture(&child, app_id, self.sway);
+            }
             let windows = match scope {
                 Scope::Unknown => Windows::Unknown,
                 // Once confirmed the kernel owns liveness. Do not query
@@ -218,7 +225,8 @@ impl Probe {
             warned = unknown;
             match state.observe(start.elapsed(), leader, scope, windows, cancelled) {
                 Some(Change::Started) => {
-                    if tx.send((app_id, LaunchUpdate::Started)).is_err() {
+                    let target = owned.take().filter(|scope| scope.matches(&self.dir, self.identity));
+                    if tx.send((app_id, LaunchUpdate::Started(target))).is_err() {
                         break;
                     }
                     if leader == Leader::Live {
