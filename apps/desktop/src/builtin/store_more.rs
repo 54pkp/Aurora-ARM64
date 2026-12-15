@@ -449,7 +449,7 @@ impl Store {
             }
             Some(p) => {
                 b.horizontal(|ui| {
-                    w::price_tag(ui, t, p, it.formatted_original.as_deref(), it.price.discount);
+                    w::price_tag(ui, t, &crate::builtin::localized_price_label(p), it.formatted_original.as_deref(), it.price.discount);
                 });
             }
             None if it.is_free => {
@@ -1052,7 +1052,7 @@ impl Store {
             if let Some((label, original, discount)) = &pop.price {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(w::text(t!("Store page price"), 13.0, t.text_dim));
-                    w::price_tag(ui, t, label, original.as_deref(), *discount);
+                    w::price_tag(ui, t, &crate::builtin::localized_price_label(label), original.as_deref(), *discount);
                 });
             }
             ui.label(w::text(t!("Cart prices are from when each copy was added."), 13.0, t.text_dim));

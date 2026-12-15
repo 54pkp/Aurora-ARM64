@@ -78,6 +78,27 @@ pub fn entries<'a>(state: &'a client::State, local: &'a local::LocalState) -> Ve
     out
 }
 
+/// Steam returns free prices as untranslated English text. Map those labels
+/// to the existing localization keys without touching real currency amounts.
+fn free_price_key(label: &str) -> Option<&'static str> {
+    if label.eq_ignore_ascii_case("free") {
+        Some("Free")
+    } else if label.eq_ignore_ascii_case("free to play") {
+        Some("Free to Play")
+    } else {
+        None
+    }
+}
+
+/// Display a store price label, localizing free prices while leaving paid
+/// amounts (including discounts) untouched.
+pub(crate) fn localized_price_label(label: &str) -> String {
+    match free_price_key(label) {
+        Some(key) => i18n::tr(key).to_string(),
+        None => label.to_string(),
+    }
+}
+
 /// The games whose page data (store details, news…) is kept in memory: the
 /// most recently shown ones. Older games' data is dropped; it comes back
 /// from the disk cache (`store::disk`) when the game is shown again.
@@ -110,5 +131,20 @@ impl RecentApps {
 
     pub fn clear(&mut self) {
         self.order.clear();
+    }
+}
+
+#[cfg(test)]
+mod price_label_tests {
+    use super::*;
+
+    #[test]
+    fn free_price_labels_map_to_localization_keys_and_paid_amounts_stay_untouched() {
+        assert_eq!(free_price_key("Free"), Some("Free"));
+        assert_eq!(free_price_key("FREE"), Some("Free"));
+        assert_eq!(free_price_key("Free to Play"), Some("Free to Play"));
+        assert_eq!(free_price_key("$19.99"), None);
+        assert_eq!(localized_price_label("$19.99"), "$19.99");
+        assert_eq!(localized_price_label("4 480₸"), "4 480₸");
     }
 }

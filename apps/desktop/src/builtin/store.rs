@@ -1304,7 +1304,7 @@ impl Store {
         if owned {
             b.label(w::text_semibold(t!("In library"), 14.0, t.play));
         } else {
-            w::price_tag(&mut b, t, &item.price.label(), item.price.original_label().as_deref(), item.price.discount);
+            w::price_tag(&mut b, t, &crate::builtin::localized_price_label(&item.price.label()), item.price.original_label().as_deref(), item.price.discount);
         }
         b.add_space(10.0);
         b.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1469,7 +1469,7 @@ impl Store {
                         if self.owned.contains(&item.app_id) {
                             w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
                         } else {
-                            w::price_tag(ui, t, &item.price.label(), item.price.original_label().as_deref(), item.price.discount);
+                            w::price_tag(ui, t, &crate::builtin::localized_price_label(&item.price.label()), item.price.original_label().as_deref(), item.price.discount);
                         }
                     });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1645,7 +1645,7 @@ impl Store {
                                 self.purchase_actions(ui, t, ctx, id, Some(pkg), &d.name, price.clone(), true);
                                 ui.add_space(8.0);
                                 if let Some((label, original, discount)) = &price {
-                                    w::price_tag(ui, t, label, original.as_deref(), *discount);
+                                    w::price_tag(ui, t, &crate::builtin::localized_price_label(label), original.as_deref(), *discount);
                                 }
                             }
                         } else if d.is_free {
@@ -1671,7 +1671,7 @@ impl Store {
                                 }
                             }
                             match &d.price {
-                                Some(p) => w::price_tag(ui, t, &p.label(), p.original_label().as_deref(), p.discount),
+                                Some(p) => w::price_tag(ui, t, &crate::builtin::localized_price_label(&p.label()), p.original_label().as_deref(), p.discount),
                                 None => {
                                     ui.label(w::text_semibold(d.price_text.clone().unwrap_or_default(), 15.0, t.text));
                                 }
@@ -1944,7 +1944,7 @@ fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> (egui::
         if owned {
             ui.label(w::text_semibold(t!("In library"), 13.0, t.play));
         } else {
-            w::price_tag(ui, t, &item.price.label(), item.price.original_label().as_deref(), item.price.discount);
+            w::price_tag(ui, t, &crate::builtin::localized_price_label(&item.price.label()), item.price.original_label().as_deref(), item.price.discount);
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if item.windows {

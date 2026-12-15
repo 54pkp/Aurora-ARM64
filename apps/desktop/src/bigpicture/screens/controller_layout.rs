@@ -893,7 +893,16 @@ mod tests {
         assert_eq!(mapping_row_label(&long, 0), "1/10 · Start  →  Esc");
         assert_eq!(mapping_row_label(&long, 1), "2/10 · A (1/2)  →  Space");
         assert_eq!(mapping_row_label(&long, 2), format!("3/10 · A (2/2)  →  {}", t!("Game actions")));
-        assert_eq!(mapping_row_label(&long, 9), "10/10 · B  →  Enter");
+        assert_eq!(mapping_row_label(&long, 9), "10/10 · B (7/7)  →  Enter");
+
+        // The last row can be the final member of a multi-row group or a
+        // single-row group; only the former gets a chunk suffix.
+        let mut split_tail = long.clone();
+        split_tail.push(("C", vec![Some("F1".into())]));
+        assert_eq!(split_tail.len(), 11);
+        assert_eq!(mapping_row_label(&split_tail, 3), "4/11 · B (1/7)  →  Enter");
+        assert_eq!(mapping_row_label(&split_tail, 9), "10/11 · B (7/7)  →  Enter");
+        assert_eq!(mapping_row_label(&split_tail, 10), "11/11 · C  →  F1");
     }
 
     #[test]

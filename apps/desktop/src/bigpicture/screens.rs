@@ -2420,7 +2420,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, item: &store::Item, shown: Option<bool>, large: bool) {
     let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&item.app_id));
-    let price = if owned { t!("In your library").to_string() } else { item.price.label() };
+    let price = if owned { t!("In your library").to_string() } else { crate::builtin::localized_price_label(&item.price.label()) };
     let color = if owned { f.t.online } else { f.t.text_dim };
     // Not checked against the content filter yet: a placeholder.
     let urls: Vec<&str> = if shown.is_none() { vec![] } else if large { item.large.as_deref().into_iter().chain(std::iter::once(item.header.as_str())).collect() } else { vec![item.header.as_str()] };
@@ -2514,7 +2514,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             f.app.client.send(Command::RequestFreeLicense { app_id: id });
         }
     } else {
-        let price = details.as_ref().and_then(|d| d.price.as_ref().map(|p| p.label()).or(d.price_text.clone())).unwrap_or_default();
+        let price = details.as_ref().and_then(|d| d.price.as_ref().map(|p| crate::builtin::localized_price_label(&p.label())).or(d.price_text.clone())).unwrap_or_default();
         let label = if price.is_empty() { t!("Buy in the store window").to_string() } else { t!("Buy for {price}", price = price) };
         let (r, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::CART), &label, Kind::Primary, None);
         if hit.activated {
