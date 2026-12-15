@@ -411,23 +411,54 @@ extern "C" fn u_encrypted_ticket(_t: This, buf: *mut u8, max: i32, len: *mut u32
 
 extern "C" fn html_create_browser(_t: This, _ua: *const c_char, _css: *const c_char) -> u64 {
     static NEXT_HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let handle = NEXT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+    let mut views = html_views();
+    let handle = loop {
+        let id = NEXT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 && !views.contains_key(&id) {
+            break id;
+        }
+    };
     let mut g = lock();
     let call = g.new_call();
+    views.insert(handle, HtmlView::new(call));
     g.complete(call, cb::HTML_BROWSER_READY, handle.to_le_bytes().to_vec(), false);
     call
 }
 
-struct HtmlHelperProc {
-    stdin: std::process::ChildStdin,
-    last_size: (u32, u32),
+use std::sync::{Arc, Mutex, Weak};
+
+type HtmlPipe<W = std::process::ChildStdin> = Mutex<Option<W>>;
+type HtmlInput = Arc<HtmlPipe>;
+type HtmlViews = std::collections::HashMap<u32, HtmlView>;
+
+struct HtmlView<W = std::process::ChildStdin> {
+    call: u64,
+    input: Option<Arc<HtmlPipe<W>>>,
+    size: (u32, u32),
 }
 
-static HTML_HELPERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, HtmlHelperProc>>> =
-    std::sync::OnceLock::new();
+impl<W> HtmlView<W> {
+    fn new(call: u64) -> Self {
+        Self { call, input: None, size: (700, 720) }
+    }
 
-fn html_helpers() -> &'static std::sync::Mutex<std::collections::HashMap<u32, HtmlHelperProc>> {
-    HTML_HELPERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    fn owns(&self, source: &Weak<HtmlPipe<W>>) -> bool {
+        self.input.as_ref().is_some_and(|input| source.ptr_eq(&Arc::downgrade(input)))
+    }
+
+    fn retire(&mut self, source: &Weak<HtmlPipe<W>>) -> bool {
+        if !self.owns(source) {
+            return false;
+        }
+        self.input = None;
+        true
+    }
+}
+
+// HTML registry before Global. Never hold either lock across pipe writes or wait().
+fn html_views() -> std::sync::MutexGuard<'static, HtmlViews> {
+    static VIEWS: std::sync::LazyLock<Mutex<HtmlViews>> = std::sync::LazyLock::new(Default::default);
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn find_html_helper() -> PathBuf {
@@ -448,9 +479,19 @@ fn find_html_helper() -> PathBuf {
     PathBuf::from(bin)
 }
 
-fn struct_to_bytes<T: Copy>(v: &T) -> Vec<u8> {
-    let ptr = (v as *const T).cast::<u8>();
-    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()).to_vec() }
+// Copy only initialized scalar fields into a zeroed ABI-sized payload.
+// The native structs have padding, including between the redirect flag
+// and the title pointer. Copying the entire struct would expose those bytes.
+macro_rules! html_payload {
+    ($ty:ident { $($field:ident: $value:expr),+ $(,)? }) => {{
+        let mut payload = vec![0u8; std::mem::size_of::<$ty>()];
+        $(
+            let at = std::mem::offset_of!($ty, $field);
+            let bytes = ($value).to_ne_bytes();
+            payload[at..at + bytes.len()].copy_from_slice(&bytes);
+        )+
+        payload
+    }};
 }
 
 #[cfg_attr(windows, repr(C))]
@@ -485,8 +526,12 @@ struct HtmlFinishedRequestCb {
     title: *const c_char,
 }
 
-fn spawn_html_helper(handle: u32, initial_size: (u32, u32)) -> Option<HtmlHelperProc> {
-    use std::io::BufRead;
+fn spawn_html_helper(
+    handle: u32,
+    initial_size: (u32, u32),
+    source: Weak<HtmlPipe>,
+) -> Option<std::process::ChildStdin> {
+    use std::io::BufReader;
     use std::process::{Command, Stdio};
 
     let bin = find_html_helper();
@@ -501,115 +546,391 @@ fn spawn_html_helper(handle: u32, initial_size: (u32, u32)) -> Option<HtmlHelper
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-
-    std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let line = line.trim_end_matches(['\r', '\n']);
-            if let Some(rest) = line.strip_prefix("START ") {
-                if let Some((redir, url)) = rest.split_once(' ') {
-                    let mut g = lock();
-                    let url_p = g.intern(url);
-                    let empty = g.intern("");
-                    let cb_data = struct_to_bytes(&HtmlStartRequestCb {
-                        handle,
-                        url: url_p,
-                        target: empty,
-                        post: empty,
-                        is_redirect: u8::from(redir == "1"),
-                    });
-                    g.post(cb::HTML_START_REQUEST, cb_data);
+    // Start the worker first. Failure to create it must not leave a child
+    // without a reader, or unwind through the C interface.
+    let (started, ready) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("html-reader".into()).spawn(move || {
+        let Ok(mut child) = cmd.spawn() else { return };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            drop(started);
+            let _ = child.wait();
+            return;
+        };
+        if started.send(stdin).is_ok() {
+            drop(started);
+            read_html_events(BufReader::new(stdout), |line| {
+                let views = html_views();
+                if !views.get(&handle).is_some_and(|view| view.owns(&source)) {
+                    return false;
                 }
-            } else if let Some(rest) = line.strip_prefix("URL ") {
-                if let Some((redir, url)) = rest.split_once(' ') {
-                    let mut g = lock();
-                    let url_p = g.intern(url);
-                    let empty = g.intern("");
-                    let cb_data = struct_to_bytes(&HtmlUrlChangedCb {
-                        handle,
-                        url: url_p,
-                        post: empty,
-                        is_redirect: u8::from(redir == "1"),
-                        title: empty,
-                        new_navigation: 1,
-                    });
-                    g.post(cb::HTML_URL_CHANGED, cb_data);
-                }
-            } else if let Some(url) = line.strip_prefix("FINISHED ") {
-                let mut g = lock();
-                let url_p = g.intern(url);
-                let empty = g.intern("");
-                let cb_data = struct_to_bytes(&HtmlFinishedRequestCb { handle, url: url_p, title: empty });
-                g.post(cb::HTML_FINISHED_REQUEST, cb_data);
-            } else if line == "CLOSED" {
-                lock().post(cb::HTML_CLOSE_BROWSER, handle.to_le_bytes().to_vec());
-                break;
-            }
+                post_html_event(&mut lock(), handle, line);
+                true
+            });
+            finish_html_helper(handle, &source);
         }
         let _ = child.wait();
-        if let Ok(mut map) = html_helpers().lock() {
-            map.remove(&handle);
-        }
-    });
+    }).ok()?;
+    ready.recv().ok()
+}
 
-    Some(HtmlHelperProc { stdin, last_size: initial_size })
+fn read_html_events(mut reader: impl std::io::BufRead, mut post: impl FnMut(&str) -> bool) {
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf).is_err() || !buf.ends_with('\n') {
+            break;
+        }
+        let line = buf.trim_end_matches(['\r', '\n']);
+        if line == "CLOSED" || !post(line) {
+            break;
+        }
+    }
+}
+
+fn finish_html_helper(handle: u32, source: &Weak<HtmlPipe>) {
+    let mut views = html_views();
+    if views.get_mut(&handle).is_some_and(|view| view.retire(source)) {
+        lock().post(cb::HTML_CLOSE_BROWSER, handle.to_le_bytes().to_vec());
+    }
+}
+
+fn post_html_event(g: &mut Global, handle: u32, line: &str) {
+    let Some((kind, body)) = line.split_once(' ') else { return };
+    let (redirect, url) = match kind {
+        "START" | "URL" => match body.split_once(' ') {
+            Some(("0", url)) => (0u8, url),
+            Some(("1", url)) => (1u8, url),
+            _ => return,
+        },
+        "FINISHED" => (0, body),
+        _ => return,
+    };
+    if url.is_empty() || url.contains('\0') {
+        return;
+    }
+    let url = g.intern(url) as usize;
+    let empty = g.intern("") as usize;
+    let (kind, data) = match kind {
+        "START" => (cb::HTML_START_REQUEST, html_payload!(HtmlStartRequestCb {
+            handle: handle, url: url, target: empty, post: empty, is_redirect: redirect,
+        })),
+        "URL" => (cb::HTML_URL_CHANGED, html_payload!(HtmlUrlChangedCb {
+            handle: handle, url: url, post: empty, is_redirect: redirect, title: empty, new_navigation: 1u8,
+        })),
+        _ => (cb::HTML_FINISHED_REQUEST, html_payload!(HtmlFinishedRequestCb {
+            handle: handle, url: url, title: empty,
+        })),
+    };
+    g.post(kind, data);
 }
 
 extern "C" fn html_load_url(_t: This, handle: u32, url: *const c_char, _post: *const c_char) {
-    use std::io::Write;
     let url = unsafe { text(url) }.replace(['\r', '\n'], "");
-    if url.is_empty() {
+    if url.trim().is_empty() {
         return;
     }
-    let Ok(mut map) = html_helpers().lock() else { return };
-    if !map.contains_key(&handle) {
-        if let Some(proc) = spawn_html_helper(handle, (700, 720)) {
-            map.insert(handle, proc);
-        }
+    let mut views = html_views();
+    let Some(view) = views.get_mut(&handle) else { return };
+    if view.input.is_none() {
+        // Reopening a view explicitly supersedes its previous helper's queued
+        // navigation and close. Keep any unconsumed BrowserReady receipt.
+        lock().queue.retain(|(kind, data)| {
+            *kind == cb::API_CALL_COMPLETED || !html_event_matches(*kind, data, Some((handle, view.call)))
+        });
     }
-    if let Some(proc) = map.get_mut(&handle) {
-        let _ = writeln!(proc.stdin, "LOAD {url}");
-        let _ = proc.stdin.flush();
-    }
+    let input = view.input.get_or_insert_with(Arc::default).clone();
+    drop(views);
+    send_html_input(handle, input, None, format_args!("LOAD {url}"));
 }
 
 extern "C" fn html_set_size(_t: This, handle: u32, w: u32, h: u32) {
-    use std::io::Write;
     if w == 0 || h == 0 {
         return;
     }
-    let Ok(mut map) = html_helpers().lock() else { return };
-    if let Some(proc) = map.get_mut(&handle) {
-        if proc.last_size != (w, h) {
-            proc.last_size = (w, h);
-            let _ = writeln!(proc.stdin, "SIZE {w} {h}");
-            let _ = proc.stdin.flush();
+    let mut views = html_views();
+    let Some(view) = views.get_mut(&handle) else { return };
+    // Games can resize immediately after BrowserReady, before the first
+    // navigation. The next helper must inherit this size without starting now.
+    let (w, h) = (w.clamp(320, 3840), h.clamp(240, 2160));
+    if view.size == (w, h) {
+        return;
+    }
+    view.size = (w, h);
+    let Some(input) = view.input.clone() else { return };
+    drop(views);
+    send_html_input(handle, input, Some((w, h)), format_args!("SIZE {w} {h}"));
+}
+
+fn send_html_input(handle: u32, input: HtmlInput, size: Option<(u32, u32)>, args: std::fmt::Arguments<'_>) {
+    let source = Arc::downgrade(&input);
+    let Ok(mut writer) = input.lock() else {
+        return finish_html_helper(handle, &source);
+    };
+    let current_size = || {
+        html_views().get(&handle)
+            .filter(|view| view.owns(&source) && size.is_none_or(|size| view.size == size))
+            .map(|view| view.size)
+    };
+    let Some(initial) = current_size() else { return };
+    if writer.is_none() {
+        // Register before spawning so RemoveBrowser and unrelated views can
+        // proceed while this one waits for the command reader.
+        *writer = spawn_html_helper(handle, initial, source.clone());
+    }
+    if let Some(stdin) = writer.as_mut() {
+        if current_size().is_none() || write_html_command(stdin, args) {
+            return;
         }
+    }
+    finish_html_helper(handle, &source);
+}
+
+fn write_html_command(writer: &mut impl std::io::Write, args: std::fmt::Arguments<'_>) -> bool {
+    writeln!(writer, "{args}").and_then(|_| writer.flush()).is_ok()
+}
+
+// BrowserReady is wrapped in APICallCompleted (call at 0, callback at 8).
+// Never touch Global::current, which may still be borrowed by the game.
+fn html_ready_notice(bytes: &[u8], call: Option<u64>) -> bool {
+    bytes.get(8..12) == Some(cb::HTML_BROWSER_READY.to_le_bytes().as_slice())
+        && call.is_none_or(|id| bytes.starts_with(&id.to_le_bytes()))
+}
+
+fn html_event_matches(callback: i32, bytes: &[u8], target: Option<(u32, u64)>) -> bool {
+    match callback {
+        cb::HTML_START_REQUEST | cb::HTML_URL_CHANGED | cb::HTML_FINISHED_REQUEST | cb::HTML_CLOSE_BROWSER => {
+            target.is_none_or(|(handle, _)| bytes.starts_with(&handle.to_le_bytes()))
+        }
+        cb::API_CALL_COMPLETED => html_ready_notice(bytes, target.map(|(_, call)| call)),
+        _ => false,
     }
 }
 
 extern "C" fn html_remove_browser(_t: This, handle: u32) {
-    use std::io::Write;
-    let Ok(mut map) = html_helpers().lock() else { return };
-    if let Some(mut proc) = map.remove(&handle) {
-        let _ = writeln!(proc.stdin, "CLOSE");
-        let _ = proc.stdin.flush();
+    let mut views = html_views();
+    let Some(view) = views.remove(&handle) else { return };
+    {
+        let mut g = lock();
+        g.calls.remove(&view.call);
+        g.queue.retain(|(kind, data)| !html_event_matches(*kind, data, Some((handle, view.call))));
     }
+    drop(views);
+    close_html_input(view.input);
 }
 
 extern "C" fn html_shutdown(_t: This) -> bool {
-    use std::io::Write;
-    if let Ok(mut map) = html_helpers().lock() {
-        for (_, mut proc) in map.drain() {
-            let _ = writeln!(proc.stdin, "CLOSE");
-            let _ = proc.stdin.flush();
-        }
+    let removed = {
+        let mut views = html_views();
+        let mut g = lock();
+        g.calls.retain(|_, call| call.callback != cb::HTML_BROWSER_READY);
+        g.queue.retain(|(kind, data)| !html_event_matches(*kind, data, None));
+        std::mem::take(&mut *views)
+    };
+    for view in removed.into_values() {
+        close_html_input(view.input);
     }
     true
+}
+
+fn close_html_input<W: std::io::Write>(input: Option<Arc<HtmlPipe<W>>>) {
+    // If a writer is busy, its final drop signals EOF to the helper.
+    let Some(input) = input else { return };
+    let Ok(mut writer) = input.try_lock() else { return };
+    if let Some(stdin) = writer.as_mut() {
+        write_html_command(stdin, format_args!("CLOSE"));
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    #[test]
+    fn html_size_before_first_load_is_saved_without_a_worker() {
+        let this = std::ptr::null_mut();
+        let call = html_create_browser(this, std::ptr::null(), std::ptr::null());
+        let id = u32::from_le_bytes(lock().calls[&call].data.as_slice().try_into().unwrap());
+        html_set_size(this, id, 1280, 800);
+        html_set_size(this, id, 0, 240);
+        assert_eq!(html_views()[&id].size, (1280, 800));
+        html_set_size(this, id, 10, u32::MAX);
+        assert_eq!(html_views()[&id].size, (320, 2160));
+        assert!(html_views()[&id].input.is_none());
+        html_remove_browser(this, id);
+    }
+
+    #[test]
+    fn html_failed_start_posts_one_close_and_leaves_a_retry_possible() {
+        let this = std::ptr::null_mut();
+        let call = html_create_browser(this, std::ptr::null(), std::ptr::null());
+        let id = u32::from_le_bytes(lock().calls[&call].data.as_slice().try_into().unwrap());
+        let source = {
+            let mut views = html_views();
+            Arc::downgrade(views.get_mut(&id).unwrap().input.get_or_insert_with(Arc::default))
+        };
+        finish_html_helper(id, &source);
+        finish_html_helper(id, &source);
+        assert!(html_views()[&id].input.is_none());
+        let count = lock().queue.iter().filter(|(kind, data)| {
+            *kind == cb::HTML_CLOSE_BROWSER && data.as_slice() == id.to_le_bytes()
+        }).count();
+        assert_eq!(count, 1);
+        html_remove_browser(this, id);
+    }
+
+    #[test]
+    fn html_payload_native_layout_across_guest_widths() {
+        use std::mem::{offset_of, size_of};
+        let layout = (
+            size_of::<HtmlStartRequestCb>(), size_of::<HtmlUrlChangedCb>(), size_of::<HtmlFinishedRequestCb>(),
+            offset_of!(HtmlUrlChangedCb, url), offset_of!(HtmlUrlChangedCb, post),
+            offset_of!(HtmlUrlChangedCb, is_redirect), offset_of!(HtmlUrlChangedCb, title),
+            offset_of!(HtmlUrlChangedCb, new_navigation),
+        );
+        let expected = match (usize::BITS, cfg!(windows)) {
+            (32, _) => (20, 24, 12, 4, 8, 12, 16, 20),
+            (64, true) => (40, 48, 24, 8, 16, 24, 32, 40),
+            (64, false) => (32, 36, 20, 4, 12, 20, 24, 32),
+            _ => panic!("unsupported pointer size"),
+        };
+        assert_eq!(layout, expected);
+    }
+
+    #[test]
+    fn html_old_reader_cannot_retire_a_replacement() {
+        let mut view = HtmlView::<Vec<u8>>::new(7);
+        view.input = Some(Arc::default());
+        let old = Arc::downgrade(view.input.as_ref().unwrap());
+        assert!(view.retire(&old));
+        assert!(old.upgrade().is_none());
+        view.input = Some(Arc::default());
+        assert!(!view.retire(&old));
+        assert!(view.input.is_some());
+    }
+
+    #[test]
+    fn html_remove_matches_only_its_own_events_and_ready_call() {
+        let target = Some((4, 99));
+        let mut ready = Bytes::new(16);
+        ready.u64(0, 99).i32(8, cb::HTML_BROWSER_READY).u32(12, 4);
+        assert!(html_event_matches(cb::API_CALL_COMPLETED, &ready.0, target));
+        assert!(!html_event_matches(cb::API_CALL_COMPLETED, &ready.0, Some((5, 100))));
+        assert!(html_event_matches(cb::HTML_CLOSE_BROWSER, &4u32.to_le_bytes(), target));
+        assert!(!html_event_matches(cb::HTML_URL_CHANGED, &5u32.to_le_bytes(), target));
+        assert!(html_event_matches(cb::HTML_URL_CHANGED, &5u32.to_le_bytes(), None));
+        ready.i32(8, 123);
+        assert!(!html_event_matches(cb::API_CALL_COMPLETED, &ready.0, None));
+        assert!(!html_event_matches(cb::API_CALL_COMPLETED, &[], None));
+    }
+
+    #[test]
+    fn html_closed_eof_and_reader_revocation_stop_delivery() {
+        for input in [
+            &b"URL 0 a\nCLOSED\nFINISHED late\n"[..],
+            &b"URL 0 a\nFINISHED fragment"[..],
+            &b"URL 0 a\n\xff\n"[..],
+        ] {
+            let mut events = Vec::new();
+            read_html_events(input, |line| {
+                events.push(line.to_owned());
+                true
+            });
+            assert_eq!(events, ["URL 0 a"]);
+        }
+        let mut calls = 0;
+        read_html_events(&b"READY\nFINISHED late\n"[..], |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn html_linux_payload_preserves_offsets_and_zeroes_padding() {
+        assert_eq!(std::mem::size_of::<HtmlStartRequestCb>(), 32);
+        assert_eq!(std::mem::size_of::<HtmlFinishedRequestCb>(), 20);
+        let data = html_payload!(HtmlUrlChangedCb {
+            handle: 9u32, url: 1usize, post: 2usize, is_redirect: 1u8, title: 3usize, new_navigation: 1u8,
+        });
+        assert_eq!(data.len(), 36);
+        assert_eq!(&data[0..4], &9u32.to_ne_bytes());
+        assert_eq!(&data[4..12], &1usize.to_ne_bytes());
+        assert_eq!(&data[12..20], &2usize.to_ne_bytes());
+        assert_eq!(&data[20..24], &[1, 0, 0, 0]);
+        assert_eq!(&data[24..32], &3usize.to_ne_bytes());
+        assert_eq!(&data[32..], &[1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn html_poll_retries_short_buffer_and_removes_only_consumed_notice() {
+        let null = std::ptr::null();
+        let this = std::ptr::null_mut();
+        let call = html_create_browser(this, null, null);
+        let mut data = [0u8; 4];
+        let mut failed = false;
+        assert!(!call_result(call, data.as_mut_ptr(), 3, cb::HTML_BROWSER_READY, &mut failed));
+        assert!(failed);
+        assert_eq!(data, [0; 4]);
+        assert!(!call_result(call, std::ptr::null_mut(), 4, cb::HTML_BROWSER_READY, &mut failed));
+        assert!(call_result(call, data.as_mut_ptr(), 4, cb::HTML_BROWSER_READY, &mut failed));
+        assert!(!failed);
+        let handle = u32::from_le_bytes(data);
+        assert_ne!(handle, 0);
+        assert!(!lock().queue.iter().any(|(kind, bytes)| {
+            *kind == cb::API_CALL_COMPLETED && html_ready_notice(bytes, Some(call))
+        }));
+        html_remove_browser(this, handle);
+        assert!(!html_views().contains_key(&handle));
+    }
+
+    #[test]
+    fn html_busy_pipe_cancel_and_failed_writer_need_no_child() {
+        let input = Arc::new(Mutex::new(Some(Vec::new())));
+        {
+            let mut writer = input.lock().unwrap();
+            let target = writer.as_mut().unwrap();
+            assert!(write_html_command(target, format_args!("LOAD fixture")));
+            close_html_input(Some(input.clone()));
+            assert_eq!(target.as_slice(), b"LOAD fixture\n");
+        }
+        close_html_input(Some(input.clone()));
+        assert_eq!(input.lock().unwrap().as_deref(), Some(&b"LOAD fixture\nCLOSE\n"[..]));
+        let mut full = &mut [0u8; 0][..];
+        assert!(!write_html_command(&mut full, format_args!("LOAD fixture")));
+    }
+
+    #[test]
+    fn html_remove_before_poll_keeps_other_view_navigation() {
+        let create = || {
+            let call = html_create_browser(std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
+            let id = u32::from_le_bytes(lock().calls[&call].data.as_slice().try_into().unwrap());
+            (id, call)
+        };
+        let first = create();
+        let second = create();
+        {
+            let mut g = lock();
+            post_html_event(&mut g, first.0, "START 0 fixture");
+            post_html_event(&mut g, second.0, "URL 1 fixture");
+            post_html_event(&mut g, second.0, "FINISHED fixture");
+        }
+        html_remove_browser(std::ptr::null_mut(), first.0);
+        {
+            let g = lock();
+            assert!(!g.calls.contains_key(&first.1));
+            assert!(g.calls.contains_key(&second.1));
+            let events = |target| {
+                g.queue.iter()
+                    .filter(|(k, data)| html_event_matches(*k, data, Some(target)))
+                    .map(|(k, _)| *k)
+                    .collect::<Vec<_>>()
+            };
+            assert!(events(first).is_empty());
+            assert_eq!(events(second), [cb::API_CALL_COMPLETED, cb::HTML_URL_CHANGED, cb::HTML_FINISHED_REQUEST]);
+        }
+        html_remove_browser(std::ptr::null_mut(), second.0);
+    }
 }
 
 /// `<Steam>/userdata/<account id>/<app id>`.
@@ -678,12 +999,23 @@ pub fn call_result(call: u64, buf: *mut u8, size: i32, expected: i32, failed: *m
         put(failed, true);
         return false;
     }
+    // A partial browser handle cannot be used for LoadURL or RemoveBrowser.
+    // Keep this receipt available for a retry with a full buffer.
+    let browser_ready = c.callback == cb::HTML_BROWSER_READY;
+    if browser_ready && (buf.is_null() || size < 4) {
+        put(failed, true);
+        return false;
+    }
     let n = c.data.len().min(size.max(0) as usize);
     if !buf.is_null() {
         unsafe { std::ptr::copy_nonoverlapping(c.data.as_ptr(), buf, n) };
     }
     put(failed, c.failed);
     g.calls.remove(&call);
+    if browser_ready {
+        // Direct polling may finish before the next callback pump.
+        g.queue.retain(|(kind, data)| *kind != cb::API_CALL_COMPLETED || !html_ready_notice(data, Some(call)));
+    }
     true
 }
 
