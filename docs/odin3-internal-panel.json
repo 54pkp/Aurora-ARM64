@@ -1,0 +1,1715 @@
+{
+  "input_sha256": "33a419e387aae6995579b1ad360d4180c838bdc2025abb41a968007c44f9f569",
+  "seconds": 91.7,
+  "brightness_restored": true,
+  "phase_order": [
+    "full",
+    "menu",
+    "resumed"
+  ],
+  "planes_columns": [
+    "id",
+    "format",
+    "kms_rotation",
+    "modifier",
+    "width",
+    "height",
+    "dst_width",
+    "dst_height"
+  ],
+  "percentiles": [
+    50,
+    95,
+    99
+  ],
+  "latency_ms": "probe submission to presentation, not end-to-end input",
+  "runs": [
+    {
+      "compositor": "sway-vk",
+      "variant": "stock",
+      "pre_rotated": false,
+      "output_hz": 120,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 22.086,
+      "teardown_ms": 266.29,
+      "first_zero_after_close_ms": null,
+      "sustained_zero_after_close_ms": null,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 600,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "vsync": 600,
+        "hw_clock": 600,
+        "hw_completion": 600
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.325,
+            8.326
+          ],
+          "latency_ms": [
+            2.977,
+            3.77,
+            3.828
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            0.85,
+            1.408,
+            1.454
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 215,
+          "presented": 215,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 215,
+          "long": 0,
+          "interval_ms": [
+            8.323,
+            8.327,
+            8.328
+          ],
+          "latency_ms": [
+            6.541,
+            7.59,
+            7.639
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 1.43,
+      "pss_kib": [
+        54567,
+        54568,
+        54568
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "kwin",
+      "exit_code": 1
+    },
+    {
+      "compositor": "sway",
+      "variant": "stock",
+      "pre_rotated": false,
+      "output_hz": 120,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 34.994,
+      "teardown_ms": 266.71,
+      "first_zero_after_close_ms": null,
+      "sustained_zero_after_close_ms": null,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 599,
+        "discarded": 1,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "vsync": 599,
+        "hw_clock": 599,
+        "hw_completion": 599
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.327,
+            8.329
+          ],
+          "latency_ms": [
+            0.472,
+            1.123,
+            1.151
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 107,
+          "presented": 107,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 107,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.328,
+            8.33
+          ],
+          "latency_ms": [
+            7.022,
+            7.472,
+            7.495
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 213,
+          "presented": 213,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 213,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.328,
+            8.329
+          ],
+          "latency_ms": [
+            4.929,
+            5.791,
+            5.869
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 2.13,
+      "pss_kib": [
+        64891,
+        64870,
+        64870
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway-vk",
+      "variant": "on",
+      "pre_rotated": false,
+      "output_hz": 120,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 28.453,
+      "teardown_ms": 278.747,
+      "first_zero_after_close_ms": 7.645,
+      "sustained_zero_after_close_ms": 7.645,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 598,
+        "discarded": 2,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 408,
+        "vsync": 598,
+        "hw_clock": 598,
+        "hw_completion": 598
+      },
+      "phases": {
+        "full": {
+          "submitted": 149,
+          "presented": 149,
+          "zero": 149,
+          "longest_zero": 149,
+          "hardware": 149,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            5.523,
+            6.316,
+            6.391
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 149,
+            "expected": 149,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              8
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              8,
+              "0x0500000000000001",
+              1920,
+              1080,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 105,
+          "presented": 105,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 105,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.327,
+            8.327
+          ],
+          "latency_ms": [
+            3.442,
+            3.96,
+            4.006
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 105,
+            "expected": 105,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 213,
+          "presented": 213,
+          "zero": 213,
+          "longest_zero": 213,
+          "hardware": 213,
+          "long": 0,
+          "interval_ms": [
+            8.323,
+            8.326,
+            8.328
+          ],
+          "latency_ms": [
+            1.174,
+            2.201,
+            2.25
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 213,
+            "expected": 213,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              8
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              8,
+              "0x0500000000000001",
+              1920,
+              1080,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 1.42,
+      "pss_kib": [
+        54960,
+        54960,
+        54960
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway-vk",
+      "variant": "off",
+      "pre_rotated": false,
+      "output_hz": 120,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 24.674,
+      "teardown_ms": 266.546,
+      "first_zero_after_close_ms": null,
+      "sustained_zero_after_close_ms": null,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 600,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "vsync": 600,
+        "hw_clock": 600,
+        "hw_completion": 600
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            6.197,
+            6.974,
+            7.048
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 148,
+            "expected": 148,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.325,
+            8.326
+          ],
+          "latency_ms": [
+            4.023,
+            4.621,
+            4.674
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 106,
+            "expected": 106,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 215,
+          "presented": 215,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 215,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            1.307,
+            2.469,
+            2.556
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 215,
+            "expected": 215,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 1.43,
+      "pss_kib": [
+        54948,
+        54948,
+        54948
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway-vk",
+      "variant": "off",
+      "pre_rotated": true,
+      "output_hz": 120,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 3,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 21.913,
+      "teardown_ms": 266.933,
+      "first_zero_after_close_ms": 5.118,
+      "sustained_zero_after_close_ms": 5.118,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 599,
+        "discarded": 1,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 408,
+        "vsync": 599,
+        "hw_clock": 599,
+        "hw_completion": 599
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 148,
+          "longest_zero": 148,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.323,
+            8.327,
+            8.329
+          ],
+          "latency_ms": [
+            3.914,
+            4.594,
+            4.679
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 148,
+            "expected": 148,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.326,
+            8.329,
+            8.329
+          ],
+          "latency_ms": [
+            2.279,
+            2.655,
+            2.695
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 106,
+            "expected": 106,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 215,
+          "presented": 215,
+          "zero": 215,
+          "longest_zero": 215,
+          "hardware": 215,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.328,
+            8.329
+          ],
+          "latency_ms": [
+            0.389,
+            1.2,
+            1.248
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 215,
+            "expected": 215,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 1.78,
+      "pss_kib": [
+        54516,
+        54516,
+        54516
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway",
+      "variant": "on",
+      "pre_rotated": false,
+      "output_hz": 120,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 34.155,
+      "teardown_ms": 266.327,
+      "first_zero_after_close_ms": 5.334,
+      "sustained_zero_after_close_ms": 5.334,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 599,
+        "discarded": 1,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 407,
+        "vsync": 599,
+        "hw_clock": 599,
+        "hw_completion": 599
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 148,
+          "longest_zero": 148,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.327,
+            8.328
+          ],
+          "latency_ms": [
+            7.483,
+            8.091,
+            8.159
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 148,
+            "expected": 148,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              8
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              8,
+              "0x0500000000000001",
+              1920,
+              1080,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.323,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            5.578,
+            6.121,
+            6.158
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 106,
+            "expected": 106,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 214,
+          "presented": 214,
+          "zero": 214,
+          "longest_zero": 214,
+          "hardware": 214,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.328,
+            8.329
+          ],
+          "latency_ms": [
+            3.094,
+            4.088,
+            4.132
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 214,
+            "expected": 214,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              8
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              8,
+              "0x0500000000000001",
+              1920,
+              1080,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 2.84,
+      "pss_kib": [
+        64691,
+        64666,
+        64666
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway",
+      "variant": "stock",
+      "pre_rotated": true,
+      "output_hz": 120,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 3,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 33.241,
+      "teardown_ms": 266.302,
+      "first_zero_after_close_ms": 4.742,
+      "sustained_zero_after_close_ms": 4.742,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 599,
+        "discarded": 1,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 407,
+        "vsync": 599,
+        "hw_clock": 599,
+        "hw_completion": 599
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 148,
+          "longest_zero": 148,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.323,
+            8.326,
+            8.328
+          ],
+          "latency_ms": [
+            6.749,
+            7.503,
+            7.569
+          ],
+          "verdict": "primary-consistent",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.328,
+            8.329
+          ],
+          "latency_ms": [
+            4.899,
+            5.357,
+            5.412
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 214,
+          "presented": 214,
+          "zero": 214,
+          "longest_zero": 214,
+          "hardware": 214,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.327,
+            8.328
+          ],
+          "latency_ms": [
+            2.618,
+            3.569,
+            3.656
+          ],
+          "verdict": "primary-consistent",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 2.49,
+      "pss_kib": [
+        66523,
+        66498,
+        66498
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway-vk",
+      "variant": "stock",
+      "pre_rotated": true,
+      "output_hz": 120,
+      "buffer": [
+        1080,
+        1920
+      ],
+      "wl_transform": 3,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 21.665,
+      "teardown_ms": 266.629,
+      "first_zero_after_close_ms": 13.2,
+      "sustained_zero_after_close_ms": 13.2,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 599,
+        "discarded": 1,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 409,
+        "vsync": 599,
+        "hw_clock": 599,
+        "hw_completion": 599
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 148,
+          "longest_zero": 148,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.327,
+            8.329
+          ],
+          "latency_ms": [
+            3.059,
+            3.71,
+            3.744
+          ],
+          "verdict": "primary-consistent",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.324,
+            8.326,
+            8.328
+          ],
+          "latency_ms": [
+            1.273,
+            1.722,
+            1.762
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 215,
+          "presented": 215,
+          "zero": 215,
+          "longest_zero": 215,
+          "hardware": 215,
+          "long": 0,
+          "interval_ms": [
+            8.322,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            7.124,
+            8.184,
+            8.271
+          ],
+          "verdict": "primary-consistent",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR30",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 1.43,
+      "pss_kib": [
+        54632,
+        54632,
+        54632
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway-vk",
+      "variant": "stock",
+      "pre_rotated": false,
+      "output_hz": 60,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 38.56,
+      "teardown_ms": 266.395,
+      "first_zero_after_close_ms": null,
+      "sustained_zero_after_close_ms": null,
+      "streak_frames": 15,
+      "totals": {
+        "submitted": 300,
+        "presented": 300,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "vsync": 300,
+        "hw_clock": 300,
+        "hw_completion": 300
+      },
+      "phases": {
+        "full": {
+          "submitted": 74,
+          "presented": 74,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 74,
+          "long": 0,
+          "interval_ms": [
+            16.643,
+            16.647,
+            16.648
+          ],
+          "latency_ms": [
+            13.178,
+            13.987,
+            14.06
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 53,
+          "presented": 53,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 53,
+          "long": 0,
+          "interval_ms": [
+            16.642,
+            16.647,
+            16.649
+          ],
+          "latency_ms": [
+            10.892,
+            11.472,
+            11.524
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 107,
+          "presented": 107,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 107,
+          "long": 0,
+          "interval_ms": [
+            16.642,
+            16.646,
+            16.647
+          ],
+          "latency_ms": [
+            8.095,
+            9.339,
+            9.431
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 0.71,
+      "pss_kib": [
+        54472,
+        54472,
+        54472
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway",
+      "variant": "stock",
+      "pre_rotated": false,
+      "output_hz": 60,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        10,
+        10,
+        10
+      ],
+      "alpha_bits": 0,
+      "opening_ms": 43.73,
+      "teardown_ms": 266.701,
+      "first_zero_after_close_ms": null,
+      "sustained_zero_after_close_ms": null,
+      "streak_frames": 15,
+      "totals": {
+        "submitted": 300,
+        "presented": 300,
+        "discarded": 0,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 0,
+        "vsync": 300,
+        "hw_clock": 300,
+        "hw_completion": 300
+      },
+      "phases": {
+        "full": {
+          "submitted": 74,
+          "presented": 74,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 74,
+          "long": 0,
+          "interval_ms": [
+            16.646,
+            16.651,
+            16.653
+          ],
+          "latency_ms": [
+            16.996,
+            17.744,
+            17.808
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 54,
+          "presented": 54,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 54,
+          "long": 0,
+          "interval_ms": [
+            16.645,
+            16.652,
+            16.653
+          ],
+          "latency_ms": [
+            15.112,
+            15.686,
+            15.727
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            16.644,
+            16.648,
+            16.65
+          ],
+          "latency_ms": [
+            12.698,
+            13.765,
+            13.855
+          ],
+          "verdict": "no-zero-copy",
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 1.41,
+      "pss_kib": [
+        66546,
+        66522,
+        66522
+      ],
+      "atomic_failures": 0
+    },
+    {
+      "compositor": "sway-vk",
+      "variant": "on",
+      "pre_rotated": false,
+      "output_hz": 120,
+      "buffer": [
+        1920,
+        1080
+      ],
+      "wl_transform": 0,
+      "rgb_bits": [
+        8,
+        8,
+        8
+      ],
+      "alpha_bits": 8,
+      "opening_ms": 30.31,
+      "teardown_ms": 266.51,
+      "first_zero_after_close_ms": 9.307,
+      "sustained_zero_after_close_ms": 159.077,
+      "streak_frames": 30,
+      "totals": {
+        "submitted": 600,
+        "presented": 594,
+        "discarded": 6,
+        "timed_out": 0,
+        "missed_slots": 0,
+        "zero_copy": 406,
+        "vsync": 594,
+        "hw_clock": 594,
+        "hw_completion": 594
+      },
+      "phases": {
+        "full": {
+          "submitted": 148,
+          "presented": 148,
+          "zero": 148,
+          "longest_zero": 148,
+          "hardware": 148,
+          "long": 0,
+          "interval_ms": [
+            8.321,
+            8.325,
+            8.326
+          ],
+          "latency_ms": [
+            4.021,
+            4.87,
+            4.961
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 148,
+            "expected": 148,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 3,
+            "requested_rotation": [
+              8
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "AR24",
+              8,
+              "0x0500000000000001",
+              1920,
+              1080,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "menu": {
+          "submitted": 106,
+          "presented": 106,
+          "zero": 0,
+          "longest_zero": 0,
+          "hardware": 106,
+          "long": 0,
+          "interval_ms": [
+            8.321,
+            8.324,
+            8.326
+          ],
+          "latency_ms": [
+            1.813,
+            2.384,
+            2.445
+          ],
+          "verdict": "no-zero-copy",
+          "flips": {
+            "state": "aligned",
+            "matched": 106,
+            "expected": 106,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 2,
+            "requested_rotation": [
+              0
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "XR24",
+              1,
+              "0x0500000000000001",
+              1080,
+              1920,
+              1080,
+              1920
+            ]
+          ]
+        },
+        "resumed": {
+          "submitted": 214,
+          "presented": 213,
+          "zero": 213,
+          "longest_zero": 178,
+          "hardware": 213,
+          "long": 1,
+          "interval_ms": [
+            8.321,
+            8.326,
+            8.327
+          ],
+          "latency_ms": [
+            7.268,
+            8.487,
+            8.587
+          ],
+          "verdict": "primary-consistent",
+          "flips": {
+            "state": "aligned",
+            "matched": 213,
+            "expected": 213,
+            "snapshots": 4,
+            "duplicate": 0,
+            "framebuffers": 4,
+            "requested_rotation": [
+              8
+            ]
+          },
+          "observations": 4,
+          "planes": [
+            [
+              47,
+              "AR24",
+              8,
+              "0x0500000000000001",
+              1920,
+              1080,
+              1080,
+              1920
+            ]
+          ]
+        }
+      },
+      "cpu_one_core_pct": 2.13,
+      "pss_kib": [
+        54920,
+        54920,
+        54920
+      ],
+      "atomic_failures": 0
+    }
+  ]
+}

@@ -17,6 +17,7 @@ pub(crate) mod color;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
 pub(crate) mod text_target;
+mod plan;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELPER: &str = "--odin-sway-ready";
@@ -34,6 +35,7 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
                 .build()?
                 .block_on(supervise(settings))
         })()),
+        "--odin-display-plan" => Some(plan::report(&args[1..])),
         "--odin-color-check" if args.len() == 1 => Some(color::replay()),
         "--odin-color-model" if args.len() == 1 => Some(color::model()),
         "--odin-color-tables" if args.len() == 2 => Some(color::stream(&args[1])),
@@ -47,6 +49,7 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
 struct Settings {
     headless: bool,
     vulkan: bool,
+    stock: bool,
     lab: Option<bool>,
     transform: u16,
     hz: u16,
@@ -63,6 +66,7 @@ impl Settings {
         let mut s = Settings {
             headless,
             vulkan: false,
+            stock: false,
             lab: None,
             transform: 90,
             hz: 120,
@@ -70,8 +74,9 @@ impl Settings {
         for flag in args {
             match flag {
                 "--vulkan" => s.vulkan = true,
-                "--lab-on" if s.lab.is_none() => s.lab = Some(true),
-                "--lab-off" if s.lab.is_none() => s.lab = Some(false),
+                "--stock" if s.lab.is_none() => s.stock = true,
+                "--lab-on" if !s.stock && s.lab.is_none() => s.lab = Some(true),
+                "--lab-off" if !s.stock && s.lab.is_none() => s.lab = Some(false),
                 "--reverse" => s.transform = 270,
                 "--60hz" => s.hz = 60,
                 _ => return Err("unknown or conflicting Sway option".into()),
@@ -244,7 +249,22 @@ fn finished(name: &str, status: ExitStatus) -> Result<()> {
     Ok(())
 }
 
-async fn supervise(settings: Settings) -> Result<()> {
+async fn supervise(request: Settings) -> Result<()> {
+    let exe = env::current_exe()?;
+    let plan = plan::select(request, exe.parent().ok_or("missing application directory")?);
+    let mut retryable = false;
+    let first = run_once(plan, &mut retryable).await;
+    if first.is_err() && request != plan && retryable {
+        // No client was launched. The previous child has exited or could
+        // not be spawned. Never replace an active session or restart a game.
+        eprintln!("aurora-sway: private display startup failed, trying stock Sway once");
+        return run_once(request, &mut retryable).await;
+    }
+    first
+}
+
+async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
+    *retryable = false;
     let exe = env::current_exe()?;
     let root = exe.parent().ok_or("missing application directory")?;
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("no runtime directory")?);
@@ -270,6 +290,7 @@ async fn supervise(settings: Settings) -> Result<()> {
         .env("DISABLE_LSFG_SGSR", "1")
         .env("WLR_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
         .env_remove("WLR_ODIN_SCANOUT_ROTATION")
+        .env_remove("WLR_ODIN_TRACE_FLIPS")
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("LD_PRELOAD")
         .env_remove("WLR_DRM_DEVICES")
@@ -290,7 +311,8 @@ async fn supervise(settings: Settings) -> Result<()> {
             cmd.env("WLR_ODIN_SCANOUT_ROTATION", "1");
         }
     }
-    let mut sway = spawn(&mut cmd)?;
+    let mut sway = spawn(&mut cmd).inspect_err(|_| *retryable = true)?;
+    let mut started = false;
     let pid = sway.id().ok_or("missing compositor pid")?;
     let result = async {
         let displays = tokio::select! {
@@ -311,10 +333,12 @@ async fn supervise(settings: Settings) -> Result<()> {
             .env("SWAYSOCK", displays.ipc)
             .env("WAYLAND_DISPLAY", displays.wayland)
             .env_remove("WLR_ODIN_SCANOUT_ROTATION")
+            .env_remove("WLR_ODIN_TRACE_FLIPS")
             .env_remove("DISPLAY");
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);
         }
+        started = true;
         let mut app = spawn(&mut client)?;
         let app_pid = app.id().ok_or("no Aurora pid")?;
         eprintln!("aurora-sway: display ownership verified");
@@ -331,6 +355,7 @@ async fn supervise(settings: Settings) -> Result<()> {
     }
     .await;
     stop(&mut sway).await?;
+    *retryable = !started;
     result
 }
 
@@ -345,6 +370,8 @@ mod tests {
             vec!["--vulkan"],
             vec!["--virtual", "--drm"],
             vec!["--drm", "--lab-on", "--lab-off"],
+            vec!["--drm", "--stock", "--lab-on"],
+            vec!["--drm", "--lab-off", "--stock"],
             vec!["--virtual", "; exec anything"],
         ] {
             assert!(Settings::parse(&bad).is_err());

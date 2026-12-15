@@ -93,11 +93,11 @@
 +}
 +
 +bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag) {
-+	if (!wlr_output_is_drm(output)) {
++	if (!wlr_output_is_drm(output) || !output->name || strcmp(output->name, "DSI-1") != 0) {
 +		return false;
 +	}
 +	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
-+	return conn->backend->iface == &atomic_iface && !conn->backend->parent &&
++	return output->width == 1080 && output->height == 1920 && conn->backend->iface == &atomic_iface && !conn->backend->parent &&
 +		!conn->backend->mgpu_renderer.wlr_rend && conn->crtc &&
 +		conn->crtc->primary && conn->crtc->primary->props.rotation &&
 +		(conn->crtc->primary->odin_rotations & odin_drm_rotation(flag));

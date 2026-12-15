@@ -85,6 +85,12 @@ Valve 将[客户端语言](https://partner.steamgames.com/doc/api/ISteamUtils#Ge
 
 [固定测试窗口](../tools/odin3-present.c) 在虚拟 Sway 使用 `--rehearse --text submit|cancel|change|protected|absent` 核对实际收取次数、焦点和关闭。只在临时根目录和虚拟输出带固定演示参数时接受测试阶段。Steamworks 请求回调、XWayland、Wine 等需独立验证。
 
+[c6a09e4 的 ARM64 验证](https://github.com/54pkp/Aurora-ARM64/actions/runs/49430744654)把切语言布局加入拼音演练。Sway GLES2 60 Hz、Sway Vulkan 和 KWin 120 Hz 三组各 25 步。组合中切至英文、俄文再回中文时保留已插入文字并清空未选的拼音。手柄按键会随组合状态切换标签。
+
+[原版 Sway 1.12](https://github.com/swaywm/sway/blob/1.12/sway/input/text_input.c) 的输入法断开时会通知输入框 leave，即使窗口仍有键盘焦点。探针另用窗口树独立验证可见性、焦点和应用身份。实测窗口先聚焦、后创建首个 text-input-v3 时会等待下一次焦点变化。第一次测试出现等待提示，临时虚拟工作区移走再返回后可收到文字。在 [Sway 私有构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49432754318)中加了[针对首个输入对象的修正](../packaging/odin3/experiments/sway-1.12-text-input.patch)。只允许已有键盘焦点的同一 Wayland 客户端，且没有其他已激活或等待激活的输入框。不会从其他窗口抢焦点。提交前的 [Wayland 同步](../apps/desktop/src/odin_layer/text.rs)监听退出并以 320 ms 为限。合成器在 [wlroots 0.20.2](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/types/wlr_input_method_v2.c#L86-106) 中丢弃过期序号。
+
+[286c376](https://github.com/54pkp/Aurora-ARM64/actions/runs/49432754326) 的 232 项测试通过，1 项忽略。Odin 3 的 11 组独立窗口验收使用[同一提交的接收程序](https://github.com/54pkp/Aurora-ARM64/actions/runs/49432754295)。标准 Sway GLES2 60 Hz 在窗口映射前声明输入框，私有 Sway Vulkan 120 Hz 使用 `--lab on` 并对有字段的项目加 `--late-field`。两组分别测确认、取消、切至第二个全屏输入窗口、受保护字段、无字段。私有 GLES2 60 Hz 用 `--lab off --late-field` 另测确认。3 次确认均仅收取一次完整 UTF-8，8 次其他操作均未收到文字。两次切窗均确认第二个窗口取得焦点，未收到上个窗口的草稿。每轮关闭后程序有 36 个文件描述符，检查了 51 或 61 个临时文件及程序日志。未触碰正式账号、真实手柄和游戏。独立 Wayland 输入框与游戏调用的专门对话框分开计分。
+
 ## 游戏键盘复现方案
 
 1. **先做无存档的测试程序。** 针对本仓库支持的每个接口版本核对参数、返回值、回调编号、结构布局、对齐、尾零和两个关闭方法。用独立样例分别触发对话框、浮动和手动路径。公开页面未说明的行为保留为待测项。旧版缺少的方法不插入接口表。

@@ -27,6 +27,7 @@ jobs:
       - name: Check isolated presentation accounting and packaging guards
         run: |
           python3 tools/test_odin3_scanout.py
+          python3 tools/test_odin3_panel_report.py
           python3 -B tools/test_odin3_lsfg.py Contract
           python3 -B tools/test_odin3_layer.py
       - name: Install native build and display dependencies

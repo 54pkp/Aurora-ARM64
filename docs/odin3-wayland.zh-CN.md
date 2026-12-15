@@ -1,6 +1,6 @@
 # Odin 3 的原生 Wayland 游戏会话
 
-2026-12-15。当前以掌机已有的 **KWin Wayland 独立会话**为基线，优先验证 Sway。最终依据[同机对照](odin3-compositors.zh-CN.md)选择，先验收原生直出和功能完整性。目标由独立合成器通过 DRM/KMS 管理实体屏幕，Aurora 是主界面。会话不启动 Gamescope 或 Plasma 桌面。游戏优先使用自身支持的窗口系统，旧游戏通过 Xwayland 进入同一个合成器。
+2026-12-15。已完成[首轮内屏直出](odin3-compositors.zh-CN.md#odin-3-首轮内屏实测)。开发版独立会话优先 Sway Vulkan，保留 KWin Wayland 作对照。最终依据[同机对照](odin3-compositors.zh-CN.md)选择，先验收原生直出和功能完整性。目标由独立合成器通过 DRM/KMS 管理实体屏幕，Aurora 是主界面。会话不启动 Gamescope 或 Plasma 桌面。游戏优先使用自身支持的窗口系统，旧游戏通过 Xwayland 进入同一个合成器。
 
 ## 选择依据
 
@@ -48,7 +48,9 @@ python3 tools/odin3-wayland-probe.py /path/to/unpacked/Aurora-Linux-aarch64
 
 [会话管理进程](../apps/desktop/src/odin_sway.rs)使用私有配置启动与系统分开的 Sway 1.12。启动时从合成器取得 Wayland 和 IPC 地址，并核对两个 Unix 套接字的对端 PID、UID。Aurora 单独继承筛选出的显示地址。实验开关和实验库目录仅传给 Sway。无图形环境、专用登录会话、已确认的回退入口均就绪后才可以进行实体屏幕测试。隔离模式拒绝 KMS 节点、实体输入和系统总线，正常入口拒绝已有的图形会话。
 
-打包时将原版 Sway 目录内容置于 Aurora 安装目录的 `libexec/sway/`，可选实验包放在 `libexec/sway-rotation/`。两份均保留许可证。默认使用原版、GLES2、120 Hz、1 倍缩放。Sway 的 90° 和 270° 分别做单独试验，应用层旋转、KMS 的 rotation 掩码与实际手持方向必须分别核实。
+打包时将原版 Sway 目录内容置于 Aurora 安装目录的 `libexec/sway/`，可选实验包放在 `libexec/sway-rotation/`。两份均保留许可证。[启动选择](../apps/desktop/src/odin_sway/plan.rs)只在独立入口 `start-aurora-sway --drm` 且命中本机兼容标识、MSM 显示驱动、唯一内屏 DSI-1、1080×1920、120 Hz、Sway 90° 和私有包齐备的条件时，优先 Vulkan 和硬件旋转。显示驱动仍须接受当前缓冲区的 KMS 测试。窗口覆盖、缩放、裁切、半透明、色彩处理等可能回到合成。回退用 `--drm --stock`，也可指定原版 `--drm --stock --vulkan`。原有 `--lab-on`、`--lab-off`、`--vulkan` 等显式选项继续覆盖自动选择。已启动的 Aurora 不会自动重启，自动候选在客户端启动前失败且合成器已清理时，允许原版重试一次。未修改默认登录会话。
+
+只读诊断 `./aurora --odin-display-plan --drm` 输出启动器预选、渲染器与旋转候选。诊断不打开显示、不连接用户会话，`physical` 始终为空。原版和私有包的区别单独列出。应用旋转、KMS 的 rotation 掩码、手持时的实际方向和触控坐标需分别核实。
 
 | 2026-12-15 实验 | 结论 |
 | --- | --- |
