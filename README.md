@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 15 December 2026** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 15 Dec 2026, 09:35 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 The ARM64 package, native Wayland interface, internal display scanout under specific conditions and original Decky plugin interfaces have run on the handheld. **A full session with a real game still needs verification.** Keep your current launcher available. Aurora requires confirmation each time it needs to open the official Steam UI.
 
@@ -18,23 +18,27 @@ The ARM64 package, native Wayland interface, internal display scanout under spec
 
 ## Overall progress
 
+**Desktop feature port.** [19 upstream features](docs/odin3-core-coverage.zh-CN.md) have an entry point or implementation on ARM64. These range from sign-in and library management to game launch and cloud saves. Full workflows still need testing. Upstream lists Remote Play and Game Recording as unsupported.
+
+**Handheld game mode.** The checklist below tracks device verification separately. The latest [verified Linux ARM64 build](https://github.com/54pkp/Aurora-ARM64/actions/runs/49506997305) passed 818 Rust tests with 2 ignored. A full game session on the handheld remains the next milestone.
+
 <!-- odin3-progress:begin -->
 
-**12/118 acceptance checks passed (10.2%).** 51 in development, 36 untested and 19 with known gaps.
+**12/118 acceptance checks passed (10.2%).** 71 in development, 16 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Builds, sessions and rollback | 7 | 2 | 2 | 3 | 0 |
+| Builds, sessions and rollback | 7 | 2 | 3 | 2 | 0 |
 | Wayland, direct scanout and HDR | 23 | 8 | 13 | 1 | 1 |
-| Accounts, offline mode and Chinese support | 11 | 0 | 7 | 4 | 0 |
-| Home, library and installation | 11 | 0 | 6 | 5 | 0 |
-| Game launch, overlay and cloud saves | 17 | 0 | 6 | 10 | 1 |
-| Controllers and in-game keyboard | 5 | 0 | 3 | 2 | 0 |
-| System controls, performance and suspend | 9 | 0 | 5 | 4 | 0 |
-| Store, social features and community | 8 | 0 | 1 | 7 | 0 |
+| Accounts, offline mode and Chinese support | 11 | 0 | 10 | 1 | 0 |
+| Home, library and installation | 11 | 0 | 10 | 1 | 0 |
+| Game launch, overlay and cloud saves | 17 | 0 | 10 | 6 | 1 |
+| Controllers and in-game keyboard | 5 | 0 | 5 | 0 | 0 |
+| System controls, performance and suspend | 9 | 0 | 6 | 3 | 0 |
+| Store, social features and community | 8 | 0 | 6 | 2 | 0 |
 | Decky Loader and plugin UI host | 6 | 2 | 3 | 0 | 1 |
 | Plugin features and interoperability | 21 | 0 | 5 | 0 | 16 |
-| **Total** | 118 | 12 | 51 | 36 | 19 |
+| **Total** | 118 | 12 | 71 | 16 | 19 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
@@ -46,17 +50,19 @@ The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-
 
 | Module | Current evidence | Next check |
 | --- | --- | --- |
-| [Builds and sessions](docs/odin3-wayland.zh-CN.md) | [ARM64 build `13c7886`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49457078018) passed 475 Rust tests with 2 ignored. The [package checker](tools/odin3-bundle-check/README.zh-CN.md) validated the base and handheld archives and rejected both with no space available. | Cold boot, failed upgrade, rollback and logout |
+| [Builds and sessions](docs/odin3-wayland.zh-CN.md) | [Build `5600fa8`](https://github.com/54pkp/Aurora-ARM64/commit/5600fa87e0be678c9718c3d9253df929b5294147) produced a verified ARM64 archive. The [package checker](tools/odin3-bundle-check/README.zh-CN.md) covers both archives and insufficient space. | Cold boot, failed upgrade, rollback and logout |
 | [Direct scanout](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | In a Sway Vulkan hardware rotation test, the panel scanned out 149/149 frames directly before the menu opened, 0/105 while open and 213/213 after closing. | Repeat on KWin and compare game frame times and power on the physical display |
 | [Auto HDR and frame generation](docs/odin3-hdr.zh-CN.md) | Both Sway Vulkan and KWin advertised PQ input on virtual outputs. The plugin menu returned focus with LSFG and SGSR enabled together. | Verify panel color, generated frames and direct scanout in the same run |
-| [Sign-in and language](docs/odin3-keyboard-research.zh-CN.md) | An earlier build signed in by QR code. The Simplified Chinese UI includes offline Pinyin, phrase candidates and paging. Input history is off by default. | Account changes, offline recovery and in-game naming fields |
-| [Home, library and installs](docs/odin3-library.zh-CN.md) | Search uses Chinese, Pinyin and English. Downloads recheck the selected drive and peak space. Missing media leaves the job on hold. Shortcut import is opt-in and never writes back to Steam. | Remount an SD card, resume downloads in both libraries, update, move and verify files |
+| [Accounts and language](docs/odin3-keyboard-research.zh-CN.md) | An earlier build signed in by QR code. Switching accounts cancels outstanding login attempts and retires stale Family views. The UI remembers the chosen language. Offline Pinyin supports phrases and paging with history off by default. | Reconnect offline accounts and test game naming fields |
+| [Library and storage](docs/odin3-library.zh-CN.md) | Unassigned collections stay local and separate. Shortcut import requires selection and never writes back to Steam. The installer stages files per download and preserves files shared with retained depots. Replacement is atomic per file. | Interrupt an update, remount the SD card and verify both libraries. Whole-game recovery after power loss is unverified. |
 | [Launching games](docs/odin3-launch-check.zh-CN.md) | Launch options, FEX and Proton graphics samples, [window focus](docs/odin3-window-focus.zh-CN.md) and [prefix cleanup](docs/odin3-prefix-helper.zh-CN.md) have test coverage. Sway checks window and process ownership. | Test *VVVVVV* on SD and *TUNIC* on internal storage through the title screen, controls, menu and exit |
-| [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | SDL3 diagnostics, button combinations, [text input](docs/odin3-web-input.zh-CN.md) and protected fields have tests. | Physical buttons, touch, rumble, reconnect and input handoff |
+| [Windows game components](crates/steamclient/src/lib.rs) | Both 32-bit and 64-bit standalone builds passed local, offline checks on Windows. The standard ARM64 package omits these DLLs. | Verify packaging and per-game selection before loading them under Proton |
+| [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | Layouts and rumble are tied to the selected controller. Tests cover controller navigation, [text input](docs/odin3-web-input.zh-CN.md) and protected fields. | Physical buttons, touch, rumble, reconnect and input handoff |
 | [System controls and suspend](docs/odin3-resume.zh-CN.md) | Aurora listens to logind. Synthetic tests cover wake input, keyboard cancellation, audio and brightness readback. | Verify the controller, focus, audio and screen after suspend and under load |
-| [Online services](docs/odin3-cloud-chat.zh-CN.md) | Chat drafts are separate for each account and conversation. Picking a Pinyin candidate does not send the draft. Cloud sync respects global, per-game and one-session choices. | Reconnect, cloud conflicts, friends, store, community and achievements |
+| [Cloud saves](docs/odin3-cloud-chat.zh-CN.md) | Deferred uploads recheck the account, local contents and remote version. File deletion requires confirmation against a fresh list. | Test conflicts and cancellation with isolated saves on both drives |
+| [Store and community](docs/odin3-core-coverage.zh-CN.md) | Big Picture shows a read-only cart. Account changes invalidate stale checkout and community views. Achievement refreshes follow the selected game. | Check reconnect, browser handoff and notifications using test data |
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Aurora loads the original `dist/index.js`. The manager supports ordering, visibility, enabling, disabling and reloading. A synthetic plugin passed [30 confirmation and cancellation checks](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭) on the device. | Live Loader state, events, installation, updates and rollback |
-| [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | All 9 original frontends rendered with synthetic responses, including LSFG, Armada Control and Vela. NPU Power is read-only. | Verify live settings and interactions, Wine Cellar’s separate connection and Vela resolution data |
+| [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | All 9 original frontends rendered with synthetic responses. An [offline ARM64 VM](https://github.com/54pkp/Aurora-ARM64/actions/runs/49498112524) also exercised keyboard and controller navigation. NPU Power is read-only. | Verify live settings and interactions, Wine Cellar’s separate connection and Vela resolution data |
 
 Run `python tools/odin3-progress.py` after editing the [checklist](docs/odin3-game-mode.zh-CN.md). Add `--check` to verify both README tables without modifying them.
 
