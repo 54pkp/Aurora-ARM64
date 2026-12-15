@@ -92,6 +92,18 @@ fn needs_storage(reason: Option<&Reason>, paused_on_drive: bool) -> bool {
     paused_on_drive || matches!(reason, Some(Reason::Storage(_) | Reason::PausedFailure(Some(_))))
 }
 
+fn can_act(bp: &super::BigPicture, ui: &egui::Ui, f: &super::Frame, id: model::AppId) -> bool {
+    ui.is_enabled()
+        && ui.ctx().current_pass_index() == 0
+        && !bp.focus.moved
+        && !f.app.exiting
+        && bp.page() == super::super::Page::GameManage(id)
+        && !bp.launch_dialog
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && super::super::handoff::focused(ui.ctx())
+}
+
 /// Navigate only. The existing Storage page owns probing and refresh.
 pub(super) fn storage_row(
     bp: &mut super::BigPicture,
@@ -115,9 +127,7 @@ pub(super) fn storage_row(
         rect, icons::DRIVES, t!("Open storage settings"), "",
     );
     *y = rect.bottom() + 14.0 * f.s;
-    if !hit.activated || !ui.is_enabled() || bp.launch_dialog || bp.menu.is_some()
-        || bp.quick_access.is_some() || !super::super::handoff::focused(ui.ctx())
-    {
+    if !hit.activated || !can_act(bp, ui, f, id) {
         return false;
     }
     bp.focus.pause_frame();
@@ -134,7 +144,7 @@ pub(super) fn show(
     y: &mut f32,
     width: f32,
 ) -> bool {
-    use super::super::{Tab, handoff, tab_id};
+    use super::super::{Tab, tab_id};
     use super::{compact_row, icons, paint, w};
     use egui::{Id, Rect, pos2, vec2};
     use i18n::t;
@@ -220,9 +230,7 @@ pub(super) fn show(
         "",
     );
     *y = row.bottom() + 14.0 * s;
-    if hit.activated && ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
-        && bp.quick_access.is_none() && handoff::focused(ui.ctx())
-    {
+    if hit.activated && can_act(bp, ui, f, id) {
         // Do not let a second A land on Cancel, Remove or a remembered Resume.
         bp.focus.pause_frame();
         bp.switch_tab(Tab::Downloads, f.now, true);

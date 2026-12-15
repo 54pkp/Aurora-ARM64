@@ -1637,13 +1637,19 @@ fn shutdown_steam(exe: &Path) -> std::io::Result<()> {
     send_steam_request(cmd)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn request_reviewed_exit(app_id: AppId, owner: (u32, u64)) -> bool {
+    let Some(exe) = steam_exe() else { return false };
+    steam_watch::still_idle(app_id, owner) && shutdown_steam(&exe).is_ok()
+}
+
 /// Run a game through the official client (started with `-silent` if it
 /// isn't running) and block until the game closes. `started` is called once
 /// Steam reports the game running. `steam_id` is the Aurora account:
 /// Steam signs in to it by itself when it remembers it. With `offline`,
 /// Steam starts in its own offline mode (if it isn't running already).
 /// Errors are for the player to read.
-pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offline: bool, started: impl FnOnce()) -> Result<(), String> {
+pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offline: bool, started: impl FnOnce()) -> Result<Option<(u32, u64)>, String> {
     let connect = safe_connect_args(&args.connect)?;
     swap_restore_now();
     // However this ends, Steam's sign-in settings go back once it closes.
@@ -1658,14 +1664,16 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     if offline && !steam_running() && remembered_account(steam_id).is_none() {
         return Err("This game runs through the official Steam client. Steam can only start offline for an account it remembers: sign in to Steam once with \"Remember me\" while online.".into());
     }
-    // Steam started here only for this game closes again with it.
+    // Never ask to close a Steam instance that predated this launch.
     let ours = !steam_running();
     if ours {
         start_steam(&exe, steam_id, offline)?;
     }
     // Never acquire shutdown rights later from a replacement client.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let owner = if ours { steam_watch::client() } else { None };
+    let initial = steam_watch::client();
+    // ARM does not change Steam login settings. Leave any account picker to the player.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if !wait_until(Duration::from_secs(20), signed_in) && win::reg_dword(ACTIVE, "ActiveUser").unwrap_or(0) == 0 {
         // Waiting at the account picker or the sign-in window: nobody is
         // signed in, so restarting it signed in to this account loses nothing.
@@ -1676,7 +1684,7 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
             start_steam(&exe, steam_id, offline)?;
         }
     }
-    if !wait_until(Duration::from_secs(60), signed_in) {
+    if !wait_until(Duration::from_secs(if STANDALONE_ARM { 80 } else { 60 }), signed_in) {
         return Err("Steam is running but not signed in. Sign in to the Steam window, then press Play again.".into());
     }
     restore_login_user();
@@ -1688,9 +1696,18 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     }
     let mut cmd = Command::new(&exe);
     cmd.arg("-applaunch").arg(app_id.to_string()).args(&opts.args).args(&connect);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !steam_running() || initial.is_some() && steam_watch::client() != initial {
+        return Err("Steam didn't start the game. Check the Steam window for a message.".into());
+    }
     send_steam_request(cmd).map_err(|e| format!("Couldn't ask Steam to start the game: {e}"))?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let should_close = steam_watch::follow(app_id, owner, started)? && ours;
+    {
+        let owner = initial.filter(|_| ours);
+        let idle = steam_watch::follow(app_id, owner, started)?;
+        // Two seconds without a reaper is not a Steam Cloud completion receipt.
+        return Ok(owner.filter(|_| idle));
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let should_close = {
         // Steam may update the game first; give it a while.
@@ -1703,11 +1720,13 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
         }
         ours
     };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if should_close {
         tracing::info!("the game closed; shutting down the Steam client started for it");
         let _ = shutdown_steam(&exe);
     }
-    Ok(())
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    Ok(None)
 }
 
 fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {

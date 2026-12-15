@@ -40,18 +40,35 @@ fn rows(posts: &[Post]) -> impl Iterator<Item = (u64, &Post)> {
     })
 }
 
+fn row_id(owner: SteamId, id: u64) -> Id {
+    Id::unique(("watch-broadcast", owner, id))
+}
+
+fn anchor_broadcast(bp: &mut BigPicture, owner: SteamId, id: u64) {
+    bp.focus.current = Some(row_id(owner, id));
+    bp.focus.by_pointer = false;
+}
+
 fn label(post: &Post) -> String {
-    let name = [&post.title, &post.game, &post.author_name]
-        .into_iter()
-        .map(|s| s.trim())
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-    let label: String = name
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        .take(120)
-        .collect();
-    if label.trim().is_empty() { t!("Steam Broadcast").to_owned() } else { label }
+    for raw in [&post.title, &post.game, &post.author_name] {
+        let clean: String = raw
+            .chars()
+            .filter(|&c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
+            .skip_while(|c| c.is_whitespace())
+            .take(120)
+            .collect();
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    t!("Steam Broadcast").to_owned()
 }
 
 pub(super) fn page(
@@ -135,7 +152,7 @@ pub(super) fn page(
             let start = y;
             let width = f.view.width() - 2.0 * f.pad;
             for (id, post) in rows(&feed.posts) {
-                let key = Id::unique(("watch-broadcast", owner, id));
+                let key = row_id(owner, id);
                 if y == start {
                     bp.preferred = Some(key);
                 }
@@ -176,6 +193,7 @@ pub(super) fn page(
         }
     } else if let Some(id) = selected {
         if with_home(f, |home, _| home.pad_open(owner, id)) == Some(true) {
+            anchor_broadcast(bp, owner, id);
             bp.open(Page::Broadcasts(owner, Some(id)), f.now);
         } else {
             f.actions.push(Action::Toast(t!("Couldn't play broadcast").into()));
@@ -201,6 +219,41 @@ mod tests {
         assert_eq!(bp.page(), list);
         assert_eq!(bp.focus.current, Some(selected));
         assert_eq!(bp.scroller("page").pos, 240.0);
+    }
+
+    #[test]
+    fn broadcast_open_anchors_activated_row_even_when_focus_was_stale() {
+        let mut bp = BigPicture::default();
+        let list = Page::Broadcasts(7, None);
+        bp.open(list.clone(), 1.0);
+        bp.focus.current = Some(row_id(7, 3));
+        bp.focus.by_pointer = true;
+        bp.scroller("page").pos = 144.0;
+        anchor_broadcast(&mut bp, 7, 17);
+        bp.open(Page::Broadcasts(7, Some(17)), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(row_id(7, 17)));
+        assert!(!bp.focus.by_pointer);
+        assert_eq!(bp.scroller("page").pos, 144.0);
+    }
+
+    #[test]
+    fn broadcast_label_falls_back_past_control_and_bidi_only_fields() {
+        let post = Post {
+            title: "\u{202e}\u{200f}\n\t".to_owned(),
+            game: " \u{202a}Dota 2\u{202c} ".to_owned(),
+            author_name: "Broadcaster".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(label(&post), "Dota 2");
+        let empty_post = Post {
+            title: "\u{0007}".to_owned(),
+            game: "\u{2066}".to_owned(),
+            author_name: "   ".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(label(&empty_post), t!("Steam Broadcast"));
     }
 
     #[test]

@@ -5,6 +5,9 @@ on:
     branches: [codex/linux-arm64]
     paths:
       - .github/workflows/odin3-sway.yml
+      - packaging/odin3/experiments/sway-1.12-placeholder.patch
+      - packaging/odin3/experiments/odin-placeholder.h
+      - tools/test-odin3-placeholder.c
   workflow_dispatch:
 
 permissions:
@@ -19,13 +22,16 @@ jobs:
       SWAY_REV: 88869399f421d9180dd8b6ed0b5a1f4a3585d252
       SWAY_SHA: ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676
     steps:
-      - name: Build upstream Sway 1.12 for the existing wlroots ABI
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build bundled Sway 1.12 for the existing wlroots ABI
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
           dnf -y --setopt=install_weak_deps=False install \
-            gcc meson ninja-build pkgconf-pkg-config binutils tar gzip \
+            gcc meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
             wlroots-devel wayland-devel wayland-protocols-devel libxkbcommon-devel \
             json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
             libinput-devel libxcb-devel libdrm-devel systemd-devel xcb-util-wm-devel
@@ -34,6 +40,10 @@ jobs:
           echo "$SWAY_SHA  src.tar.gz" | sha256sum -c -
           tar -xzf src.tar.gz
           src="sway-$SWAY_REV"
+          cc -std=c11 -Wall -Wextra -Werror -Ipackaging/odin3/experiments tools/test-odin3-placeholder.c -o test-odin-placeholder
+          ./test-odin-placeholder
+          cp packaging/odin3/experiments/odin-placeholder.h "$src/include/sway/"
+          patch --batch --fuzz=0 -p1 -d "$src" < packaging/odin3/experiments/sway-1.12-placeholder.patch
           meson setup build "$src" --buildtype=release --wrap-mode=nofallback \
             -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C build
@@ -50,6 +60,7 @@ jobs:
           "$name/sway" --version | grep -F '1.12'
           rpm -q wlroots wlroots-devel glibc > "$name/build-info"
           echo "$SWAY_REV" >> "$name/build-info"
+          sha256sum packaging/odin3/experiments/{odin-placeholder.h,sway-1.12-placeholder.patch} >> "$name/build-info"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7

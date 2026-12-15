@@ -124,9 +124,43 @@ pub struct Downloads {
 /// Seconds of speed history the graph shows.
 const HISTORY: usize = 120;
 
-/// Downloads that are still running (not finished or failed).
+fn is_running(d: &model::DownloadStatus) -> bool {
+    !matches!(
+        d.phase,
+        model::DownloadPhase::Queued | model::DownloadPhase::Done | model::DownloadPhase::Failed
+    )
+}
+
+fn is_finished_result(
+    d: &model::DownloadStatus,
+    queue: &[model::AppId],
+    held: bool,
+    worker_active: bool,
+) -> bool {
+    !worker_active
+        && !held
+        && !queue.contains(&d.app_id)
+        && matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
+}
+
+fn queued_apps(queue: &[model::AppId], active: &[model::DownloadStatus]) -> Vec<model::AppId> {
+    queue
+        .iter()
+        .copied()
+        .filter(|id| !active.iter().any(|d| d.app_id == *id))
+        .collect()
+}
+
+fn all_paused(active: &[&model::DownloadStatus]) -> bool {
+    !active.is_empty()
+        && active
+            .iter()
+            .all(|d| d.paused && d.phase != model::DownloadPhase::Finishing)
+}
+
+/// Downloads that are still running (not queued, finished, or failed).
 fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus> {
-    state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+    state.downloads.values().filter(|d| is_running(d))
 }
 
 impl Downloads {
@@ -192,6 +226,8 @@ impl Extension for Downloads {
             if self.play.owner != ctx.state.steam_id {
                 self.play = PlayPolicy { owner: ctx.state.steam_id, ..Default::default() };
                 self.invalidate_queue();
+                self.history.clear();
+                self.last_sample = None;
             } else if matches!(event, client::Event::DownloadQueue(_)) {
                 self.invalidate_queue();
             }
@@ -206,6 +242,17 @@ impl Extension for Downloads {
             client::Event::LoggedIn { .. } => {
                 self.sent = None;
                 self.region_sent = false;
+                self.history.clear();
+                self.last_sample = None;
+                self.pending_order = None;
+                self.dragging = None;
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                self.auto_paused.clear();
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            client::Event::DownloadQueue(_) => {
+                self.pending_order = None;
+                self.dragging = None;
             }
             client::Event::Regions(list) => {
                 self.regions = Some(list.clone());
@@ -404,7 +451,8 @@ impl Downloads {
         let visit = held_ui::enter(ui.ctx(), ctx.state, false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !visit.continued { self.invalidate_queue(); }
-        let running: Vec<model::DownloadStatus> = running(ctx.state).cloned().collect();
+        let mut running: Vec<model::DownloadStatus> = running(ctx.state).cloned().collect();
+        running.sort_by_key(|d| d.app_id);
         if !running.is_empty() || !ctx.state.download_queue.is_empty() {
             w::section(ui, t, t!("Downloading"), None);
         }
@@ -463,6 +511,8 @@ impl Downloads {
                         let send = |cmd| ctx.send(cmd);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if !held_ui::active_controls(d, ctx.state.held.worker()) { return; }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        if d.phase == model::DownloadPhase::Finishing { return; }
                         if w::icon_button(ui, t, ui::icons::X, t!("Cancel"), false, 0).clicked() {
                             send(if d.verifying() { client::Command::CancelVerify { app_id: d.app_id } } else { client::Command::CancelDownload { app_id: d.app_id } });
                         }
@@ -485,11 +535,14 @@ impl Downloads {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             &visit,
         );
-        let finished: Vec<model::DownloadStatus> = ctx.state.downloads.values().filter(|d| {
+        let mut finished: Vec<model::DownloadStatus> = ctx.state.downloads.values().filter(|d| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if held_ui::worker_active(ctx.state, d.app_id) || ctx.state.download_queue.contains(&d.app_id) { return false; }
-            !ctx.state.download_held(d.app_id) && matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
+            let worker = held_ui::worker_active(ctx.state, d.app_id);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let worker = false;
+            is_finished_result(d, &ctx.state.download_queue, ctx.state.download_held(d.app_id), worker)
         }).cloned().collect();
+        finished.sort_by_key(|d| d.app_id);
         if !finished.is_empty() {
             ui.add_space(12.0);
             w::section(ui, t, t!("Download results"), None);
@@ -537,7 +590,7 @@ impl Downloads {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         visit: &held_ui::Visit,
     ) {
-        let engine: Vec<model::AppId> = ctx.state.download_queue.iter().copied().filter(|id| !running.iter().any(|d| d.app_id == *id)).collect();
+        let engine = queued_apps(&ctx.state.download_queue, running);
         // Until the engine reports the order we sent, show that one.
         let queue = match &self.pending_order {
             Some(p) if *p == engine => {
@@ -577,9 +630,13 @@ impl Downloads {
                     if w::icon_button(ui, t, ui::icons::X, t!("Remove from queue"), false, 0).clicked() {
                         let cmd = client::Command::CancelDownload { app_id: id };
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        visit.send(cmd, |cmd| ctx.send(cmd));
+                        let sent = visit.send(cmd, |cmd| ctx.send(cmd));
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        ctx.send(cmd);
+                        let sent = { ctx.send(cmd); true };
+                        if sent {
+                            self.pending_order = None;
+                            self.dragging = None;
+                        }
                         return;
                     }
                     if ui.add_enabled_ui(i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {
@@ -678,7 +735,7 @@ impl Downloads {
             let starting = false;
             let message = if active.is_empty() {
                 Some(if starting { t!("Preparing…") } else { t!("No active downloads") }.to_string())
-            } else if active.iter().all(|d| d.paused && d.phase != model::DownloadPhase::Finishing) {
+            } else if all_paused(&active) {
                 Some(t!("Paused").to_string())
             } else {
                 None
@@ -703,7 +760,15 @@ impl Downloads {
                 p.add(egui::Shape::line(net, egui::Stroke::new(1.5, t.accent)));
             } else {
                 // Checking files (no transfer yet) shows what it is doing.
-                let text = message.unwrap_or_else(|| active.first().map(|d| i18n::tr_dyn(d.activity()).to_string()).unwrap_or_default());
+                let text = message.unwrap_or_else(|| {
+                    active.first().map(|d| {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        let act = held_ui::activity(d);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let act = d.activity();
+                        i18n::tr_dyn(act).to_string()
+                    }).unwrap_or_default()
+                });
                 p.text(rect.center(), egui::Align2::CENTER_CENTER, text, w::font(12.5), t.text_faint);
             }
         });
@@ -1180,9 +1245,19 @@ pub(crate) mod held_ui {
     pub(crate) fn failure_detail(error: &str) -> String {
         match error.trim() {
             "" => t!("The last download did not finish.").to_owned(),
-            "cancelled" => t!("Download canceled.").to_owned(),
+            s if s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("canceled") => {
+                t!("Download canceled.").to_owned()
+            }
             reason => i18n::tr_dyn(&install_storage::failure(reason)),
         }
+    }
+
+    #[test]
+    fn failure_detail_normalizes_cancelled_and_blank_reasons() {
+        for raw in ["cancelled", "canceled", " Cancelled ", "CANCELED"] {
+            assert_eq!(failure_detail(raw), t!("Download canceled."));
+        }
+        assert_eq!(failure_detail("   "), t!("The last download did not finish."));
     }
 
     fn view(state: &client::State, row: &Row, visit: u64) -> View {
@@ -1375,5 +1450,43 @@ mod download_policy_tests {
         assert_eq!(download_step(&speeds, 10_000, 1), 10_000);
         assert_eq!(download_step(&speeds, 10_000, 2), 256);
         assert_eq!(download_step(&[4, 8, 16, 24, 32, 48], 31, 1), 32);
+    }
+
+    #[test]
+    fn queued_phase_stays_in_queue_controls_and_never_masquerades_as_active() {
+        use model::{DownloadPhase as P, DownloadStatus};
+
+        for phase in [P::Preparing, P::Checking, P::Downloading, P::Verifying, P::Finishing] {
+            assert!(is_running(&DownloadStatus { phase, ..Default::default() }));
+        }
+        for phase in [P::Queued, P::Done, P::Failed] {
+            assert!(!is_running(&DownloadStatus { phase, ..Default::default() }));
+        }
+
+        let active_dl = DownloadStatus { app_id: 10, phase: P::Downloading, paused: true, ..Default::default() };
+        let queued_dl = DownloadStatus { app_id: 20, phase: P::Queued, paused: false, ..Default::default() };
+        let failed_dl = DownloadStatus { app_id: 30, phase: P::Failed, ..Default::default() };
+
+        let active: Vec<DownloadStatus> = [&active_dl, &queued_dl, &failed_dl]
+            .into_iter()
+            .filter(|d| is_running(d))
+            .cloned()
+            .collect();
+        assert_eq!(active.iter().map(|d| d.app_id).collect::<Vec<_>>(), vec![10]);
+
+        // Queued app with a DownloadPhase::Queued status stays in the reorderable/cancellable queue.
+        assert_eq!(queued_apps(&[10, 20, 30], &active), vec![20, 30]);
+
+        // Paused banner is accurate when only active transfers are checked, not Queued entries.
+        let active_refs: Vec<&DownloadStatus> = active.iter().collect();
+        assert!(all_paused(&active_refs));
+        let finishing = DownloadStatus { app_id: 10, phase: P::Finishing, paused: true, ..Default::default() };
+        assert!(!all_paused(&[&finishing]));
+
+        // Re-queued, held, or worker-active failures are not duplicated in finished results.
+        assert!(!is_finished_result(&failed_dl, &[30], false, false));
+        assert!(!is_finished_result(&failed_dl, &[], true, false));
+        assert!(!is_finished_result(&failed_dl, &[], false, true));
+        assert!(is_finished_result(&failed_dl, &[20], false, false));
     }
 }

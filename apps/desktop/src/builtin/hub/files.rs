@@ -75,8 +75,41 @@ fn tab_kind(tab: HubTab) -> FileKind {
     }
 }
 
+// A failed second page must never retry the already loaded first page.
+// Preserve the original language, filters, kind and page together.
+struct FailedFiles {
+    query: hub::FileQuery,
+    error: String,
+}
+
+impl FailedFiles {
+    fn remember(first: &mut Option<Self>, query: hub::FileQuery, error: &str) {
+        first.get_or_insert_with(|| Self { query, error: error.to_owned() });
+    }
+
+    fn show(self, hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io) {
+        if error(ui, t, &self.error) && ui.ctx().current_pass_index() == 0 {
+            hv.retry(io, Request::Files(self.query));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hub_files_retry_keeps_the_first_failed_query_intact() {
+    let mut failed = None;
+    let list = ListState::default();
+    let query = |page| file_query(42, FileKind::Art, &list, 24, page, "schinese".into());
+    FailedFiles::remember(&mut failed, query(2), "page two");
+    FailedFiles::remember(&mut failed, query(3), "page three");
+    let failure = failed.unwrap();
+    assert_eq!(failure.error, "page two");
+    assert_eq!(failure.query.key(), query(2).key());
+    assert_ne!(failure.query.key(), query(1).key());
+}
+
 /// Load `pages` pages of a query (for "load more" lists); returns what's loaded.
-fn load_pages(hv: &mut HubView, io: &mut Io, app: AppId, kind: FileKind, l: &ListState, per_page: u32, pages: u32) -> (Vec<FileEntry>, u64, bool, Option<String>) {
+fn load_pages(hv: &mut HubView, io: &mut Io, app: AppId, kind: FileKind, l: &ListState, per_page: u32, pages: u32) -> (Vec<FileEntry>, u64, bool, Option<FailedFiles>) {
     let mut items = Vec::new();
     let mut total = 0;
     let mut loading = false;
@@ -89,7 +122,7 @@ fn load_pages(hv: &mut HubView, io: &mut Io, app: AppId, kind: FileKind, l: &Lis
                 total = p.total;
                 items.extend(p.items.iter().cloned());
             }
-            Some(Err(e)) => err = Some(e.clone()),
+            Some(Err(e)) => FailedFiles::remember(&mut err, q, e),
             None => {
                 loading = true;
                 hv.ask(io, key, false, || Request::Files(q));
@@ -116,8 +149,10 @@ fn all(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
     let sets = [(FileKind::Screenshots, 12), (FileKind::Art, 8), (FileKind::Guides, 4), (FileKind::Videos, 4), (FileKind::Items, 4)];
     let mut lists: Vec<(FileKind, Vec<FileEntry>)> = Vec::new();
     let mut loading = false;
+    let mut failed = None;
     for (kind, n) in sets {
-        let (items, _, busy, _) = load_pages(hv, io, app, kind, &l, n, 1);
+        let (items, _, busy, error) = load_pages(hv, io, app, kind, &l, n, 1);
+        failed = failed.or(error);
         loading |= busy;
         lists.push((kind, items));
     }
@@ -142,7 +177,7 @@ fn all(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
         ui.label(w::caption_text(&t, t!("MOST POPULAR THIS WEEK")));
     });
     ui.add_space(4.0);
-    if mixed.is_empty() {
+    if mixed.is_empty() && failed.is_none() {
         if loading {
             w::loading(ui, t, &t!("Loading…"));
         } else {
@@ -150,7 +185,12 @@ fn all(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
         }
         return;
     }
-    grid(hv, ui, t, io, &mixed, 300.0);
+    if !mixed.is_empty() {
+        grid(hv, ui, t, io, &mixed, 300.0);
+    }
+    if let Some(failure) = failed {
+        failure.show(hv, ui, t, io);
+    }
 }
 
 fn grid(_hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, items: &[(FileKind, FileEntry)], card_w: f32) {
@@ -267,15 +307,10 @@ fn media_tab(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, 
     let per = 24;
     let pages = l.page.max(1);
     let (items, total, loading, err) = load_pages(hv, io, app, kind, &l, per, pages);
-    if let (true, Some(e)) = (items.is_empty(), &err) {
-        if error(ui, t, e) {
-            let q = file_query(app, kind, &l, per, 1, io.lang());
-            hv.retry(io, Request::Files(q));
-        }
-        return;
-    }
     if items.is_empty() {
-        if loading {
+        if let Some(failure) = err {
+            failure.show(hv, ui, t, io);
+        } else if loading {
             w::loading(ui, t, &t!("Loading…"));
         } else {
             let icon = match kind {
@@ -289,7 +324,9 @@ fn media_tab(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, 
     }
     let mixed: Vec<(FileKind, FileEntry)> = items.into_iter().map(|e| (kind, e)).collect();
     grid(hv, ui, t, io, &mixed, 280.0);
-    if (mixed.len() as u64) < total {
+    if let Some(failure) = err {
+        failure.show(hv, ui, t, io);
+    } else if (mixed.len() as u64) < total {
         ui.vertical_centered(|ui| {
             if loading {
                 ui.add(egui::Spinner::new().color(t.accent));

@@ -103,7 +103,16 @@ impl Item {
         if self.title.is_empty() || matches!(self.choice, BindingChoice::Template(TemplateChoice::BuiltIn(_))) {
             origin.to_string()
         } else {
-            format!("{origin} · {}", self.title)
+            // Only translate the two known installed template captions.
+            // Selection and verification always use the unmodified VDF title.
+            let title = match (&self.choice, self.title.as_str()) {
+                (BindingChoice::Template(TemplateChoice::Installed(_)), "Gamepad with High Precision Camera/Aim") =>
+                    t!("Gamepad with High Precision Camera/Aim"),
+                (BindingChoice::Template(TemplateChoice::Installed(_)), "Gamepad With Camera Controls") =>
+                    t!("Gamepad With Camera Controls"),
+                (_, raw) => raw,
+            };
+            format!("{origin} · {title}")
         }
     }
 }
@@ -251,6 +260,19 @@ mod tests {
         assert!(policy(1, &families).contains("Xbox"));
         assert!(!policy(1, &families).contains("PlayStation"));
         assert!(!policy(2, &families).contains("Xbox"));
+    }
+
+    #[test]
+    fn installed_templates_keep_their_source_caption_for_verification() {
+        let raw = "Gamepad With Camera Controls";
+        let mut item = Item {
+            choice: BindingChoice::Template(TemplateChoice::Installed(String::from("pad.vdf").try_into().unwrap())),
+            title: raw.into(), kind: "gamepad".into(),
+        };
+        assert!(item.label().ends_with(t!("Gamepad With Camera Controls")));
+        assert!(item.matches_header(Some(raw), Some("gamepad")));
+        item.choice = BindingChoice::Community(7);
+        assert!(item.label().ends_with(raw));
     }
 
     #[test]

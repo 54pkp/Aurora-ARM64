@@ -166,6 +166,8 @@ pub enum Command {
     LaunchWithoutCloud { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
     /// Answer exactly one pending handoff. No remembered consent.
     ResolveSteamHandoff { app_id: AppId, request_id: u64, allow: bool },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ResolveSteamExit { app_id: AppId, request_id: u64, allow: bool },
     /// Stop compiling a game's shaders and start it now.
     SkipShaderCompile { app_id: AppId },
     /// Where Steam keeps `userdata`, and games with Steam Cloud turned off.
@@ -495,6 +497,8 @@ impl std::fmt::Debug for Command {
             Command::SetPersonaState(s) => f.debug_tuple("SetPersonaState").field(s).finish(),
             Command::Launch { app_id, install_dir, args } => f.debug_struct("Launch").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::ResolveSteamExit { app_id, request_id, allow } => f.debug_tuple("ResolveSteamExit").field(app_id).field(request_id).field(allow).finish(),
             Command::ResolveSteamHandoff { app_id, request_id, allow } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
             Command::SkipShaderCompile { app_id } => f.debug_struct("SkipShaderCompile").field("app_id", app_id).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
@@ -721,6 +725,8 @@ pub enum Event {
     /// Launch paused before a detected anti-cheat game uses the headless host.
     AntiCheatWarning { app_id: AppId, install_dir: PathBuf, args: LaunchArgs, skip_cloud: bool },
     SteamHandoffRequested { app_id: AppId, request_id: u64, reason: String, by_preference: bool },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    SteamExitRequested { app_id: AppId, request_id: u64 },
     /// How a game is being started.
     LaunchMode { app_id: AppId, mode: LaunchMode },
     /// A game's shaders are compiling before it starts (`done` of `total`

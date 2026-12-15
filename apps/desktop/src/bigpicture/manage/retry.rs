@@ -17,7 +17,8 @@ fn offline_retry(online: bool, failed: bool, unhealthy: bool) -> bool {
 // the first available library may now be the internal drive.
 fn missing_library(path: Option<&std::path::Path>, libraries: &[std::path::PathBuf]) -> bool {
     let Some(path) = path else { return false };
-    !libraries.iter().any(|lib| path.parent().is_some_and(|dir| dir == lib.join("steamapps/common")))
+    path.file_name().is_none()
+        || !libraries.iter().any(|lib| path.parent().is_some_and(|dir| dir == lib.join("steamapps/common")))
 }
 
 // An unreadable manifest may hide the original installation even when its
@@ -31,8 +32,8 @@ fn checked_choice(
     if missing_library(destination, libraries) {
         return Choice::CheckLocation;
     }
-    if choice == Choice::InstallOptions && destination.is_some_and(|dest| {
-        incomplete.iter().any(|lib| dest.parent().is_some_and(|p| p == lib.join("steamapps/common")))
+    if choice == Choice::InstallOptions && incomplete.iter().any(|lib| {
+        destination.is_none_or(|dest| dest.parent().is_some_and(|p| p == lib.join("steamapps/common")))
     }) {
         return Choice::CheckLocation;
     }
@@ -59,7 +60,8 @@ fn choose(
             InstallState::Installed | InstallState::UpdateRequired
         )
         || !g.library.is_absolute()
-        || g.install_dir.parent()? != g.library.join("steamapps/common")
+        || g.install_dir.file_name().is_none()
+        || g.install_dir.parent().is_none_or(|p| p != g.library.join("steamapps/common"))
         || g.install_dir
             .to_str()
             .is_none_or(|p| p.chars().any(char::is_control))
@@ -114,8 +116,7 @@ pub(super) fn show(
             .is_none_or(|a| a.is_dlc());
     let path = bp.installation(f.app, id);
     let rows = if bp.slot.active(id) {
-        let Some(g) = path else { return false };
-        std::slice::from_ref(g)
+        path.map_or(&[][..], std::slice::from_ref)
     } else {
         &f.app.local.games[..]
     };
@@ -130,14 +131,18 @@ pub(super) fn show(
     };
     let s = f.s;
     let left = f.view.left() + f.pad;
-    // A stale installed row may survive removal of its library. Don't
-    // queue the update just because the directory strings still match.
-    let action = checked_choice(
-        action,
-        failed.and_then(|d| d.install_dir.as_deref()),
-        &f.app.local.libraries,
-        &f.app.local.incomplete_scans,
-    );
+    // A verification failure may have no download record. Still check
+    // the selected installation, and never convert a lost slot into Install.
+    let action = if bp.slot.active(id) && path.is_none() {
+        Choice::CheckLocation
+    } else {
+        checked_choice(
+            action,
+            failed.map_or_else(|| path.map(|g| g.install_dir.as_path()), |d| d.install_dir.as_deref()),
+            &f.app.local.libraries,
+            &f.app.local.incomplete_scans,
+        )
+    };
     let label = match action {
         Choice::InstallOptions => t!("Choose installation options again"),
         Choice::CheckLocation => {
@@ -253,6 +258,18 @@ mod tests {
         replacement.library = libraries[0].clone();
         replacement.install_dir = replacement.library.join("steamapps/common/item");
         assert_eq!(route(&[replacement], &[]), Choice::CheckLocation);
+    }
+
+    #[test]
+    fn retry_refuses_an_unknown_destination_during_a_partial_scan() {
+        let mut game = sample();
+        let libs = std::slice::from_ref(&game.library);
+        assert_eq!(checked_choice(Choice::InstallOptions, None, libs, libs), Choice::CheckLocation);
+        assert_eq!(checked_choice(Choice::InstallOptions, None, libs, &[]), Choice::InstallOptions);
+        let action = choose(17, std::slice::from_ref(&game), None, true, false).unwrap();
+        assert_eq!(checked_choice(action, Some(&game.install_dir), &[], &[]), Choice::CheckLocation);
+        game.install_dir = game.library.ancestors().last().unwrap().to_owned();
+        assert_eq!(choose(17, &[game], None, true, false), Some(Choice::CheckLocation));
     }
 
     #[test]

@@ -934,6 +934,8 @@ impl State {
                     }
                 }
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::SteamExitRequested { .. } => {}
             Event::AntiCheatWarning { app_id, .. } | Event::SteamHandoffRequested { app_id, .. } => {
                 if self.launching == Some(*app_id) {
                     self.launching = None;
@@ -954,7 +956,9 @@ impl State {
                 self.last_error = Some(msg.clone());
             }
             Event::StoreError(_) => {
-                if self.playing.is_none() {
+                if self.playing.is_none()
+                    && !self.launching.is_some_and(|app_id| self.preparing_launch(app_id))
+                {
                     self.launching = None;
                 }
             }
@@ -1106,6 +1110,12 @@ impl State {
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
+    }
+
+    fn preparing_launch(&self, app_id: AppId) -> bool {
+        self.cloud_syncing.contains(&app_id)
+            || self.shader_compiling.contains_key(&app_id)
+            || self.install_script.contains_key(&app_id)
     }
 
     fn retire_wallet(&mut self) {
@@ -2217,6 +2227,52 @@ mod group_tests {
             args: crate::LaunchArgs::default(),
             skip_cloud: false,
         });
+        assert_eq!(s.launching, None);
+    }
+
+    #[test]
+    fn store_error_preserves_active_local_preparation_but_clears_idle_launch_failure() {
+        let mut s = State::default();
+
+        // Active cloud sync for the launching app shields launching from unrelated StoreError.
+        s.apply(&Event::GameLaunching { app_id: 730 });
+        s.apply(&Event::CloudSyncing { app_id: 730 });
+        s.apply(&Event::StoreError("unrelated store error".into()));
+        assert_eq!(s.launching, Some(730));
+        s.apply(&Event::CloudReport {
+            report: model::CloudReport { app_id: 730, ..Default::default() },
+            held_launch: None,
+        });
+        s.apply(&Event::StoreError("launch failed".into()));
+        assert_eq!(s.launching, None);
+
+        // Active shader compilation shields launching; after ShaderCompileDone, StoreError clears it.
+        s.apply(&Event::GameLaunching { app_id: 730 });
+        s.apply(&Event::ShaderCompile { app_id: 730, done: 1, total: 10 });
+        s.apply(&Event::StoreError("unrelated store error".into()));
+        assert_eq!(s.launching, Some(730));
+        s.apply(&Event::ShaderCompileDone { app_id: 730 });
+        s.apply(&Event::StoreError("launch failed".into()));
+        assert_eq!(s.launching, None);
+
+        // Active install script shields launching; once step clears, StoreError clears it.
+        s.apply(&Event::GameLaunching { app_id: 730 });
+        s.apply(&Event::InstallScript { app_id: 730, step: Some("setup".into()) });
+        s.apply(&Event::StoreError("unrelated store error".into()));
+        assert_eq!(s.launching, Some(730));
+        s.apply(&Event::InstallScript { app_id: 730, step: None });
+        s.apply(&Event::StoreError("launch failed".into()));
+        assert_eq!(s.launching, None);
+
+        // Preparation on a different app does not leave a stale launching spinner on failure.
+        s.apply(&Event::CloudSyncing { app_id: 440 });
+        s.apply(&Event::GameLaunching { app_id: 730 });
+        s.apply(&Event::StoreError("launch failed".into()));
+        assert_eq!(s.launching, None);
+
+        // Launch failure before any preparation starts clears launching immediately.
+        s.apply(&Event::GameLaunching { app_id: 570 });
+        s.apply(&Event::StoreError("missing binary".into()));
         assert_eq!(s.launching, None);
     }
 }

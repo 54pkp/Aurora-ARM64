@@ -22,8 +22,41 @@ fn caption(state: &client::State, app: AppId) -> String {
     t!("Game invitation · {game}", game = name)
 }
 
+const RUN_LINK: &str = "steam://run/";
+
+// Only structured invites use this path. Normalize ASCII scheme markers
+// before calling the shared, case-sensitive argument redactor.
+fn normalize_run_links(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for (at, word) in text.as_bytes().windows(RUN_LINK.len()).enumerate() {
+        if word != RUN_LINK.as_bytes() && word.eq_ignore_ascii_case(RUN_LINK.as_bytes()) {
+            out.to_mut()[at..at + word.len()].make_ascii_lowercase();
+        }
+    }
+    out
+}
+
+fn bare_link(text: &str, app: AppId) -> Option<(&str, &str)> {
+    let id = app.to_string();
+    let mut rest = text;
+    while let Some((_, link)) = rest.split_once(RUN_LINK) {
+        let end = link.find(char::is_whitespace).unwrap_or(link.len());
+        if let Some(after) = link.strip_prefix(&id)
+            && after.starts_with(|ch: char| !ch.is_ascii() && !ch.is_whitespace())
+            && !link[..end].contains("//")
+        {
+            return Some((&text[..text.len() - link.len() - RUN_LINK.len()], after));
+        }
+        // A protocol marker inside another link's payload is not a second invitation.
+        rest = &link[end..];
+    }
+    None
+}
+
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
     let Some(invite) = invite else { return text.to_owned() };
+    let normalized = normalize_run_links(text);
+    let text = normalized.as_ref();
     // A parsed zero AppID is not actionable. Do not fall back to displaying
     // its raw launch arguments in either a direct or a group conversation.
     if invite.app_id == 0 {
@@ -34,14 +67,10 @@ pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite
     // The model parses decimal AppID digits, then an optional "//" payload.
     // Chinese prose often starts immediately after a bare AppID. Preserve it,
     // but keep payload-bearing links on the existing redaction path.
-    if invite.connect.is_empty()
-        && let Some((before, rest)) = text.split_once("steam://run/")
-        && let Some(after) = rest.strip_prefix(&invite.app_id.to_string())
-        && after.starts_with(|ch: char| !ch.is_ascii() && !ch.is_whitespace())
-        && !after.split_whitespace().next().is_some_and(|word| word.contains("//"))
-    {
-        let cleaned = crate::builtin::chat_render::replace_game_links(after, "");
-        return format!("{before}{label}{}", cleaned.as_deref().unwrap_or(after));
+    if invite.connect.is_empty() && let Some((before, after)) = bare_link(text, invite.app_id) {
+        let prefix = crate::builtin::chat_render::replace_game_links(before, "");
+        let suffix = crate::builtin::chat_render::replace_game_links(after, "");
+        return format!("{}{label}{}", prefix.as_deref().unwrap_or(before), suffix.as_deref().unwrap_or(after));
     }
     if let Some(body) = crate::builtin::chat_render::replace_game_links(text, &label) {
         body
@@ -180,6 +209,18 @@ mod tests {
             format!("开始{}，进游戏后等我🙂\n下一行  结束", caption(&state, 42)));
         assert_eq!(body(&state, "steam://run/42//+test%20123", Some(&invite)), caption(&state, 42));
         assert_eq!(body(&state, "steam://run/42，//+test%20123", Some(&invite)), caption(&state, 42));
+    }
+
+    #[test]
+    fn mixed_case_invite_preserves_adjacent_prose_and_hides_all_payloads() {
+        let state = client::State::default();
+        let invite = GameInvite { app_id: 42, connect: String::new() };
+        let text = "A Steam://Run/8//+private B STEAM://RUN/42\u{ff0c}\u{8fdb}\u{6e38}\u{620f} SteAm://run/9//+secret";
+        assert_eq!(body(&state, text, Some(&invite)), format!("A  B {}\u{ff0c}\u{8fdb}\u{6e38}\u{620f} ", caption(&state, 42)));
+        assert_eq!(body(&state, text, None), text);
+        assert_eq!(body(&state, "steam://run/7//Steam://run/42\u{8fdb}secret", Some(&invite)), caption(&state, 42));
+        let zero = GameInvite { app_id: 0, connect: String::new() };
+        assert_eq!(body(&state, "STEAM://RUN/0//+secret", Some(&zero)), t!("Unavailable"));
     }
 
     #[test]

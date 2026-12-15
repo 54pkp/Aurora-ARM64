@@ -59,6 +59,8 @@ impl Preview {
     }
 }
 
+const LONG_PREVIEW_ROWS: usize = 8;
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct Picker {
     selection: Selection,
@@ -71,6 +73,8 @@ pub(in crate::bigpicture) struct Picker {
     document: Option<Preview>,
     notice: Option<Notice>,
     return_choice: Option<BindingChoice>,
+    return_from_undo: bool,
+    return_keep: Option<client::LayoutRequest>,
     return_to_entry: bool,
     displayed_request: Option<client::LayoutRequest>,
     root: PathBuf,
@@ -128,6 +132,8 @@ impl Picker {
         self.document = None;
         self.notice = None;
         self.return_choice = None;
+        self.return_from_undo = false;
+        self.return_keep = None;
         self.return_to_entry = true;
     }
 
@@ -139,6 +145,10 @@ impl Picker {
             self.switch(View::Preview);
             return true;
         }
+        let keep_request = match self.view {
+            View::Keep(request) => Some(request),
+            _ => None,
+        };
         let next = if self.view == View::Browse || self.selection.items.is_empty() {
             View::Closed
         } else {
@@ -146,8 +156,10 @@ impl Picker {
         };
         self.return_to_entry = next == View::Closed;
         self.return_choice = self.selection.preview.take().map(|entry| entry.choice);
+        self.return_keep = if self.return_to_entry { None } else { keep_request };
         self.document = None;
         if self.return_to_entry {
+            self.return_from_undo = false;
             self.selection.items.clear();
             self.notice = None;
         }
@@ -232,24 +244,168 @@ fn note(ui: &Ui, f: &Frame, y: &mut f32, label: &str) {
     *y = r.bottom() + 10.0 * f.s;
 }
 
-fn show_document(
-    doc: &Preview, bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: impl Fn(usize) -> Id,
-) {
-    if doc.native > 0 {
-        note(ui, f, y, &format!("{} · {}", t!("Game actions"), doc.native));
+fn is_file_layout(choice: &BindingChoice) -> bool {
+    matches!(
+        choice,
+        BindingChoice::Custom(_)
+            | BindingChoice::Community(_)
+            | BindingChoice::Template(client::TemplateChoice::Installed(_))
+    )
+}
+
+fn item_display_label(item: &Item) -> String {
+    let base = item.label();
+    if item.title.is_empty() && is_file_layout(&item.choice) {
+        format!("{base} · {}", t!("Untitled"))
+    } else {
+        base
     }
-    for (index, (name, outputs)) in doc.rows.iter().enumerate() {
-        let values = outputs.iter().map(|value| value.as_deref().unwrap_or_else(|| t!("Game actions")))
-            .collect::<Vec<_>>().join(" + ");
+}
+
+fn item_kind_text(item: &Item) -> Option<&str> {
+    if !item.kind.is_empty() {
+        Some(item.kind.as_str())
+    } else if is_file_layout(&item.choice) {
+        Some(t!("Unspecified controller"))
+    } else {
+        None
+    }
+}
+
+fn browse_entry_text(index: usize, item: &Item, is_saved: bool) -> (String, String) {
+    let label = format!("{}. {}", index + 1, item_display_label(item));
+    let value = match (item_kind_text(item), is_saved) {
+        (Some(kind), true) => format!("{kind} · {}", t!("Current")),
+        (Some(kind), false) => kind.to_owned(),
+        (None, true) => t!("Current").to_owned(),
+        (None, false) => String::new(),
+    };
+    (label, value)
+}
+
+fn describe_entry(selection: &Selection, choice: &BindingChoice) -> String {
+    if let Some((index, entry)) = selection.items.iter().enumerate().find(|(_, item)| &item.choice == choice) {
+        let mut label = format!("{}. {}", index + 1, item_display_label(entry));
+        if let Some(kind) = item_kind_text(entry) {
+            label.push_str(" · ");
+            label.push_str(kind);
+        }
+        label
+    } else {
+        selection.describe_choice(choice)
+    }
+}
+
+fn browse_return_slot(
+    items: &[Item],
+    undo: Option<&BindingChoice>,
+    choice: &BindingChoice,
+    from_undo: bool,
+) -> Option<usize> {
+    if from_undo && undo.is_some() {
+        return Some(1);
+    }
+    if let Some(i) = items.iter().position(|item| &item.choice == choice) {
+        return Some(i + 2);
+    }
+    (undo == Some(choice)).then_some(1)
+}
+
+fn mapping_row_label(rows: &[(&'static str, Vec<Option<String>>)], index: usize) -> String {
+    let (name, outputs) = &rows[index];
+    let mut start = index;
+    while start > 0 && rows[start - 1].0 == *name {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < rows.len() && rows[end].0 == *name {
+        end += 1;
+    }
+    let group_len = end - start;
+    let values = outputs
+        .iter()
+        .map(|value| value.as_deref().unwrap_or_else(|| t!("Game actions")))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let control = if group_len > 1 {
+        format!("{name} ({}/{group_len})", index - start + 1)
+    } else {
+        (*name).to_owned()
+    };
+    if rows.len() > LONG_PREVIEW_ROWS {
+        format!("{}/{} · {control}  →  {values}", index + 1, rows.len())
+    } else {
+        format!("{control}  →  {values}")
+    }
+}
+
+fn show_document(
+    doc: &Preview,
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    y: &mut f32,
+    key: impl Fn(usize) -> Id,
+    ready: bool,
+    top_target: Id,
+) {
+    if doc.native > 0 && !doc.rows.is_empty() {
+        note(ui, f, y, &format!("{} · {}  ·  {} · {}",
+            t!("Game actions"), doc.native, t!("Mappings"), doc.rows.len()));
+    } else if doc.native > 0 {
+        note(ui, f, y, &format!("{} · {}", t!("Game actions"), doc.native));
+        note(ui, f, y, t!("Uses native in-game actions without legacy key mappings."));
+    } else if !doc.rows.is_empty() {
+        note(ui, f, y, &format!("{} · {}", t!("Mappings"), doc.rows.len()));
+    }
+    let left = f.view.left() + f.pad;
+    let width = f.view.width() - 2.0 * f.pad;
+    let pad_x = 10.0 * f.s;
+    let pad_y = 6.0 * f.s;
+    let gap = 6.0 * f.s;
+    for index in 0..doc.rows.len() {
+        let label = mapping_row_label(&doc.rows, index);
         // Register every mapping, including those outside the clip. D-pad
         // navigation can then reveal them without a wheel or a right stick.
         let top = *y;
-        note(ui, f, y, &format!("{name}  →  {values}"));
-        let row = Rect::from_min_size(pos2(f.view.left() + f.pad, top),
-            vec2(f.view.width() - 2.0 * f.pad, *y - top));
+        let text_rect = paint::wrapped(
+            ui.painter(),
+            pos2(left + pad_x, top + pad_y),
+            &label,
+            w::font(18.0 * f.s),
+            f.t.text_dim,
+            (width - 2.0 * pad_x).max(60.0 * f.s),
+            6,
+        );
+        let row = Rect::from_min_size(
+            pos2(left, top),
+            vec2(width, (text_rect.bottom() - top) + pad_y),
+        );
         let hit = bp.focus.item(ui, key(index + 2), row, ui.clip_rect(), Place::Page);
         if hit.focused {
             bp.focus.ring_around(row, 6.0 * f.s);
+        }
+        *y = row.bottom() + gap;
+    }
+    if doc.rows.len() > LONG_PREVIEW_ROWS {
+        let step = 58.0 * f.s;
+        let rect = Rect::from_min_size(pos2(left, *y + 4.0 * f.s), vec2(width, step - 6.0 * f.s));
+        let back_top = compact_row(
+            bp,
+            ui,
+            f,
+            key(doc.rows.len() + 2),
+            rect,
+            icons::CARET_LEFT,
+            t!("Back to top"),
+            "",
+        );
+        *y = rect.bottom() + 10.0 * f.s;
+        if ready && back_top.activated {
+            bp.focus.current = None;
+            bp.focus.moved = true;
+            bp.preferred = Some(top_target);
+            ui.ctx().request_repaint();
         }
     }
     if doc.rows.is_empty() && doc.native == 0 {
@@ -361,7 +517,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::Loading => note(ui, f, &mut y, t!("Loading…")),
             View::Failed => note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh.")),
             View::Keep(request) => {
-                note(ui, f, &mut y, &picker.selection.describe_choice(&saved));
+                note(ui, f, &mut y, &describe_entry(&picker.selection, &saved));
                 note(ui, f, &mut y, t!("The download can finish without changing this game's layout."));
                 let confirm = compact_row(bp, ui, f, key(1), rect(y), icons::CHECK, t!("Keep current layout"), "");
                 y += step;
@@ -374,6 +530,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         (None, None) => keep(),
                         _ => false,
                     };
+                    picker.return_keep = None;
                     picker.notice = kept.then_some(Notice::Kept);
                     picker.switch(if kept { View::Browse } else { View::Failed });
                 }
@@ -386,6 +543,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     });
                 }
                 let request = with_settings(f, scope, |settings| settings.pending_auto_apply(scope.owner, id)).flatten();
+                let keep_row_id = request.map(|req| Id::unique((key(usize::MAX), req.request_id)));
                 let keep = request.filter(|request| {
                     let row = Id::unique((key(usize::MAX), request.request_id));
                     let hit = compact_row(bp, ui, f, row, rect(y), icons::CONTROLLER,
@@ -399,27 +557,46 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     y += step;
                     hit.activated
                 };
+                let from_undo = std::mem::take(&mut picker.return_from_undo);
+                let returned_keep = picker.return_keep.take();
                 if let Some(choice) = picker.return_choice.take()
-                    && let Some(i) = picker.selection.items.iter().position(|item| item.choice == choice)
+                    && let Some(slot) = browse_return_slot(
+                        &picker.selection.items,
+                        picker.selection.undo.as_ref(),
+                        &choice,
+                        from_undo,
+                    )
                 {
                     bp.focus.current = None;
                     bp.focus.moved = true;
-                    bp.preferred = Some(key(i + 2));
+                    bp.preferred = Some(key(slot));
+                } else if returned_keep.is_some()
+                    && returned_keep == request
+                    && let Some(row_id) = keep_row_id
+                {
+                    bp.focus.current = None;
+                    bp.focus.moved = true;
+                    bp.preferred = Some(row_id);
                 }
                 let mut pick = None;
                 for (i, item) in picker.selection.items.iter().enumerate() {
-                    let icon = if item.choice == saved { icons::CHECK } else { icons::CONTROLLER };
-                    let label = format!("{}. {}", i + 1, item.label());
-                    if compact_row(bp, ui, f, key(i + 2), rect(y), icon, &label, &item.kind).activated {
+                    let is_saved = item.choice == saved;
+                    let icon = if is_saved { icons::CHECK } else { icons::CONTROLLER };
+                    let (label, value) = browse_entry_text(i, item, is_saved);
+                    if compact_row(bp, ui, f, key(i + 2), rect(y), icon, &label, &value).activated {
                         pick = Some(i);
                     }
                     y += step;
                 }
                 if let Some(request) = keep {
+                    picker.return_from_undo = false;
+                    picker.return_keep = Some(request);
                     picker.switch(View::Keep(request));
                 } else if ready && (if undo {
+                    picker.return_from_undo = true;
                     picker.selection.select_previous()
                 } else {
+                    picker.return_from_undo = false;
                     pick.is_some_and(|index| picker.selection.select(index))
                 }) {
                     picker.preview(ui, f, scope);
@@ -428,24 +605,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::Preview | View::Confirm => {
                 if let Some(item) = &picker.selection.preview {
                     let selection = &picker.selection;
-                    let target = selection.describe_choice(&item.choice);
+                    let target = describe_entry(selection, &item.choice);
                     if item.choice == saved {
-                        note(ui, f, &mut y, &target);
+                        note(ui, f, &mut y, &format!("{target} · {}", t!("Current")));
                     } else {
-                        let current = selection.describe_choice(&saved);
+                        let current = describe_entry(selection, &saved);
                         note(ui, f, &mut y, &format!("{current}  →  {target}"));
                     }
                     note(ui, f, &mut y, t!("Shared by local accounts and controllers for this game."));
                     note(ui, f, &mut y, t!("In-game layout support depends on the game and launch method."));
                     let confirm = picker.view == View::Confirm;
                     let label = if confirm { t!("Confirm layout change") } else { t!("Apply") };
-                    let change = item.choice != saved && {
+                    let can_apply = item.choice != saved;
+                    let change = can_apply && {
                         let hit = compact_row(bp, ui, f, key(1), rect(y), icons::CHECK, label, "");
                         y += step;
                         hit.activated && ready
                     };
+                    let top_target = if can_apply && !confirm { key(1) } else { key(0) };
                     if let Some(doc) = &picker.document {
-                        show_document(doc, bp, ui, f, &mut y, key);
+                        show_document(doc, bp, ui, f, &mut y, key, ready, top_target);
                     } else if item.choice == BindingChoice::Auto {
                         note(ui, f, &mut y, t!("Use the default settings"));
                     }
@@ -476,6 +655,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         };
         picker.notice = ok.then_some(Notice::Saved);
         if ok {
+            picker.return_from_undo = false;
             picker.return_choice = Some(client::app_binding(id));
         }
         picker.document = None;
@@ -690,5 +870,82 @@ mod tests {
         picker.review_keep(Some(client::LayoutRequest { request_id: 2, ..request }));
         assert!(picker.view == View::Browse && picker.displayed != Some(picker.epoch));
         assert_eq!(picker.selection.undo, Some(BindingChoice::Auto));
+    }
+
+    #[test]
+    fn long_and_split_preview_rows_show_chunk_and_position_cues() {
+        let split = vec![
+            ("A", vec![Some("L1".into()), Some("R1".into())]),
+            ("A", vec![Some("Mouse 5".into())]),
+        ];
+        assert_eq!(mapping_row_label(&split, 0), "A (1/2)  →  L1 + R1");
+        assert_eq!(mapping_row_label(&split, 1), "A (2/2)  →  Mouse 5");
+
+        let mut long = vec![
+            ("Start", vec![Some("Esc".into())]),
+            ("A", vec![Some("Space".into())]),
+            ("A", vec![None]),
+        ];
+        for _ in 0..7 {
+            long.push(("B", vec![Some("Enter".into())]));
+        }
+        assert!(long.len() > LONG_PREVIEW_ROWS);
+        assert_eq!(mapping_row_label(&long, 0), "1/10 · Start  →  Esc");
+        assert_eq!(mapping_row_label(&long, 1), "2/10 · A (1/2)  →  Space");
+        assert_eq!(mapping_row_label(&long, 2), format!("3/10 · A (2/2)  →  {}", t!("Game actions")));
+        assert_eq!(mapping_row_label(&long, 9), "10/10 · B  →  Enter");
+    }
+
+    #[test]
+    fn untitled_and_unknown_controller_entries_are_distinguished_without_leaking_ids() {
+        let auto = Item { choice: BindingChoice::Auto, title: String::new(), kind: String::new() };
+        let (auto_label, auto_val) = browse_entry_text(0, &auto, true);
+        assert!(auto_label.starts_with("1. ") && !auto_label.contains(t!("Untitled")));
+        assert_eq!(auto_val, t!("Current"));
+        assert_eq!(browse_entry_text(0, &auto, false).1, "");
+
+        let builtin = Item {
+            choice: BindingChoice::Template(client::TemplateChoice::BuiltIn(client::BuiltInTemplate::Gamepad)),
+            title: String::new(),
+            kind: String::new(),
+        };
+        let (bi_label, bi_val) = browse_entry_text(1, &builtin, false);
+        assert!(!bi_label.contains(t!("Untitled")) && bi_val.is_empty());
+
+        let unnamed = Item { choice: BindingChoice::Community(987654), title: String::new(), kind: String::new() };
+        let (label, val) = browse_entry_text(2, &unnamed, false);
+        assert!(label.contains(t!("Untitled")) && !label.contains("987654"));
+        assert_eq!(val, t!("Unspecified controller"));
+        let (_, active_val) = browse_entry_text(2, &unnamed, true);
+        assert_eq!(active_val, format!("{} · {}", t!("Unspecified controller"), t!("Current")));
+    }
+
+    #[test]
+    fn returning_from_undo_or_keep_restores_the_originating_row() {
+        let items = vec![
+            Item { choice: BindingChoice::Auto, title: String::new(), kind: String::new() },
+            Item { choice: BindingChoice::Community(11), title: "动作".into(), kind: "Xbox".into() },
+        ];
+        assert_eq!(browse_return_slot(&items, None, &BindingChoice::Community(11), false), Some(3));
+        assert_eq!(
+            browse_return_slot(&items, Some(&BindingChoice::Community(11)), &BindingChoice::Community(11), true),
+            Some(1),
+        );
+        assert_eq!(
+            browse_return_slot(&items, Some(&BindingChoice::Community(99)), &BindingChoice::Community(99), false),
+            Some(1),
+        );
+
+        let request = client::LayoutRequest { account: 7, app_id: 42, request_id: 3 };
+        let mut picker = Picker {
+            view: View::Keep(request),
+            return_from_undo: true,
+            ..Default::default()
+        };
+        picker.selection.items = items;
+        assert!(picker.back() && picker.view == View::Browse);
+        assert_eq!(picker.return_keep, Some(request));
+        assert!(picker.back() && picker.view == View::Closed);
+        assert!(picker.return_to_entry && picker.return_keep.is_none() && !picker.return_from_undo);
     }
 }

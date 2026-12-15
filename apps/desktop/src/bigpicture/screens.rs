@@ -312,6 +312,8 @@ fn overlay_primary_button_does_not_stop_or_replace_the_current_game() {
 fn launch_action_id(base: Id, action: MainAction, target: GameButton, cancel: bool) -> Id {
     if cancel {
         base.with("cancel-launch")
+    } else if target == GameButton::Normal && action == MainAction::Preparing {
+        base.with("waiting-launch")
     } else if target == GameButton::Normal && action == MainAction::Play {
         base.with("play")
     } else {
@@ -324,6 +326,8 @@ fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
     let base = Id::unique(("bp-game-main", 7u32));
     let cancel = launch_action_id(base, MainAction::Preparing, GameButton::Normal, true);
     let play = launch_action_id(base, MainAction::Play, GameButton::Normal, false);
+    let waiting = launch_action_id(base, MainAction::Preparing, GameButton::Normal, false);
+    assert_ne!(waiting, launch_action_id(base, MainAction::Running, GameButton::Normal, false));
     assert_ne!(cancel, play);
     for action in [MainAction::Running, MainAction::Install, MainAction::Update, MainAction::Preparing] {
         let other = launch_action_id(base, action, GameButton::Normal, false);
@@ -334,7 +338,7 @@ fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
 }
 
 /// Keep game stop behind the menu's existing confirmation.
-fn main_button(a: MainAction, target: GameButton) -> (String, &'static str, Kind, Option<f32>) {
+fn main_button(a: MainAction, target: GameButton, waiting_for_steam: bool) -> (String, &'static str, Kind, Option<f32>) {
     match target {
         GameButton::Resume => return (t!("Return to game").into(), icons::PLAY, Kind::Play, None),
         GameButton::CurrentGameMenu => return (t!("Current game menu").into(), icons::LIST, Kind::Secondary, None),
@@ -347,6 +351,7 @@ fn main_button(a: MainAction, target: GameButton) -> (String, &'static str, Kind
         MainAction::Install => (t!("Install").into(), icons::DOWNLOAD, Kind::Primary, None),
         MainAction::Moving(progress) => (t!("Moving… {pct}%", pct = (progress * 100.0).round() as u32), icons::CLOCK, Kind::Muted, Some(progress)),
         MainAction::BackingUp(progress) => (t!("Backing up… {pct}%", pct = (progress * 100.0).round() as u32), icons::CLOCK, Kind::Muted, Some(progress)),
+        MainAction::Preparing if waiting_for_steam => (t!("Waiting for Steam…").into(), icons::CLOCK, Kind::Muted, None),
         MainAction::Preparing => (t!("Preparing to launch…").into(), icons::CLOCK, Kind::Muted, None),
         MainAction::Syncing => (t!("Syncing Steam Cloud…").into(), icons::CLOUD_CHECK, Kind::Muted, None),
         MainAction::Queued => (t!("Queued").into(), icons::CLOCK, Kind::Muted, None),
@@ -494,8 +499,11 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             p.text(pos2(inner.left(), inner.bottom() - 102.0 * s), Align2::LEFT_BOTTOM, facts.join("   ·   "), w::font_medium(20.0 * s), Color32::from_white_alpha(225));
             let action = with_library(f.app, f.actions, |lib, cx| lib.main_action(cx, id)).unwrap_or(MainAction::Play);
             let target = game_button(bp.in_game(), playing, id, action);
-            let (label, icon, kind, progress) = main_button(action, target);
+            let steam = f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Steam;
+            let waiting = steam && action == MainAction::Preparing && target == GameButton::Normal;
+            let (label, icon, kind, progress) = main_button(action, target, waiting);
             let main_id = Id::unique(("bp-home-main", id));
+            let main_id = if waiting { main_id.with("waiting-launch") } else { main_id };
             let (b, main) = button(bp, &c, f, main_id, pos2(inner.left(), inner.bottom() - 72.0 * s), 250.0 * s, Some(icon), &label, kind, progress);
             let (_, details) = button(bp, &c, f, Id::unique(("bp-home-details", id)), pos2(b.right() + 18.0 * s, b.top()), 0.0, Some(icons::INFO), t!("Game details"), Kind::Secondary, None);
             bp.preferred = Some(main_id);
@@ -506,7 +514,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     manage = Some((Id::unique(("bp-home-details", id)), id));
                 }
             }
-            if main.activated {
+            if main.activated && !waiting {
                 if target == GameButton::Resume {
                     bp.leave(ui.ctx());
                 } else if target == GameButton::CurrentGameMenu {
@@ -1707,19 +1715,21 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. } | MainAction::Finishing);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shared_job = false;
-    let cancel_launch = client::STANDALONE_ARM && action == MainAction::Preparing
-        && f.app.state.launching == Some(id) && target == GameButton::Normal && !f.app.demo;
+    let preparation = f.app.launch_progress.for_app(id);
+    let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
+    let cancel_launch = preparing && preparation == crate::launch_popup::Preparation::Local
+        && f.app.state.launching == Some(id) && !f.app.demo;
     let (label, icon, kind, progress) = if cancel_launch {
         (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
     } else if shared_job {
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
-    } else { main_button(action, target) };
+    } else { main_button(action, target, preparation == crate::launch_popup::Preparation::Steam) };
     let main_id = Id::unique(("bp-game-main", id));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let main_id = launch_action_id(main_id, action, target, cancel_launch);
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
-    if main.activated {
+    if main.activated && (!preparing || cancel_launch) {
         if shared_job {
             bp.switch_tab(Tab::Downloads, f.now, true);
             return y - top + 100.0 * s;

@@ -99,6 +99,11 @@ impl State {
         self.name == current.name && self.dbus == current.dbus && self.targets == current.targets
     }
 
+    fn transitional(&self, active: &str, current: &Self) -> bool {
+        (current.yaml == active && current.path == self.path)
+            || (current.yaml == self.yaml && current.path.is_empty())
+    }
+
     fn eligible(&self, stock: &str) -> bool {
         self.name == "AYN Odin 3"
             && self.mode == 0
@@ -361,7 +366,9 @@ impl Lease {
             }
             if !self.owns(&s) {
                 // The service updates the two profile properties asynchronously.
-                if round < 3 {
+                // Only a restore we requested can explain a split profile/path pair.
+                // This grants another read inside the existing loop, never a write.
+                if round < 3 || (requested && self.original.transitional(&self.active, &s) && round < 11) {
                     continue;
                 }
                 return Err("mapping replaced externally, skipping restore".into());
@@ -413,7 +420,7 @@ impl Lease {
                         // is up. Keep the original bounded release deadline.
                         let finishing = std::mem::take(&mut retiring);
                         if finishing && command == RESYNC && gate.draining() {
-                            channel.write_u8(INVALIDATED).await?;
+                            timeout(Duration::from_secs(1), channel.write_u8(INVALIDATED)).await??;
                             continue;
                         }
                         gate.invalidate();
@@ -482,6 +489,27 @@ impl Lease {
             }
         }
     }
+}
+
+#[test]
+fn transitional_profile_requires_a_known_half_of_the_requested_restore() {
+    let original = State {
+        name: "fixture".into(), targets: vec![], dbus: vec![], mode: 0,
+        path: "fixture".into(), yaml: "old".into(),
+    };
+    let mut current = original.clone();
+    assert!(!original.transitional("tagged", &current));
+    current.yaml = "tagged".into();
+    assert!(original.transitional("tagged", &current));
+    current.path.clear();
+    assert!(!original.transitional("tagged", &current));
+    current.yaml = original.yaml.clone();
+    assert!(original.transitional("tagged", &current));
+    current.path = "custom".into();
+    assert!(!original.transitional("tagged", &current));
+    current.path = original.path.clone();
+    current.yaml = "external".into();
+    assert!(!original.transitional("tagged", &current));
 }
 
 #[cfg(test)]

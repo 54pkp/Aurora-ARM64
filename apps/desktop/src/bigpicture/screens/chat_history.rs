@@ -6,6 +6,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Default)]
 struct History {
+    scope: Option<super::Id>,
     requested: Option<Instant>,
     initial: Option<Cursor>,
     older: Option<(Cursor, Instant)>,
@@ -19,6 +20,14 @@ fn oldest_cursor(group: u64, room: u64, more: bool, first: Option<&model::GroupM
         return None;
     }
     Some((u32::try_from(m.time).ok()?, m.ordinal))
+}
+
+fn room_tail(group: u64, room: u64, messages: &[model::GroupMessage]) -> Option<(u64, model::SteamId)> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| (m.group_id, m.chat_id) == (group, room))
+        .map(|m| (m.time, m.from))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +46,15 @@ enum Step {
 }
 
 impl History {
+    // Scope changes reset timing and cursors even if a caller misses `opened`.
+    fn bind_scope(&mut self, scope: super::Id) -> bool {
+        if self.scope == Some(scope) {
+            return false;
+        }
+        *self = Self { scope: Some(scope), ..Self::default() };
+        true
+    }
+
     // Opening/reloading replaces the current page. Do not race a prepend
     // against it when we still see the same cached first message.
     fn earlier(&mut self, now: Instant, step: &Step, cursor: Option<Cursor>) -> Earlier {
@@ -104,8 +122,12 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     // old room's Back row must not also pop the group below it.
     let id = Id::unique(("bp-chat-unavailable", f.app.state.steam_id, bp.page().key()));
     let hit = compact_row(bp, ui, f, id, rect, icons::CARET_LEFT, t!("Chat unavailable"), t!("Back"));
+    ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("bp-chat-history-request", bp.in_game())), History::default()));
     if hit.activated && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
         bp.back(f.now);
+    } else if bp.focus.current == Some(super::chat_history_id()) {
+        bp.focus.current = Some(id);
+        bp.focus.moved = true;
     }
     96.0 * s
 }
@@ -122,6 +144,27 @@ pub(super) fn group_history_current(last: Option<(u64, model::SteamId)>, summary
 // reserve part of the header for the local connection state instead.
 fn notice_width(available: f32, text: f32) -> f32 {
     text.min(available.max(0.0) * 0.5)
+}
+
+// Stacked CJK notices need smaller type and wider center spacing to avoid
+// vertical glyph collisions inside the 72-point header.
+fn notice_layout(rejected: bool, show_link: bool, scale: f32) -> (f32, f32) {
+    if rejected && show_link {
+        (16.0 * scale, 14.0 * scale)
+    } else {
+        (20.0 * scale, 0.0)
+    }
+}
+
+fn notice_budget(room: f32, text: f32, rejected_online: bool, scale: f32) -> f32 {
+    if room <= 0.0 {
+        return 0.0;
+    }
+    if rejected_online {
+        text.min((room - 80.0 * scale).max(room * 0.5))
+    } else {
+        notice_width(room, text)
+    }
 }
 
 // Keep the participant name visible even when both actions are translated.
@@ -164,40 +207,52 @@ pub(super) fn header(
             let messages = state.group_messages.get(&(group, room));
             let channel = state.chat_groups.get(&group).and_then(|g| g.channel(room));
             let current = messages.zip(channel).is_some_and(|(messages, ch)| {
-                group_history_current(messages.last().map(|m| (m.time, m.from)), ch.time_last_message, ch.accountid_last_message)
+                group_history_current(room_tail(group, room, messages), ch.time_last_message, ch.accountid_last_message)
             });
             let more = online && state.group_more_history.get(&(group, room)) == Some(&true);
             (current, oldest_cursor(group, room, more, messages.and_then(|items| items.first())))
         }
     };
     let key = Id::unique(("bp-chat-history-request", bp.in_game()));
+    let scope = Id::unique((state.steam_id, target));
     let now = Instant::now();
     // arrive() and bind_chat_account() clear chat_for. A new view resets
-    // timing and cursor data. No account, room or text lives in this timer.
+    // timing and cursor data. No raw account, room or text lives in this timer.
     let mut history = ui
         .ctx()
         .data(|d| d.get_temp::<History>(key))
         .unwrap_or_default();
-    let mut step = history.step(now, opened, online, false);
+    let fresh_view = history.bind_scope(scope) || opened;
+    let mut step = history.step(now, fresh_view, online, false);
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
     let earlier = history.earlier(now, &step, cursor);
     let mut right = f.view.right() - f.pad;
     let s = f.s;
     let warning = t!("Not sent");
+    let show_link = !online && match target {
+        ChatTarget::Friend(id) => state.chats.get(&id).is_some_and(|messages| !messages.is_empty()),
+        ChatTarget::Group(group, room) => state.group_messages.get(&(group, room))
+            .is_some_and(|messages| messages.iter().any(super::chat_invites::visible)),
+    };
+    let (notice_size, notice_offset) = notice_layout(rejected, show_link, s);
     let reserved = if rejected {
-        paint::text_width(ui.painter(), warning, super::w::font_semibold(20.0 * s))
+        paint::text_width(ui.painter(), warning, super::w::font_semibold(notice_size))
     } else {
         0.0
     };
     let available = action_area(right - center.x, s, reserved);
     if let Earlier::Pending(delay) = earlier {
         ui.ctx().request_repaint_after(delay);
-        let bounds = paint::line(ui.painter(), pos2(right, center.y), egui::Align2::RIGHT_CENTER,
-            t!("Loading…"), super::w::font_medium(20.0 * s), f.t.text_dim, (available * 0.5).max(1.0));
-        right = bounds.left() - 16.0 * s;
+        let loading_font = super::w::font_medium(20.0 * s);
+        let loading_width = notice_width(available, paint::text_width(ui.painter(), t!("Loading…"), loading_font.clone()));
+        if loading_width > 0.0 {
+            let bounds = paint::line(ui.painter(), pos2(right, center.y), egui::Align2::RIGHT_CENTER,
+                t!("Loading…"), loading_font, f.t.text_dim, loading_width);
+            right = bounds.left() - 16.0 * s;
+        }
     } else {
-        if !opened && online && bp.chat_edges.0 && pending.is_some_and(|(before, _)| cursor != Some(before)) {
+        if !fresh_view && online && bp.chat_edges.0 && pending.is_some_and(|(before, _)| cursor != Some(before)) {
             // A short first page used to fit entirely. Keep the earlier
             // messages in view instead of following the newly extended tail.
             bp.chat_follow = false;
@@ -246,6 +301,7 @@ pub(super) fn header(
                 } else {
                     step = history.step(now, false, online, true);
                     history.initial = cursor;
+                    history.older = None;
                 }
                 // Retire the button press with this page, never on Send.
                 bp.drafts.cancel_confirmation();
@@ -276,34 +332,27 @@ pub(super) fn header(
         Step::Ready if cached => t!("No messages yet"),
         Step::Ready => t!("Still waiting for chat history"),
     };
-    let show_link = !online && match target {
-        ChatTarget::Friend(id) => state.chats.get(&id).is_some_and(|messages| !messages.is_empty()),
-        ChatTarget::Group(group, room) => state.group_messages.get(&(group, room))
-            .is_some_and(|messages| messages.iter().any(super::chat_invites::visible)),
-    };
     if rejected || show_link {
         let painter = ui.painter();
-        let font = super::w::font_semibold(20.0 * s);
-        let offset = if rejected && show_link { 13.0 * s } else { 0.0 };
+        let font = super::w::font_semibold(notice_size);
         let mut used = 0.0_f32;
         for (show, label, y, color) in [
-            (rejected, warning, center.y - offset, f.t.danger),
-            (show_link, empty, center.y + offset, f.t.away),
+            (rejected, warning, center.y - notice_offset, f.t.danger),
+            (show_link, empty, center.y + notice_offset, f.t.away),
         ] {
             if show {
                 let room = right - center.x;
-                let width = if rejected && online {
-                    reserved.min((room - 80.0 * s).max(room * 0.5))
-                } else {
-                    notice_width(room, paint::text_width(painter, label, font.clone()))
-                };
+                let text_width = if label == warning && rejected { reserved } else { paint::text_width(painter, label, font.clone()) };
+                let width = notice_budget(room, text_width, rejected && online, s);
                 if width > 0.0 {
                     paint::line(painter, pos2(right, y), egui::Align2::RIGHT_CENTER, label, font.clone(), color, width);
                     used = used.max(width);
                 }
             }
         }
-        right -= used + 16.0 * s;
+        if used > 0.0 {
+            right -= used + 16.0 * s;
+        }
     }
     ui.ctx().data_mut(|d| d.insert_temp(key, history));
     (right.max(center.x), empty)
@@ -434,5 +483,51 @@ mod tests {
         assert_eq!(h.step(due, false, true, false), Step::Ready);
         assert_eq!(h.step(due, true, true, true), Step::Load);
         assert_eq!(h.step(due, false, true, false), Step::Wait(RETRY_AFTER));
+    }
+
+    #[test]
+    fn switching_account_or_target_scope_resets_history_timer_and_cursor() {
+        use super::super::{ChatTarget, Id};
+        let mut h = History::default();
+        let t = Instant::now();
+        let scope_a = Id::unique((7_u64, ChatTarget::Group(1, 2)));
+        let scope_b = Id::unique((7_u64, ChatTarget::Group(1, 3)));
+        let scope_c = Id::unique((8_u64, ChatTarget::Group(1, 3)));
+        assert!(h.bind_scope(scope_a));
+        assert_eq!(h.step(t, true, true, false), Step::Load);
+        h.initial = Some((10, 1));
+        h.older = Some(((10, 1), t));
+        assert!(!h.bind_scope(scope_a));
+        assert!(h.older.is_some());
+
+        assert!(h.bind_scope(scope_b));
+        assert!(h.requested.is_none() && h.initial.is_none() && h.older.is_none());
+        assert_eq!(h.step(t, true, true, false), Step::Load);
+
+        assert!(h.bind_scope(scope_c));
+        assert!(h.requested.is_none() && h.initial.is_none() && h.older.is_none());
+    }
+
+    #[test]
+    fn room_tail_ignores_foreign_room_messages() {
+        let msg = |group_id, chat_id, from, time| model::GroupMessage {
+            group_id, chat_id, from, text: String::new(), time, ordinal: 1,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        assert_eq!(room_tail(3, 4, &[msg(3, 4, 2, 20), msg(3, 5, 9, 50)]), Some((20, 2)));
+        assert_eq!(room_tail(3, 4, &[msg(3, 5, 9, 50)]), None);
+    }
+
+    #[test]
+    fn stacked_cjk_notices_separate_lines_and_respect_zero_room() {
+        let (single_font, single_offset) = notice_layout(true, false, 1.25);
+        assert_eq!((single_font, single_offset), (25.0, 0.0));
+        let (stacked_font, stacked_offset) = notice_layout(true, true, 1.25);
+        assert!(stacked_font < single_font);
+        assert!(stacked_offset * 2.0 > stacked_font * 1.5);
+        assert_eq!(notice_budget(0.0, 160.0, true, 1.0), 0.0);
+        assert_eq!(notice_budget(-12.0, 160.0, false, 1.0), 0.0);
+        assert_eq!(notice_budget(200.0, 300.0, false, 1.0), 100.0);
     }
 }

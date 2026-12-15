@@ -29,7 +29,7 @@ pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     management: management::Management,
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
-    detail: Option<(usize, SectionState)>,
+    detail: Option<(usize, Option<Id>, SectionState)>,
     host: Option<host::Host>,
     fixture: bool,
     #[cfg(target_arch = "aarch64")]
@@ -82,6 +82,7 @@ impl Panel {
 
     pub(super) fn cancel(&mut self) {
         self.management.close();
+        self.detail = None;
         self.host = None;
         self.bound = None;
         self.fixture = false;
@@ -109,7 +110,6 @@ impl Panel {
             return revoked;
         }
         self.cancel();
-        self.detail = None;
         true
     }
 
@@ -201,14 +201,15 @@ impl Panel {
         if !context_ready && self.detail.is_some() {
             return Some(Navigation::Back);
         }
-        if let Some((index, _)) = &self.detail {
-            let snapshot = self.snapshot.as_ref()?;
-            let Some(plugin) = snapshot.local.plugins.get(*index) else {
+        if let Some((index, expected, _)) = &self.detail {
+            let Some(snapshot) = self.snapshot.as_ref() else {
+                return Some(Navigation::Back);
+            };
+            let Some(plugin) = snapshot.local.plugins.get(*index).filter(|p| Some(plugin_id(p)) == *expected) else {
                 return Some(Navigation::Back);
             };
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
                 if self.bound.is_some_and(|scope| scope != current) {
-                    self.cancel();
                     return Some(Navigation::Back);
                 }
                 if self.host.is_none() && rows.active {
@@ -224,6 +225,9 @@ impl Panel {
                     self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture, disclosure));
                 }
                 return self.host.as_mut().and_then(|h| h.show(rows, plugin));
+            }
+            if self.host.take().is_some() {
+                return Some(Navigation::Focus("decky-back"));
             }
             return details(rows, plugin, snapshot.runtime);
         }
@@ -300,7 +304,7 @@ impl Panel {
 
     #[cfg(target_arch = "aarch64")]
     pub(super) fn open_demo_plugin(&mut self, section: &mut SectionState) -> bool {
-        if self.detail.is_some()
+        if self.detail.is_some() || self.management.is_open() || self.host.is_some()
             || !self.snapshot.as_ref().is_some_and(|s| {
                 matches!(s.local.plugins.as_slice(), [item] if item.name == "Aurora Probe" && item.status == Status::Unknown
                 && item.version.as_deref()==Some("1.0.0") && !item.root && item.api_version==Some(1))
@@ -349,10 +353,12 @@ impl Panel {
                 }
             }
             Navigation::Open(i) => {
-                if self.management.is_open() {
+                if self.management.is_open() || self.detail.is_some() || self.host.is_some() {
                     return;
                 }
-                self.detail = Some((i, std::mem::take(section)));
+                // Capture the touch target even if controller focus was on another row.
+                let expected = self.snapshot.as_ref().and_then(|s| s.local.plugins.get(i)).map(plugin_id);
+                self.detail = Some((i, expected, std::mem::take(section)));
                 section.focus.current = Some(qa_id("decky-back"));
             }
             Navigation::Focus(key) => {
@@ -373,11 +379,15 @@ impl Panel {
             }
             return true;
         }
-        if let Some((_, list)) = self.detail.take() {
+        if let Some((_, expected, list)) = self.detail.take() {
             self.host = None;
             self.bound = None;
             self.fixture = false;
             *section = list;
+            if let Some(id) = expected {
+                let exists = self.snapshot.as_ref().is_some_and(|s| s.local.plugins.iter().any(|p| plugin_id(p) == id));
+                section.focus.current = Some(if exists { id } else { qa_id("decky-refresh") });
+            }
             true
         } else {
             false
@@ -411,9 +421,13 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
+fn plugin_id(plugin: &Plugin) -> Id {
+    Id::unique(("bp-qa-decky", &plugin.name))
+}
+
 fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
     let r = rows.next_rect(70.0);
-    let hit = rows.tile(Id::unique(("bp-qa-decky", &plugin.name)), r);
+    let hit = rows.tile(plugin_id(plugin), r);
     if r.intersects(rows.clip) {
         let s = rows.s;
         let p = rows.ui.painter();
@@ -522,5 +536,44 @@ mod tests {
         p.loaded_version = None;
         p.version = None;
         assert!(!ready(&p));
+    }
+
+    fn loaded_plugin(name: &str) -> Plugin {
+        Plugin {
+            name: name.into(),
+            version: Some("1.0.0".into()),
+            loaded_version: Some("1.0.0".into()),
+            status: Status::Loaded,
+            root: false,
+            api_version: Some(1),
+        }
+    }
+
+    #[test]
+    fn plugin_return_tracks_the_touched_row_or_refresh_after_removal() {
+        let first = loaded_plugin("First");
+        let second = loaded_plugin("Second");
+        let second_id = plugin_id(&second);
+        let mut section = SectionState::default();
+        section.focus.current = Some(plugin_id(&first));
+        section.scroll.pos = 50.0;
+        let mut panel = Panel::default();
+        panel.snapshot = Some(Snapshot {
+            local: Inventory { plugins: vec![first, second], ..Default::default() },
+            runtime: Ok(()),
+        });
+        panel.navigate(Navigation::Open(1), &mut section);
+        panel.navigate(Navigation::Open(0), &mut section);
+        assert_eq!(section.focus.current, Some(qa_id("decky-back")));
+        assert!(panel.back(&mut section));
+        assert_eq!(section.focus.current, Some(second_id));
+        assert_eq!(section.scroll.pos, 50.0);
+        panel.navigate(Navigation::Open(1), &mut section);
+        panel.snapshot.as_mut().unwrap().local.plugins.pop();
+        assert!(panel.back(&mut section));
+        assert_eq!(section.focus.current, Some(qa_id("decky-refresh")));
+        panel.navigate(Navigation::Open(0), &mut section);
+        panel.cancel();
+        assert!(panel.detail.is_none());
     }
 }

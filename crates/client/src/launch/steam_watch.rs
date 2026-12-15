@@ -148,6 +148,18 @@ fn observe(app: &[u8], uid: u32, current: &mut Option<u32>) -> Option<Launch> {
     observed
 }
 
+/// One fresh scan on explicit confirmation. An unreadable snapshot, another
+/// reaper, or a replaced client must veto this global request.
+pub(super) fn still_idle(app_id: model::AppId, owner: (u32, u64)) -> bool {
+    if client() != Some(owner) { return false; }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let observed = observe(format!("AppId={app_id}").as_bytes(), uid, &mut None);
+    may_close(observed, Some(owner), client())
+}
+
+/// An idle reaper snapshot only allows us to offer an exit review. It says
+/// nothing about pending uploads, conflicts or whether the title screen loaded.
 /// Return whether the same client instance is still present. The caller
 /// separately verifies that Aurora originally started it.
 pub(super) fn follow(app_id: model::AppId, owner: Option<(u32, u64)>, started: impl FnOnce()) -> Result<bool, String> {

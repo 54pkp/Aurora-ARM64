@@ -340,10 +340,13 @@ fn library_name(v: u8) -> &'static str {
 
 fn start_storage_probe(f: &Frame, ctx: egui::Context) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
     let libraries = f.app.local.libraries.clone();
-    let game_stats: Vec<(PathBuf, u64)> = f
-        .app
-        .local
-        .games
+    // An app can have a real copy on each drive. The library grid has
+    // already collapsed those copies to one tile.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let copies = &f.app.local.installations;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let copies = &f.app.local.games;
+    let game_stats: Vec<(PathBuf, u64)> = copies
         .iter()
         .map(|g| (g.library.clone(), g.size_on_disk))
         .collect();
@@ -720,7 +723,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     flag(|x| &mut x.show_whats_new),
                 ),
             ];
-            let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local.games);
+            let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
             if !rows.is_empty() {
                 out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
             }
@@ -1278,13 +1281,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         SYSTEM => {
-            let mode = if bp.system.is_steam_deck() {
-                t!("Steam Deck")
-            } else if bp.is_deck_preview() {
-                t!("Steam Deck preview")
-            } else {
-                t!("Big Picture")
-            };
+            let mode = bp.system_mode_label(f.app.demo);
             let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, f.s * 100.0);
             if let Some(ppi) = bp.sys_status.display_ppi {
                 display.push_str(&format!(" · {ppi:.0} PPI"));
@@ -1636,14 +1633,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     for row in list_rows {
         let has_note = matches!(&row, Row::Toggle { note, .. } | Row::Choice { note, .. } if !note.is_empty());
-        let h = if has_note { 98.0 } else { 76.0 } * s;
+        let storage_info = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && section == STORAGE && matches!(&row, Row::Info { .. });
+        let h = if has_note || storage_info { 98.0 } else { 76.0 } * s;
         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
         y += h + 10.0 * s;
         if let Row::Info { label, value } = &row {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             // Read-only status rows must be reachable with a controller too.
-            if matches!(section, SYSTEM | LIBRARY) {
-                let id = Id::unique(("bp-status", label.as_str()));
+            if matches!(section, SYSTEM | LIBRARY | STORAGE) {
+                let id = Id::unique(("bp-status", section, label.as_str()));
                 let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                 first_row.get_or_insert(bounds);
                 let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
@@ -1651,6 +1650,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 if hit.focused {
                     bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
                     reveal = Some(bounds);
+                }
+                if storage_info {
+                    // The right-hand column clipped both free-space values
+                    // at 1080p in Chinese. Keep the amount on its own line.
+                    let left = r.left() + 16.0 * s;
+                    let full = (r.width() - 32.0 * s).max(40.0);
+                    paint::line(&q, pos2(left, r.top() + 26.0 * s), Align2::LEFT_CENTER,
+                        label, w::font_medium(18.0 * s), f.t.text_dim, full);
+                    paint::line(&q, pos2(left, r.top() + 66.0 * s), Align2::LEFT_CENTER,
+                        value, w::font_semibold(20.0 * s), f.t.text, full);
+                    continue;
                 }
                 paint::wrapped(&q, pos2(r.left() + 16.0 * s, r.top() + 10.0 * s),
                     &format!("{label} · {value}"), w::font(17.5 * s), f.t.text,
@@ -1857,5 +1867,24 @@ mod tests {
         assert_eq!(s[APPEARANCE].1, t!("Appearance"));
         assert_eq!(s[ACCOUNT].1, t!("Account"));
         assert_eq!(s[SYSTEM].1, t!("System"));
+    }
+
+    #[test]
+    fn system_mode_label_preserves_deck_desktop_and_dedicated_odin_rules() {
+        let base = super::super::ModeLabelsInput {
+            linux_arm64: true,
+            odin_session: true,
+            steam_deck: false,
+            deck_preview: true,
+            windowed: false,
+            probe: false,
+            demo: false,
+        };
+        assert_eq!(base.system_mode(), t!("Odin 3 game mode"));
+        assert_eq!(super::super::ModeLabelsInput { windowed: true, ..base }.system_mode(), t!("Steam Deck preview"));
+        assert_eq!(super::super::ModeLabelsInput { probe: true, ..base }.system_mode(), t!("Steam Deck preview"));
+        assert_eq!(super::super::ModeLabelsInput { demo: true, ..base }.system_mode(), t!("Steam Deck preview"));
+        assert_eq!(super::super::ModeLabelsInput { steam_deck: true, ..base }.system_mode(), t!("Steam Deck"));
+        assert_eq!(super::super::ModeLabelsInput { deck_preview: false, ..base }.system_mode(), t!("Big Picture"));
     }
 }

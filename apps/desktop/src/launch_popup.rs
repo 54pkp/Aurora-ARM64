@@ -8,6 +8,51 @@ use i18n::t;
 use model::{AppId, art};
 use ui::{icons, widgets as w};
 
+// LaunchMode immediately precedes one GameLaunching. The historical
+// State::launch_modes cache must not disable cancellation on the next run.
+#[derive(Default)]
+pub(crate) struct LaunchProgress {
+    next_steam: Option<AppId>,
+    current: Option<(AppId, Preparation)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preparation {
+    Pending,
+    Local,
+    Steam,
+}
+
+impl LaunchProgress {
+    pub(crate) fn observe(&mut self, event: &client::Event, launching: Option<AppId>) {
+        use client::{Event, LaunchMode};
+        self.current = self.current.filter(|(app, _)| Some(*app) == launching);
+        match event {
+            Event::LaunchMode { app_id, mode } => {
+                self.next_steam = matches!(mode, LaunchMode::OfficialSteam { .. } | LaunchMode::HeadlessHost { .. })
+                    .then_some(*app_id);
+            }
+            Event::GameLaunching { app_id } => {
+                let steam = self.next_steam.take() == Some(*app_id);
+                self.current = Some((*app_id, if steam { Preparation::Steam } else { Preparation::Local }));
+            }
+            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
+            | Event::LoginCancelled | Event::ConnectionError { .. } => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn for_app(&self, app: AppId) -> Preparation {
+        if self.next_steam == Some(app) {
+            return Preparation::Steam;
+        }
+        match self.current {
+            Some((id, stage)) if id == app => stage,
+            _ => Preparation::Pending,
+        }
+    }
+}
+
 pub enum Stage {
     Launching,
     Running(f64),
@@ -62,7 +107,8 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
     }
-    match progress_card(ctx, &app.prefs.theme, p) {
+    let preparation = app.launch_progress.for_app(p.app_id);
+    match progress_card(ctx, &app.prefs.theme, p, preparation) {
         Some(ProgressAction::Cancel) => {
             app.client.send(Command::cancel_launch(p.app_id));
             app.launch_popup = None;
@@ -100,7 +146,9 @@ enum ProgressAction {
     Cancel,
 }
 
-fn progress_card(ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup) -> Option<ProgressAction> {
+fn progress_card(
+    ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup, preparation: Preparation,
+) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
     let preparing = matches!(popup.stage, Stage::Launching);
@@ -118,7 +166,9 @@ fn progress_card(ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup) -> Opt
                 ui.set_width(width);
                 ui.add(egui::Label::new(w::text_bold(&popup.name, 17.0, t.text)).truncate());
                 ui.horizontal_wrapped(|ui| {
-                    if preparing {
+                    if preparing && preparation == Preparation::Steam {
+                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), 14.0, t.text_dim));
+                    } else if preparing {
                         ui.label(w::text(t!("Preparing to launch…"), 14.0, t.text_dim));
                     } else {
                         ui.label(w::text(t!("Running"), 14.0, t.play));
@@ -131,7 +181,7 @@ fn progress_card(ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup) -> Opt
                     if w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked_by(Primary) {
                         action = Some(ProgressAction::Close);
                     }
-                    if preparing
+                    if preparing && preparation == Preparation::Local
                         && w::button(ui, t, None, t!("Cancel"), w::Kind::Danger, w::Size::Md).clicked_by(Primary)
                     {
                         action = Some(ProgressAction::Cancel);
@@ -225,6 +275,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_only_offers_cancel_for_the_current_local_preparation() {
+        use client::{Event, LaunchMode};
+        let mut progress = LaunchProgress::default();
+        let mut state = client::State::default();
+        let mut step = |event| {
+            state.apply(&event);
+            progress.observe(&event, state.launching);
+            (progress.for_app(42), progress.for_app(7))
+        };
+        use Preparation::{Local, Pending, Steam};
+        assert_eq!(step(Event::GameLaunching { app_id: 42 }), (Local, Pending));
+        assert_eq!(step(Event::SteamHandoffRequested {
+            app_id: 42, request_id: 5, reason: "fixture".into(), by_preference: false,
+        }), (Pending, Pending));
+        for mode in [LaunchMode::OfficialSteam { anti_cheat: "fixture".into() }, LaunchMode::HeadlessHost { steam_drm: false }] {
+            assert_eq!(step(Event::LaunchMode { app_id: 42, mode }), (Steam, Pending));
+            assert_eq!(step(Event::GameLaunching { app_id: 42 }), (Steam, Pending));
+            assert_eq!(step(Event::GameStopped { app_id: 7 }), (Steam, Pending));
+            assert_eq!(step(Event::Error("fixture".into())), (Pending, Pending));
+            assert_eq!(step(Event::GameLaunching { app_id: 42 }), (Local, Pending));
+        }
+        assert_eq!(step(Event::GameLaunching { app_id: 7 }), (Pending, Local));
+        assert_eq!(step(Event::GameStarted { app_id: 7 }), (Pending, Pending));
+        assert_eq!(step(Event::LoggedOut { reason: "fixture".into() }), (Pending, Pending));
+    }
+
+    #[test]
     fn progress_tracks_only_its_own_preparation_and_running_game() {
         let mut popup = LaunchPopup::new(42, "示例".into(), 1.0);
         assert_eq!(progress_deadline(&popup, None, None), Some(46.0));
@@ -249,14 +326,19 @@ mod tests {
         ctx.set_fonts(fonts);
         let theme = ui::Theme::default();
         let mut popup = LaunchPopup::new(42, "Test 游戏 ".repeat(16), 1.0);
-        for stage in [Stage::Launching, Stage::Running(2.0)] {
+        for (stage, preparation) in [
+            (Stage::Launching, Preparation::Pending),
+            (Stage::Launching, Preparation::Local),
+            (Stage::Launching, Preparation::Steam),
+            (Stage::Running(2.0), Preparation::Pending),
+        ] {
             popup.stage = stage;
             for size in [vec2(1280.0, 720.0), vec2(480.0, 800.0)] {
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 for _ in 0..2 {
                     let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                     let mut out = ctx.run_ui(raw, |_| {
-                        assert_eq!(progress_card(&ctx, &theme, &popup), None);
+                        assert_eq!(progress_card(&ctx, &theme, &popup, preparation), None);
                     });
                     out.textures_delta.clear();
                     assert_eq!(out.viewport_output.len(), 1);

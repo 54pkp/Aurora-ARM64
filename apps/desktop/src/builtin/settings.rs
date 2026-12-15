@@ -617,7 +617,7 @@ fn cloud(ui: &mut Ui, t: &Theme, flags: &SharedFlags, ctx: &mut Ctx) {
     let mut f = *flags.lock().unwrap();
     switch(ui, t, t!("Enable Steam Cloud for games that support it"), t!("Each game can also be turned off in its Properties."), &mut f.cloud);
     *flags.lock().unwrap() = f;
-    let rows = crate::offline_ui::pending_save_rows(ctx.state, &ctx.local.games);
+    let rows = crate::offline_ui::pending_save_rows(ctx.state, ctx.local);
     if rows.is_empty() { return; }
     ui.add_space(16.0);
     ui.label(w::text_semibold(t!("Pending cloud saves"), 16.0, t.text));

@@ -140,8 +140,12 @@ impl BigPicture {
     }
 }
 
-fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &std::path::Path) -> bool {
-    rows.iter().any(|row| row.app_id == id && row.library == root)
+fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &std::path::Path, canonical: &std::path::Path) -> bool {
+    rows.iter().any(|row| row.app_id == id && (row.library == root || row.library == canonical))
+}
+
+fn fresh_confirmation(activated: bool, moved: bool, frame: u64, previous: u64) -> bool {
+    activated && !moved && frame > previous
 }
 
 // Discovery can retain visible game rows even if other manifests on the
@@ -179,8 +183,14 @@ pub(super) fn show(
         && bp.quick_access.is_none()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
-    let complete = |dest: &std::path::Path| complete_pair(&f.app.local.incomplete_scans, &g.library, dest);
-    let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination));
+    // The picker shows the configured path. The scanner may report the
+    // same destination by its canonical root instead. No I/O in this loop.
+    let complete = |dest: &std::path::Path, root: &std::path::Path| {
+        let incomplete = &f.app.local.incomplete_scans;
+        complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
+    };
+    let source_present = f.app.local.libraries.contains(&g.library);
+    let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let had_review = bp.manage.review.is_some();
     let next = bp.manage.next_focus.take();
     let mut review = bp.manage.review.take().filter(|r| {
@@ -191,8 +201,8 @@ pub(super) fn show(
             && r.updated == g.last_updated
             && r.size == g.size_on_disk
             && r.state == g.state
-            && f.app.local.libraries.contains(&r.destination)
-            && !contains_copy(&f.app.local.installations, id, &r.destination)
+            && source_present && f.app.local.libraries.contains(&r.destination)
+            && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
             && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
     });
     if let Some(mut r) = review.take() {
@@ -308,7 +318,9 @@ pub(super) fn show(
             }
             // Recheck the live mounts and the exact space the user reviewed.
             // Only a later, still-current UI visit can dispatch the command.
-            if confirm_hit.activated && visit.frame > r.visit.frame && let Some(result) = probe {
+            if fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
+                && let Some(result) = probe
+            {
                 // A failed initial probe only offers a new check. Even if that
                 // succeeds, the newly visible capacity still needs confirmation.
                 r.confirming = result.as_ref().ok().copied();
@@ -331,20 +343,21 @@ pub(super) fn show(
     }
     let mut seen = std::collections::HashSet::new();
     for (dest, _) in bp.manage.move_targets.clone() {
-        let choice = Selection::capture(&g.library, &dest);
-        if !seen.insert(
-            choice
-                .as_ref()
-                .map_or(dest.as_path(), Selection::destination)
-                .to_owned(),
-        ) {
+        let choice = if source_present && f.app.local.libraries.contains(&dest) {
+            Selection::capture(&g.library, &dest)
+        } else {
+            Err(local::odin_storage::StorageError::Unavailable)
+        };
+        let root = choice.as_ref().map_or(dest.as_path(), Selection::destination);
+        if !seen.insert(root.to_owned()) {
             continue;
         }
-        let occupied = contains_copy(&f.app.local.installations, id, &dest);
+        let occupied = contains_copy(&f.app.local.installations, id, &dest, root);
+        let scanned = complete(&dest, root);
         let status = match &choice {
             Ok(_) if occupied => t!("Installed"),
             Err(e) => install_storage::message(*e),
-            Ok(_) if !complete(&dest) => t!("Scan incomplete"),
+            Ok(_) if !scanned => t!("Scan incomplete"),
             Ok(_) if busy => t!("Busy"),
             Ok(_) => t!("Review move"),
         };
@@ -369,7 +382,7 @@ pub(super) fn show(
             && enabled
             && let Ok(selection) = choice
         {
-            if !complete(&dest) {
+            if !scanned {
                 f.actions.push(extensions::Action::Toast(
                     t!("Some library files could not be read. Check the drive and rescan.").into(),
                 ));
@@ -422,6 +435,9 @@ fn review_expires_across_gaps_navigation_and_wake() {
 #[cfg(test)]
 #[test]
 fn move_confirmation_requires_fresh_matching_space() {
+    assert!(!fresh_confirmation(true, true, 4, 3));
+    assert!(!fresh_confirmation(true, false, 3, 3));
+    assert!(fresh_confirmation(true, false, 4, 3));
     assert!(still_confirmed(4096, Some(4096)));
     assert!(!still_confirmed(4096, Some(2048)));
     assert!(!still_confirmed(4096, None));
@@ -480,4 +496,21 @@ fn move_review_requires_complete_scans_of_both_libraries() {
     assert!(complete_pair(&["other".into()], a, b));
     assert!(!complete_pair(&[a.into()], a, b));
     assert!(!complete_pair(&[b.into()], a, b));
+
+    let card = Path::new("/card");
+    let canonical_card = Path::new("/run/media/card");
+    let copy = model::InstalledGame {
+        app_id: 42,
+        name: String::new(),
+        library: canonical_card.into(),
+        install_dir: canonical_card.join("steamapps/common/Game"),
+        size_on_disk: 10,
+        last_updated: None,
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    assert!(contains_copy(std::slice::from_ref(&copy), 42, card, canonical_card));
+    assert!(!contains_copy(std::slice::from_ref(&copy), 99, card, canonical_card));
 }

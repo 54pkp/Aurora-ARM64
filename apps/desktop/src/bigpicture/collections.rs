@@ -37,6 +37,10 @@ impl Local {
 
     pub(super) fn deleting(&self) -> bool { matches!(self.mode, Mode::Delete(_)) }
 
+    fn retry(&mut self) {
+        self.revision = 0;
+    }
+
     fn editing(&self) -> bool { self.mode != Mode::Browse || !self.draft.is_empty() }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -113,6 +117,10 @@ fn collection_titles<'a>(app: &'a crate::app::SteamApp) -> impl Fn(AppId) -> &'a
     }
 }
 
+fn collection_label(name: &str, count: usize) -> String {
+    format!("{name} ({count})")
+}
+
 fn message(error: Error) -> &'static str {
     match error {
         Error::Name => t!("Enter a collection name of 1 to 40 characters."),
@@ -136,10 +144,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let game = collection_titles(f.app)(app);
     let title = format!("{} · {} #{}", t!("Local collections"), game, app);
     heading(ui, f, &mut y, &title);
-    if let Mode::Delete(key) = mode {
+    if let Mode::Delete(key) | Mode::Rename(key) = mode {
         if let Some(shelf) = bp.local_groups.shelf.as_ref() {
             if let Some((_, group)) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == key) {
-                heading(ui, f, &mut y, &group.name);
+                heading(ui, f, &mut y, &collection_label(&group.name, group.games.len()));
             }
         }
     }
@@ -176,11 +184,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return 0.0;
     }
     let Some(shelf) = bp.local_groups.shelf.as_ref() else {
+        if row(bp, 10, 0, icons::CHECK, t!("Try again"), "") {
+            bp.local_groups.retry();
+            ui.ctx().request_repaint();
+            return 0.0;
+        }
         heading(ui, f, &mut y, message(Error::Storage));
-        return y - top;
+        return y - top + 32.0 * s;
     };
     let groups: Vec<_> = shelf.groups().iter().enumerate()
-        .map(|(i,g)| (shelf.id(i), g.name.clone(), g.games.contains(&app))).collect();
+        .map(|(i, g)| (shelf.id(i), g.name.clone(), g.games.len(), g.games.contains(&app))).collect();
     let draft = bp.local_groups.draft.clone();
     let mut edit = None;
     if let Mode::Delete(key) = mode {
@@ -198,8 +211,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             ui.ctx().request_repaint();
         }
         if let Mode::Rename(key) = mode {
-            if row(bp, 7, key, icons::CHECK, t!("Save collection name"), "") {
-                edit = Some(Edit::Rename(key, &draft));
+            if groups.iter().any(|g| g.0 == key) {
+                if row(bp, 7, key, icons::CHECK, t!("Save collection name"), "") {
+                    edit = Some(Edit::Rename(key, &draft));
+                }
+            }
+            if row(bp, 8, key, icons::X, t!("Cancel"), "") {
+                bp.local_groups.cancel();
+                bp.library_search_open = false;
+                ui.ctx().request_repaint();
             }
         } else if !draft.is_empty() {
             if row(bp, 2, 0, icons::CHECK, t!("Create and add this game"), "") {
@@ -207,13 +227,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
             if row(bp, 3, 0, icons::X, t!("Cancel"), "") {
                 bp.local_groups.draft.clear();
+                bp.library_search_open = false;
                 bp.focus.current = Some(item(1, 0));
+                bp.focus.by_pointer = false;
                 ui.ctx().request_repaint();
             }
         } else {
-            for (key, name, member) in groups {
+            for (key, name, count, member) in groups {
                 let hint = if member { t!("Remove from collection") } else { t!("Add to collection") };
-                if row(bp, 4, key, if member { icons::CHECK } else { icons::TAG }, &name, hint) {
+                let label = collection_label(&name, count);
+                if row(bp, 4, key, if member { icons::CHECK } else { icons::TAG }, &label, hint) {
                     edit = Some(Edit::Set(key, app, !member));
                 }
                 if row(bp, 5, key, icons::TAG, t!("Rename local collection"), &name) {
@@ -237,10 +260,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     if let Some(edit) = edit {
         let toggle = matches!(edit, Edit::Set(..));
+        let deleted = matches!(edit, Edit::Delete(_));
         if let Some(shelf) = &mut bp.local_groups.shelf {
             match shelf.apply(f.app.state.steam_id, edit) {
                 Ok(()) => {
-                    if !toggle {
+                    if toggle {
+                        bp.local_groups.revision = local::revision();
+                    } else {
                         let target = match mode {
                             Mode::Rename(id) => Some(id),
                             // Shelf::apply appends the new collection.
@@ -248,15 +274,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             Mode::Delete(_) => None,
                         };
                         bp.local_groups.discard_editor();
+                        bp.library_search_open = false;
                         bp.local_groups.reveal_group = target;
-                        bp.focus.current = Some(if matches!(mode, Mode::Delete(_)) { item(0, 0) } else { item(1, 0) });
+                        bp.focus.current = Some(if deleted { item(0, 0) } else { item(1, 0) });
                         bp.focus.by_pointer = false;
+                        if deleted {
+                            bp.library_filter = None;
+                        }
                     }
                     bp.library_cache = None;
                 }
                 Err(e) => {
                     if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
                         bp.local_groups.discard_editor();
+                        bp.library_search_open = false;
                         bp.focus.current = Some(item(0, 0));
                         bp.focus.by_pointer = false;
                         bp.library_cache = None;
@@ -440,5 +471,31 @@ mod tests {
         assert!(local.shelf.as_ref().unwrap().groups()[0].games.contains(&99));
         local.refresh(0);
         assert!(local.draft.is_empty() && local.label(&key).is_none() && local.shelf.is_none());
+    }
+
+    #[test]
+    fn collection_label_retry_and_rename_cancel_preserve_scope() {
+        assert_eq!(collection_label("周末", 3), "周末 (3)");
+        assert_eq!(collection_label("Backlog", 0), "Backlog (0)");
+
+        let mut local = Local {
+            owner: 41,
+            revision: 9,
+            mode: Mode::Browse,
+            ..Default::default()
+        };
+        local.retry();
+        assert_eq!(local.owner, 41);
+        assert_eq!(local.revision, 0);
+        assert!(local.shelf.is_none());
+
+        local.mode = Mode::Rename(12);
+        local.draft = "New Name".into();
+        local.revision = 9;
+        assert!(local.cancel());
+        assert_eq!(local.owner, 41);
+        assert!(local.draft.is_empty());
+        assert_eq!(local.revision, 0);
+        assert_eq!(local.reveal_group, Some(12));
     }
 }

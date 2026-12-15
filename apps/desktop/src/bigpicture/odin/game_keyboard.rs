@@ -12,6 +12,9 @@ use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use ui::{Theme, widgets as w};
 
+// Even 1000 four-byte characters fit in the Wayland 4000 byte payload.
+const MAX_CHARS: usize = 1000;
+
 pub(super) struct Editor {
     osk: OskState,
     draft: String,
@@ -87,9 +90,12 @@ impl Editor {
     }
 
     pub(super) fn take_submission(&mut self) -> Option<String> {
-        if self.submit && self.closed && self.status == Status::Active && !self.draft.is_empty() {
-            self.submit = false;
-            Some(std::mem::take(&mut self.draft))
+        if self.submit && self.closed && self.status == Status::Active && !self.too_long
+            && !self.draft.is_empty() && self.draft.chars().count() <= MAX_CHARS
+        {
+            let text = std::mem::take(&mut self.draft);
+            self.discard_draft();
+            Some(text)
         } else {
             None
         }
@@ -97,17 +103,27 @@ impl Editor {
 
     fn apply_actions(&mut self, actions: &[osk::OverlayAction]) -> bool {
         use osk::OverlayAction::Char;
-        const MAX_CHARS: usize = 1000;
-        // A selected word arrives as a run of characters. Never insert a prefix.
-        if !actions.is_empty() && actions.iter().all(|a| matches!(a, Char(_))) {
-            let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
-            if used + actions.len() > MAX_CHARS {
-                self.too_long = true;
-                return true;
-            }
+        if self.closed || self.status != Status::Active {
+            return false;
+        }
+        if actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
+            self.cancel();
+            return true;
         }
         let mut repaint = false;
-        for &action in actions {
+        let mut checked_until = 0;
+        for (i, &action) in actions.iter().enumerate() {
+            // A word may be followed by Submit in the same frame. A Ctrl shortcut
+            // consumes its Char and can change the selection before the next run.
+            if i >= checked_until && matches!(action, Char(_)) && !self.osk.ctrl {
+                let count = actions[i..].iter().take_while(|a| matches!(a, Char(_))).count();
+                let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+                if used + count > MAX_CHARS {
+                    self.too_long = true;
+                    return true;
+                }
+                checked_until = i + count;
+            }
             let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(MAX_CHARS), false);
             if result.hide {
                 self.cancel();
@@ -120,7 +136,7 @@ impl Editor {
             if result.submitted && !self.too_long && !self.draft.is_empty() {
                 self.submit = true;
                 self.closed = true;
-                break;
+                return true;
             }
         }
         repaint
@@ -325,5 +341,58 @@ mod tests {
         e.closed = true;
         assert_eq!(e.take_submission().as_deref(), Some("你好"));
         assert_eq!(e.take_submission(), None);
+    }
+
+    #[test]
+    fn focus_loss_while_composing_discards_draft_and_blocks_stale_actions() {
+        use osk::OverlayAction::{Char, Submit};
+        let mut e = Editor::new();
+        assert!(!e.apply_actions(&[Char('a'), Submit]));
+        assert!(e.draft.is_empty() && !e.closed);
+
+        e.change(Status::Active);
+        assert!(e.apply_actions(&[Char('玩'), Char('家')]));
+        assert_eq!(e.draft, "玩家");
+
+        e.change(Status::Waiting);
+        assert!(e.draft.is_empty() && e.osk.caret == 0 && !e.closed);
+        assert!(!e.apply_actions(&[Submit]));
+
+        e.change(Status::Active);
+        assert!(e.draft.is_empty());
+        assert!(e.apply_actions(&[Char('新'), Submit]));
+        assert!(e.closed && e.submit);
+        e.change(Status::Lost);
+        assert!(e.draft.is_empty() && e.closed && e.take_submission().is_none());
+        e.change(Status::Active);
+        assert!(!e.apply_actions(&[Char('a')]));
+        assert!(e.closed && e.draft.is_empty());
+    }
+
+    #[test]
+    fn mixed_word_and_submit_respect_the_entire_wayland_budget() {
+        use osk::OverlayAction::{Char, Hide, Submit};
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.draft = "😀".repeat(999);
+        e.osk.caret = 999;
+        assert!(e.apply_actions(&[Char('你'), Char('好'), Submit]));
+        assert!(e.too_long && !e.closed && e.draft == "😀".repeat(999));
+        assert!(e.take_submission().is_none());
+        assert!(e.apply_actions(&[Char('😀'), Submit]));
+        assert_eq!(e.take_submission().unwrap().len(), 4000);
+        assert!(e.take_submission().is_none());
+
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.draft = "旧".repeat(MAX_CHARS);
+        e.osk.ctrl = true;
+        assert!(e.apply_actions(&[Char('a'), Char('你'), Char('好'), Submit]));
+        assert_eq!(e.take_submission().as_deref(), Some("你好"));
+
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        assert!(e.apply_actions(&[Char('名'), Submit, Hide]));
+        assert!(e.closed && e.draft.is_empty() && e.take_submission().is_none());
     }
 }

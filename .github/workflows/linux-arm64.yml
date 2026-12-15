@@ -284,7 +284,7 @@ jobs:
             deleted_documents_slot known_documents_slot canonical_root_does_not_fold windows_cloud_keys_match \
             deleted_slot_without_snapshot empty_queue_proof launch::odin_binding::tests:: launch::odin_wrapper::tests:: \
             regions::tests:: localized_tool_labels_do_not_override manifest::audit::tests:: \
-            selected_copy_tests:: launch_cancellation_never_stops_another_game tracks_game_launching_and_playing_transitions \
+            selected_copy_tests:: launch_cancellation_never_stops_another_game tracks_game_launching_and_playing_transitions store_error_preserves_active_local_preparation \
             launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
             same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run \
             community_preview_ launch_mount_accepts_read_only session::odin_observer::receipts:: \
@@ -336,7 +336,7 @@ jobs:
             keeping_the_current_layout_only_retires_the_displayed_request \
             saved_login_ returning_to_saved_accounts saved_account_grid reachable_rows_keep_first \
             support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller:: \
-            app::odin_boot_media::tests:: launch_popup::tests:: install_target_ move_review_requires_complete move_confirmation_requires_fresh \
+            app::odin_boot_media::tests:: app::odin_boot_net::tests:: builtin::store::suggest:: hub_files_retry_keeps_the_first_failed_query_intact launch_popup::tests:: install_target_ move_review_requires_complete move_confirmation_requires_fresh \
             app::odin_protocol::tests:: protocol_detail_cannot_retarget launch_args_for_carries_controller_override \
             qr_pitch_ qr_retry_ qr_unreadable_ qr_after_guard_cancel saved_offline_splash_ connection_choice_is_local \
             broadcast_focus_loss broadcast_retry_has_one renderer_reopen_ renderer_close_cancels renderer_back_only \

@@ -28,6 +28,7 @@ enum BindingsTab {
 struct ControllerSelection {
     id: Option<String>,
     explicit: bool,
+    disconnected: bool,
 }
 
 impl ControllerSelection {
@@ -38,21 +39,26 @@ impl ControllerSelection {
     fn pick(&mut self, id: &str) {
         self.id = Some(id.to_owned());
         self.explicit = true;
+        self.disconnected = false;
     }
 
     fn refresh<'a>(&mut self, ids: impl Iterator<Item = &'a str> + Clone) {
         if let Some(current) = self.id.as_deref()
             && Self::unique(current, ids.clone())
         {
+            self.disconnected = false;
             return;
         }
         // Initially show the first pad. After a deliberate selection, losing
         // the connection must not turn another controller into the test target.
-        self.id = if self.explicit {
-            None
+        if self.explicit {
+            if self.id.take().is_some() {
+                self.disconnected = true;
+            }
         } else {
-            ids.clone().next().filter(|id| Self::unique(id, ids)).map(str::to_owned)
-        };
+            self.disconnected = false;
+            self.id = ids.clone().next().filter(|id| Self::unique(id, ids)).map(str::to_owned);
+        }
     }
 }
 
@@ -87,6 +93,42 @@ fn explicit_controller_never_follows_a_reused_slot() {
     assert_eq!(selection.id.as_deref(), Some("a"));
     selection.refresh(["a", "a"].into_iter());
     assert!(selection.id.is_none());
+    assert!(selection.disconnected);
+}
+
+#[test]
+fn switching_games_clears_stale_feedback_and_tracks_disconnected_pad() {
+    let mut selection = ControllerSelection::default();
+    selection.refresh(["pad-a", "pad-b"].into_iter());
+    assert!(!selection.disconnected);
+    selection.pick("pad-b");
+    selection.refresh(["pad-a"].into_iter());
+    assert!(selection.id.is_none() && selection.disconnected);
+    selection.pick("pad-a");
+    assert_eq!(selection.id.as_deref(), Some("pad-a"));
+    assert!(!selection.disconnected);
+
+    let mut page = ControllerPage::default();
+    let key = page.next_request(1, 7);
+    page.selected_app = Some(7);
+    page.inspected_app = Some(7);
+    page.inspect_req = Some(key);
+    page.inspector_loading = true;
+    page.report = Some(std::sync::Arc::new(InputConfigReport { app_id: 7, active_source: "local".into(), ..Default::default() }));
+    page.community_app = Some(7);
+    page.community_req = Some(key);
+    page.community_loading = true;
+    page.community_error = Some("old error".into());
+    page.downloading_req = Some((key, 99));
+
+    // Invalid app id 0 is ignored; switching to game 8 retires game 7's stale state only.
+    page.open_arg("controller:0");
+    assert_eq!(page.selected_app, Some(7));
+    page.open_arg("controller:8");
+    assert_eq!(page.selected_app, Some(8));
+    assert!(page.report.is_none() && page.inspect_req.is_none() && !page.inspector_loading);
+    assert!(page.community_req.is_none() && !page.community_loading && page.community_error.is_none());
+    assert_eq!(page.downloading_req, Some((key, 99)));
 }
 
 #[derive(Default)]
@@ -344,12 +386,37 @@ impl ControllerPage {
         LayoutRequest { account, app_id, request_id: self.next_req_id }
     }
 
+    fn select_game(&mut self, app_id: Option<AppId>) {
+        if self.selected_app == app_id {
+            return;
+        }
+        self.selected_app = app_id;
+        self.inspected_app = None;
+        self.inspected_choice = None;
+        self.inspect_req = None;
+        self.inspector_loading = false;
+        self.report = None;
+        self.community_app = None;
+        self.community_req = None;
+        self.community_loading = false;
+        self.community_error = None;
+        self.community_items.clear();
+        self.community_next = None;
+    }
+
     /// Open with an optional navigation argument (`"controller"` or `"controller:<app_id>"`).
     pub fn open_arg(&mut self, arg: &str) {
-        if let Some(id) = arg.strip_prefix("controller:").and_then(|s| s.parse::<AppId>().ok()) {
-            self.selected_app = Some(id);
-            self.inspected_app = None;
-            self.community_app = None;
+        if let Some(id) = arg
+            .strip_prefix("controller:")
+            .and_then(|s| s.parse::<AppId>().ok())
+            .filter(|&id| id != 0)
+        {
+            if self.selected_app == Some(id) {
+                self.inspected_app = None;
+                self.community_app = None;
+            } else {
+                self.select_game(Some(id));
+            }
         }
     }
 
@@ -548,6 +615,8 @@ impl ControllerPage {
                     .stroke(stroke)
                     .corner_radius(t.corner_small())
                     .inner_margin(Margin::symmetric(12, 10));
+                let mut picked = false;
+                let mut action_left = f32::INFINITY;
                 let resp = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -569,19 +638,43 @@ impl ControllerPage {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !unique {
                                 w::pill(ui, t!("Controller identity unavailable"), t.away, t.away.gamma_multiply(0.14));
-                            } else if c.has_rumble
-                                && cfg.calibration.rumble_enabled
-                                && ui.push_id(("controller-rumble", &c.id), |ui| {
-                                    w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm).clicked()
-                                }).inner
-                            {
-                                client::trigger_test_rumble(&c.id);
+                            } else {
+                                if c.has_rumble && cfg.calibration.rumble_enabled {
+                                    let btn = ui.push_id(("controller-rumble", &c.id), |ui| {
+                                        w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm)
+                                    }).inner;
+                                    action_left = action_left.min(btn.rect.left());
+                                    if btn.clicked() {
+                                        client::trigger_test_rumble(&c.id);
+                                    }
+                                }
+                                if selected {
+                                    w::pill(ui, t!("Selected"), t.accent, t.accent.gamma_multiply(0.14));
+                                } else {
+                                    let btn = ui.push_id(("controller-select", &c.id), |ui| {
+                                        w::button(ui, t, None, t!("Select"), w::Kind::Secondary, w::Size::Sm)
+                                    }).inner;
+                                    action_left = action_left.min(btn.rect.left());
+                                    if btn.clicked() {
+                                        picked = true;
+                                    }
+                                }
                             }
                         });
                     });
                 });
                 let row_id = ui.make_persistent_id(("controller-row", &c.id));
-                if unique && ui.interact(resp.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let mut click_rect = resp.response.rect;
+                if action_left.is_finite() {
+                    click_rect.max.x = click_rect.max.x.min(action_left - 4.0);
+                }
+                if unique
+                    && (picked
+                        || (click_rect.width() > 0.0
+                            && ui.interact(click_rect, row_id, Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()))
+                {
                     self.selected_controller.pick(&c.id);
                 }
                 ui.add_space(6.0);
@@ -617,7 +710,13 @@ impl ControllerPage {
             ui.add_space(6.0);
 
             let Some((_, c)) = selected else {
-                ui.label(w::text(t!("Select a connected controller above to inspect live sticks, triggers, buttons and motion sensors."), 13.0, t.text_dim));
+                let lost = self.selected_controller.disconnected && !snapshot.controllers.is_empty();
+                let msg = if lost {
+                    t!("The selected controller disconnected. Select a connected controller above to continue testing.")
+                } else {
+                    t!("Select a connected controller above to inspect live sticks, triggers, buttons and motion sensors.")
+                };
+                ui.add(egui::Label::new(w::text(msg, 13.0, if lost { t.away } else { t.text_dim })).wrap());
                 return;
             };
 
@@ -766,7 +865,11 @@ impl ControllerPage {
                     });
             };
             let Some((app_id, app_name, install_dir)) = layout_target(&games, self.selected_app).cloned() else {
-                chooser(ui, &mut self.selected_app, t!("Game unavailable. Choose another game."));
+                let mut picked_app = self.selected_app;
+                chooser(ui, &mut picked_app, t!("Game unavailable. Choose another game."));
+                if picked_app != self.selected_app {
+                    self.select_game(picked_app);
+                }
                 return;
             };
             self.selected_app = Some(app_id);
@@ -781,8 +884,10 @@ impl ControllerPage {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                chooser(ui, &mut self.selected_app, &app_name);
-                if self.selected_app != Some(app_id) {
+                let mut picked_app = self.selected_app;
+                chooser(ui, &mut picked_app, &app_name);
+                if picked_app != self.selected_app {
+                    self.select_game(picked_app);
                     return;
                 }
                 if editor_action_button(ui, t, Some(icons::REFRESH), t!("Refresh"), false).clicked() {
@@ -1078,7 +1183,7 @@ impl ControllerPage {
             let mut download_id: Option<u64> = None;
             for item in &self.community_items {
                 let active = *current_choice == BindingChoice::Community(item.id);
-                let busy = self.downloading_req.is_some_and(|(_, id)| id == item.id);
+                let busy = self.downloading_req.is_some_and(|(req, id)| req.app_id == app_id && id == item.id);
                 egui::Frame::new()
                     .fill(if active { w::active_fill(t) } else { t.surface })
                     .stroke(Stroke::new(1.0, if active { t.accent } else { editor_button_border(t) }))
@@ -1138,10 +1243,17 @@ impl ControllerPage {
             }
 
             if let Some(id) = download_id {
-                let account = (ctx.state.steam_id & 0xFFFF_FFFF) as u32;
-                let key = self.next_request(account, app_id);
-                self.downloading_req = Some((key, id));
-                ctx.send(Command::DownloadControllerLayout { key, id });
+                if ctx.state.phase != client::state::Phase::LoggedIn
+                    || ctx.state.link != client::Link::Online
+                    || ctx.state.steam_id == 0
+                {
+                    self.community_error = Some(t!("Sign in and go online to browse Community Layouts.").to_string());
+                } else {
+                    let account = model::account_id(ctx.state.steam_id);
+                    let key = self.next_request(account, app_id);
+                    self.downloading_req = Some((key, id));
+                    ctx.send(Command::DownloadControllerLayout { key, id });
+                }
             }
         });
     }
@@ -1164,7 +1276,7 @@ impl ControllerPage {
         install_dir: &PathBuf,
     ) {
         if self.editor_app != Some(app_id) || self.editor_doc.is_none() {
-            if let Some(report) = self.report.clone() {
+            if let Some(report) = self.report.clone().filter(|r| r.app_id == app_id) {
                 self.load_editor_from_active(app_id, &report);
             } else {
                 self.editor_doc = Some(LayoutDocument::automatic());

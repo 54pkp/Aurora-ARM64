@@ -1287,6 +1287,14 @@ pub struct Frame<'a> {
 }
 
 impl BigPicture {
+    fn system_mode_label(&self, demo: bool) -> &'static str {
+        ModeLabelsInput::live(self, demo).system_mode()
+    }
+
+    fn intro_mode_label(&self, demo: bool) -> &'static str {
+        ModeLabelsInput::live(self, demo).intro_label()
+    }
+
     fn deck_mode(&self) -> bool {
         self.system.is_steam_deck() || self.deck_preview
     }
@@ -1834,7 +1842,7 @@ impl BigPicture {
                 ctx.request_repaint();
             }
         }
-        self.intro(ui, &t, screen, s, now);
+        self.intro(ui, &t, screen, s, now, f.app.demo);
 
         // Event-driven repaint scheduling (no unconditional 33ms idle loop):
         // - Search debounce timer
@@ -2302,7 +2310,7 @@ impl BigPicture {
     }
 
     /// Entering: the logo blooms and fades as the screen appears.
-    fn intro(&self, ui: &mut Ui, t: &Theme, screen: Rect, s: f32, now: f64) {
+    fn intro(&self, ui: &mut Ui, t: &Theme, screen: Rect, s: f32, now: f64, demo: bool) {
         let e = ((now - self.entered_at) / 0.9) as f32;
         if !(0.0..1.0).contains(&e) {
             return;
@@ -2315,7 +2323,70 @@ impl BigPicture {
         let size = 120.0 * s * (0.8 + 0.35 * focus::ease(e));
         let mut c = paint::faded(ui, Rect::from_center_size(screen.center(), vec2(size, size)), fade);
         w::logo(&mut c, t, size);
-        p.text(screen.center() + vec2(0.0, size * 0.75 + 20.0 * s), Align2::CENTER_TOP, if self.deck_preview { t!("Deck preview") } else { t!("Big Picture") }, w::font_bold(30.0 * s), t.text.gamma_multiply(fade));
+        p.text(screen.center() + vec2(0.0, size * 0.75 + 20.0 * s), Align2::CENTER_TOP, self.intro_mode_label(demo), w::font_bold(30.0 * s), t.text.gamma_multiply(fade));
+    }
+}
+
+fn is_odin_session_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Narrow pure classifier for System Mode and opening splash labels so dedicated
+/// Odin 3 sessions (`AURORA_ODIN_SESSION=1`) do not mislabel themselves as Deck preview.
+#[derive(Clone, Copy)]
+struct ModeLabelsInput {
+    linux_arm64: bool,
+    odin_session: bool,
+    steam_deck: bool,
+    deck_preview: bool,
+    windowed: bool,
+    probe: bool,
+    demo: bool,
+}
+
+impl ModeLabelsInput {
+    fn live(bp: &BigPicture, demo: bool) -> Self {
+        Self {
+            linux_arm64: cfg!(all(target_os = "linux", target_arch = "aarch64")),
+            odin_session: is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
+            steam_deck: bp.system.is_steam_deck(),
+            deck_preview: bp.deck_preview,
+            windowed: bp.windowed,
+            probe: std::env::var_os("AURORA_WAYLAND_PROBE").is_some(),
+            demo,
+        }
+    }
+
+    fn is_dedicated_odin_session(self) -> bool {
+        self.linux_arm64
+            && self.odin_session
+            && !self.steam_deck
+            && self.deck_preview
+            && !self.windowed
+            && !self.probe
+            && !self.demo
+    }
+
+    fn system_mode(self) -> &'static str {
+        if self.steam_deck {
+            t!("Steam Deck")
+        } else if self.is_dedicated_odin_session() {
+            t!("Odin 3 game mode")
+        } else if self.deck_preview {
+            t!("Steam Deck preview")
+        } else {
+            t!("Big Picture")
+        }
+    }
+
+    fn intro_label(self) -> &'static str {
+        if self.is_dedicated_odin_session() {
+            t!("Odin 3 game mode")
+        } else if self.deck_preview {
+            t!("Deck preview")
+        } else {
+            t!("Big Picture")
+        }
     }
 }
 
@@ -2899,5 +2970,56 @@ mod layout_tests {
         assert!(bp.chat_keys && bp.osk_open());
         assert!(bp.close_osk());
         assert!(!bp.chat_keys && bp.page() == Page::Chat(ChatTarget::Friend(42)));
+    }
+
+    #[test]
+    fn dedicated_odin_session_uses_odin_label_without_changing_preview_or_deck_naming() {
+        use std::ffi::OsStr;
+
+        assert!(is_odin_session_env(Some(OsStr::new("1"))));
+        assert!(!is_odin_session_env(Some(OsStr::new("0"))));
+        assert!(!is_odin_session_env(Some(OsStr::new(""))));
+        assert!(!is_odin_session_env(None));
+
+        let odin = ModeLabelsInput {
+            linux_arm64: true,
+            odin_session: true,
+            steam_deck: false,
+            deck_preview: true,
+            windowed: false,
+            probe: false,
+            demo: false,
+        };
+        assert_eq!(odin.system_mode(), t!("Odin 3 game mode"));
+        assert_eq!(odin.intro_label(), t!("Odin 3 game mode"));
+
+        // Windowed, probe, demo, non-ARM64, or missing AURORA_ODIN_SESSION=1 keep preview labels.
+        for case in [
+            ModeLabelsInput { windowed: true, ..odin },
+            ModeLabelsInput { probe: true, ..odin },
+            ModeLabelsInput { demo: true, ..odin },
+            ModeLabelsInput { linux_arm64: false, ..odin },
+            ModeLabelsInput { odin_session: false, ..odin },
+        ] {
+            assert_eq!(case.system_mode(), t!("Steam Deck preview"));
+            assert_eq!(case.intro_label(), t!("Deck preview"));
+        }
+
+        // Plain Big Picture (deck_preview=false) keeps Big Picture naming.
+        let plain = ModeLabelsInput { deck_preview: false, ..odin };
+        assert_eq!(plain.system_mode(), t!("Big Picture"));
+        assert_eq!(plain.intro_label(), t!("Big Picture"));
+
+        // Real Steam Deck naming is never overridden.
+        let deck = ModeLabelsInput { steam_deck: true, deck_preview: false, ..odin };
+        assert_eq!(deck.system_mode(), t!("Steam Deck"));
+        assert_eq!(deck.intro_label(), t!("Big Picture"));
+        let deck_with_preview = ModeLabelsInput { steam_deck: true, deck_preview: true, ..odin };
+        assert_eq!(deck_with_preview.system_mode(), t!("Steam Deck"));
+        assert_eq!(deck_with_preview.intro_label(), t!("Deck preview"));
+
+        // Reused deck_preview controls stay intact on BigPicture.
+        let bp = BigPicture { deck_preview: true, ..Default::default() };
+        assert!(bp.is_deck_preview() && bp.deck_mode());
     }
 }

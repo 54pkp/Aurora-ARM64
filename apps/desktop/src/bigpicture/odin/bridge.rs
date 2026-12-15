@@ -19,7 +19,7 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
     time::Duration,
 };
 use tokio::{
@@ -38,6 +38,8 @@ pub(super) struct Bridge {
     events: mpsc::Receiver<Event>,
     socket: UnixStream,
     reset: Reset,
+    // Fail closed immediately, but keep the reader alive through guard rollback.
+    lost: Arc<AtomicBool>,
 }
 
 /// Never put a command ahead of the receipt handshake. At most one reset
@@ -129,6 +131,8 @@ impl Bridge {
         socket.set_write_timeout(Some(Duration::from_millis(8)))?;
         let mut receiver = socket.try_clone()?;
         let (tx, events) = mpsc::sync_channel(64);
+        let lost = Arc::new(AtomicBool::new(false));
+        let reader_lost = lost.clone();
         let wake = Wake::new(ctx);
         let mut cmd = Command::new(env::current_exe()?);
         cmd.arg("--odin-menu-guard")
@@ -167,12 +171,14 @@ impl Bridge {
                         if tx.try_send(event).is_err() {
                             // Keep draining ownership notifications, even if
                             // the UI has gone away during an in-flight write.
+                            reader_lost.store(true, Ordering::Release);
                             sending = false;
                             let _ = receiver.shutdown(std::net::Shutdown::Write);
                             continue;
                         }
                         wake.request();
                     }
+                    reader_lost.store(true, Ordering::Release);
                     if process.wait().is_ok_and(|status| !status.success())
                         && let Some(receipt) = receipt
                     {
@@ -183,11 +189,13 @@ impl Bridge {
                 }
                 Err(e) => eprintln!("aurora-menu-input: {e}"),
             }
-            if tx.try_send(Event::Ended).is_ok() {
-                wake.request();
-            }
+            // A full queue cannot take Ended. Drop the sender before waking
+            // so the UI can still observe disconnection after draining it.
+            let _ = tx.try_send(Event::Ended);
+            drop(tx);
+            wake.request();
         })?;
-        Ok(Self { events, socket, reset: Reset::default() })
+        Ok(Self { events, socket, reset: Reset::default(), lost })
     }
 
     pub(super) fn invalidate(&mut self, paused: bool) {
@@ -204,6 +212,8 @@ impl Bridge {
     pub(super) fn next_press(&mut self, swap: bool) -> std::result::Result<Option<Press>, ()> {
         loop {
             match self.events.try_recv() {
+                Ok(Event::Ended) => return Err(()),
+                Ok(_) if self.lost.load(Ordering::Acquire) => continue,
                 Ok(Event::Ready) if !self.reset.ready => self.reset.ready = true,
                 Ok(Event::Invalidated) if self.reset.sent => self.reset.sent = false,
                 Ok(Event::Press(code)) if self.reset.accepts() => return Ok(decode(code, swap)),
@@ -217,7 +227,9 @@ impl Bridge {
 
     pub fn notify(&mut self, command: u8) {
         debug_assert!(matches!(command, plumber::MAPPED | plumber::ACK | plumber::CLOSED | plumber::PAUSE | plumber::RESYNC | plumber::RETIRE));
+        if self.lost.load(Ordering::Acquire) { return; }
         if self.socket.write_all(&[command]).is_err() {
+            self.lost.store(true, Ordering::Release);
             let _ = self.socket.shutdown(std::net::Shutdown::Write);
         }
     }
@@ -296,11 +308,26 @@ mod tests {
     }
 
     #[test]
+    fn input_loss_drops_queued_confirmation_before_guard_rollback_ends() {
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::sync_channel(1);
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default() };
+        tx.send(Event::Ready).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        tx.send(Event::Press(Key::South as u8)).unwrap();
+        assert!(tx.try_send(Event::Ended).is_err());
+        bridge.lost.store(true, Ordering::Release);
+        assert_eq!(bridge.next_press(false), Ok(None));
+        drop(tx);
+        assert_eq!(bridge.next_press(false), Err(()));
+    }
+
+    #[test]
     fn queued_keys_wait_for_the_last_reset_and_end_is_preserved() {
         let (socket, mut guard) = UnixStream::pair().unwrap();
         guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let (tx, events) = mpsc::channel();
-        let mut bridge = Bridge { socket, events, reset: Reset::default() };
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default() };
         bridge.invalidate(true);
         tx.send(Event::Ready).unwrap();
         tx.send(Event::Press(Key::Guide as u8)).unwrap();

@@ -165,11 +165,14 @@ impl Album {
     }
 
     fn image(&mut self) -> Option<egui::ColorImage> {
+        self.inspected = None;
         let path = fd(&self.dir).join(self.names.get(self.at)?);
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
         let meta = file.metadata().ok()?;
-        self.inspected = Some(stamp(&meta)?);
-        Screenshots::decode_file(file, Some((1920, 1200))).ok()
+        let file_stamp = stamp(&meta)?;
+        let image = Screenshots::decode_file(file, Some((1920, 1200))).ok()?;
+        self.inspected = Some(file_stamp);
+        Some(image)
     }
 }
 
@@ -196,6 +199,20 @@ fn advance(i: usize, len: usize, step: i8) -> usize {
         -1 => i.checked_sub(1).unwrap_or(len - 1),
         1 => (i + 1) % len,
         _ => i,
+    }
+}
+
+fn neighbor_index(i: usize, len: usize, step: i8) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let i = i.min(len - 1);
+    if step != 0 {
+        advance(i, len, step)
+    } else if i + 1 < len {
+        i + 1
+    } else {
+        i.saturating_sub(1)
     }
 }
 
@@ -292,11 +309,13 @@ impl Gallery {
                     self.failed = false;
                     self.album = None;
                     self.texture = None;
+                    self.step = 0;
                 }
                 _ => {
                     self.failed = true;
                     self.album = None;
                     self.texture = None;
+                    self.step = 0;
                 }
             }
             self.pending = None;
@@ -309,7 +328,7 @@ impl Gallery {
         // Keep displaying the same-scope frame during a user-requested read.
         // Only carry over the selected filename and one adjacent candidate.
         let prev_sel = self.album.as_ref().map(|a| {
-            let neighbor = advance(a.at, a.names.len(), step);
+            let neighbor = neighbor_index(a.at, a.names.len(), step);
             (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
         });
         let root = root.clone();
@@ -352,26 +371,33 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         let hit = bp.focus.item(ui, Id::unique(("media-action", index)), rect, ui.clip_rect(), Place::Page);
         let shown = paint::pill(ui, &f.t, rect, None, label, Kind::Secondary, &hit, scale, None);
         if hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
-        hit.activated
+        hit.activated && !bp.focus.moved
     };
     let (s, title_w) = header(area.width(), f.s.min(area.height() / 200.0));
-    let hit = bp.focus.item(ui, Id::unique("bp-local-shot"), area, ui.clip_rect(), Place::Page);
+    let shot_id = Id::unique("bp-local-shot");
+    bp.preferred = Some(shot_id);
+    let hit = bp.focus.item(ui, shot_id, area, ui.clip_rect(), Place::Page);
     if hit.focused {
         bp.focus.hide_ring();
     }
     let same = bp.media.same_scope(f.app, id);
-    let (show_shared, show_copy) = frame_controls(same, bp.media.shared, bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len()));
+    let (show_shared, show_copy) = frame_controls(
+        same,
+        bp.media.shared,
+        bp.media.texture.is_some()
+            && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len()),
+    );
     let label = if show_shared { t!("Current account") } else { t!("Shared local screenshots") };
     let toggle = control(bp, 0, label);
     let copy = show_copy && control(bp, 1, t!("Copy path"));
     let gallery = &mut bp.media;
-    if same && hit.activated {
+    if same && hit.activated && !bp.focus.moved {
         let pointer = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos());
         gallery.step = if pointer.is_some_and(|pos| pos.x < area.center().x) { -1 } else { 1 };
     }
     // Act on the file visible at the time of the click, before consuming
     // any newly completed selection. A scope change never exposes Copy.
-    if copy && !toggle && let Some(album) = &gallery.album {
+    if copy && !toggle && gallery.step == 0 && let Some(album) = &gallery.album {
         if let Some(path) = album.backup_path().and_then(|path| path.into_os_string().into_string().ok()) {
             ui.ctx().copy_text(path);
         } else {
@@ -587,5 +613,23 @@ mod tests {
         assert_eq!(display_name(&names, 5), "#6");
         assert_eq!(frame_controls(false, true, true), (false, false));
         assert_eq!(frame_controls(true, true, true), (true, true));
+    }
+
+    #[test]
+    fn refresh_after_simultaneous_arrival_and_removal_keeps_adjacent_neighbor() {
+        use std::ffi::{OsStr, OsString};
+        let old = ["3.png", "2.png", "1.png"].map(OsString::from);
+        let mid_neighbor = old.get(neighbor_index(1, old.len(), 0)).map(OsString::as_os_str);
+        assert_eq!(mid_neighbor, Some(OsStr::new("1.png")));
+        let arrived = ["4.png", "3.png", "1.png"].map(OsString::from);
+        assert_eq!(selection(&arrived, Some(OsStr::new("2.png")), 1, 0, mid_neighbor), 2);
+
+        let end_neighbor = old.get(neighbor_index(2, old.len(), 0)).map(OsString::as_os_str);
+        assert_eq!(end_neighbor, Some(OsStr::new("2.png")));
+        let arrived_end = ["4.png", "3.png", "2.png"].map(OsString::from);
+        assert_eq!(selection(&arrived_end, Some(OsStr::new("1.png")), 2, 0, end_neighbor), 2);
+
+        assert_eq!(neighbor_index(0, 0, 0), 0);
+        assert_eq!(neighbor_index(5, 1, 0), 0);
     }
 }

@@ -1,0 +1,119 @@
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -86,6 +86,7 @@
+ 	// The size the view would want to be if it weren't tiled.
+ 	// Used when changing a view from tiled to floating.
+ 	int natural_width, natural_height;
++	size_t odin_placeholder_foreground; // weak node ID, zero when inactive
+ 
+ 	bool using_csd;
+ 
+@@ -344,6 +345,7 @@
+  * before.
+  */
+ void view_execute_criteria(struct sway_view *view);
++void view_odin_placeholder_commit(struct sway_view *view);
+ 
+ /**
+  * Returns true if there's a possibility the view may be rendered on screen.
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -12,6 +12,8 @@
+ #include <wlr/types/wlr_server_decoration.h>
+ #include <wlr/types/wlr_subcompositor.h>
+ #include <wlr/types/wlr_xdg_decoration_v1.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include "sway/odin-placeholder.h"
+ #include <wlr/types/wlr_session_lock_v1.h>
+ #if WLR_HAS_XWAYLAND
+ #include <wlr/xwayland.h>
+@@ -567,6 +569,39 @@
+ 	return false;
+ }
+ 
++// Keep the current fullscreen view visible underneath a newly mapped
++// 1x1 XDG toplevel. No titles or executable names are consulted.
++static size_t odin_foreground(struct sway_view *view) {
++	struct sway_container *con = view->container;
++	if (!con || con->node.destroying || con->pending.parent ||
++			con->pending.fullscreen_mode != FULLSCREEN_NONE ||
++			!con->pending.workspace || container_is_floating(con) ||
++			view->wlr_xdg_toplevel->parent || root->fullscreen_global) {
++		return 0;
++	}
++	struct sway_workspace *ws = con->pending.workspace;
++	struct sway_container *prev = ws->fullscreen;
++	struct sway_seat *seat = input_manager_current_seat();
++	if (!prev || prev == con || prev->node.destroying || !prev->view ||
++			!seat || seat->focused_layer || seat_get_focus(seat) != &prev->node) {
++		return 0;
++	}
++	return prev->node.id;
++}
++
++void view_odin_placeholder_commit(struct sway_view *view) {
++	if (!view->odin_placeholder_foreground) {
++		return;
++	}
++	const struct wlr_box *geo = &view->wlr_xdg_toplevel->base->geometry;
++	if (odin_placeholder_ready(&view->odin_placeholder_foreground,
++			odin_foreground(view), geo->width, geo->height)) {
++		container_set_fullscreen(view->container, FULLSCREEN_WORKSPACE);
++		arrange_root();
++		transaction_commit_dirty();
++	}
++}
++
+ void view_execute_criteria(struct sway_view *view) {
+ 	list_t *criterias = criteria_for_view(view, CT_COMMAND);
+ 	for (int i = 0; i < criterias->length; i++) {
+@@ -579,6 +614,20 @@
+ 		sway_log(SWAY_DEBUG, "for_window '%s' matches view %p, cmd: '%s'",
+ 				criteria->raw, view, criteria->cmdlist);
+ 		list_add(view->executed_criteria, criteria);
++		// Mark the exact automatic rule as handled so title/app-id changes
++		// cannot promote the placeholder. Reconsider only on a real commit.
++		if (view->type == SWAY_VIEW_XDG_SHELL &&
++				view->natural_width == 1 && view->natural_height == 1 &&
++				getenv("AURORA_SWAY_HANDSHAKE") && getenv("AURORA_SWAY_EXECUTABLE") &&
++				odin_placeholder_rule(getenv("AURORA_SWAY_DEFER_PLACEHOLDER"),
++					criteria->raw, criteria->cmdlist,
++					view->wlr_xdg_toplevel->base->geometry.width,
++					view->wlr_xdg_toplevel->base->geometry.height)) {
++			view->odin_placeholder_foreground = odin_foreground(view);
++			if (view->odin_placeholder_foreground) {
++				continue;
++			}
++		}
+ 		list_t *res_list = execute_command(criteria->cmdlist, NULL, view->container);
+ 		while (res_list->length) {
+ 			struct cmd_results *res = res_list->items[0];
+@@ -816,6 +865,7 @@
+ 		return;
+ 	}
+ 	view->surface = wlr_surface;
++	view->odin_placeholder_foreground = 0;
+ 	view_populate_pid(view);
+ 	view->container = container_create(view);
+ 
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -346,6 +346,9 @@
+ 			view_send_frame_done(view);
+ 		}
+ 	}
++	if (view->odin_placeholder_foreground) {
++		view_odin_placeholder_commit(view);
++	}
+ }
+ 
+ static void handle_set_title(struct wl_listener *listener, void *data) {
+@@ -403,6 +406,8 @@
+ 	}
+ 
+ 	struct sway_container *container = view->container;
++	// A later explicit request supersedes the deferred automatic rule.
++	view->odin_placeholder_foreground = 0;
+ 	struct wlr_xdg_toplevel_requested *req = &toplevel->requested;
+ 	if (req->fullscreen && req->fullscreen_output && req->fullscreen_output->data) {
+ 		struct sway_output *output = req->fullscreen_output->data;

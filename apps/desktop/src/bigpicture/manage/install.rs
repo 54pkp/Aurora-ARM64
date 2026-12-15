@@ -98,6 +98,64 @@ impl Targets {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Detail {
+    title: String,
+    status: String,
+    usable: bool,
+}
+
+#[derive(Default)]
+struct Details {
+    focused: Option<Detail>,
+    chosen: Option<Detail>,
+    usable: Option<Detail>,
+    first: Option<Detail>,
+}
+
+impl Details {
+    fn observe(&mut self, title: &str, status: &str, usable: bool, chosen: bool, focused: bool) {
+        let make = || Detail {
+            title: title.to_owned(),
+            status: status.to_owned(),
+            usable,
+        };
+        if focused {
+            self.focused = Some(make());
+        }
+        if chosen {
+            self.chosen = Some(make());
+        }
+        if usable && self.usable.is_none() {
+            self.usable = Some(make());
+        }
+        if self.first.is_none() {
+            self.first = Some(make());
+        }
+    }
+
+    fn resolve(self, had_choice: bool) -> Option<Detail> {
+        if let Some(detail) = self.focused {
+            return Some(detail);
+        }
+        if had_choice {
+            return self.chosen;
+        }
+        self.usable.or(self.first)
+    }
+}
+
+fn status_detail(usable: bool, status: &str) -> Option<String> {
+    let text = status.trim();
+    if usable {
+        (!text.is_empty()).then(|| text.to_owned())
+    } else if text.is_empty() {
+        Some(t!("Target unavailable").to_string())
+    } else {
+        Some(t!("Unavailable: {reason}", reason = text).to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Location {
     Stable(Id),
@@ -143,9 +201,10 @@ pub(crate) fn locations(
         first
     });
     let shown = frame != first;
+    let had_choice = !chosen.as_os_str().is_empty();
     let mut targets = Targets::default();
     let mut changed = false;
-    let mut detail = None;
+    let mut details = Details::default();
     if let Some(entries) = ready {
         for (index, (path, probe)) in entries.iter().enumerate() {
             // A release can arrive several frames after a card swap.
@@ -153,17 +212,16 @@ pub(crate) fn locations(
             let incomplete = f.app.local.incomplete_scans.contains(path);
             let usable = !incomplete && probe.as_ref().is_ok_and(|(_, space)| space.require_peak(Some(0)).is_ok());
             let matches = picker.marks_selected(chosen, path, probe);
+            let is_chosen = matches || (path == chosen && !usable);
             // A replacement at the same path must not inherit preferred focus.
-            targets.add(key, usable, matches || (path == chosen && !usable));
+            targets.add(key, usable, is_chosen);
             let selected = usable && matches;
             let folder = install_storage::destination(path, &f.app.local.steam_root, probe);
             let title = format!("{} · {folder}", index + 1);
             let status = if incomplete { t!("Scan incomplete").to_string() } else { install_storage::label(probe) };
             let hit = compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, 62.0 * s)),
                 if selected { icons::CHECK } else { icons::DRIVES }, &title, &status);
-            if hit.focused || (selected && detail.is_none()) {
-                detail = Some(title);
-            }
+            details.observe(&title, &status, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
                 if !incomplete {
                     picker.select(&mut choice.1, path, probe);
@@ -178,9 +236,28 @@ pub(crate) fn locations(
         if entries.is_empty() {
             heading(ui, f, y, t!("No library folders found"));
         }
-        if let Some(title) = detail {
-            *y = paint::wrapped(ui.painter(), pos2(left, *y), &title, w::font(18.0 * s),
-                f.t.text_dim, width, usize::MAX).bottom() + 14.0 * s;
+        if had_choice && targets.chosen.is_none() {
+            *y = paint::wrapped(
+                ui.painter(),
+                pos2(left, *y),
+                t!("Selected location is missing. Reinsert the drive, recheck storage, or choose another location."),
+                w::font(18.0 * s),
+                f.t.text_dim,
+                width,
+                usize::MAX,
+            )
+            .bottom()
+                + 14.0 * s;
+        }
+        if let Some(detail) = details.resolve(had_choice) {
+            *y = paint::wrapped(ui.painter(), pos2(left, *y), &detail.title, w::font(18.0 * s),
+                f.t.text_dim, width, usize::MAX).bottom() + 4.0 * s;
+            if let Some(note) = status_detail(detail.usable, &detail.status) {
+                *y = paint::wrapped(ui.painter(), pos2(left, *y), &note, w::font(18.0 * s),
+                    f.t.text_dim, width, usize::MAX).bottom() + 14.0 * s;
+            } else {
+                *y += 10.0 * s;
+            }
         }
         if targets.usable.is_none() && active && shown && !changed
             && super::progress::storage_row(bp, ui, f, id, y, width)
@@ -188,6 +265,9 @@ pub(crate) fn locations(
             bp.install_plan_cache = None;
             return Location::Settings;
         }
+    } else {
+        *y = paint::wrapped(ui.painter(), pos2(left, *y), t!("Checking storage…"), w::font(18.0 * s),
+            f.t.text_dim, width, usize::MAX).bottom() + 14.0 * s;
     }
     let recheck = button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
         t!("Recheck storage"), Kind::Secondary, None).1;
@@ -196,7 +276,7 @@ pub(crate) fn locations(
         changed = true;
     }
     *y += 84.0 * s;
-    bp.preferred = Some(targets.preferred(!chosen.as_os_str().is_empty(), refresh));
+    bp.preferred = Some(targets.preferred(had_choice, refresh));
     if active && !shown && !bp.focus.moved && !bp.focus.by_pointer
         && bp.focus.current == Some(refresh)
     {
@@ -266,5 +346,43 @@ mod tests {
             other.follow(&old);
             assert_eq!(other.first, other.frame);
         }
+    }
+
+    #[test]
+    fn install_target_detail_surfaces_status_and_respects_missing_choice() {
+        // Missing chosen drive must not silently fall back to internal storage detail.
+        let mut missing = Details::default();
+        missing.observe("1 · Internal", "64.0 GB free", true, false, false);
+        assert_eq!(missing.resolve(true), None);
+
+        // Focused target wins over chosen target and exposes its failure status.
+        let mut focused_failed = Details::default();
+        focused_failed.observe("1 · Internal", "64.0 GB free", true, true, false);
+        focused_failed.observe("2 · SD Card", "Read-only folder", false, false, true);
+        let detail = focused_failed.resolve(true).expect("focused target");
+        assert_eq!(detail.title, "2 · SD Card");
+        assert!(!detail.usable);
+        assert_eq!(
+            status_detail(detail.usable, &detail.status),
+            Some(t!("Unavailable: {reason}", reason = "Read-only folder").to_string())
+        );
+
+        // Chosen failed drive stays visible when unfocused instead of falling back to another usable drive.
+        let mut chosen_failed = Details::default();
+        chosen_failed.observe("1 · Internal", "64.0 GB free", true, false, false);
+        chosen_failed.observe("2 · SD Card", "Scan incomplete", false, true, false);
+        let detail = chosen_failed.resolve(true).expect("chosen failed target");
+        assert_eq!(detail.title, "2 · SD Card");
+        assert_eq!(detail.status, "Scan incomplete");
+
+        // Without an existing choice, resolve prefers usable over unusable, then first.
+        let mut no_choice = Details::default();
+        no_choice.observe("1 · Locked", "No permission", false, false, false);
+        no_choice.observe("2 · Internal", " 42.5 GB free ", true, false, false);
+        let detail = no_choice.resolve(false).expect("first usable target");
+        assert_eq!(detail.title, "2 · Internal");
+        assert_eq!(status_detail(detail.usable, &detail.status), Some("42.5 GB free".into()));
+        assert_eq!(status_detail(true, "   "), None);
+        assert_eq!(status_detail(false, "   "), Some(t!("Target unavailable").to_string()));
     }
 }

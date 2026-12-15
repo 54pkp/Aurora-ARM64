@@ -13,6 +13,8 @@ use crate::bigpicture::handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_protocol;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_boot_net;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_boot_media;
 
 /// Shared theme manager state between `SteamApp` and `Settings → Appearance`.
@@ -387,6 +389,7 @@ mod popup_policy_tests {
 }
 
 struct SteamHandoffNotice {
+    exit: bool,
     owner: model::SteamId,
     consent: handoff::Consent,
     app_id: model::AppId,
@@ -417,6 +420,8 @@ pub struct SteamApp {
     pub local: LocalState,
     local_tx: mpsc::Sender<LocalState>,
     local_rx: mpsc::Receiver<LocalState>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    boot_net: Option<odin_boot_net::Wait>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     boot_media: Option<odin_boot_media::Watch>,
     pub registry: Registry,
@@ -461,6 +466,7 @@ pub struct SteamApp {
     flags: crate::builtin::settings::SharedFlags,
     pub friends_window: crate::friends_window::FriendsWindow,
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
+    pub(crate) launch_progress: crate::launch_popup::LaunchProgress,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
     steam_handoffs: VecDeque<SteamHandoffNotice>,
@@ -681,13 +687,26 @@ impl SteamApp {
         let saved = client::store::load();
         // Someone who already signed in here has used the app before.
         let ask_language = ask_language.filter(|_| saved.is_empty());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut boot_net = None;
         let mut auto_account = None;
         if !demo {
             if let Some(acc) = prefs.auto_login.as_ref().filter(|_| !prefs.ask_account && !std::env::args().any(|a| a == "--no-auto-login")) {
-                if saved.iter().any(|s| &s.account_name == acc) {
+                if let Some(_saved) = saved.iter().find(|s| &s.account_name == acc) {
                     auto_account = Some(acc.clone());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let defer = {
+                        if !prefs.wants_offline && !prefs.auto_offline && client::store::preview_root().is_none() {
+                            boot_net = odin_boot_net::Wait::start(acc, _saved.steam_id);
+                        }
+                        boot_net.is_some()
+                    };
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let defer = false;
                     // Offline mode sticks across restarts until "Go online".
-                    client.send(if prefs.wants_offline { Command::StartOffline { account: acc.clone() } } else { Command::LoginSaved { account: acc.clone() } });
+                    if !defer {
+                        client.send(if prefs.wants_offline { Command::StartOffline { account: acc.clone() } } else { Command::LoginSaved { account: acc.clone() } });
+                    }
                 }
             }
         }
@@ -723,6 +742,8 @@ impl SteamApp {
             events,
             state: State::default(),
             content_language: i18n::language().steam_name(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            boot_net,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             boot_media: odin_boot_media::Watch::start(&local, &cc.egui_ctx, demo),
             local,
@@ -761,6 +782,7 @@ impl SteamApp {
             } else {
                 crate::links::listen(cc.egui_ctx.clone())
             },
+            launch_progress: Default::default(),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
             steam_handoffs: VecDeque::new(),
@@ -977,6 +999,9 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.bigpicture.before_decky_event(&e, &self.state);
             self.state.apply(&e);
+            if client::STANDALONE_ARM {
+                self.launch_progress.observe(&e, self.state.launching);
+            }
             match &e {
                 Event::LoggedIn { account, .. } => {
                     self.cancel_steam_handoffs();
@@ -1038,8 +1063,16 @@ impl SteamApp {
                         self.friends_window.group_ui.chat_id = None;
                     }
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Event::SteamExitRequested { app_id, request_id } => {
+                    self.steam_handoffs.push_back(SteamHandoffNotice {
+                        exit: true, owner: self.state.steam_id, consent: Default::default(),
+                        app_id: *app_id, request_id: *request_id, reason: String::new(), by_preference: false,
+                    });
+                }
                 Event::SteamHandoffRequested { app_id, request_id, reason, by_preference } => {
                     self.steam_handoffs.push_back(SteamHandoffNotice {
+                        exit: false,
                         owner: self.state.steam_id, consent: Default::default(),
                         app_id: *app_id, request_id: *request_id, reason: reason.clone(), by_preference: *by_preference,
                     });
@@ -1470,7 +1503,10 @@ impl SteamApp {
         let SteamHandoffNotice { app_id, request_id, .. } = *notice;
         let title = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
             .unwrap_or_else(|| t!("App {id}", id = app_id));
-        let message = if notice.by_preference {
+        let exit = notice.exit;
+        let message = if exit {
+            t!("Aurora cannot verify Steam Cloud sync for {game}. Check Steam for unsynced saves or conflicts before exiting.", game = title)
+        } else if notice.by_preference {
             t!("Your launch preference selects the official Steam client for {game}.", game = title)
         } else if notice.reason == client::STEAM_DRM {
             t!("{game} requires Steam DRM and the windowless Steam host is unavailable.", game = title)
@@ -1480,15 +1516,22 @@ impl SteamApp {
             t!("{game} uses {system}. Its current launch method requires the official Steam client.", game = title, system = notice.reason)
         };
         let theme = &self.prefs.theme;
-        let modal = w::modal(ctx, egui::Id::unique(("confirm-steam-handoff", request_id))).show(ctx, |ui| {
+        let modal = w::modal(ctx, egui::Id::unique(("confirm-steam-handoff", exit, request_id))).show(ctx, |ui| {
             ui.set_width(480.0);
-            ui.label(w::text_bold(t!("Open the official Steam client?"), 20.0, theme.text));
+            let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
+            ui.label(w::text_bold(heading, 20.0, theme.text));
             ui.add_space(10.0);
             ui.add(egui::Label::new(w::text(message, 16.0, theme.text_dim)).wrap());
+            if !exit {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, theme.text_dim)).wrap());
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                let back = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
-                let open = w::button(ui, theme, None, t!("Open Steam this time"), w::Kind::Primary, w::Size::Md);
+                let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
+                let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
+                let back = w::button(ui, theme, None, cancel, w::Kind::Secondary, w::Size::Md);
+                let open = w::button(ui, theme, None, action, w::Kind::Primary, w::Size::Md);
                 (back, open)
             }).inner
         });
@@ -1503,6 +1546,11 @@ impl SteamApp {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let allow = allow && !self.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending());
         let SteamHandoffNotice { app_id, request_id, .. } = notice;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if notice.exit {
+            self.client.send(Command::ResolveSteamExit { app_id, request_id, allow });
+            return;
+        }
         if !allow && self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
             self.launch_popup = None;
         }
@@ -1970,6 +2018,10 @@ impl eframe::App for SteamApp {
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.boot_net.is_some() {
+            odin_boot_net::finish_frame(self, ctx);
+        }
         if self.tray.wayland() && frame.is_window_attached() {
             // The EGL backend may have fallen back to minimizing.
             self.hidden = false;

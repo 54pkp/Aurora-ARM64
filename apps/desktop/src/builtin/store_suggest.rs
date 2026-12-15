@@ -74,17 +74,21 @@ impl Suggest {
 
     fn ime(&mut self, events: &[egui::Event], before: &str) -> bool {
         let mut block = self.preedit.is_some();
+        // Clearing and restarting preedit in one input batch must not save
+        // the intermediate syllable as committed search text.
+        let mut cancelled = None;
         for event in events {
             match event {
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                     if !text.is_empty() {
-                        self.preedit.get_or_insert_with(|| before.to_owned());
-                    } else {
-                        self.preedit = None;
+                        self.preedit.get_or_insert_with(|| cancelled.take().unwrap_or_else(|| before.to_owned()));
+                    } else if self.preedit.is_some() {
+                        cancelled = self.preedit.take();
                     }
                     block = true;
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    cancelled = None;
                     self.preedit = None;
                     block = true;
                 }
@@ -143,7 +147,8 @@ impl Store {
                 filtered = true;
                 continue;
             }
-            if allowed == Some(true) {
+            // Deduplicate after filtering without increasing the request budget.
+            if allowed == Some(true) && !shown.iter().any(|row: &Item| row.app_id == id) {
                 shown.push(item.clone());
             }
             checked += 1;
@@ -453,6 +458,20 @@ mod input_tests {
         let mut text = String::from("蓝海");
         s.close(&mut text);
         assert_eq!(text, "蓝海");
+    }
+
+    #[test]
+    fn replacing_preedit_in_one_batch_does_not_keep_the_cancelled_syllable() {
+        let mut s = Suggest::default();
+        let pre = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: text.into(), active_range_chars: None,
+        });
+        assert!(s.ime(&[pre("hai")], "\u{84dd}"));
+        assert!(s.ime(&[pre(""), pre("fen")], "\u{84dd}hai"));
+        assert!(s.ime(&[], "\u{84dd}fen"));
+        let mut text = String::from("\u{84dd}fen");
+        s.close(&mut text);
+        assert_eq!(text, "\u{84dd}");
     }
 
     #[test]

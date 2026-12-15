@@ -16,7 +16,7 @@ pub(super) struct View {
     pub pid: u32,
 }
 impl View {
-    fn from(v: &Value) -> Option<Self> {
+    pub(super) fn from(v: &Value) -> Option<Self> {
         let id = v["id"].as_u64().filter(|&n| n > 0 && n <= i32::MAX as u64)?;
         let pid = v["pid"].as_u64().filter(|&n| (2..=i32::MAX as u64).contains(&n))? as u32;
         Some(Self { id, pid })
@@ -102,6 +102,7 @@ struct Mapped {
     // restore it. A game may deliberately switch to a window between maps.
     covered: Option<View>,
     corrected: bool,
+    split_spent: bool,
 }
 
 fn recent(game: &Mapped, console: &Mapped, now: Instant) -> bool {
@@ -161,6 +162,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 self.returning = None;
                 for w in self.mapped.values_mut() {
                     w.covered = None;
+                    w.split_spent = true;
                     w.corrected |= w.process.console;
                 }
             }
@@ -187,6 +189,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         fullscreen: false,
                         covered,
                         corrected: false,
+                        split_spent: false,
                     },
                 );
             }
@@ -377,6 +380,10 @@ fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'
     }
     Some(())
 }
+
+#[cfg(any(test, target_os = "linux"))]
+#[path = "focus/split.rs"]
+pub(super) mod split;
 
 #[cfg(test)]
 #[path = "focus/tests.rs"]

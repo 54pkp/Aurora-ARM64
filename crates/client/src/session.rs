@@ -289,6 +289,8 @@ enum LaunchUpdate {
     StopFailed(u64),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Observed(odin_observer::Receipt),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    OfficialExited(Option<(u32, u64)>),
     Failed(&'static str),
     Exited(Option<std::path::PathBuf>),
 }
@@ -1016,6 +1018,54 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
     lock
 }
 
+// The process identity stays in this login. Launch consent never authorizes
+// shutdown. Even a repeated click cannot send a second global request.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+struct SteamExitReview {
+    pending: Option<(AppId, u64, u64, (u32, u64))>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl SteamExitReview {
+    fn offer(&mut self, app_id: AppId, turn: u64, owner: (u32, u64)) -> Event {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pending = Some((app_id, request_id, turn, owner));
+        Event::SteamExitRequested { app_id, request_id }
+    }
+
+    fn answer(&mut self, app_id: AppId, request_id: u64, turn: u64, allow: bool) -> Option<(u32, u64)> {
+        let (app, id, issued, owner) = self.pending?;
+        if (app, id) != (app_id, request_id) { return None; }
+        self.pending = None;
+        (allow && issued == turn).then_some(owner)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn steam_handoff_exit_requires_a_separate_current_single_use_choice() {
+    let mut exit = SteamExitReview::default();
+    let owner = (123, 456);
+    let offer = |exit: &mut SteamExitReview| {
+        let Event::SteamExitRequested { request_id, .. } = exit.offer(42, 3, owner) else { panic!() };
+        request_id
+    };
+    let first = offer(&mut exit);
+    assert_eq!(exit.answer(42, first, 3, false), None);
+    assert_eq!(exit.answer(42, first, 3, true), None);
+    let stale = offer(&mut exit);
+    assert_eq!(exit.answer(42, stale, 4, true), None);
+    assert_eq!(exit.answer(42, stale, 3, true), None);
+    let next = offer(&mut exit);
+    assert_eq!(SteamExitReview::default().answer(42, next, 3, true), None);
+    assert_eq!(exit.answer(41, next, 3, true), None);
+    assert_eq!(exit.answer(42, first, 3, true), None);
+    assert_eq!(exit.answer(42, next, 3, true), Some(owner));
+    assert_eq!(exit.answer(42, next, 3, true), None);
+}
+
 /// Keep the launch data in the session. The UI can only answer an existing request.
 struct PendingHandoff {
     id: u64,
@@ -1461,6 +1511,8 @@ async fn online(
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<(u64, pics::Catalog)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut steam_exit = SteamExitReview::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut preparations = odin_stop::Preparations::default();
     // Installers, Workshop and shaders keep independent worker identities.
@@ -2079,6 +2131,18 @@ async fn online(
                         } else { Err("Steam is offline".into()) };
                         sink(Event::ControllerLayoutDownloaded { key, result });
                     });
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::ResolveSteamExit { app_id, request_id, allow }) => {
+                    let owner = steam_exit.answer(app_id, request_id, st.cloud_turn, allow);
+                    if !allow { continue; }
+                    if let Some(owner) = owner
+                        && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.0.is_empty()
+                        && tokio::task::spawn_blocking(move || launch::request_reviewed_exit(app_id, owner)).await.unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    sink(Event::StoreError("Steam exit not confirmed. Check Steam and exit manually.".into()));
                 }
                 Some(Command::ResolveSteamHandoff { app_id, request_id, allow }) => {
                     let Some(request) = st.handoffs.answer(app_id, request_id, allow) else { continue };
@@ -3212,6 +3276,8 @@ async fn online(
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink),
             Some((app_id, update)) = exit_rx.recv() => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut review = None;
                 let (host_cloud_dir, failure) = match update {
                     LaunchUpdate::LeaderExited(pid) => {
                         // Keep the reservation without following a recycled PID.
@@ -3257,6 +3323,12 @@ async fn online(
                     }
                     LaunchUpdate::Failed(_) if !st.pending_play.contains(&app_id) => continue,
                     LaunchUpdate::Failed(reason) => (None, Some(reason)),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::OfficialExited(owner) => {
+                        if !st.official.contains_key(&app_id) { continue; }
+                        review = owner;
+                        (None, None)
+                    }
                     LaunchUpdate::Exited(dir) => (dir, None),
                 };
                 if st.running.remove(&app_id).is_none() {
@@ -3347,6 +3419,12 @@ async fn online(
                     let _ = games_played(&conn, None);
                 }
                 sink(Event::GameStopped { app_id });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(owner) = review
+                    && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.0.is_empty()
+                {
+                    sink(steam_exit.offer(app_id, st.cloud_turn, owner));
+                }
                 // The final unlock can land between the last overlay poll and exit.
                 // Refresh only games observed in this login, in their last requested language.
                 if st.link == Link::Online && st.me != 0 && let Some(language) = achievement_reads.language(app_id) {
@@ -4937,10 +5015,15 @@ impl Online {
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
                 tokio::task::spawn_blocking(move || {
                     let started = || sink(Event::GameStarted { app_id });
-                    if let Err(e) = launch::run_through_steam(app_id, &args, me, offline, started) {
-                        sink(Event::Error(e));
+                    let result = launch::run_through_steam(app_id, &args, me, offline, started);
+                    if let Err(e) = &result {
+                        sink(Event::Error(e.clone()));
                     }
-                    let _ = tx.send((app_id, LaunchUpdate::Exited(None)));
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let update = LaunchUpdate::OfficialExited(result.ok().flatten());
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let update = LaunchUpdate::Exited(None);
+                    let _ = tx.send((app_id, update));
                 });
                 return Ok(());
             }

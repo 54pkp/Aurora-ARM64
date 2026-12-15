@@ -13,6 +13,7 @@ struct Record {
     related: Vec<(u64, String)>,
     // A missing time_subscribed is not proof of an unsubscribe.
     detail_subscribed: bool,
+    detail_failed: bool,
     change: Option<bool>,
     download: Option<bool>,
 }
@@ -117,6 +118,7 @@ impl History {
                 if !fresh_title.is_empty() {
                     row.title = fresh_title;
                 }
+                row.detail_failed = false;
                 row.detail_subscribed = item.subscribed;
                 for (cid, name) in &mut related {
                     if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
@@ -124,6 +126,13 @@ impl History {
                     }
                 }
                 row.related = related;
+            }
+            Event::Hub(Response::Item { file_id, result: Err(_), .. }) if *file_id != 0 => {
+                // Errors contain no AppId. Do not infer one from a parent or
+                // carry an unbound error into a future item or session.
+                if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app != 0) {
+                    row.detail_failed = true;
+                }
             }
             Event::WorkshopSubscribed { file_id, result: Ok(()) }
             | Event::WorkshopUnsubscribed { file_id, result: Ok(()) } if *file_id != 0 => {
@@ -232,7 +241,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     }
     y += 78.0 * s;
     caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
-    if bp.workshop.errors.get(&app) == Some(&true) {
+    if bp.workshop.errors.get(&app) == Some(&true)
+        || selected.and_then(|id| bp.workshop.detail(app, id)).is_some_and(|r| r.detail_failed)
+    {
         caption(ui, f, &mut y, t!("Last Workshop check failed."));
     }
     if let Some(id) = selected {
@@ -299,6 +310,27 @@ mod tests {
             required: vec![file(7,11), file(0,11), file(8,11), file(8,11), file(9,12)],
             ..Default::default()
         }) })
+    }
+
+    #[test]
+    fn detail_error_requires_an_observed_item_and_clears_on_success_or_rebind() {
+        let mut h = History::default();
+        let fail = |file_id| Event::Hub(Response::Item { file_id, language: "english".into(), result: Err("error".into()) });
+        h.bind(41);
+        h.event(&fail(7));
+        assert!(h.items.get(&7).is_none());
+        h.event(&detail());
+        h.event(&fail(8));
+        assert!(h.items.get(&8).is_none());
+        h.event(&fail(7));
+        assert!(h.detail(11, 7).unwrap().detail_failed);
+        assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
+        assert!(h.detail(12, 7).is_none());
+        h.event(&detail());
+        assert!(!h.detail(11, 7).unwrap().detail_failed);
+        h.event(&fail(7));
+        h.bind(42);
+        assert!(h.detail(11, 7).is_none());
     }
 
     #[test]

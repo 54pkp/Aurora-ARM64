@@ -1,9 +1,9 @@
 //! Listen to window transitions from the private compositor only. Ignore
 //! titles. Never read command lines or process environments. Commands use a
-//! separate request/reply socket and only numeric selectors.
+//! separate request/reply socket and fixed selectors with numeric IDs.
 use super::{
     Result,
-    focus::{self, Process, Reason, View, Watch},
+    focus::{self, Process, Reason, View, Watch, split::Lease},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -16,7 +16,16 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const WORKSPACE: u32 = 0x80000000;
+const OUTPUT: u32 = 0x80000001;
 const WINDOW: u32 = 0x80000003;
+
+#[derive(Clone, Copy)]
+enum Action {
+    Focus(Reason),
+    Park(View),
+    Restore,
+}
 const MAGIC: &[u8; 6] = b"i3-ipc";
 
 async fn recv(s: &mut UnixStream) -> Result<(u32, Value)> {
@@ -78,7 +87,7 @@ impl Events {
                 return Err("IPC peer changed".into());
             }
         }
-        if request(&mut stream, SUBSCRIBE, r#"["window"]"#).await?["success"] != true {
+        if request(&mut stream, SUBSCRIBE, r#"["window","workspace","output"]"#).await?["success"] != true {
             return Err("window event subscription failed".into());
         }
         Ok(Self { stream, commands })
@@ -95,7 +104,11 @@ impl Events {
     }
 
     pub(super) async fn run<F: Fn(u32) -> Option<Process>>(&mut self, pid: u32, mut watch: Watch<F>) -> Result<()> {
-        let mut pending: Option<(tokio::time::Instant, Reason)> = None;
+        let mut pending: Option<(tokio::time::Instant, Action)> = None;
+        // Keep workspace parking opt-in until return across focus/output
+        // changes has passed the physical panel checks.
+        let park_split = std::env::var_os("AURORA_SWAY_PARK_SPLIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let mut parked: Option<Lease> = None;
         loop {
             // recv() uses read_exact. Keep the partially read frame across
             // timer firings instead of losing bytes to select cancellation.
@@ -106,21 +119,61 @@ impl Events {
                     break packet.await?;
                 };
                 tokio::select! {
-                    _=tokio::time::sleep_until(deadline)=>{
-                        pending=None;
-                        tokio::time::timeout(Duration::from_millis(600),correct(&mut self.commands,&mut watch,reason)).await??;
+                    biased;
+                    frame = &mut packet => break frame?,
+                    ready = async {
+                        tokio::time::sleep_until(deadline).await;
+                        if let (Action::Restore, Some(lease)) = (reason, parked.as_ref()) {
+                            return lease.retired().await;
+                        }
+                        true
+                    } => {
+                        pending = None;
+                        tokio::time::timeout(Duration::from_millis(600), async {
+                            match reason {
+                                Action::Focus(why) => correct(&mut self.commands, &mut watch, why).await?,
+                                Action::Park(game) => parked = park(&mut self.commands, &watch, game).await?,
+                                Action::Restore => {
+                                    if let Some(lease) = parked.take().filter(|_| ready) {
+                                        restore(&mut self.commands, lease).await?;
+                                    }
+                                }
+                            }
+                            Result::Ok(())
+                        }).await??;
                     }
-                    frame=&mut packet=>break frame?,
                 }
             };
             if kind != WINDOW {
+                if kind == OUTPUT || (kind == WORKSPACE && !matches!(event["change"].as_str(), Some("init" | "empty"))) {
+                    parked = None;
+                    if !matches!(pending, Some((_, Action::Focus(_)))) {
+                        pending = None;
+                    }
+                }
                 continue;
             }
+            let now = Instant::now();
             let close = event["change"] == "close";
-            if close || event["change"] == "new" {
+            let view = View::from(&event["container"]);
+            if let Some(lease) = &parked {
+                let pair = lease.pair;
+                watch.event(&event, now);
+                if close && view == Some(pair.game()) {
+                    // Window destruction can precede the last process in the scope.
+                    pending = Some((tokio::time::Instant::now() + Duration::from_millis(150), Action::Restore));
+                } else if pair.interrupted(&event, &watch) {
+                    pending = None;
+                    parked = None;
+                }
+                continue;
+            }
+            if close || event["change"] == "new"
+                || matches!(pending, Some((_, Action::Park(game))) if event["change"] == "focus" && view != Some(game)) {
                 pending = None;
             }
-            if let Some(reason) = watch.event(&event, Instant::now()) {
+            let split = if park_split { watch.split_trigger(&event, now) } else { None };
+            if let Some(reason) = watch.event(&event, now).map(Action::Focus).or_else(|| split.map(Action::Park)) {
                 // Sway emits new before evaluating floating rules and
                 // fullscreen requests. Coalesce the initial resize burst.
                 pending = Some((tokio::time::Instant::now() + Duration::from_millis(85), reason));
@@ -135,6 +188,29 @@ impl Events {
             }
         }
     }
+}
+
+async fn park<F: Fn(u32) -> Option<Process>>(s: &mut UnixStream, watch: &Watch<F>, game: View) -> Result<Option<Lease>> {
+    let Some(pair) = watch.split_pair(&window_tree(s).await?, game, Instant::now()) else { return Ok(None) };
+    let Some(lease) = watch.pin_split(pair) else { return Ok(None) };
+    if watch.split_pair(&window_tree(s).await?, game, Instant::now()) != Some(pair) || lease.populated() != Some(true) {
+        return Ok(None);
+    }
+    let reply = request(s, RUN_COMMAND, &pair.command(false)).await?;
+    Ok((reply[0]["success"] == true).then_some(lease))
+}
+
+async fn restore(s: &mut UnixStream, lease: Lease) -> Result<()> {
+    let pair = lease.pair;
+    if !pair.can_restore(&window_tree(s).await?) || !pair.can_restore(&window_tree(s).await?) || lease.populated() != Some(false) {
+        return Ok(());
+    }
+    let reply = request(s, RUN_COMMAND, &pair.command(true)).await?;
+    // Moving into an empty workspace can leave focus on the workspace itself.
+    if reply[0]["success"] == true && pair.returned(&window_tree(s).await?) {
+        fullscreen(s, pair.launcher()).await?;
+    }
+    Ok(())
 }
 
 // Numeric selectors only. Sway's workspace fullscreen operation also focuses

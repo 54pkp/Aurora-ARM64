@@ -16,7 +16,17 @@ pub(crate) struct PendingSaveRow {
     pub note: Option<&'static str>,
 }
 
-pub(crate) fn pending_save_rows(state: &client::State, games: &[model::InstalledGame]) -> Vec<PendingSaveRow> {
+pub(crate) fn pending_save_rows(state: &client::State, local: &local::LocalState) -> Vec<PendingSaveRow> {
+    // On Odin the home library is deduplicated by AppId. Review requires the full inventory.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { pending_save_rows_for(state, &local.installations, &local.incomplete_scans) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { pending_save_rows_for(state, &local.games, &[]) }
+}
+
+fn pending_save_rows_for(
+    state: &client::State, games: &[model::InstalledGame], incomplete: &[std::path::PathBuf],
+) -> Vec<PendingSaveRow> {
     if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo"
         || state.cloud_pending_owned.is_empty()
     {
@@ -26,7 +36,9 @@ pub(crate) fn pending_save_rows(state: &client::State, games: &[model::Installed
         // Never consult local installation names, paths or cross-login name caches.
         let owned = state.apps.as_ref().and_then(|apps| apps.get(&app)).filter(|a| a.app_id == app);
         let mut label = t!("App {id}", id = app);
-        if let Some(name) = owned.map(|a| a.name.trim()).filter(|n| !n.is_empty() && !n.contains(['/', '\\'])) {
+        if let Some(name) = owned.map(|a| a.name.trim())
+            .filter(|n| !n.is_empty() && !n.contains(['/', '\\']) && !n.chars().any(char::is_control))
+        {
             label.push_str(" · ");
             label.extend(name.chars().take(64));
         }
@@ -39,9 +51,11 @@ pub(crate) fn pending_save_rows(state: &client::State, games: &[model::Installed
             _ => {
                 let mut copies = games.iter().filter(|g| g.app_id == app);
                 match (copies.next(), copies.next()) {
+                    (None, _) if !incomplete.is_empty() => Some(t!("Cloud settings unavailable")),
                     (None, _) => Some(t!("Not installed")),
                     (Some(_), Some(_)) => Some(t!("Multiple installations")),
-                    (Some(g), None) if g.state == model::InstallState::Installed => None,
+                    (Some(g), None) if g.state == model::InstallState::Installed
+                        && !g.install_dir.as_os_str().is_empty() && !incomplete.contains(&g.library) => None,
                     _ => Some(t!("Cloud settings unavailable")),
                 }
             }
@@ -56,7 +70,8 @@ fn pending_saves_survive_a_missing_catalog_without_exposing_other_logins() {
     let mut s = State::default();
     let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
     let owned = |owner| Event::CloudPendingOwned { owner, apps: vec![9, 0, 5, 9] };
-    let rows = |s: &State| pending_save_rows(s, &[]);
+    let from_copies = |s: &State, games: &[model::InstalledGame]| pending_save_rows_for(s, games, &[]);
+    let rows = |s: &State| from_copies(s, &[]);
     s.apply(&login(1));
     s.apply(&Event::CloudPending(vec![9, 8]));
     s.apply(&owned(2));
@@ -74,18 +89,35 @@ fn pending_saves_survive_a_missing_catalog_without_exposing_other_logins() {
     let mut app = model::OwnedApp { app_id: 9, name: "Sample".into(), ..Default::default() };
     s.apps = Some([(9, app.clone())].into());
     let one = std::slice::from_ref(&game);
-    assert!(pending_save_rows(&s, one)[0].note.is_some());
+    assert!(from_copies(&s, one)[0].note.is_some());
     app.cloud = Some(Default::default());
     s.apps = Some([(9, app)].into());
     s.apply(&Event::Link(Link::Offline));
-    assert!(pending_save_rows(&s, one)[0].note.is_some());
+    assert!(from_copies(&s, one)[0].note.is_some());
     s.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
-    assert!(pending_save_rows(&s, one)[0].note.is_some());
+    assert!(from_copies(&s, one)[0].note.is_some());
     s.apply(&Event::Link(Link::Online));
-    assert!(pending_save_rows(&s, &[game.clone(), game.clone()])[0].note.is_some());
-    let ready = pending_save_rows(&s, one);
+    assert!(from_copies(&s, &[game.clone(), game.clone()])[0].note.is_some());
+    let ready = from_copies(&s, one);
     assert!(ready[0].note.is_none() && ready[0].label.contains("Sample"));
     assert!(!ready[0].label.contains("local-only") && !ready[0].label.contains("private-"));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let mut local = local::LocalState::default();
+        local.games.push(game.clone());
+        local.installations.push(game.clone());
+        assert!(pending_save_rows(&s, &local)[0].note.is_none());
+        let mut sd = game.clone();
+        sd.library = "/run/media/fixture".into();
+        sd.install_dir = "/run/media/fixture/steamapps/common/Demo".into();
+        local.installations.push(sd);
+        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Multiple installations")));
+        local.installations.pop();
+        local.incomplete_scans.push(game.library.clone());
+        assert!(pending_save_rows(&s, &local)[0].note.is_some());
+        local.installations.clear();
+        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Cloud settings unavailable")));
+    }
     s.apply(&Event::CloudPending(vec![8]));
     assert!(rows(&s).is_empty());
     s.apply(&Event::CloudPending(vec![9]));
@@ -533,7 +565,7 @@ pub(crate) fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_i
 // whether a whole-set cloud choice is meaningful.
 pub(crate) fn can_restore_cloud(report: &model::CloudReport) -> bool {
     report.errors.is_empty() && !report.conflicts.is_empty()
-        && report.conflicts.iter().all(|c| report.files.iter().any(|file| file.name == c.name))
+        && report.conflicts.iter().all(|c| !c.name.is_empty() && report.files.iter().any(|file| file.name == c.name))
 }
 
 pub(crate) fn cloud_live(state: &client::State) -> bool {
@@ -552,7 +584,9 @@ pub(crate) fn cloud_notice(live: bool, syncing: bool, pending: bool, report: Opt
     }
     if syncing { return Some(t!("Syncing…").into()); }
     if let Some(r) = report {
-        if r.review_changed && !r.errors.is_empty() { return cloud_review_summary(r); }
+        if r.review_changed && !r.errors.is_empty() && let Some(message) = cloud_review_summary(r) {
+            return Some(message);
+        }
         if !r.errors.is_empty() || (!r.conflicts.is_empty() && r.review.is_none()) {
             return Some(if pending {
                 t!("Saves pending. Verification failed. Refresh cloud files.").into()
@@ -566,8 +600,10 @@ pub(crate) fn cloud_notice(live: bool, syncing: bool, pending: bool, report: Opt
 }
 
 pub(crate) fn cloud_review_summary(report: &model::CloudReport) -> Option<String> {
-    if let Some((_, reason)) = report.errors.first().filter(|_| report.review_changed) {
-        return Some(i18n::tr_dyn(reason));
+    if !report.errors.is_empty() {
+        if !report.review_changed { return None; }
+        return report.errors.iter().find(|(_, reason)| !reason.trim().is_empty())
+            .map(|(_, reason)| i18n::tr_dyn(reason));
     }
     if report.conflicts.is_empty() { return None; }
     let complete = can_restore_cloud(report);
@@ -598,6 +634,9 @@ fn pending_cloud_notices_do_not_claim_ownership_or_success() {
     r.errors.push((String::new(), String::new()));
     assert!(cloud_notice(true, false, false, Some(&r)).is_some());
     let failed = notice(&r);
+    r.review_changed = true;
+    assert_eq!(notice(&r), failed);
+    r.review_changed = false;
     assert_ne!(failed, queued);
     r.errors.clear();
     r.conflicts.push(CloudConflict { name: "slot".into(), ..Default::default() });
