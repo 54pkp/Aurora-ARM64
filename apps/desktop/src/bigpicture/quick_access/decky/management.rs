@@ -9,7 +9,7 @@ use super::loader::{
     manage::{self, Outcome, Plan},
 };
 use super::{DrawerRows, Frame, Navigation, SectionState, dedicated_session, qa_id};
-use controls::{Choice, selected_id};
+use controls::{Choice, Selection};
 use egui::Id;
 use i18n::t;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -31,6 +31,7 @@ enum Notice {
     #[default]
     Start,
     Ready,
+    Expired,
     Verified,
     Queued,
     Unknown,
@@ -47,7 +48,8 @@ struct Review {
 
 enum Reply {
     Read(Catalog),
-    Write(Outcome),
+    Queued,
+    Unknown,
 }
 
 struct Pending {
@@ -60,7 +62,8 @@ struct Pending {
 pub(super) struct Management {
     parent: Option<SectionState>,
     catalog: Option<Catalog>,
-    selected: Option<usize>,
+    selected: Option<Selection>,
+    list: Option<SectionState>,
     review: Option<Review>,
     pending: Option<Pending>,
     notice: Notice,
@@ -111,6 +114,13 @@ impl Management {
         }
     }
 
+    // Called by Panel::navigate before it resets the drawer for a detail.
+    pub(super) fn remember_list(&mut self, section: &mut SectionState) {
+        if self.selected.is_some() && self.review.is_none() && self.list.is_none() {
+            self.list = Some(std::mem::take(section));
+        }
+    }
+
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
         if !self.is_open() {
             return false;
@@ -119,13 +129,9 @@ impl Management {
         if self.review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
-        } else if let Some(index) = self.selected.take() {
-            *section = SectionState::default();
-            section.focus.current = self
-                .catalog
-                .as_ref()
-                .and_then(|c| c.state.plugins().get(index))
-                .map(selected_id);
+        } else if let Some(selected) = self.selected.take() {
+            *section = self.list.take().unwrap_or_default();
+            section.focus.current = self.catalog.as_ref().and_then(|c| selected.id(c));
         } else {
             *section = self.parent.take().unwrap_or_default();
             self.leave();
@@ -136,8 +142,15 @@ impl Management {
     pub(super) fn blur(&mut self) {
         self.review = None;
         self.suppress = true;
-        if self.pending.as_ref().is_some_and(|p| p.writing) {
-            self.abort();
+        if self.pending.as_ref().is_some_and(|p| !p.writing) {
+            self.notice = Notice::Expired;
+        }
+        self.abort();
+        self.catalog = None;
+        self.selected = None;
+        self.list = None;
+        if matches!(self.notice, Notice::Ready | Notice::Verified) {
+            self.notice = Notice::Expired;
         }
     }
 
@@ -145,11 +158,14 @@ impl Management {
         if self.parent.take().is_some() {
             self.leave();
         }
+        // A page switch can occur between back() and the next sync_picker().
+        self.catalog = None;
     }
 
     fn leave(&mut self) {
         self.review = None;
         self.selected = None;
+        self.list = None;
         self.abort();
         self.returned = true;
     }
@@ -179,10 +195,10 @@ impl Management {
                 Notice::Failed(reason) => reason,
                 _ => Failure::Interrupted,
             });
-            for p in &mut picker.local.plugins {
-                p.status = Status::Unknown;
-                p.loaded_version = None;
-            }
+            picker.local = Inventory {
+                unavailable: true,
+                ..Default::default()
+            };
         }
         true
     }
@@ -197,10 +213,9 @@ impl Management {
         // A second A press from the confirmation frame must not activate
         // the newly focused Back button and abort the in-flight change.
         self.suppress = true;
-        if !writing {
-            // Cancelling a refresh must not return the previous snapshot as current.
-            self.catalog = None;
-        }
+        // An aborted read or a write must not republish old local metadata.
+        self.catalog = None;
+        self.list = None;
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
             let result = async {
@@ -208,7 +223,19 @@ impl Management {
                     return Err(Failure::Session);
                 }
                 if let Some(plan) = plan {
-                    return plan.apply_confirmed().await.map(Reply::Write);
+                    let state = match plan.apply_confirmed().await? {
+                        Outcome::Verified(state) => state,
+                        Outcome::Unknown => return Ok(Reply::Unknown),
+                        Outcome::Queued => return Ok(Reply::Queued),
+                    };
+                    // Reuse the existing Loader readback. Refresh local metadata only.
+                    let local = tokio::task::spawn_blocking(Inventory::scan)
+                        .await
+                        .unwrap_or_else(|_| Inventory {
+                            unavailable: true,
+                            ..Default::default()
+                        });
+                    return Ok(Reply::Read(Catalog { local, state }));
                 }
                 let local = tokio::task::spawn_blocking(Inventory::scan)
                     .await
@@ -228,24 +255,19 @@ impl Management {
         let Some(pending) = &self.pending else { return false };
         let result = match pending.rx.try_recv() {
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) if pending.writing => Ok(Reply::Write(Outcome::Unknown)),
+            Err(TryRecvError::Disconnected) if pending.writing => Ok(Reply::Unknown),
             Err(TryRecvError::Disconnected) => Err(Failure::Interrupted),
             Ok(result) => result,
         };
+        let writing = pending.writing;
         self.pending = None;
         self.notice = match result {
             Ok(Reply::Read(catalog)) => {
                 self.catalog = Some(catalog);
-                Notice::Ready
+                if writing { Notice::Verified } else { Notice::Ready }
             }
-            Ok(Reply::Write(Outcome::Verified(state))) => {
-                if let Some(catalog) = &mut self.catalog {
-                    catalog.state = state;
-                }
-                Notice::Verified
-            }
-            Ok(Reply::Write(Outcome::Unknown)) => Notice::Unknown,
-            Ok(Reply::Write(Outcome::Queued)) => Notice::Queued,
+            Ok(Reply::Unknown) => Notice::Unknown,
+            Ok(Reply::Queued) => Notice::Queued,
             Err(error) => Notice::Failed(error),
         };
         if !matches!(self.notice, Notice::Ready | Notice::Verified) {
@@ -268,9 +290,14 @@ impl Management {
             });
         if !focused || !available() {
             self.blur();
-            if !available() {
-                self.abort();
-                if rows.button(qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false) && focused {
+            if !focused {
+                rows.focus.current = Some(qa_id(BACK));
+                let active = rows.active;
+                rows.active = false;
+                rows.button(qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false);
+                rows.active = active;
+            } else {
+                if rows.button(qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false) {
                     return Some(Navigation::Back);
                 }
                 rows.note(t!("Plugin management is unavailable in this session."));
@@ -285,7 +312,7 @@ impl Management {
             self.launch(f, ctx.clone(), None);
         }
         if let Some(review) = &mut self.review {
-            let outcome = review.show(rows, self.catalog.as_ref(), self.selected);
+            let outcome = review.show(rows, self.catalog.as_ref(), self.selected.and_then(Selection::runtime));
             return match outcome {
                 controls::Decision::Wait => None,
                 controls::Decision::Cancel => {
@@ -343,7 +370,7 @@ impl Management {
             }
             controls::Intent::Review(choice) => {
                 let catalog = self.catalog.as_ref()?;
-                match catalog.prepare(choice, self.selected) {
+                match catalog.prepare(choice, self.selected.and_then(Selection::runtime)) {
                     Ok(plan) => {
                         self.review = Some(Review {
                             plan,
@@ -358,6 +385,7 @@ impl Management {
                         self.notice = Notice::Failed(error);
                         self.catalog = None;
                         self.selected = None;
+                        self.list = None;
                         Some(Navigation::Focus(BACK))
                     }
                 }

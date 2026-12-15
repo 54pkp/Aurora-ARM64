@@ -41,7 +41,7 @@ async fn abandoning_a_write_never_enables_automatic_retry() {
             page.blur();
         }
         assert!(page.pending.is_none());
-        assert!(sender.send(Ok(Reply::Write(Outcome::Queued))).is_err());
+        assert!(sender.send(Ok(Reply::Queued)).is_err());
         page.close();
         page.open(&mut section);
         assert_eq!(page.notice, Notice::Unknown);
@@ -75,7 +75,7 @@ async fn queued_reload_requires_manual_refresh_after_return() {
     page.open(&mut section);
     let (write, sender) = job(true);
     page.pending = Some(write);
-    assert!(sender.send(Ok(Reply::Write(Outcome::Queued))).is_ok());
+    assert!(sender.send(Ok(Reply::Queued)).is_ok());
     assert!(page.collect());
     page.back(&mut section);
     page.open(&mut section);

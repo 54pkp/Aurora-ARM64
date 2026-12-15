@@ -116,6 +116,14 @@ impl Panel {
         if self.pending.is_some() || !dedicated_session() {
             return;
         }
+        // A cancelled refresh must not leave a previous successful snapshot active.
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.runtime = Err(Failure::Interrupted);
+            snapshot.local = Inventory {
+                unavailable: true,
+                ..Default::default()
+            };
+        }
         let (tx, rx) = mpsc::channel();
         let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         let task = f.app._rt.spawn(async move {
@@ -231,7 +239,9 @@ impl Panel {
             rows.note(error_text(reason));
         }
         if installed.unavailable {
-            rows.note(t!("Cannot read the local Decky plugins folder."));
+            if snapshot.runtime.is_ok() {
+                rows.note(t!("Cannot read the local Decky plugins folder."));
+            }
         } else if installed.plugins.is_empty() && installed.unreadable == 0 {
             rows.note(if snapshot.runtime.is_ok() {
                 t!("No plugins are visible.")
@@ -342,6 +352,7 @@ impl Panel {
                 section.focus.current = Some(qa_id("decky-back"));
             }
             Navigation::Focus(key) => {
+                self.management.remember_list(section);
                 *section = SectionState::default();
                 section.focus.current = Some(qa_id(key));
             }

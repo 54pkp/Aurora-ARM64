@@ -238,7 +238,8 @@ impl QuickAccess {
         if self.section != section {
             #[cfg(target_os = "linux")]
             if self.section == Section::Decky {
-                self.decky.back(&mut self.sections[self.section.index()]);
+                // Leave every nested page on a section switch. B still goes back one level.
+                while self.decky.back(&mut self.sections[self.section.index()]) {}
                 self.decky.cancel();
             }
             self.section = section;

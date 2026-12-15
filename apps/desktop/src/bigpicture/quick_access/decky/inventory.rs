@@ -33,6 +33,8 @@ pub(super) struct Plugin {
 pub(super) struct Inventory {
     pub version: Option<String>,
     pub plugins: Vec<Plugin>,
+    // Display only. Never use a manifest's author for identity or permissions.
+    pub(super) authors: std::collections::HashMap<String, String>,
     pub unreadable: usize,
     pub truncated: bool,
     pub unavailable: bool,
@@ -74,6 +76,27 @@ pub(super) fn valid_label(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 192 && !value.chars().any(char::is_control)
 }
 
+pub(super) fn displayable(s: &str) -> bool {
+    fn invisible(c: char) -> bool {
+        matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+    }
+    valid_label(s) && s.trim() == s && !s.chars().any(invisible)
+}
+
+// Parse optional credit separately from the security-relevant fields. A bad
+// author must not cause an otherwise valid plugin to disappear or change API.
+fn declared_author(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Credit {
+        author: String,
+    }
+    let value = serde_json::from_slice::<Credit>(bytes).ok()?.author;
+    displayable(&value).then_some(value)
+}
+
 impl Plugin {
     pub(super) fn parse(manifest: &[u8], package: Option<&[u8]>) -> Option<Self> {
         let Manifest {
@@ -98,11 +121,10 @@ impl Plugin {
         })
     }
 
-    fn from_dir(dir: &Path) -> Option<Self> {
-        Self::parse(
-            &metadata(&dir.join("plugin.json"))?,
-            metadata(&dir.join("package.json")).as_deref(),
-        )
+    fn from_dir(dir: &Path) -> Option<(Self, Option<String>)> {
+        let manifest = metadata(&dir.join("plugin.json"))?;
+        let plugin = Self::parse(&manifest, metadata(&dir.join("package.json")).as_deref())?;
+        Some((plugin, declared_author(&manifest)))
     }
 }
 
@@ -148,7 +170,12 @@ impl Inventory {
                 break;
             }
             match Plugin::from_dir(&entry.path()) {
-                Some(plugin) if !result.plugins.iter().any(|p| p.name == plugin.name) => result.plugins.push(plugin),
+                Some((plugin, author)) if !result.plugins.iter().any(|p| p.name == plugin.name) => {
+                    if let Some(author) = author {
+                        result.authors.insert(plugin.name.clone(), author);
+                    }
+                    result.plugins.push(plugin);
+                }
                 _ => result.unreadable += 1,
             }
         }
@@ -175,6 +202,19 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authors_are_optional_untrusted_plain_text() {
+        let ok = r#"{"name":"A","author":"小明 & Emma"}"#;
+        assert_eq!(declared_author(ok.as_bytes()).as_deref(), Some("小明 & Emma"));
+        for value in ["null", "1", "{}", "[]", r#""\n""#, r#"" a""#, r#""\u202eabc""#, r#""\u200b""#] {
+            let bytes = format!(r#"{{"name":"A","flags":["root"],"author":{value}}}"#);
+            assert!(declared_author(bytes.as_bytes()).is_none());
+            assert!(Plugin::parse(bytes.as_bytes(), None).unwrap().root);
+        }
+        assert!(declared_author(br#"{"name":"A","author":"a","author":"b"}"#).is_none());
+        assert!(!displayable(&"x".repeat(193)));
+    }
 
     #[test]
     fn manifest_is_not_evidence_of_a_running_backend() {

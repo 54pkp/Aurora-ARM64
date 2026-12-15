@@ -1,6 +1,10 @@
-use super::super::{error_text, inventory::Plugin, paint};
+use super::super::{
+    error_text,
+    inventory::{Plugin, displayable},
+    paint,
+};
 use super::{CANCEL, Catalog, DrawerRows, Failure, Notice, Plan, Review, manage, qa_id};
-use egui::{Id, pos2};
+use egui::{Align2, Id, pos2};
 use i18n::t;
 use manage::{Action, Entry};
 use std::time::Instant;
@@ -13,7 +17,7 @@ pub(super) enum Choice {
 }
 
 pub(super) enum Intent {
-    Select(usize),
+    Select(Selection),
     Refresh,
     Review(Choice),
 }
@@ -29,11 +33,37 @@ pub(super) fn selected_id(entry: &Entry) -> Id {
     qa_id("decky-manage-item").with((&entry.name, &entry.version))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Selection {
+    Loader(usize),
+    Local(usize),
+}
+
+impl Selection {
+    pub(super) fn runtime(self) -> Option<usize> {
+        match self {
+            Self::Loader(i) => Some(i),
+            Self::Local(_) => None,
+        }
+    }
+
+    pub(super) fn id(self, catalog: &Catalog) -> Option<Id> {
+        match self {
+            Self::Loader(i) => catalog.state.plugins().get(i).map(selected_id),
+            Self::Local(i) => catalog.local.plugins.get(i).map(local_id),
+        }
+    }
+}
+
+fn local_id(p: &Plugin) -> Id {
+    qa_id("decky-manage-local").with((&p.name, &p.version))
+}
+
 fn status(entry: &Entry) -> &'static str {
     match (entry.disabled, entry.hidden) {
         (true, true) => t!("Disabled and hidden"),
         (true, false) => t!("Disabled by Decky"),
-        (false, true) => t!("Hidden"),
+        (false, true) => t!("Enabled and hidden"),
         (false, false) => t!("Enabled"),
     }
 }
@@ -44,6 +74,7 @@ fn loader_supported(state: &manage::Snapshot) -> bool {
 
 fn message(notice: Notice) -> Option<&'static str> {
     Some(match notice {
+        Notice::Expired => t!("Refresh to check the plugin list again."),
         Notice::Verified => t!("Decky Loader confirmed the change."),
         Notice::Queued => t!("Reload queued. Refresh manually to check the result."),
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
@@ -67,6 +98,7 @@ pub(super) fn list(rows: &mut DrawerRows<'_>, notice: Notice, catalog: Option<&C
         return Some(Intent::Refresh);
     }
     let catalog = catalog?;
+    rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
     let state = &catalog.state;
     if !loader_supported(state) {
         rows.note(t!("This Loader version supports viewing only."));
@@ -94,16 +126,158 @@ pub(super) fn list(rows: &mut DrawerRows<'_>, notice: Notice, catalog: Option<&C
         } else {
             icons::PUZZLE
         };
-        if rows.button(selected_id(entry), icon, &entry.name, status(entry), false) {
-            return Some(Intent::Select(index));
+        let data = catalog.facts(entry);
+        if summary(rows, selected_id(entry), icon, &entry.name, status(entry), &data.summary()) {
+            return Some(Intent::Select(Selection::Loader(index)));
+        }
+    }
+    for (i, plugin) in catalog.local.plugins.iter().enumerate() {
+        if state.plugins().iter().any(|entry| entry.name == plugin.name) {
+            continue;
+        }
+        let data = catalog.local_facts(plugin);
+        if summary(
+            rows,
+            local_id(plugin),
+            icons::PUZZLE,
+            &plugin.name,
+            t!("Not listed by Loader"),
+            &data.summary(),
+        ) {
+            return Some(Intent::Select(Selection::Local(i)));
         }
     }
     None
 }
 
+fn summary(rows: &mut DrawerRows<'_>, id: Id, icon: &str, name: &str, state: &str, text: &str) -> bool {
+    let rect = rows.next_rect(82.);
+    let hit = rows.tile(id, rect);
+    let mut top = rect;
+    top.max.y = rect.top() + 44. * rows.s;
+    let label = if displayable(name) { name } else { t!("Unknown") };
+    rows.button_text(top, icon, label, state, rows.theme.text);
+    paint::line(
+        rows.ui.painter(),
+        pos2(rect.left() + 54. * rows.s, rect.top() + 59. * rows.s),
+        Align2::LEFT_CENTER,
+        text,
+        w::font_medium(16. * rows.s),
+        rows.theme.text_dim,
+        (rect.width() - 70. * rows.s).max(0.),
+    );
+    hit.activated
+}
+
+// The tile may elide long strings. Preserve all bounded manifest text in details.
+fn detail_text(rows: &mut DrawerRows<'_>, text: &str) {
+    let label = paint::wrapped(
+        rows.ui.painter(),
+        pos2(rows.span.min + 4. * rows.s, rows.y),
+        text,
+        w::font_medium(18. * rows.s),
+        rows.theme.text,
+        (rows.span.span() - 8. * rows.s).max(40.),
+        usize::MAX,
+    );
+    rows.y = label.bottom() + 10. * rows.s;
+}
+
+struct Facts<'a> {
+    local: Option<&'a str>,
+    author: Option<&'a str>,
+    problem: Option<&'static str>,
+}
+
+impl Facts<'_> {
+    fn summary(&self) -> String {
+        if let Some(problem) = self.problem {
+            return problem.to_owned();
+        }
+        let version = self.local.unwrap_or_else(|| t!("Unknown"));
+        let author = self.author.unwrap_or_else(|| t!("Unknown"));
+        t!("{version} · Author {author}", version = version, author = author)
+    }
+
+    fn show(&self, rows: &mut DrawerRows<'_>) {
+        let version = self.local.unwrap_or_else(|| t!("Unknown"));
+        let author = self.author.unwrap_or_else(|| t!("Unknown"));
+        detail_text(rows, &t!("Installed version {version}", version = version));
+        detail_text(rows, &t!("Manifest author · {author}", author = author));
+        if let Some(problem) = self.problem {
+            rows.note(problem);
+        }
+    }
+}
+
 impl Catalog {
+    fn complete(&self) -> bool {
+        !self.local.unavailable && !self.local.truncated && self.local.unreadable == 0
+    }
+
+    fn local_facts<'a>(&'a self, plugin: &'a Plugin) -> Facts<'a> {
+        let local = plugin.version.as_deref().filter(|v| displayable(v));
+        if !self.complete() || !displayable(&plugin.name) {
+            return Facts {
+                local: None,
+                author: None,
+                problem: Some(t!("Local metadata could not be verified.")),
+            };
+        }
+        if local.is_none() {
+            return Facts {
+                local: None,
+                author: None,
+                problem: Some(t!("Installed version unknown.")),
+            };
+        }
+        Facts {
+            local,
+            author: self.local.authors.get(&plugin.name).map(String::as_str),
+            problem: None,
+        }
+    }
+
+    fn facts(&self, entry: &Entry) -> Facts<'_> {
+        let mut matches = self.local.plugins.iter().filter(|p| p.name == entry.name);
+        let Some(p) = matches.next() else {
+            let problem = if self.complete() {
+                t!("No matching local installation.")
+            } else {
+                t!("Local metadata could not be verified.")
+            };
+            return Facts {
+                local: None,
+                author: None,
+                problem: Some(problem),
+            };
+        };
+        if matches.next().is_some() {
+            return Facts {
+                local: None,
+                author: None,
+                problem: Some(t!("Local metadata could not be verified.")),
+            };
+        }
+        let mut facts = self.local_facts(p);
+        if facts.problem.is_none() {
+            facts.problem = match entry.version.as_deref().filter(|v| displayable(v)) {
+                None => Some(t!("Loader did not report a usable version.")),
+                Some(v) if Some(v) != facts.local => Some(t!("Installed and Loader versions differ.")),
+                _ => None,
+            };
+        }
+        if facts.problem.is_some() {
+            facts.author = None;
+        }
+        facts
+    }
+
     fn plugin(&self, index: usize) -> Result<(&Entry, &Plugin), Failure> {
         let entry = self.state.plugins().get(index).ok_or(Failure::Unavailable)?;
+        if self.facts(entry).problem.is_some() {
+            return Err(Failure::Unavailable);
+        }
         let plugin = self
             .local
             .plugins
@@ -127,22 +301,43 @@ impl Catalog {
         }
     }
 
-    pub(super) fn details(&self, rows: &mut DrawerRows<'_>, index: usize) -> Option<Intent> {
+    pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {
+        rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
+        let index = match selected {
+            Selection::Loader(index) => index,
+            Selection::Local(index) => {
+                let p = self.local.plugins.get(index)?;
+                detail_text(rows, if displayable(&p.name) { &p.name } else { t!("Unknown") });
+                rows.note(t!("Not listed by Loader"));
+                self.local_facts(p).show(rows);
+                return None;
+            }
+        };
         let entry = self.state.plugins().get(index)?;
-        rows.heading(&entry.name);
-        rows.note(&t!(
-            "Loader reports version {version}",
-            version = entry.version.as_deref().unwrap_or_else(|| t!("Unknown"))
-        ));
+        detail_text(
+            rows,
+            if displayable(&entry.name) {
+                &entry.name
+            } else {
+                t!("Unknown")
+            },
+        );
+        detail_text(
+            rows,
+            &t!(
+                "Loader reports version {version}",
+                version = entry
+                    .version
+                    .as_deref()
+                    .filter(|v| displayable(v))
+                    .unwrap_or_else(|| t!("Unknown"))
+            ),
+        );
         rows.note(&t!("Decky status: {status}", status = status(entry)));
-        if let Some(version) = self
-            .local
-            .plugins
-            .iter()
-            .find(|p| p.name == entry.name)
-            .and_then(|p| p.version.as_deref())
-        {
-            rows.note(&t!("Installed version {version}", version = version));
+        let data = self.facts(entry);
+        data.show(rows);
+        if data.problem.is_some() {
+            return None;
         }
         if !loader_supported(&self.state) {
             rows.note(t!("This Loader version supports viewing only."));
