@@ -263,7 +263,12 @@ jobs:
             review_listing_must_cover_reported history_keeps_the_partial sorted_history_preserves recent_echo_still \
             zero_ordinal_repeats own_zero_ordinal_echo notification_read_cannot notification_tests:: \
             shaders::tests:: ambiguous_inherited_identity crc_alias_keeps profile_batch_ wishlist::tests:: \
-            automatic_screenshot_sources_need retiring_game_preserves_other)
+            automatic_screenshot_sources_need retiring_game_preserves_other \
+            launch::odin_launch::tests:: setup_start_errors_do_not_report_a_failed_run_or_leak_paths \
+            upload_cannot_outgrow colliding_destinations_stop later_invalid_slot_blocks ordinary_upload_updates \
+            interrupted_upload_requires partial_local_scan_cannot equal_cloud_and_replacement_card \
+            changed_uncontested_slot same_path_on_replaced_volume feed:: server_updates_preserve \
+            shortcuts::tests:: steam_settings::tests::)
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
@@ -291,7 +296,11 @@ jobs:
             shared_legacy_is old_decodes_cannot account_web:: catalog_empty_page catalog_game_filter \
             no_game_keeps_preview matching_connection_and another_games_session late_stop_keeps \
             drain_stops_at_empty another_renderer_cannot stale_notifications_cannot notification_browser_ \
-            newer_cloud_notice_requires_complete review_counts_assets_not_inventory_rows
+            newer_cloud_notice_requires_complete review_counts_assets_not_inventory_rows \
+            linux_preview_distinguishes move_does_not_substitute_remaining_copy small_window_keeps_the_suggestion_list \
+            group_chat::tests:: chat_render::tests:: image_preview_stays_in_its_viewport \
+            reading_older_messages invite_lookup_never_polls group_invite_expiration member_search_cannot group_history_distinguishes \
+            active_payout_needs_complete news_reader_tracks_page_changes discovery_indices_agree
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work

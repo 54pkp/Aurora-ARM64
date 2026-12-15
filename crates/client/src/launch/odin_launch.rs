@@ -182,8 +182,8 @@ mod tests {
     #[test]
     fn direct_proton_distinguishes_missing_and_non_executable() {
         assert_eq!(direct_script(Ok(None)), Err(MISSING_TOOL));
-        assert_eq!(direct_script(Some(0o644)), Err(PROTON_PERMISSION));
-        assert_eq!(direct_script(Some(0o755)), Ok(()));
+        assert_eq!(direct_script(Ok(Some(0o644))), Err(PROTON_PERMISSION));
+        assert_eq!(direct_script(Ok(Some(0o755))), Ok(()));
     }
 
     #[test]
