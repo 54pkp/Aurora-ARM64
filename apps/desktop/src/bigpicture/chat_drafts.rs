@@ -9,6 +9,9 @@ pub(super) struct Drafts {
     target: Option<ChatTarget>,
     pub(super) text: String,
     saved: Vec<(ChatTarget, String)>,
+    // No editor is shown for a missing room. Keep its committed draft
+    // separate from the physical input buffer until the room returns.
+    suspended: Option<(String, usize)>,
     rendered: Option<ChatTarget>,
     pending: Option<(ChatTarget, String)>,
     system_preedit: bool,
@@ -37,6 +40,35 @@ impl Drafts {
         self.system_preedit = active;
     }
 
+    // Physical edits run before painting. The first unavailable frame must
+    // not modify or copy the draft that belonged to the previous view.
+    pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
+        self.owner == state.steam_id && self.suspended.is_none() && match self.target {
+            Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
+                .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
+            Some(ChatTarget::Friend(_)) => true,
+            None => false,
+        }
+    }
+
+    pub(super) fn suspend(&mut self, caret: usize) {
+        self.cancel_confirmation();
+        self.system_preedit = false;
+        if self.target.is_some() && self.suspended.is_none() {
+            self.suspended = Some((std::mem::take(&mut self.text), caret));
+        } else {
+            self.text.clear();
+        }
+    }
+
+    pub(super) fn resume(&mut self) -> Option<usize> {
+        let (draft, caret) = self.suspended.take()?;
+        // Discard edits and Enter received while the only visible control was Back.
+        self.cancel_confirmation();
+        self.text = draft;
+        Some(caret.min(self.text.chars().count()))
+    }
+
     /// Run before processing input and on every navigation, even Back.
     /// A confirmation can never survive a frame or a trip away and back.
     pub(super) fn select(&mut self, next: Option<ChatTarget>) {
@@ -44,6 +76,7 @@ impl Drafts {
         if next == self.target {
             return;
         }
+        let _ = self.resume();
         self.system_preedit = false;
         let restored = next.and_then(|target| {
             let index = self.saved.iter().position(|(key, _)| *key == target)?;
@@ -64,7 +97,8 @@ impl Drafts {
 
     pub(super) fn has(&self, target: ChatTarget) -> bool {
         if self.target == Some(target) {
-            !self.text.trim().is_empty()
+            let text = self.suspended.as_ref().map_or(&self.text, |(draft, _)| draft);
+            !text.trim().is_empty()
         } else {
             self.saved.iter().any(|(key, _)| *key == target)
         }
@@ -85,7 +119,7 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if self.target == Some(target) && self.pending.is_none() && !self.text.trim().is_empty() {
+        if self.target == Some(target) && self.suspended.is_none() && self.pending.is_none() && !self.text.trim().is_empty() {
             self.pending = Some((target, self.text.clone()));
         }
     }
@@ -116,6 +150,7 @@ impl Drafts {
         if confirmed_target != target
             || confirmed_text != self.text
             || self.system_preedit
+            || self.suspended.is_some()
             || owner == 0
             || owner != self.owner
             || self.target != Some(target)
@@ -433,6 +468,61 @@ mod tests {
             d.select(Some(target));
             assert!(d.text.is_empty() && !d.has(target));
         }
+    }
+
+    #[test]
+    fn physical_editor_requires_the_same_visible_text_room_and_owner() {
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        let mut d = ready();
+        assert!(d.accepts_editor_input(&state));
+        d.select(Some(Group(3, 4)));
+        assert!(!d.accepts_editor_input(&state));
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        assert!(d.accepts_editor_input(&state));
+        state.chat_groups.get_mut(&3).unwrap().rooms[0].voice_allowed = true;
+        assert!(!d.accepts_editor_input(&state));
+        d.suspend(0);
+        state.chat_groups.get_mut(&3).unwrap().rooms[0].voice_allowed = false;
+        assert!(!d.accepts_editor_input(&state));
+        assert_eq!(d.resume(), Some(0));
+        assert!(d.accepts_editor_input(&state));
+        state.steam_id = 2;
+        assert!(!d.accepts_editor_input(&state));
+    }
+
+    #[test]
+    fn unavailable_room_preserves_long_chinese_draft_and_discards_hidden_input() {
+        let room = Group(8, 9);
+        let draft = "  第一行🌙\n第二行  ".repeat(256);
+        let mut d = Drafts::default();
+        d.bind(1);
+        d.select(Some(room));
+        d.text = draft.clone();
+        d.request(room);
+        d.suspend(5);
+        assert!(d.has(room) && d.text.is_empty());
+        d.select(Some(room));
+        d.text.push_str("误输入");
+        d.suspend(0);
+        d.text.push_str("仍未显示");
+        d.request(room);
+        d.render_connected(room, true);
+        assert_eq!(d.resume(), Some(5));
+        assert_eq!(d.text, draft);
+        assert!(d.take_send(1, room, true, false).is_none());
+        d.suspend(5);
+        d.select(Some(Friend(3)));
+        assert!(d.text.is_empty());
+        d.select(Some(room));
+        assert_eq!(d.text, draft);
+        d.suspend(5);
+        assert!(d.bind(2));
+        assert_eq!(d.resume(), None);
+        assert!(!d.has(room) && d.text.is_empty());
     }
 
     #[test]

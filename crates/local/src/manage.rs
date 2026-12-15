@@ -1377,14 +1377,30 @@ impl StagedInstall {
 
 // Reserve one private directory so a repeated process/tag cannot authorize
 // cleanup of another operation's temporary files.
-fn publish_move_acf(tmp: &Path, bytes: &[u8], dst: &Path) -> Result<(), String> {
+fn publish_move_acf(published: &mut Created, tmp: &Path, bytes: &[u8], dst: &Path) -> Result<(), String> {
     fs::create_dir(tmp).map_err(|e| format!("could not reserve {}: {e}", tmp.display()))?;
     let file = tmp.join("manifest");
     let result = write_bytes_new_verified(&file, bytes)
-        .and_then(|_| rename_new(&file, dst).map_err(|e| e.to_string()));
+        .and_then(|_| published.publish(&file, dst).map_err(|e| e.to_string()));
     if result.is_err() { let _ = fs::remove_file(file); }
     let _ = fs::remove_dir(tmp);
     result
+}
+
+// A late main-manifest collision is not permission to remove somebody
+// else's Workshop manifest, even when it has the expected name and size.
+fn rollback_move_acf(published: &Created, path: &Path, expected: &[u8]) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let Some((_, pin)) = published.1.iter().find(|(p, _)| p == path) else { return };
+        let mut bytes = Vec::new();
+        if pin.take(expected.len() as u64 + 1).read_to_end(&mut bytes).is_err() || bytes != expected {
+            return;
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = expected;
+    published.rollback(path, false);
 }
 
 const MOVE_CHANGED: &str = "Files changed during the move. Check both libraries before trying again.";
@@ -1429,30 +1445,80 @@ fn check_move_manifests(src: &ValidatedSource, targets: &DstTargets) -> Result<(
     Ok(())
 }
 
-// Detect changes to earlier files while later files and the final volume
-// probe are being checked. Keep a fixed-size summary, not a second file list.
-fn move_revision(src: &ValidatedSource, game: &InstalledGame, targets: &DstTargets) -> Result<[u8; 32], String> {
-    let mut hash = Sha256::new();
-    let mut record = |path: &Path| -> Result<(), String> {
-        let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if crate::is_symlink_or_reparse(&m) { return Err(MOVE_CHANGED.into()); }
-        hash.update(m.len().to_le_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            hash.update(m.dev().to_le_bytes());
-            hash.update(m.ino().to_le_bytes());
+const MOVE_COPY_CANCELLED: &str = "Move canceled after copying. The source was kept. Check both libraries before trying again.";
+
+// Metadata supplements the byte comparison. Remember one digest per pair,
+// not a second set of paths or open descriptors for a large installation.
+struct MoveStamp {
+    digest: [u8; 32],
+    shared: bool,
+}
+
+fn move_metadata(path: &Path, file: bool) -> Result<fs::Metadata, String> {
+    let m = fs::symlink_metadata(path).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
+    let right_type = if file { m.is_file() } else { m.is_dir() };
+    if crate::is_symlink_or_reparse(&m) || !right_type {
+        return Err(MOVE_CHANGED.into());
+    }
+    Ok(m)
+}
+
+fn record_move(hash: &mut Sha256, m: &fs::Metadata, shared: bool) {
+    hash.update(m.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash.update(m.dev().to_le_bytes());
+        hash.update(m.ino().to_le_bytes());
+        hash.update(m.mtime().to_le_bytes());
+        hash.update(m.mtime_nsec().to_le_bytes());
+        if !shared {
             hash.update(m.ctime().to_le_bytes());
             hash.update(m.ctime_nsec().to_le_bytes());
         }
-        Ok(())
-    };
+    }
+    #[cfg(not(unix))]
+    let _ = shared;
+}
+
+fn move_pair(from: &fs::Metadata, to: &fs::Metadata, shared: bool) -> MoveStamp {
+    let mut hash = Sha256::new();
+    record_move(&mut hash, from, shared);
+    record_move(&mut hash, to, false);
+    MoveStamp { digest: hash.finalize().into(), shared }
+}
+
+fn check_pair(from: &Path, to: &Path, expected: &MoveStamp) -> Result<(), String> {
+    let current = move_pair(&move_metadata(from, true)?, &move_metadata(to, true)?, expected.shared);
+    // Unlinking another name of this same inode changes ctime. In that
+    // case check bytes again, without accepting a replacement inode.
+    if current.digest != expected.digest || (expected.shared && sha256_file(from)? != sha256_file(to)?) {
+        return Err(MOVE_CHANGED.into());
+    }
+    Ok(())
+}
+
+fn move_revision(
+    src: &ValidatedSource, game: &InstalledGame, targets: &DstTargets, mut remember: impl FnMut(MoveStamp),
+) -> Result<[u8; 32], String> {
+    let mut hash = Sha256::new();
     let mut tree = |from: &Path, to: &Path, list: &WalkedTree| -> Result<(), String> {
         for base in [from, to] {
-            record(base)?;
-            for rel in list.dirs.iter().chain(list.files.iter().map(|f| &f.0)) {
-                record(&base.join(rel))?;
+            record_move(&mut hash, &move_metadata(base, false)?, false);
+            for rel in &list.dirs {
+                record_move(&mut hash, &move_metadata(&base.join(rel), false)?, false);
             }
+        }
+        for (rel, _, _) in &list.files {
+            let source = move_metadata(&from.join(rel), true)?;
+            let copy = move_metadata(&to.join(rel), true)?;
+            record_move(&mut hash, &source, false);
+            record_move(&mut hash, &copy, false);
+            #[cfg(unix)]
+            let shared = std::os::unix::fs::MetadataExt::nlink(&source) > 1;
+            #[cfg(not(unix))]
+            let shared = false;
+            remember(move_pair(&source, &copy, shared));
         }
         Ok(())
     };
@@ -1466,6 +1532,7 @@ fn move_revision(src: &ValidatedSource, game: &InstalledGame, targets: &DstTarge
 // A game may save progress during a long copy. Compare the current bytes,
 // including same-length edits, before deleting anything on the source volume.
 fn check_move_tree(from: &Path, to: &Path, expected: &WalkedTree, progress: &Progress) -> Result<(), String> {
+    if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
     let current = walk_dir_no_symlinks(from)?;
     if current.dirs != expected.dirs || current.files != expected.files {
         return Err(MOVE_CHANGED.into());
@@ -1474,13 +1541,14 @@ fn check_move_tree(from: &Path, to: &Path, expected: &WalkedTree, progress: &Pro
     let mut a = vec![0u8; IO_BUF_BYTES];
     let mut b = vec![0u8; IO_BUF_BYTES];
     for (rel, size, _) in &expected.files {
+        if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
         let dst = resolve_inside_no_symlinks(to, &target, rel)?;
         ensure_real_file(&dst, "moved file")?;
         let mut source = fs::File::open(from.join(rel)).map_err(|e| e.to_string())?;
         let mut copy = fs::File::open(dst).map_err(|e| e.to_string())?;
         let mut left = *size;
         while left > 0 {
-            if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
+            if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
             let n = left.min(IO_BUF_BYTES as u64) as usize;
             source.read_exact(&mut a[..n]).map_err(|e| e.to_string())?;
             copy.read_exact(&mut b[..n]).map_err(|e| e.to_string())?;
@@ -1497,10 +1565,21 @@ fn check_move_tree(from: &Path, to: &Path, expected: &WalkedTree, progress: &Pro
 }
 
 // Never recursively delete entries which arrived after the original walk.
-fn remove_moved_files(root: &Path, tree: &WalkedTree) -> Result<(), String> {
+fn remove_moved_files(
+    root: &Path, tree: &WalkedTree, destination: &Path, stamps: &[MoveStamp],
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let canonical = ensure_real_dir(root, "source folder")?;
-    for (rel, _, _) in &tree.files {
+    for (i, (rel, _, _)) in tree.files.iter().enumerate() {
         let path = resolve_inside_no_symlinks(root, &canonical, rel)?;
+        // The source or its verified copy can change while deleting earlier
+        // entries. Do not unlink a late replacement or the last readable copy.
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            // A detached card may still be readable via the pinned fd. Recheck
+            // the live selection between batches as well as the individual files.
+            if i % 512 == 0 { check()?; }
+            check_pair(&path, &destination.join(rel), stamps.get(i).ok_or(MOVE_CHANGED)?)?;
+        }
         fs::remove_file(path).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
     }
     for rel in tree.dirs.iter().rev() {
@@ -1652,9 +1731,10 @@ fn move_between(
                         let _ = rename_new(&targets.dst_dir, &game.install_dir);
                         return Err(format!("could not move workshop content: {e}"));
                     }
+                    let mut published = Created::default();
                     if let (Some((_, ws_bytes)), Some(dst_acf_p)) = (&src.ws_acf, &targets.dst_ws_acf) {
                         let tmp = targets.dst_ws_root.as_ref().unwrap().join(format!(".aurora-move-wsacf-{}.tmp", next_temp_tag()));
-                        if let Err(e) = publish_move_acf(&tmp, ws_bytes, dst_acf_p) {
+                        if let Err(e) = publish_move_acf(&mut published, &tmp, ws_bytes, dst_acf_p) {
                             if let (Some((src_ws_dir, _)), Some(dst_ws_dir)) = (&src.ws_content, &targets.dst_ws_content) {
                                 let _ = rename_new(dst_ws_dir, src_ws_dir);
                             }
@@ -1663,9 +1743,9 @@ fn move_between(
                         }
                     }
                     let tmp_acf = targets.dst_steamapps.join(format!(".aurora-move-acf-{}.tmp", next_temp_tag()));
-                    if let Err(e) = publish_move_acf(&tmp_acf, &src.manifest_bytes, &targets.dst_manifest) {
-                        if let Some(dst_acf_p) = &targets.dst_ws_acf {
-                            let _ = fs::remove_file(dst_acf_p);
+                    if let Err(e) = publish_move_acf(&mut published, &tmp_acf, &src.manifest_bytes, &targets.dst_manifest) {
+                        if let (Some((_, bytes)), Some(path)) = (&src.ws_acf, &targets.dst_ws_acf) {
+                            rollback_move_acf(&published, path, bytes);
                         }
                         if let (Some((src_ws_dir, _)), Some(dst_ws_dir)) = (&src.ws_content, &targets.dst_ws_content) {
                             let _ = rename_new(dst_ws_dir, src_ws_dir);
@@ -1760,23 +1840,43 @@ fn move_between(
 
     check(MoveStep::Copied)?;
     check_move_manifests(&src, &targets)?;
+    if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
+    let mut stamps = Vec::new();
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         sync_move_directories(&src, &targets)?;
-        let revision = move_revision(&src, game, &targets)?;
+        stamps.try_reserve_exact(files_moved).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
+        let revision = move_revision(&src, game, &targets, |stamp| stamps.push(stamp))?;
         check_move_tree(&game.install_dir, &targets.dst_dir, &src.game_tree, progress)?;
         if let Some((path, tree)) = &src.ws_content {
             check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
         }
         check(MoveStep::Copied)?;
-        if revision != move_revision(&src, game, &targets)? { return Err(MOVE_CHANGED.into()); }
+        if revision != move_revision(&src, game, &targets, |_| {})? { return Err(MOVE_CHANGED.into()); }
         check_move_manifests(&src, &targets)?;
     }
-    if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
+    if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
+    let (game_stamps, workshop_stamps) = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        if stamps.len() != files_moved { return Err(MOVE_CHANGED.into()); }
+        stamps.split_at(src.game_tree.files.len())
+    } else {
+        (&[][..], &[][..])
+    };
+    let still_copied = || {
+        check(MoveStep::Copied)?;
+        check_move_manifests(&src, &targets)
+    };
     if let Some((path, tree)) = &src.ws_content {
-        remove_moved_files(path, tree)?;
+        remove_moved_files(path, tree, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, workshop_stamps, &still_copied)?;
     }
-    remove_moved_files(&game.install_dir, &src.game_tree)?;
+    remove_moved_files(&game.install_dir, &src.game_tree, &targets.dst_dir, game_stamps, &still_copied)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // The source directory is now vacant, just as after a rename.
+        // Recheck both live libraries before retiring either old manifest.
+        check(MoveStep::Renamed)?;
+        check_move_manifests(&src, &targets)?;
+    }
     if let Some((path, _)) = &src.ws_acf {
         fs::remove_file(path).map_err(|e| format!("moved game, but could not remove {}: {e}", path.display()))?;
     }
@@ -2864,6 +2964,98 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
+    fn move_rollback_keeps_changed_or_replaced_workshop_manifest() {
+        for scenario in ["original", "edited", "replaced"] {
+            let root = temp_root("rollback-proof");
+            let path = root.join("workshop.acf");
+            let mut published = Created::default();
+            publish_move_acf(&mut published, &root.join("stage"), b"old", &path).unwrap();
+            if scenario == "edited" {
+                fs::write(&path, b"new").unwrap();
+            } else if scenario == "replaced" {
+                fs::rename(&path, root.join("first")).unwrap();
+                fs::write(&path, b"old").unwrap();
+            }
+            rollback_move_acf(&published, &path, b"old");
+            match scenario {
+                "edited" => assert_eq!(fs::read(&path).unwrap(), b"new"),
+                "replaced" => assert_eq!(fs::read(&path).unwrap(), b"old"),
+                _ => assert!(!path.exists()),
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn move_cleanup_keeps_source_on_late_same_size_replacement() {
+        for replace_source in [true, false] {
+            let root = temp_root("late-copy");
+            let from = root.join("source");
+            let to = root.join("copy");
+            for dir in [&from, &to] {
+                fs::create_dir(dir).unwrap();
+                fs::write(dir.join("save"), b"old").unwrap();
+            }
+            let tree = walk_dir_no_symlinks(&from).unwrap();
+            let stamp = move_pair(
+                &move_metadata(&from.join("save"), true).unwrap(),
+                &move_metadata(&to.join("save"), true).unwrap(), false,
+            );
+            let changed = if replace_source { &from } else { &to };
+            fs::rename(changed.join("save"), root.join("original")).unwrap();
+            fs::write(changed.join("save"), b"new").unwrap();
+            assert_eq!(remove_moved_files(&from, &tree, &to, &[stamp], || Ok(())).unwrap_err(), MOVE_CHANGED);
+            assert_eq!(fs::read(from.join("save")).unwrap(), if replace_source { b"new" } else { b"old" });
+            assert_eq!(fs::read(changed.join("save")).unwrap(), b"new");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn move_cleanup_stops_after_workshop_if_the_selected_volume_disappears() {
+        let root = temp_root("late-volume");
+        let from = root.join("source");
+        let to = root.join("copy");
+        fs::create_dir(&to).unwrap();
+        let game = make_test_game(&from, 620, "Synthetic", "Synthetic", true);
+        let workshop = from.join("steamapps/workshop/content/620");
+        let result = move_game_checked(&game, &to, &Progress::default(), false, |step| {
+            if matches!(step, MoveStep::Copied) && !workshop.exists() {
+                return Err("lost volume".into());
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "lost volume");
+        assert_eq!(fs::read(game.install_dir.join("readme.txt")).unwrap(), b"hello aurora");
+        for lib in [&from, &to] {
+            assert!(lib.join("steamapps/appmanifest_620.acf").is_file());
+            assert!(lib.join("steamapps/workshop/appworkshop_620.acf").is_file());
+        }
+        assert_eq!(fs::read(to.join("steamapps/workshop/content/620/9001/mod.pak")).unwrap(), b"workshop-payload");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn move_cleanup_tolerates_another_link_being_retired() {
+        let root = temp_root("copy-links");
+        let from = root.join("source");
+        let to = root.join("copy");
+        fs::create_dir(&to).unwrap();
+        let game = make_test_game(&from, 620, "Synthetic", "Synthetic", true);
+        fs::hard_link(game.install_dir.join("readme.txt"), game.install_dir.join("second")).unwrap();
+        move_game_impl(&game, &to, &Progress::default(), false).unwrap();
+        for file in ["readme.txt", "second"] {
+            assert_eq!(fs::read(to.join("steamapps/common/Synthetic").join(file)).unwrap(), b"hello aurora");
+        }
+        assert!(!game.install_dir.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
     fn move_game_never_clobbers_a_late_manifest_or_loses_workshop_on_rollback() {
         for fast in [true, false] {
             let root = temp_root("move-collision");
@@ -2914,6 +3106,29 @@ mod tests {
             assert!(src.join("steamapps/workshop/appworkshop_620.acf").is_file());
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn move_cancel_after_publication_reports_the_retained_source() {
+        let root = temp_root("cancel-published");
+        let from = root.join("source");
+        let to = root.join("copy");
+        fs::create_dir(&to).unwrap();
+        let game = make_test_game(&from, 620, "Synthetic", "Synthetic", true);
+        let progress = Progress::default();
+        let result = move_game_checked(&game, &to, &progress, false, |step| {
+            if matches!(step, MoveStep::Copied) {
+                progress.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), MOVE_COPY_CANCELLED);
+        for base in [&from, &to] {
+            assert!(base.join("steamapps/appmanifest_620.acf").is_file());
+            assert_eq!(fs::read(base.join("steamapps/common/Synthetic/readme.txt")).unwrap(), b"hello aurora");
+            assert_eq!(fs::read(base.join("steamapps/workshop/content/620/9001/mod.pak")).unwrap(), b"workshop-payload");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

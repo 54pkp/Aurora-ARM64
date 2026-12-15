@@ -1,5 +1,6 @@
 //! Aurora-only groups, separate from the Steam collection merge.
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
+use super::screens::library_search::{copy_titles, usable_title};
 use client::collections::local::{self, Edit, Error, Shelf};
 use egui::{Id, Rect, Ui, pos2, vec2};
 use extensions::Action;
@@ -21,6 +22,7 @@ pub(super) struct Local {
     mode: Mode,
     owner: SteamId,
     revision: u64,
+    reveal_group: Option<u64>,
     shelf: Option<Shelf>,
     pub(super) draft: String,
 }
@@ -28,6 +30,7 @@ pub(super) struct Local {
 impl Local {
     pub(super) fn discard_editor(&mut self) {
         self.draft.clear();
+        self.reveal_group = None;
         self.mode = Mode::Browse;
         self.revision = 0; // Re-read once on page transitions, including changes from another process.
     }
@@ -38,7 +41,11 @@ impl Local {
 
     pub(super) fn cancel(&mut self) -> bool {
         if !self.editing() { return false; }
+        let mode = self.mode;
         self.discard_editor();
+        if let Mode::Rename(id) | Mode::Delete(id) = mode {
+            self.reveal_group = Some(id);
+        }
         true
     }
 
@@ -91,6 +98,21 @@ pub(super) fn reset(bp: &mut BigPicture) {
     }
 }
 
+// A device snapshot has AppIDs, not titles. Build the fallback once per
+// open detail frame, only if the current account lacks a usable title.
+// Never infer membership or choose a launch path from a local name.
+fn collection_titles<'a>(app: &'a crate::app::SteamApp) -> impl Fn(AppId) -> &'a str {
+    let installed = std::cell::LazyCell::new(move || {
+        let rows = app.local.games.iter().chain(app.local.installations.iter());
+        copy_titles(rows.map(|game| (game.app_id, game.name.as_str())))
+    });
+    move |id| {
+        app.state.app_name(id).filter(|name| usable_title(name))
+            .or_else(|| installed.get(&id).and_then(|copies| copies.first().copied()))
+            .unwrap_or_else(|| t!("Game"))
+    }
+}
+
 fn message(error: Error) -> &'static str {
     match error {
         Error::Name => t!("Enter a collection name of 1 to 40 characters."),
@@ -111,7 +133,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let mode = bp.local_groups.mode;
     let s = f.s;
     let mut y = top + 20.0 * s;
-    let game = f.app.state.app_name(app).unwrap_or_default();
+    let game = collection_titles(f.app)(app);
     let title = format!("{} · {} #{}", t!("Local collections"), game, app);
     heading(ui, f, &mut y, &title);
     if let Mode::Delete(key) = mode {
@@ -122,6 +144,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
     }
     let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
+    if let Some(key) = bp.local_groups.reveal_group.take() {
+        // The editor occupied the first rows. Reassign after rendering so
+        // Focus::end scrolls the actual membership row into view. A vanished
+        // group falls back to Back, not to the same slot in the new list.
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+        bp.preferred = Some(item(4, key));
+    }
     let mut row = |bp: &mut BigPicture, code: u8, key: u64, icon: &str, label: &str, hint: &str| {
         let id = item(code, key);
         let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 72.0 * s));
@@ -207,7 +238,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             match shelf.apply(f.app.state.steam_id, edit) {
                 Ok(()) => {
                     if !toggle {
+                        let target = match mode {
+                            Mode::Rename(id) => Some(id),
+                            // Shelf::apply appends the new collection.
+                            Mode::Browse => shelf.groups().len().checked_sub(1).map(|i| shelf.id(i)),
+                            Mode::Delete(_) => None,
+                        };
                         bp.local_groups.discard_editor();
+                        bp.local_groups.reveal_group = target;
                         bp.focus.current = Some(item(1, 0));
                     }
                     bp.library_cache = None;
@@ -227,6 +265,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     y - top + 32.0 * s
 }
 
+// The route stores a position, but opening a detail also remembers the
+// address of the exact row in its parent. Titles need not be unique.
+fn device_position(expected: Option<Id>, rows: impl Iterator<Item = Id>) -> Option<usize> {
+    let expected = expected?;
+    let mut matches = rows.enumerate().filter(|(_, id)| *id == expected);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn numbered_title(index: usize, title: &str) -> String {
+    format!("{} · {title}", index + 1)
+}
+
 /// Historical device collections have no edit, upload or game launch actions.
 pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, group: Option<usize>) -> f32 {
     if owner == 0 || owner != f.app.state.steam_id || f.app.demo {
@@ -239,9 +290,27 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         bp.back(f.now);
         return 0.0;
     };
-    if group.is_some_and(|i| i >= groups.len()) {
-        bp.back(f.now);
-        return 0.0;
+    let parent = Page::DeviceCollections(owner, None).key();
+    if let Some(index) = group {
+        let expected = bp.memory.get(&parent).copied();
+        let rows = groups.iter().map(|row| Id::unique(("device-row", owner, row.ui_scope_id())));
+        let Some(current) = device_position(expected, rows) else {
+            bp.back(f.now);
+            return 0.0;
+        };
+        if current != index {
+            // Recompute the account-name warning for the correct group too.
+            bp.replace_top(Page::DeviceCollections(owner, Some(current)), f.now);
+            ui.ctx().request_repaint();
+            return 0.0;
+        }
+    } else if let Some(id) = bp.memory.remove(&parent) {
+        // A tap on Back finishes drawing the child first, so its focus
+        // pass can replace the remembered parent row. Reveal it once here.
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+        bp.preferred = Some(id);
     }
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -262,17 +331,20 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         return y - top + 80.0 * s;
     }
     y += 88.0 * s;
-    if let Some(row) = group.and_then(|i| groups.get(i)) {
-        y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{} ({})", row.title(), row.games.len()), ui::widgets::font_semibold(24.0 * s), f.t.text, width, 3).bottom() + 16.0 * s;
+    if let Some(index) = group {
+        let row = &groups[index];
+        let title = numbered_title(index, &row.title());
+        y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{title} ({})", row.games.len()), ui::widgets::font_semibold(24.0 * s), f.t.text, width, 3).bottom() + 16.0 * s;
         if row.games.is_empty() { heading(ui, f, &mut y, t!("No games in this collection.")); }
+        let title_for = collection_titles(f.app);
         for &id in &row.games {
-            let label = f.app.state.app_name(id).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| t!("Game"));
+            let label = title_for(id);
             compact_row(bp, ui, f, Id::unique(("device-title", owner, row.ui_scope_id(), id)), rect(y), icons::BOOKS, label, &format!("#{id}"));
             y += 80.0 * s;
         }
     } else {
         for (i, row) in groups.iter().enumerate() {
-            if compact_row(bp, ui, f, Id::unique(("device-row", owner, row.ui_scope_id())), rect(y), icons::TAG, &row.title(), &row.games.len().to_string()).activated {
+            if compact_row(bp, ui, f, Id::unique(("device-row", owner, row.ui_scope_id())), rect(y), icons::TAG, &numbered_title(i, &row.title()), &row.games.len().to_string()).activated {
                 bp.open(Page::DeviceCollections(owner, Some(i)), f.now);
                 return y - top + 80.0 * s;
             }
@@ -287,6 +359,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_collection_follows_the_original_row_not_the_display_name_or_index() {
+        let key = |owner: SteamId, raw: &str| Id::unique(("device-row", owner, ("device-archive", 2u8, raw)));
+        let a = key(41, "周末");
+        let b = key(41, "周\u{200f}末");
+        assert_ne!(numbered_title(0, "周末"), numbered_title(1, "周末"));
+        assert_eq!(device_position(Some(a), [b, a].into_iter()), Some(1));
+        assert_eq!(device_position(Some(a), [b].into_iter()), None);
+        assert_eq!(device_position(Some(a), [a, b, a].into_iter()), None);
+        assert_eq!(device_position(Some(a), [key(42, "周末")].into_iter()), None);
+        assert_eq!(device_position(None, [a].into_iter()), None);
+    }
+
+    #[test]
+    fn cancel_edit_restores_the_group_only_until_the_page_changes() {
+        for mode in [Mode::Rename(73), Mode::Delete(73)] {
+            let mut local = Local { owner: 41, mode, ..Default::default() };
+            assert!(local.cancel());
+            assert_eq!(local.reveal_group, Some(73));
+            local.discard_editor();
+            assert!(local.reveal_group.is_none());
+            local.mode = mode;
+            assert!(local.cancel());
+            local.refresh(0);
+            assert!(local.reveal_group.is_none());
+        }
+    }
+
+    #[test]
     fn back_cancels_new_collection_before_leaving_page() {
         let mut local = Local { owner: 41, draft: "周末".into(), ..Default::default() };
         assert!(local.cancel());
@@ -298,7 +398,7 @@ mod tests {
     #[test]
     fn cache_projection_never_writes_missing_or_hidden_members_back() {
         let shelf: Shelf = serde_json::from_str(r#"{"owner":41,"ids":[0],"groups":[{"name":"周末","games":[7,8,9,99]}]}"#).unwrap();
-        let mut local = Local { mode: Mode::Browse, owner: 41, revision: local::revision(), shelf: Some(shelf), draft: "取消".into() };
+        let mut local = Local { mode: Mode::Browse, owner: 41, revision: local::revision(), shelf: Some(shelf), draft: "取消".into(), ..Default::default() };
         let mut groups = vec![("周末".to_owned(), [8].into_iter().collect())];
         local.append(41, &mut groups);
         assert_ne!(groups[0].0, groups[1].0);

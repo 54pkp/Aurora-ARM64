@@ -1426,7 +1426,8 @@ impl BigPicture {
             Page::Chat(_) => self.focus.current == Some(screens::chat_input_id()),
             _ => true,
         };
-        while typing && let Some(id) = typing_target_id(self, &page)
+        while typing && (!chat || self.drafts.accepts_editor_input(&app.state))
+            && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
             osk.sync_target(id, field);

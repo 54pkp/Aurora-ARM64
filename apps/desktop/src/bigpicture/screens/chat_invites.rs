@@ -24,6 +24,18 @@ fn caption(state: &client::State, app: AppId) -> String {
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
     let Some(invite) = invite.filter(|inv| inv.app_id != 0) else { return text.to_owned() };
     let label = caption(state, invite.app_id);
+    // The model parses decimal AppID digits, then an optional "//" payload.
+    // Chinese prose often starts immediately after a bare AppID. Preserve it,
+    // but keep payload-bearing links on the existing redaction path.
+    if invite.connect.is_empty()
+        && let Some((before, rest)) = text.split_once("steam://run/")
+        && let Some(after) = rest.strip_prefix(&invite.app_id.to_string())
+        && after.starts_with(|ch: char| !ch.is_ascii() && !ch.is_whitespace())
+        && !after.split_whitespace().next().is_some_and(|word| word.contains("//"))
+    {
+        let cleaned = crate::builtin::chat_render::replace_game_links(after, "");
+        return format!("{before}{label}{}", cleaned.as_deref().unwrap_or(after));
+    }
     if let Some(body) = crate::builtin::chat_render::replace_game_links(text, &label) {
         body
     } else if text.trim().is_empty() {
@@ -51,8 +63,11 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
         ChatTarget::Group(group, room) => {
             let channel = state.chat_groups.get(&group)?.channel(room)?;
             let m = state.group_messages.get(&(group, room))?.last()?;
-            // A newer channel summary means this cached invite is no longer the tail.
-            if m.time < u64::from(channel.time_last_message) { return None; }
+            if !super::chat_history::group_history_current(
+                Some((m.time, m.from)), channel.time_last_message, channel.accountid_last_message,
+            ) {
+                return None;
+            }
             if m.deleted || m.server_msg.is_some() || (m.group_id, m.chat_id) != (group, room) { return None; }
             (m.from, m.time, m.ordinal, m.invite.as_ref()?)
         }
@@ -66,6 +81,17 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
         });
     let destination = crate::builtin::chat_render::invite_tag(&invite.connect);
     Some(Card { from, app: invite.app_id, time, ordinal, destination, friend })
+}
+
+// "View friend" → "Send a message" may revisit the same direct chat.
+// Collapse only that exact round trip before opening the friend again.
+// B still returns to this chat; a group, another friend or a game is a boundary.
+fn fold_invite_loop(stack: &mut Vec<Page>, from: SteamId) {
+    let chat = Page::Chat(ChatTarget::Friend(from));
+    let cycle = [chat.clone(), Page::Friend(from), chat];
+    while stack.ends_with(&cycle) {
+        stack.truncate(stack.len() - 2);
+    }
 }
 
 // Between the input and history so a single Up reaches the row even in a long chat.
@@ -84,6 +110,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     {
         bp.drafts.cancel_confirmation();
         if card.friend {
+            fold_invite_loop(&mut bp.stack, card.from);
             bp.open(Page::Friend(card.from), f.now);
         } else {
             open_game(bp, f, card.app);
@@ -103,6 +130,40 @@ mod tests {
         let invite = GameInvite { app_id: 42, connect: "+connect_lobby 5".into() };
         let text = format!("等我一下🙂\n{}\n第二行", invite.link());
         assert_eq!(body(&state, &text, Some(&invite)), format!("等我一下🙂\n{}\n第二行", caption(&state, 42)));
+    }
+
+    #[test]
+    fn bare_invite_preserves_adjacent_chinese_without_exposing_later_arguments() {
+        let state = client::State::default();
+        let invite = GameInvite { app_id: 42, connect: String::new() };
+        let text = "开始steam://run/42，进游戏后等我🙂\n下一行 steam://run/42//+test%20123 结束";
+        assert_eq!(body(&state, text, Some(&invite)),
+            format!("开始{}，进游戏后等我🙂\n下一行  结束", caption(&state, 42)));
+        assert_eq!(body(&state, "steam://run/42//+test%20123", Some(&invite)), caption(&state, 42));
+        assert_eq!(body(&state, "steam://run/42，//+test%20123", Some(&invite)), caption(&state, 42));
+    }
+
+    #[test]
+    fn repeat_invite_returns_to_chat_then_original_game() {
+        let chat = Page::Chat(ChatTarget::Friend(2));
+        let mut stack = vec![Page::Game(42), chat.clone()];
+        for _ in 0..4 {
+            fold_invite_loop(&mut stack, 2);
+            stack.push(Page::Friend(2));
+            assert_eq!(stack.len(), 3);
+            stack.push(chat.clone());
+        }
+        fold_invite_loop(&mut stack, 2);
+        stack.push(Page::Friend(2));
+        assert_eq!(stack.pop(), Some(Page::Friend(2)));
+        assert_eq!(stack.pop(), Some(chat.clone()));
+        assert_eq!(stack.pop(), Some(Page::Game(42)));
+        for previous in [Page::Chat(ChatTarget::Group(2, 3)), Page::Chat(ChatTarget::Friend(7))] {
+            let mut stack = vec![previous, Page::Friend(2), chat.clone()];
+            let before = stack.clone();
+            fold_invite_loop(&mut stack, 2);
+            assert_eq!(stack, before);
+        }
     }
 
     #[test]
@@ -161,6 +222,12 @@ mod tests {
         });
         state.group_messages.get_or_default((3, 4)).push(m.clone());
         let target = ChatTarget::Group(3, 4);
+        assert!(latest(&state, target).is_some());
+        // Another member's message can supersede the invitation within one second.
+        state.chat_groups.get_mut(&3).unwrap().rooms[0].accountid_last_message = 7;
+        assert!(latest(&state, target).is_none());
+        assert!(visible(&m));
+        state.chat_groups.get_mut(&3).unwrap().rooms[0].accountid_last_message = 2;
         assert!(latest(&state, target).is_some());
         state.chat_groups.get_mut(&3).unwrap().rooms[0].time_last_message = 10;
         assert!(latest(&state, target).is_none());

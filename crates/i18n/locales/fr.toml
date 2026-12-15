@@ -3592,3 +3592,4 @@
 "Play / pause" = "Lecture ou pause"
 "Mute / unmute" = "Couper ou rétablir le son"
 "Couldn't load broadcasts" = "Impossible de charger les diffusions"
+"Move canceled after copying. The source was kept. Check both libraries before trying again." = "Déplacement annulé après la copie. L’original a été conservé. Vérifiez les deux bibliothèques avant de réessayer."

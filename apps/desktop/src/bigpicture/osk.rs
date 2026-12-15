@@ -35,6 +35,9 @@ pub struct OskState {
     pinyin_enabled: bool,
     local_draft: bool,
     pinyin: super::pinyin::Pinyin,
+    // Physical edits precede pad dispatch. Keep only the affected frame,
+    // never the spelling or the contents of the edited field.
+    preedit_edit_frame: Option<u64>,
     pub shift: bool,
     pub caps: bool,
     pub symbols: bool,
@@ -71,6 +74,7 @@ impl Default for OskState {
             pinyin_enabled: false,
             local_draft: false,
             pinyin: Default::default(),
+            preedit_edit_frame: None,
             shift: false,
             caps: false,
             symbols: false,
@@ -125,14 +129,18 @@ impl OskState {
         self.ignore_pointer_release = true;
     }
 
-    // Cancel the pending spelling, keeping the committed selection intact.
-    // A latched Shift would make the next letter bypass pinyin entirely.
-    fn cancel_preedit(&mut self) {
+    // Release transient keyboard modifiers when an edit takes over the
+    // spelling. Otherwise the next letter could run a clipboard shortcut.
+    fn reset_preedit_keys(&mut self) {
         self.discard_presses();
-        self.pinyin.clear();
         self.ctrl = false;
         self.alt = false;
         self.shift = false;
+    }
+
+    fn cancel_preedit(&mut self) {
+        self.reset_preedit_keys();
+        self.pinyin.clear();
     }
 
     fn reset_edit_state(&mut self) {
@@ -482,7 +490,8 @@ pub(super) fn edit_physical_segment(
 
     // Keyboard navigation runs after editing. An Enter aimed at the
     // old preedit must not submit the draft after Backspace or paste.
-    if state.composing() && !edits.is_empty() {
+    if state.composing() && (!edits.is_empty() || tab != 0) {
+        state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
         ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter));
     }
     let max_chars = guard_code.then_some(5);
@@ -497,7 +506,7 @@ pub(super) fn edit_physical_segment(
                 continue;
             }
             // Backspace first edits the preedit, just like X on the controller.
-            state.discard_presses();
+            state.reset_preedit_keys();
             if let PhysicalEdit::Backspace(word) = &edit {
                 if *word {
                     state.pinyin.clear();
@@ -1121,12 +1130,6 @@ pub fn draw_overlay(
     if !state.accepts_input(ui.ctx()) {
         return Vec::new();
     }
-    if input.lt {
-        state.shift = !state.shift;
-    }
-    if input.l3 {
-        state.caps = !state.caps;
-    }
     if input.toggle {
         state.reset_focus();
         return vec![OverlayAction::Hide];
@@ -1140,13 +1143,20 @@ pub fn draw_overlay(
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
-    // Game and Web drafts can receive X and RT in the same frame.
-    // Finish the correction instead of submitting the unedited name.
-    let shortcut = if input.rt && !(state.local_draft && input.x) {
+    if input.lt {
+        state.shift = !state.shift;
+    }
+    if input.l3 {
+        state.caps = !state.caps;
+    }
+    // Physical Enter and RT both select the first word. A simultaneous
+    // correction, page turn or explicit cap selection takes precedence.
+    let editing_preedit = state.composing() && (input.x || input.lb || input.rb || input.confirm);
+    let shortcut = if input.rt && !editing_preedit && !(state.local_draft && input.x) {
         Some(OverlayAction::Submit)
     } else if input.x {
         Some(OverlayAction::Backspace)
-    } else if input.y {
+    } else if input.y && !editing_preedit {
         Some(OverlayAction::Char(' '))
     } else if input.lb {
         Some(OverlayAction::CaretLeft)
@@ -1708,6 +1718,22 @@ fn draw_panel(
         }
     }
 
+    // Enter was consumed by edit_physical_segment, but RT, A and touch
+    // arrive separately. Never confirm a word or submit a field that
+    // changed under those presses. Leave navigation and cancel intact.
+    if state.preedit_edit_frame == Some(ui.ctx().cumulative_frame_nr()) {
+        use OverlayAction::{Char, Submit};
+        if matches!(shortcut, Some(Submit | Char(' '))) {
+            shortcut = None;
+        }
+        operations.retain(|(_, op)| match op {
+            KeyOp::Candidate(_) | KeyOp::Action(Submit) => false,
+            // After the spelling was cleared, these are literal text keys.
+            KeyOp::Action(Char(' ' | '1'..='5')) => !composing,
+            _ => true,
+        });
+    }
+
     // Paint floating secondary-symbol preview pill above any key currently being long-pressed.
     let active_holds = [state.pad_holds[0], state.pad_holds[1], state.pointer_hold, state.confirm_hold];
     for hold in active_holds.into_iter().flatten() {
@@ -2260,6 +2286,23 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_enter_never_replaces_an_explicit_page_or_word_choice() {
+        let word = Id::unique(("bp-osk-pinyin", 3usize));
+        let mut input = OskInput::default();
+        input.handle_press(super::super::Press::A, true); // physical Enter
+        let (actions, state) = chord("shi", word, OskInput { rb: true, ..input });
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.page(), 2);
+        let (actions, _) = chord("shi", word, input);
+        assert_eq!(actions, [OverlayAction::Char('时')]);
+        let (actions, state) = chord("shi", word, OskInput { x: true, ..input });
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.preedit(), "sh");
+        let (_, state) = chord("shi", word, OskInput { back: true, l3: true, ..input });
+        assert!(!state.caps && !state.composing());
+    }
+
+    #[test]
     fn picking_or_erasing_preedit_cannot_also_send() {
         let send = Id::unique(("bp-osk-k", 2usize, 12usize));
         let (actions, state) = chord("nihao", send, OskInput { y: true, ..Default::default() });
@@ -2501,6 +2544,9 @@ mod tests {
         let mut text = String::from("原文");
         state.sync_target(Id::unique("field"), &text);
         preedit(&mut state, "shi");
+        state.ctrl = true;
+        state.alt = true;
+        state.shift = true;
         ctx.input_mut(|i| i.events.push(egui::Event::Key {
             key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false,
             modifiers: egui::Modifiers::NONE,
@@ -2508,6 +2554,11 @@ mod tests {
         assert!(!edit_physical(&mut state, &mut text, &ctx, true, false, true));
         assert_eq!(text, "原文");
         assert_eq!(state.pinyin.preedit(), "sh");
+        assert!(!state.ctrl && !state.alt && !state.shift);
+        let mut actions = Vec::new();
+        compose(&mut state, OverlayAction::Char('i'), &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.preedit(), "shi");
         assert!(ctx.input(|i| i.events.is_empty()));
         ctx.input_mut(|i| i.events.push(egui::Event::Paste("已选".into())));
         assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
@@ -2540,6 +2591,62 @@ mod tests {
                 edit_physical(&mut state, &mut text, &ctx, true, false, true);
                 assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
             }
+        }
+    }
+
+    #[test]
+    fn tab_leaving_preedit_does_not_forward_enter_to_the_next_field() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::new();
+        state.sync_target(Id::unique("old"), &text);
+        preedit(&mut state, "shi");
+        ctx.input_mut(|i| i.events.extend([egui::Key::Tab, egui::Key::Enter].map(|key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        })));
+        assert_eq!(edit_physical_segment(&mut state, &mut text, &ctx, true, false, true, true), (false, 1));
+        state.sync_target(Id::unique("new"), &text);
+        assert!(!state.composing());
+        assert_eq!(state.preedit_edit_frame, Some(ctx.cumulative_frame_nr()));
+        assert!(!ctx.input(|i| i.key_pressed(egui::Key::Enter)));
+    }
+
+    #[test]
+    fn physical_preedit_correction_blocks_only_the_same_frames_confirmation() {
+        use egui::{Event, Key, Modifiers};
+        let erase = Event::Key {
+            key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        for (spelling, edit, confirm, expected) in [
+            ("n", erase.clone(), false, "旧"),
+            ("n", erase, true, "旧"),
+            ("shi", Event::Paste("新".into()), false, "旧新"),
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            let mut state = OskState::default();
+            let mut text = String::from("旧");
+            state.sync_target(Id::unique("field"), &text);
+            preedit(&mut state, spelling);
+            let frame = |state: &mut OskState, text: &mut String, events, input, now| {
+                let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+                let mut pending = Some(input);
+                let mut actions = Vec::new();
+                ctx.run_ui(raw, |ui| {
+                    if let Some(input) = pending.take() {
+                        edit_physical(state, text, ui.ctx(), true, false, true);
+                        actions = draw_overlay(state, ui, &Theme::default(), 0.72, screen, now, "Done", input);
+                    }
+                }).textures_delta.clear();
+                actions
+            };
+            assert!(frame(&mut state, &mut text, vec![], OskInput::default(), 1.0).is_empty());
+            state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 12usize)));
+            let press = OskInput { confirm, rt: !confirm, ..Default::default() };
+            assert!(frame(&mut state, &mut text, vec![edit], press, 1.3).is_empty());
+            assert_eq!(text, expected);
+            let rt = OskInput { rt: true, ..Default::default() };
+            assert_eq!(frame(&mut state, &mut text, vec![], rt, 1.6), [OverlayAction::Submit]);
         }
     }
 

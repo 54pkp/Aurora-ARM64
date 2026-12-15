@@ -43,6 +43,13 @@ fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::Install
     space
 }
 
+// A failed capacity check invalidates consent, not the selected paths.
+// Identity or occupancy errors, however, require a fresh selection.
+fn retry_probe(error: local::odin_storage::StorageError) -> bool {
+    use local::odin_storage::StorageError::*;
+    matches!(error, DownloadBusy | ReadOnly | PermissionDenied | SpaceUnknown | Full | Insufficient { .. })
+}
+
 fn still_confirmed(expected: u64, observed: Option<u64>) -> bool {
     observed == Some(expected)
 }
@@ -184,10 +191,21 @@ pub(super) fn show(
             bp.cancel_move_review();
             ui.ctx().request_repaint();
         } else if let (Some(expected), Some(result)) = (r.confirming, probe) {
+            if let Err(error) = result && retry_probe(*error) {
+                // Keep the failed probe visible. Rechecking it cannot send
+                // MoveGame until the user confirms the next successful probe.
+                r.confirming = None;
+                r.visit = visit;
+                bp.manage.review = Some(r);
+                ui.ctx().request_repaint();
+                return;
+            }
             if !still_confirmed(expected, result.as_ref().ok().copied()) {
-                f.actions.push(extensions::Action::Toast(
-                    t!("Storage or session changed. Review the move again.").into(),
-                ));
+                let message = match result {
+                    Err(error) => install_storage::message(*error),
+                    Ok(_) => t!("Storage or session changed. Review the move again."),
+                };
+                f.actions.push(extensions::Action::Toast(message.into()));
                 bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
                 ui.ctx().request_repaint();
                 return;
@@ -317,4 +335,17 @@ fn move_confirmation_requires_fresh_matching_space() {
     assert!(still_confirmed(4096, Some(4096)));
     assert!(!still_confirmed(4096, Some(2048)));
     assert!(!still_confirmed(4096, None));
+}
+
+
+#[cfg(test)]
+#[test]
+fn move_probe_keeps_capacity_errors_but_retires_changed_targets() {
+    use local::odin_storage::StorageError::*;
+    for error in [SpaceUnknown, Full, Insufficient { required: 4, available: 1 }, ReadOnly, PermissionDenied] {
+        assert!(retry_probe(error));
+    }
+    for error in [Unavailable, GameMissing, Occupied, LibraryChanged, IdentityUnknown, UnsafeDirectory] {
+        assert!(!retry_probe(error));
+    }
 }

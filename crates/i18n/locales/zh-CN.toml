@@ -3562,3 +3562,4 @@
 "Play / pause" = "播放或暂停"
 "Mute / unmute" = "静音或取消静音"
 "Couldn't load broadcasts" = "无法加载直播列表"
+"Move canceled after copying. The source was kept. Check both libraries before trying again." = "复制后已取消移动，原件已保留。请先检查两个库，再重试。"

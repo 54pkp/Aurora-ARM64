@@ -908,6 +908,14 @@ fn library_fingerprint(
     (i18n::language() == i18n::Lang::SimplifiedChinese).hash(&mut h);
     folders.fingerprint.hash(&mut h);
     folders.ready.get().hash(&mut h);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !bp.library_query.trim().is_empty() && !f.app.demo {
+        // Folder readiness alone cannot detect renamed or removed aliases.
+        for g in &f.app.local.installations {
+            g.app_id.hash(&mut h);
+            g.name.hash(&mut h);
+        }
+    }
     if let Some(apps) = &f.app.state.apps {
         apps.len().hash(&mut h);
         for (id, app) in apps {
@@ -972,6 +980,10 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
         return;
     }
     let query = library_search::Query::new(&bp.library_query);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let aliases = (!query.is_empty() && !f.app.demo).then(|| {
+        library_search::copy_titles(f.app.local.installations.iter().map(|g| (g.app_id, g.name.as_str())))
+    });
     let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
     let entries = crate::builtin::entries(&f.app.state, &f.app.local);
     let history: std::collections::HashMap<_, _> = match f.app.state.player_games.get(&f.app.state.steam_id) {
@@ -998,6 +1010,8 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             let local_name = local.map_or("", |g| g.name.as_str());
             let history_name = account.map_or("", |g| g.name.as_str());
             let names = [e.name, local_name, history_name];
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let names = library_search::expand_titles(&names, aliases.as_ref().and_then(|a| a.get(&e.app_id)).map(Vec::as_slice));
             if !query.is_empty() && !query.matches_any(&names) {
                 return None;
             }
@@ -3827,7 +3841,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             if let Some(channel) = f.app.state.chat_groups.get(&group_id).and_then(|g| g.channel(chat_id))
                 && channel.has_unread()
                 && let Some(last) = f.app.state.group_messages.get(&(group_id, chat_id)).and_then(|v| v.last())
+                && (last.group_id, last.chat_id) == (group_id, chat_id)
                 && chat_invites::visible(last)
+                && chat_history::group_history_current(
+                    Some((last.time, last.from)), channel.time_last_message, channel.accountid_last_message,
+                )
                 && super::chat_drafts::caught_up(visible, max - pos, tail, last.time.max(u64::from(channel.time_last_message)))
             {
                 f.actions.push(Action::MarkGroupRead { group_id, chat_id });

@@ -5,6 +5,40 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn usable_title(title: &str) -> bool {
+    let title = title.trim();
+    !title.is_empty() && !title.eq_ignore_ascii_case("unknown")
+}
+
+// One snapshot only. Extra installation names are search aliases, never
+// evidence that a copy is reachable or that this account owns the game.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn copy_titles<'a>(rows: impl Iterator<Item = (u32, &'a str)>) -> std::collections::HashMap<u32, Vec<&'a str>> {
+    let mut names = std::collections::HashMap::<_, Vec<_>>::new();
+    for (id, name) in rows {
+        if id != 0 && usable_title(name) {
+            let copies = names.entry(id).or_default();
+            if !copies.contains(&name) {
+                copies.push(name);
+            }
+        }
+    }
+    names
+}
+
+// Keep the base array allocation-free when this AppID has no additional names.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn expand_titles<'a>(base: &'a [&'a str], extra: Option<&[&'a str]>) -> Cow<'a, [&'a str]> {
+    let mut names = Cow::Borrowed(base);
+    for &name in extra.unwrap_or_default() {
+        if !names.contains(&name) {
+            names.to_mut().push(name);
+        }
+    }
+    names
+}
+
 pub(crate) struct Query {
     terms: Vec<Term>,
 }
@@ -209,6 +243,36 @@ fn spellings(ch: char) -> &'static [Reading] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_collection_titles_use_a_named_copy_without_caching_a_removed_card() {
+        let primary = [(7, "Unknown"), (8, "机身"), (9, "  ")];
+        let card = [(7, "星河列车"), (8, "另一副本")];
+        let both = copy_titles(primary.into_iter().chain(card));
+        assert_eq!(both[&7], ["星河列车"]);
+        assert_eq!(both[&8], ["机身", "另一副本"]);
+        assert!(!both.contains_key(&9));
+        let detached = copy_titles(primary.into_iter());
+        assert!(!detached.contains_key(&7));
+        assert_eq!(detached[&8], ["机身"]);
+    }
+
+    #[test]
+    fn dual_disk_aliases_never_cross_game_ids_or_survive_eject() {
+        let internal = [(42, "Sky Train"), (43, "Other")];
+        let card = [(42, "星河列车"), (42, "Sky Train")];
+        let names = copy_titles(internal.into_iter().chain(card));
+        assert_eq!(names[&42], ["Sky Train", "星河列车"]);
+        let query = Query::new("sky xinghe");
+        let base = ["Sky Train", "Other label", ""];
+        let combined = expand_titles(&base, names.get(&42).map(Vec::as_slice));
+        assert_eq!(combined.len(), 4);
+        assert!(query.matches_any(&combined));
+        assert!(matches!(expand_titles(&base, None), Cow::Borrowed(_)));
+        assert!(!query.matches_any(&expand_titles(&base, None)));
+        assert!(!query.matches_any(&names[&43]));
+        assert!(!query.matches_any(&copy_titles(internal.into_iter())[&42]));
+    }
 
     #[test]
     fn terms_can_use_different_names_but_never_join_two_titles() {

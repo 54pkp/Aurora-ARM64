@@ -104,12 +104,13 @@ impl Proof {
         required.is_empty()
     }
 
-    // A different volume can confirm a queued slot without a new decision
-    // only when the local and remote bytes also match the queued version.
+    // Equal local/cloud copies do not prove that the queued version
+    // arrived. Another user can restore the old bytes on the same volume.
+    // Require an exact match for every pending slot not shown for review.
     pub(super) fn unreviewed_slot_matches(
         &self, scope: &str, name: &str, path: &Path, sha: Option<&str>, bytes: u64,
     ) -> bool {
-        self.scope == scope || self.files.get(&key(name, path)).is_none_or(|file| {
+        valid_sha(scope) && self.files.get(&key(name, path)).is_none_or(|file| {
             !file.authorized || (sha == Some(file.sha.as_str()) && bytes == file.bytes)
         })
     }
@@ -151,18 +152,83 @@ impl Proof {
     }
 }
 
-fn capture(t: &Target, roots: &Storage) -> Result<Proof, &'static str> {
+// Save locations may be mounted separately under an unchanged library,
+// Proton prefix or Steam userdata root. A newly visible foreign slot must
+// not be credited to a run that started with an empty directory there.
+// Keep these observations in memory only: first-run folder creation must
+// not change the persistent identity of an otherwise valid queue record.
+fn watch_folders(t: &Target) -> Result<Storage, &'static str> {
+    let mut watched = Vec::new();
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return Ok(Storage(watched));
+    }
+    let mut dirs = std::collections::BTreeSet::from([t.remote_dir()]);
+    for rule in t.config.iter().flat_map(|c| &c.save_files) {
+        let Some(base) = t.root_dir(&rule.root) else { continue };
+        let sub = t.expand(&super::rule_dir(&rule.path));
+        if let Some(dir) = super::scan_folder(&base, &sub).map_err(|_| PAUSED)? {
+            dirs.insert(dir);
+        }
+        dirs.insert(base);
+    }
+    // Absent first-run folders inherit their nearest existing directory.
+    // A new submount must never make old saves look newly created.
+    for dir in dirs {
+        for existing in dir.ancestors() {
+            let meta = match std::fs::symlink_metadata(existing) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                other => other.map_err(|_| PAUSED)?,
+            };
+            if !super::is_symlink_or_reparse(&meta) && meta.is_dir() {
+                watched.push((existing.to_owned(), meta));
+            }
+            break;
+        }
+    }
+    Ok(Storage(watched))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn save_mount(path: &Path) -> Result<u64, &'static str> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).map_err(|_| PAUSED)?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(|_| PAUSED)?;
+    info.lines().find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v != 0).ok_or(PAUSED)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn new_slot_mount<'a>(
+    roots: impl Iterator<Item = &'a Path>, path: &Path, mount: impl Fn(&Path) -> Result<u64, &'static str>,
+) -> Result<(), &'static str> {
+    let base = roots.filter(|root| path.starts_with(root)).max_by_key(|p| p.components().count()).ok_or(PAUSED)?;
+    if mount(base)? == mount(path)? { Ok(()) } else { Err(PAUSED) }
+}
+
+fn capture(
+    t: &Target, roots: &Storage, folders: &Storage, before: Option<&Proof>,
+) -> Result<Proof, &'static str> {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = before;
     roots.verify().map_err(|_| PAUSED)?;
+    folders.verify().map_err(|_| PAUSED)?;
     let mut files = BTreeMap::new();
     let snapshot = load_snapshot(t);
     for (name, path) in t.scan_local().map_err(|_| PAUSED)? {
+        let slot = key(&name, &path);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if before.is_some_and(|proof| !proof.files.contains_key(&slot)) {
+            new_slot_mount(folders.0.iter().map(|(dir, _)| dir.as_path()), &path, save_mount)?;
+        }
         let (sha, bytes) = hash_local(&path).map_err(|_| PAUSED)?;
         let base = snapshot.verified(t, &name);
-        if files.insert(key(&name, &path), FileVersion { sha, bytes, base, authorized: false }).is_some() {
+        if files.insert(slot, FileVersion { sha, bytes, base, authorized: false }).is_some() {
             return Err(PAUSED);
         }
     }
     roots.verify().map_err(|_| PAUSED)?;
+    folders.verify().map_err(|_| PAUSED)?;
     Ok(Proof { version: 1, owner: t.steam_id, app: t.app_id, scope: scope(t, roots)?, files })
 }
 
@@ -171,6 +237,7 @@ fn capture(t: &Target, roots: &Storage) -> Result<Proof, &'static str> {
 pub(crate) struct Run {
     target: Target,
     roots: Storage,
+    folders: Storage,
     before: Proof,
     prior: Option<Proof>,
 }
@@ -180,11 +247,12 @@ impl Run {
         tokio::task::spawn_blocking(move || {
             let prior = offline::pending_proof(target.steam_id, target.app_id, &target.install_dir).ok()?;
             let roots = Storage::capture(&target).ok()?;
-            let before = capture(&target, &roots).ok()?;
+            let folders = watch_folders(&target).ok()?;
+            let before = capture(&target, &roots, &folders, None).ok()?;
             if prior.as_ref().is_some_and(|p| !p.same_files(&before)) {
                 return None;
             }
-            Some(Self { target, roots, before, prior })
+            Some(Self { target, roots, folders, before, prior })
         }).await.ok().flatten()
     }
 
@@ -193,7 +261,7 @@ impl Run {
             return Err(PAUSED);
         }
         let (prior, after) = tokio::task::spawn_blocking(move || {
-            let mut after = capture(&self.target, &self.roots)?;
+            let mut after = capture(&self.target, &self.roots, &self.folders, Some(&self.before))?;
             after.authorize(&self.before, self.prior.as_ref())?;
             Ok::<_, &'static str>((self.prior, after))
         }).await.map_err(|_| PAUSED)??;
@@ -324,7 +392,39 @@ mod cloud_ownership {
         assert!(!matches(&replacement, &"b".repeat(40), 7));
         assert!(!matches(&replacement, &"a".repeat(40), 8));
         assert!(matches(&replacement, &"a".repeat(40), 7));
-        assert!(matches(&queued.scope, &"b".repeat(40), 7));
+        assert!(!matches(&queued.scope, &"b".repeat(40), 7));
+        assert!(!matches(&queued.scope, &"a".repeat(40), 8));
+        assert!(matches(&queued.scope, &"a".repeat(40), 7));
+        assert!(!matches("", &"a".repeat(40), 7));
+    }
+
+    #[test]
+    fn new_slot_must_stay_on_the_original_save_mount() {
+        let roots = [Path::new("root"), Path::new("root/saves")];
+        let file = Path::new("root/saves/slot/new.sav");
+        let check = |id| new_slot_mount(roots.into_iter(), file, |path| {
+            if path == file { id } else if path == roots[1] { Ok(7) } else { Ok(3) }
+        });
+        assert_eq!(check(Ok(7)), Ok(()));
+        assert_eq!(check(Ok(3)), Err(PAUSED));
+        assert_eq!(check(Err(PAUSED)), Err(PAUSED));
+        assert_eq!(new_slot_mount(roots.into_iter(), Path::new("other/file"), |_| Ok(7)), Err(PAUSED));
+    }
+
+    #[test]
+    fn same_drive_account_switch_cannot_settle_a_different_pending_version() {
+        let mut queued = sample("a");
+        queued.authorize(&sample("f"), None).unwrap();
+        let path = Path::new("shared");
+        let matches = |sha: &str| {
+            queued.unreviewed_slot_matches(&queued.scope, "slot", path, Some(sha), 7)
+        };
+        assert!(!matches(&"f".repeat(40)));
+        assert!(matches(&"a".repeat(40)));
+        let before = sample("b");
+        let mut unchanged = before.clone();
+        unchanged.authorize(&before, None).unwrap();
+        assert!(unchanged.unreviewed_slot_matches(&queued.scope, "slot", path, Some(&"c".repeat(40)), 7));
     }
 
     #[test]

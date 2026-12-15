@@ -3701,3 +3701,4 @@
 "Play / pause" = "Воспроизвести или приостановить"
 "Mute / unmute" = "Выключить или включить звук"
 "Couldn't load broadcasts" = "Не удалось загрузить трансляции"
+"Move canceled after copying. The source was kept. Check both libraries before trying again." = "Перемещение отменено после копирования. Оригинал сохранён. Перед повторной попыткой проверьте обе библиотеки."

@@ -251,25 +251,33 @@ impl Pinyin {
     // longest prefix group whose remainder can still be typed in full.
     fn prefer_complete_tail(&mut self, spelling: &str) {
         let Some(&first) = self.consumed.first() else { return };
-        // Only the first unseparated group is ambiguous. A later separator
-        // must not undo its segmentation (youxinicheng + 'xiugai).
-        let len = self.raw.find('\'').unwrap_or(self.raw.len());
-        if first as usize >= len || self.consumed.last() == Some(&first) {
+        if first as usize == self.raw.len() || self.consumed.last() == Some(&first) {
             return;
         }
+        // A word may span several explicit groups. Only reconsider splits
+        // inside the group containing its last syllable. An apostrophe
+        // immediately after the word is an explicit choice of boundary.
+        let prefix = &self.raw[..first as usize];
+        if prefix.ends_with('\'') {
+            return;
+        }
+        let start = prefix.rfind('\'').map_or(0, |i| i + 1);
+        let len = self.raw[start..].find('\'').map_or(self.raw.len(), |i| start + i);
+        // consumed and complete use raw offsets, spelling omits apostrophes.
+        let skipped = prefix.bytes().filter(|&b| b == b'\'').count();
 
         // Normalized ASCII, at most six letters per syllable. Only consider
         // ordinary vowel-bearing readings here: accepting standalone "ng"
         // would wrongly justify splitting gengxin as g + e + ng + xin.
         let mut complete = [false; MAX_INPUT + 1];
         complete[len] = true;
-        let shortest = *self.consumed.last().unwrap() as usize;
+        let shortest = start.max(*self.consumed.last().unwrap() as usize);
         for i in (shortest..len).rev() {
             complete[i] = (i + 1..=len.min(i + 6)).rev().any(|j| {
                 if !complete[j] {
                     return false;
                 }
-                let part = &spelling[i..j];
+                let part = &spelling[i - skipped..j - skipped];
                 part.bytes().any(|b| b"aeiouv".contains(&b)) && lookup(part).is_some()
             });
             if i == first as usize && complete[i] {
@@ -471,6 +479,28 @@ mod tests {
         }
         assert_eq!(ime.commit(index % PAGE_SIZE), Some("有心"));
         assert_eq!(ime.preedit(), "icheng");
+    }
+
+    #[test]
+    fn internal_separator_keeps_the_rest_of_a_word_spellable_across_pages() {
+        let mut ime = compose("you'xinicheng'xiugai");
+        assert_eq!(ime.candidates()[0], "游戏");
+        assert!(ime.next_page());
+        assert!(ime.prev_page());
+        assert_eq!(ime.commit(0), Some("游戏"));
+        assert_eq!(ime.preedit(), "nicheng'xiugai");
+        assert_eq!(ime.commit(0), Some("昵称"));
+        assert_eq!(ime.commit(0), Some("修改"));
+        assert!(ime.is_empty());
+
+        let mut ime = compose("you'xinicheng");
+        let index = ime.words.iter().position(|&w| w == "有心").unwrap();
+        for _ in 0..index / PAGE_SIZE {
+            assert!(ime.next_page());
+        }
+        assert_eq!(ime.commit(index % PAGE_SIZE), Some("有心"));
+        assert_eq!(ime.preedit(), "icheng");
+        assert_eq!(compose("you'xin'icheng").commit(0), Some("有心"));
     }
 
     #[test]

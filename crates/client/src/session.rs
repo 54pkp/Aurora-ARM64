@@ -1534,23 +1534,18 @@ async fn online(
             let turn = 0_u64;
             // Preserve the local-only decision through delayed setup and shader jobs.
             let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
-            if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
+            let local_only_guard = if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Err(e) = args.check_selected_copy(app_id, &install_dir) {
                     sink(Event::Error(e));
                     continue;
                 }
-                let Ok(_guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
                     sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                     continue;
                 };
-                st.cloud_reviews.remove(&app_id);
-                st.auto_cloud.started(app_id, false);
-                if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
-                    sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
-                    continue;
-                }
-            }
+                Some(guard)
+            } else { None };
             let app = st.apps.get(&app_id);
             let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
                 Ok(mode) => mode,
@@ -1561,11 +1556,23 @@ async fn online(
             };
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
-            } else if !st.running.contains_key(&app_id)
+                continue;
+            }
+            if !st.running.contains_key(&app_id)
                 && app.zip(mode.as_ref()).is_some_and(|(app, mode)| launch::needs_anti_cheat_warning(app, &install_dir, mode))
             {
                 sink(Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud: true });
             } else {
+            // An invalid launch cannot change any local saves. Preserve
+            // earlier pending work until this request passes validation.
+            if let Some(_guard) = local_only_guard {
+                if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                    sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
+                    continue;
+                }
+                st.cloud_reviews.remove(&app_id);
+                st.auto_cloud.started(app_id, false);
+            }
             // Steam's download and shader settings as chosen in Aurora,
             // before anything of Steam's starts for this game.
             if !st.shader_jobs.contains_key(&app_id) && !st.running.contains_key(&app_id)
