@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-15 21:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-15 22:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《TUNIC》和《VVVVVV》都已在掌机上进入菜单，玩家确认两款游戏的手柄输入有效。** 测试期间官方 Steam 界面保持关闭。SD 卡识别、全屏切换和 Steamworks 兼容仍需完善，建议保留原有启动入口。
 
@@ -18,7 +18,9 @@
 
 **上游功能移植**方面，[19 项上游功能](docs/odin3-core-coverage.zh-CN.md)在 ARM64 源码中已有入口或实现，涵盖登录、库管理、游戏启动和云存档等。各项完整流程仍需验收。上游明确未支持远程畅玩和游戏录制。
 
-**掌机游戏模式**的[实体屏复测](docs/odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测)使用[构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552)，临时禁用 Gamescope WSI 图层并指定简体中文。[新版构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49551085447)增加了对 SD 卡延迟挂载的检测，并把启动进度放入主窗口。ARM64 测试中有一项拼音选词用例失败，新版尚未部署到掌机。
+**掌机游戏模式**的[首轮实体屏复测](docs/odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测)使用[构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552)，临时禁用 Gamescope WSI 图层并指定简体中文。
+
+[构建 `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) 已通过 ARM64 测试，1469 项通过，3 项忽略。此前失败的拼音选词用例已修复。新版会侦测延迟挂载的 SD 卡，在主窗口显示启动进度，并在确认安装、切换语言或操作云存档时复核当前选择。本次重启后，新版已在 120 Hz 内屏全屏运行，一次性会话入口已自动移除。SD 卡上的游戏是否自动入库仍待核对。
 
 **实体屏测试**中，重启后 Sway 以 120 Hz 驱动内屏，未测量游戏帧率或直出率。《VVVVVV》需要手动刷新存储并调整窗口。《TUNIC》加载了已有的 Valve 客户端库，但 Steam API 初始化失败。成就、联机和云同步尚未验证。
 
@@ -54,8 +56,9 @@
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。新[离线选择器](apps/desktop/src/bigpicture/login.rs)保留原默认账号。离线拼音支持整词和翻页，默认不记历史。游戏沿用各自语言 | 验证离线账号重连和游戏命名框 |
-| [游戏库与存储](docs/odin3-library.zh-CN.md) | 在首页按 Y 管理游戏，双库安装时可[选择副本](apps/desktop/src/bigpicture/slot.rs)。无账号标记的旧收藏仅在本机查看。手动导入快捷方式保留启动参数，不写回 Steam SD 卡挂载晚于首次扫描。手动刷新后识别 109 款游戏。[启动修复](apps/desktop/src/app/odin_boot_media.rs)对缺失的已配置移动库监听挂载事件，最长 90 秒 | 复测冷启动、拔卡与重挂载 |
+| [游戏库与存储](docs/odin3-library.zh-CN.md) | 在首页按 Y 管理游戏，双库安装时可[选择副本](apps/desktop/src/bigpicture/slot.rs)。无账号标记的旧收藏仅在本机查看。手动导入快捷方式保留启动参数，不写回 Steam。SD 卡挂载晚于首次扫描。手动刷新后识别 109 款游戏。[启动修复](apps/desktop/src/app/odin_boot_media.rs)对缺失的已配置移动库监听挂载事件，最长 90 秒 | 复测冷启动、拔卡与重挂载 |
 | [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 《VVVVVV》经 FEX 启动，《TUNIC》经 Proton 11 ARM64 启动。两者手柄有效，退出后无残留游戏分组。前者需手动处理分屏，后者 Steam API 初始化失败 | 自动全屏、游戏内菜单、Steamworks 兼容 |
+| [官方 Steam 启动](crates/client/src/launch/steam_watch.rs) | 《讨鬼传 2》授权后，旧版把依赖安装程序退出误判为游戏结束，提前请求关闭 Steam。新版区分安装和实际启动，回收已完成的请求进程 | 在实体屏核对授权、标题画面和退出清理 |
 | [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | Aurora 自研的 32 位和 64 位 Windows 组件在较早版本中各通过 33 项离线测试，常规 ARM64 包未包含这两份 DLL。新增[离线工具](tools/odin3-guest-pair.py)比对配对文件、架构与来源记录 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
 | [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 重启后 Aurora 自动打开 InputPlumber 临时手柄，实测《TUNIC》方向键和《VVVVVV》A 键有效 | 热插拔、重映射、触控、震动和焦点归还 |
 | [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind 休眠通知。模拟测试覆盖唤醒后首击、键盘取消、音量和亮度回读 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
