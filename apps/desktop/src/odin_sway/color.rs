@@ -102,8 +102,12 @@ impl Op {
             })
             && prop(&self.props, "DATA").is_some_and(|p| p.flags & !ATOMIC == BLOB)
             && prop(&self.props, "BYPASS").is_some_and(|p| p.flags & !ATOMIC == RANGE && p.bounds == Some([0, 1]))
-            && prop(&self.props, interpolation)
-                .is_some_and(|p| p.flags & !(IMMUTABLE | ATOMIC) == ENUM && p.options.len() == 1 && p.options[0].0 == 0)
+            && prop(&self.props, interpolation).is_some_and(|p| {
+                p.flags & !(IMMUTABLE | ATOMIC) == ENUM
+                    && p.options.len() == 1
+                    && p.options[0].0 == 0
+                    && p.constant.is_none_or(|v| v == 0)
+            })
     }
 }
 
@@ -176,8 +180,12 @@ fn inspect(data: &[u8]) -> Option<Report> {
         if plane.id == 0 || !seen.insert(plane.id) {
             return None;
         }
+        // Connector and CRTC properties are independent of the plane color API.
+        if !i.plane_color_api {
+            continue;
+        }
         let kind = constant(&plane.props, "type", ENUM)?;
-        if !i.plane_color_api || !plane.pair() {
+        if !plane.pair() {
             continue;
         }
         match kind {
@@ -328,6 +336,32 @@ mod tests {
         fixture["planes"][0]["pipelines"][0][0]["props"][4]["constant"] = json!(999);
         let r = report(&fixture).unwrap();
         assert_eq!((r.primary, r.overlay), (0, 1));
+    }
+
+    #[test]
+    fn unavailable_plane_api_preserves_independent_properties() {
+        let mut fixture = data();
+        fixture["connector_props"] = json!([{"name":"HDR_OUTPUT_METADATA","flags":16}]);
+        fixture["planes"][2]["props"][0]["flags"] = json!(8);
+        assert!(report(&fixture).is_none());
+        fixture["plane_color_api"] = json!(false);
+        let r = report(&fixture).unwrap();
+        assert!(r.hdr_metadata_property && r.crtc_lut);
+        assert_eq!((r.primary, r.overlay, r.rotated_argb, r.rotated_xrgb), (0, 0, 0, 0));
+        fixture["planes"][2]["id"] = json!(20);
+        assert!(report(&fixture).is_none());
+    }
+
+    #[test]
+    fn contradictory_interpolation_is_not_a_usable_lut() {
+        for op in [0usize, 1] {
+            let mut fixture = data();
+            let prop = &mut fixture["planes"][0]["pipelines"][0][op]["props"][5];
+            prop["flags"] = json!(12);
+            prop["constant"] = json!(1);
+            let r = report(&fixture).unwrap();
+            assert_eq!((r.primary, r.overlay), (0, 1));
+        }
     }
 
     #[test]

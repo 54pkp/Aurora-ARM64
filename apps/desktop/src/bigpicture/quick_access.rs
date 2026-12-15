@@ -146,6 +146,8 @@ impl QuickAccess {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn revoke_decky(&mut self) -> bool {
+        // Session changes reach both drawers here, even outside the plugin page.
+        self.color.invalidate();
         if self.section != Section::Decky || !self.decky.revoke_view(&mut self.sections[Section::Decky.index()]) {
             return false;
         }
@@ -261,6 +263,10 @@ impl QuickAccess {
                 // Leave every nested page on a section switch. B still goes back one level.
                 while self.decky.back(&mut self.sections[self.section.index()]) {}
                 self.decky.cancel();
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if self.section == Section::Performance {
+                self.color.clear_check();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if section == Section::System { self.controls.enter(); } else { self.controls.cancel(); }
@@ -474,7 +480,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(target_os = "linux")]
     let mut decky_nav = None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if drawer.section != Section::Performance || close || drawer.closing.is_some() {
+    let color_visible = {
+        let active = !close && drawer.closing.is_none() && !f.app.exiting && decky::dedicated_session();
+        if !active {
+            drawer.color.invalidate();
+        }
+        active && drawer.section == Section::Performance
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !color_visible {
         drawer.panel_rate = None;
     }
     close |= match drawer.section {
@@ -485,9 +499,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
         Section::Performance => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !close && decky::dedicated_session() {
+            if color_visible {
+                drawer.color.enter(f.app.demo);
                 drawer.color.before(&mut rows, f);
-                if !f.app.demo && drawer.closing.is_none() {
+                if !f.app.demo {
                     panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
                 }
             }
@@ -516,7 +531,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !close && drawer.section == Section::Performance && decky::dedicated_session() {
+    if !close && color_visible {
         drawer.color.show(&mut rows, f);
     }
     let height = rows.y - top + 16.0 * s;

@@ -387,26 +387,6 @@ pub struct EditOutcome {
     pub scroll_page: i8,
 }
 
-/// Consume a physical `Tab` (`+1`) or `Shift+Tab` (`-1`) keypress if present.
-pub fn take_physical_tab(ctx: &egui::Context) -> i8 {
-    let mut dir = 0i8;
-    ctx.input_mut(|input| {
-        input.events.retain(|event| {
-            if let egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } = event
-                && !modifiers.ctrl
-                && !modifiers.alt
-                && !modifiers.mac_cmd
-            {
-                dir = if modifiers.shift { -1 } else { 1 };
-                false
-            } else {
-                true
-            }
-        });
-    });
-    dir
-}
-
 enum PhysicalEdit {
     Insert(String),
     Backspace(bool),
@@ -422,13 +402,37 @@ pub fn edit_physical(
     guard_code: bool,
     copy_allowed: bool,
 ) -> bool {
+    edit_physical_segment(state, text, ctx, arrows_navigate, guard_code, copy_allowed, false).0
+}
+
+/// Stop at each field switch so later edits use the new target's permissions.
+/// The caller must bind the next field and repeat until the direction is zero.
+pub(super) fn edit_physical_segment(
+    state: &mut OskState,
+    text: &mut String,
+    ctx: &egui::Context,
+    arrows_navigate: bool,
+    guard_code: bool,
+    copy_allowed: bool,
+    split_tabs: bool,
+) -> (bool, i8) {
     use egui::{Event, Key};
     if !state.accepts_input(ctx) {
-        return false;
+        return (false, 0);
     }
     let mut edits = Vec::new();
+    let mut tab = 0;
     ctx.input_mut(|input| input.events.retain(|event| {
+        if tab != 0 {
+            return true;
+        }
         let edit = match event {
+            Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
+                if split_tabs && !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd =>
+            {
+                tab = if modifiers.shift { -1 } else { 1 };
+                return false;
+            }
             Event::Text(text) | Event::Paste(text) => PhysicalEdit::Insert(text.clone()),
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
             Event::Cut => PhysicalEdit::Action(OverlayAction::Cut),
@@ -454,6 +458,11 @@ pub fn edit_physical(
         false
     }));
 
+    // Keyboard navigation runs after editing. An Enter aimed at the
+    // old preedit must not submit the draft after Backspace or paste.
+    if state.composing() && !edits.is_empty() {
+        ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter));
+    }
     let max_chars = guard_code.then_some(5);
     let mut handled = false;
     for edit in edits {
@@ -492,7 +501,7 @@ pub fn edit_physical(
             }
         }
     }
-    handled
+    (handled, tab)
 }
 
 pub(super) fn char_to_byte(text: &str, char_idx: usize) -> usize {
@@ -1036,7 +1045,11 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
         CaretLeft | PageUp if pending => { state.pinyin.prev_page(); }
         CaretRight | PageDown if pending => { state.pinyin.next_page(); }
         Char(' ') | Submit if pending => commit_candidate(state, 0, out),
-        Char(c @ '1'..='5') if pending => commit_candidate(state, (c as u8 - b'1') as usize, out),
+        // A number selects only a visible candidate. Missing slots are
+        // literal digits, just like 0 and 6..9 below.
+        Char(c @ '1'..='5') if pending && (c as usize - '1' as usize) < state.pinyin.candidates().len() => {
+            commit_candidate(state, (c as u8 - b'1') as usize, out);
+        }
         Escape | Hide if pending => {
             state.discard_presses();
             state.pinyin.clear();
@@ -2187,6 +2200,41 @@ mod tests {
     }
 
     #[test]
+    fn tab_rebinds_before_paste_copy_and_backspace() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut fields = [String::new(), String::new()];
+        let key = |key, modifiers| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        let mut index = 0;
+        let events = vec![
+            egui::Event::Text("甲".into()), key(egui::Key::Tab, egui::Modifiers::NONE),
+            egui::Event::Paste("乙😀".into()), egui::Event::Copy,
+            key(egui::Key::Backspace, egui::Modifiers::NONE), key(egui::Key::Tab, egui::Modifiers::SHIFT),
+            egui::Event::Text("丙".into()),
+        ];
+        let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            loop {
+                state.sync_target(Id::unique(("synthetic", index)), &fields[index]);
+                let (_, dir) = edit_physical_segment(
+                    &mut state, &mut fields[index], ui.ctx(), false, false, index == 0, true,
+                );
+                if dir == 0 {
+                    break;
+                }
+                index ^= 1;
+            }
+        });
+        frame.textures_delta.clear();
+        assert!(fields[0] == "甲丙" && fields[1] == "乙");
+        assert_eq!(index, 0);
+        assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+    }
+
+
+
+    #[test]
     fn masked_input_never_copies_or_cuts_into_the_system_clipboard() {
         let ctx = egui::Context::default();
         let mut state = OskState::default();
@@ -2226,6 +2274,34 @@ mod tests {
         assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
         assert_eq!(text, "原文已选");
         assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn physical_edit_and_enter_cannot_submit_after_preedit_changes() {
+        use egui::{Event, Key, Modifiers};
+        let key = |key| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        for edit in [key(Key::Backspace), Event::Paste("新".into()), Event::Text("字".into())] {
+            for enter_first in [false, true] {
+                let ctx = egui::Context::default();
+                let mut state = OskState::default();
+                let mut text = String::from("旧");
+                state.sync_target(Id::unique("field"), &text);
+                preedit(&mut state, "n");
+                let mut events = [edit.clone(), key(Key::Enter)];
+                if enter_first {
+                    events.reverse();
+                }
+                ctx.input_mut(|i| i.events.extend(events));
+                edit_physical(&mut state, &mut text, &ctx, true, false, true);
+                assert!(!state.composing());
+                assert!(!ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
+                ctx.input_mut(|i| i.events.push(key(Key::Enter)));
+                edit_physical(&mut state, &mut text, &ctx, true, false, true);
+                assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
+            }
+        }
     }
 
     #[test]
@@ -2302,6 +2378,34 @@ mod tests {
                 assert!(!state.ctrl && !state.alt);
             }
         }
+    }
+
+    #[test]
+    fn missing_slots_keep_digits_and_never_submit() {
+        use OverlayAction::*;
+        for c in "0123456789，。!".chars() {
+            let mut state = OskState::default();
+            preedit(&mut state, "qqq");
+            assert!(state.pinyin.candidates().is_empty());
+            let mut out = Vec::new();
+            compose(&mut state, Char(c), &mut out);
+            assert_eq!(out, [Char('q'), Char('q'), Char('q'), Char(c)]);
+            assert!(!state.composing());
+        }
+        let mut state = OskState::default();
+        preedit(&mut state, "shi");
+        while state.pinyin.next_page() {}
+        assert!(state.pinyin.candidates().len() < 5);
+        let first = state.pinyin.candidates()[0];
+        let mut out = Vec::new();
+        compose(&mut state, Char('5'), &mut out);
+        assert_eq!(out, first.chars().chain(['5']).map(Char).collect::<Vec<_>>());
+        assert!(!state.composing());
+        preedit(&mut state, "nihao");
+        let second = state.pinyin.candidates()[1];
+        out.clear();
+        compose(&mut state, Char('2'), &mut out);
+        assert_eq!(out, second.chars().map(Char).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2624,7 +2728,7 @@ mod tests {
                 modifiers: egui::Modifiers::SHIFT,
             });
         });
-        assert_eq!(take_physical_tab(&ctx), -1);
+        assert_eq!(edit_physical_segment(&mut state, &mut text, &ctx, false, false, true, true), (false, -1));
         assert!(ctx.input(|i| i.events.is_empty()));
     }
 }

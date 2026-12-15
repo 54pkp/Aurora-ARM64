@@ -463,6 +463,34 @@ fn simulated_inventory_survives_failure_then_recovers_without_state_leak() {
 }
 
 #[test]
+fn wake_rechecks_a_plausible_first_read_once_without_replaying_writes() {
+    use super::super::telemetry::{Battery, Wifi};
+    let monitor = SystemMonitor::default();
+    for wifi in [Wifi::Disconnected, Wifi::Connecting, Wifi::Unavailable, Wifi::Unknown] {
+        monitor.invalidate_status();
+        let mut state = std::mem::take(&mut *monitor.shared.0.lock().unwrap());
+        state.complete(Report::default()); // revoked worker
+        assert_eq!(state.refresh.retry_after(Instant::now()), None);
+        state.queued.read_sysfs = true;
+        state.next();
+        let mut report = Report::default();
+        report.health.battery = Battery::Absent;
+        report.health.wifi = wifi;
+        state.complete(report);
+        let start = state.refresh.last.unwrap();
+        assert_eq!(state.refresh.retry_after(start), Some(Duration::from_secs(3)));
+        state.refresh.finish(start + Duration::from_secs(1), false);
+        assert_eq!(state.refresh.retry_after(start + Duration::from_secs(2)), Some(Duration::from_secs(1)));
+        let due = start + Duration::from_secs(3);
+        assert!(state.refresh.due(due));
+        state.refresh.finish(due, true);
+        assert_eq!(state.refresh.retry_after(due), None);
+        assert!(!state.refresh.due(due + Duration::from_secs(14)));
+        assert!(state.queued.empty() && state.active.empty());
+    }
+}
+
+#[test]
 fn status_invalidation_drops_sleep_time_snapshot_even_when_it_completes_late() {
     let monitor = SystemMonitor::default();
     {
@@ -608,6 +636,60 @@ fn suspend_revokes_both_write_slots_and_rejects_late_background_results() {
     assert_eq!(cached.volume_percent, Some(12));
     assert_eq!(cached.health.wifi, Wifi::Disconnected);
     assert!(!cached.controls.loading);
+}
+
+#[test]
+fn sleep_published_inside_preflight_revokes_writes_before_ui_consumption() {
+    use crate::odin_resume::{Action, Input};
+
+    struct Probe<F> {
+        publish: F,
+        writes: usize,
+    }
+    impl<F: Fn(Action)> Backend for Probe<F> {
+        fn audio(&mut self) -> Option<Audio> {
+            (self.publish)(Action::PrepareForSleep);
+            Some(Audio {
+                current: Output { target: speaker(), label: String::new() },
+                outputs: Vec::new(),
+                volume: 60,
+                muted: true,
+            })
+        }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool {
+            self.writes += 1;
+            true
+        }
+        fn set_volume(&mut self, _: &Target, _: u8) -> bool { unreachable!() }
+        fn select(&mut self, _: &Target) -> bool { unreachable!() }
+        fn light(&mut self) -> Option<Light> { unreachable!() }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool { unreachable!() }
+        fn telemetry(&mut self) -> Health { unreachable!() }
+    }
+
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true;
+    let (input, publish) = Input::test_pair();
+    monitor.bind_resume(input);
+    let mut probe = Probe { publish, writes: 0 };
+    let job = {
+        let mut state = monitor.shared.0.lock().unwrap();
+        state.queued.audio = Some(Request::Unmute { target: speaker(), seen: 60 });
+        state.next()
+    };
+    let result = super::execute(&mut probe, &job, || monitor.shared.0.lock().unwrap().running());
+    monitor.shared.0.lock().unwrap().complete(result);
+    assert_eq!(probe.writes, 0);
+    assert!(monitor.shared.0.lock().unwrap().report.audio.is_none());
+    monitor.invalidate_status();
+    monitor.refresh_now(None);
+    assert!(monitor.shared.0.lock().unwrap().queued.empty());
+    (probe.publish)(Action::Resume);
+    monitor.invalidate_status();
+    monitor.refresh_now(None);
+    let mut state = monitor.shared.0.lock().unwrap();
+    let job = state.next();
+    assert!(job.read_audio && job.read_sysfs && job.audio.is_none() && job.light.is_none());
 }
 
 #[test]

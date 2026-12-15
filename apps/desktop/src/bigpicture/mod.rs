@@ -418,6 +418,10 @@ impl BigPicture {
             slide: 0.0,
             ..Default::default()
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(input) = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(egui::Id::NULL)) {
+            bp.system.bind_resume(input);
+        }
         if bp.deck_mode() {
             bp.device = Device::Pad;
         }
@@ -1240,26 +1244,24 @@ impl BigPicture {
             Page::Chat(_) => self.focus.current == Some(screens::chat_input_id()),
             _ => true,
         };
-        if typing && let Some(id) = typing_target_id(self, &page)
+        while typing && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
             osk.sync_target(id, field);
-            if osk::edit_physical(osk, field, &ctx, osk_active || !field_focused, false, true) {
+            let (edited, tab) = osk::edit_physical_segment(
+                osk, field, &ctx, osk_active || !field_focused, false, true, page == Page::ProfileEdit,
+            );
+            if edited {
                 if page == Page::Search {
                     self.query_changed = now;
                 }
                 self.device = Device::Keyboard;
             }
-            if page == Page::ProfileEdit {
-                let tab_dir = osk::take_physical_tab(&ctx);
-                if tab_dir != 0 && self.profile.cycle_edit_field(tab_dir) {
-                    if let Some(new_id) = typing_target_id(self, &page)
-                        && let Some((osk, new_field)) = split_osk_field(self, &page)
-                    {
-                        osk.sync_target(new_id, new_field);
-                    }
-                    self.device = Device::Keyboard;
-                }
+            if tab == 0 {
+                break;
+            }
+            if self.profile.cycle_edit_field(tab) {
+                self.device = Device::Keyboard;
             }
         }
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input();

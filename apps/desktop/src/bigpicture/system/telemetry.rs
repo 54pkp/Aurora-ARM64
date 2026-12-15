@@ -353,10 +353,30 @@ pub(super) struct Refresh {
     pub last: Option<Instant>,
     retry: bool,
     retried: bool,
+    settling: bool,
 }
 
 impl Refresh {
+    pub fn after_gap() -> Self {
+        Self { settling: true, ..Self::default() }
+    }
+
     pub fn finish(&mut self, now: Instant, incomplete: bool) {
+        // On wake a still-unavailable radio or an empty supply list can
+        // look conclusive. Recheck once, even if that first read succeeded.
+        if self.settling {
+            if self.last.is_none() {
+                self.last = Some(now);
+                self.retry = true;
+                self.retried = true;
+                return;
+            }
+            // An early manual read must not postpone the existing deadline.
+            if !self.due(now) {
+                return;
+            }
+            self.settling = false;
+        }
         self.last = Some(now);
         self.retry = incomplete && !self.retried;
         self.retried = incomplete;

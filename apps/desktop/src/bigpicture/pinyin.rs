@@ -173,10 +173,11 @@ impl Pinyin {
 
         // Longest matches first, then shorter prefixes. Selecting 你好 from
         // nihaoyouxi leaves youxi ready for a second selection.
+        let mut initials = if code.len() <= MAX_KEY && self.raw.len() + 1 == code.len() { lookup(&code) } else { None };
         for n in (1..=MAX_KEY.min(code.len() - 1)).rev() {
             let end = ends[n];
             let matches = lookup(&code[1..=n]).or_else(|| {
-                if n + 1 == code.len() && self.raw.len() == n { lookup(&code) } else { None }
+                if n + 1 == code.len() { initials.take() } else { None }
             });
             let Some(matches) = matches else { continue };
             let spelling = self.raw[..end].trim_end_matches('\'');
@@ -184,6 +185,16 @@ impl Pinyin {
                 if (spelling.len() == n || matches_syllables(spelling, word)) && !self.words.contains(&word) {
                     self.words.push(word);
                     self.consumed.push(end as u8);
+                }
+            }
+        }
+        // A complete spelling can also be initials (fa -> 方案). Preserve
+        // every existing page and slot, including shorter spelling prefixes.
+        if self.raw.len() > 1 && let Some(row) = initials {
+            for word in row.split_ascii_whitespace() {
+                if !self.words.contains(&word) {
+                    self.words.push(word);
+                    self.consumed.push(self.raw.len() as u8);
                 }
             }
         }
@@ -411,6 +422,29 @@ mod tests {
         assert_eq!(ime.page(), 1);
         ime.clear();
         assert!(ime.preedit().is_empty() && ime.candidates().is_empty());
+    }
+
+    #[test]
+    fn initials_after_a_full_spelling_preserve_pages_and_offsets() {
+        let mut ime = compose("fa");
+        assert_eq!(ime.candidates()[0], "发");
+        assert!(ime.next_page());
+        assert_eq!(ime.candidates()[0], "阀");
+        assert!(ime.next_page());
+        assert_eq!(ime.candidates(), ["方案", "妨碍", "法案"]);
+        assert!(!ime.next_page());
+        assert_eq!(ime.commit(3), None);
+        assert_eq!((ime.page(), ime.preedit()), (3, "fa"));
+        assert_eq!(ime.commit(0), Some("方案"));
+        assert!(ime.is_empty());
+        for raw in ["fa'", "f'a", "f’a"] {
+            assert!(!compose(raw).words.contains(&"方案"));
+        }
+        let wan = compose("wan");
+        let i = wan.words.iter().position(|&s| s == "挖").unwrap();
+        assert_eq!(wan.consumed[i], 2);
+        assert_eq!(wan.words.last(), Some(&"我爱你"));
+        assert_eq!(compose("sedcswgzl").commit(0), Some("塞尔达传说王国之泪"));
     }
 
     #[test]

@@ -74,6 +74,16 @@ impl Drafts {
         self.rendered = Some(target);
     }
 
+    /// Physical Enter arrives before painting, OSK submit can arrive after it.
+    /// Neither may consume a draft while the session is disconnected.
+    pub(super) fn render_connected(&mut self, target: ChatTarget, online: bool) {
+        if online {
+            self.rendered(target);
+        } else {
+            self.cancel_confirmation();
+        }
+    }
+
     pub(super) fn request(&mut self, target: ChatTarget) {
         if self.target == Some(target) && self.pending.is_none() && !self.text.trim().is_empty() {
             self.pending = Some((target, self.text.clone()));
@@ -249,6 +259,29 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_enter_button_and_osk_never_replay_after_reconnect() {
+        for target in [Friend(2), Group(2, 4)] {
+            let mut d = Drafts::default();
+            d.bind(1);
+            d.select(Some(target));
+            d.text = " 重连后再发🌙 ".into();
+            d.request(target);
+            d.render_connected(target, false);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_none());
+            assert_eq!(d.text, " 重连后再发🌙 ");
+            d.select(Some(target));
+            d.render_connected(target, true);
+            assert!(d.take_send(1, target, true, false).is_none());
+            d.request(target);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_some());
+            assert!(d.take_send(1, target, true, false).is_none());
+            assert!(d.text.is_empty());
+        }
+    }
+
+    #[test]
     fn valid_explicit_submit_only_once() {
         let mut d = ready();
         assert!(!d.bind(1));
@@ -299,6 +332,56 @@ mod tests {
                 assert!(d.has(from));
                 assert_eq!(d.text, if from == to { "B" } else { "A" });
             }
+        }
+    }
+
+    #[test]
+    fn chinese_candidates_survive_back_without_moving_preedit_or_confirmation() {
+        use super::super::{osk, pinyin::Pinyin};
+        let mut keyboard = osk::OskState::default();
+        let mut ime = Pinyin::default();
+        let mut d = Drafts::default();
+        d.bind(1);
+        let (a, b) = (Friend(2), Friend(3));
+        d.select(Some(a));
+        d.text = "甲🎮乙".into();
+        keyboard.sync_target(egui::Id::unique(("bp-osk-chat", a)), &d.text);
+        keyboard.caret = 1;
+        for ch in "nihaoyouxi".chars() {
+            assert!(ime.push(ch));
+        }
+        for ch in ime.commit(0).unwrap().chars() {
+            let edit = osk::apply_overlay_action(&mut keyboard, &mut d.text, osk::OverlayAction::Char(ch), None, false);
+            assert!(edit.changed && !edit.submitted);
+        }
+        assert_eq!((&*d.text, keyboard.caret, ime.preedit()), ("甲你好🎮乙", 3, "youxi"));
+        d.rendered(a);
+        d.request(a);
+        assert!(d.take_send(1, a, true, !ime.is_empty()).is_none());
+        ime.clear();
+        d.select(None);
+        d.select(Some(b));
+        assert!(d.text.is_empty());
+        keyboard.sync_target(egui::Id::unique(("bp-osk-chat", b)), &d.text);
+        assert_eq!(keyboard.caret, 0);
+        assert!(osk::insert_text_at_caret(&mut keyboard, &mut d.text, "好友乙", None, false));
+        d.request(b);
+        d.select(None);
+        d.select(Some(a));
+        keyboard.sync_target(egui::Id::unique(("bp-osk-chat", a)), &d.text);
+        assert_eq!(keyboard.caret, 5);
+        assert!(osk::insert_text_at_caret(&mut keyboard, &mut d.text, "游戏", None, false));
+        assert_eq!(d.text, "甲你好🎮乙游戏");
+        d.rendered(a);
+        assert!(d.take_send(1, a, true, false).is_none());
+        d.select(Some(b));
+        assert_eq!(d.text, "好友乙");
+        d.select(None);
+        assert!(d.bind(0));
+        d.bind(9);
+        for target in [a, b] {
+            d.select(Some(target));
+            assert!(d.text.is_empty() && !d.has(target));
         }
     }
 

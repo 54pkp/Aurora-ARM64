@@ -226,6 +226,7 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
 
 #[derive(Default)]
 struct State {
+    resume: Option<(crate::odin_resume::Input, crate::odin_resume::InputStamp)>,
     queued: Job,
     active: Job,
     report: Report,
@@ -237,6 +238,16 @@ struct State {
 }
 
 impl State {
+    // The monitor publishes before the UI can consume the action. Never
+    // renew the stamp in the worker or attach a new stamp to queued work.
+    fn current(&self) -> bool {
+        self.resume.as_ref().is_none_or(|(input, stamp)| input.accepts(*stamp))
+    }
+
+    fn running(&self) -> bool {
+        !self.shutdown && !self.active.empty() && self.current()
+    }
+
     fn next(&mut self) -> Job {
         // Publish a changed minute before any potentially slow I/O.
         // The remaining job keeps its original age and its repaint subscribers.
@@ -250,6 +261,9 @@ impl State {
 
     fn complete(&mut self, report: Report) {
         let job = std::mem::take(&mut self.active);
+        if !self.current() {
+            return;
+        }
         if job.read_audio || job.audio.is_some() {
             self.report.audio = report.audio;
             // A disappearing route must revoke queued writes now. A later
@@ -337,7 +351,7 @@ fn run(shared: Shared, mut host: impl Backend) {
     loop {
         let job = {
             let mut state = lock.lock().unwrap();
-            while !state.shutdown && state.queued.empty() {
+            while !state.shutdown && (state.queued.empty() || !state.current()) {
                 state = cv.wait(state).unwrap();
             }
             if state.shutdown {
@@ -345,10 +359,7 @@ fn run(shared: Shared, mut host: impl Backend) {
             }
             state.next()
         };
-        let result = execute(&mut host, &job, || {
-            let state = lock.lock().unwrap();
-            !state.shutdown && !state.active.empty()
-        });
+        let result = execute(&mut host, &job, || lock.lock().unwrap().running());
         let ctx = {
             let mut state = lock.lock().unwrap();
             if state.shutdown {
@@ -386,6 +397,12 @@ impl Drop for SystemMonitor {
 }
 
 impl SystemMonitor {
+    /// Bind once at launcher construction, before the first snapshot.
+    pub(crate) fn bind_resume(&self, input: crate::odin_resume::Input) {
+        let stamp = input.stamp();
+        self.shared.0.lock().unwrap().resume = Some((input, stamp));
+    }
+
     pub fn is_steam_deck(&self) -> bool {
         super::HARDWARE.get().map_or_else(super::initial_deck_mode, |h| h.is_steam_deck)
     }
@@ -436,7 +453,7 @@ impl SystemMonitor {
     fn update(&mut self, ctx: Option<&egui::Context>, f: impl FnOnce(&mut State)) {
         self.start();
         let mut s = self.shared.0.lock().unwrap();
-        if s.unavailable || s.shutdown {
+        if s.unavailable || s.shutdown || !s.current() {
             return;
         }
         let was_idle = s.queued.empty();
@@ -479,6 +496,9 @@ impl SystemMonitor {
         });
         let (mut status, retry) = {
             let state = self.shared.0.lock().unwrap();
+            if !state.current() {
+                return SystemStatus { clock: "--:--".into(), secs_until_next_minute: 60, ..Default::default() };
+            }
             let mut status = state.cached();
             status.clock = state.report.clock.as_ref()
                 .filter(|(epoch, _)| wall.is_some_and(|(m, _)| m == *epoch))
@@ -506,9 +526,12 @@ impl SystemMonitor {
         state.active = Job::default();
         state.queued = Job::default();
         state.audio_at = None;
-        state.refresh = Refresh::default();
+        state.refresh = Refresh::after_gap();
         state.report = Report::default();
         state.wake.clear();
+        if let Some((input, stamp)) = &mut state.resume {
+            *stamp = input.stamp();
+        }
     }
 
     pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {

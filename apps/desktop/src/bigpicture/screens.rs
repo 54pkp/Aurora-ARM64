@@ -3151,6 +3151,8 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     y + 112.0 * s - top
 }
 
+mod chat_history;
+
 /// The chat's message history (scrolls with up/down while focused).
 pub fn chat_history_id() -> Id {
     Id::unique("bp-chat-history")
@@ -3172,9 +3174,6 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     let opened = bp.chat_for != Some(target);
     let (name, status, avatar, color) = match target {
         ChatTarget::Friend(id) => {
-            if opened && !f.app.demo {
-                f.app.client.send(Command::LoadHistory { friend: id });
-            }
             let friend = f.app.state.persona(id);
             let status = if f.app.state.is_typing(id) { t!("typing…").into() } else { crate::shell::status_text(&f.app.state, &friend) };
             (friend.display_name(), status, art::avatar_full(friend.avatar_hash.as_deref()), crate::shell::status_color(&f.t, &friend))
@@ -3193,7 +3192,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
         bp.chat_for = Some(target);
         bp.chat_follow = true;
     }
-    bp.drafts.rendered(target);
+    let connected = f.app.state.online();
+    bp.drafts.render_connected(target, connected);
     let p = ui.painter().clone();
 
     // Who you're talking to.
@@ -3204,8 +3204,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     }
     p.circle_stroke(av.center(), 34.0 * s, egui::Stroke::new(3.0 * s, color));
     let tx = av.right() + 22.0 * s;
-    paint::line(&p, pos2(tx, av.center().y - 2.0 * s), Align2::LEFT_BOTTOM, &name, w::font_bold(32.0 * s), f.t.text, right - tx);
-    paint::line(&p, pos2(tx, av.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font_medium(20.0 * s), color, right - tx);
+    let (header_right, empty_history) = match target {
+        ChatTarget::Friend(id) if !f.app.demo => chat_history::header(bp, ui, f, id, opened, pos2(tx, av.center().y)),
+        _ => (right, t!("No messages yet")),
+    };
+    paint::line(&p, pos2(tx, av.center().y - 2.0 * s), Align2::LEFT_BOTTOM, &name, w::font_bold(32.0 * s), f.t.text, header_right - tx);
+    paint::line(&p, pos2(tx, av.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font_medium(20.0 * s), color, header_right - tx);
     let head_bottom = av.bottom() + 18.0 * s;
 
     let input_id = chat_input_id();
@@ -3259,9 +3263,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
         bp.chat_keys = true;
         bp.osk.reset_focus();
     }
-    let empty_box = bp.drafts.text.trim().is_empty();
+    let empty_box = !connected || bp.drafts.text.trim().is_empty();
     let (_, send_hit) = button(bp, ui, f, Id::unique(("bp-chat-send", target)), pos2(field.right() + 18.0 * s, bottom - 72.0 * s), send_w, Some(icons::SEND), send_label, if empty_box { Kind::Secondary } else { Kind::Primary }, None);
-    if send_hit.activated && !bp.osk.composing() {
+    if connected && send_hit.activated && !bp.osk.composing() {
         bp.drafts.request(target);
     }
     bp.preferred = Some(input_id);
@@ -3360,7 +3364,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     bp.chat_follow = follow;
     bp.chat_edges = edges;
     // The scroll target may reach the bottom before the animated viewport does.
-    let visible = !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
+    let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;
     let tail = messages.last().map(|(_, time, _)| *time);
     match target {
@@ -3384,7 +3388,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     }
     let clip = p.with_clip_rect(area.shrink(2.0));
     if messages.is_empty() {
-        p.text(area.center(), Align2::CENTER_CENTER, t!("No messages yet"), w::font(22.0 * s), f.t.text_faint);
+        paint::line(&p, area.center(), Align2::CENTER_CENTER, empty_history, w::font(22.0 * s), f.t.text_faint, area.width() - 24.0 * s);
     }
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();

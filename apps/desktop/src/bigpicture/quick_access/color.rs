@@ -12,6 +12,7 @@ pub(super) struct Panel {
     pending: Option<(oneshot::Receiver<Option<Report>>, JoinHandle<()>)>,
     result: Option<Option<Report>>,
     requested: bool,
+    demo: Option<bool>,
     counters: Option<(oneshot::Receiver<Option<View>>, JoinHandle<()>)>,
     snapshot: Option<View>,
 }
@@ -21,13 +22,31 @@ impl Drop for Panel {
         if let Some((_, task)) = self.counters.take() {
             task.abort();
         }
-        if let Some((_, task)) = self.pending.take() {
-            task.abort();
-        }
+        self.clear_check();
     }
 }
 
 impl Panel {
+    // Even a stop and restart of the same game invalidates this menu window.
+    pub(super) fn invalidate(&mut self) {
+        *self = Self::default();
+        self.requested = true;
+    }
+
+    pub(super) fn clear_check(&mut self) {
+        self.result = None;
+        if let Some((_, task)) = self.pending.take() {
+            task.abort();
+        }
+    }
+
+    pub(super) fn enter(&mut self, demo: bool) {
+        if self.demo.is_some_and(|old| old != demo) {
+            self.invalidate();
+        }
+        self.demo = Some(demo);
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match self.result {
             Some(Some(_)) => "capabilities",
@@ -94,24 +113,33 @@ impl Panel {
         if let Some(result) = &self.result {
             if frame.app.demo {
                 rows.note(t!("Recorded sample · No access to the physical display."));
+            } else if result.is_some() {
+                rows.note(t!("Last check · Internal panel"));
             }
             match result {
-                Some(r) if r.plane_color_api => {
-                    rows.note(&t!(
-                        "Color LUTs · {primary} primary · {overlay} overlay",
-                        primary = r.primary,
-                        overlay = r.overlay
-                    ));
-                    rows.note(&t!(
-                        "270° rotation · AR24 × {argb} · XR24 × {xrgb}",
-                        argb = r.rotated_argb,
-                        xrgb = r.rotated_xrgb
-                    ));
-                    rows.note(t!(
-                        "Hardware capabilities only. Direct scanout and Auto HDR need separate verification."
-                    ));
+                Some(r) => {
+                    rows.note(if r.hdr_metadata_property {
+                        t!("HDR metadata property detected. HDR status unknown.")
+                    } else {
+                        t!("HDR metadata property unconfirmed. HDR status unknown.")
+                    });
+                    if r.plane_color_api {
+                        rows.note(&t!(
+                            "Color LUTs · {primary} primary · {overlay} overlay",
+                            primary = r.primary,
+                            overlay = r.overlay
+                        ));
+                        rows.note(&t!(
+                            "LUT-capable primary planes advertising 270° · AR24 × {argb} · XR24 × {xrgb}",
+                            argb = r.rotated_argb,
+                            xrgb = r.rotated_xrgb
+                        ));
+                    } else {
+                        rows.note(t!("Per-plane color query unavailable. LUT support unknown."));
+                    }
+                    rows.note(t!("Hardware capabilities only. Direct scanout and Auto HDR need separate verification."));
                 }
-                Some(_) => rows.note(t!("Per-plane color controls are unavailable.")),
+                None if frame.app.demo => rows.note(t!("Could not read the recorded sample.")),
                 None => rows.note(t!("Could not read the internal panel. No display settings were changed.")),
             }
         }

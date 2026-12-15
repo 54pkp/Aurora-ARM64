@@ -243,30 +243,31 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
 
     if typing {
         let guard_code = screen_kind == LoginScreen::Guard;
-        let password = app.login.osk_field == Some(LoginField::Password);
-        let copy_allowed = !password || app.login.show_password;
-        let field = if guard_code {
-            &mut app.login.code
-        } else if password {
-            &mut app.login.password
-        } else {
-            &mut app.login.account
-        };
-        osk::edit_physical(
-            &mut bp.osk, field, &ctx, app.login.bp_osk_open, guard_code, copy_allowed,
-        );
-        if screen_kind == LoginScreen::Form {
-            let tab_dir = osk::take_physical_tab(&ctx);
-            if tab_dir != 0 {
-                if app.login.osk_field == Some(LoginField::Password) {
-                    app.login.osk_field = Some(LoginField::Account);
-                    bp.focus.current = Some(form_account_id());
-                    bp.osk.sync_target(form_account_id(), &app.login.account);
-                } else {
-                    app.login.osk_field = Some(LoginField::Password);
-                    bp.focus.current = Some(form_password_id());
-                    bp.osk.sync_target(form_password_id(), &app.login.password);
-                }
+        loop {
+            let password = app.login.osk_field == Some(LoginField::Password);
+            let copy_allowed = !password || app.login.show_password;
+            let field = if guard_code {
+                &mut app.login.code
+            } else if password {
+                &mut app.login.password
+            } else {
+                &mut app.login.account
+            };
+            let (_, tab) = osk::edit_physical_segment(
+                &mut bp.osk, field, &ctx, app.login.bp_osk_open, guard_code, copy_allowed,
+                screen_kind == LoginScreen::Form,
+            );
+            if tab == 0 {
+                break;
+            }
+            if password {
+                app.login.osk_field = Some(LoginField::Account);
+                bp.focus.current = Some(form_account_id());
+                bp.osk.sync_target(form_account_id(), &app.login.account);
+            } else {
+                app.login.osk_field = Some(LoginField::Password);
+                bp.focus.current = Some(form_password_id());
+                bp.osk.sync_target(form_password_id(), &app.login.password);
             }
         }
     }
