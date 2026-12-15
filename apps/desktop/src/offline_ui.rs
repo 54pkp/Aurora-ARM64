@@ -78,7 +78,7 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
         ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
         ui.add_space(2.0);
         ui.label(w::text(t!("Aurora can't reach the Steam servers right now."), 13.5, t.text_dim));
-        ui.add(egui::Label::new(w::text(i18n::tr_dyn(&err.message), 12.0, t.text_faint)).wrap());
+        ui.add(egui::Label::new(w::text(crate::login::login_error_text(&err.message), 12.0, t.text_faint)).wrap());
         ui.add_space(14.0);
     });
     let mut retry = false;
@@ -253,17 +253,105 @@ pub fn status_note(app: &SteamApp, ui: &mut Ui, t: &Theme) {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlayHistory {
+    pub minutes: Option<u64>,
+    pub last: Option<u64>,
+    pub never: bool,
+}
+
+/// Personal details only. LocalState::load reads one localconfig for the entire machine.
+pub(crate) fn play_history(
+    state: &client::State,
+    accounts: &[model::LocalAccount],
+    id: model::AppId,
+    installed: Option<&model::InstalledGame>,
+) -> PlayHistory {
+    if state.steam_id == 0 {
+        return PlayHistory::default();
+    }
+    let owner = accounts.iter().find(|a| a.most_recent).or(accounts.first());
+    let local = installed.filter(|g| g.app_id == id && owner.is_some_and(|a| a.steam_id == state.steam_id));
+    let remote = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok())
+        .and_then(|games| games.iter().find(|g| g.app_id == id));
+    let base = remote.map(|g| g.playtime_minutes).or_else(|| local.and_then(|g| g.playtime_minutes));
+    let last = remote.and_then(|g| g.last_played).or_else(|| local.and_then(|g| g.last_played)).filter(|t| *t != 0);
+    // The reported part can already be in the account total. Never add it again.
+    let (total, pending) = state.offline_playtime.get(&id).copied().unwrap_or_default();
+    let extra = pending / 60;
+    let minutes = base.or((extra > 0).then_some(0)).map(|n| n.saturating_add(extra));
+    let never = minutes == Some(0) && last.is_none() && total == 0 && state.playing != Some(id);
+    PlayHistory { minutes, last, never }
+}
+
+#[cfg(test)]
+mod play_history_tests {
+    use super::play_history;
+    use client::{Event, State};
+
+    #[test]
+    fn account_history_and_pending_time_follow_the_game_and_login() {
+        let mut s = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        let games = |steam_id, playtime_minutes| Event::PlayerGames {
+            steam_id,
+            result: Ok(vec![model::PlayerGame { app_id: 7, playtime_minutes, last_played: Some(123), ..Default::default() }]),
+        };
+        s.apply(&login(1));
+        s.apply(&games(2, 999));
+        assert_eq!(play_history(&s, &[], 7, None).minutes, None);
+        s.apply(&games(1, 40));
+        s.apply(&Event::GameStarted { app_id: 7 });
+        s.apply(&Event::OfflinePlaytime(vec![(7, 600, 125), (8, 300, 300)]));
+        s.apply(&Event::GameStopped { app_id: 7 });
+        s.apply(&login(1));
+        let h = play_history(&s, &[], 7, None);
+        assert_eq!((h.minutes, h.last, h.never), (Some(42), Some(123), false));
+        s.apply(&games(1, 42));
+        s.apply(&Event::OfflinePlaytime(vec![(7, 600, 0)]));
+        assert_eq!(play_history(&s, &[], 7, None), h);
+        s.apply(&login(2));
+        assert_eq!(play_history(&s, &[], 7, None), Default::default());
+    }
+
+    #[test]
+    fn local_history_needs_the_selected_localconfig_owner() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        let account = |steam_id, most_recent| model::LocalAccount {
+            steam_id, most_recent, account_name: String::new(), persona_name: String::new(), last_login: None,
+        };
+        let game = model::InstalledGame {
+            app_id: 7, name: String::new(), install_dir: Default::default(), library: Default::default(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: Some(33),
+            playtime_minutes: Some(900), state: model::InstallState::Installed,
+        };
+        let owner = [account(1, false)];
+        let other = [account(1, false), account(2, true)];
+        assert_eq!(play_history(&s, &other, 7, Some(&game)), Default::default());
+        assert_eq!(play_history(&s, &owner, 7, Some(&game)).minutes, Some(900));
+        s.apply(&Event::PlayerGames { steam_id: 1, result: Ok(vec![model::PlayerGame {
+            app_id: 7, playtime_minutes: 50, last_played: Some(66), ..Default::default()
+        }]) });
+        let h = play_history(&s, &owner, 7, Some(&game));
+        assert_eq!((h.minutes, h.last), (Some(50), Some(66)));
+        assert_eq!(play_history(&s, &other, 7, Some(&game)), h);
+    }
+}
+
+impl PlayHistory {
+    pub fn last_label(&self) -> String {
+        self.last.map(ui::ago).unwrap_or_else(|| if self.never { t!("Never").into() } else { "—".into() })
+    }
+}
+
 /// Play time on a game's page, with time played offline in Aurora
 /// that Steam doesn't have yet.
-pub fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId, steam_minutes: Option<u64>) {
+pub(crate) fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId, history: &PlayHistory) {
     let (offline_total, not_sent) = state.offline_playtime.get(&app_id).copied().unwrap_or((0, 0));
-    let extra = not_sent / 60;
-    let value = match (steam_minutes, extra) {
-        (None, 0) => "—".to_string(),
-        (m, extra) => ui::playtime(m.unwrap_or(0) + extra),
-    };
+    let value = history.minutes.map(ui::playtime).unwrap_or_else(|| "—".into());
     let r = ui.scope(|ui| w::stat(ui, t, t!("Play time"), &value)).response;
-    if offline_total >= 60 {
+    if offline_total >= 60 && history.minutes.is_some() && (not_sent == 0 || not_sent >= 60) {
         let tip = if not_sent >= 60 {
             t!("Includes {time} played offline that Steam doesn't have yet. It's sent to your Steam profile when you're back online.", time = ui::playtime(not_sent / 60))
         } else {

@@ -935,7 +935,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
         y += box_h + 10.0 * s;
 
         if let Some(e) = &f.app.state.guard_error {
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), w::font(16.0 * s), f.t.danger, col_w);
+            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), f.t.danger, col_w);
             y += 26.0 * s;
         }
 
@@ -984,7 +984,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     y += 44.0 * s;
     paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Aurora can't reach the Steam servers right now."), w::font(20.0 * s), f.t.text_dim, col_w);
     y += 28.0 * s;
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &i18n::tr_dyn(&err.message), w::font(16.0 * s), f.t.text_faint, col_w);
+    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &crate::login::login_error_text(&err.message), w::font(16.0 * s), f.t.text_faint, col_w);
     y += 34.0 * s;
 
     if let Some(acc) = &who {
@@ -1153,7 +1153,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     y += 36.0 * s;
 
     if let Some(e) = &f.app.state.last_error {
-        paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), w::font(18.0 * s), f.t.danger, avail_w);
+        paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(18.0 * s), f.t.danger, avail_w);
         y += 30.0 * s;
     }
     y += 14.0 * s;
@@ -1420,7 +1420,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     y += 54.0 * s + 14.0 * s;
 
     if let Some(e) = &f.app.login.password_error {
-        paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), w::font(16.0 * s), f.t.danger, form_w);
+        paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), f.t.danger, form_w);
         y += 28.0 * s;
     } else {
         y += 6.0 * s;

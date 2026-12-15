@@ -3063,11 +3063,14 @@ impl Library {
                             }
                         }
                         ui.add_space(22.0);
+                        let history = crate::offline_ui::play_history(ctx.state, &ctx.local.accounts, id, installed.as_ref());
+                        if installed.is_some() || history.minutes.is_some() || history.last.is_some() {
+                            w::stat(ui, t, t!("Last played"), &history.last_label());
+                            ui.add_space(20.0);
+                            crate::offline_ui::playtime_stat(ui, t, ctx.state, id, &history);
+                            ui.add_space(20.0);
+                        }
                         if let Some(g) = &installed {
-                            w::stat(ui, t, t!("Last played"), &g.last_played.map(ui::ago).unwrap_or_else(|| t!("Never").to_string()));
-                            ui.add_space(20.0);
-                            crate::offline_ui::playtime_stat(ui, t, ctx.state, id, g.playtime_minutes);
-                            ui.add_space(20.0);
                             w::stat(ui, t, t!("Size"), &ui::bytes(g.size_on_disk));
                             // Where the game's Steam features come from (see docs/steam-compatibility.md).
                             // Worked out in the background: reading the install folder
@@ -5886,15 +5889,10 @@ impl crate::theme_renderer::LibraryHost for Library {
                     }
                 }
 
-                let minutes = finstalled
-                    .as_ref()
-                    .and_then(|g| g.playtime_minutes)
-                    .or_else(|| match ctx.state.player_games.get(&ctx.state.steam_id) {
-                        Some(Ok(list)) => list.iter().find(|g| g.app_id == *fid).map(|g| g.playtime_minutes),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                let played_str = if minutes > 0 { ui::playtime(minutes) } else { t!("Never").to_string() };
+                let history = crate::offline_ui::play_history(ctx.state, &ctx.local.accounts, *fid, finstalled.as_ref());
+                let played_str = if history.never { t!("Never").to_string() } else {
+                    history.minutes.map(ui::playtime).unwrap_or_else(|| "—".into())
+                };
                 let recent = ctx.state.player_games.get(&ctx.state.steam_id).and_then(|r| r.as_ref().ok())
                     .and_then(|games| games.iter().find(|g| g.app_id == *fid)).filter(|g| g.playtime_2weeks > 0)
                     .map(|g| format!("Last two weeks: {}", ui::playtime(g.playtime_2weeks)));

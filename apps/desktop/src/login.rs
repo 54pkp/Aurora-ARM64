@@ -9,6 +9,26 @@ use client::{Command, Guard, state::Phase};
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ui::{Theme, icons, widgets as w};
 
+/// Format only at display time. QR recovery and retry logic need the original error.
+pub(crate) fn login_error_text(message: &str) -> String {
+    if let Some(account) = message.strip_prefix("No saved login for ") {
+        return t!("No saved login for {account}", account = account);
+    }
+    if let Some(account) = message.strip_prefix("The saved sign-in for ")
+        .and_then(|s| s.strip_suffix(" isn't available. Sign in with your password."))
+    {
+        return t!("The saved sign-in for {account} isn't available. Sign in with your password.", account = account);
+    }
+    match message.split_once(": ") {
+        Some(("websocket", detail)) => t!("websocket: {detail}", detail = detail),
+        Some(("http", detail)) => t!("http: {detail}", detail = detail),
+        Some(("io", detail)) => t!("io: {detail}", detail = detail),
+        Some(("bad message", detail)) => t!("bad message: {detail}", detail = detail),
+        Some(("could not encrypt password", detail)) => t!("could not encrypt password: {detail}", detail = detail),
+        _ => i18n::tr_dyn(message),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LoginField {
     Account,
@@ -267,7 +287,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     });
     ui.add_space(22.0);
     if let Some(e) = &app.state.last_error {
-        ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), 13.0, t.danger)));
+        ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 13.0, t.danger)));
         ui.add_space(8.0);
     }
     let tile = vec2(124.0, 150.0);
@@ -418,7 +438,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                 );
                 if let Some(e) = &app.login.password_error {
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), 12.5, t.danger)).wrap());
+                    ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 12.5, t.danger)).wrap());
                 }
                 ui.add_space(if osk_open { 12.0 } else { 18.0 });
                 let ready = !app.login.account.trim().is_empty() && !app.login.password.is_empty();
@@ -611,7 +631,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
         w::autofocus(&field, app.login.code.is_empty());
         app.login.code = app.login.code.to_uppercase();
         if let Some(e) = &app.state.guard_error {
-            ui.label(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e)), 13.0, t.danger));
+            ui.label(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 13.0, t.danger));
         }
         ui.add_space(10.0);
         let ready = app.login.code.trim().len() == 5;
@@ -646,6 +666,16 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
 mod tests {
     use super::*;
     use crate::bigpicture::login::OskKey;
+
+    #[test]
+    fn login_errors_keep_runtime_values_and_unknown_diagnostics() {
+        let detail = "test: {detail}";
+        assert_eq!(login_error_text("http: test: {detail}"), t!("http: {detail}", detail = detail));
+        assert_eq!(login_error_text("No saved login for sample"), t!("No saved login for {account}", account = "sample"));
+        for msg in ["The saved sign-in for sample", "unknown: test", "request timed out"] {
+            assert_eq!(login_error_text(msg), i18n::tr_dyn(msg));
+        }
+    }
 
     #[test]
     fn stale_failure_cannot_reopen_a_cancelled_or_replaced_saved_account() {

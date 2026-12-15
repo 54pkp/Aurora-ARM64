@@ -374,7 +374,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 .map(String::from)
                 .or_else(|| inst.map(|g| g.name.clone()))
                 .unwrap_or_default();
-            Some((pid, name, inst.and_then(|g| g.playtime_minutes), inst.and_then(|g| g.last_played), true))
+            Some((pid, name, inst, true))
         })
         .or_else(|| {
             let rows = installed?;
@@ -382,10 +382,12 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let row = last.and_then(|(id, _, _)| rows.get(id))
                 .or_else(|| rows.iter().find(|(id, _)| !hidden.contains(id)).map(|(_, row)| row))?;
             let g = f.app.local.games.get(*row)?;
-            Some((g.app_id, g.name.clone(), g.playtime_minutes, last.map(|entry| entry.2), false))
+            Some((g.app_id, g.name.clone(), Some(g), false))
         });
-    match hero.clone() {
-        Some((id, name, minutes, last, is_running)) => {
+    let first = hero.as_ref().map(|h| h.0);
+    match hero {
+        Some((id, name, installed, is_running)) => {
+            let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, id, installed);
             bp.bg_want = Some(id);
             let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 430.0 * s));
             let (k, dy) = appear(ui, bp, 0);
@@ -401,22 +403,18 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             w::fade_down_rounded(&c, rect, Color32::from_black_alpha(170), 0.45, radius);
             let inner = rect.shrink(40.0 * s);
             let p = c.painter().clone();
-            let kicker = if is_running { t!("NOW PLAYING") } else if last.is_some() { t!("CONTINUE PLAYING") } else { t!("Installed") };
+            let kicker = if is_running { t!("NOW PLAYING") } else if history.last.is_some() { t!("CONTINUE PLAYING") } else { t!("Installed") };
             let kicker_col = if is_running { f.t.play } else { f.t.accent };
             p.text(inner.left_top(), Align2::LEFT_TOP, kicker, w::font_bold(18.0 * s), kicker_col);
             let logo = Rect::from_min_max(inner.left_top() + vec2(0.0, 40.0 * s), pos2(inner.left() + 560.0 * s, inner.bottom() - 150.0 * s));
             if !w::paint_contain(&c, logo, &art::logo(id), Align2::LEFT_BOTTOM) {
                 paint::wrapped(&p, pos2(logo.left(), logo.bottom() - 120.0 * s), &name, w::font_bold(50.0 * s), Color32::WHITE, 740.0 * s, 2);
             }
-            let account_minutes = f.app.state.player_games.get(&f.app.state.steam_id)
-                .and_then(|games| games.as_ref().ok())
-                .and_then(|games| games.iter().find(|g| g.app_id == id))
-                .map(|g| g.playtime_minutes);
             let mut facts = Vec::new();
-            if let Some(m) = minutes.max(account_minutes).filter(|m| *m > 0) {
+            if let Some(m) = history.minutes.filter(|m| *m > 0) {
                 facts.push(t!("{time} played", time = ui::playtime(m)));
             }
-            if let Some(l) = last {
+            if let Some(l) = history.last {
                 facts.push(t!("Last played {when}", when = ui::ago(l)));
             }
             p.text(pos2(inner.left(), inner.bottom() - 102.0 * s), Align2::LEFT_BOTTOM, facts.join("   ·   "), w::font_medium(20.0 * s), Color32::from_white_alpha(225));
@@ -458,7 +456,6 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     }
 
     // Recently played (semantic AppId-based focus IDs).
-    let first = hero.as_ref().map(|h| h.0);
     let shelf_games: Vec<(AppId, String, u64)> = recent.iter().filter(|g| Some(g.0) != first).take(20).cloned().collect();
     if !shelf_games.is_empty() {
         heading(ui, f, &mut y, t!("Recently played"));
@@ -1567,14 +1564,13 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     y += 72.0 * s + 44.0 * s;
 
     // Facts.
-    let played = installed.as_ref().and_then(|g| g.playtime_minutes).or_else(|| match f.app.state.player_games.get(&f.app.state.steam_id) {
-        Some(Ok(list)) => list.iter().find(|g| g.app_id == id).map(|g| g.playtime_minutes),
-        _ => None,
-    });
+    let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, id, installed.as_ref());
     let mut facts: Vec<(String, String)> = Vec::new();
-    facts.push((t!("Play time").into(), played.filter(|m| *m > 0).map(ui::playtime).unwrap_or_else(|| t!("None yet").into())));
-    let last = installed.as_ref().and_then(|g| g.last_played);
-    facts.push((t!("Last played").into(), last.map(ui::ago).unwrap_or_else(|| t!("Never").into())));
+    let played = if history.never { t!("None yet").into() } else {
+        history.minutes.map(ui::playtime).unwrap_or_else(|| "—".into())
+    };
+    facts.push((t!("Play time").into(), played));
+    facts.push((t!("Last played").into(), history.last_label()));
     if let Some(g) = &installed {
         facts.push((t!("Size").into(), ui::bytes(g.size_on_disk)));
     }
