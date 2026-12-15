@@ -384,12 +384,18 @@ impl WebInput {
         if std::mem::take(&mut draft.fresh) && !input.back {
             input = OskInput::default();
         }
+        let spelling = draft.osk.draft_spelling();
         let actions = draft.draw(ui, screen, s, t, now, input);
         active |= !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
         if active {
             draft.expires = at + IDLE_TIMEOUT;
         }
         let result = self.apply(focus, &actions, Instant::now());
+        if let Some(draft) = &mut self.draft
+            && draft.too_long
+        {
+            draft.osk.retry_rejected_word(spelling, &actions);
+        }
         if !actions.is_empty() || !self.is_open() {
             ui.ctx().request_repaint();
         } else if let Some(draft) = &self.draft {
@@ -674,6 +680,28 @@ mod tests {
         pad.editor.draft.as_mut().unwrap().expires = Instant::now();
         assert!(pad.frame(&[Press::Rt], true).is_none());
         assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn rejected_word_preserves_its_page_for_a_shorter_choice() {
+        let mut pad = Pad::default();
+        let mut msg = request();
+        msg["maxLength"] = json!(3);
+        msg["value"] = json!("A旧中");
+        msg["selectionEnd"] = json!(2);
+        assert!(pad.editor.open(1, &msg));
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::A);
+        pad.type_letters("fa");
+        pad.press(Press::Rb);
+        pad.press(Press::Rb);
+        pad.press(Press::Rt);
+        let d = pad.editor.draft.as_ref().unwrap();
+        assert!(d.too_long && d.value == "A旧中");
+        assert_eq!(d.osk.demo_composition(), Some(("fa", 3)));
+        pad.press(Press::Lb);
+        pad.press(Press::Rt);
+        assert_eq!(pad.frame(&[Press::Rt], true).unwrap().value, "A阀中");
     }
 
     #[test]

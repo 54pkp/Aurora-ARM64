@@ -37,14 +37,11 @@ fn trace_log(msg: std::fmt::Arguments<'_>) {
     }
 }
 
-fn cstr_preview(ptr: *const c_char) -> String {
-    if ptr.is_null() {
-        return "<null>".to_string();
-    }
-    match unsafe { CStr::from_ptr(ptr) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => "<non-utf8>".to_string(),
-    }
+// Match the helper's non-empty LOAD requirement before starting a process.
+// Never turn a conversion diagnostic into a navigation target.
+fn load_target(url: &CStr) -> Option<&str> {
+    let target = url.to_str().ok()?.trim();
+    (!target.is_empty()).then_some(target)
 }
 
 const K_I_STEAM_API_CALL_COMPLETED: i32 = 703;
@@ -123,6 +120,7 @@ enum QueuedCallback {
 
 #[allow(dead_code)]
 struct DeliveringCallback {
+    pipe: i32,
     /// Kept alive until `Steam_FreeLastCallback` so `pch_url` pointers remain valid.
     _url: Option<CString>,
 }
@@ -181,9 +179,7 @@ impl ShimState {
         if self.completed.len() >= MAX_COMPLETED {
             if let Some((expired, _)) = self.completed.pop_front() {
                 // Never advertise a BrowserReady result we can no longer return.
-                self.pending.retain(|ev| {
-                    !matches!(ev, QueuedCallback::ApiCallCompleted(c) if c.h_async_call == expired)
-                });
+                self.remove_ready_notice(expired);
             }
         }
         self.completed.push_back((call, handle));
@@ -192,6 +188,21 @@ impl ShimState {
             i_callback: K_I_HTML_BROWSER_READY,
             cub_param: 4,
         }));
+    }
+
+    fn remove_ready_notice(&mut self, call: u64) {
+        self.pending.retain(|ev| {
+            !matches!(ev, QueuedCallback::ApiCallCompleted(c) if c.h_async_call == call)
+        });
+    }
+
+    fn take_ready(&mut self, call: u64) -> Option<u32> {
+        let pos = self.completed.iter().position(|(c, _)| *c == call)?;
+        let handle = self.completed.remove(pos)?.1;
+        // Polling can consume this call before the next callback pump.
+        self.remove_ready_notice(call);
+        self.views.insert(handle, View::new());
+        Some(handle)
     }
 
     fn discard_pending(&mut self, id: u32) {
@@ -262,7 +273,7 @@ static mut DELIVERING_FINISHED: HtmlFinishedRequest = HtmlFinishedRequest {
     pch_page_title: std::ptr::null(),
 };
 
-fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
+fn pop_next_callback(pipe: i32) -> Option<(i32, *mut u8, i32)> {
     let mut st = STATE.lock().ok()?;
     if st.delivering.is_some() {
         return None;
@@ -272,7 +283,7 @@ fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
     // is None and remain untouched until `Steam_FreeLastCallback` clears it.
     match ev {
         QueuedCallback::ApiCallCompleted(payload) => {
-            st.delivering = Some(DeliveringCallback { _url: None });
+            st.delivering = Some(DeliveringCallback { pipe, _url: None });
             unsafe {
                 DELIVERING_API_CALL = payload;
                 Some((
@@ -284,7 +295,7 @@ fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
         }
         QueuedCallback::StartRequest { handle, url, is_redirect } => {
             let url_ptr = url.as_ptr();
-            st.delivering = Some(DeliveringCallback { _url: Some(url) });
+            st.delivering = Some(DeliveringCallback { pipe, _url: Some(url) });
             unsafe {
                 DELIVERING_START = HtmlStartRequest {
                     un_browser_handle: handle,
@@ -302,7 +313,7 @@ fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
         }
         QueuedCallback::UrlChanged { handle, url, is_redirect } => {
             let url_ptr = url.as_ptr();
-            st.delivering = Some(DeliveringCallback { _url: Some(url) });
+            st.delivering = Some(DeliveringCallback { pipe, _url: Some(url) });
             unsafe {
                 DELIVERING_URL = HtmlUrlChanged {
                     un_browser_handle: handle,
@@ -321,7 +332,7 @@ fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
         }
         QueuedCallback::FinishedRequest { handle, url } => {
             let url_ptr = url.as_ptr();
-            st.delivering = Some(DeliveringCallback { _url: Some(url) });
+            st.delivering = Some(DeliveringCallback { pipe, _url: Some(url) });
             unsafe {
                 DELIVERING_FINISHED = HtmlFinishedRequest {
                     un_browser_handle: handle,
@@ -336,7 +347,7 @@ fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
             }
         }
         QueuedCallback::CloseBrowser { handle } => {
-            st.delivering = Some(DeliveringCallback { _url: None });
+            st.delivering = Some(DeliveringCallback { pipe, _url: None });
             unsafe {
                 DELIVERING_CLOSE = HtmlCloseBrowser { un_browser_handle: handle };
                 Some((
@@ -349,17 +360,21 @@ fn pop_next_callback() -> Option<(i32, *mut u8, i32)> {
     }
 }
 
-fn finish_delivering() -> bool {
+fn finish_delivering(pipe: i32) -> bool {
     let Ok(mut st) = STATE.lock() else { return false };
-    st.delivering.take().is_some()
+    st.release_callback(pipe)
+}
+
+impl ShimState {
+    fn release_callback(&mut self, pipe: i32) -> bool {
+        // Another pipe can receive a real callback during a synthetic borrow.
+        // Its FreeLastCallback must reach Steam without dropping our URL.
+        self.delivering.take_if(|cb| cb.pipe == pipe).is_some()
+    }
 }
 
 fn take_api_call_result(call: u64) -> Option<u32> {
-    let mut st = STATE.lock().ok()?;
-    let pos = st.completed.iter().position(|(c, _)| *c == call)?;
-    let handle = st.completed.remove(pos)?.1;
-    st.views.insert(handle, View::new());
-    Some(handle)
+    STATE.lock().ok()?.take_ready(call)
 }
 
 fn has_api_call_result(call: u64) -> bool {
@@ -422,18 +437,52 @@ fn trace_kind(line: &str) -> &'static str {
 
 fn failure_hint(line: &str) -> Option<&'static str> {
     match line {
+        "ERROR STARTUP" => Some("Web helper exited before startup. Check the runtime package."),
+        "ERROR PIPE" => Some("The web helper connection closed. Reopen the web view to retry."),
         "ERROR SPAWN" => Some("Cannot start aurora-html-helper. Check the application package."),
         "ERROR WEBKIT" => Some("Web view unavailable. Check GTK 3 and WebKitGTK 4.1 or 4.0."),
         "ERROR DISPLAY" => Some("Web view unavailable. GTK could not connect to the display."),
         "ERROR INPUT" => Some("Web view unavailable. Cannot start the command reader."),
+        "ERROR RENDERER" => Some("The web process stopped. Reopen the web view to retry."),
         "ERROR WINDOW" => Some("Web view unavailable. Could not create the window."),
         _ => None,
     }
 }
 
-fn report_failure(line: &str) {
-    if let Some(hint) = failure_hint(line) {
+fn report_failure(hint: Option<&str>) {
+    if let Some(hint) = hint {
         let _ = writeln!(std::io::stderr(), "Aurora: {hint}");
+    }
+}
+
+// A process can die halfway through FINISHED. A trailing fragment is not
+// an event: all helper replies, including CLOSED, are newline terminated.
+fn next_reply<'a>(reader: &mut impl BufRead, buf: &'a mut String) -> Option<&'a str> {
+    buf.clear();
+    reader.read_line(buf).ok()?;
+    buf.strip_suffix('\n').map(|line| line.trim_end_matches('\r'))
+}
+
+fn navigation_reply(handle: u32, line: &str) -> Option<QueuedCallback> {
+    let (kind, payload) = line.split_once(' ')?;
+    let url = |s: &str| CString::new(s).ok().filter(|s| !s.as_bytes().is_empty());
+    match kind {
+        "FINISHED" => Some(QueuedCallback::FinishedRequest { handle, url: url(payload)? }),
+        "START" | "URL" => {
+            let (redirect, value) = payload.split_once(' ')?;
+            let is_redirect = match redirect {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            let url = url(value)?;
+            Some(if kind == "START" {
+                QueuedCallback::StartRequest { handle, url, is_redirect }
+            } else {
+                QueuedCallback::UrlChanged { handle, url, is_redirect }
+            })
+        }
+        _ => None,
     }
 }
 
@@ -474,37 +523,19 @@ fn spawn_helper_for(handle: u32, initial_size: (u32, u32), owner: Arc<()>) -> Op
             return;
         }
         drop(started);
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let line = line.trim_end_matches(['\r', '\n']);
+        // A launcher may start but fail before exec'ing the actual helper.
+        // Keep only constant hints, never untrusted process output.
+        let mut failure = failure_hint("ERROR STARTUP");
+        let mut reader = BufReader::new(stdout);
+        let mut buf = String::new();
+        while let Some(line) = next_reply(&mut reader, &mut buf) {
             trace_log(format_args!("helper[{handle}] -> {}", trace_kind(line)));
-            if let Some(rest) = line.strip_prefix("START ") {
-                if let Some((redir, url)) = rest.split_once(' ') {
-                    if let Ok(c_url) = CString::new(url) {
-                        publish(handle, &reader_owner, QueuedCallback::StartRequest {
-                            handle,
-                            url: c_url,
-                            is_redirect: redir == "1",
-                        });
-                    }
-                }
-            } else if let Some(rest) = line.strip_prefix("URL ") {
-                if let Some((redir, url)) = rest.split_once(' ') {
-                    if let Ok(c_url) = CString::new(url) {
-                        publish(handle, &reader_owner, QueuedCallback::UrlChanged {
-                            handle,
-                            url: c_url,
-                            is_redirect: redir == "1",
-                        });
-                    }
-                }
-            } else if let Some(url) = line.strip_prefix("FINISHED ") {
-                if let Ok(c_url) = CString::new(url) {
-                    publish(handle, &reader_owner, QueuedCallback::FinishedRequest { handle, url: c_url });
-                }
+            if let Some(event) = navigation_reply(handle, line) {
+                publish(handle, &reader_owner, event);
+            } else if line == "READY" {
+                failure = None;
             } else if line.starts_with("ERROR ") {
-                report_failure(line);
+                failure = failure_hint(line).or(failure);
             } else if line == "CLOSED" {
                 break;
             }
@@ -514,6 +545,8 @@ fn spawn_helper_for(handle: u32, initial_size: (u32, u32), owner: Arc<()>) -> Op
         if let Ok(mut map) = helpers().lock() {
             if retire_helper(&mut map, handle, &reader_owner) {
                 publish(handle, &reader_owner, QueuedCallback::CloseBrowser { handle });
+                drop(map);
+                report_failure(failure);
             }
         }
         let _ = child.wait();
@@ -568,12 +601,16 @@ fn send_helper(
     if let Ok(mut map) = helpers().lock() {
         if retire_helper(&mut map, handle, &owner) {
             publish(handle, &owner, QueuedCallback::CloseBrowser { handle });
+            drop(map);
+            report_failure(failure_hint("ERROR PIPE"));
         }
     }
 }
 
-fn close_pipe(proc: HelperProc) {
-    if let Ok(mut writer) = proc.stdin.lock() {
+fn close_pipe<W: Write>(proc: HelperProc<Arc<Mutex<W>>>) {
+    // Never queue shutdown behind a blocked LOAD. After retirement any
+    // remaining writer drops the final handle, which the helper sees as EOF.
+    if let Ok(mut writer) = proc.stdin.try_lock() {
         send_line(&mut *writer, format_args!("CLOSE"));
     }
 }
@@ -590,7 +627,8 @@ fn helper_load_url(handle: u32, url: &str) {
         if let Some(proc) = spawn_helper_for(handle, size, owner.clone()) {
             map.insert(handle, proc);
         } else {
-            report_failure("ERROR SPAWN");
+            drop(map);
+            report_failure(failure_hint("ERROR SPAWN"));
             publish(handle, &owner, QueuedCallback::CloseBrowser { handle });
             return;
         }
@@ -663,7 +701,9 @@ extern "C" fn html_remove_browser(_self: *mut c_void, handle: u32) {
 extern "C" fn html_load_url(_self: *mut c_void, handle: u32, url: *const c_char, _post: *const c_char) {
     trace_log(format_args!("ISteamHTMLSurface::LoadURL(handle={handle})"));
     if !url.is_null() {
-        helper_load_url(handle, &cstr_preview(url));
+        if let Some(target) = load_target(unsafe { CStr::from_ptr(url) }) {
+            helper_load_url(handle, target);
+        }
     }
 }
 
@@ -1030,7 +1070,7 @@ unsafe extern "C" fn my_create_interface(name: *const c_char, rc: *mut c_int) ->
 
 unsafe extern "C" fn my_bget_callback(pipe: i32, msg: *mut CallbackMsg) -> u8 {
     if !msg.is_null() {
-        if let Some((cb_id, ptr, len)) = pop_next_callback() {
+        if let Some((cb_id, ptr, len)) = pop_next_callback(pipe) {
             trace_log(format_args!("Steam_BGetCallback(pipe={}) -> synthetic cb={} len={}", pipe, cb_id, len));
             unsafe {
                 (*msg).h_steam_user = 1;
@@ -1050,7 +1090,7 @@ unsafe extern "C" fn my_bget_callback(pipe: i32, msg: *mut CallbackMsg) -> u8 {
 }
 
 unsafe extern "C" fn my_free_last_callback(pipe: i32) {
-    if finish_delivering() {
+    if finish_delivering(pipe) {
         return;
     }
     let real = REAL_FREE_CB.load(Ordering::Acquire);
@@ -1272,6 +1312,9 @@ mod tests {
 
     #[test]
     fn helper_failed_start_closes_once_and_can_retry() {
+        assert!(failure_hint("ERROR RENDERER").is_some());
+        assert!(failure_hint("ERROR STARTUP").is_some());
+        assert!(failure_hint("ERROR PIPE").is_some());
         let mut st = ShimState::default();
         let owner = Arc::new(());
         st.views.insert(7, View::new());
@@ -1328,6 +1371,79 @@ mod tests {
         assert!(matches!(st.pending.pop_front(), Some(QueuedCallback::CloseBrowser { handle: 100 })));
         assert!(matches!(st.pending.front(), Some(QueuedCallback::ApiCallCompleted(c)) if c.h_async_call == 2));
         assert_eq!(st.completed.front(), Some(&(2, 2)));
+    }
+
+    #[test]
+    fn helper_foreign_pipe_cannot_release_borrowed_url() {
+        let mut st = ShimState::default();
+        st.delivering = Some(DeliveringCallback {
+            pipe: 7,
+            _url: Some(CString::new("fixture").unwrap()),
+        });
+        assert!(!st.release_callback(8));
+        assert!(st.delivering.as_ref().unwrap()._url.is_some());
+        assert!(st.release_callback(7));
+        assert!(!st.release_callback(7));
+    }
+
+    #[test]
+    fn helper_poll_before_pump_leaves_only_the_other_ready_notice() {
+        let mut st = ShimState::default();
+        st.queue_ready(101, 5);
+        st.queue_ready(102, 6);
+        assert_eq!(st.take_ready(102), Some(6));
+        assert_eq!(st.take_ready(102), None);
+        assert_eq!(st.pending.len(), 1);
+        assert!(matches!(st.pending.front(), Some(QueuedCallback::ApiCallCompleted(c)) if c.h_async_call == 101));
+        assert_eq!(st.take_ready(101), Some(5));
+        assert!(st.pending.is_empty());
+    }
+
+    #[test]
+    fn helper_invalid_load_never_spawns_a_hidden_window() {
+        assert_eq!(load_target(c" \r\n\t"), None);
+        assert_eq!(load_target(c"\xff"), None);
+        assert_eq!(load_target(c" fixture "), Some("fixture"));
+    }
+
+    #[test]
+    fn helper_cancel_skips_busy_writer_but_closes_idle_pipe() {
+        let input = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let proc = || HelperProc {
+            owner: Arc::new(()),
+            stdin: input.clone(),
+            last_size: (700, 720),
+        };
+        {
+            let busy = input.lock().unwrap();
+            close_pipe(proc());
+            assert!(busy.is_empty());
+            assert_eq!(Arc::strong_count(&input), 1);
+        }
+        close_pipe(proc());
+        assert_eq!(input.lock().unwrap().as_slice(), b"CLOSE\n");
+    }
+
+    #[test]
+    fn helper_partial_exit_cannot_complete_navigation() {
+        let mut st = ShimState::default();
+        let owner = Arc::new(());
+        st.queue_ready(1, 7);
+        let id = st.take_ready(1).unwrap();
+        st.begin_load(id, &owner);
+        let mut input = &b"START 0 first\r\nURL bad junk\nURL 1 next\nFINISHED truncated"[..];
+        let mut buf = String::new();
+        while let Some(line) = next_reply(&mut input, &mut buf) {
+            if let Some(event) = navigation_reply(id, line) {
+                st.publish(id, &owner, event);
+            }
+        }
+        st.publish(id, &owner, QueuedCallback::CloseBrowser { handle: id });
+        assert!(matches!(st.pending.pop_front(), Some(QueuedCallback::StartRequest { is_redirect: false, .. })));
+        assert!(matches!(st.pending.pop_front(), Some(QueuedCallback::UrlChanged { is_redirect: true, .. })));
+        assert!(matches!(st.pending.pop_front(), Some(QueuedCallback::CloseBrowser { handle: 7 })));
+        assert!(st.pending.is_empty());
+        assert!(navigation_reply(id, "FINISHED final").is_some());
     }
 
     #[test]

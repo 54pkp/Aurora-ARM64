@@ -263,8 +263,12 @@ impl Editor {
             self.osk.caret,
             self.osk.selected_all,
         );
+        let spelling = self.osk.draft_spelling();
         let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
         if self.apply_actions(&actions) {
+            if self.too_long {
+                self.osk.retry_rejected_word(spelling, &actions);
+            }
             ui.ctx().request_repaint();
         }
     }

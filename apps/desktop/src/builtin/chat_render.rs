@@ -26,6 +26,23 @@ pub(crate) fn invite_tag(value: &str) -> u64 {
     HASHER.hash_one(value)
 }
 
+// Only for messages with a structured game invite. Render the card once,
+// retaining surrounding prose without displaying raw launch arguments.
+pub(crate) fn replace_game_links(text: &str, caption: &str) -> Option<String> {
+    let (before, mut link) = text.split_once("steam://run/")?;
+    let mut body = String::from(before);
+    body.push_str(caption);
+    loop {
+        let rest = &link[link.find(char::is_whitespace).unwrap_or(link.len())..];
+        let Some((between, next)) = rest.split_once("steam://run/") else {
+            body.push_str(rest);
+            return Some(body);
+        };
+        body.push_str(between);
+        link = next;
+    }
+}
+
 fn lightbox_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("aurora_chat_image_lightbox", viewport))
 }
@@ -132,6 +149,21 @@ fn media_context_menu(resp: egui::Response, url: &str) {
     });
 }
 
+// Carets snap to the nearest insertion point, including the next character.
+// Only activate a link when the pointer is over one of its actual glyphs.
+fn message_byte_at(galley: &egui::Galley, point: egui::Vec2) -> Option<usize> {
+    let mut first = 0;
+    for row in &galley.rows {
+        if row.min_y() <= point.y && point.y < row.max_y() {
+            let x = point.x - row.pos.x;
+            let column = row.glyphs.iter().position(|glyph| glyph.pos.x <= x && x < glyph.max_x())?;
+            return galley.text().char_indices().nth(first + column).map(|(byte, _)| byte);
+        }
+        first += row.char_count_including_newline().0;
+    }
+    None
+}
+
 /// Render selectable chat message text with highlighted, clickable `http(s)://` links.
 pub fn render_message_text(
     ui: &mut Ui,
@@ -176,21 +208,22 @@ pub fn render_message_text(
         job.append(&text[cursor..], 0.0, plain_fmt);
     }
 
+    // Share a single layout between the selectable label and pointer hit testing.
+    let linked = (!link_spans.is_empty()).then(|| ui.painter().layout_job(job.clone()));
     let resp = ui
         .scope(|ui| {
             ui.style_mut().interaction.selectable_labels = true;
-            ui.add(egui::Label::new(job.clone()).wrap().selectable(true))
+            let label = match &linked {
+                Some(galley) => egui::Label::new(galley.clone()),
+                None => egui::Label::new(job).wrap(),
+            };
+            ui.add(label.selectable(true))
         })
         .inner;
 
-    if !link_spans.is_empty() {
+    if let Some(galley) = linked {
         if let Some(pos) = resp.hover_pos() {
-            let mut hit_job = job;
-            hit_job.wrap.max_width = ui.available_width().max(resp.rect.width()).max(1.0);
-            let full_text = hit_job.text.clone();
-            let galley = ui.painter().layout_job(hit_job);
-            let c = galley.cursor_from_pos(pos - resp.rect.min);
-            let hovered_url = full_text.char_indices().nth(c.index.0).and_then(|(byte, _)| {
+            let hovered_url = message_byte_at(&galley, pos - resp.rect.min).and_then(|byte| {
                 link_spans
                     .iter()
                     .find(|(range, _)| range.contains(&byte))
@@ -378,6 +411,11 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
     }
 }
 
+pub(super) fn lightbox_open(ctx: &egui::Context) -> bool {
+    let id = lightbox_id(ctx.viewport_id());
+    ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).flatten().is_some()
+}
+
 /// Render the active chat image lightbox, if one was opened in this viewport context.
 pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     let id = lightbox_id(ctx.viewport_id());
@@ -387,7 +425,9 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     else {
         return;
     };
-    if links::validate_http_url(&lb.url).is_none() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        || links::validate_http_url(&lb.url).is_none()
+    {
         ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
         return;
     }
@@ -477,6 +517,57 @@ mod tests {
         clear_account_ui(&ctx);
         for id in [root, friends] {
             assert!(ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).is_none());
+        }
+    }
+
+    #[test]
+    fn multiline_link_hit_uses_glyphs_not_the_nearest_caret() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let prefix = "中文🙂\n]";
+            let text = format!("{prefix}https://example.invalid/x");
+            let galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                text.clone(), egui::FontId::proportional(14.0), Color32::WHITE, 700.0,
+            ));
+            let row = galley.rows.last().unwrap();
+            let y = row.rect().center().y;
+            let right_half = |index: usize| {
+                let glyph = &row.glyphs[index];
+                vec2(row.pos.x + glyph.pos.x + glyph.advance_width * 0.75, y)
+            };
+            assert_eq!(message_byte_at(&galley, right_half(0)), Some(prefix.len() - 1));
+            assert_eq!(message_byte_at(&galley, right_half(row.glyphs.len() - 1)), Some(text.len() - 1));
+            assert_eq!(message_byte_at(&galley, vec2(row.rect().right() + 20.0, y)), None);
+        });
+    }
+
+    #[test]
+    fn group_card_keeps_prose_without_repeating_launch_links() {
+        let text = "🙂\nsteam://run/9//+connect_lobby%207 后见 steam://run/9\n再见";
+        assert_eq!(replace_game_links(text, "").as_deref(), Some("🙂\n 后见 \n再见"));
+        assert_eq!(replace_game_links(text, "卡片").as_deref(), Some("🙂\n卡片 后见 \n再见"));
+        assert_eq!(replace_game_links("普通消息", ""), None);
+    }
+
+    #[test]
+    fn escape_closes_only_the_chat_preview_before_overlay_exit() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        for open in [true, false] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                if open { open_lightbox(ui.ctx(), "fixture".into(), None); }
+                show_lightbox(ui.ctx(), &theme);
+                assert!(!lightbox_open(ui.ctx()));
+                assert_eq!(ui.input(|i| i.key_pressed(Key::Escape)), !open);
+            });
         }
     }
 

@@ -260,6 +260,38 @@ fn active_payout(rows: &[model::MyListing], currency: i32) -> Option<u64> {
     (total != 0 && total <= i64::MAX as u64).then_some(total)
 }
 
+// Focus may be lost and regained within one GUI frame (e.g. app switching).
+pub(super) fn review_interrupted(ui: &Ui) -> bool {
+    ui.input(|i| i.key_pressed(egui::Key::Escape)
+        || !i.viewport().focused.unwrap_or(i.raw.focused)
+        || i.viewport().minimized == Some(true)
+        || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+}
+
+// An order can partially fill between two clicks without changing its ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CancelReview {
+    Listing(u64, AppId, String, String, i32, u64, u64, u64, ListingStatus),
+    BuyOrder(u64, AppId, String, String, i32, u64, u64, u64),
+}
+
+fn cancel_review(data: &model::MyListings, target: super::PendingCancel) -> Option<CancelReview> {
+    match target {
+        super::PendingCancel::Listing(id) => {
+            let mut rows = data.listings.iter().filter(|l| l.listing_id == id);
+            let l = rows.next()?;
+            rows.next().is_none().then(|| CancelReview::Listing(id, l.app_id, l.market_hash_name.clone(),
+                l.name.clone(), l.currency, l.buyer_pays, l.you_receive, l.amount, l.status))
+        }
+        super::PendingCancel::BuyOrder(id) => {
+            let mut rows = data.buy_orders.iter().filter(|o| o.order_id == id);
+            let o = rows.next()?;
+            rows.next().is_none().then(|| CancelReview::BuyOrder(id, o.app_id, o.market_hash_name.clone(),
+                o.name.clone(), o.currency, o.price, o.quantity, o.remaining))
+        }
+    }
+}
+
 // The decoder uses zero for omitted fields. Do not present those as free
 // orders or report a filled order when the remaining quantity is absent.
 fn order_labels(o: &model::BuyOrder) -> (String, String) {
@@ -666,6 +698,7 @@ impl Inventory {
         let sending = d.sending;
         let mut close = false;
         let reviewing = d.review.is_some();
+        let mut edit_sale = false;
         let mut clicked = false;
         let mut current = None;
         let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("sell-item", d.edit_id, reviewing))).show(ui.ctx(), |ui| {
@@ -735,16 +768,19 @@ impl Inventory {
             ui.add(egui::Label::new(w::text(t!("Steam may not ask for another confirmation. Check the details before submitting."), 13.0, t.away)).wrap());
             ui.horizontal_wrapped(|ui| {
                 close = !sending && w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
+                if reviewing && !sending {
+                    edit_sale = w::button(ui, t, None, t!("Edit sale"), w::Kind::Secondary, w::Size::Md).clicked();
+                }
                 let label = if sending { t!("Listing your item…") } else if reviewing { t!("Confirm sale") } else { t!("Review sale") };
                 ui.add_enabled_ui(current.is_some(), |ui| {
                     clicked = w::button(ui, t, Some(icons::TAG), label, w::Kind::Primary, w::Size::Md).clicked();
                 });
             });
         });
-        let cancel = close || modal.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused));
+        let cancel = close || modal.should_close() || review_interrupted(ui);
         if !sending && cancel {
             self.sell = None;
-        } else if let Some(sale) = consent(&mut d.review, current, ui.ctx().cumulative_frame_nr(), clicked, cancel)
+        } else if let Some(sale) = consent(&mut d.review, current, ui.ctx().cumulative_frame_nr(), clicked, cancel || edit_sale)
             && let Some(ticket) = ctx.state.inventory_access.clone()
         {
             d.sending = true;
@@ -768,6 +804,7 @@ impl Inventory {
     pub(super) fn listings_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let data = match &ctx.state.my_listings {
             None => {
+                self.confirm_cancel = None;
                 for _ in 0..5 {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
                     w::skeleton(ui, t, r.shrink2(vec2(0.0, 4.0)), t.corner_small());
@@ -792,6 +829,15 @@ impl Inventory {
         let listing_ids: Vec<u64> = data.listings.iter().map(|l| l.listing_id).collect();
         let order_ids: Vec<u64> = data.buy_orders.iter().map(|o| o.order_id).collect();
         self.reconcile_listings(&listing_ids, &order_ids);
+        let interrupted = review_interrupted(ui);
+        let review_id = ui.make_persistent_id(("cancel-review", ctx.state.steam_id));
+        if let Some(target) = self.confirm_cancel {
+            let current = cancel_review(&data, target);
+            if current.is_none() || current != ui.data(|d| d.get_temp::<CancelReview>(review_id)) {
+                self.confirm_cancel = None;
+                ctx.toast(t!("Market details changed. Review the entry again."));
+            }
+        }
         let owner = self.resolved_owner(ctx.state.steam_id);
         ui.horizontal(|ui| {
             if let Some(currency) = wallet_currency(ctx)
@@ -802,6 +848,7 @@ impl Inventory {
                 if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked()
                     && self.request_listings_refresh(Instant::now())
                 {
+                    self.confirm_cancel = None;
                     ctx.send(Command::LoadMyListings);
                 }
                 if w::button(ui, t, Some(icons::EXTERNAL), t!("Market history"), w::Kind::Ghost, w::Size::Sm).on_hover_text(t!("Opens in your browser")).clicked() {
@@ -866,10 +913,14 @@ impl Inventory {
                             });
                         });
                     });
-                    if busy || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)) {
+                    if (busy && armed) || interrupted {
                         self.confirm_cancel = None;
                     } else if arm {
-                        if self.arm_cancel(super::PendingCancel::Listing(id)) {
+                        let target = super::PendingCancel::Listing(id);
+                        if let Some(snapshot) = cancel_review(&data, target)
+                            && self.arm_cancel(target)
+                        {
+                            ui.data_mut(|d| d.insert_temp(review_id, snapshot));
                             self.cancel_frame = ui.ctx().cumulative_frame_nr();
                         }
                     } else if disarm {
@@ -910,10 +961,14 @@ impl Inventory {
                         }
                         ui.label(w::text_bold(price, 14.0, t.text));
                     });
-                    if busy || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)) {
+                    if (busy && armed) || interrupted {
                         self.confirm_cancel = None;
                     } else if arm {
-                        if self.arm_cancel(super::PendingCancel::BuyOrder(id)) {
+                        let target = super::PendingCancel::BuyOrder(id);
+                        if let Some(snapshot) = cancel_review(&data, target)
+                            && self.arm_cancel(target)
+                        {
+                            ui.data_mut(|d| d.insert_temp(review_id, snapshot));
                             self.cancel_frame = ui.ctx().cumulative_frame_nr();
                         }
                     } else if disarm {
@@ -955,13 +1010,33 @@ fn market_link(ui: &mut Ui, t: &Theme) -> bool {
         .clicked()
 }
 
-/// Average sale price over time, with a range switch. Steam reports recent
+// History reports median prices. Missing purchase counts decode to zero.
+// Keep the chart's unit fallback weight separate from reported volume.
+fn history_points(history: &[(u64, f64, u32)], days: u64) -> Vec<(u64, f64, Option<u64>)> {
+    let valid = history.iter().filter(|h| h.1.is_finite() && (0.0..=1e12).contains(&h.1));
+    let last = valid.clone().map(|h| h.0).max().unwrap_or(0);
+    let bucket = if days > 0 && days <= 7 { 6 * 3600 } else { 86_400 };
+    let mut buckets = std::collections::BTreeMap::new();
+    for &(time, median, count) in valid {
+        if days != 0 && last - time > days.saturating_mul(86_400) {
+            continue;
+        }
+        let entry = buckets.entry(time / bucket * bucket).or_insert((0.0, 0.0, Some(0u64)));
+        let weight = count.max(1) as f64;
+        entry.1 += weight;
+        entry.0 += (median - entry.0) * (weight / entry.1);
+        entry.2 = entry.2.filter(|_| count != 0).and_then(|n| n.checked_add(u64::from(count)));
+    }
+    buckets.into_iter().map(|(time, (price, _, sold))| (time, price, sold)).collect()
+}
+
+/// Average of median sale prices over time, with a range switch. Steam reports recent
 /// sales hour by hour; they're grouped (per day, or per 6 hours for a week)
 /// so the line shows the trend instead of every single sale.
 fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     let id = ui.scope_id().with("price-range");
     let mut days: u64 = ui.data(|d| d.get_temp(id)).unwrap_or(30);
-    ui.label(w::text_semibold(t!("Average sale price"), 12.5, t.text_dim));
+    ui.label(w::text_semibold(t!("Average of median sale prices"), 12.5, t.text_dim));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (d, label) in [(7u64, "1W"), (30, "1M"), (90, "3M"), (365, "1Y"), (0, t!("All"))] {
@@ -972,28 +1047,7 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     });
     ui.data_mut(|d| d.insert_temp(id, days));
 
-    let last = p.history.iter().map(|h| h.0).max().unwrap_or(0);
-    let bucket: u64 = if days > 0 && days <= 7 { 6 * 3600 } else { 86_400 };
-    // (bucket start -> (weighted average price, units sold)), ordered by timestamp.
-    let mut buckets: std::collections::BTreeMap<u64, (f64, u32)> = std::collections::BTreeMap::new();
-    for h in p
-        .history
-        .iter()
-        .filter(|h| h.1.is_finite() && h.1 >= 0.0 && h.1 <= 1e12 && (days == 0 || h.0.saturating_add(days.saturating_mul(86_400)) >= last))
-    {
-        let key = h.0 / bucket * bucket;
-        let weight = h.2.max(1) as f64;
-        buckets
-            .entry(key)
-            .and_modify(|pt| {
-                let total = pt.1.max(1) as f64;
-                let sum = total + weight;
-                pt.0 = pt.0 * (total / sum) + h.1 * (weight / sum);
-                pt.1 = pt.1.saturating_add(h.2.max(1));
-            })
-            .or_insert((h.1, h.2.max(1)));
-    }
-    let points: Vec<(u64, f64, u32)> = buckets.into_iter().map(|(k, (avg, cnt))| (k, avg, cnt)).collect();
+    let points = history_points(&p.history, days);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, t.corner_small(), t.raised);
@@ -1012,7 +1066,7 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     let hi = (top + span * 0.15).max(lo + 0.01);
     let inner = Rect::from_min_max(rect.min + vec2(8.0, 20.0), rect.max - vec2(8.0, 18.0));
     let (t0, t1) = (points[0].0 as f64, points[points.len() - 1].0 as f64);
-    let at = |h: &(u64, f64, u32)| {
+    let at = |h: &(u64, f64, Option<u64>)| {
         let x = inner.left() + ((h.0 as f64 - t0) / (t1 - t0).max(1.0)) as f32 * inner.width();
         let y = inner.bottom() - (((h.1.min(hi) - lo) / (hi - lo)) as f32) * inner.height();
         pos2(x, y)
@@ -1038,7 +1092,10 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
         let h = points[i];
         painter.vline(line[i].x, inner.y_range(), Stroke::new(1.0, t.text_faint.gamma_multiply(0.5)));
         painter.circle_filled(line[i], 4.0, t.accent);
-        let label = format!("{} · {} · {}", ui::date(h.0), cents(h.1), t!("{n} sold", n = h.2));
+        let label = match h.2 {
+            Some(n) => format!("{} · {} · {}", ui::date(h.0), cents(h.1), t!("{n} sold", n = n)),
+            None => format!("{} · {}", ui::date(h.0), cents(h.1)),
+        };
         painter.text(pos2(rect.center().x, rect.top() + 4.0), Align2::CENTER_TOP, label, w::font_semibold(11.0), t.text);
     }
 }
@@ -1091,6 +1148,36 @@ mod write_tests {
         row.status = ListingStatus::Active;
         row.you_receive = 0;
         assert_eq!(active_payout(&[row], 23), None);
+    }
+
+    #[test]
+    fn returning_to_editor_needs_new_sale_review() {
+        let quote = sample();
+        let mut review = Some((quote, 1));
+        assert_eq!(consent(&mut review, Some(quote), 2, true, true), None);
+        assert!(review.is_none());
+        assert_eq!(consent(&mut review, Some(quote), 3, true, false), None);
+        assert_eq!(review, Some((quote, 3)));
+    }
+
+    #[test]
+    fn partial_fill_or_replacement_invalidates_cancel_review() {
+        let mut data = model::MyListings::default();
+        data.buy_orders.push(model::BuyOrder { order_id: 9, quantity: 4, remaining: 3, ..Default::default() });
+        let target = super::super::PendingCancel::BuyOrder(9);
+        let initial = cancel_review(&data, target).unwrap();
+        data.buy_orders[0].remaining = 2;
+        assert_ne!(Some(initial), cancel_review(&data, target));
+        data.buy_orders.push(data.buy_orders[0].clone());
+        assert!(cancel_review(&data, target).is_none());
+    }
+
+    #[test]
+    fn history_weights_do_not_invent_sales() {
+        let rows = [(1, 1.0, 3), (2, 5.0, 0), (86_400, 4.0, 2), (u64::MAX, f64::NAN, 1)];
+        assert_eq!(history_points(&rows, 7), [(0, 2.0, None), (86_400, 4.0, Some(2))]);
+        let large = [(1, 1.0, u32::MAX), (2, 1.0, 1)];
+        assert_eq!(history_points(&large, 30)[0].2, Some(1u64 << 32));
     }
 
     fn sample() -> SaleReview {

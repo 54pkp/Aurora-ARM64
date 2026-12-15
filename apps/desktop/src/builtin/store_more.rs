@@ -77,15 +77,35 @@ pub struct WishView {
 
 impl WishView {
     pub(super) fn cancel_edit(&mut self) {
+        self.heart_pending = false;
+        self.cancel_ranking();
+    }
+
+    fn cancel_ranking(&mut self) {
         self.drag = None;
         self.rank_edit = None;
         self.rows.clear();
         self.reorderable = false;
-        self.heart_pending = false;
+    }
+}
+
+// Store::reset_locale_cache retires metadata workers, but a gift picker and
+// its per-friend results may otherwise survive that reset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CartRegion {
+    owner: SteamId,
+    country: String,
+    currency: Option<i32>,
+}
+
+impl CartRegion {
+    fn current(ctx: &Ctx, country: &str) -> Self {
+        Self { owner: ctx.state.steam_id, country: country.to_owned(), currency: ctx.state.wallet.map(|w| w.1) }
     }
 }
 
 pub struct Gift {
+    region: CartRegion,
     pub app: AppId,
     pub package: u32,
     pub name: String,
@@ -110,13 +130,6 @@ impl Store {
     // ---------- browse ----------
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let mut f = self.filters.clone();
-        f.hidden_descriptors = self.hidden.iter().copied().collect();
-        if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
-            let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
-            let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });
-            self.query = Some((f.clone(), self.browse_page, slot));
-        }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.vertical(|ui| {
@@ -124,6 +137,14 @@ impl Store {
                 self.filter_panel(ui, t);
             });
             ui.vertical(|ui| {
+                // Resolve the page after filters reset pagination, before exposing any rows.
+                let mut f = self.filters.clone();
+                f.hidden_descriptors = self.hidden.iter().copied().collect();
+                if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
+                    let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
+                    let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });
+                    self.query = Some((f.clone(), self.browse_page, slot));
+                }
                 let Some((_, _, slot)) = &self.query else { return };
                 match snapshot(slot) {
                     None => w::loading(ui, t, t!("Searching…")),
@@ -147,7 +168,8 @@ impl Store {
                             ui.add_space(8.0);
                         }
                         for it in &items {
-                            if self.result_row(ui, t, ctx, it, None) {
+                            let key = ("browse-item", ctx.state.steam_id, it.app_id, it.package_id);
+                            if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, None)).inner {
                                 self.open(View::App(it.app_id));
                             }
                             ui.add_space(6.0);
@@ -562,6 +584,15 @@ impl Store {
         }
         let rank_of: std::collections::HashMap<AppId, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let total_ranked = order.len();
+        let items = wishlist_catalog(&rank_of, &items);
+        if items.len() < rank_of.len() {
+            let missing = rank_of.len() - items.len();
+            ui.add(egui::Label::new(w::text(t!("Store details unavailable for {n} wishlist entries.", n = missing), 13.5, t.text_dim)).wrap());
+            if items.is_empty() {
+                self.wish.cancel_ranking();
+                return;
+            }
+        }
         let on_sale = items.iter().filter(|i| i.price.discount > 0).count();
 
         let side_w = 240.0;
@@ -594,7 +625,7 @@ impl Store {
 
         let q = self.wish.query.trim().to_lowercase();
         let mut shown: Vec<_> = items
-            .iter()
+            .into_iter()
             .filter(|i| model::contains_ignore_case(&i.name, &q))
             .filter(|i| match self.wish.platform {
                 1 => i.platforms.0,
@@ -654,6 +685,7 @@ impl Store {
             });
             ui.vertical(|ui| {
                 if shown.is_empty() {
+                    self.wish.cancel_ranking();
                     w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try changing or clearing your filters."));
                     return;
                 }
@@ -683,7 +715,8 @@ impl Store {
                 } else {
                     for it in &shown {
                         let rank = if self.wish.reorderable { rank_of.get(&it.app_id).map(|&pos| (pos, total_ranked)) } else { None };
-                        if self.result_row(ui, t, ctx, it, rank) {
+                        let key = ("wish-item", ctx.state.steam_id, it.app_id, it.package_id);
+                        if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, rank)).inner {
                             self.open(View::App(it.app_id));
                         }
                         ui.add_space(6.0);
@@ -696,6 +729,15 @@ impl Store {
 
     fn wish_drag(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, order: &[AppId], shown: &[&QueryItem]) {
         let Some(dragged) = self.wish.drag else { return };
+        // Losing the pointer (or returning after the release) is not a drop.
+        let valid = ui.input(|i| (i.pointer.primary_down() || i.pointer.primary_released())
+            && !i.key_pressed(egui::Key::Escape) && i.viewport().focused.unwrap_or(i.raw.focused)
+            && i.viewport().minimized != Some(true)
+            && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        if !valid || !self.wish.reorderable {
+            self.wish.drag = None;
+            return;
+        }
         let Some(pos) = ui.ctx().pointer_latest_pos() else {
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.wish.drag = None;
@@ -703,11 +745,14 @@ impl Store {
             return;
         };
         let rows = &self.wish.rows;
-        let Some(&(first_id, first_rank, first_rect)) = rows.first() else {
+        let Some(&(_, _, first_rect)) = rows.first() else {
             self.wish.drag = None;
             return;
         };
-        let _ = first_id;
+        let Some(from_rank) = rows.iter().find(|(id, _, _)| *id == dragged).map(|(_, rank, _)| *rank) else {
+            self.wish.drag = None;
+            return;
+        };
         // Pick insertion index and indicator Y from pointer Y vs row midpoints.
         let mut target = rows.last().map(|(_, r, _)| r + 1).unwrap_or(order.len());
         let mut line_y = rows.last().map(|(_, _, r)| r.bottom() + 3.0).unwrap_or(first_rect.top());
@@ -718,7 +763,6 @@ impl Store {
                 break;
             }
         }
-        let from_rank = rows.iter().find(|(id, _, _)| *id == dragged).map(|(_, r, _)| *r).unwrap_or(first_rank);
         let final_to = if target > from_rank { target.saturating_sub(1) } else { target };
 
         // Draw accent drop line across the row column.
@@ -862,7 +906,7 @@ impl Store {
                 }
                 for line in lines {
                     let name = Self::cart_label(line, &titles);
-                    ui.label(w::text(format!("{name}   {}", line.price), 15.0, t.text));
+                    ui.label(w::text(format!("{name}   {}", cart_price(&line.price)), 15.0, t.text));
                 }
             }
             return;
@@ -882,6 +926,7 @@ impl Store {
             w::empty(ui, t, icons::CART, t!("Your cart is empty"), t!("Add games from the store; it's the same cart as on Steam's website."));
             return;
         }
+        ui.label(w::text(t!("Cart prices are from when each copy was added."), 13.0, t.text_dim));
         let pkgs: Vec<u32> = lines.iter().map(|l| l.package_id).collect();
         if self.cart_names.as_ref().is_none_or(|(k, _)| *k != pkgs) {
             let (api, p2) = (self.api.clone(), pkgs.clone());
@@ -895,7 +940,7 @@ impl Store {
             let name = package_title(l.package_id, Some(&name));
             let owned = app != 0 && self.owned.contains(&app);
             let same: Vec<model::CartLine> = lines.iter().filter(|x| x.package_id == l.package_id).cloned().collect();
-            if let Some(a) = cart_row(ui, t, ctx, l, &same, &name, &art, None, owned) {
+            if let Some(a) = cart_row(ui, t, ctx, l, &same, &name, &art, owned) {
                 acts.push((a, app, l.package_id, name.clone()));
             }
             ui.add_space(6.0);
@@ -908,8 +953,17 @@ impl Store {
             return;
         }
         ui.add_space(10.0);
+        let region_id = ui.make_persistent_id("cart-browser-region");
+        if self.cart_browser.is_some()
+            && ui.data(|d| d.get_temp::<CartRegion>(region_id)) != Some(CartRegion::current(ctx, &self.locale.0))
+        {
+            self.cart_browser = None;
+            ctx.toast(t!("Store region or currency changed. Review your cart again."));
+            return;
+        }
         if self.cart_browser.is_none() {
             if w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg).clicked() {
+                ui.data_mut(|d| d.insert_temp(region_id, CartRegion::current(ctx, &self.locale.0)));
                 self.cart_browser = ctx.state.cart_ticket();
             }
         } else {
@@ -949,7 +1003,7 @@ impl Store {
         if copies > 0 {
             let label = if copies > 1 { t!("In cart ({n})", n = copies).to_string() } else { t!("In cart").to_string() };
             if w::button(ui, t, Some(icons::CART), &label, w::Kind::Play, w::Size::Lg).on_hover_text(t!("Add another copy, or make one a gift")).clicked() {
-                self.cart_popup = Some(CartPopup { app: id, package: pkg, name: name.to_string(), price, owned });
+                self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &self.locale.0), app: id, package: pkg, name: name.to_string(), price, owned });
             }
         } else if w::button(ui, t, Some(icons::CART), if owned { t!("Add gift to cart") } else { t!("Add to cart") }, w::Kind::Primary, w::Size::Lg).clicked() {
             self.add_to_cart(ctx, id, pkg, name, price, owned);
@@ -963,7 +1017,7 @@ impl Store {
             let Some(ticket) = self.begin_cart_edit(ctx) else { return };
             ctx.send(Command::CartAdd { package_id: package, gift: owned, gift_to: None, ticket });
         }
-        self.cart_popup = Some(CartPopup { app, package, name: name.to_string(), price, owned });
+        self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &self.locale.0), app, package, name: name.to_string(), price, owned });
     }
 
     /// Steam's "Added to your cart!" window: every copy of this game in the
@@ -971,6 +1025,11 @@ impl Store {
     pub(super) fn cart_popup_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(pop) = self.cart_popup.clone() else { return };
         if !self.cart_editable(ctx) || self.gift.is_some() { return; }
+        if pop.region != CartRegion::current(ctx, &self.locale.0) {
+            self.cart_popup = None;
+            ctx.toast(t!("Store region or currency changed. Review your cart again."));
+            return;
+        }
         let all = ctx.state.cart.clone().unwrap_or_default();
         let lines: Vec<model::CartLine> = all.iter().filter(|l| l.package_id == pop.package).cloned().collect();
         if lines.is_empty() {
@@ -990,10 +1049,17 @@ impl Store {
                 });
             });
             ui.add_space(8.0);
+            if let Some((label, original, discount)) = &pop.price {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(w::text(t!("Store page price"), 13.0, t.text_dim));
+                    w::price_tag(ui, t, label, original.as_deref(), *discount);
+                });
+            }
+            ui.label(w::text(t!("Cart prices are from when each copy was added."), 13.0, t.text_dim));
             egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
                 for l in &lines {
                     let art = model::art::header(pop.app);
-                    if let Some(a) = cart_row(ui, t, ctx, l, &lines, &pop.name, &art, pop.price.as_ref(), pop.owned) {
+                    if let Some(a) = cart_row(ui, t, ctx, l, &lines, &pop.name, &art, pop.owned) {
                         acts.push(a);
                     }
                     ui.add_space(6.0);
@@ -1031,7 +1097,7 @@ impl Store {
             CartAct::Remove(line) => ctx.send(Command::CartRemove { line_item_id: line, ticket }),
             CartAct::ChooseFriend(line) => {
                 // Viewing the picker must not start a region check for the previous recipient.
-                self.gift = Some(Gift { app, package, name: name.to_string(), to: None, line: Some(line), search: String::new(), checks: Default::default() });
+                self.gift = Some(Gift { region: CartRegion::current(ctx, &self.locale.0), app, package, name: name.to_string(), to: None, line: Some(line), search: String::new(), checks: Default::default() });
             }
         }
     }
@@ -1041,8 +1107,24 @@ impl Store {
             self.gift = None;
             return;
         }
+        if self.gift.as_ref().is_some_and(|g| g.region != CartRegion::current(ctx, &self.locale.0)) {
+            self.gift = None;
+            self.cart_popup = None;
+            ctx.toast(t!("Store region or currency changed. Review your cart again."));
+            return;
+        }
+        // A relationship change can arrive without a cart or link event.
+        if let Some(g) = &mut self.gift
+            && let Some(id) = g.to
+            && !current_gift_friend(ctx.state.steam_id, id, ctx.state.friends.get(&id))
+        {
+            g.to = None;
+            g.checks.remove(&id);
+            ctx.toast(t!("This friend is no longer available. Choose another recipient."));
+        }
         // Start the region check for the picked friend (once per friend).
-        let pending = self.gift.as_ref().and_then(|g| g.to.filter(|to| !g.checks.contains_key(to)).map(|to| (g.app, to)));
+        let pending = self.gift.as_ref().filter(|g| g.app != 0)
+            .and_then(|g| g.to.filter(|to| !g.checks.contains_key(to)).map(|to| (g.app, to)));
         if let Some((app, to)) = pending {
             let (api, cc) = (self.api.clone(), self.locale.0.clone());
             let slot = self.fetch(async move { api.gift_check(app, &cc, to).await });
@@ -1062,12 +1144,16 @@ impl Store {
             ui.add_space(6.0);
             // Online friends first, then by name; avatar and status on each row.
             let q = g.search.trim().to_lowercase();
-            let mut friends: Vec<_> = ctx.state.friend_list().into_iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q)).collect();
+            let mut friends: Vec<_> = ctx.state.friend_list().into_iter()
+                .filter(|p| p.steam_id != 0 && p.steam_id != ctx.state.steam_id)
+                .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.steam_id.to_string() == q)
+                .collect();
             friends.sort_by_key(|p| (p.state == model::PersonaState::Offline, !p.in_game()));
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for p in &friends {
                     let sel = g.to == Some(p.steam_id);
-                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+                    let r = ui.interact(rect, ui.make_persistent_id(("gift-friend", p.steam_id)), Sense::click());
                     let hover = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.1);
                     let fill = if sel { t.accent.gamma_multiply(0.22) } else { t.surface_hover.gamma_multiply(hover) };
                     ui.painter().rect_filled(rect, t.corner_small(), fill);
@@ -1098,6 +1184,7 @@ impl Store {
             if let Some(to) = g.to {
                 let name = gift_recipient(to, &ctx.state.persona(to).name);
                 let line = match g.checks.get(&to).and_then(snapshot) {
+                    None if g.app == 0 => (icons::INFO, t!("Can't compare prices for {name}'s region. Steam decides at checkout.", name = name), t.text_dim),
                     None => (icons::CLOCK, t!("Checking whether Steam allows this gift in {name}'s region…", name = name), t.text_dim),
                     Some(Err(_)) => (icons::INFO, t!("Couldn't check {name}'s region. Steam decides at checkout.", name = name), t.text_dim),
                     Some(Ok(c)) => gift_line(t, &c, &name),
@@ -1150,10 +1237,10 @@ impl Store {
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if self.itad_key.trim().is_empty() {
-                let local = self.price_log.get(&id).cloned().unwrap_or_default();
+                let local = self.price_log.get(&id).map(Vec::as_slice).unwrap_or_default();
                 if local.len() >= 2 {
                     let pts: Vec<(u64, f64)> = local.iter().map(|(t, c)| (*t, *c as f64 / 100.0)).collect();
-                    chart(ui, t, &pts, "");
+                    chart(ui, t, pts, "");
                     ui.label(w::text(t!("Prices you've seen in Aurora."), 12.0, t.text_faint));
                 } else {
                     ui.label(w::text(t!("Add a free IsThereAnyDeal API key in Settings → Store preferences to see this game's full price history and all-time low."), 13.0, t.text_dim));
@@ -1179,7 +1266,7 @@ impl Store {
                     }
                     let pts: Vec<(u64, f64)> = h.points.iter().map(|p| (p.time, p.price)).collect();
                     if pts.len() >= 2 {
-                        chart(ui, t, &pts, &h.currency);
+                        chart(ui, t, pts, &h.currency);
                     }
                     ui.horizontal(|ui| {
                         ui.label(w::text(t!("Price data:"), 12.0, t.text_faint));
@@ -1194,18 +1281,51 @@ impl Store {
     }
 }
 
+// Wall-clock adjustments can put a saved observation before its predecessor.
+// Only normalize the chart copy. Never rewrite the recorded history.
+fn chart_bounds(pts: &mut Vec<(u64, f64)>, now: u64) -> Option<(u64, u64)> {
+    pts.retain(|(_, price)| price.is_finite() && *price >= 0.0 && (*price * 1.1).is_finite());
+    if pts.len() < 2 {
+        return None;
+    }
+    if !pts.is_sorted_by_key(|p| p.0) {
+        pts.sort_by_key(|p| p.0);
+    }
+    let start = pts.first()?.0;
+    let end = now.max(pts.last()?.0.saturating_add(1));
+    (start < end).then_some((start, end))
+}
+
+fn chart_hover_time(start: u64, end: u64, fraction: f32) -> u64 {
+    let offset = (fraction.clamp(0.0, 1.0) as f64 * (end - start) as f64).round() as u64;
+    start.saturating_add(offset).min(end)
+}
+
+#[test]
+fn store_chart_handles_clock_rollback_and_clamps_hover() {
+    let mut points = vec![(50, 1.0), (10, 2.0), (8, f64::NAN)];
+    assert_eq!(chart_bounds(&mut points, 20), Some((10, 51)));
+    assert_eq!(points, [(10, 2.0), (50, 1.0)]);
+    assert_eq!(chart_hover_time(10, 51, -0.5), 10);
+    assert_eq!(chart_hover_time(10, 51, 1.5), 51);
+    let mut same = vec![(u64::MAX, 2.0); 2];
+    assert_eq!(chart_bounds(&mut same, 0), None);
+}
+
 /// A step chart of price over time.
-fn chart(ui: &mut Ui, t: &Theme, pts: &[(u64, f64)], currency: &str) {
+fn chart(ui: &mut Ui, t: &Theme, mut pts: Vec<(u64, f64)>, currency: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let Some((t0, t1)) = chart_bounds(&mut pts, now) else { return };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, t.corner_small(), t.raised);
     let area = rect.shrink2(vec2(44.0, 16.0));
-    let (t0, t1) = (pts.first().unwrap().0, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).max(pts.last().unwrap().0 + 1));
+    if !area.is_positive() { return; }
     let max = pts.iter().map(|x| x.1).fold(0.0, f64::max).max(0.01) * 1.1;
     let x = |time: u64| area.left() + area.width() * ((time - t0) as f32 / (t1 - t0) as f32);
     let y = |v: f64| area.bottom() - area.height() * (v / max) as f32;
     for i in 0..=3 {
-        let v = max * i as f64 / 3.0;
+        let v = max * (i as f64 / 3.0);
         p.hline(area.x_range(), y(v), Stroke::new(1.0, t.border));
         p.text(pos2(rect.left() + 6.0, y(v)), Align2::LEFT_CENTER, format!("{v:.0}"), w::font(10.5), t.text_faint);
     }
@@ -1217,13 +1337,17 @@ fn chart(ui: &mut Ui, t: &Theme, pts: &[(u64, f64)], currency: &str) {
     }
     p.add(egui::Shape::line(line, Stroke::new(2.0, t.accent)));
     if let Some(hover) = resp.hover_pos() {
-        let time = t0 + ((hover.x - area.left()) / area.width() * (t1 - t0) as f32).max(0.0) as u64;
+        let time = chart_hover_time(t0, t1, (hover.x - area.left()) / area.width());
         if let Some((_, v)) = pts.iter().rev().find(|(pt, _)| *pt <= time) {
             p.vline(hover.x, area.y_range(), Stroke::new(1.0, t.text_faint));
             p.text(pos2(hover.x + 6.0, area.top()), Align2::LEFT_TOP, format!("{v:.2} {currency}  ·  {}", ui::date(time)), w::font_semibold(12.0), t.text);
         }
     }
     let _ = Color32::TRANSPARENT;
+}
+
+fn current_gift_friend(owner: SteamId, id: SteamId, relation: Option<&model::Relationship>) -> bool {
+    id != 0 && id != owner && relation == Some(&model::Relationship::Friend)
 }
 
 // The persona can be absent or share a display name with another friend.
@@ -1243,13 +1367,13 @@ fn gift_line(t: &Theme, c: &store::gift::GiftCheck, name: &str) -> (&'static str
     match &c.verdict {
         Verdict::Ok => {
             let diff = c.difference.map(|d| format!("{d:+.0}%")).unwrap_or_default();
-            (icons::CHECK, t!("{name} can receive it: {theirs} there vs {yours} for you ({diff}).", name = name, theirs = price(&c.theirs), yours = price(&c.yours), diff = diff), t.play)
+            (icons::CHECK, t!("Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout.", name = name, theirs = price(&c.theirs), yours = price(&c.yours), diff = diff), t.play)
         }
         Verdict::Blocked => {
             let diff = c.difference.map(|d| format!("{:.0}%", -d)).unwrap_or_default();
             (icons::WARNING, t!("Steam will most likely refuse: it's {diff} cheaper in {name}'s region ({theirs} vs {yours}). A Steam gift card works instead.", diff = diff, name = name, theirs = price(&c.theirs), yours = price(&c.yours)), t.danger)
         }
-        Verdict::Unknown(why) if why == "no country" => (icons::INFO, t!("{name} hasn't set a country on their profile, so the region can't be checked.", name = name), t.text_dim),
+        Verdict::Unknown(why) if why == "no country" => (icons::INFO, t!("Couldn't determine the region for {name}. Steam checks eligibility at checkout.", name = name), t.text_dim),
         Verdict::Unknown(_) => (icons::INFO, t!("Can't compare prices for {name}'s region. Steam decides at checkout.", name = name), t.text_dim),
     }
 }
@@ -1257,12 +1381,19 @@ fn gift_line(t: &Theme, c: &store::gift::GiftCheck, name: &str) -> (&'static str
 /// The "Added to your cart!" popup for one game.
 #[derive(Clone)]
 pub struct CartPopup {
+    region: CartRegion,
     pub app: AppId,
     pub package: u32,
     pub name: String,
     /// (price, original price, discount %) as shown on the game page.
     pub price: Option<(String, Option<String>, u8)>,
     pub owned: bool,
+}
+
+// The cart carries a separate price_when_added for each copy.
+fn cart_price(raw: &str) -> &str {
+    let price = raw.trim();
+    if price.is_empty() { t!("Unknown") } else { price }
 }
 
 fn package_title(id: u32, title: Option<&str>) -> String {
@@ -1319,7 +1450,7 @@ pub enum CartAct {
 /// One cart line like Steam's: art, name, "For my account" / "This is a
 /// gift", price, and Add | Remove. `same` = every line of this package.
 #[allow(clippy::too_many_arguments)]
-fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[model::CartLine], name: &str, art: &str, price: Option<&(String, Option<String>, u8)>, owned: bool) -> Option<CartAct> {
+fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[model::CartLine], name: &str, art: &str, owned: bool) -> Option<CartAct> {
     let mut act = None;
     // One copy per account: "For my account" only while no other copy is
     // for the account, and not for a game already owned.
@@ -1373,11 +1504,8 @@ fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[mode
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 ui.vertical(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| match price {
-                        Some((label, original, discount)) => w::price_tag(ui, t, label, original.as_deref(), *discount),
-                        None => {
-                            ui.label(w::text_semibold(&l.price, 15.0, t.text));
-                        }
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.label(w::text_semibold(cart_price(&l.price), 15.0, t.text));
                     });
                     ui.add_space(10.0);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -1430,6 +1558,13 @@ fn browse_filter_count(f: &store::query::Filters, hide_owned: bool) -> usize {
             .filter(|(on, d)| on != d)
             .count()
         + usize::from(hide_owned)
+}
+
+// GetItems may omit unavailable titles; never use its row count as the size
+// of the account wishlist or display unrelated/duplicate catalog records.
+fn wishlist_catalog<'a>(rank: &std::collections::HashMap<AppId, usize>, rows: &'a [QueryItem]) -> Vec<&'a QueryItem> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter().filter(|it| rank.contains_key(&it.app_id) && seen.insert(it.app_id)).collect()
 }
 
 fn wishlist_filter_count(v: &WishView) -> usize {

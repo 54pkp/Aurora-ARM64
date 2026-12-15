@@ -183,7 +183,10 @@ mod linux {
     #[test]
     fn destroyed_view_cannot_receive_late_commands() {
         UI.set(Some(UiPtrs { window: 1, webview: 2 }));
+        assert!(active_view(2 as *mut c_void));
+        assert!(!active_view(3 as *mut c_void));
         assert!(UI.take().is_some());
+        assert!(!active_view(2 as *mut c_void));
         assert!(UI.get().is_none());
         assert!(UI.take().is_none());
     }
@@ -261,6 +264,9 @@ mod linux {
         decision_type: c_int,
         _user_data: *mut c_void,
     ) -> c_int {
+        if !active_view(webview) {
+            return 0;
+        }
         let Some(api) = API.get() else { return 0 };
         if decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
             || decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION
@@ -285,6 +291,9 @@ mod linux {
     }
 
     unsafe extern "C" fn on_notify_uri(webview: *mut c_void, _pspec: *mut c_void, _user_data: *mut c_void) {
+        if !active_view(webview) {
+            return;
+        }
         let Some(api) = API.get() else { return };
         if let Some(url) = uri_to_string(unsafe { (api.webkit_web_view_get_uri)(webview) }) {
             emit(&format!("URL 0 {url}"));
@@ -292,6 +301,9 @@ mod linux {
     }
 
     unsafe extern "C" fn on_load_changed(webview: *mut c_void, load_event: c_int, _user_data: *mut c_void) {
+        if !active_view(webview) {
+            return;
+        }
         let Some(api) = API.get() else { return };
         let Some(url) = uri_to_string(unsafe { (api.webkit_web_view_get_uri)(webview) }) else {
             return;
@@ -330,6 +342,35 @@ mod linux {
 
     static PENDING: Mutex<Pending> = Mutex::new(Pending { queue: VecDeque::new(), closed: false });
 
+    fn read_commands(mut reader: impl BufRead, mut dispatch: impl FnMut(Cmd)) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            // EOF in the middle of LOAD must not navigate to a truncated URL.
+            if reader.read_line(&mut line).is_err() || !line.ends_with('\n') {
+                dispatch(Cmd::Close);
+                return;
+            }
+            if let Some(cmd) = parse_cmd(&line) {
+                let closing = matches!(cmd, Cmd::Close);
+                dispatch(cmd);
+                if closing {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_command_closes_without_loading_a_fragment() {
+        let mut events = Vec::new();
+        read_commands(&b"SIZE 640 480\r\nLOAD frag"[..], |cmd| events.push(cmd));
+        assert!(matches!(events.as_slice(), [Cmd::Size(640, 480), Cmd::Close]));
+        events.clear();
+        read_commands(&b"LOAD first\nCLOSE\nLOAD late\n"[..], |cmd| events.push(cmd));
+        assert!(matches!(events.as_slice(), [Cmd::Load(s), Cmd::Close] if s == "first"));
+    }
+
     fn post(cmd: Cmd) {
         let schedule = PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
         if schedule {
@@ -347,9 +388,34 @@ mod linux {
         assert_eq!(pending.queue.len(), 3);
         assert!(matches!(pending.queue.front(), Some(Cmd::Size(960, 720))));
         assert!(!pending.push(Cmd::Close));
+        assert!(pending.closed);
         assert!(!pending.push(Cmd::Load("late".into())));
         assert!(matches!(pending.queue.pop_front(), Some(Cmd::Close)));
         assert!(pending.queue.is_empty());
+    }
+
+    fn active_view(webview: *mut c_void) -> bool {
+        // A close may be queued by another thread or synchronously from a
+        // WebKit signal during load_uri, before destroy invalidates UI.
+        UI.get().is_some_and(|ui| ui.webview == webview as usize)
+            && !PENDING.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    // The WebKit close signal asks the embedder to close its toplevel.
+    // Defer destruction until the WebKit signal has returned.
+    unsafe extern "C" fn on_web_close(webview: *mut c_void, _data: *mut c_void) {
+        if active_view(webview) {
+            post(Cmd::Close);
+        }
+    }
+
+    // A crashed renderer can leave the GTK window and the IPC pipe alive.
+    // End this view and let the caller decide whether to load again.
+    unsafe extern "C" fn on_web_terminated(webview: *mut c_void, _reason: c_int, _data: *mut c_void) {
+        if active_view(webview) {
+            emit("ERROR RENDERER");
+            post(Cmd::Close);
+        }
     }
 
     unsafe extern "C" fn on_destroy(_widget: *mut c_void, _user_data: *mut c_void) {
@@ -383,7 +449,7 @@ mod linux {
                 if let Ok(c_url) = CString::new(url) {
                     unsafe {
                         (api.webkit_web_view_load_uri)(webview, c_url.as_ptr());
-                        if UI.get().is_some() {
+                        if active_view(webview) {
                             (api.gtk_widget_show_all)(window);
                         }
                     }
@@ -436,6 +502,22 @@ mod linux {
             (api.gtk_container_add)(window, webview);
             (api.g_signal_connect_data)(
                 webview,
+                c"close".as_ptr(),
+                on_web_close as *const c_void,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+            );
+            (api.g_signal_connect_data)(
+                webview,
+                c"web-process-terminated".as_ptr(),
+                on_web_terminated as *const c_void,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+            );
+            (api.g_signal_connect_data)(
+                webview,
                 c"decide-policy".as_ptr(),
                 on_decide_policy as *const c_void,
                 std::ptr::null_mut(),
@@ -469,7 +551,7 @@ mod linux {
             if let Some(url) = args.initial_url {
                 if let Ok(c_url) = CString::new(url) {
                     (api.webkit_web_view_load_uri)(webview, c_url.as_ptr());
-                    if UI.get().is_some() {
+                    if active_view(webview) {
                         (api.gtk_widget_show_all)(window);
                     }
                 }
@@ -480,19 +562,7 @@ mod linux {
             return;
         }
         let reader = std::thread::Builder::new().name("html-input".into()).spawn(move || {
-            let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                let Ok(line) = line else { break };
-                if let Some(cmd) = parse_cmd(&line) {
-                    let is_close = matches!(cmd, Cmd::Close);
-                    post(cmd);
-                    if is_close {
-                        // CLOSE is already queued. Only EOF or a read error needs the fallback.
-                        return;
-                    }
-                }
-            }
-            post(Cmd::Close);
+            read_commands(io::stdin().lock(), post);
         });
 
         if reader.is_err() {

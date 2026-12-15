@@ -24,17 +24,7 @@ fn caption(state: &client::State, app: AppId) -> String {
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
     let Some(invite) = invite.filter(|inv| inv.app_id != 0) else { return text.to_owned() };
     let label = caption(state, invite.app_id);
-    if text.contains("steam://run/") {
-        // Keep the surrounding message, but never display launch arguments.
-        let mut body = String::new();
-        let mut rest = text;
-        let mut caption = Some(label.as_str());
-        while let Some((before, link)) = rest.split_once("steam://run/") {
-            body.push_str(before);
-            body.push_str(caption.take().unwrap_or_default());
-            rest = &link[link.find(char::is_whitespace).unwrap_or(link.len())..];
-        }
-        body.push_str(rest);
+    if let Some(body) = crate::builtin::chat_render::replace_game_links(text, &label) {
         body
     } else if text.trim().is_empty() {
         label

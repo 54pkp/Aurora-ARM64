@@ -141,10 +141,9 @@ impl OskState {
     }
 
     pub(super) fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
-        let focused = ctx.input(|i| {
-            let viewport = i.viewport();
-            viewport.focused.unwrap_or(i.raw.focused) && viewport.minimized != Some(true)
-        });
+        // A stale viewport flag can outlive raw focus loss. A blur and
+        // refocus in one frame also invalidate old key releases.
+        let focused = super::handoff::focused(ctx);
         if !focused {
             self.reset_edit_state();
             self.confirm_down = false;
@@ -160,6 +159,23 @@ impl OskState {
 
     pub(super) fn composing(&self) -> bool {
         !self.pinyin.is_empty()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn draft_spelling(&self) -> Option<super::pinyin::Spelling> {
+        self.pinyin.spelling()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retry_rejected_word(&mut self, prior: Option<super::pinyin::Spelling>, actions: &[OverlayAction]) {
+        // The warning can span frames. Never reverse paging, Back, or an
+        // ordinary spelling edit just because the previous word was too long.
+        if let Some(spelling) = prior
+            && !actions.is_empty()
+            && actions.iter().all(|a| matches!(a, OverlayAction::Char(_)))
+        {
+            self.pinyin.restore(spelling);
+        }
     }
 
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
@@ -473,8 +489,14 @@ pub(super) fn edit_physical_segment(
     let mut handled = false;
     for edit in edits {
         if !state.pinyin.is_empty() {
-            // Physical input edits the committed field directly. Backspace
-            // first edits the preedit, just like X on the controller.
+            // Delete cancels the visible spelling without also erasing the
+            // selection in the committed field.
+            if matches!(&edit, PhysicalEdit::Action(OverlayAction::ForwardDelete)) {
+                state.cancel_preedit();
+                ctx.request_repaint();
+                continue;
+            }
+            // Backspace first edits the preedit, just like X on the controller.
             state.discard_presses();
             if let PhysicalEdit::Backspace(word) = &edit {
                 if *word {
@@ -1037,7 +1059,7 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     // Finish or edit a pending composition before interpreting shortcuts.
     // In particular, RT must not submit the existing draft on Ctrl/Alt.
     if state.pinyin_enabled && !state.pinyin.is_empty() && matches!(
-        action, Backspace | CaretLeft | CaretRight | PageUp | PageDown |
+        action, Backspace | ForwardDelete | CaretLeft | CaretRight | PageUp | PageDown |
             Char(' ' | '1'..='5') | Submit | Escape | Hide
     ) {
         state.ctrl = false;
@@ -1070,7 +1092,7 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
         Char(c @ '1'..='5') if pending && (c as usize - '1' as usize) < state.pinyin.candidates().len() => {
             commit_candidate(state, (c as u8 - b'1') as usize, out);
         }
-        Escape | Hide if pending => state.cancel_preedit(),
+        Escape | Hide | ForwardDelete if pending => state.cancel_preedit(),
         Char(c) if pending => {
             while !state.pinyin.is_empty() {
                 commit_candidate(state, 0, out);
@@ -1223,10 +1245,23 @@ fn draw_panel(
             "拼音  ·  v = ü".to_owned()
         } else {
             let tail = &raw[raw.char_indices().rev().nth(13).map_or(0, |(i, _)| i)..];
+            let mut label = tail.to_owned();
+            if state.pinyin.at_capacity() {
+                label.push_str("  ");
+                label.push_str(t!("Pinyin limit reached"));
+            }
             let count = state.pinyin.page_count();
-            if count == 0 { tail.to_owned() } else { format!("{tail}  {}/{}", state.pinyin.page(), count) }
+            if count > 0 {
+                label.push_str(&format!("  {}/{}", state.pinyin.page(), count));
+            }
+            label
         };
-        p.with_clip_rect(cells[0]).text(cells[0].center(), Align2::CENTER_CENTER, page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), t.text);
+        // At high zoom keep the latest letters and the page number in view.
+        let color = if state.pinyin.at_capacity() { t.accent } else { t.text };
+        let galley = p.layout_no_wrap(page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), color);
+        let size = galley.size();
+        let x = (cells[0].center().x - size.x * 0.5).min(cells[0].right() - size.x);
+        p.with_clip_rect(cells[0]).galley(pos2(x, cells[0].center().y - size.y * 0.5), galley, color);
         if raw.is_empty() {
             let guide = cells[1].union(cells[7]);
             let draft_hint;
@@ -1753,6 +1788,8 @@ fn draw_panel(
         operations.truncate(1);
         state.discard_presses();
     }
+    let holding_word = pointer_down_cap.is_some_and(|id| (0..count).any(|i| candidate(i + 2) == id));
+    let previous_len = state.pinyin.preedit().len();
     for (id, op) in operations {
         ui.ctx().request_repaint();
         state.key_pop = Some((id, now));
@@ -1778,6 +1815,11 @@ fn draw_panel(
             state.discard_presses();
             break;
         }
+    }
+    // A finger may still be down over the old candidate when another
+    // controller types a letter. A click is reported only on release.
+    if holding_word && state.pinyin.preedit().len() != previous_len {
+        state.ignore_pointer_release = true;
     }
     actions
 }
@@ -2278,6 +2320,30 @@ mod tests {
     }
 
     #[test]
+    fn stale_viewport_and_same_frame_refocus_cannot_replay_input() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        for raw_focus in [false, true] {
+            preedit(&mut state, "nihao");
+            held_keys(&mut state);
+            ctx.input_mut(|i| {
+                i.raw.focused = raw_focus;
+                i.raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                if raw_focus {
+                    i.events.extend([egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]);
+                }
+            });
+            assert!(!state.accepts_input(&ctx));
+            assert_no_pending_input(&state);
+            ctx.input_mut(|i| {
+                i.raw.focused = true;
+                i.events.clear();
+            });
+            assert!(state.accepts_input(&ctx));
+        }
+    }
+
+    #[test]
     fn focus_loss_discards_held_keys_and_does_not_replay_shortcuts() {
         let ctx = egui::Context::default();
         let mut state = OskState::default();
@@ -2348,6 +2414,31 @@ mod tests {
         state.reset_focus();
         assert!(!state.selected_all);
         assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn forward_delete_cancels_preedit_before_touching_the_selection() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::from("原名");
+        state.sync_target(Id::unique("delete-selection"), &text);
+        preedit(&mut state, "shi");
+        state.selected_all = true;
+        state.ctrl = true;
+        let mut actions = Vec::new();
+        compose(&mut state, OverlayAction::ForwardDelete, &mut actions);
+        assert!(actions.is_empty() && state.selected_all && !state.composing());
+        preedit(&mut state, "ni");
+        let delete = || ctx.input_mut(|i| i.events.push(egui::Event::Key {
+            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }));
+        delete();
+        assert!(!edit_physical(&mut state, &mut text, &ctx, true, false, true));
+        assert!(!state.composing() && state.selected_all);
+        assert_eq!(text, "原名");
+        delete();
+        assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
+        assert!(text.is_empty());
     }
 
     #[test]

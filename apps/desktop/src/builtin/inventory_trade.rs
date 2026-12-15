@@ -316,9 +316,12 @@ impl Inventory {
                 pick_partner(ui, t, ctx, d, me);
                 return;
             };
+            let name = partner_name(partner, &name);
             if let Some(review) = &d.review {
                 ui.label(w::text_semibold(t!("Trading with {name}", name = name.clone()), 14.0, t.text));
-                ui.label(w::text(format!("#{partner}"), 13.0, t.text_dim));
+                if name != format!("#{partner}") {
+                    ui.label(w::text(format!("#{partner}"), 13.0, t.text_dim));
+                }
                 ui.label(w::text(format!("{} / {}", d.app, d.context), 13.0, t.text_dim));
                 ui.add(egui::Label::new(w::text(t!("Steam may not ask for another confirmation. Check the details before submitting."), 13.0, t.away)).wrap());
                 if review.take.is_empty() {
@@ -403,7 +406,7 @@ impl Inventory {
                 ctx.send(Command::LoadInventory { steam_id: who, app_id: d.app, context_id: d.context, language: i18n::language().steam_name().to_string() });
             }
         }
-        if !sending_before && (close || modal.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused))) {
+        if !sending_before && (close || modal.should_close() || super::market::review_interrupted(ui)) {
             self.trade = None;
         } else if edit_offer && !sending_before {
             // Return to this draft without retaining its approval.
@@ -458,32 +461,65 @@ fn review_counts_assets_not_inventory_rows() {
 }
 
 /// Friends to trade with, or a trade URL for anyone else.
+// A persona can arrive after the relationship, or share its name with another friend.
+fn partner_name(id: SteamId, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() { format!("#{id}") } else { name.to_owned() }
+}
+
+fn partner_matches(id: SteamId, name: &str, query: &str) -> bool {
+    if let Some(number) = query.strip_prefix('#')
+        && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return number == id.to_string();
+    }
+    query.is_empty() || name.to_lowercase().contains(query) || query == id.to_string()
+}
+
+#[test]
+fn exact_partner_number_cannot_match_another_display_name() {
+    assert!(!partner_matches(88, "#42", "#42"));
+    assert!(partner_matches(42, "", "#42"));
+    assert!(partner_matches(88, "#昵称", "#昵称"));
+}
+
 fn pick_partner(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, d: &mut TradeDialog, me: SteamId) {
     ui.label(w::text(t!("Who do you want to trade with?"), 13.5, t.text_dim));
     ui.add_space(6.0);
     w::search(ui, t, &mut d.search, t!("Search friends"), ui.available_width());
     ui.add_space(6.0);
-    let q = d.search.to_lowercase();
+    let q = d.search.trim().to_lowercase();
     let friends: Vec<_> = ctx
         .state
         .friend_list()
         .into_iter()
-        .filter(|f| f.steam_id != 0 && f.steam_id != me && (q.is_empty() || f.name.to_lowercase().contains(&q)))
+        .filter(|f| f.steam_id != 0 && f.steam_id != me && partner_matches(f.steam_id, &f.name, &q))
         .collect();
     egui::ScrollArea::vertical().id_salt("trade-friends").max_height(300.0).show(ui, |ui| {
         if friends.is_empty() {
             ui.label(w::text(t!("No friends match."), 13.0, t.text_faint));
         }
         for f in &friends {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+            // The order of online friends may change between press and release.
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+            let resp = ui.interact(r, ui.make_persistent_id(("trade-friend", d.edit_id, f.steam_id)), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(r, t.corner_small(), t.surface_hover);
             }
             let av = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(28.0, 28.0));
             w::image_or_skeleton(ui, t, av, &art::avatar(f.avatar_hash.as_deref()), CornerRadius::same(4));
-            ui.painter().text(pos2(av.right() + 10.0, r.center().y), Align2::LEFT_CENTER, &f.name, w::font_medium(13.5), t.text);
+            let name = partner_name(f.steam_id, &f.name);
+            let x = av.right() + 10.0;
+            let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+            let id = format!("#{}", f.steam_id);
+            if name != id {
+                painter.text(pos2(x, r.top() + 10.0), Align2::LEFT_CENTER, &name, w::font_medium(13.5), t.text);
+                painter.text(pos2(x, r.bottom() - 11.0), Align2::LEFT_CENTER, id, w::font_medium(12.0), t.text_dim);
+            } else {
+                painter.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &name, w::font_medium(13.5), t.text);
+            }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                d.set_partner(f.steam_id, f.name.clone(), None);
+                d.set_partner(f.steam_id, name, None);
             }
         }
     });
@@ -546,7 +582,8 @@ fn item_grid(ui: &mut Ui, t: &Theme, ctx: &Ctx, key: (SteamId, AppId, u64), pick
             sorted.sort_by_key(|i| !picked.contains(&i.asset_id));
             for item in sorted {
                 let on = picked.contains(&item.asset_id);
-                let (r, resp) = ui.allocate_exact_size(vec2(tile, tile), Sense::click());
+                let (r, _) = ui.allocate_exact_size(vec2(tile, tile), Sense::hover());
+                let resp = ui.interact(r, ui.make_persistent_id(("trade-asset", salt, key, item.asset_id)), Sense::click());
                 let bg = hex(item.background.as_deref()).map(|c| w::mix(t.raised, c, 0.3)).unwrap_or(t.raised);
                 ui.painter().rect_filled(r, t.corner_small(), bg);
                 if !w::paint_contain(ui, r.shrink(4.0), &art::econ(&item.icon, 96), Align2::CENTER_CENTER) {

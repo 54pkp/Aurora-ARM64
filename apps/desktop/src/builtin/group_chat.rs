@@ -502,8 +502,7 @@ fn message_feed(
             });
         // mark_group_read acknowledges the channel summary as well as the local tail.
         let visible = feed.inner_rect.intersect(ui.clip_rect());
-        if state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn
-            && ui_state.chat_id == Some(chat_id)
+        if group_online(state) && ui_state.chat_id == Some(chat_id)
             && ui.is_rect_visible(visible)
             && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
             && let Some(ch) = g.channel(chat_id)
@@ -594,6 +593,14 @@ const fn group_tail_readable(last: u64, summary: u32, remaining: f32) -> bool {
     last >= summary as u64 && remaining <= 1.0
 }
 
+// A local nickname must not hide the public name or be sent as a mention.
+fn matches_local_name(p: &Persona, query: &str) -> bool {
+    query.is_empty()
+        || model::contains_ignore_case(&p.name, query)
+        || p.nickname.as_deref().is_some_and(|name| model::contains_ignore_case(name, query))
+        || (query.bytes().all(|b| b.is_ascii_digit()) && p.steam_id.to_string().contains(query))
+}
+
 fn mention_suggestions(ui: &mut Ui, t: &Theme, state: &State, g: &ChatGroup, can_mention_all: bool, input: &mut String) {
     let Some(token) = input.rsplit(|c: char| c.is_whitespace()).next().and_then(|w| w.strip_prefix('@')) else {
         return;
@@ -613,7 +620,7 @@ fn mention_suggestions(ui: &mut Ui, t: &Theme, state: &State, g: &ChatGroup, can
             continue;
         }
         let p = state.persona(m.steam_id);
-        if !p.name.is_empty() && (q.is_empty() || p.name.to_lowercase().contains(&q)) {
+        if !p.name.is_empty() && matches_local_name(&p, &q) {
             candidates.push((p.name, p.avatar_hash));
         }
         if candidates.len() >= 5 {
@@ -652,6 +659,8 @@ fn group_message_body(
     actions: &mut Vec<Action>,
 ) {
     let can_delete = m.from == state.steam_id || perms.can_kick;
+    let prose = m.invite.as_ref().and_then(|_| super::chat_render::replace_game_links(&m.text, ""));
+    let display = prose.as_deref().map(str::trim).unwrap_or(&m.text);
     let populate_menu = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             for emoji in QUICK_REACTIONS {
@@ -682,8 +691,8 @@ fn group_message_body(
         .corner_radius(t.corner_small())
         .inner_margin(if m.mentioned_me { Margin::symmetric(6, 2) } else { Margin::ZERO })
         .show(ui, |ui| {
-            if !m.text.is_empty() {
-                text_resp = Some(super::chat_render::render_message_text(ui, t, &m.text, &m.media, t.text));
+            if !display.is_empty() {
+                text_resp = Some(super::chat_render::render_message_text(ui, t, display, &m.media, t.text));
             }
             super::chat_render::render_media(ui, t, &m.text, &m.media);
             if let Some(inv) = &m.invite {
@@ -753,6 +762,10 @@ const fn invite_expired(expires: u32, now: u64) -> bool {
     expires != 0 && now >= expires as u64
 }
 
+fn active_links(links: &[model::GroupInviteLink], now: u64) -> impl Iterator<Item = &model::GroupInviteLink> {
+    links.iter().filter(move |link| !link.code.is_empty() && !invite_expired(link.expires, now))
+}
+
 /// Inline group chat invite card shared by 1:1 chat and group chat messages.
 pub fn invite_card(
     ui: &mut Ui,
@@ -766,7 +779,7 @@ pub fn invite_card(
     let key = inv.key();
     let ask_id = egui::Id::unique(("gc-inv-asked", state.steam_id, super::chat_render::invite_tag(&key)));
     let preview = state.group_invite_previews.get(&key);
-    let online = state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn;
+    let online = group_online(state);
     if preview.is_some() || !online {
         ui.ctx().data_mut(|d| d.remove::<PendingInvite>(ask_id));
     }
@@ -861,8 +874,7 @@ fn member_list(
     }).inner.changed();
     ui.add_space(6.0);
     let q = ui_state.member_filter.trim().to_lowercase();
-    let remote = g.virtualized_members && !q.is_empty() && state.steam_id != 0
-        && state.online() && state.phase == client::state::Phase::LoggedIn;
+    let remote = g.virtualized_members && !q.is_empty() && group_online(state);
     if !remote {
         ui_state.last_search = None;
     } else if ui_state.last_search.as_deref() != Some(q.as_str()) && edited {
@@ -887,11 +899,7 @@ fn member_list(
             .members
             .iter()
             .map(|m| (m, state.persona(m.steam_id)))
-            .filter(|(m, p)| {
-                q.is_empty()
-                    || p.display_name().to_lowercase().contains(&q)
-                    || m.steam_id.to_string().contains(&q)
-            })
+            .filter(|(_, p)| matches_local_name(p, &q))
             .collect();
         entries.sort_by_cached_key(|(m, p)| (std::cmp::Reverse(m.rank), p.state == PersonaState::Offline, !p.in_game(), p.display_name().to_lowercase()));
 
@@ -934,7 +942,7 @@ fn member_row(
     }
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 3.0))).layout(Layout::left_to_right(Align::Center)));
     w::avatar(&mut c, t, &art::avatar(p.avatar_hash.as_deref()), 26.0, Some(crate::shell::status_color(t, p)));
-    let name = if p.name.is_empty() { p.steam_id.to_string() } else { p.display_name() };
+    let name = p.display_name();
     let rank = m.map(|m| m.rank).unwrap_or(20);
     let badge = if rank >= 50 { Some(icons::CROWN) } else if rank >= 30 { Some(icons::SHIELD) } else { None };
     let color = if p.in_game() {
@@ -1011,17 +1019,53 @@ fn server_message_text(state: &State, sender: SteamId, srv: &GroupServerMessage)
 
 /// Extract an invite code from `https://s.team/chat/<code>`, `steamcommunity.com/chat/invite/<code>`, or a raw code.
 pub fn parse_invite_code(raw: &str) -> Option<String> {
-    let s = raw.trim().trim_end_matches('/');
-    if s.is_empty() {
+    let value = raw.trim();
+    let valid = |code: &str| {
+        !code.is_empty() && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    if valid(value) {
+        return Some(value.to_owned());
+    }
+    // Never extract a code from an arbitrary site's path, query or fragment.
+    let url = match value.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
+        Some(_) => return None,
+        None => value,
+    };
+    let (host, path) = url.split(['?', '#']).next()?.split_once('/')?;
+    let path = path.trim_end_matches('/');
+    let code = if host.eq_ignore_ascii_case("s.team") {
+        path.strip_prefix("chat/")?
+    } else if host.eq_ignore_ascii_case("steamcommunity.com") || host.eq_ignore_ascii_case("www.steamcommunity.com") {
+        path.strip_prefix("chat/invite/")?
+    } else {
+        return None;
+    };
+    valid(code).then(|| code.to_owned())
+}
+
+fn invite_group(state: &State, id: GroupChatId, room: Option<ChatRoomId>) -> Option<&ChatGroup> {
+    let group = state.chat_groups.get(&id)?;
+    if group.id != id || id == 0 || !group.effective_permissions(steam_id_to_account(state.steam_id)).can_invite {
         return None;
     }
-    let code = s
-        .rsplit_once("/chat/invite/")
-        .or_else(|| s.rsplit_once("/chat/"))
-        .map(|(_, c)| c)
-        .unwrap_or(s);
-    let code = code.split(['?', '#']).next().unwrap_or(code).trim();
-    (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| code.to_string())
+    if room.is_some_and(|room| room == 0 || group.channel(room).is_none_or(|ch| ch.voice_allowed)) {
+        return None;
+    }
+    Some(group)
+}
+
+fn current_invitee(state: &State, id: SteamId) -> bool {
+    id != 0 && id != state.steam_id && state.friends.get(&id) == Some(&model::Relationship::Friend)
+}
+
+fn group_modal_interrupted(events: &[egui::Event]) -> bool {
+    events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)
+        | egui::Event::Key { key: Key::Escape, pressed: true, .. }))
+}
+
+fn group_online(state: &State) -> bool {
+    state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn
 }
 
 /// Group chat modals (Create, Join by link, Invite friends, Settings/Links/Bans, Channels, Confirmations).
@@ -1030,11 +1074,25 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
     let mut close = false;
     let width = (ctx.content_rect().width() - 64.0).clamp(260.0, 460.0);
 
-    ui::widgets::modal(ctx, egui::Id::unique("group-chat-modal")).show(ctx, |ui| {
+    // Decide before TextEdit consumes keys or a button sends a command.
+    let interrupted = ctx.input(|i| group_modal_interrupted(&i.events));
+    let response = ui::widgets::modal(ctx, egui::Id::unique("group-chat-modal")).show(ctx, |ui| {
+        if interrupted {
+            ui.disable();
+        }
         ui.set_width(width);
         match &mut modal {
             GroupModal::CreateGroup { name, filter, selected } => {
                 ui.label(w::text_bold(t!("Create group chat"), 18.0, t.text));
+                // A relationship can change while the selected row is hidden by a filter.
+                let online = group_online(state);
+                let previous = selected.len();
+                if online {
+                    selected.retain(|id| current_invitee(state, *id));
+                } else {
+                    ui.label(w::text(t!("You're offline"), 12.0, t.text_dim));
+                }
+                let removed = previous != selected.len();
                 ui.add_space(6.0);
                 ui.label(w::text(t!("Group name (optional)"), 12.5, t.text_dim));
                 ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).hint_text(t!("Leave blank for an ad-hoc group"))).with_edit_menu();
@@ -1044,11 +1102,16 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 let q = filter.trim().to_lowercase();
                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     for f in state.friend_list() {
-                        if !q.is_empty() && !f.display_name().to_lowercase().contains(&q) {
+                        if !matches_local_name(&f, &q) {
+                            continue;
+                        }
+                        if !current_invitee(state, f.steam_id) {
                             continue;
                         }
                         let mut checked = selected.contains(&f.steam_id);
-                        if w::check(ui, t, &mut checked, f.display_name()).changed() {
+                        if ui.push_id(("create-invitee", state.steam_id, f.steam_id), |ui| {
+                            w::check(ui, t, &mut checked, f.display_name())
+                        }).inner.changed() {
                             if checked {
                                 selected.insert(f.steam_id);
                             } else {
@@ -1059,7 +1122,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let ready = !selected.is_empty() || !name.trim().is_empty();
+                    let ready = online && !removed && (!selected.is_empty() || !name.trim().is_empty());
                     if ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::PLUS), t!("Create"), w::Kind::Primary, w::Size::Sm)).inner.clicked() {
                         client.send(Command::CreateChatGroup {
                             name: (!name.trim().is_empty()).then(|| name.trim().to_string()),
@@ -1080,9 +1143,22 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 w::autofocus(&r, true);
                 ui.add_space(10.0);
                 let code = parse_invite_code(input);
+                let ready = !interrupted && group_online(state) && code.is_some();
+                if !group_online(state) {
+                    ui.label(w::text(t!("You're offline"), 12.0, t.text_dim));
+                }
                 ui.horizontal(|ui| {
-                    let submit = ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.add_enabled_ui(code.is_some(), |ui| w::button(ui, t, Some(icons::USER_PLUS), t!("Join"), w::Kind::Primary, w::Size::Sm)).inner.clicked() || (submit && code.is_some()) {
+                    // Enter on Cancel or while committing an IME candidate is not a join.
+                    let submit = r.lost_focus() && !r.changed() && ui.input(|i| {
+                        !i.events.iter().any(|event| matches!(event, egui::Event::Ime(_)))
+                            && i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                                key: Key::Enter, pressed: true, repeat: false, modifiers, ..
+                            } if !modifiers.any()))
+                    });
+                    let clicked = ui.add_enabled_ui(ready, |ui| {
+                        w::button(ui, t, Some(icons::USER_PLUS), t!("Join"), w::Kind::Primary, w::Size::Sm)
+                    }).inner.clicked();
+                    if ready && (clicked || submit) {
                         client.send(Command::JoinChatGroup { group_id: None, chat_id: None, invite_code: code });
                         close = true;
                     }
@@ -1093,28 +1169,37 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
             }
             GroupModal::InviteFriends { group_id, chat_id, filter } => {
                 ui.label(w::text_bold(t!("Invite friends to group"), 18.0, t.text));
+                // Recheck the original destination; never fall back to another room.
+                let Some(group) = invite_group(state, *group_id, *chat_id) else {
+                    ui.label(w::text(t!("Chat unavailable"), 13.0, t.text_dim));
+                    close = w::button(ui, t, None, t!("Done"), w::Kind::Ghost, w::Size::Sm).clicked();
+                    return;
+                };
+                let online = group_online(state);
+                if !online {
+                    ui.label(w::text(t!("You're offline"), 12.0, t.text_dim));
+                }
                 ui.add_space(6.0);
                 w::search(ui, t, filter, t!("Search friends"), ui.available_width());
                 ui.add_space(6.0);
                 let q = filter.trim().to_lowercase();
-                let members: HashSet<SteamId> = state
-                    .chat_groups
-                    .get(group_id)
-                    .map(|g| g.members.iter().map(|m| m.steam_id).collect())
-                    .unwrap_or_default();
+                let members: HashSet<SteamId> = group.members.iter().map(|m| m.steam_id).collect();
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                     for f in state.friend_list() {
-                        if members.contains(&f.steam_id) {
+                        if !current_invitee(state, f.steam_id) || members.contains(&f.steam_id) {
                             continue;
                         }
-                        if !q.is_empty() && !f.display_name().to_lowercase().contains(&q) {
+                        if !matches_local_name(&f, &q) {
                             continue;
                         }
                         ui.horizontal(|ui| {
                             w::avatar(ui, t, &art::avatar(f.avatar_hash.as_deref()), 26.0, None);
                             ui.label(w::text_medium(f.display_name(), 13.5, t.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if state.online() && w::button(ui, t, None, t!("Invite"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                let key = ("invite-friend", state.steam_id, *group_id, *chat_id, f.steam_id);
+                                if online && ui.push_id(key, |ui| {
+                                    w::button(ui, t, None, t!("Invite"), w::Kind::Secondary, w::Size::Sm)
+                                }).inner.clicked() {
                                     client.send(Command::InviteToChatGroup { owner: state.steam_id, group_id: *group_id, chat_id: *chat_id, friend: f.steam_id });
                                 }
                             });
@@ -1132,7 +1217,11 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                     return;
                 };
                 let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
-                if perms.can_invite && !*links_requested {
+                let online = group_online(state);
+                if !online && !state.group_invite_links.contains_key(group_id) {
+                    *links_requested = false;
+                }
+                if online && perms.can_invite && !*links_requested {
                     *links_requested = true;
                     client.send(Command::LoadGroupInviteLinks { group_id: *group_id });
                 }
@@ -1183,33 +1272,54 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                     ui.horizontal(|ui| {
                         ui.label(w::caption_text(t, t!("Invite links")));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if w::button(ui, t, Some(icons::PLUS), t!("Create link"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            if !online {
+                                ui.label(w::text(t!("You're offline"), 12.0, t.text_dim));
+                            } else if w::button(ui, t, Some(icons::PLUS), t!("Create link"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                 client.send(Command::CreateGroupInviteLink { group_id: *group_id, chat_id: None, seconds_valid: 86_400 });
                             }
                         });
                     });
                     match state.group_invite_links.get(group_id) {
+                        None if !online => {}
                         None => {
                             ui.label(w::text(t!("Loading…"), 12.0, t.text_faint));
                         }
                         Some(Err(e)) => {
                             ui.label(w::text(e, 12.0, t.text_dim));
                         }
-                        Some(Ok(links)) if links.is_empty() => {
-                            ui.label(w::text(t!("No active invite links."), 12.0, t.text_faint));
-                        }
                         Some(Ok(links)) => {
-                            for l in links.iter().take(6) {
-                                let url = GroupInviteRef::link_url(&l.code);
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(w::text(&url, 12.5, t.text)).truncate());
-                                    if w::icon_button_sized(ui, t, icons::COPY, t!("Copy link"), false, 0, 24.0).clicked() {
-                                        ui.ctx().copy_text(url.clone());
-                                    }
-                                    if w::icon_button_sized(ui, t, icons::TRASH, t!("Delete link"), false, 0, 24.0).clicked() {
-                                        client.send(Command::DeleteGroupInviteLink { group_id: *group_id, code: l.code.clone() });
-                                    }
-                                });
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs()).unwrap_or_default();
+                            let mut links = active_links(links, now).peekable();
+                            if links.peek().is_none() {
+                                ui.label(w::text(t!("No active invite links."), 12.0, t.text_faint));
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("invite-links", state.steam_id, *group_id))
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        for link in links {
+                                            let url = GroupInviteRef::link_url(&link.code);
+                                            ui.push_id(super::chat_render::invite_tag(&link.code), |ui| {
+                                                // Reserve both actions before the URL consumes the row on narrow screens.
+                                                let row = vec2(ui.available_width(), 24.0);
+                                                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                                                    let remove = ui.add_enabled_ui(online, |ui| {
+                                                        w::icon_button_sized(ui, t, icons::TRASH, t!("Delete link"), false, 0, 24.0)
+                                                    }).inner.clicked();
+                                                    if online && remove {
+                                                        client.send(Command::DeleteGroupInviteLink {
+                                                            group_id: *group_id, code: link.code.clone(),
+                                                        });
+                                                    }
+                                                    if w::icon_button_sized(ui, t, icons::COPY, t!("Copy link"), false, 0, 24.0).clicked() {
+                                                        ui.ctx().copy_text(url.clone());
+                                                    }
+                                                    ui.add(egui::Label::new(w::text(&url, 12.5, t.text)).truncate());
+                                                });
+                                            });
+                                        }
+                                    });
                             }
                         }
                     }
@@ -1310,6 +1420,11 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
             }
         }
     });
+    // The overlay reads Escape immediately after drawing chat. Cancel only
+    // the top dialog and preserve the existing outside-click behavior.
+    close |= response.is_top_modal && !response.any_popup_open
+        && !super::chat_render::lightbox_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     if close {
         ui_state.modal = None;
     } else {
@@ -1376,11 +1491,104 @@ mod tests {
     }
 
     #[test]
+    fn group_cancel_precedes_join_in_same_frame() {
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!group_modal_interrupted(&[key(Key::Enter)]));
+        assert!(group_modal_interrupted(&[key(Key::Enter), key(Key::Escape)]));
+        assert!(group_modal_interrupted(&[key(Key::Escape), key(Key::Enter)]));
+        assert!(group_modal_interrupted(&[egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), key(Key::Enter)]));
+    }
+
+    #[test]
+    fn group_writes_require_current_online_identity() {
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        assert!(!group_online(&state));
+        state.steam_id = 7;
+        assert!(group_online(&state));
+        state.link = client::Link::Offline;
+        assert!(!group_online(&state));
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedOut;
+        assert!(!group_online(&state));
+    }
+
+    #[test]
+    fn creation_rechecks_filtered_invitees_after_relation_changes() {
+        use model::Relationship;
+        let mut state = State::default();
+        state.steam_id = 7;
+        let mut selected = HashSet::from([0, 7, 8, 9, 10]);
+        for id in &selected {
+            state.friends.insert(*id, Relationship::Friend);
+        }
+        state.friends.insert(9, Relationship::Blocked);
+        state.friends.remove(&10);
+        selected.retain(|id| current_invitee(&state, *id));
+        assert_eq!(selected, HashSet::from([8]));
+    }
+
+    #[test]
+    fn invite_target_is_rechecked_after_room_or_role_changes() {
+        let mut state = State::default();
+        state.steam_id = 7;
+        state.chat_groups.insert(8, ChatGroup {
+            id: 8, my_rank: 50, name: "sample".into(),
+            rooms: vec![model::ChatRoomChannel { id: 9, ..Default::default() }],
+            ..Default::default()
+        });
+        assert!(invite_group(&state, 8, Some(9)).is_some());
+        state.chat_groups.get_mut(&8).unwrap().rooms.clear();
+        assert!(invite_group(&state, 8, Some(9)).is_none());
+        assert!(invite_group(&state, 8, None).is_some());
+        state.chat_groups.get_mut(&8).unwrap().my_rank = 10;
+        assert!(invite_group(&state, 8, None).is_none());
+        state.chat_groups.remove(&8);
+        assert!(invite_group(&state, 8, None).is_none());
+    }
+
+    #[test]
+    fn invite_list_skips_expired_links_before_display() {
+        let links: Vec<_> = (0..9).map(|n| model::GroupInviteLink {
+            code: n.to_string(), creator: 7, chat_id: 0, expires: if n == 0 { 0 } else { n },
+        }).collect();
+        let codes: Vec<_> = active_links(&links, 6).map(|l| l.code.as_str()).collect();
+        assert_eq!(codes, ["0", "7", "8"]);
+    }
+
+    #[test]
+    fn local_member_lookup_accepts_nickname_and_public_name() {
+        let p = Persona {
+            steam_id: 908, name: "Player One".into(), nickname: Some("夜航🌙".into()),
+            ..Default::default()
+        };
+        for q in ["夜航", "🌙", "player one", "908"] {
+            assert!(matches_local_name(&p, q));
+        }
+        assert!(!matches_local_name(&p, "other"));
+    }
+
+    #[test]
     fn parses_invite_links() {
         assert_eq!(parse_invite_code("https://s.team/chat/AbCd1234"), Some("AbCd1234".into()));
         assert_eq!(parse_invite_code("https://steamcommunity.com/chat/invite/XyZ_99/"), Some("XyZ_99".into()));
         assert_eq!(parse_invite_code("AbCd1234"), Some("AbCd1234".into()));
         assert_eq!(parse_invite_code("   "), None);
+        assert_eq!(parse_invite_code(" s.team/chat/A-b_1/?source=chat "), Some("A-b_1".into()));
+        assert_eq!(parse_invite_code("HTTPS://SteamCommunity.com/chat/invite/Code#test"), Some("Code".into()));
+        for unrelated in [
+            "https://example.invalid/chat/Code",
+            "https://s.team.example.invalid/chat/Code",
+            "https://s.team@example.invalid/chat/Code",
+            "https://s.team/?next=/chat/Code",
+            "https://s.team/chat/Code/extra",
+            "other://s.team/chat/Code",
+        ] {
+            assert_eq!(parse_invite_code(unrelated), None);
+        }
     }
 
     #[test]

@@ -71,13 +71,44 @@ pub(super) struct Pinyin {
     page: usize,
 }
 
+// A single frame can consume a candidate before the target checks its
+// limit. Keep only its spelling and page on the stack, never the field text.
+#[cfg(target_os = "linux")]
+pub(super) struct Spelling {
+    bytes: [u8; MAX_INPUT],
+    len: usize,
+    page: usize,
+}
+
 impl Pinyin {
+    #[cfg(target_os = "linux")]
+    pub(super) fn spelling(&self) -> Option<Spelling> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut bytes = [0; MAX_INPUT];
+        bytes[..self.raw.len()].copy_from_slice(self.raw.as_bytes());
+        Some(Spelling { bytes, len: self.raw.len(), page: self.page })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore(&mut self, spelling: Spelling) {
+        self.raw.clear();
+        self.raw.extend(spelling.bytes[..spelling.len].iter().copied().map(char::from));
+        self.refresh();
+        self.page = spelling.page;
+    }
+
     pub(super) fn preedit(&self) -> &str {
         &self.raw
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.raw.is_empty()
+    }
+
+    pub(super) fn at_capacity(&self) -> bool {
+        self.raw.len() >= MAX_INPUT
     }
 
     pub(super) fn clear(&mut self) {
@@ -90,7 +121,7 @@ impl Pinyin {
     /// Accept letters, ü (also typed as v), and explicit syllable separators.
     /// Keep partial syllables editable even when they have no match yet.
     pub(super) fn push(&mut self, ch: char) -> bool {
-        if self.raw.len() >= MAX_INPUT {
+        if self.at_capacity() {
             return false;
         }
         let ch = match ch {
@@ -380,6 +411,15 @@ mod tests {
         assert!(!ime.next_page());
         assert!(ime.backspace());
         assert!(ime.page() <= 1);
+    }
+
+    #[test]
+    fn full_preedit_still_allows_paging_and_backspace() {
+        let mut ime = compose(&"shi'".repeat(16));
+        assert!(ime.at_capacity());
+        assert!(ime.next_page());
+        assert!(ime.at_capacity() && !ime.push('a'));
+        assert!(ime.backspace() && !ime.at_capacity());
     }
 
     #[test]
