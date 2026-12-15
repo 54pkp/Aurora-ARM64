@@ -931,6 +931,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         // once even when the now-hidden reader has no fresh press to send.
         ctx.request_repaint();
     }
+    if !focused && let Some(menu) = &mut bp.menu {
+        // A hidden launcher may not paint a frame during this focus change.
+        menu.blur();
+        bp.pointer_hint = None;
+        bp.queued.clear();
+    }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -953,6 +959,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             }
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::ConfirmDown(down, tap) => {
+                if !down && let Some(menu) = &mut bp.menu
+                    && menu.release_pad(tap.map(|start| start.elapsed())) && focused && bp.active
+                {
+                    bp.queued.push(Press::A);
+                }
                 if !focused || (!down && tap.is_none()) {
                     // A producer cancellation is not a short tap on the OSK.
                     bp.queued.retain(|p| *p != Press::A);
@@ -964,6 +975,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(press) if signed_in || bp.active => {
+                if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
+                    continue;
+                }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
             PadEvent::Press(_) => {}
@@ -1255,9 +1269,10 @@ impl BigPicture {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
             } else if m.input(&presses, now) == menu::Outcome::LeaveBigPicture {
-                self.leave(&ctx);
+                // Guide is emitted on release, without a hold duration.
+                // A long press must not take the launcher out of Big Picture.
+                m.ask_leave();
                 ctx.request_repaint();
-                return;
             }
         } else if let Some(qa) = &mut self.quick_access {
             if presses.iter().any(|(p, _)| matches!(p, Press::Start | Press::Guide)) {

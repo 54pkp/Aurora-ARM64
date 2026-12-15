@@ -15,6 +15,7 @@ const OPEN_SECS: f32 = 0.28;
 enum View {
     Main,
     Power,
+    ConfirmLeave { from_power: bool },
     ConfirmQuit,
     ConfirmStop(AppId),
     ConfirmSignOut,
@@ -24,21 +25,46 @@ impl View {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Main => None,
-            Self::Power | Self::ConfirmStop(_) => Some(Self::Main),
+            Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
+            Self::ConfirmLeave { from_power: true } => Some(Self::Power),
             Self::ConfirmQuit | Self::ConfirmSignOut => Some(Self::Power),
         }
+    }
+
+    fn confirm_id(self) -> Option<Id> {
+        Some(match self {
+            Self::ConfirmLeave { from_power } => Id::unique(("bp-leave", from_power)),
+            Self::ConfirmQuit => menu_id("confirm-quit"),
+            Self::ConfirmSignOut => menu_id("confirm-signout"),
+            Self::ConfirmStop(id) => Id::unique(("bp-stop", id)),
+            _ => return None,
+        })
     }
 
     fn default_item(self) -> Id {
         menu_id(match self {
             Self::Main => "home",
-            Self::Power => "leave",
+            Self::Power => "back",
             _ => "cancel",
         })
     }
 }
 
+/// Bind the visible question to the account and game that were shown.
+/// A changed download warning must also be seen before it can be accepted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Review {
+    account: SteamId,
+    playing: Option<AppId>,
+    downloading: bool,
+}
+
 pub struct Menu {
+    pad_target: Option<Id>,
+    key_down: Option<(egui::Key, f64)>,
+    key_requested: bool,
+    reviewed: Option<Review>,
+    cancelled: bool,
     view: View,
     focus: Focus,
     scroll: Scroller,
@@ -61,6 +87,11 @@ impl Menu {
         focus.current = Some(View::Main.default_item());
         Self {
             view: View::Main,
+            pad_target: None,
+            key_down: None,
+            key_requested: false,
+            reviewed: None,
+            cancelled: false,
             focus,
             scroll: Scroller::default(),
             opened: now,
@@ -77,6 +108,10 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.pad_target = None;
+        self.key_down = None;
+        self.key_requested = false;
+        self.reviewed = None;
         self.view = view;
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
@@ -84,6 +119,88 @@ impl Menu {
         self.dir = None;
         self.press = false;
         self.stick = 0.0;
+    }
+
+    fn on_confirm(&self) -> bool {
+        self.view.confirm_id().is_some_and(|id| self.focus.current == Some(id))
+    }
+
+    // The launcher receives a second, owner-checked release from ConfirmHold.
+    // Never turn the initial down edge into a destructive action.
+    pub(super) fn capture_pad(&mut self, press: Press) -> bool {
+        self.pad_target = None;
+        if press != Press::A || !self.on_confirm() {
+            return false;
+        }
+        if self.reviewed.is_some() && !self.cancelled && self.closing.is_none() {
+            self.pad_target = self.focus.current;
+        }
+        true
+    }
+
+    pub(super) fn release_pad(&mut self, elapsed: Option<std::time::Duration>) -> bool {
+        self.pad_target.take().is_some_and(|id| Some(id) == self.focus.current)
+            && self.on_confirm()
+            && elapsed.is_some_and(|d| d <= std::time::Duration::from_millis(650))
+    }
+
+    fn keyboard(&mut self, now: f64, events: &[egui::Event]) {
+        let requested = std::mem::take(&mut self.key_requested);
+        if !self.on_confirm() || self.dir.is_some() || self.cancelled {
+            self.key_down = None;
+            return;
+        }
+        // input::keyboard consumes mapped key presses. Match against the
+        // original events so Enter cannot release a held Space or vice versa.
+        let mut accept = false;
+        for event in events {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = *event else { continue };
+            if !matches!(key, egui::Key::Enter | egui::Key::Space) {
+                continue;
+            }
+            if repeat || modifiers.any() || (pressed && (self.key_down.is_some() || accept || !requested)) {
+                self.key_down = None;
+                return;
+            }
+            if pressed {
+                self.key_down = Some((key, now));
+            } else if let Some((original, start)) = self.key_down.take() {
+                accept = key == original && (0.0..=0.65).contains(&(now - start));
+            }
+        }
+        self.press |= accept;
+    }
+
+    pub(super) fn ask_leave(&mut self) {
+        self.set_view(View::ConfirmLeave { from_power: false });
+    }
+
+    pub(super) fn blur(&mut self) {
+        self.set_view(if self.view.confirm_id().is_some() { self.view.parent().unwrap() } else { self.view });
+        self.cancelled = true;
+    }
+
+    // One draw separates a new prompt from confirmation. No idle timer.
+    fn review(&mut self, state: Review, in_game: bool) -> bool {
+        if self.view.confirm_id().is_none() {
+            return false;
+        }
+        let invalid = match self.view {
+            View::ConfirmStop(id) => state.playing != Some(id),
+            _ => in_game,
+        };
+        if invalid || self.reviewed.is_some_and(|old| old != state) {
+            self.blur();
+            return false;
+        }
+        self.reviewed.replace(state).is_some()
+    }
+
+    fn take_navigation(&mut self, active: bool) -> (Option<Dir>, bool) {
+        let dir = self.dir.take().filter(|_| active);
+        // A separate input() call can still belong to the same rendered frame.
+        let press = std::mem::take(&mut self.press) && active && dir.is_none();
+        (dir, press)
     }
 
     pub(super) fn back_label(&self) -> &'static str {
@@ -94,17 +211,25 @@ impl Menu {
         if self.closing.is_some() {
             return Outcome::None;
         }
-        for (p, _) in presses {
+        for (p, keyboard) in presses {
             match p {
-                Press::Move(d) => self.dir = Some(*d),
+                Press::Move(d) => {
+                    self.pad_target = None;
+                    self.key_down = None;
+                    self.dir = Some(*d);
+                }
+                Press::A if *keyboard && self.on_confirm() => {
+                    self.key_requested = true;
+                }
                 Press::A => self.press = true,
                 Press::Scroll(delta) => self.stick += f32::from(*delta),
-                Press::Guide if matches!(self.view, View::Main | View::Power) => {
+                Press::Guide if self.view == View::Main && !self.cancelled => {
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
                     if let Some(parent) = self.view.parent() {
                         self.set_view(parent);
+                        self.cancelled = true;
                     } else {
                         self.closing = Some(now);
                     }
@@ -142,7 +267,14 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     let (panel, outside) = drawer_panel(ui, &t, screen, width, s, e, "bp-menu");
 
-    if outside && menu.closing.is_none() {
+    let focused = !bp.chat_input_blocked && ui.input(|i| {
+        i.viewport().focused != Some(false) && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+    });
+    if !focused {
+        menu.blur();
+    }
+    if focused && outside && menu.closing.is_none() {
+        menu.cancelled = true;
         if let Some(parent) = menu.view.parent().filter(|_| menu.view != View::Power) {
             menu.set_view(parent);
         } else {
@@ -155,17 +287,24 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_height));
     ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, t.surface_hover));
 
+    let ready = menu.review(Review {
+        account: f.app.state.steam_id,
+        playing: f.app.state.playing,
+        downloading: menu.view == View::ConfirmQuit && f.app.downloading(),
+    }, bp.in_game());
+    let cancelled = std::mem::take(&mut menu.cancelled);
+    let active = !cancelled && focused && menu.closing.is_none();
     let footer = menu_footer(panel, s, menu.view);
     let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
     let body_clip = viewport.intersect(screen);
     let body_ui = clipped_child(ui, viewport, body_clip);
-    let active = menu.closing.is_none();
     let top = viewport.top() - menu.scroll.pos;
-    let dir = menu.dir.take().filter(|_| active);
-    let press = std::mem::take(&mut menu.press) && active;
+    ui.input(|i| menu.keyboard(now, &i.raw.events));
+    let (dir, press) = menu.take_navigation(active);
+    let previous = menu.focus.current;
     menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
     let span = Rangef::new(panel.left() + pad, panel.right() - pad);
-    let header_clicked = user_header(bp, &mut menu.focus, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen), active);
+    let header_clicked = user_header(bp, &mut menu.focus, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen), active && menu.view.confirm_id().is_none());
     let mut rows = DrawerRows {
         ui: &body_ui,
         theme: &t,
@@ -181,7 +320,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut action = match menu.view {
         View::Main => main_rows(&mut rows, f),
         View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game()),
-        view => confirm_rows(&mut rows, f, view),
+        view => confirm_rows(&mut rows, f, view, ready && dir.is_none(), press.then_some(previous).flatten()),
     };
     if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
         action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
@@ -196,7 +335,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             y: footer.top() + 12.0 * s, s, active, place: Place::Bar, open_style: false,
         };
         if footer_exit(&mut footer_rows, bp.in_game()) {
-            action = Some(MenuAction::Leave);
+            action = Some(if bp.in_game() {
+                MenuAction::Leave
+            } else {
+                MenuAction::View(View::ConfirmLeave { from_power: false })
+            });
         }
     }
     let default = menu.view.default_item();
@@ -212,7 +355,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     );
     menu.focus.paint_ring(ui, &t, s, 10.0 * s, body_clip);
 
-    match action {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if f.app.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending()) {
+        // A sleep event can arrive between frame input and dispatch.
+        ui.ctx().request_repaint();
+        return;
+    }
+    match action.filter(|_| active) {
         Some(MenuAction::View(view)) => {
             menu.set_view(view);
             ui.ctx().request_repaint();
@@ -251,16 +400,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             return;
         }
         Some(MenuAction::Quit) => {
-            if menu.view == View::ConfirmQuit {
-                f.app.exiting = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if f.app.downloading() {
-                menu.set_view(View::ConfirmQuit);
-                ui.ctx().request_repaint();
-            } else {
-                f.app.request_exit(ui.ctx());
-                menu.closing = Some(now);
-            }
+            // Only confirm_rows can emit Quit. The download warning, if
+            // applicable, was part of the same reviewed question.
+            f.app.exiting = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         None => {}
     }
@@ -363,10 +507,10 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Optio
     let mut action = None;
     let fullscreen = if windowed { t!("Off") } else { t!("On") };
     for (key, icon, label, danger, result) in [
-        ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::Leave),
+        ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::View(View::ConfirmLeave { from_power: true })),
         ("fullscreen", icons::MONITOR, t!("Fullscreen"), false, MenuAction::Fullscreen),
         ("signout", icons::SIGN_OUT, t!("Sign out of account"), true, MenuAction::View(View::ConfirmSignOut)),
-        ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::Quit),
+        ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
         ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
     ] {
         let value = if key == "fullscreen" { fullscreen } else { "" };
@@ -377,8 +521,12 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Optio
     action
 }
 
-fn confirm_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View) -> Option<MenuAction> {
+fn confirm_rows(
+    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, ready: bool, pressed: Option<Id>,
+) -> Option<MenuAction> {
     let (title, label, icon, action) = match view {
+        View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
+        View::ConfirmQuit if !f.app.downloading() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
         View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
         View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
@@ -386,7 +534,7 @@ fn confirm_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View) -> Option<
     };
     rows.heading(title);
     match view {
-        View::ConfirmQuit => {
+        View::ConfirmQuit if f.app.downloading() => {
             let game = active_downloads(&f.app.state)
                 .min_by_key(|d| d.app_id)
                 .map(|d| d.app_id)
@@ -401,8 +549,17 @@ fn confirm_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View) -> Option<
         View::ConfirmStop(id) => rows.note(&game_name(&f.app.state, id)),
         _ => {}
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if view == View::ConfirmQuit {
+        rows.note(t!("Quitting Aurora may also end this game mode session."));
+    }
     let cancel = rows.button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
-    let confirm = rows.button(menu_id("confirm"), icon, label, "", true);
+    let id = view.confirm_id()?;
+    let rect = rows.next_rect(50.0);
+    let hit = rows.tile(id, rect);
+    rows.button_text(rect, icon, label, "", rows.theme.danger);
+    let tapped = hit.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let confirm = ready && hit.activated && (tapped || pressed == Some(id));
     if cancel { view.parent().map(MenuAction::View) } else { confirm.then_some(action) }
 }
 
@@ -411,7 +568,7 @@ fn user_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_>, rect:
     let me = f.app.state.me();
     let color = me.map_or(f.t.text_dim, |p| crate::shell::status_color(&f.t, p));
     let bounds = rect.shrink2(vec2(0.0, (10.0 * s).min(rect.height() * 0.2)));
-    let hit = (f.app.state.steam_id != 0).then(|| {
+    let hit = (active && f.app.state.steam_id != 0).then(|| {
         focus.item(ui, menu_id("user-header"), bounds, if active { clip } else { Rect::NOTHING }, Place::Bar)
     });
     if let Some(hit) = &hit {
@@ -847,5 +1004,147 @@ fn main_menu_footer_keeps_exit_visible_and_selectable() {
             }
         });
         output.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const STATE: Review = Review { account: 7, playing: Some(42), downloading: false };
+
+    fn shown(view: View) -> Menu {
+        let mut m = Menu::new(0.0);
+        m.set_view(view);
+        assert_eq!(m.focus.current, Some(menu_id("cancel")));
+        assert!(!m.review(STATE, false));
+        assert!(m.review(STATE, false));
+        m.focus.current = view.confirm_id();
+        m
+    }
+
+    #[test]
+    fn navigation_and_activation_cannot_share_a_draw() {
+        for reverse in [false, true] {
+            for split in [false, true] {
+                let mut m = shown(View::ConfirmQuit);
+                m.focus.current = Some(menu_id("cancel"));
+                let mut keys = [(Press::Move(Dir::Down), false), (Press::A, false)];
+                if reverse {
+                    keys.reverse();
+                }
+                for chunk in keys.chunks(if split { 1 } else { 2 }) {
+                    m.input(chunk, 1.0);
+                }
+                assert_eq!(m.take_navigation(true), (Some(Dir::Down), false));
+                assert_eq!(m.take_navigation(true), (None, false));
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_and_stale_target_reject_late_release() {
+        for view in [
+            View::ConfirmLeave { from_power: true },
+            View::ConfirmLeave { from_power: false },
+            View::ConfirmQuit,
+            View::ConfirmSignOut,
+            View::ConfirmStop(42),
+        ] {
+            for key in [Press::B, Press::Guide, Press::Start] {
+                let mut m = shown(view);
+                assert!(m.capture_pad(Press::A));
+                m.input(&[(key, false)], 1.0);
+                m.input(&[(Press::A, false)], 1.0);
+                assert!(m.cancelled);
+                assert_eq!(m.view, view.parent().unwrap());
+                assert!(!m.release_pad(Some(Duration::from_millis(50))));
+                assert_eq!(m.take_navigation(false), (None, false));
+            }
+            for next in [Review { account: 9, ..STATE }, Review { playing: Some(55), ..STATE }] {
+                let mut m = shown(view);
+                m.capture_pad(Press::A);
+                assert!(!m.review(next, false));
+                assert!(m.cancelled);
+                assert!(!m.release_pad(Some(Duration::from_millis(10))));
+            }
+        }
+    }
+
+    #[test]
+    fn release_is_single_short_and_bound_to_the_original_focus() {
+        for (delay, allowed) in
+            [(None, false), (Some(10), true), (Some(650), true), (Some(651), false), (Some(2000), false)]
+        {
+            let mut m = shown(View::ConfirmSignOut);
+            assert!(m.capture_pad(Press::A));
+            assert_eq!(m.release_pad(delay.map(Duration::from_millis)), allowed);
+            assert!(!m.release_pad(Some(Duration::from_millis(1))));
+        }
+        let mut m = shown(View::ConfirmSignOut);
+        m.capture_pad(Press::A);
+        m.focus.current = Some(menu_id("cancel"));
+        assert!(!m.release_pad(Some(Duration::from_millis(30))));
+        let mut m = shown(View::ConfirmQuit);
+        m.capture_pad(Press::A);
+        m.blur();
+        assert_eq!(m.view, View::Power);
+        assert_eq!(m.focus.current, Some(menu_id("back")));
+        assert!(!m.release_pad(Some(Duration::from_millis(30))));
+    }
+
+    #[test]
+    fn keyboard_repeat_never_renews_the_short_press() {
+        let mut m = shown(View::ConfirmQuit);
+        use egui::Key::{Enter, Space};
+        let event = |key, pressed, repeat| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (release, repeat, elapsed, accepted) in [
+            (Enter, true, 0.2, false),
+            (Space, false, 0.1, false),
+            (Enter, false, 1.0, false),
+            (Enter, false, 0.1, true),
+        ] {
+            m.input(&[(Press::A, true)], 1.0);
+            m.keyboard(1.0, &[event(Enter, true, false)]);
+            assert!(!m.take_navigation(true).1);
+            if repeat {
+                m.keyboard(1.1, &[event(Enter, true, true)]);
+            }
+            m.keyboard(1.0 + elapsed, &[event(release, false, false)]);
+            assert_eq!(m.take_navigation(true).1, accepted);
+            m.keyboard(2.1, &[event(release, false, false)]);
+            assert!(!m.take_navigation(true).1);
+        }
+    }
+
+    #[test]
+    fn guide_release_from_launcher_only_opens_cancel_focused_question() {
+        let mut menu = Menu::new(0.0);
+        assert!(menu.input(&[(Press::Guide, false)], 1.0) == Outcome::LeaveBigPicture);
+        menu.ask_leave();
+        assert_eq!(menu.view, View::ConfirmLeave { from_power: false });
+        assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+        assert!(!menu.review(STATE, false));
+        assert!(menu.input(&[(Press::Guide, false)], 1.1) == Outcome::None);
+        assert_eq!(menu.view, View::Main);
+    }
+
+    #[test]
+    fn newly_started_download_and_layer_reject_old_quit() {
+        let mut m = shown(View::ConfirmQuit);
+        assert!(!m.review(Review { downloading: true, ..STATE }, false));
+        assert!(m.cancelled);
+        let mut m = shown(View::ConfirmQuit);
+        assert!(!m.review(STATE, true));
+        assert!(m.cancelled);
+        let mut m = shown(View::ConfirmStop(42));
+        assert!(m.review(STATE, true));
     }
 }

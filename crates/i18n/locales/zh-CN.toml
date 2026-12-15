@@ -3173,3 +3173,6 @@
 "Rename local collection" = "重命名本机收藏夹"
 "Delete local collection" = "删除本机收藏夹"
 "Decky Loader is unavailable. Refresh to reconnect." = "Decky Loader 暂不可用。请刷新以重新连接。"
+"Exit Big Picture?" = "退出大屏幕模式？"
+"Quit Aurora?" = "退出 Aurora？"
+"Quitting Aurora may also end this game mode session." = "退出 Aurora 也可能结束当前游戏模式会话。"

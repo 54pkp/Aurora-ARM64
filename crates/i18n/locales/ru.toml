@@ -3312,3 +3312,6 @@
 "Rename local collection" = "Переименовать локальную коллекцию"
 "Delete local collection" = "Удалить локальную коллекцию"
 "Decky Loader is unavailable. Refresh to reconnect." = "Decky Loader недоступен. Обновите список для повторного подключения."
+"Exit Big Picture?" = "Выйти из режима Big Picture?"
+"Quit Aurora?" = "Выйти из Aurora?"
+"Quitting Aurora may also end this game mode session." = "При выходе из Aurora может завершиться и текущий сеанс игрового режима."
