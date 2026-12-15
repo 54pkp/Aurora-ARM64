@@ -4329,7 +4329,7 @@ impl Online {
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
                 let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                match launch::spawn(app, dir, args, ov) {
+                match launch::spawn(app, dir, args, ov, model::account_id(self.me), self.steam_root.as_deref()) {
                     Ok(child) => {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);

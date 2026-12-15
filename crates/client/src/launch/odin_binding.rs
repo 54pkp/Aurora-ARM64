@@ -1,0 +1,418 @@
+//! A launch-local projection of explicit digital swaps onto known SDL mappings.
+//! No device discovery, virtual pads, IPC, writes or global SDL changes.
+use std::collections::{BTreeMap, BTreeSet};
+use vdf::controller::{Control, LayoutDocument, Output};
+
+fn button(c: Control) -> Option<&'static str> {
+    use Control::*;
+    Some(match c {
+        A => "a", B => "b", X => "x", Y => "y",
+        LB => "leftshoulder", RB => "rightshoulder",
+        L3 => "leftstick", R3 => "rightstick",
+        Start => "start", Back => "back",
+        Up => "dpup", Down => "dpdown", Left => "dpleft", Right => "dpright",
+        _ => return None,
+    })
+}
+
+type Permutation = BTreeMap<&'static str, &'static str>;
+
+fn permutation(doc: &LayoutDocument) -> Option<Permutation> {
+    let mut bindings = None;
+    for (key, value) in doc.mappings().iter() {
+        if key.eq_ignore_ascii_case("aurora_bindings") && bindings.is_none() {
+            bindings = Some(value.as_obj()?);
+        } else if !matches!(key, "title" | "description" | "version" | "controller_type" | "localization") {
+            return None;
+        }
+    }
+    // Do not silently drop unsupported entries through a partial parse.
+    let mut map = BTreeMap::new();
+    for (name, value) in bindings?.iter() {
+        let raw = value.as_str()?;
+        let Output::Pad(to) = Output::parse(raw)? else { return None };
+        let from = button(Control::named(name)?)?;
+        if raw.contains(',') || map.insert(from, button(to)?).is_some() {
+            return None;
+        }
+    }
+    if !map.keys().copied().eq(map.values().copied().collect::<BTreeSet<_>>()) {
+        return None;
+    }
+    map.retain(|from, to| *from != *to);
+    (!map.is_empty()).then_some(map)
+}
+
+// An env wrapper applies assignments after Command::get_envs(). Respect
+// a user's config file even if it is only named in the wrapper argv.
+pub(super) fn wrapper_sets(wrapper: &[String], key: &str) -> bool {
+    wrapper.iter().any(|arg| arg.split_once('=').is_some_and(|(name, _)| name == key))
+}
+
+fn guid(line: &str) -> Option<String> {
+    let mut fields = line.split(',');
+    let id = fields.next()?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    fields.next()?; // Device name, not a binding.
+    let mut id = id.to_ascii_lowercase();
+    // SDL stores a nonzero CRC in bytes 2..4, little-endian. Mappings
+    // exported with those bytes zero can carry the same CRC as metadata.
+    if &id[4..8] == "0000" {
+        let mut tags = fields.filter_map(|f| f.strip_prefix("crc:"));
+        if let Some(hex) = tags.next() {
+            if tags.next().is_some() || hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let crc = u16::from_str_radix(hex, 16).ok()?;
+            id.replace_range(4..8, &format!("{:04x}", crc.swap_bytes()));
+        }
+    }
+    Some(id)
+}
+
+/// A parseable inherited database protects its own devices. A different
+/// connected controller may still use the layout chosen for this game.
+/// Change only the caller's private copy of the launch inventory.
+pub(super) fn may_project(
+    inherited: Option<&std::ffi::OsStr>,
+    summary: &mut crate::pads::ConnectedPadSummary,
+) -> bool {
+    let Some(value) = inherited else { return true };
+    let Some(existing) = value.to_str() else { return false };
+    let Some(protected) = existing.lines().map(str::trim).filter(|s| !s.is_empty())
+        .map(guid).collect::<Option<BTreeSet<_>>>() else { return false };
+    if protected.is_empty() || summary.sdl_mapping_families.len() != summary.sdl_mappings.len() {
+        return false;
+    }
+    for (line, family) in summary.sdl_mappings.iter().zip(&mut summary.sdl_mapping_families) {
+        if guid(line).is_none_or(|key| protected.contains(&key)) {
+            *family = None;
+        }
+    }
+    summary.sdl_mapping_families.iter().any(Option::is_some)
+}
+
+/// SDL replaces earlier records for the same GUID. Leave inherited records
+/// intact and append only other detected devices to this child environment.
+pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<String> {
+    let existing = inherited.to_str()?;
+    let mut protected: BTreeSet<_> = existing.lines().filter_map(|line| guid(line.trim())).collect();
+    // Projection may have rolled back to the raw inventory. Do not give
+    // whichever of two conflicting records happened to come last priority.
+    let mut seen = BTreeMap::new();
+    for line in mappings {
+        if let Some(id) = guid(line)
+            && let Some(other) = seen.insert(id.clone(), line)
+            && other != line
+        {
+            protected.insert(id);
+        }
+    }
+    let mut value = existing.to_owned();
+    let mut added = BTreeSet::new();
+    for line in mappings {
+        if line.chars().any(char::is_control)
+            || guid(line).is_none_or(|id| protected.contains(&id))
+            || !added.insert(line)
+        {
+            continue;
+        }
+        if !value.is_empty() && !value.ends_with('\n') {
+            value.push('\n');
+        }
+        value.push_str(line);
+    }
+    (!added.is_empty()).then_some(value)
+}
+
+fn remap(line: &str, map: &Permutation) -> Option<String> {
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    let mut fields = line.split(',');
+    let guid = fields.next()?;
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = format!("{guid},{}", fields.next()?);
+    let mut seen = BTreeSet::new();
+    let mut sources = BTreeSet::new();
+    for field in fields {
+        out.push(',');
+        if let Some((name, physical)) = field.split_once(':')
+            && let Some((logical, target)) = map.get_key_value(name.to_ascii_lowercase().as_str())
+        {
+            // Only change logical names. Physical inputs, GUID, platform,
+            // metadata, axes and the order of all fields stay intact.
+            let source = if let Some(n) = physical.strip_prefix('b') {
+                if !n.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                format!("b{}", n.parse::<u16>().ok()?)
+            } else if matches!(physical.as_bytes(), [b'h', b'0'..=b'9', b'.', b'1' | b'2' | b'4' | b'8']) {
+                physical.to_owned()
+            } else {
+                return None;
+            };
+            if !seen.insert(*logical) || !sources.insert(source) {
+                return None;
+            }
+            out.push_str(target);
+            out.push(':');
+            out.push_str(physical);
+        } else {
+            out.push_str(field);
+        }
+    }
+    (seen.len() == map.len()).then_some(out)
+}
+
+/// Apply only to enabled families in this launch-local snapshot.
+pub(super) fn apply(
+    summary: &mut crate::pads::ConnectedPadSummary,
+    mode: u8,
+    families: &crate::pads::FamilyToggles,
+    selected: impl FnOnce() -> Option<LayoutDocument>,
+) {
+    // Older snapshots may only contain family counts. Use their conservative
+    // rule when the mapping-to-family association cannot be established.
+    if !crate::pads::resolve_steam_input(mode, families).enabled
+        || !summary.sdl_active || summary.sdl_mappings.is_empty() || summary.total == 0
+    {
+        return;
+    }
+    let typed = &summary.sdl_mapping_families;
+    if typed.is_empty() {
+        if summary.total != summary.xbox_enabled + summary.non_xbox_enabled
+            || (summary.xbox_enabled != 0 && !families.xbox)
+            || (summary.non_xbox_enabled != 0 && !(families.playstation && families.switch_pro && families.generic))
+        {
+            return;
+        }
+    } else if typed.len() != summary.sdl_mappings.len() || !typed.iter().any(|f| f.is_some_and(|family| families.is_enabled(family))) {
+        return;
+    }
+
+    let Some(map) = selected().as_ref().and_then(permutation) else { return };
+    let mut guids = BTreeSet::new();
+    let mut mapped = Vec::new();
+    for (i, line) in summary.sdl_mappings.iter().enumerate() {
+        let Some(key) = guid(line) else { return };
+        if !guids.insert(key) {
+            return;
+        }
+        if let Some(family) = typed.get(i)
+            && !family.is_some_and(|f| families.is_enabled(f))
+        {
+            mapped.push(line.clone());
+            continue;
+        }
+        let Some(next) = remap(line, &map) else { return };
+        mapped.push(next);
+    }
+    summary.sdl_mappings = mapped;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_wrapper_file_prevents_a_second_layout() {
+        let key = "SDL_GAMECONTROLLERCONFIG_FILE";
+        let wrapper = ["/usr/bin/env".into(), "--".into(), format!("{key}=a=b")];
+        assert!(wrapper_sets(&wrapper, key));
+        assert!(!wrapper_sets(&wrapper, "SDL_GAMECONTROLLERCONFIG"));
+        assert!(!wrapper_sets(&[format!("OTHER={key}=ignored")], key));
+    }
+
+    use Control::*;
+
+    const LINE: &str = "03000000000000000000000000000000,Demo,a:b1,b:b0,x:b2,leftx:a0,guide:b8,platform:Linux,";
+
+    #[test]
+    fn digital_cycles_are_simultaneous_and_preserve_metadata() {
+        let mut doc = LayoutDocument::automatic();
+        for (from, to) in [(A, B), (B, X), (X, A)] {
+            doc.set_binding(from, &Output::Pad(to));
+        }
+        let map = permutation(&LayoutDocument::parse(&doc.write()).unwrap()).unwrap();
+        assert_eq!(remap(LINE, &map), Some(LINE.replace("a:b1,b:b0,x:b2", "b:b1,x:b0,a:b2")));
+        for malformed in [LINE.replace("a:b1,", ""), LINE.replace("b:b0", "b:b0,b:b1"), format!("{LINE}\n{LINE}")] {
+            assert!(remap(&malformed, &map).is_none());
+        }
+    }
+
+    #[test]
+    fn no_partial_keyboard_gyro_or_ambiguous_mapping() {
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        assert!(permutation(&doc).is_none());
+        doc.set_binding(B, &Output::Pad(A));
+        for output in [Output::MouseMove, Output::Unassigned, Output::Key(32), Output::Pad(A)] {
+            doc.set_binding(X, &output);
+            assert!(permutation(&doc).is_none());
+        }
+        for text in [
+            include_str!("../input_config/templates/gamepad.vdf"),
+            include_str!("../input_config/templates/camera.vdf"),
+            include_str!("../input_config/templates/keyboard.vdf"),
+            include_str!("../input_config/templates/precision.vdf"),
+        ] {
+            assert!(permutation(&LayoutDocument::parse(text).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn per_game_disable_and_mixed_inventory_do_not_load_layouts() {
+        use crate::pads::{ConnectedPadSummary, FamilyToggles};
+        let mut summary = ConnectedPadSummary {
+            total: 1, xbox_enabled: 1, sdl_active: true, sdl_mappings: vec![LINE.into()], ..Default::default()
+        };
+        let families = FamilyToggles::default();
+        apply(&mut summary, 2, &families, || panic!("disabled"));
+        summary.total = 2;
+        apply(&mut summary, 1, &families, || panic!("mixed inventory"));
+        assert_eq!(summary.sdl_mappings, [LINE]);
+    }
+
+    #[test]
+    fn a_failed_device_or_duplicate_guid_rolls_back_the_whole_projection() {
+        use crate::pads::{ConnectedPadSummary, FamilyToggles};
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        for second in [LINE.replace("Demo", "Other"), LINE.replace("0300", "0400").replace("b:b0,", "")] {
+            let mut summary = ConnectedPadSummary {
+                total: 2, xbox_enabled: 2, sdl_active: true, sdl_mappings: vec![LINE.into(), second], ..Default::default()
+            };
+            let original = summary.clone();
+            apply(&mut summary, 1, &FamilyToggles::default(), || Some(doc.clone()));
+            assert_eq!(summary, original);
+        }
+    }
+
+    #[test]
+    fn two_distinct_devices_use_their_own_physical_buttons() {
+        use crate::pads::{ConnectedPadSummary, FamilyToggles};
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        let second = LINE.replace("0300", "0500").replace("a:b1,b:b0", "a:b7,b:b9");
+        let mut summary = ConnectedPadSummary {
+            total: 2, xbox_enabled: 1, non_xbox_enabled: 1, sdl_active: true,
+            sdl_mappings: vec![LINE.into(), second], ..Default::default()
+        };
+        apply(&mut summary, 0, &FamilyToggles::default(), || Some(doc));
+        assert!(summary.sdl_mappings[0].contains("b:b1,a:b0"));
+        assert!(summary.sdl_mappings[1].contains("b:b7,a:b9"));
+    }
+
+    #[test]
+    fn unsupported_entries_cannot_turn_into_a_partial_swap() {
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        let text = doc.write();
+        let with_extra = text.replacen("\"aurora_bindings\"", "\"preset\" { \"id\" \"0\" } \"aurora_bindings\"", 1);
+        assert!(permutation(&LayoutDocument::parse(&with_extra).unwrap()).is_none());
+        let map = permutation(&doc).unwrap();
+        for invalid in ["a:a1", "a:b", "a:b0", "a:b+1", "a:h0.3"] {
+            assert!(remap(&LINE.replace("a:b1", invalid), &map).is_none());
+        }
+        assert!(remap(&LINE.replace("a:b1", "a:h0.2"), &map).unwrap().contains("b:h0.2"));
+    }
+
+    #[test]
+    fn explicit_guid_wins_and_reimport_is_idempotent() {
+        let first = LINE.replacen("0300", "03af", 1);
+        let other = LINE.replacen("0300", "03bf", 1);
+        let custom = first.replace("03af", "03AF").replace("a:b1", "a:b7");
+        let injected = format!("{first}\n{other}");
+        let inputs = [first, other.clone(), other.clone(), injected];
+        let value = merge(custom.as_ref(), &inputs).unwrap();
+        assert_eq!(value, format!("{custom}\n{other}"));
+        assert!(merge(value.as_ref(), &inputs).is_none());
+    }
+
+    #[test]
+    fn sdl_button_case_and_numeric_aliases_do_not_hide_duplicates() {
+        let map = BTreeMap::from([("a", "b"), ("b", "a")]);
+        let upper = LINE.replace("a:b1", "A:b1");
+        assert_eq!(remap(&upper, &map), Some(LINE.replace("a:b1,b:b0", "b:b1,a:b0")));
+        for ambiguous in ["a:b1,A:b3", "a:b00", "a:b999999999999999"] {
+            assert!(remap(&LINE.replace("a:b1", ambiguous), &map).is_none());
+        }
+    }
+
+    #[test]
+    fn crc_keys_protect_user_overrides_without_collapsing_versions() {
+        let base = "03000000a11100000122000001000000";
+        let tagged = format!("{base},Twin,a:b4,b:b1,crc:1234,");
+        let embedded = tagged.replace("03000000", "03003412").replace("crc:1234,", "");
+        assert_eq!(guid(&tagged), guid(&embedded));
+        assert_ne!(guid(&tagged), guid(&tagged.replace("1234", "4321")));
+        assert_ne!(guid(&tagged), guid(&tagged.replace("01000000,", "02000000,")));
+        assert!(merge(tagged.as_ref(), &[embedded.replace("a:b4", "a:b5")]).is_none());
+    }
+
+    #[test]
+    fn raw_inventory_conflicts_do_not_reach_the_child_in_either_order() {
+        let duplicate = LINE.replace("a:b1", "a:b7");
+        let unrelated = LINE.replacen("0300", "0400", 1);
+        let mut rows = vec![LINE.to_owned(), unrelated.clone(), duplicate, LINE.to_owned()];
+        for _ in 0..2 {
+            assert_eq!(merge("".as_ref(), &rows), Some(unrelated.clone()));
+            rows.reverse();
+        }
+        let a = LINE.replace("Demo", "Demo,crc:1234");
+        let b = LINE.replacen("03000000", "03003412", 1).replace("a:b1", "a:b7");
+        assert_eq!(merge("".as_ref(), &[a, b]), None);
+        assert_eq!(merge("".as_ref(), &[LINE.into(), LINE.into()]).as_deref(), Some(LINE));
+    }
+
+    #[test]
+    fn inherited_assignment_only_blocks_its_own_controller() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, FamilyToggles};
+        let other = LINE.replacen("0300", "0400", 1);
+        let custom = LINE.replace("a:b1", "a:b8");
+        let mut summary = ConnectedPadSummary {
+            total: 2, sdl_active: true, xbox_enabled: 2,
+            sdl_mappings: vec![LINE.into(), other.clone()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox); 2],
+            ..Default::default()
+        };
+        let original = summary.clone();
+        assert!(may_project(Some(custom.as_ref()), &mut summary));
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        apply(&mut summary, 1, &FamilyToggles::default(), || Some(doc));
+        let swapped = other.replace("a:b1,b:b0", "b:b1,a:b0");
+        assert_eq!(merge(custom.as_ref(), &summary.sdl_mappings), Some(format!("{custom}\n{swapped}")));
+        for value in ["", "unrecognized", &format!("{custom}\n{other}")] {
+            assert!(!may_project(Some(value.as_ref()), &mut original.clone()));
+        }
+    }
+
+    #[test]
+    fn same_model_different_crc_respects_each_family() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, FamilyToggles};
+        let a = "03000000a11100000122000001000000,Twin,a:b1,b:b0,crc:1234,";
+        let b = a.replace("1234", "4321");
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        let mut summary = ConnectedPadSummary {
+            total: 2, sdl_active: true, xbox_enabled: 1,
+            sdl_mappings: vec![a.into(), b.clone()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox), Some(ControllerFamily::Generic)],
+            ..Default::default()
+        };
+        let cfg = FamilyToggles { generic: false, ..Default::default() };
+        apply(&mut summary, 0, &cfg, || Some(doc));
+        assert_eq!(summary.sdl_mappings, [a.replace("a:b1,b:b0", "b:b1,a:b0"), b]);
+    }
+}

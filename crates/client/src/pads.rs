@@ -373,6 +373,8 @@ pub struct ConnectedPadSummary {
     pub non_xbox_vid_pids: Vec<(u16, u16)>,
     /// SDL3 mapping strings for connected controllers (`SDL_GAMECONTROLLERCONFIG`).
     pub sdl_mappings: Vec<String>,
+    /// Parallel to sdl_mappings. None marks conflicting classifications.
+    pub sdl_mapping_families: Vec<Option<ControllerFamily>>,
     pub sdl_active: bool,
 }
 
@@ -1737,6 +1739,7 @@ mod platform {
                 non_xbox_enabled: 0,
                 non_xbox_vid_pids: Vec::new(),
                 sdl_mappings: Vec::new(),
+                sdl_mapping_families: Vec::new(),
                 sdl_active: false,
             });
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: total, pads: launcher_pads });
@@ -1787,6 +1790,32 @@ mod platform {
         }
     }
 
+    // An SDL instance number can be reused after a forced scan. Keep
+    // the connection serial alive across reader restarts as well.
+    fn next_sdl_connection() -> u32 {
+        static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        loop {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            if serial != 0 {
+                return serial;
+            }
+        }
+    }
+
+    fn sdl_connection_id(instance: u32, serial: u32) -> String {
+        format!("sdl-{instance}-{serial}")
+    }
+
+    #[test]
+    fn rescanned_sdl_instance_cannot_receive_a_stale_selection() {
+        let first = next_sdl_connection();
+        let second = next_sdl_connection();
+        let selected = sdl_connection_id(1, first);
+        assert_eq!(selected, sdl_connection_id(1, first));
+        assert_ne!(selected, sdl_connection_id(1, second));
+        assert_ne!(selected, sdl_connection_id(2, first));
+    }
+
     struct SdlPad {
         id: u32,
         // SDL may recycle its ID after the subsystem is reinitialized.
@@ -1798,6 +1827,7 @@ mod platform {
         product: u16,
         mapping: Option<String>,
         has_gyro: bool,
+        kernel_input: Option<PathBuf>,
         vpad: Option<crate::vpad::VirtualXboxPad>,
     }
 
@@ -1822,22 +1852,60 @@ mod platform {
         run_native_linux();
     }
 
+    // SDL instance IDs and Linux event numbers are both reusable. Keep the
+    // kernel input directory seen when this particular connection opened.
+    fn evdev_identity(path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?;
+        let number = name.strip_prefix("event")?;
+        if path.parent()? != Path::new("/dev/input") || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        std::fs::canonicalize(Path::new("/sys/class/input").join(name).join("device")).ok()
+    }
+
+    fn exact_target<'a>(pads: &'a [SysfsPad], kernel: &Path, vendor: u16, product: u16) -> Option<&'a Path> {
+        let mut matching = pads.iter().filter(|p| p.kernel_path.as_deref() == Some(kernel));
+        let p = matching.next()?;
+        if matching.next().is_some() || (vendor != 0 && p.vendor_id != vendor) || (product != 0 && p.product_id != product) {
+            return None;
+        }
+        p.event_node.as_deref()
+    }
+
+    #[test]
+    fn rumble_requires_the_original_input_device_even_for_identical_models() {
+        let make = |id: &str, event: &str| SysfsPad {
+            id: id.into(), name: "Twin".into(), family: ControllerFamily::Generic,
+            vendor_id: 1, product_id: 2, connection: ConnectionKind::Wired,
+            kernel_path: Some(id.into()), launcher_id: 0, event_node: Some(event.into()), js_node: None,
+        };
+        let key = Path::new("input-b");
+        let mut pads = vec![make("input-a", "event0"), make("input-b", "event1")];
+        assert_eq!(exact_target(&pads, key, 1, 2), Some(Path::new("event1")));
+        pads.reverse();
+        assert_eq!(exact_target(&pads, key, 0, 0), Some(Path::new("event1")));
+        assert!(exact_target(&pads, key, 3, 2).is_none());
+        pads.push(make("input-b", "event2"));
+        assert!(exact_target(&pads, key, 1, 2).is_none());
+        pads.pop();
+        pads[0] = make("input-c", "event1");
+        assert!(exact_target(&pads, key, 1, 2).is_none());
+    }
+
     /// Trigger a short rumble pulse directly via Linux evdev `EVIOCSFF` + `EV_FF`
     /// as a fallback when SDL3 rumble returns false (common on Bluetooth Xbox pads).
-    fn evdev_rumble_fallback(vendor: u16, product: u16) {
+    fn evdev_rumble_fallback(identity: Option<&Path>, vendor: u16, product: u16) {
+        let Some(kernel) = identity else { return };
         static RUMBLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if RUMBLE_BUSY.swap(true, Ordering::AcqRel) {
             return;
         }
         let pads = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
-        let target = pads
-            .iter()
-            .find(|p| (vendor == 0 || p.vendor_id == vendor) && (product == 0 || p.product_id == product))
-            .or_else(|| pads.first());
-        let Some(ev_path) = target.and_then(|p| p.event_node.clone()) else {
+        let Some(ev_path) = exact_target(&pads, kernel, vendor, product).map(Path::to_owned) else {
             RUMBLE_BUSY.store(false, Ordering::Release);
             return;
         };
+        let kernel = kernel.to_owned();
         if std::thread::Builder::new().name("pad-ff".into()).spawn(move || {
             struct ClearGuard;
             impl Drop for ClearGuard {
@@ -1851,6 +1919,11 @@ mod platform {
                 tracing::debug!("controllers: evdev rumble cannot open {} rw", ev_path.display());
                 return;
             };
+            // Recheck after opening. If the event number changed hands,
+            // never send an effect to the replacement device.
+            if evdev_identity(&ev_path).as_deref() != Some(kernel.as_path()) {
+                return;
+            }
             // Linux `struct ff_effect` (x86_64: 48 bytes, FF_RUMBLE = 0x50).
             #[repr(C)]
             struct FfEffect {
@@ -1908,7 +1981,6 @@ mod platform {
         sdl_dyn::load_user_mappings(sdl);
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
         let mut pads: Vec<SdlPad> = Vec::new();
-        let mut launcher_serial = 0_u32;
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut scanned: Option<Instant> = None;
@@ -1919,6 +1991,7 @@ mod platform {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
+                    publish_summary(ConnectedPadSummary::default());
                     for o in pads.drain(..) {
                         drop(o.vpad);
                         unsafe { (sdl.close)(o.gp) };
@@ -1934,6 +2007,9 @@ mod platform {
             unsafe { (sdl.update)() };
             let force = FORCE_RESCAN.swap(false, Ordering::AcqRel);
             if force {
+                // Retire the old launch inventory before SDL teardown. A
+                // concurrent launch must not inherit the previous device.
+                publish_summary(ConnectedPadSummary::default());
                 for o in pads.drain(..) {
                     drop(o.vpad);
                     unsafe { (sdl.close)(o.gp) };
@@ -1968,7 +2044,10 @@ mod platform {
                 };
                 sdl_dyn::log_unmapped_joysticks(sdl, &list, &mut seen_unmapped);
                 for id in list {
-                    if pads.iter().any(|o| o.id == id) {
+                    // An old disconnected handle is still in the vector
+                    // until retain_mut below. Do not skip a new instance
+                    // with the same numeric id for another scan interval.
+                    if pads.iter().any(|o| o.id == id && unsafe { (sdl.connected)(o.gp) }) {
                         continue;
                     }
                     let gp = unsafe { (sdl.open)(id) };
@@ -1996,8 +2075,7 @@ mod platform {
                         vendor,
                         product
                     );
-                    launcher_serial = launcher_serial.wrapping_add(1).max(1);
-                    pads.push(SdlPad { id, launcher_id: launcher_serial, gp, name, family, vendor, product, mapping, has_gyro, vpad: None });
+                    pads.push(SdlPad { id, launcher_id: next_sdl_connection(), gp, name, family, vendor, product, mapping, has_gyro, kernel_input: evdev_identity(Path::new(&path_str)), vpad: None });
                 }
             }
             let cfg = settings();
@@ -2017,11 +2095,11 @@ mod platform {
                     unsafe { (sdl.close)(o.gp) };
                     return false;
                 }
-                let id_str = format!("sdl-{}", o.id);
+                let id_str = sdl_connection_id(o.id, o.launcher_id);
                 if rumble_target.as_deref() == Some(id_str.as_str()) && cal.rumble_enabled {
                     let ok = unsafe { (sdl.rumble)(o.gp, 0xFFFF, 0xFFFF, 400) };
                     if !ok {
-                        evdev_rumble_fallback(o.vendor, o.product);
+                        evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product);
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
@@ -2047,8 +2125,13 @@ mod platform {
 
                 summary.total += 1;
                 if let Some(m) = &o.mapping {
-                    if !summary.sdl_mappings.contains(m) {
+                    if let Some(i) = summary.sdl_mappings.iter().position(|known| known == m) {
+                        if summary.sdl_mapping_families[i] != Some(o.family) {
+                            summary.sdl_mapping_families[i] = None;
+                        }
+                    } else {
                         summary.sdl_mappings.push(m.clone());
+                        summary.sdl_mapping_families.push(Some(o.family));
                     }
                 }
                 if cfg.families.is_enabled(o.family) {
@@ -2107,7 +2190,7 @@ mod platform {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
                                 let ok = unsafe { (sdl.rumble)(o.gp, low, high, ms) };
                                 if !ok && (low != 0 || high != 0) {
-                                    evdev_rumble_fallback(o.vendor, o.product);
+                                    evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product);
                                 }
                             }
                         }
@@ -2687,6 +2770,7 @@ mod platform {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
+                    publish_summary(ConnectedPadSummary::default());
                     *running = false;
                     return;
                 }

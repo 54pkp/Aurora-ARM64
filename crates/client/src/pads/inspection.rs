@@ -117,9 +117,20 @@ impl LauncherOutput {
 /// stick must not prevent exit or disable a different control.
 fn suppress_held(old: &mut LauncherPadSample, current: &mut LauncherPadSample) -> bool {
     const GUIDE: u16 = 0x0400;
-    if old.buttons & current.buttons & GUIDE != 0 {
-        // Guide + A/B or X must never become a bare confirm/back/search.
-        old.buttons |= current.buttons & 0x7000;
+    const QUICK: u16 = 0x3000; // Physical A or swapped confirm.
+    const PARTNERS: u16 = QUICK | 0x4000;
+    let down = current.buttons & PARTNERS;
+    // A chord split over the inspection boundary may report its face
+    // first. Do not turn the trailing Guide release into an open menu.
+    let old_face = down != 0 && down & !old.buttons == 0;
+    if current.buttons & GUIDE != 0 && (old_face || (old.misc && down & QUICK != 0)) {
+        old.buttons |= GUIDE;
+    }
+    if old.buttons & GUIDE != 0 {
+        if (old.buttons | current.buttons) & QUICK != 0 {
+            old.misc |= current.misc;
+        }
+        old.buttons |= down;
     }
     old.buttons &= current.buttons;
     current.buttons &= !old.buttons;
@@ -215,6 +226,31 @@ mod tests {
         assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
         assert!(out.held.is_empty());
         assert_eq!(run(&mut out, &[down], false), [down]);
+    }
+
+    #[test]
+    fn split_shortcut_on_exit_does_not_become_a_menu_or_confirm() {
+        for face in [0x1000, 0x2000, 0x4000] {
+            let mut out = LauncherOutput::default();
+            run(&mut out, &[pad(1, face)], true);
+            for bits in [face, face | 0x0400, 0x0400, 0] {
+                assert_eq!(run(&mut out, &[pad(1, bits), pad(2, 0x8000)], false), [pad(1, 0), pad(2, 0x8000)]);
+            }
+            assert_eq!(run(&mut out, &[pad(1, 0x0400)], false), [pad(1, 0x0400)]);
+        }
+    }
+
+    #[test]
+    fn overlapping_quick_access_reports_are_suppressed_in_both_directions() {
+        let misc = LauncherPadSample { misc: true, ..pad(1, 0) };
+        let chord = pad(1, 0x1400);
+        for (first, second) in [(misc, chord), (chord, misc)] {
+            let mut out = LauncherOutput::default();
+            run(&mut out, &[first], true);
+            assert_eq!(run(&mut out, &[second], false), [pad(1, 0)]);
+            assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
+            assert_eq!(run(&mut out, &[second], false), [second]);
+        }
     }
 
     #[test]

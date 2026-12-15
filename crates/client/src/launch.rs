@@ -559,12 +559,37 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
     model::safe_connect_tokens(connect).map_err(|why| format!("refusing launch: {why}"))
 }
 
-pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>) -> Result<Child, String> {
+pub fn spawn(
+    app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>,
+    _account_id: u32, _steam_root: Option<&Path>,
+) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::for_game(&args.user)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
-    if STANDALONE_ARM {
-        apply_sdl_controller_env(&mut cmd, false);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let config = "SDL_GAMECONTROLLERCONFIG";
+        let file = "SDL_GAMECONTROLLERCONFIG_FILE";
+        let explicit = [config, file].iter().any(|&key| {
+            opts.env.iter().any(|(name, _)| name == key)
+                || odin_binding::wrapper_sets(&opts.wrapper, key)
+                || cmd.get_envs().any(|(name, _)| name == key)
+        });
+        if !explicit && std::env::var_os(file).is_none() {
+            let inherited = std::env::var_os(config);
+            let mut summary = crate::pads::connected_summary();
+            if odin_binding::may_project(inherited.as_deref(), &mut summary) {
+                let mode = crate::pads::effective_controller_override(app.app_id, args.controller);
+                odin_binding::apply(&mut summary, mode, &crate::pads::settings().families, || {
+                    let choice = crate::input_config::app_binding(app.app_id);
+                    let root = _steam_root.unwrap_or_else(|| Path::new(""));
+                    crate::input_config::binding_document(&choice, root, _account_id, app.app_id)
+                });
+            }
+            if let Some(value) = odin_binding::merge(&inherited.unwrap_or_default(), &summary.sdl_mappings) {
+                cmd.env(config, value);
+            }
+        }
         cmd.env_remove("AURORA_ODIN_SESSION");
     }
     let mut cmd = finish(app, install_dir, &opts, cmd);
@@ -2946,6 +2971,8 @@ mod colon;
 pub mod odin_display;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_wrapper;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_binding;
 #[cfg(not(windows))]
 mod odin_launch;
 
@@ -4565,7 +4592,7 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             "+exec autoexec.cfg".into(),
         ] {
             let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), ..LaunchArgs::default() };
-            assert!(spawn(&test_app, &dir, &args, None).is_err(), "spawn must fail closed for {payload}");
+            assert!(spawn(&test_app, &dir, &args, None, 0, None).is_err(), "spawn must fail closed for {payload}");
             assert!(spawn_with_steamclient(&test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false).is_err());
             assert!(run_through_steam(480, &args, 1, false, || {}).unwrap_err().contains("refusing launch"));
             assert!(run_through_host(&test_app, &dir, &args, "acct", "tok", 1, None, false, || {}).unwrap_err().contains("refusing launch"));
@@ -4587,7 +4614,7 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
             ..LaunchArgs::default()
         };
-        let mut child = spawn(&test_app, &dir, &ok_args, None).unwrap();
+        let mut child = spawn(&test_app, &dir, &ok_args, None, 0, None).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "ok|1|-novid +connect 127.0.0.1:27015 +password pass123");
         let _ = std::fs::remove_dir_all(&dir);
