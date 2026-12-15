@@ -16,13 +16,13 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 static LOG_PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -127,14 +127,35 @@ struct DeliveringCallback {
     _url: Option<CString>,
 }
 
+struct View {
+    size: (u32, u32),
+    source: Option<Arc<()>>,
+}
+
+impl View {
+    fn new() -> Self {
+        Self { size: (700, 720), source: None }
+    }
+
+    fn resize(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        self.size = (w.clamp(320, 3840), h.clamp(240, 2160));
+        Some(self.size)
+    }
+}
+
 #[derive(Default)]
 struct ShimState {
+    views: BTreeMap<u32, View>,
     pending: VecDeque<QueuedCallback>,
     completed: VecDeque<(u64, u32)>,
     delivering: Option<DeliveringCallback>,
 }
 
 static STATE: Mutex<ShimState> = Mutex::new(ShimState {
+    views: BTreeMap::new(),
     pending: VecDeque::new(),
     completed: VecDeque::new(),
     delivering: None,
@@ -150,22 +171,67 @@ fn enqueue_browser_ready() -> u64 {
     let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
     if let Ok(mut st) = STATE.lock() {
-        st.pending.push_back(QueuedCallback::ApiCallCompleted(SteamApiCallCompleted {
-            h_async_call: call,
-            i_callback: K_I_HTML_BROWSER_READY,
-            cub_param: 4,
-        }));
-        if st.completed.len() >= MAX_COMPLETED {
-            st.completed.pop_front();
-        }
-        st.completed.push_back((call, handle));
+        st.queue_ready(call, handle);
     }
     call
 }
 
-fn enqueue_event(ev: QueuedCallback) {
+impl ShimState {
+    fn queue_ready(&mut self, call: u64, handle: u32) {
+        if self.completed.len() >= MAX_COMPLETED {
+            if let Some((expired, _)) = self.completed.pop_front() {
+                // Never advertise a BrowserReady result we can no longer return.
+                self.pending.retain(|ev| {
+                    !matches!(ev, QueuedCallback::ApiCallCompleted(c) if c.h_async_call == expired)
+                });
+            }
+        }
+        self.completed.push_back((call, handle));
+        self.pending.push_back(QueuedCallback::ApiCallCompleted(SteamApiCallCompleted {
+            h_async_call: call,
+            i_callback: K_I_HTML_BROWSER_READY,
+            cub_param: 4,
+        }));
+    }
+
+    fn discard_pending(&mut self, id: u32) {
+        self.pending.retain(|ev| match ev {
+            QueuedCallback::ApiCallCompleted(_) => true,
+            QueuedCallback::StartRequest { handle, .. }
+            | QueuedCallback::UrlChanged { handle, .. }
+            | QueuedCallback::FinishedRequest { handle, .. }
+            | QueuedCallback::CloseBrowser { handle } => *handle != id,
+        });
+    }
+
+    fn begin_load(&mut self, id: u32, owner: &Arc<()>) -> Option<(u32, u32)> {
+        let view = self.views.get_mut(&id)?;
+        let size = view.size;
+        view.source = Some(owner.clone());
+        self.discard_pending(id);
+        Some(size)
+    }
+
+    fn owns(&self, id: u32, owner: &Arc<()>) -> bool {
+        self.views.get(&id).and_then(|v| v.source.as_ref()).is_some_and(|current| Arc::ptr_eq(current, owner))
+    }
+
+    fn publish(&mut self, id: u32, owner: &Arc<()>, ev: QueuedCallback) {
+        if !self.owns(id, owner) {
+            return;
+        }
+        if matches!(ev, QueuedCallback::CloseBrowser { .. }) {
+            if let Some(view) = self.views.get_mut(&id) {
+                view.source = None;
+            }
+        }
+        self.pending.push_back(ev);
+    }
+}
+
+fn publish(handle: u32, owner: &Arc<()>, ev: QueuedCallback) {
     if let Ok(mut st) = STATE.lock() {
-        st.pending.push_back(ev);
+        st.publish(handle, owner, ev);
     }
 }
 
@@ -291,7 +357,9 @@ fn finish_delivering() -> bool {
 fn take_api_call_result(call: u64) -> Option<u32> {
     let mut st = STATE.lock().ok()?;
     let pos = st.completed.iter().position(|(c, _)| *c == call)?;
-    Some(st.completed.remove(pos)?.1)
+    let handle = st.completed.remove(pos)?.1;
+    st.views.insert(handle, View::new());
+    Some(handle)
 }
 
 fn has_api_call_result(call: u64) -> bool {
@@ -300,9 +368,20 @@ fn has_api_call_result(call: u64) -> bool {
 
 // ------------------------------------------------ On-demand webview helper
 
-struct HelperProc {
-    stdin: ChildStdin,
+struct HelperProc<W = Arc<Mutex<ChildStdin>>> {
+    owner: Arc<()>,
+    stdin: W,
     last_size: (u32, u32),
+}
+
+// RemoveBrowser may already have retired this pipe and a later LoadURL
+// may have opened another one under the same handle.
+fn retire_helper<W>(map: &mut HashMap<u32, HelperProc<W>>, handle: u32, owner: &Arc<()>) -> bool {
+    if map.get(&handle).is_some_and(|p| Arc::ptr_eq(&p.owner, owner)) {
+        map.remove(&handle);
+        return true;
+    }
+    false
 }
 
 static HELPERS: OnceLock<Mutex<HashMap<u32, HelperProc>>> = OnceLock::new();
@@ -327,9 +406,40 @@ fn find_helper_binary() -> Option<PathBuf> {
     Some(PathBuf::from("aurora-html-helper"))
 }
 
-fn spawn_helper_for(handle: u32, initial_size: (u32, u32)) -> Option<HelperProc> {
+// The reply body can include private navigation data. Even malformed replies
+// must not be echoed to a persistent trace.
+fn trace_kind(line: &str) -> &'static str {
+    match line.split_once(' ').map_or(line, |(kind, _)| kind) {
+        "START" => "START",
+        "URL" => "URL",
+        "FINISHED" => "FINISHED",
+        "ERROR" => "ERROR",
+        "READY" => "READY",
+        "CLOSED" => "CLOSED",
+        _ => "UNKNOWN",
+    }
+}
+
+fn failure_hint(line: &str) -> Option<&'static str> {
+    match line {
+        "ERROR SPAWN" => Some("Cannot start aurora-html-helper. Check the application package."),
+        "ERROR WEBKIT" => Some("Web view unavailable. Check GTK 3 and WebKitGTK 4.1 or 4.0."),
+        "ERROR DISPLAY" => Some("Web view unavailable. GTK could not connect to the display."),
+        "ERROR INPUT" => Some("Web view unavailable. Cannot start the command reader."),
+        "ERROR WINDOW" => Some("Web view unavailable. Could not create the window."),
+        _ => None,
+    }
+}
+
+fn report_failure(line: &str) {
+    if let Some(hint) = failure_hint(line) {
+        let _ = writeln!(std::io::stderr(), "Aurora: {hint}");
+    }
+}
+
+fn spawn_helper_for(handle: u32, initial_size: (u32, u32), owner: Arc<()>) -> Option<HelperProc> {
     let bin = find_helper_binary()?;
-    trace_log(format_args!("spawning helper {} for handle={}", bin.display(), handle));
+    trace_log(format_args!("spawning helper for handle={handle}"));
     let mut cmd = Command::new(&bin);
     cmd.arg("--title")
         .arg("Sign In")
@@ -341,26 +451,38 @@ fn spawn_helper_for(handle: u32, initial_size: (u32, u32)) -> Option<HelperProc>
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            trace_log(format_args!("helper spawn failed: {}", e));
-            return None;
+    // Start the reader first: thread exhaustion must fail the request before
+    // creating a child. Only the pipe is transferred to the caller.
+    let (started, ready) = std::sync::mpsc::sync_channel(1);
+    let reader_owner = owner.clone();
+    std::thread::Builder::new().name("html-reader".into()).spawn(move || {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                trace_log(format_args!("helper spawn failed: {}", e));
+                return;
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            drop(started);
+            let _ = child.wait();
+            return;
+        };
+        if started.send(stdin).is_err() {
+            drop(stdout);
+            let _ = child.wait();
+            return;
         }
-    };
-    let stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-
-    std::thread::spawn(move || {
+        drop(started);
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
             let Ok(line) = line else { break };
             let line = line.trim_end_matches(['\r', '\n']);
-            trace_log(format_args!("helper[{}] -> {}", handle, line));
+            trace_log(format_args!("helper[{handle}] -> {}", trace_kind(line)));
             if let Some(rest) = line.strip_prefix("START ") {
                 if let Some((redir, url)) = rest.split_once(' ') {
                     if let Ok(c_url) = CString::new(url) {
-                        enqueue_event(QueuedCallback::StartRequest {
+                        publish(handle, &reader_owner, QueuedCallback::StartRequest {
                             handle,
                             url: c_url,
                             is_redirect: redir == "1",
@@ -370,7 +492,7 @@ fn spawn_helper_for(handle: u32, initial_size: (u32, u32)) -> Option<HelperProc>
             } else if let Some(rest) = line.strip_prefix("URL ") {
                 if let Some((redir, url)) = rest.split_once(' ') {
                     if let Ok(c_url) = CString::new(url) {
-                        enqueue_event(QueuedCallback::UrlChanged {
+                        publish(handle, &reader_owner, QueuedCallback::UrlChanged {
                             handle,
                             url: c_url,
                             is_redirect: redir == "1",
@@ -379,20 +501,81 @@ fn spawn_helper_for(handle: u32, initial_size: (u32, u32)) -> Option<HelperProc>
                 }
             } else if let Some(url) = line.strip_prefix("FINISHED ") {
                 if let Ok(c_url) = CString::new(url) {
-                    enqueue_event(QueuedCallback::FinishedRequest { handle, url: c_url });
+                    publish(handle, &reader_owner, QueuedCallback::FinishedRequest { handle, url: c_url });
                 }
+            } else if line.starts_with("ERROR ") {
+                report_failure(line);
             } else if line == "CLOSED" {
-                enqueue_event(QueuedCallback::CloseBrowser { handle });
                 break;
             }
         }
-        let _ = child.wait();
+        // CLOSED, EOF and read failure end the same session. Drop its input
+        // before waiting so a helper waiting on stdin can also terminate.
         if let Ok(mut map) = helpers().lock() {
-            map.remove(&handle);
+            if retire_helper(&mut map, handle, &reader_owner) {
+                publish(handle, &reader_owner, QueuedCallback::CloseBrowser { handle });
+            }
         }
-    });
+        let _ = child.wait();
+    }).ok()?;
 
-    Some(HelperProc { stdin, last_size: initial_size })
+    let stdin = ready.recv().ok()?;
+    Some(HelperProc { owner, stdin: Arc::new(Mutex::new(stdin)), last_size: initial_size })
+}
+
+fn send_line(writer: &mut impl Write, msg: std::fmt::Arguments<'_>) -> bool {
+    writeln!(writer, "{msg}").and_then(|_| writer.flush()).is_ok()
+}
+
+// A slow helper must not prevent another reader from retiring its window.
+// Never wait for a pipe while holding HELPERS or STATE.
+enum CommandLine<'a> {
+    Load(&'a str),
+    Size(u32, u32),
+}
+
+impl CommandLine<'_> {
+    // Another writer may have finished a newer resize while we waited for stdin.
+    fn current(&self, st: &ShimState, handle: u32, owner: &Arc<()>) -> bool {
+        st.owns(handle, owner)
+            && match *self {
+                Self::Load(_) => true,
+                Self::Size(w, h) => st.views.get(&handle).is_some_and(|v| v.size == (w, h)),
+            }
+    }
+}
+
+fn send_helper(
+    handle: u32,
+    map: std::sync::MutexGuard<'_, HashMap<u32, HelperProc>>,
+    msg: CommandLine<'_>,
+) {
+    let Some(proc) = map.get(&handle) else { return };
+    let (owner, input) = (proc.owner.clone(), proc.stdin.clone());
+    drop(map);
+    if let Ok(mut writer) = input.lock() {
+        if !STATE.lock().is_ok_and(|st| msg.current(&st, handle, &owner)) {
+            return;
+        }
+        let sent = match msg {
+            CommandLine::Load(url) => send_line(&mut *writer, format_args!("LOAD {url}")),
+            CommandLine::Size(w, h) => send_line(&mut *writer, format_args!("SIZE {w} {h}")),
+        };
+        if sent {
+            return;
+        }
+    }
+    if let Ok(mut map) = helpers().lock() {
+        if retire_helper(&mut map, handle, &owner) {
+            publish(handle, &owner, QueuedCallback::CloseBrowser { handle });
+        }
+    }
+}
+
+fn close_pipe(proc: HelperProc) {
+    if let Ok(mut writer) = proc.stdin.lock() {
+        send_line(&mut *writer, format_args!("CLOSE"));
+    }
 }
 
 fn helper_load_url(handle: u32, url: &str) {
@@ -402,43 +585,54 @@ fn helper_load_url(handle: u32, url: &str) {
     }
     let Ok(mut map) = helpers().lock() else { return };
     if !map.contains_key(&handle) {
-        if let Some(proc) = spawn_helper_for(handle, (700, 720)) {
+        let owner = Arc::new(());
+        let Some(size) = STATE.lock().ok().and_then(|mut st| st.begin_load(handle, &owner)) else { return };
+        if let Some(proc) = spawn_helper_for(handle, size, owner.clone()) {
             map.insert(handle, proc);
+        } else {
+            report_failure("ERROR SPAWN");
+            publish(handle, &owner, QueuedCallback::CloseBrowser { handle });
+            return;
         }
     }
-    if let Some(proc) = map.get_mut(&handle) {
-        let _ = writeln!(proc.stdin, "LOAD {clean}");
-        let _ = proc.stdin.flush();
-    }
+    send_helper(handle, map, CommandLine::Load(&clean));
 }
 
 fn helper_set_size(handle: u32, w: u32, h: u32) {
-    if w == 0 || h == 0 {
-        return;
-    }
     let Ok(mut map) = helpers().lock() else { return };
-    if let Some(proc) = map.get_mut(&handle) {
-        if proc.last_size != (w, h) {
-            proc.last_size = (w, h);
-            let _ = writeln!(proc.stdin, "SIZE {w} {h}");
-            let _ = proc.stdin.flush();
-        }
+    let Some((w, h)) = STATE.lock().ok().and_then(|mut st| st.views.get_mut(&handle)?.resize(w, h)) else { return };
+    let Some(proc) = map.get_mut(&handle) else { return };
+    if proc.last_size != (w, h) {
+        proc.last_size = (w, h);
+        send_helper(handle, map, CommandLine::Size(w, h));
     }
 }
 
 fn helper_close(handle: u32) {
     let Ok(mut map) = helpers().lock() else { return };
-    if let Some(mut proc) = map.remove(&handle) {
-        let _ = writeln!(proc.stdin, "CLOSE");
-        let _ = proc.stdin.flush();
+    if let Ok(mut st) = STATE.lock() {
+        st.views.remove(&handle);
+        st.discard_pending(handle);
+    }
+    let removed = map.remove(&handle);
+    drop(map);
+    if let Some(proc) = removed {
+        close_pipe(proc);
     }
 }
 
 fn helper_close_all() {
     let Ok(mut map) = helpers().lock() else { return };
-    for (_, mut proc) in map.drain() {
-        let _ = writeln!(proc.stdin, "CLOSE");
-        let _ = proc.stdin.flush();
+    if let Ok(mut st) = STATE.lock() {
+        st.views.clear();
+        st.completed.clear();
+        st.pending.clear();
+        // Keep an already borrowed callback alive until FreeLastCallback.
+    }
+    let removed = std::mem::take(&mut *map);
+    drop(map);
+    for proc in removed.into_values() {
+        close_pipe(proc);
     }
 }
 
@@ -455,14 +649,9 @@ extern "C" fn html_shutdown(_self: *mut c_void) -> u8 {
     1
 }
 
-extern "C" fn html_create_browser(_self: *mut c_void, ua: *const c_char, css: *const c_char) -> u64 {
+extern "C" fn html_create_browser(_self: *mut c_void, _ua: *const c_char, _css: *const c_char) -> u64 {
     let call = enqueue_browser_ready();
-    trace_log(format_args!(
-        "ISteamHTMLSurface::CreateBrowser(ua={:?}, css={:?}) -> {:#x}",
-        cstr_preview(ua),
-        cstr_preview(css),
-        call
-    ));
+    trace_log(format_args!("ISteamHTMLSurface::CreateBrowser -> {call:#x}"));
     call
 }
 
@@ -471,16 +660,10 @@ extern "C" fn html_remove_browser(_self: *mut c_void, handle: u32) {
     helper_close(handle);
 }
 
-extern "C" fn html_load_url(_self: *mut c_void, handle: u32, url: *const c_char, post: *const c_char) {
-    let url_s = cstr_preview(url);
-    trace_log(format_args!(
-        "ISteamHTMLSurface::LoadURL(handle={}, url={:?}, post={:?})",
-        handle,
-        url_s,
-        cstr_preview(post)
-    ));
+extern "C" fn html_load_url(_self: *mut c_void, handle: u32, url: *const c_char, _post: *const c_char) {
+    trace_log(format_args!("ISteamHTMLSurface::LoadURL(handle={handle})"));
     if !url.is_null() {
-        helper_load_url(handle, &url_s);
+        helper_load_url(handle, &cstr_preview(url));
     }
 }
 
@@ -488,21 +671,12 @@ extern "C" fn html_set_size(_self: *mut c_void, handle: u32, w: u32, h: u32) {
     helper_set_size(handle, w, h);
 }
 
-extern "C" fn html_add_header(_self: *mut c_void, handle: u32, key: *const c_char, val: *const c_char) {
-    trace_log(format_args!(
-        "ISteamHTMLSurface::AddHeader(handle={}, key={:?}, val={:?})",
-        handle,
-        cstr_preview(key),
-        cstr_preview(val)
-    ));
+extern "C" fn html_add_header(_self: *mut c_void, handle: u32, _key: *const c_char, _val: *const c_char) {
+    trace_log(format_args!("ISteamHTMLSurface::AddHeader(handle={handle})"));
 }
 
-extern "C" fn html_exec_js(_self: *mut c_void, handle: u32, script: *const c_char) {
-    trace_log(format_args!(
-        "ISteamHTMLSurface::ExecuteJavascript(handle={}, script={:?})",
-        handle,
-        cstr_preview(script)
-    ));
+extern "C" fn html_exec_js(_self: *mut c_void, handle: u32, _script: *const c_char) {
+    trace_log(format_args!("ISteamHTMLSurface::ExecuteJavascript(handle={handle})"));
 }
 
 extern "C" fn html_allow_start_request(_self: *mut c_void, handle: u32, allowed: u8) {
@@ -896,13 +1070,12 @@ unsafe extern "C" fn my_get_api_call_result(
     failed: *mut u8,
 ) -> u8 {
     if is_fake_call(call) {
-        if expected == K_I_HTML_BROWSER_READY {
+        // A caller probing the buffer size may retry with a valid destination.
+        if expected == K_I_HTML_BROWSER_READY && !buf.is_null() && cub >= 4 {
             if let Some(handle) = take_api_call_result(call) {
                 trace_log(format_args!("Steam_GetAPICallResult(call={:#x}, expected={}) -> handle={}", call, expected, handle));
-                if !buf.is_null() && cub >= 4 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(handle.to_le_bytes().as_ptr(), buf.cast::<u8>(), 4);
-                    }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(handle.to_le_bytes().as_ptr(), buf.cast::<u8>(), 4);
                 }
                 if !failed.is_null() {
                     unsafe { *failed = 0 };
@@ -1052,6 +1225,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn helper_exit_releases_only_its_own_pipe_once() {
+        let old = Arc::new(());
+        let current = Arc::new(());
+        let pipe = Arc::new(());
+        let mut map = HashMap::new();
+        map.insert(7, HelperProc { owner: current.clone(), stdin: pipe.clone(), last_size: (1, 1) });
+        assert!(!retire_helper(&mut map, 7, &old));
+        assert_eq!(Arc::strong_count(&pipe), 2);
+        assert!(retire_helper(&mut map, 7, &current));
+        assert_eq!(Arc::strong_count(&pipe), 1);
+        assert!(!retire_helper(&mut map, 7, &current));
+    }
+
+    #[test]
+    fn helper_size_before_load_is_per_view() {
+        let mut a = View::new();
+        let mut b = View::new();
+        a.resize(1920, 1080);
+        b.resize(u32::MAX, 1);
+        assert_eq!(a.resize(0, 1), None);
+        assert_eq!(a.size, (1920, 1080));
+        assert_eq!(b.size, (3840, 240));
+    }
+
+    #[test]
+    fn helper_cancel_drops_old_events_without_touching_another_view() {
+        let mut st = ShimState::default();
+        let (a, b) = (Arc::new(()), Arc::new(()));
+        st.views.insert(1, View::new());
+        st.views.insert(2, View::new());
+        st.begin_load(1, &a);
+        st.begin_load(2, &b);
+        st.publish(1, &a, QueuedCallback::CloseBrowser { handle: 1 });
+        st.publish(2, &b, QueuedCallback::CloseBrowser { handle: 2 });
+        st.begin_load(1, &b);
+        assert!(!st.owns(1, &a));
+        assert!(st.owns(1, &b));
+        st.publish(1, &a, QueuedCallback::FinishedRequest { handle: 1, url: CString::default() });
+        st.views.remove(&1);
+        st.discard_pending(1);
+        assert_eq!(st.begin_load(1, &a), None);
+        assert!(matches!(st.pending.pop_front(), Some(QueuedCallback::CloseBrowser { handle: 2 })));
+        assert!(st.pending.is_empty());
+    }
+
+    #[test]
+    fn helper_failed_start_closes_once_and_can_retry() {
+        let mut st = ShimState::default();
+        let owner = Arc::new(());
+        st.views.insert(7, View::new());
+        st.begin_load(7, &owner);
+        for _ in 0..2 {
+            st.publish(7, &owner, QueuedCallback::CloseBrowser { handle: 7 });
+        }
+        assert_eq!(st.pending.len(), 1);
+        assert_eq!(st.begin_load(7, &Arc::new(())), Some((700, 720)));
+        assert!(st.pending.is_empty());
+        assert!(failure_hint("ERROR WEBKIT").is_some());
+        assert!(failure_hint("ERROR WEBKIT extra").is_none());
+    }
+
+    #[test]
+    fn helper_broken_pipe_releases_failed_writer_only() {
+        let owner = Arc::new(());
+        let mut empty: [u8; 0] = [];
+        let mut map = HashMap::new();
+        map.insert(1, HelperProc { owner: owner.clone(), stdin: &mut empty[..], last_size: (1, 1) });
+        assert!(!send_line(&mut map.get_mut(&1).unwrap().stdin, format_args!("SIZE 900 600")));
+        assert!(retire_helper(&mut map, 1, &owner));
+        assert!(map.is_empty());
+        assert!(!retire_helper(&mut map, 1, &owner));
+    }
+
+    #[test]
+    fn helper_trace_contains_only_fixed_protocol_labels() {
+        assert_eq!(trace_kind("URL 1 private-fixture"), "URL");
+        assert_eq!(trace_kind("ERROR private-fixture"), "ERROR");
+        assert_eq!(trace_kind("private-fixture"), "UNKNOWN");
+    }
+
+    #[test]
+    fn helper_delayed_resize_cannot_restore_old_size() {
+        let mut st = ShimState::default();
+        let owner = Arc::new(());
+        st.views.insert(1, View::new());
+        st.begin_load(1, &owner);
+        st.views.get_mut(&1).unwrap().resize(800, 600);
+        st.views.get_mut(&1).unwrap().resize(1280, 720);
+        assert!(CommandLine::Size(1280, 720).current(&st, 1, &owner));
+        assert!(!CommandLine::Size(800, 600).current(&st, 1, &owner));
+    }
+
+    #[test]
+    fn helper_expired_result_has_no_pending_ready_callback() {
+        let mut st = ShimState::default();
+        st.pending.push_back(QueuedCallback::CloseBrowser { handle: 100 });
+        for id in 1..=MAX_COMPLETED + 1 {
+            st.queue_ready(id as u64, id as u32);
+        }
+        assert_eq!(st.pending.len(), MAX_COMPLETED + 1);
+        assert!(matches!(st.pending.pop_front(), Some(QueuedCallback::CloseBrowser { handle: 100 })));
+        assert!(matches!(st.pending.front(), Some(QueuedCallback::ApiCallCompleted(c)) if c.h_async_call == 2));
+        assert_eq!(st.completed.front(), Some(&(2, 2)));
+    }
+
+    #[test]
     fn create_browser_completes_with_html_browser_ready() {
         let call = html_create_browser(std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
         assert!(is_fake_call(call));
@@ -1074,7 +1353,12 @@ mod tests {
         unsafe { my_free_last_callback(1) };
 
         let mut handle: u32 = 0;
-        let mut failed: u8 = 1;
+        let mut failed: u8 = 0;
+        let short = unsafe {
+            my_get_api_call_result(1, call, (&raw mut handle).cast(), 3, K_I_HTML_BROWSER_READY, &mut failed)
+        };
+        assert_eq!((short, failed, handle), (0, 1, 0));
+        assert!(has_api_call_result(call));
         let ok = unsafe {
             my_get_api_call_result(
                 1,

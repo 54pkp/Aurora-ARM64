@@ -7,7 +7,7 @@
 //!
 //! Line protocol over stdin / stdout (UTF-8):
 //!   stdin  <- `LOAD <url>` | `SIZE <w> <h>` | `CLOSE`
-//!   stdout -> `READY` | `START <0|1> <url>` | `URL <0|1> <url>` | `FINISHED <url>` | `CLOSED`
+//!   stdout -> `READY` | `START <0|1> <url>` | `URL <0|1> <url>` | `FINISHED <url>` | `ERROR <code>` | `CLOSED`
 
 use std::io::{self, Write};
 
@@ -102,7 +102,8 @@ mod linux {
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
     use std::io::BufRead;
-    use std::sync::OnceLock;
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
 
     const RTLD_LAZY: c_int = 1;
     const RTLD_GLOBAL: c_int = 0x100;
@@ -168,11 +169,24 @@ mod linux {
 
     static API: OnceLock<Api> = OnceLock::new();
 
+    #[derive(Clone, Copy)]
     struct UiPtrs {
         window: usize,
         webview: usize,
     }
-    static UI: OnceLock<UiPtrs> = OnceLock::new();
+    // Only the GTK main thread owns these pointers. An idle callback may
+    // still run in the same dispatch as destroy, after gtk_main_quit.
+    thread_local! {
+        static UI: std::cell::Cell<Option<UiPtrs>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn destroyed_view_cannot_receive_late_commands() {
+        UI.set(Some(UiPtrs { window: 1, webview: 2 }));
+        assert!(UI.take().is_some());
+        assert!(UI.get().is_none());
+        assert!(UI.take().is_none());
+    }
 
     unsafe fn open_any(names: &[&CStr]) -> *mut c_void {
         for name in names {
@@ -289,26 +303,89 @@ mod linux {
         }
     }
 
+    // One source per helper. Keep request order but discard work the owner
+    // cancelled before GTK could process it. Never hold the queue across GTK.
+    #[derive(Default)]
+    struct Pending {
+        queue: VecDeque<Cmd>,
+        closed: bool,
+    }
+
+    impl Pending {
+        fn push(&mut self, cmd: Cmd) -> bool {
+            if self.closed {
+                return false;
+            }
+            let schedule = self.queue.is_empty();
+            if matches!(cmd, Cmd::Close) {
+                self.closed = true;
+                self.queue.clear();
+            } else if matches!(cmd, Cmd::Size(..)) && matches!(self.queue.back(), Some(Cmd::Size(..))) {
+                self.queue.pop_back();
+            }
+            self.queue.push_back(cmd);
+            schedule
+        }
+    }
+
+    static PENDING: Mutex<Pending> = Mutex::new(Pending { queue: VecDeque::new(), closed: false });
+
+    fn post(cmd: Cmd) {
+        let schedule = PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+        if schedule {
+            unsafe { (API.get().unwrap().g_idle_add)(handle_cmd_on_main, std::ptr::null_mut()) };
+        }
+    }
+
+    #[test]
+    fn idle_queue_coalesces_resize_and_cancels_unprocessed_navigation() {
+        let mut pending = Pending::default();
+        assert!(pending.push(Cmd::Size(800, 600)));
+        assert!(!pending.push(Cmd::Size(960, 720)));
+        assert!(!pending.push(Cmd::Load("fixture".into())));
+        assert!(!pending.push(Cmd::Size(320, 240)));
+        assert_eq!(pending.queue.len(), 3);
+        assert!(matches!(pending.queue.front(), Some(Cmd::Size(960, 720))));
+        assert!(!pending.push(Cmd::Close));
+        assert!(!pending.push(Cmd::Load("late".into())));
+        assert!(matches!(pending.queue.pop_front(), Some(Cmd::Close)));
+        assert!(pending.queue.is_empty());
+    }
+
     unsafe extern "C" fn on_destroy(_widget: *mut c_void, _user_data: *mut c_void) {
+        if UI.take().is_none() {
+            return;
+        }
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            pending.closed = true;
+            pending.queue.clear();
+        }
         emit("CLOSED");
         if let Some(api) = API.get() {
             unsafe { (api.gtk_main_quit)() };
         }
     }
 
-    unsafe extern "C" fn handle_cmd_on_main(data: *mut c_void) -> c_int {
-        let cmd = unsafe { Box::from_raw(data.cast::<Cmd>()) };
+    unsafe extern "C" fn handle_cmd_on_main(_data: *mut c_void) -> c_int {
+        let (cmd, more) = {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cmd) = pending.queue.pop_front() else { return 0 };
+            (cmd, !pending.queue.is_empty())
+        };
         let (Some(api), Some(ui)) = (API.get(), UI.get()) else {
             return 0;
         };
         let window = ui.window as *mut c_void;
         let webview = ui.webview as *mut c_void;
-        match *cmd {
+        match cmd {
             Cmd::Load(url) => {
                 if let Ok(c_url) = CString::new(url) {
                     unsafe {
                         (api.webkit_web_view_load_uri)(webview, c_url.as_ptr());
-                        (api.gtk_widget_show_all)(window);
+                        if UI.get().is_some() {
+                            (api.gtk_widget_show_all)(window);
+                        }
                     }
                 }
             }
@@ -319,12 +396,13 @@ mod linux {
                 (api.gtk_widget_destroy)(window);
             },
         }
-        0 // G_SOURCE_REMOVE
+        i32::from(more && UI.get().is_some()) // G_SOURCE_CONTINUE only while work remains
     }
 
     pub fn run(args: Args) {
         let Some(api) = load_api() else {
             eprintln!("aurora-html-helper: WebKit2GTK / GTK3 not available");
+            emit("ERROR WEBKIT");
             emit("CLOSED");
             return;
         };
@@ -335,6 +413,7 @@ mod linux {
         let mut argv: *mut *mut c_char = std::ptr::null_mut();
         if unsafe { (api.gtk_init_check)(&mut argc, &mut argv) } == 0 {
             eprintln!("aurora-html-helper: gtk_init_check failed (no display?)");
+            emit("ERROR DISPLAY");
             emit("CLOSED");
             return;
         }
@@ -342,11 +421,12 @@ mod linux {
         let window = unsafe { (api.gtk_window_new)(GTK_WINDOW_TOPLEVEL) };
         let webview = unsafe { (api.webkit_web_view_new)() };
         if window.is_null() || webview.is_null() {
+            emit("ERROR WINDOW");
             emit("CLOSED");
             return;
         }
 
-        let _ = UI.set(UiPtrs { window: window as usize, webview: webview as usize });
+        UI.set(Some(UiPtrs { window: window as usize, webview: webview as usize }));
 
         if let Ok(title) = CString::new(args.title) {
             unsafe { (api.gtk_window_set_title)(window, title.as_ptr()) };
@@ -389,31 +469,38 @@ mod linux {
             if let Some(url) = args.initial_url {
                 if let Ok(c_url) = CString::new(url) {
                     (api.webkit_web_view_load_uri)(webview, c_url.as_ptr());
-                    (api.gtk_widget_show_all)(window);
+                    if UI.get().is_some() {
+                        (api.gtk_widget_show_all)(window);
+                    }
                 }
             }
         }
 
-        emit("READY");
-
-        std::thread::spawn(move || {
+        if UI.get().is_none() {
+            return;
+        }
+        let reader = std::thread::Builder::new().name("html-input".into()).spawn(move || {
             let stdin = io::stdin();
             for line in stdin.lock().lines() {
                 let Ok(line) = line else { break };
                 if let Some(cmd) = parse_cmd(&line) {
                     let is_close = matches!(cmd, Cmd::Close);
-                    let boxed = Box::into_raw(Box::new(cmd)).cast::<c_void>();
-                    unsafe { (API.get().unwrap().g_idle_add)(handle_cmd_on_main, boxed) };
+                    post(cmd);
                     if is_close {
                         // CLOSE is already queued. Only EOF or a read error needs the fallback.
                         return;
                     }
                 }
             }
-            let boxed = Box::into_raw(Box::new(Cmd::Close)).cast::<c_void>();
-            unsafe { (API.get().unwrap().g_idle_add)(handle_cmd_on_main, boxed) };
+            post(Cmd::Close);
         });
 
+        if reader.is_err() {
+            emit("ERROR INPUT");
+            emit("CLOSED");
+            return;
+        }
+        emit("READY");
         unsafe { (api.gtk_main)() };
     }
 }

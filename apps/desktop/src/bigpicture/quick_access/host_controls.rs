@@ -7,7 +7,9 @@ use egui::{Align2, pos2};
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
     last_output: Option<Output>,
+    last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
+    last_brightness: Option<u8>,
     last_light: Option<Backlight>,
     suspend: bool,
     settle: bool,
@@ -28,6 +30,12 @@ impl Panel {
 
     pub(super) fn ready(&mut self, ctx: &egui::Context) -> bool {
         if self.suspend {
+            return false;
+        }
+        // The native viewport may not report focus on Wayland. Do not
+        // retain an output confirmation behind a minimized or blurred root.
+        if !super::super::handoff::focused(ctx) {
+            self.enter();
             return false;
         }
         if std::mem::take(&mut self.settle) {
@@ -65,6 +73,35 @@ impl Panel {
         None
     }
 
+    // A queued step belongs to the displayed level. Allow coalescing our
+    // own pending steps, but not a jump on a corrected device readback.
+    fn level_ready(last: &mut Option<u8>, shown: Option<u8>, pending: bool, writable: bool) -> bool {
+        // A read-only row was not a focus target on the preceding frame.
+        let shown = shown.filter(|_| writable);
+        let previous = std::mem::replace(last, shown);
+        shown.is_some() && previous.is_some() && (pending || previous == shown)
+    }
+
+    fn volume_ready(&mut self, sys: &super::super::system::SystemStatus) -> bool {
+        // The worker checks mute from snapshot to write. Also cover the
+        // preceding frame: a step entered while muted must not become audible.
+        let unmuted = self.last_mute.is_some_and(|(muted, _, _)| muted && !sys.volume_muted);
+        Self::level_ready(&mut self.last_volume, sys.volume_percent, sys.controls.pending_audio, sys.can_set_volume)
+            && !unmuted
+    }
+
+    // Hover can move focus while rows are being drawn. A pad activation
+    // belongs to the previous focus. A simultaneous click owns its own row.
+    fn directed_at(rows: &DrawerRows<'_>, step: Step, key: &str) -> bool {
+        let id = qa_id(key);
+        let ctx = rows.ui.ctx();
+        if ctx.input(|i| i.pointer.primary_clicked()) {
+            ctx.read_response(id).is_some_and(|r| r.clicked())
+        } else {
+            step.item == Some(id) && rows.focus.current == Some(id)
+        }
+    }
+
     fn observe(&mut self, sys: &super::super::system::SystemStatus) -> (bool, bool, bool) {
         let controls = &sys.controls;
         // An activation belongs to the values seen on the preceding frame.
@@ -90,6 +127,13 @@ impl Panel {
         let sys = &bp.sys_status;
         let controls = &sys.controls;
         let ctx = rows.ui.ctx().clone();
+        let volume_ready = self.volume_ready(sys);
+        let brightness_ready = Self::level_ready(
+            &mut self.last_brightness,
+            sys.brightness_percent,
+            controls.pending_light,
+            sys.can_set_brightness,
+        );
         let (same_output, same_mute, same_light) = self.observe(sys);
         if !same_output || !same_light || !same_mute {
             if !same_output {
@@ -142,7 +186,11 @@ impl Panel {
                 let s = rows.s;
                 let name_y = rect.bottom() - 26.0 * s;
                 let name_at = pos2(rect.center().x, name_y);
-                if same_output && rows.active && rows.clip.contains(name_at) {
+                // Scrolling the selected name out of view revokes confirmation,
+                // even if the focus ID survives a layout change.
+                if !rows.clip.contains(name_at) {
+                    self.cancel();
+                } else if same_output && rows.active {
                     let mut delta = if step.item == Some(item) { step.delta } else { 0 };
                     if let Some(pos) =
                         hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos())
@@ -154,7 +202,10 @@ impl Panel {
                             delta = 1;
                         }
                     }
-                    if let Some(next) = self.choose(output, &controls.outputs, delta, hit.activated) {
+                    if (delta != 0 || hit.activated)
+                        && Self::directed_at(rows, step, "system-output")
+                        && let Some(next) = self.choose(output, &controls.outputs, delta, hit.activated)
+                    {
                         bp.system.switch_output(output, &next, &ctx);
                         ctx.request_repaint();
                     }
@@ -198,6 +249,8 @@ impl Panel {
             if let Some(value) =
                 level(rows, step, "volume", icon, t!("Volume"), sys.volume_percent, 0, sys.can_set_volume)
                 && same_output
+                && volume_ready
+                && Self::directed_at(rows, step, "volume")
             {
                 bp.system.set_levels(output, Some(value), false, &ctx);
                 ctx.request_repaint();
@@ -208,6 +261,10 @@ impl Panel {
                 && rows.button(qa_id("mute"), icon, action, "", false)
                 && rows.active
                 && same_mute
+                && Self::directed_at(rows, step, "mute")
+                // A sliver of the tile can remain interactive after a status
+                // note shifts the action text beyond the viewport.
+                && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
             {
                 if sys.volume_muted {
                     if let Some(seen) = controls.raw_volume {
@@ -235,6 +292,8 @@ impl Panel {
                 5,
                 sys.can_set_brightness,
             ) && same_light
+                && brightness_ready
+                && Self::directed_at(rows, step, "brightness")
             {
                 bp.system.set_light(key, value, &ctx);
                 ctx.request_repaint();
@@ -256,6 +315,23 @@ mod tests {
     fn output(index: u32) -> Output {
         Output { target: Target::Pulse { name: format!("sink_{index}"), index }, label: "Headphones".into() }
     }
+    #[test]
+    fn volume_step_does_not_cross_an_external_unmute() {
+        let mut p = Panel::default();
+        let mut sys = super::super::super::system::SystemStatus::default();
+        sys.controls.current = Some(output(1));
+        sys.controls.raw_volume = Some(40);
+        sys.can_set_volume = true;
+        sys.volume_percent = Some(40);
+        sys.volume_muted = true;
+        assert!(!p.volume_ready(&sys));
+        p.observe(&sys);
+        sys.volume_muted = false;
+        assert!(!p.volume_ready(&sys));
+        p.observe(&sys);
+        assert!(p.volume_ready(&sys));
+    }
+
     #[test]
     fn pending_confirm_cannot_cross_an_output_or_mute_change() {
         let mut p = Panel::default();
