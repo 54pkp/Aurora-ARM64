@@ -85,6 +85,8 @@ pub(crate) enum Page {
     GameLanguage(AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LocalCollections(SteamId, AppId),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Workshop(SteamId, AppId, Option<u64>),
     LanguageUpdate(game_language::Update),
     Controller(AppId),
     Notifications,
@@ -96,6 +98,8 @@ pub(crate) enum Page {
     Search,
     /// Screenshots of a store page, at one of them.
     Shots(AppId, usize),
+    #[cfg(target_os = "linux")]
+    Media(AppId),
     Settings,
     /// A friend: message, join, invite, profile.
     Friend(SteamId),
@@ -305,6 +309,8 @@ pub struct BigPicture {
     pub(crate) library_search_open: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     local_groups: collections::Local,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    workshop: screens::workshop::History,
     pub(crate) library_cache_rev: u64,
     pub(crate) library_cache: Option<LibraryCache>,
     shortcut_picker: Option<shortcuts::Picker>,
@@ -344,6 +350,8 @@ pub struct BigPicture {
     pub(crate) bar_hide: f32,
     /// When the screenshot viewer last changed picture, and which way.
     shot_since: (f64, f32),
+    #[cfg(target_os = "linux")]
+    media: screens::media::Gallery,
     /// The on-screen key pressed last, and when (it pops).
     pub(crate) key_pop: Option<(Id, f64)>,
     /// Mouse wheel turned in the screenshot viewer, not yet a flip.
@@ -517,10 +525,14 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account(my_id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.workshop.event(event);
         self.profile.on_event(event, client, my_id, actions);
     }
 
     fn bind_chat_account(&mut self, owner: SteamId) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.workshop.bind(owner);
         if !self.drafts.bind(owner) {
             return;
         }
@@ -552,6 +564,8 @@ impl BigPicture {
         self.focus = Default::default();
         self.memory.clear();
         self.scroll.clear();
+        #[cfg(target_os = "linux")]
+        { self.media = Default::default(); }
         // The stack may contain account-specific search, media or installation pages.
         // Leave video_on intact until the screen dispatcher stops the player.
         self.stack.clear();
@@ -576,6 +590,8 @@ impl BigPicture {
         match (page, arg) {
             ("store", _) if let Some(id) = id_after("app:") => self.open(Page::StoreApp(id), now),
             ("library", _) if let Some(id) = id_after("install:") => self.open(Page::Install(id), now),
+            #[cfg(target_os = "linux")]
+            ("screenshots", Some(value)) if let Ok(id @ 1..) = value.parse::<AppId>() => self.open(Page::Media(id), now),
             ("downloads", None) => self.switch_tab(Tab::Downloads, now, true),
             ("library", None) => self.switch_tab(Tab::Library, now, true),
             ("store", None) => self.switch_tab(Tab::Store, now, true),
@@ -613,6 +629,8 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         shortcuts::close_picker(self);
@@ -793,6 +811,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        #[cfg(target_os = "linux")]
+        { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1391,6 +1411,14 @@ impl BigPicture {
         }
         if let (Page::Review(..) | Page::News(..), Some(d @ (Dir::Up | Dir::Down))) = (self.page(), dir) {
             self.scroller("page").target += if d == Dir::Up { -120.0 } else { 120.0 } * s;
+            dir = None;
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(self.page(), Page::Media(_)) && self.menu.is_none() && self.quick_access.is_none()
+            && !osk_active && !self.focus.current.is_some_and(is_bar_id)
+            && let Some(d @ (Dir::Left | Dir::Right)) = dir
+        {
+            self.media.step = if d == Dir::Left { -1 } else { 1 };
             dir = None;
         }
         // The screenshot viewer pages with left/right.

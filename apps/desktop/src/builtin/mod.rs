@@ -13,7 +13,7 @@ pub mod hub;
 pub mod inventory;
 pub mod library;
 mod plugins;
-mod screenshots;
+pub(crate) mod screenshots;
 mod servers;
 mod support;
 pub(crate) mod profile;

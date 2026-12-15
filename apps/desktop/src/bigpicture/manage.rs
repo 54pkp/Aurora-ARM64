@@ -206,6 +206,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             bp.open(Page::LocalCollections(owner, id), f.now);
         }
         y += row_step;
+        if bp.workshop.has(id) || owned.as_ref().is_some_and(|a| a.categories.contains(&30)) {
+            if compact_row(bp, ui, f, Id::unique(("ws-history", owner, id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                icons::CUBE, t!("Workshop activity"), t!("Read only")).activated {
+                bp.open(Page::Workshop(owner, id, None), f.now);
+            }
+            y += row_step;
+        }
     }
 
     if installed.is_some() && !f.app.demo {

@@ -57,6 +57,11 @@ pub(super) fn same_login(owner: u64, reconnected: u64) -> bool {
 
 fn account_event(event: &Event) -> bool {
     use Event::*;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(event, Hub(crate::hub::Response::Item { .. }) | WorkshopSync { .. }
+        | WorkshopSubscribed { .. } | WorkshopUnsubscribed { .. }) {
+        return true;
+    }
     matches!(
         event,
         LoggedIn { .. }

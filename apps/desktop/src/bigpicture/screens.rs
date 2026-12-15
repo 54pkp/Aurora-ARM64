@@ -2,6 +2,10 @@
 //! top of its scrolled content and returns how tall it is.
 
 pub(super) mod library_search;
+#[cfg(target_os = "linux")]
+pub(super) mod media;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) mod workshop;
 
 use super::focus::{Hit, Place, since};
 use super::paint::{self, Kind};
@@ -45,6 +49,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
         Page::GameLanguage(id) => super::game_language::page(bp, ui, f, top, id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::Workshop(owner, app, selected) => workshop::page(bp, ui, f, top, owner, app, selected),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(owner, id) => super::collections::page(bp, ui, f, top, owner, id),
         Page::LanguageUpdate(update) => super::game_language::confirm(bp, ui, f, top, update),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
@@ -56,6 +62,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
         Page::Search => search(bp, ui, f, top),
         Page::Shots(id, i) => shots(bp, ui, f, id, i),
+        #[cfg(target_os = "linux")]
+        Page::Media(id) => media::page(bp, ui, f, id),
         Page::Settings => super::settings::page(bp, ui, f),
         Page::Friend(id) => friend_page(bp, ui, f, top, id),
         Page::Profile(id) => super::profile::profile_page(bp, ui, f, top, id),
@@ -1540,6 +1548,12 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         && place_btn(bp, ui, f, Id::unique(("bp-game-controller", id)), icons::CONTROLLER, t!("Controller"), Kind::Secondary, &mut x, &mut y)
     {
         bp.open(Page::Controller(id), f.now);
+    }
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && id != 0 && f.app.state.steam_id as u32 != 0
+        && place_btn(bp, ui, f, Id::unique(("bp-game-media", id)), icons::CAMERA, t!("Screenshots"), Kind::Secondary, &mut x, &mut y)
+    {
+        bp.open(Page::Media(id), f.now);
     }
     y += 72.0 * s + 44.0 * s;
 

@@ -114,12 +114,16 @@ impl Screenshots {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Refused non-regular file or symlink".into());
         }
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        Self::decode_file(file, max_thumb)
+    }
+
+    pub(crate) fn decode_file(file: std::fs::File, max_thumb: Option<(u32, u32)>) -> Result<egui::ColorImage, String> {
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_SHOT_DIM);
         limits.max_image_height = Some(MAX_SHOT_DIM);
         limits.max_alloc = Some(MAX_SHOT_ALLOC);
-        let reader = image::ImageReader::open(path)
-            .map_err(|e| e.to_string())?
+        let reader = image::ImageReader::new(std::io::BufReader::new(file))
             .with_guessed_format()
             .map_err(|e| e.to_string())?;
         let mut reader = reader;
