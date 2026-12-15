@@ -2594,8 +2594,8 @@ impl Online {
                 let accepted = list.eresult() == eresult::OK;
                 let catalog_generation = self.cache_refresh.begin(accepted);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                {
-                    self.held.catalog_ready = false;
+                if self.held.begin_catalog_refresh(&mut self.apps_fresh, &mut self.downloads_restored) {
+                    self.publish_held(sink);
                 }
                 if !accepted {
                     // An error is not an authoritative empty catalog. Keep the
@@ -4944,7 +4944,7 @@ impl Online {
                 .collect(),
             saved: unix_now(),
         };
-        tokio::task::spawn_blocking(move || offline::save_confirmed_account(&cache));
+        offline::save_online_snapshot(cache);
     }
 
     /// A game may be preparing or attached before it appears in the

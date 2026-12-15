@@ -96,7 +96,7 @@ pub(super) fn load_account_for(steam_id: SteamId, account: &str) -> Option<Accou
 pub fn save_account(cache: &AccountCache) {
     // Keep the existing public entry point conservative. Only the session
     // can attest that an empty library came from a completed online refresh.
-    if !cache.apps.is_empty() { save_confirmed_account(cache); }
+    if !cache.apps.is_empty() { save_confirmed_account(cache, snapshot_number()); }
 }
 
 fn can_replace(cache: &AccountCache, text: &str) -> bool {
@@ -113,19 +113,52 @@ fn can_replace(cache: &AccountCache, text: &str) -> bool {
         old.steam_id == cache.steam_id && cache.matches_name(&old.account) && old.saved <= cache.saved)
 }
 
-pub(super) fn save_confirmed_account(cache: &AccountCache) {
+fn snapshot_number() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn save_online_snapshot(cache: AccountCache) {
+    // Assign before scheduling. Blocking tasks may start in reverse order
+    // and the historical on-disk timestamp has only second granularity.
+    let order = snapshot_number();
+    tokio::task::spawn_blocking(move || save_confirmed_account(&cache, order));
+}
+
+fn publish_in_order(
+    published: &mut BTreeMap<SteamId, u64>,
+    owner: SteamId,
+    order: u64,
+    publish: impl FnOnce() -> bool,
+) {
+    if published.get(&owner).is_none_or(|last| order > *last) && publish() {
+        published.insert(owner, order);
+    }
+}
+
+fn save_confirmed_account(cache: &AccountCache, order: u64) {
     if !cache.belongs_to(cache.steam_id) { return; }
     let path = dir(cache.steam_id).join("account.json");
-    // Detached writes may overlap. Never let an empty result clobber a
-    // previous library, including a file we cannot read or identify.
-    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_guard) = WRITES.lock() else { return };
-    match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(text) if can_replace(cache, &text) => {}
-        _ => return,
-    }
-    write(&path, cache);
+    let Ok(json) = serde_json::to_vec(cache) else { return };
+    // Preserve unreadable, conflicting or newer snapshots. Never replace a
+    // healthy nonempty library with an ambiguous empty result.
+    static WRITES: std::sync::Mutex<BTreeMap<SteamId, u64>> = std::sync::Mutex::new(BTreeMap::new());
+    let Ok(mut writes) = WRITES.lock() else { return };
+    publish_in_order(&mut writes, cache.steam_id, order, || {
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(text) if can_replace(cache, &text) => {}
+            _ => return false,
+        }
+        match crate::store::write_private(&path, &json) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("offline library could not be saved ({:?})", e.kind());
+                false
+            }
+        }
+    });
 }
 
 // A cached preview, an old response, or presence data alone must never
@@ -170,6 +203,21 @@ mod account_cache_tests {
     use serde_json::json;
 
     const OWNER: u64 = (1 << 32) + 17;
+
+    #[test]
+    fn detached_writes_in_the_same_second_keep_the_newest_success_for_each_owner() {
+        use super::{publish_in_order, snapshot_number};
+        let mut published = std::collections::BTreeMap::new();
+        let older = snapshot_number();
+        let newer = snapshot_number();
+        publish_in_order(&mut published, OWNER, newer, || true);
+        publish_in_order(&mut published, OWNER, older, || panic!("stale snapshot"));
+        publish_in_order(&mut published, OWNER, newer, || panic!("duplicate"));
+        publish_in_order(&mut published, OWNER, snapshot_number(), || false);
+        publish_in_order(&mut published, OWNER + 1, older, || true);
+        assert_eq!(published[&OWNER], newer);
+        assert_eq!(published[&(OWNER + 1)], older);
+    }
 
     #[test]
     fn historical_snapshot_and_explicit_empty_library_are_distinct_from_missing_data() {

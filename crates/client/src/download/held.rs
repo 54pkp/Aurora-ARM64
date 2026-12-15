@@ -167,6 +167,16 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Stop dispatch and recovery together. Otherwise a worker finishing
+    /// between two catalogs could reject the next job as a version change.
+    pub(crate) fn begin_catalog_refresh(&mut self, apps_fresh: &mut bool, restored: &mut bool) -> bool {
+        *apps_fresh = false;
+        if self.rows.iter().any(|row| matches!(row.reason, Reason::Saved)) {
+            *restored = false;
+        }
+        std::mem::take(&mut self.catalog_ready)
+    }
+
     pub fn has(&self, id: AppId) -> bool {
         self.rows.iter().any(|row| row.request.app_id == id)
     }
@@ -588,6 +598,33 @@ mod tests {
 
     fn live() -> Queue {
         Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    #[test]
+    fn refresh_keeps_same_release_pending_and_restores_saved_jobs_only_once() {
+        for saved in [false, true] {
+            let mut q = live();
+            let mut pending = VecDeque::new();
+            let mut req = request("public");
+            let current = app("public", 14);
+            q.pin(&mut req, Some(&current));
+            if saved { q.hold(req, Reason::Saved); } else { pending.push_back(req); }
+            let (mut fresh, mut restored) = (true, true);
+            assert!(q.begin_catalog_refresh(&mut fresh, &mut restored));
+            assert!(!fresh && !q.catalog_ready);
+            assert_eq!(restored, !saved);
+            assert!(!q.begin_catalog_refresh(&mut fresh, &mut restored));
+            assert_eq!(pending.len(), usize::from(!saved));
+            assert_eq!(q.rows.len(), usize::from(saved));
+
+            q.catalog_ready = true;
+            if !restored { q.restore(&mut pending, |_| true); }
+            q.restore(&mut pending, |_| true);
+            assert!(q.rows.is_empty());
+            let mut req = pending.pop_front().unwrap();
+            assert!(pending.is_empty());
+            assert!(q.dispatch(&mut req, &current));
+        }
     }
 
     fn restart(q: &Queue, pending: &VecDeque<InstallRequest>) -> Queue {
