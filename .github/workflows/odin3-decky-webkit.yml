@@ -1,0 +1,71 @@
+name: Odin 3 Decky WebKit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  decky-webkit:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    env:
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the native WebKit and unprivileged launcher prerequisites
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(id -u)" -ne 0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap dbus-bin dbus-daemon fonts-noto-cjk gir1.2-gtk-4.0 \
+            gir1.2-webkit-6.0 libgtk-4-bin python3-gi xdg-dbus-proxy
+          for tool in bwrap dbus-daemon dbus-run-session dbus-uuidgen gtk4-broadwayd; do
+            test -x "/usr/bin/$tool" || { echo "Missing runtime tool: $tool"; exit 2; }
+          done
+          # Run the existing preflight without altering the runner's isolation policy.
+          /usr/bin/python3 -I -B - <<'PY'
+          import runpy
+          check = runpy.run_path("tools/odin3-decky-host-check/check.py")
+          check["native_prerequisites"]()
+          PY
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare the same four files used by the ARM64 package
+        working-directory: packaging/odin3/decky
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node build.mjs
+          sh stage-host "$RUNNER_TEMP/packaged/libexec/decky"
+      - name: Prepare the locked Rust test dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch --locked \
+            --manifest-path tools/odin3-decky-host-check/Cargo.toml --target aarch64-unknown-linux-gnu
+      - name: Exercise the production host in a private WebKit view
+        run: |
+          set -euo pipefail
+          umask 077
+          host="$RUNNER_TEMP/packaged/libexec/decky"
+          python3 -I -B tools/odin3-decky-host-check/check.py --run --host "$host" \
+            --out "$RUNNER_TEMP/odin3-decky-check" | tee "$RUNNER_TEMP/host.json"
+          digest=$(sha256sum "$host/host.js" | cut -d ' ' -f 1)
+          python3 -I -B tools/odin3-decky-keyboard/check.py --host "$host" \
+            --host-js-sha256 "$digest" | tee "$RUNNER_TEMP/keyboard.json"
+          python3 -I -B - "$RUNNER_TEMP" "$digest" <<'PY'
+          import json, pathlib, sys
+          for name in ("host", "keyboard"):
+              report = json.loads((pathlib.Path(sys.argv[1]) / (name + ".json")).read_bytes())
+              if report.get("webkit") != "passed" or report.get("host_js_sha256") != sys.argv[2]:
+                  raise SystemExit(f"{name} did not pass against the staged host")
+              if name == "keyboard" and report.get("ok") is not True:
+                  raise SystemExit("Keyboard check incomplete")
+          PY

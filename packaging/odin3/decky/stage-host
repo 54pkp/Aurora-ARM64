@@ -1,0 +1,18 @@
+#!/bin/sh
+# Package only the reviewed runtime and notices. The isolated WebKit job and
+# release build deliberately stage the same host without the test harness.
+set -eu
+test "$#" -eq 1
+dest=$1
+case "$dest" in
+    /*) ;;
+    *) dest="$PWD/$dest" ;;
+esac
+cd "$(dirname "$0")"
+for file in start-host bridge.py dist/host.js dist/NOTICE; do
+    test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
+done
+test ! -e "$dest" && test ! -L "$dest" || exit 1
+install -d -m 755 "$dest"
+install -m 755 start-host "$dest/"
+install -m 644 bridge.py dist/host.js dist/NOTICE "$dest/"

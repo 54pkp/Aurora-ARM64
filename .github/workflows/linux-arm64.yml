@@ -48,9 +48,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
           node --test services/services.test.mjs ui/ui.test.mjs keyboard.test.mjs transport.test.mjs requests.test.mjs
-          for file in start-host bridge.py dist/host.js dist/NOTICE; do
-            test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
-          done
+          sh -n stage-host
           sh -n start-host
           python3 -I -B -c 'from pathlib import Path; compile(Path("bridge.py").read_bytes(), "bridge.py", "exec")'
           node --check dist/host.js
@@ -91,11 +89,7 @@ jobs:
           install -m 644 packaging/odin3/libexec/odin3-fex-wayland.json packaging/odin3/libexec/odin3-shell-graphics "dist/$name/libexec/"
           sh -n "dist/$name/libexec/odin3-shell-graphics"
           # Only the runtime bridge, compiled host and its license notices.
-          decky=packaging/odin3/decky
-          host="dist/$name/libexec/decky"
-          install -d -m 755 "$host"
-          install -m 755 "$decky/start-host" "$host/"
-          install -m 644 "$decky/bridge.py" "$decky/dist/host.js" "$decky/dist/NOTICE" "$host/"
+          sh packaging/odin3/decky/stage-host "dist/$name/libexec/decky"
           install -m 755 packaging/odin3/start-aurora-wayland packaging/odin3/start-aurora-sway packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
           sh -n "dist/$name/start-aurora-sway"
           sh -n "dist/$name/start-aurora-wayland"
