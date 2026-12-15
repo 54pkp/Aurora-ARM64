@@ -43,7 +43,8 @@ struct Catalog {
     family: u64,
     preferred: Option<SteamId>,
     copies: Vec<CopyInfo>,
-    common: usize,
+    // Equal counts do not prove that the same DLC was reviewed.
+    common: std::collections::BTreeSet<AppId>,
     complete: bool,
 }
 
@@ -100,7 +101,7 @@ impl Catalog {
             family: family.id,
             preferred: family.preferred_copy(key.1),
             copies,
-            common: common.len(),
+            common,
             complete,
         })
     }
@@ -149,17 +150,50 @@ pub(super) struct Panel {
     // A cached client snapshot alone cannot prove that this visit has seen
     // a report for the active connection (e.g. after the local slot picker).
     fresh_for: Option<SteamId>,
+    // Pending writes can outlive their page. Only a full family snapshot
+    // resolves ambiguous failures, including those received while away.
+    unverified: std::collections::BTreeSet<Key>,
     notice: Option<&'static str>,
 }
 
 impl Panel {
+    fn fresh(&self, key: Key) -> bool {
+        self.fresh_for == Some(key.0) && !self.unverified.contains(&key)
+    }
+
+    fn notice_for(&self, key: Key) -> Option<&'static str> {
+        if self.pending.is_some() || self.loading {
+            return None;
+        }
+        self.notice.or_else(|| {
+            self.unverified
+                .contains(&key)
+                .then(|| t!("Could not verify the change. Refresh family copies to check your preference."))
+        })
+    }
+
     pub(super) fn summary(&self, state: &State, app: AppId) -> String {
         // State retains the last group on disconnect. Do not show an old
         // lender's name between a reconnect or family mutation and its reload.
-        if state.online() && self.fresh_for != Some(state.steam_id) {
+        if state.online() && !self.fresh((state.steam_id, app)) {
             return identity::current(state).unwrap_or_default();
         }
         identity::family_note(state, app)
+    }
+
+    fn expire(&mut self) {
+        if let Some((_, target)) = self.pending.take() {
+            // A write can time out while a different game is open.
+            self.waiting_since = None;
+            self.unverified.insert(target.key);
+            self.clear_view();
+        } else {
+            // A read covers the whole family.
+            *self = Self {
+                notice: Some(t!("No response. Refresh family copies before trying again.")),
+                ..Default::default()
+            };
+        }
     }
 
     fn begin_reload(&mut self) {
@@ -179,7 +213,7 @@ impl Panel {
     fn select(&mut self, lender: SteamId, frame: u64, wake: Option<InputStamp>) {
         if self.pending.is_none()
             && !self.loading
-            && self.catalog.as_ref().is_some_and(|c| self.fresh_for == Some(c.key.0) && c.target(lender).is_some())
+            && self.catalog.as_ref().is_some_and(|c| self.fresh(c.key) && c.target(lender).is_some())
         {
             let difference = self.catalog.as_ref().and_then(|book| book.difference(lender));
             self.review = Some(Review { lender, difference, frame, seen: frame, wake });
@@ -193,7 +227,7 @@ impl Panel {
         let review = self.review.take()?;
         if self.pending.is_some()
             || self.loading
-            || live.is_none_or(|c| self.fresh_for != Some(c.key.0))
+            || live.is_none_or(|c| !self.fresh(c.key))
             || frame <= review.frame
             || wake != review.wake
             || live != self.catalog.as_ref()
@@ -209,6 +243,11 @@ impl Panel {
 
     fn receipt(&mut self, request: u64, target: Target) -> bool {
         if self.pending != Some((request, target)) {
+            return false;
+        }
+        // The panel may have been hidden for the whole timeout.
+        if self.waiting_since.is_some_and(|start| start.elapsed() >= Duration::from_secs(30)) {
+            self.expire();
             return false;
         }
         self.pending = None;
@@ -266,6 +305,7 @@ impl ManageState {
                 if panel.pending.is_none() {
                     panel.waiting_since = None;
                 }
+                panel.unverified.clear();
                 panel.fresh_for = result.is_ok().then_some(me);
                 if result.is_err() {
                     panel.notice = Some(t!("Unable to load family copies. Try again."));
@@ -278,6 +318,15 @@ impl ManageState {
             {
                 let key = (me, *app_id);
                 let matched = panel.receipt(*request_id, Target { key, family: *family_id, lender: *lender });
+                // Steam rejection and transport failure arrive as the same
+                // error. Never claim we know the saved copy after either.
+                if matched {
+                    if result.is_err() {
+                        panel.unverified.insert(key);
+                    } else {
+                        panel.unverified.remove(&key);
+                    }
+                }
                 // State::apply also accepts desktop changes. Never leave a stale
                 // selection armed, or treat an unrelated reply as our success.
                 if self.family_details == Some(key)
@@ -285,15 +334,11 @@ impl ManageState {
                     && (matched || result.is_ok())
                 {
                     if !matched && *request_id >= (1 << 63) {
-                        panel.fresh_for = None;
+                        panel.unverified.insert(key);
                     }
                     panel.clear_view();
-                    if matched {
-                        panel.notice = Some(if result.is_ok() {
-                            t!("Preferred copy updated.")
-                        } else {
-                            t!("Steam did not accept the change. Select a copy to try again.")
-                        });
+                    if matched && result.is_ok() {
+                        panel.notice = Some(t!("Preferred copy updated."));
                     }
                 }
             }
@@ -336,6 +381,12 @@ fn note(ui: &Ui, f: &Frame, y: &mut f32, left: f32, width: f32, text: &str) {
         + 12.0 * f.s;
 }
 
+// Hover can move Focus::current inside item() without setting Focus::moved.
+// A gamepad press intended for the previous row must not become Confirm.
+fn deliberate_confirm(activated: bool, moved: bool, already_focused: bool, clicked: bool) -> bool {
+    activated && !moved && (already_focused || clicked)
+}
+
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mut f32, left: f32, width: f32) {
     let step = 66.0 * f.s;
     let height = 58.0 * f.s;
@@ -363,15 +414,19 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     if let Some(start) = panel.waiting_since {
         let left = Duration::from_secs(30).saturating_sub(start.elapsed());
         if left.is_zero() {
-            *panel = Panel {
-                notice: Some(t!("No response. Refresh family copies before trying again.")),
-                ..Default::default()
-            };
+            panel.expire();
         } else {
             ui.ctx().request_repaint_after(left);
         }
     }
-    if let Some(text) = panel.notice {
+    // Refresh hides its row. A changed snapshot can also remove Confirm.
+    // Focus::end honors this fallback only when the focused row disappeared;
+    // otherwise the next A press could toggle the game's favorite flag.
+    let notice = panel.notice_for(key);
+    if enabled {
+        bp.preferred = Some(Id::unique(("family-source", key)));
+    }
+    if let Some(text) = notice {
         note(ui, f, y, left, width, text);
     }
     if panel.loading || panel.pending.is_some() {
@@ -388,11 +443,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         *y += step;
         if refresh && !bp.focus.moved {
             bp.manage.family_copy.begin_reload();
+            // The timeout check ran before the click. Draw pending state once
+            // to arm its deadline even when no more input or reply arrives.
+            ui.ctx().request_repaint();
             f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
             return;
         }
     }
-    if bp.manage.family_copy.fresh_for != Some(key.0) {
+    if !bp.manage.family_copy.fresh(key) {
         return;
     }
     let panel = &mut bp.manage.family_copy;
@@ -405,7 +463,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         return;
     }
     if book.complete {
-        note(ui, f, y, left, width, &t!("+ {n} DLC in common to all copies in the Steam Family", n = book.common));
+        note(ui, f, y, left, width, &t!("+ {n} DLC in common to all copies in the Steam Family", n = book.common.len()));
     } else {
         note(ui, f, y, left, width, t!("Some DLC details are unavailable."));
     }
@@ -435,22 +493,29 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         }
         let cancel = compact_row(bp, ui, f, cancel_id, row(*y), icons::X, t!("Cancel"), "").activated;
         *y += step;
-        let confirm = compact_row(
+        let confirm_id = Id::unique(("family-confirm", key, review.lender, review.frame));
+        let already_focused = bp.focus.current == Some(confirm_id);
+        let hit = compact_row(
             bp,
             ui,
             f,
-            Id::unique(("family-confirm", key, review.lender, review.frame)),
+            confirm_id,
             row(*y),
             icons::CHECK,
             t!("Confirm preferred copy"),
             "",
-        )
-        .activated;
+        );
+        let confirm = deliberate_confirm(
+            hit.activated,
+            bp.focus.moved,
+            already_focused,
+            hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)),
+        );
         *y += step;
         if cancel {
             bp.cancel_family_review();
             ui.ctx().request_repaint();
-        } else if confirm && !bp.focus.moved && frame > review.frame {
+        } else if confirm && frame > review.frame {
             let live = Catalog::read(&f.app.state, key);
             let panel = &mut bp.manage.family_copy;
             if let Some((request_id, target)) = panel.confirm(live.as_ref(), frame, wake) {
@@ -481,6 +546,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             }
             bp.focus.current = Some(Id::unique(("family-source", key)));
             bp.focus.moved = true;
+            ui.ctx().request_repaint();
         }
         return;
     }
@@ -543,7 +609,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             };
             note(ui, f, y, left, width, &summary);
         } else if book.complete {
-            let text = if book.common == 0 { t!("Base game only") } else { t!("Only the common DLC") };
+            let text = if book.common.is_empty() { t!("Base game only") } else { t!("Only the common DLC") };
             note(ui, f, y, left, width, text);
         }
         if picked && !current && !bp.focus.moved {
@@ -594,7 +660,8 @@ mod tests {
         state.family_event(&success(13, 91), 7);
         assert!(state.family_copy.review.is_some() && state.family_copy.fresh_for == Some(7));
         state.family_event(&success(12, 91), 7);
-        assert!(state.family_copy.review.is_none() && state.family_copy.fresh_for.is_none());
+        assert!(state.family_copy.review.is_none() && !state.family_copy.fresh((7, 91)));
+        assert!(state.family_copy.fresh((7, 92)));
         assert!(state.family_copy.notice.is_none());
     }
 
@@ -624,7 +691,7 @@ mod tests {
         let book = Catalog::build(&family, (7, 91)).unwrap();
         assert!(!book.complete);
         assert!(book.copies.iter().all(|c| c.extras.is_empty()));
-        assert_eq!(book.common, 1);
+        assert_eq!(book.common.len(), 1);
         assert!(book.target(8).is_some());
     }
 
@@ -700,6 +767,98 @@ mod tests {
         assert!(state.family_copy.notice.is_none());
     }
 
+    #[test]
+    fn family_copy_failed_reply_does_not_claim_a_rejection_or_keep_a_stale_preference() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let (request_id, _) = state.family_copy.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        state.family_event(
+            &Event::PreferredCopyChanged {
+                request_id,
+                steam_id: 7,
+                family_id: 12,
+                app_id: 91,
+                lender: 8,
+                result: Err("synthetic transport error".into()),
+            },
+            7,
+        );
+        let panel = &mut state.family_copy;
+        assert!(!panel.fresh((7, 91)) && panel.notice_for((7, 91)).is_some());
+        assert!(panel.pending.is_none() && !panel.loading);
+        panel.catalog = Catalog::build(&group(), (7, 91));
+        panel.select(8, 12, None);
+        assert!(panel.review.is_none());
+    }
+
+    #[test]
+    fn family_copy_failure_while_away_is_scoped_until_read_back() {
+        let mut state = ManageState::default();
+        state.family_copy = ready();
+        let (request_id, _) = state.family_copy.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        state.dismiss_family();
+        state.family_details = Some((7, 92));
+        state.family_event(
+            &Event::PreferredCopyChanged {
+                request_id,
+                steam_id: 7,
+                family_id: 12,
+                app_id: 91,
+                lender: 8,
+                result: Err(String::new()),
+            },
+            7,
+        );
+        assert!(state.family_copy.fresh((7, 92)));
+        assert!(state.family_copy.notice_for((7, 92)).is_none());
+        state.dismiss_family();
+        assert!(!state.family_copy.fresh((7, 91)));
+        assert!(state.family_copy.notice_for((7, 91)).is_some());
+        assert!(state.family_copy.notice_for((9, 91)).is_none());
+        state.family_event(
+            &Event::Family {
+                steam_id: 7,
+                result: Ok(model::FamilyStatus { family: Some(group()), ..Default::default() }),
+            },
+            7,
+        );
+        assert!(state.family_copy.fresh((7, 91)));
+        assert!(state.family_copy.notice_for((7, 91)).is_none());
+    }
+
+    #[test]
+    fn family_copy_timeout_on_another_game_only_retires_the_original_choice() {
+        let mut p = ready();
+        let (request, target) = p.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        p.clear_view();
+        p.expire();
+        assert!(p.fresh((7, 92)) && p.notice_for((7, 92)).is_none());
+        assert!(!p.fresh((7, 91)) && p.notice_for((7, 91)).is_some());
+        assert!(!p.receipt(request, target));
+        assert!(p.waiting_since.is_none());
+        p.begin_reload();
+        p.expire();
+        assert!(!p.fresh((7, 92)) && !p.loading && p.notice.is_some());
+    }
+
+    #[test]
+    fn family_copy_only_current_receipt_can_resolve_a_retry() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let (request, _) = state.family_copy.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        let receipt = |request_id| Event::PreferredCopyChanged {
+            request_id, steam_id: 7, family_id: 12, app_id: 91, lender: 8, result: Ok(()),
+        };
+        state.family_event(&receipt(request ^ 1), 7);
+        assert!(state.family_copy.pending.is_some());
+        assert!(state.family_copy.notice_for((7, 91)).is_none());
+        assert!(!state.family_copy.fresh((7, 91)) && state.family_copy.fresh((7, 92)));
+        state.family_event(&receipt(request), 7);
+        assert!(state.family_copy.pending.is_none() && state.family_copy.fresh((7, 91)));
+    }
+
     fn ready() -> Panel {
         let mut p = Panel { fresh_for: Some(7), catalog: Catalog::build(&group(), (7, 91)), ..Default::default() };
         p.select(8, 10, None);
@@ -712,10 +871,57 @@ mod tests {
         family.shared_dlc_complete = false;
         let book = Catalog::build(&family, (7, 91)).unwrap();
         assert_eq!(book.copies[0].owner, 7);
-        assert_eq!(book.common, 1);
+        assert_eq!(book.common.len(), 1);
         assert!(!book.complete);
         assert_eq!(book.copies[1].extras, vec![(93, "专属".to_owned())]);
         assert!(book.target(7).is_none() && book.target(99).is_none());
+    }
+
+    #[test]
+    fn family_copy_confirmation_does_not_follow_a_hover_or_same_frame_move() {
+        assert!(!deliberate_confirm(true, false, false, false));
+        assert!(!deliberate_confirm(true, true, true, false));
+        assert!(!deliberate_confirm(false, false, true, false));
+        assert!(deliberate_confirm(true, false, true, false));
+        assert!(deliberate_confirm(true, false, false, true));
+    }
+
+    #[test]
+    fn family_copy_rechecks_common_dlc_identity_and_real_members() {
+        let mut family = group();
+        family.members = [7, 8].map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).to_vec();
+        let mut state = State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.link = client::Link::Online;
+        let read = |state: &mut State, family: &Family| {
+            state.family = Some(Ok(model::FamilyStatus {
+                family: Some(family.clone()), role: model::FamilyRole::Adult, ..Default::default()
+            }));
+            Catalog::read(state, (7, 91))
+        };
+        assert!(read(&mut state, &family).is_some());
+        family.shared_dlc[0].app_id = 94;
+        assert!(ready().confirm(read(&mut state, &family).as_ref(), 11, None).is_none());
+        family.shared_dlc[0].app_id = 92;
+        family.members.retain(|m| m.steam_id != 8);
+        // The shared row still names owner 8. The member list no longer does.
+        assert!(read(&mut state, &family).is_none());
+        assert!(ready().confirm(read(&mut state, &family).as_ref(), 11, None).is_none());
+    }
+
+    #[test]
+    fn family_copy_late_receipt_while_hidden_requires_new_read() {
+        let mut panel = ready();
+        let (request, target) = panel.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        panel.clear_view();
+        panel.waiting_since = Some(Instant::now() - Duration::from_secs(31));
+        assert!(!panel.receipt(request, target));
+        assert!(!panel.fresh(target.key));
+        assert!(panel.pending.is_none() && panel.waiting_since.is_none());
+        assert!(panel.fresh((7, 92)));
     }
 
     #[test]

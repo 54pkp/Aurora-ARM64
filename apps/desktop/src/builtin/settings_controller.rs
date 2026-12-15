@@ -31,21 +31,43 @@ struct ControllerSelection {
 }
 
 impl ControllerSelection {
+    fn unique<'a>(id: &str, ids: impl Iterator<Item = &'a str>) -> bool {
+        !id.trim().is_empty() && ids.filter(|entry| *entry == id).take(2).count() == 1
+    }
+
     fn pick(&mut self, id: &str) {
         self.id = Some(id.to_owned());
         self.explicit = true;
     }
 
-    fn refresh<'a>(&mut self, mut ids: impl Iterator<Item = &'a str> + Clone) {
+    fn refresh<'a>(&mut self, ids: impl Iterator<Item = &'a str> + Clone) {
         if let Some(current) = self.id.as_deref()
-            && ids.clone().filter(|id| *id == current).count() == 1
+            && Self::unique(current, ids.clone())
         {
             return;
         }
         // Initially show the first pad. After a deliberate selection, losing
         // the connection must not turn another controller into the test target.
-        self.id = if self.explicit { None } else { ids.next().map(str::to_owned) };
+        self.id = if self.explicit {
+            None
+        } else {
+            ids.clone().next().filter(|id| Self::unique(id, ids)).map(str::to_owned)
+        };
     }
+}
+
+#[test]
+fn ambiguous_ids_never_arm_a_row_but_duplicate_names_are_harmless() {
+    let mut selected = ControllerSelection::default();
+    selected.refresh(["", "usb"].into_iter());
+    assert!(selected.id.is_none());
+    selected.refresh(["pad", "pad"].into_iter());
+    assert!(selected.id.is_none());
+    assert!(!ControllerSelection::unique("pad", ["pad", "pad"].into_iter()));
+    let pads = [("同名", "usb"), ("同名", "bt")];
+    selected.pick("bt");
+    selected.refresh(pads.iter().rev().map(|pad| pad.1));
+    assert_eq!(selected.id.as_deref(), Some("bt"));
 }
 
 #[test]
@@ -75,7 +97,9 @@ pub struct ControllerPage {
     inspected_app: Option<AppId>,
     inspected_choice: Option<BindingChoice>,
     inspector_loading: bool,
-    report: Option<InputConfigReport>,
+    // The configuration and editor tabs snapshot this each frame. Share
+    // the immutable report, including the parsed layout and local options.
+    report: Option<std::sync::Arc<InputConfigReport>>,
     tab: BindingsTab,
     next_req_id: u64,
     inspect_req: Option<LayoutRequest>,
@@ -131,6 +155,91 @@ fn keeping_the_current_layout_only_retires_the_displayed_request() {
 }
 
 #[test]
+fn inspection_is_single_use_and_matches_the_previewed_choice() {
+    let mut page = ControllerPage::default();
+    let key = page.next_request(1, 7);
+    page.selected_app = Some(7);
+    page.inspected_app = Some(7);
+    page.inspected_choice = Some(BindingChoice::Auto);
+    page.report = Some(std::sync::Arc::new(InputConfigReport { app_id: 7, active_source: "local".into(), ..Default::default() }));
+    for (app_id, active_choice) in [(8, BindingChoice::Auto), (7, BindingChoice::Community(3))] {
+        page.inspect_req = Some(key);
+        page.inspector_loading = true;
+        let report = InputConfigReport { app_id, active_choice, ..Default::default() };
+        page.on_event(&client::Event::InputConfigInspected { key, report });
+        assert_eq!(page.report.as_ref().unwrap().active_source, "local");
+        assert!(!page.inspector_loading && page.inspect_req.is_none());
+    }
+    page.inspect_req = Some(key);
+    for name in ["first", "duplicate"] {
+        let report = InputConfigReport { app_id: 7, active_source: name.into(), ..Default::default() };
+        page.on_event(&client::Event::InputConfigInspected { key, report });
+    }
+    assert_eq!(page.report.as_ref().unwrap().active_source, "first");
+}
+
+#[test]
+fn leaving_a_game_or_cancelling_login_retires_pending_layout_results() {
+    let mut page = ControllerPage::default();
+    let key = page.next_request(1, 7);
+    page.selected_app = Some(8);
+    page.community_app = Some(7);
+    page.community_req = Some(key);
+    page.community_loading = true;
+    let late = client::Event::ControllerLayouts { key, result: Err("stale".into()) };
+    page.on_event(&late);
+    assert!(!page.community_loading && page.community_app.is_none() && page.community_req.is_none());
+    page.selected_app = Some(7);
+    page.community_app = Some(7);
+    page.on_event(&late);
+    assert!(page.community_error.is_none());
+    page.downloading_req = Some((key, 1));
+    page.on_event(&client::Event::LoginCancelled);
+    assert!(page.downloading_req.is_none() && page.selected_app.is_none());
+}
+
+#[test]
+fn reconnect_drops_queued_layout_application_without_discarding_the_draft() {
+    let mut page = ControllerPage {
+        owner: Some(1), selected_app: Some(7), editor_app: Some(7),
+        editor_doc: Some(LayoutDocument::automatic()), editor_dirty: true, ..Default::default()
+    };
+    let key = page.next_request(1, 7);
+    page.inspect_req = Some(key);
+    page.inspector_loading = true;
+    page.community_app = Some(7);
+    page.community_req = Some(key);
+    page.community_loading = true;
+    page.downloading_req = Some((key, 9));
+    page.on_event(&client::Event::Link(client::Link::Offline));
+    page.on_event(&client::Event::Link(client::Link::Online));
+    assert!(page.has_layout_draft(7) && page.selected_app == Some(7));
+    assert!(page.inspect_req.is_none() && !page.inspector_loading);
+    assert!(page.community_req.is_none() && !page.community_loading);
+    assert!(page.downloading_req.is_none());
+    let retry = page.next_request(1, 7);
+    page.downloading_req = Some((retry, 9));
+    page.on_event(&client::Event::ControllerLayoutDownloaded { key, result: Err("stale".into()) });
+    assert_eq!(page.downloading_req, Some((retry, 9)));
+    assert!(page.community_error.is_none());
+}
+
+#[test]
+fn changing_layout_only_invalidates_the_matching_clean_editor() {
+    let mut page = ControllerPage {
+        editor_app: Some(7), editor_doc: Some(LayoutDocument::automatic()),
+        editor_title: "draft".into(), editor_dirty: true, ..Default::default()
+    };
+    page.layout_changed(7);
+    assert!(page.has_layout_draft(7) && page.editor_title == "draft");
+    page.editor_dirty = false;
+    page.layout_changed(8);
+    assert!(page.editor_doc.is_some());
+    page.layout_changed(7);
+    assert!(page.editor_app.is_none() && page.editor_doc.is_none() && page.editor_title.is_empty());
+}
+
+#[test]
 fn layout_requests_and_editor_do_not_cross_login_boundaries() {
     let mut page = ControllerPage::default();
     page.on_event(&client::Event::LoggedIn { steam_id: 1, account: String::new() });
@@ -162,6 +271,20 @@ impl ControllerPage {
             next_req_id: self.next_req_id,
             ..Self::default()
         };
+    }
+
+    fn has_layout_draft(&self, game: AppId) -> bool {
+        self.editor_app == Some(game) && self.editor_doc.is_some() && self.editor_dirty
+    }
+
+    // A changed preference invalidates a clean editor preview, never an
+    // unsaved document. Reload from the next inspection on first use.
+    fn layout_changed(&mut self, game: AppId) {
+        if self.editor_app == Some(game) && !self.has_layout_draft(game) {
+            self.editor_app = None;
+            self.editor_doc = None;
+            self.editor_title.clear();
+        }
     }
 
     // A newer local selection or reset supersedes this game's pending apply.
@@ -209,7 +332,11 @@ impl ControllerPage {
             self.report = None;
         }
         client::set_app_binding(game, choice.clone());
-        &client::app_binding(game) == choice
+        if &client::app_binding(game) != choice {
+            return false;
+        }
+        self.layout_changed(game);
+        true
     }
 
     fn next_request(&mut self, account: u32, app_id: AppId) -> LayoutRequest {
@@ -230,19 +357,51 @@ impl ControllerPage {
     pub fn on_event(&mut self, event: &client::Event) {
         match event {
             client::Event::LoggedIn { steam_id, .. } if self.owner != Some(*steam_id) => self.rebind(Some(*steam_id)),
-            client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. } => {
+            client::Event::LoggedOut { .. } | client::Event::LoginCancelled
+            | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. } => {
                 self.rebind(None);
             }
-            client::Event::InputConfigInspected { key, report }
-                if self.inspect_req == Some(*key) && self.selected_app == Some(key.app_id) =>
-            {
-                self.report = Some(report.clone());
+            client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+                // The account may stay the same on reconnect, but callbacks
+                // from this connection cannot apply a downloaded layout.
+                self.inspect_req = None;
                 self.inspector_loading = false;
+                self.community_req = None;
+                self.community_loading = false;
+                self.downloading_req = None;
+                self.community_items.clear();
+                self.community_next = None;
+                self.community_app = None;
+                self.community_error = None;
+            }
+            client::Event::InputConfigInspected { key, report }
+                if self.inspect_req == Some(*key) =>
+            {
+                self.inspect_req = None;
+                self.inspector_loading = false;
+                // A request is single-use. On mismatch keep the existing
+                // local preview instead of displaying another game's file.
+                if self.selected_app == Some(key.app_id)
+                    && self.inspected_app == Some(key.app_id)
+                    && report.app_id == key.app_id
+                    && self.inspected_choice.as_ref() == Some(&report.active_choice)
+                {
+                    self.report = Some(std::sync::Arc::new(report.clone()));
+                }
             }
             client::Event::ControllerLayouts { key, result }
-                if self.community_req == Some(*key) && self.selected_app == Some(key.app_id) =>
+                if self.community_req == Some(*key) =>
             {
+                self.community_req = None;
                 self.community_loading = false;
+                if self.community_app != Some(key.app_id) || self.selected_app != Some(key.app_id) {
+                    // An abandoned page must not leave a permanent spinner
+                    // when the player comes back via another tab.
+                    if self.community_app == Some(key.app_id) {
+                        self.community_app = None;
+                    }
+                    return;
+                }
                 match result {
                     Ok(page) => {
                         self.community_error = None;
@@ -270,6 +429,7 @@ impl ControllerPage {
                             return;
                         }
                         client::set_app_binding(key.app_id, choice.clone());
+                        self.layout_changed(key.app_id);
                         if self.selected_app == Some(key.app_id) {
                             self.community_error = None;
                             self.inspected_app = None;
@@ -375,7 +535,8 @@ impl ControllerPage {
             }
 
             for (index, c) in snapshot.controllers.iter().enumerate() {
-                let selected = self.selected_controller.id.as_deref() == Some(c.id.as_str());
+                let unique = ControllerSelection::unique(&c.id, snapshot.controllers.iter().map(|pad| pad.id.as_str()));
+                let selected = unique && self.selected_controller.id.as_deref() == Some(c.id.as_str());
                 let fill = if selected { w::active_fill(t) } else { t.raised };
                 let stroke = if selected {
                     Stroke::new(1.5, t.accent)
@@ -406,7 +567,9 @@ impl ControllerPage {
                             ui.label(w::text(status, 12.0, t.text_dim));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if c.has_rumble
+                            if !unique {
+                                w::pill(ui, t!("Controller identity unavailable"), t.away, t.away.gamma_multiply(0.14));
+                            } else if c.has_rumble
                                 && cfg.calibration.rumble_enabled
                                 && ui.push_id(("controller-rumble", &c.id), |ui| {
                                     w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm).clicked()
@@ -418,7 +581,7 @@ impl ControllerPage {
                     });
                 });
                 let row_id = ui.make_persistent_id(("controller-row", &c.id));
-                if ui.interact(resp.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if unique && ui.interact(resp.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.selected_controller.pick(&c.id);
                 }
                 ui.add_space(6.0);
@@ -574,10 +737,6 @@ impl ControllerPage {
 
     fn bindings_inspector_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let games = available_games(ctx);
-        if self.selected_app.is_none() {
-            self.selected_app = games.first().map(|(id, _, _)| *id);
-        }
-
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(w::text_semibold(t!("Per-game bindings"), 16.0, t.text));
@@ -596,9 +755,20 @@ impl ControllerPage {
                 return;
             }
 
-            let selected_id = self.selected_app.unwrap_or(games[0].0);
-            let selected_entry = games.iter().find(|(id, _, _)| *id == selected_id).cloned().unwrap_or_else(|| games[0].clone());
-            let (app_id, app_name, install_dir) = selected_entry;
+            let chooser = |ui: &mut Ui, selected: &mut Option<AppId>, label: &str| {
+                egui::ComboBox::from_id_salt("ctrl-bindings-game")
+                    .selected_text(label)
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for (id, name, _) in &games {
+                            ui.selectable_value(selected, Some(*id), name);
+                        }
+                    });
+            };
+            let Some((app_id, app_name, install_dir)) = layout_target(&games, self.selected_app).cloned() else {
+                chooser(ui, &mut self.selected_app, t!("Game unavailable. Choose another game."));
+                return;
+            };
             self.selected_app = Some(app_id);
 
             let current_choice = client::app_binding(app_id);
@@ -611,14 +781,10 @@ impl ControllerPage {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                egui::ComboBox::from_id_salt("ctrl-bindings-game")
-                    .selected_text(&app_name)
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        for (id, name, _) in &games {
-                            ui.selectable_value(&mut self.selected_app, Some(*id), name);
-                        }
-                    });
+                chooser(ui, &mut self.selected_app, &app_name);
+                if self.selected_app != Some(app_id) {
+                    return;
+                }
                 if editor_action_button(ui, t, Some(icons::REFRESH), t!("Refresh"), false).clicked() {
                     self.inspect_now(ctx, app_id, &install_dir, &current_choice);
                     if self.tab == BindingsTab::Community {
@@ -636,6 +802,9 @@ impl ControllerPage {
                 }
             });
 
+            if self.selected_app != Some(app_id) {
+                return;
+            }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -718,7 +887,9 @@ impl ControllerPage {
                 }
             }
             if w::button(ui, t, Some(icons::SLIDERS), t!("Edit Layout"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                self.load_editor_from_active(app_id, &report);
+                if !self.has_layout_draft(app_id) {
+                    self.load_editor_from_active(app_id, &report);
+                }
                 self.tab = BindingsTab::Editor;
             }
             if let Some(path) = report.active_path.as_ref() {
@@ -838,6 +1009,7 @@ impl ControllerPage {
         }
         if binding_changed {
             client::set_app_binding(app_id, picked.clone());
+            self.layout_changed(app_id);
             self.inspect_now(ctx, app_id, install_dir, &picked);
         }
     }
@@ -849,6 +1021,8 @@ impl ControllerPage {
             self.community_error = None;
         }
         self.community_app = Some(app_id);
+        // Refresh can fail locally while a previous page is still in flight.
+        self.community_req = None;
         if ctx.state.phase != client::state::Phase::LoggedIn || ctx.state.link != client::Link::Online {
             self.community_loading = false;
             self.community_error = Some(t!("Sign in and go online to browse Community Layouts.").to_string());
@@ -1288,7 +1462,9 @@ impl ControllerPage {
 
     fn inspect_now(&mut self, ctx: &Ctx, app_id: AppId, install_dir: &PathBuf, choice: &BindingChoice) {
         let account = (ctx.state.steam_id & 0xFFFF_FFFF) as u32;
-        self.report = Some(client::inspect_input_config_local(&ctx.local.steam_root, account, app_id, install_dir));
+        self.report = Some(std::sync::Arc::new(client::inspect_input_config_local(
+            &ctx.local.steam_root, account, app_id, install_dir,
+        )));
         self.inspected_app = Some(app_id);
         self.inspected_choice = Some(choice.clone());
         if ctx.state.phase == client::state::Phase::LoggedIn && ctx.state.link == client::Link::Online {
@@ -1654,20 +1830,68 @@ fn option_label(opt: &client::BindingOption) -> String {
     }
 }
 
+// A deep link or a removed game must never redirect layout changes to
+// the first entry. The initial default only applies without a target.
+fn layout_target(
+    games: &[(AppId, String, PathBuf)], selected: Option<AppId>,
+) -> Option<&(AppId, String, PathBuf)> {
+    match selected {
+        Some(id) => games.iter().find(|entry| entry.0 == id),
+        None => games.first(),
+    }
+}
+
+#[test]
+fn a_missing_explicit_game_is_not_replaced_by_a_same_named_entry() {
+    let games = vec![(8, "同名".into(), PathBuf::new()), (7, "同名".into(), PathBuf::new())];
+    assert_eq!(layout_target(&games, None).unwrap().0, 8);
+    assert_eq!(layout_target(&games, Some(7)).unwrap().0, 7);
+    assert!(layout_target(&games[..1], Some(7)).is_none());
+    assert!(layout_target(&[], None).is_none());
+    let mut games = games;
+    games.insert(1, (9, "唯一".into(), PathBuf::new()));
+    distinguish_games(&mut games);
+    assert_ne!(games[0].1, games[2].1);
+    assert_eq!(games[1].1, "唯一");
+}
+
 fn available_games(ctx: &Ctx) -> Vec<(AppId, String, PathBuf)> {
     let mut list: Vec<(AppId, String, PathBuf, bool)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for g in &ctx.local.games {
+        seen.insert(g.app_id);
         list.push((g.app_id, g.name.clone(), g.install_dir.clone(), true));
     }
     if let Some(apps) = &ctx.state.apps {
         for a in apps.values().filter(|a| !a.is_dlc() && !a.name.is_empty()) {
-            if !list.iter().any(|(id, _, _, _)| *id == a.app_id) {
+            if seen.insert(a.app_id) {
                 list.push((a.app_id, a.name.clone(), PathBuf::new(), false));
             }
         }
     }
-    list.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    list.into_iter().map(|(id, name, dir, _)| (id, name, dir)).collect()
+    list.sort_by_cached_key(|(_, name, _, installed)| (!*installed, name.to_lowercase()));
+    let mut games: Vec<_> = list.into_iter().map(|(id, name, dir, _)| (id, name, dir)).collect();
+    distinguish_games(&mut games);
+    games
+}
+
+fn distinguish_games(games: &mut [(AppId, String, PathBuf)]) {
+    // Installed and library-only games are separate groups, so two equal
+    // titles need not be adjacent. Number only genuinely ambiguous titles.
+    let mut first = std::collections::HashMap::new();
+    let mut duplicate = std::collections::HashSet::new();
+    for (id, name, _) in games.iter() {
+        if let Some(other) = first.insert(name.as_str(), *id)
+            && other != *id
+        {
+            duplicate.extend([other, *id]);
+        }
+    }
+    for (id, name, _) in games {
+        if duplicate.contains(id) {
+            *name = format!("#{id} · {name}");
+        }
+    }
 }
 
 // ------------------------------------------------------------ Live visualizer widgets
