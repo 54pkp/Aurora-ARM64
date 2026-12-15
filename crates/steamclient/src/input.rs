@@ -184,9 +184,16 @@ impl Bindings {
     }
 }
 
+// Digital directions and analog actions share the same radial response.
+// Camera inversion and scaling belong to analog output only.
+fn stick_value(x: i16, y: i16, deadzone: f32, calibrated: bool) -> (f32, f32) {
+    let axis = |v: i16| (v as f32 / 32767.0).clamp(-1.0, 1.0);
+    pads_shm::apply_stick_f32(axis(x), axis(y), if calibrated { 0.0 } else { deadzone })
+}
+
 /// Is `input` of a group on `source` pressed?
-fn pressed(p: &Pad, source: &str, mode: &str, input: &str, trigger_edge: u8) -> bool {
-    let stick = |x: i16, y: i16| (x as f32 / 32767.0, y as f32 / 32767.0);
+fn pressed(p: &Pad, source: &str, mode: &str, input: &str, cal: &PadCalibration, calibrated: bool) -> bool {
+    let trigger_edge = || if calibrated { 0 } else { (cal.trigger_threshold * 255.0).round().max(1.0) as u8 };
     let dir = |(x, y): (f32, f32), input: &str| match input {
         "dpad_north" => y > 0.5,
         "dpad_south" => y < -0.5,
@@ -211,27 +218,22 @@ fn pressed(p: &Pad, source: &str, mode: &str, input: &str, trigger_edge: u8) -> 
         ("switch", "right_bumper") => b(RB),
         ("left_joystick", "click") => b(LS),
         ("right_joystick", "click") => b(RS),
-        ("left_joystick", i) if mode != "trigger" => dir(stick(p.lx, p.ly), i),
-        ("right_joystick", i) => dir(stick(p.rx, p.ry), i),
+        ("left_joystick", i) if mode != "trigger" => dir(stick_value(p.lx, p.ly, cal.left_deadzone, calibrated), i),
+        ("right_joystick", i) => dir(stick_value(p.rx, p.ry, cal.right_deadzone, calibrated), i),
         ("left_trigger", "click") => p.lt > 216,
         ("right_trigger", "click") => p.rt > 216,
-        ("left_trigger", "edge") => p.lt > trigger_edge,
-        ("right_trigger", "edge") => p.rt > trigger_edge,
+        ("left_trigger", "edge") => p.lt > trigger_edge(),
+        ("right_trigger", "edge") => p.rt > trigger_edge(),
         _ => false,
     }
 }
 
 /// (EInputSourceMode, x, y) of a source driving an analog action.
 fn analog_value(p: &Pad, source: &str, mode: &str, cal: &PadCalibration, already_calibrated: bool) -> (i32, f32, f32) {
-    let (l_dz, r_dz, trig_th) = if already_calibrated {
-        (0.0, 0.0, 0.0)
-    } else {
-        (cal.left_deadzone, cal.right_deadzone, cal.trigger_threshold)
-    };
-    let v = |x: i16, y: i16, dz: f32| pads_shm::apply_stick_f32((x as f32 / 32767.0).clamp(-1.0, 1.0), (y as f32 / 32767.0).clamp(-1.0, 1.0), dz);
+    let trig_th = if already_calibrated { 0.0 } else { cal.trigger_threshold };
     let (x, y) = match source {
-        "left_joystick" => v(p.lx, p.ly, l_dz),
-        "right_joystick" => v(p.rx, p.ry, r_dz),
+        "left_joystick" => stick_value(p.lx, p.ly, cal.left_deadzone, already_calibrated),
+        "right_joystick" => stick_value(p.rx, p.ry, cal.right_deadzone, already_calibrated),
         "left_trigger" => (pads_shm::apply_trigger_f32(p.lt as f32 / 255.0, trig_th), 0.0),
         "right_trigger" => (pads_shm::apply_trigger_f32(p.rt as f32 / 255.0, trig_th), 0.0),
         "dpad" => (((p.buttons & RIGHT != 0) as i32 - (p.buttons & LEFT != 0) as i32) as f32, ((p.buttons & UP != 0) as i32 - (p.buttons & DOWN != 0) as i32) as f32),
@@ -829,13 +831,12 @@ extern "C" fn digital_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> 
     let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
     let (mut state, mut active) = (false, false);
     if let Some((pad, calibrated, cal, set, layers)) = context(&mut s, handle) {
-        let edge = if calibrated { 0 } else { (cal.trigger_threshold * 255.0).round().max(1.0) as u8 };
         if let Some(b) = active_bindings(&s) {
             for (source, g) in b.active(&set, &layers) {
                 for (input, acts) in &g.inputs {
                     if acts.contains(&name) {
                         active = true;
-                        state |= pressed(&pad, source, &g.mode, input, edge);
+                        state |= pressed(&pad, source, &g.mode, input, &cal, calibrated);
                     }
                 }
             }
@@ -1143,14 +1144,44 @@ mod tests {
 }"##;
 
     #[test]
+    fn stick_directions_follow_each_sides_radial_deadzone() {
+        let cal = PadCalibration { left_deadzone: 0.25, right_deadzone: 0.10, ..Default::default() };
+        for (x, y, direction) in [
+            (19660, 0, "dpad_east"),
+            (-19660, 0, "dpad_west"),
+            (0, 19660, "dpad_north"),
+            (0, -19660, "dpad_south"),
+        ] {
+            let p = Pad { lx: x, rx: x, ly: y, ry: y, ..Default::default() };
+            for (source, expected) in [("left_joystick", false), ("right_joystick", true)] {
+                let (_, ax, ay) = analog_value(&p, source, "joystick_move", &cal, false);
+                assert_eq!(ax.abs().max(ay.abs()) > 0.5, expected);
+                assert_eq!(pressed(&p, source, "dpad", direction, &cal, false), expected);
+                assert!(pressed(&p, source, "dpad", direction, &cal, true));
+                assert!(!pressed(&Pad::default(), source, "dpad", direction, &cal, true));
+            }
+        }
+    }
+
+    #[test]
+    fn edge_uses_vector_length_and_camera_does_not_flip_digital_north() {
+        let cal = PadCalibration { left_deadzone: 0.25, ..Default::default() };
+        let p = Pad { lx: 21100, ly: 21100, ry: i16::MAX, ..Default::default() };
+        assert!(!pressed(&p, "left_joystick", "dpad", "edge", &cal, false));
+        assert!(pressed(&p, "left_joystick", "dpad", "edge", &cal, true));
+        assert!(pressed(&p, "right_joystick", "joystick_camera", "dpad_north", &cal, false));
+        assert_eq!(analog_value(&p, "right_joystick", "joystick_camera", &cal, false), (8, 0.0, -12.0));
+    }
+
+    #[test]
     fn maps_pad_to_actions() {
         let b = Bindings::parse(CONFIG).unwrap();
         assert_eq!(b.layers, vec!["Aim"]);
         let pad = Pad { buttons: A, rt: 255, lx: 32767, ..Default::default() };
         let cal = PadCalibration::default();
         let act = b.active("InGame", &[]);
-        let jump = act.iter().any(|(s, g)| g.inputs.iter().any(|(i, a)| a.contains(&"jump".to_string()) && pressed(&pad, s, &g.mode, i, 30)));
-        let fire = act.iter().any(|(s, g)| g.inputs.iter().any(|(i, a)| a.contains(&"fire".to_string()) && pressed(&pad, s, &g.mode, i, 30)));
+        let jump = act.iter().any(|(s, g)| g.inputs.iter().any(|(i, a)| a.contains(&"jump".to_string()) && pressed(&pad, s, &g.mode, i, &cal, false)));
+        let fire = act.iter().any(|(s, g)| g.inputs.iter().any(|(i, a)| a.contains(&"fire".to_string()) && pressed(&pad, s, &g.mode, i, &cal, false)));
         assert!(jump && fire);
         let (mode, x, _) = act.iter().find(|(_, g)| g.analog.contains(&"Move".to_string())).map(|(s, g)| analog_value(&pad, s, &g.mode, &cal, false)).unwrap();
         assert_eq!(mode, 6);
