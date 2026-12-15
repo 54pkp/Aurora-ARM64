@@ -111,7 +111,7 @@ impl super::BigPicture {
         drop(self.quick_access.take());
         self.menu = None;
         self.queued.clear();
-        self.send_now = false;
+        self.drafts.cancel_confirmation();
         self.chat_nudge = 0.0;
         self.modal_keys.clear();
         self.pointer_hint = None;

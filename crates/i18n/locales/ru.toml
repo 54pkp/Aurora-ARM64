@@ -3212,3 +3212,4 @@
 "Could not close the verified game processes. Exit from inside the game." = "Не удалось завершить подтверждённые процессы игры. Выйдите через игровое меню."
 "On (global sync off)" = "Вкл. (общая синхронизация выкл.)"
 "Automatic Steam Cloud sync is off in Settings." = "Автосинхронизация Steam Cloud отключена в настройках."
+"Draft" = "Черновик"

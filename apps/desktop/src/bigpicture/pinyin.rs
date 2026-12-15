@@ -29,6 +29,37 @@ fn lookup(key: &str) -> Option<&'static str> {
     None
 }
 
+/// Only needed for explicit separators. Walk the existing single-character
+/// readings, allowing multiple syllables per group but never crossing a mark.
+/// For example, the same dictionary row holds both fan'gan and fang'an.
+fn matches_syllables(raw: &str, word: &str) -> bool {
+    let Some(ch) = word.chars().next() else {
+        return raw.is_empty();
+    };
+    let (first, rest) = word.split_at(ch.len_utf8());
+    let reads = |code: &str| {
+        lookup(code).is_some_and(|row| row.split_ascii_whitespace().any(|w| w == first))
+    };
+    // Input is normalized ASCII. The longest single syllable is six letters.
+    let limit = raw.find('\'').unwrap_or(raw.len()).min(6);
+    (1..=limit).any(|n| {
+        let (code, tail) = raw.split_at(n);
+        let tail = tail.strip_prefix('\'').unwrap_or(tail);
+        if tail.is_empty() != rest.is_empty() {
+            return false;
+        }
+        // The dictionary also indexes "ve" as "ue", even across the
+        // syllable boundary in nü'er. Keep that spelling for separated input.
+        let valid = reads(code)
+            || match code {
+                "nu" if tail.starts_with('e') => reads("nv"),
+                "lu" if tail.starts_with('e') => reads("lv"),
+                _ => false,
+            };
+        valid && matches_syllables(tail, rest)
+    })
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Pinyin {
     raw: String,
@@ -142,13 +173,13 @@ impl Pinyin {
         // nihaoyouxi leaves youxi ready for a second selection.
         for n in (1..code.len()).rev() {
             let end = ends[n];
-            let separators = end - n - usize::from(self.raw.as_bytes()[end - 1] == b'\'');
             let matches = lookup(&code[1..=n]).or_else(|| {
                 if n + 1 == code.len() && self.raw.len() == n { lookup(&code) } else { None }
             });
             let Some(matches) = matches else { continue };
+            let spelling = self.raw[..end].trim_end_matches('\'');
             for word in matches.split_ascii_whitespace() {
-                if (separators == 0 || word.chars().count() > separators) && !self.words.contains(&word) {
+                if (spelling.len() == n || matches_syllables(spelling, word)) && !self.words.contains(&word) {
                     self.words.push(word);
                     self.consumed.push(end as u8);
                 }
@@ -182,6 +213,57 @@ mod tests {
             assert_eq!(ime.commit(0), Some(text), "{code}");
             assert!(ime.is_empty());
         }
+    }
+
+    #[test]
+    fn separators_disambiguate_the_same_dictionary_row() {
+        for (raw, first, excluded) in [
+            ("fan'gan", "反感", "方案"),
+            ("fang'an", "方案", "反感"),
+            ("xin’an", "新安", "西南"),
+            ("xi'nan", "西南", "新安"),
+            ("xing'an", "兴安", "心肝"),
+            ("xi'anshi", "西安市", "显示"),
+        ] {
+            let mut ime = compose(raw);
+            assert!(!ime.words.contains(&excluded), "{raw}");
+            assert_eq!(ime.commit(0), Some(first), "{raw}");
+            assert!(ime.is_empty());
+        }
+        assert_eq!(&compose("fangan").candidates()[..2], &["方案", "反感"]);
+    }
+
+    #[test]
+    fn revising_a_boundary_rebuilds_choices_and_consumption() {
+        let mut ime = compose("youxi'nicheng'fan'gan");
+        assert_eq!(ime.commit(0), Some("游戏"));
+        assert_eq!(ime.commit(0), Some("昵称"));
+        assert_eq!(ime.preedit(), "fan'gan");
+        assert_eq!(ime.candidates()[0], "反感");
+        for _ in 0..4 {
+            assert!(ime.backspace());
+        }
+        assert_eq!(ime.preedit(), "fan");
+        for ch in "g'an".chars() {
+            assert!(ime.push(ch));
+        }
+        assert_eq!(ime.commit(0), Some("方案"));
+        assert!(ime.is_empty());
+    }
+
+    #[test]
+    fn separated_words_keep_aliases_and_partial_input() {
+        for raw in ["nü'er", "nu'er", "nv'er"] {
+            assert_eq!(compose(raw).commit(0), Some("女儿"), "{raw}");
+        }
+        let mut ime = compose("fan'gan'lü'xing'chong'qin");
+        assert_eq!(ime.commit(0), Some("反感"));
+        assert_eq!(ime.preedit(), "lv'xing'chong'qin");
+        assert_eq!(ime.commit(0), Some("旅行"));
+        assert_eq!(ime.preedit(), "chong'qin");
+        assert!(ime.push('g'));
+        assert_eq!(ime.commit(0), Some("重庆"));
+        assert!(ime.is_empty());
     }
 
     #[test]

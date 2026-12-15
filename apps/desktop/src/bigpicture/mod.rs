@@ -7,6 +7,7 @@
 //! LB/RB (Q/E, PageUp/PageDown, Tab) switch tabs, Start (M/F1) opens the
 //! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
 
+mod chat_drafts;
 mod focus;
 pub(crate) mod game_language;
 mod input;
@@ -112,6 +113,13 @@ pub(crate) enum Page {
 }
 
 impl Page {
+    fn chat_target(&self) -> Option<ChatTarget> {
+        match self {
+            Self::Chat(target) => Some(*target),
+            _ => None,
+        }
+    }
+
     fn key(&self) -> String {
         format!("{self:?}")
     }
@@ -291,10 +299,9 @@ pub struct BigPicture {
     submitted: String,
     pub(crate) search_osk_open: bool,
     pub(crate) osk: osk::OskState,
-    /// Chat: the message being typed, Enter pressed on a real keyboard, and
-    /// conversations whose history was asked for.
-    message: String,
-    send_now: bool,
+    /// Draft text belongs to one signed-in user and conversation.
+    drafts: chat_drafts::Drafts,
+    chat_input_blocked: bool,
     pub(crate) chat_layout_cache: Option<ChatLayoutCache>,
     /// Background art: current & outgoing game with crossfade start time.
     bg_cur: Option<AppId>,
@@ -483,7 +490,42 @@ impl BigPicture {
     }
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
+        self.bind_chat_account(my_id);
         self.profile.on_event(event, client, my_id, actions);
+    }
+
+    fn bind_chat_account(&mut self, owner: SteamId) {
+        if !self.drafts.bind(owner) {
+            return;
+        }
+        // The model is applied before on_event. Logout and failed login reset its id to zero.
+        self.chat_for = None;
+        self.chat_layout_cache = None;
+        self.chat_nudge = 0.0;
+        self.chat_edges = (false, false);
+        self.chat_keys = false;
+        self.osk.reset_focus();
+        self.queued.clear();
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.quick_access = None;
+        self.menu = None;
+        self.focus = Default::default();
+        self.memory.clear();
+        self.scroll.clear();
+        if self.tab == Tab::Friends || self.stack.iter().any(|p| matches!(p, Page::Friend(_) | Page::Chat(_) | Page::Group(_) | Page::Notifications)) {
+            self.stack.clear();
+            self.tab = Tab::Home;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.odin.close_for_account_change();
+    }
+
+    fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
+        self.active && !self.chat_input_blocked && !self.launch_dialog && self.menu.is_none()
+            && self.quick_access.is_none() && self.stack.last() == Some(&Page::Chat(target))
+            && ctx.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
+                && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
     }
 
     pub fn navigate(&mut self, ctx: &egui::Context, page: &str, arg: Option<&str>) -> bool {
@@ -635,6 +677,11 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.drafts.select(self.stack.last().and_then(Page::chat_target));
+        self.chat_for = None;
+        self.chat_layout_cache = None;
+        self.chat_nudge = 0.0;
+        self.chat_edges = (false, false);
         self.select_page();
         shortcuts::close_picker(self);
         self.chat_keys = false;
@@ -649,11 +696,6 @@ impl BigPicture {
     /// Open a page on top of the current one.
     pub(crate) fn open(&mut self, page: Page, now: f64) {
         self.remember();
-        if matches!(page, Page::Chat(_)) {
-            self.message.clear();
-            self.chat_for = None;
-            self.chat_layout_cache = None;
-        }
         if matches!(page, Page::Install(_)) {
             self.install_plan_cache = None;
         }
@@ -762,6 +804,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
+    bp.chat_input_blocked = !focused;
     bp.playback = Playback::resolve(app.state.playing, &shortcuts);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
@@ -961,6 +1004,8 @@ impl BigPicture {
     }
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+        self.bind_chat_account(app.state.steam_id);
+        self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
         let t = app.prefs.theme.clone();
         let screen = ui.max_rect();
@@ -979,6 +1024,26 @@ impl BigPicture {
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
         let page = self.page();
         let chat = matches!(page, Page::Chat(_));
+        let was_composing = chat && self.osk.composing();
+        // The compositor need not repeat a preedit on the next frame. Never store IME text.
+        let ime_changed = chat && ctx.input(|i| {
+            let mut changed = false;
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(ime) => {
+                        changed = true;
+                        match ime {
+                            egui::ImeEvent::Preedit { text, .. } => self.drafts.system_preedit(!text.is_empty()),
+                            egui::ImeEvent::DeleteSurrounding { .. } => {}
+                            _ => self.drafts.system_preedit(false),
+                        }
+                    }
+                    egui::Event::WindowFocused(false) => self.drafts.system_preedit(false),
+                    _ => {}
+                }
+            }
+            changed
+        });
         let lib_typing = page == Page::Tab(Tab::Library) && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
         let typing = (page == Page::Search || chat || lib_typing || prof_typing) && !drawer_open && !self.launch_dialog;
@@ -1081,7 +1146,11 @@ impl BigPicture {
                 match p {
                     Press::Move(d) => dir = Some(d),
                     // Typing on a real keyboard with OSK closed: Enter submits cleanly.
-                    Press::A if typing && from_keys && chat && !self.message.trim().is_empty() => self.send_now = true,
+                    Press::A if typing && from_keys && chat && field_focused && !self.drafts.text.trim().is_empty() => {
+                        if let Page::Chat(target) = page {
+                            self.drafts.request(target);
+                        }
+                    }
                     Press::A if typing && from_keys && lib_typing => self.library_search_open = false,
                     Press::A if typing && from_keys && prof_typing => {
                         self.profile.close_osk(&page);
@@ -1324,6 +1393,18 @@ impl BigPicture {
         }
         if !self.active {
             return;
+        }
+        // Resolve all input paths after navigation, including OSK actions from this frame.
+        if let Some(target) = self.stack.last().and_then(Page::chat_target) {
+            let unblocked = !f.app.demo && page.chat_target() == Some(target)
+                && !was_composing && self.chat_visible(target, &ctx)
+                && f.app.state.phase == client::state::Phase::LoggedIn
+                && !ime_changed;
+            if let Some(command) = self.drafts.take_send(f.app.state.steam_id, target, unblocked, self.osk.composing()) {
+                f.app.client.send(command);
+                self.chat_follow = true;
+                ctx.request_repaint();
+            }
         }
         self.intro(ui, &t, screen, s, now);
 
@@ -1792,9 +1873,9 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
 }
 
 fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut osk::OskState, &'a mut String)> {
-    let BigPicture { osk, query, message, library_query, profile, library_search_open, .. } = bp;
+    let BigPicture { osk, query, drafts, library_query, profile, library_search_open, .. } = bp;
     let field: &mut String = if matches!(page, Page::Chat(_)) {
-        message
+        &mut drafts.text
     } else if *page == Page::Tab(Tab::Library) && *library_search_open {
         library_query
     } else if let Some(s) = profile.active_text_mut(page) {
@@ -1855,11 +1936,7 @@ fn apply_field_overlay_action(
                 bp.search_osk_open = false;
             }
             Page::Tab(Tab::Library) => bp.library_search_open = false,
-            Page::Chat(_) => {
-                if !bp.message.trim().is_empty() {
-                    bp.send_now = true;
-                }
-            }
+            Page::Chat(target) => bp.drafts.request(*target),
             Page::Profile(raw_id) => {
                 let target = if *raw_id == 0 { my_id } else { *raw_id };
                 let trimmed = bp.profile.comment_draft.trim().to_string();
@@ -2168,6 +2245,30 @@ mod layout_tests {
             assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn nested_chats_restore_only_the_current_draft_and_revoke_on_logout() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let a = ChatTarget::Friend(2);
+        let b = ChatTarget::Group(3, 4);
+        bp.bind_chat_account(1);
+        bp.open(Page::Chat(a), 1.0);
+        bp.drafts.text = "甲".into();
+        bp.open(Page::Chat(b), 2.0);
+        assert!(bp.drafts.text.is_empty());
+        bp.drafts.text = "乙".into();
+        bp.drafts.request(b);
+        bp.back(3.0);
+        bp.drafts.rendered(a);
+        assert!(bp.drafts.take_send(1, a, true, false).is_none());
+        assert_eq!(bp.drafts.text, "甲");
+        assert!(bp.drafts.has(b));
+        bp.bind_chat_account(0);
+        assert!(bp.stack.is_empty() && !bp.chat_keys && bp.chat_layout_cache.is_none());
+        bp.bind_chat_account(5);
+        bp.open(Page::Chat(b), 4.0);
+        assert!(bp.drafts.text.is_empty() && !bp.drafts.has(a));
     }
 
     #[test]

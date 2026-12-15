@@ -2866,7 +2866,11 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let tx = av.right() + 26.0 * s;
         let tw = shown.right() - tx - if unread_n > 0 { 68.0 * s } else { 20.0 * s };
         paint::line(c.painter(), pos2(tx, shown.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &fr.display_name(), w::font_semibold(26.0 * s), if rank(fr) == 3 { f.t.text_dim } else { f.t.text }, tw);
-        paint::line(c.painter(), pos2(tx, shown.center().y + 4.0 * s), Align2::LEFT_TOP, &crate::shell::status_text(&f.app.state, fr), w::font(19.0 * s), color, tw);
+        let mut status = crate::shell::status_text(&f.app.state, fr);
+        if bp.drafts.has(ChatTarget::Friend(fr.steam_id)) {
+            status = format!("{} · {status}", t!("Draft"));
+        }
+        paint::line(c.painter(), pos2(tx, shown.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font(19.0 * s), color, tw);
         if unread_n > 0 {
             paint::badge(c.painter(), pos2(shown.right() - 18.0 * s, shown.center().y), Align2::RIGHT_CENTER, &unread_n.min(99).to_string(), s, f.t.accent, f.t.on_accent);
         }
@@ -2897,7 +2901,17 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: model::GroupChatId) -> f32 {
     let Some(group) = f.app.state.chat_groups.get(&id) else { return 0.0 };
     let name = f.app.state.group_display_name(group);
-    let channels: Vec<_> = group.text_channels().map(|c| (c.id, c.name.clone())).collect();
+    let channels: Vec<_> = group.text_channels().map(|c| {
+        let mut label = c.name.clone();
+        if bp.drafts.has(ChatTarget::Group(id, c.id)) {
+            label = format!("{label} · {}", t!("Draft"));
+        }
+        let unread = c.unread_badge();
+        if unread > 0 {
+            label = format!("{label} · {}", t!("{n} unread", n = unread));
+        }
+        (c.id, label)
+    }).collect();
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 16.0 * s;
@@ -2987,23 +3001,16 @@ pub(super) fn chat_input_id() -> Id {
 /// A conversation over the whole page: the friend at the top, the history
 /// filling the middle (it scrolls), the message box at the bottom. The
 /// on-screen keyboard slides up while the message box is selected, like
-/// Steam's; a real keyboard types any time (Enter sends).
+/// Steam's; a real keyboard types any time (Enter sends from the focused input).
 fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target: ChatTarget) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
     let opened = bp.chat_for != Some(target);
-    if opened {
-        bp.chat_for = Some(target);
-        bp.chat_follow = true;
-    }
     let (name, status, avatar, color) = match target {
         ChatTarget::Friend(id) => {
             if opened && !f.app.demo {
                 f.app.client.send(Command::LoadHistory { friend: id });
-            }
-            if f.app.state.unread.get(&id).is_some_and(|n| *n > 0) {
-                f.actions.push(Action::MarkRead(id));
             }
             let friend = f.app.state.persona(id);
             let status = if f.app.state.is_typing(id) { t!("typing…").into() } else { crate::shell::status_text(&f.app.state, &friend) };
@@ -3015,12 +3022,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
             if opened && !f.app.demo {
                 f.app.client.send(Command::LoadGroupHistory { group_id, chat_id, before: None });
             }
-            if channel.has_unread() && f.app.state.group_messages.get(&(group_id, chat_id)).is_some() {
-                f.actions.push(Action::MarkGroupRead { group_id, chat_id });
-            }
             (channel.name.clone(), f.app.state.group_display_name(group), group.avatar_url.clone().unwrap_or_default(), f.t.accent)
         }
     };
+    // A missing group or channel must not consume its one-time history request.
+    if opened {
+        bp.chat_for = Some(target);
+        bp.chat_follow = true;
+    }
+    bp.drafts.rendered(target);
     let p = ui.painter().clone();
 
     // Who you're talking to.
@@ -3042,7 +3052,6 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     } else {
         f.view.bottom()
     };
-    let mut send = std::mem::take(&mut bp.send_now);
 
     // The message box grows to four lines and keeps the caret visible.
     let send_label = t!("Send");
@@ -3050,7 +3059,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     let field_w = right - left - send_w - 18.0 * s;
     let font = w::font_semibold(26.0 * s);
     let text_w = field_w - 64.0 * s;
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(bp.message.clone(), font.clone(), f.t.text, text_w)));
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(bp.drafts.text.clone(), font.clone(), f.t.text, text_w)));
     let line_h = ui.fonts_mut(|fonts| fonts.row_height(&font));
     let lines = (galley.size().y / line_h).round().clamp(1.0, 4.0);
     let field_h = (lines * line_h + 34.0 * s).max(72.0 * s);
@@ -3065,7 +3074,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
         bp.focus.ring_around(field, r);
     }
     let inner = field.shrink2(vec2(32.0 * s, 17.0 * s));
-    let caret = if bp.message.is_empty() {
+    let caret = if bp.drafts.text.is_empty() {
         p.text(pos2(inner.left(), inner.bottom() - line_h / 2.0), Align2::LEFT_CENTER, t!("Message {name}", name = name), w::font(26.0 * s), f.t.text_faint);
         Rect::from_min_size(pos2(inner.left(), inner.bottom() - line_h), vec2(0.0, line_h))
     } else {
@@ -3087,22 +3096,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
         bp.chat_keys = true;
         bp.osk.reset_focus();
     }
-    let empty_box = bp.message.trim().is_empty();
+    let empty_box = bp.drafts.text.trim().is_empty();
     let (_, send_hit) = button(bp, ui, f, Id::unique(("bp-chat-send", target)), pos2(field.right() + 18.0 * s, bottom - 72.0 * s), send_w, Some(icons::SEND), send_label, if empty_box { Kind::Secondary } else { Kind::Primary }, None);
-    if send_hit.activated {
-        send = true;
+    if send_hit.activated && !bp.osk.composing() {
+        bp.drafts.request(target);
     }
     bp.preferred = Some(input_id);
-    let text = bp.message.trim().to_string();
-    if send && !text.is_empty() {
-        let command = match target {
-            ChatTarget::Friend(to) => Command::SendMessage { to, text },
-            ChatTarget::Group(group_id, chat_id) => Command::SendGroupMessage { group_id, chat_id, text },
-        };
-        f.app.client.send(command);
-        bp.message.clear();
-        bp.chat_follow = true;
-    }
 
     // The history fills the rest and scrolls; newest at the bottom.
     let area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, field.top() - 18.0 * s));
@@ -3197,6 +3196,29 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     let edges = (sc.target <= 0.5, sc.target >= max - 0.5);
     bp.chat_follow = follow;
     bp.chat_edges = edges;
+    // The scroll target may reach the bottom before the animated viewport does.
+    let visible = !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
+        && f.app.state.phase == client::state::Phase::LoggedIn;
+    let tail = messages.last().map(|(_, time, _)| *time);
+    match target {
+        ChatTarget::Friend(id) => {
+            if f.app.state.unread.get(&id).is_some_and(|n| *n > 0)
+                && super::chat_drafts::caught_up(visible, max - pos, tail, 0)
+            {
+                f.actions.push(Action::MarkRead(id));
+            }
+        }
+        ChatTarget::Group(group_id, chat_id) => {
+            if let Some(channel) = f.app.state.chat_groups.get(&group_id).and_then(|g| g.channel(chat_id))
+                && channel.has_unread()
+                && let Some(last) = f.app.state.group_messages.get(&(group_id, chat_id)).and_then(|v| v.last())
+                && !last.deleted && !last.text.is_empty()
+                && super::chat_drafts::caught_up(visible, max - pos, tail, last.time.max(u64::from(channel.time_last_message)))
+            {
+                f.actions.push(Action::MarkGroupRead { group_id, chat_id });
+            }
+        }
+    }
     let clip = p.with_clip_rect(area.shrink(2.0));
     if messages.is_empty() {
         p.text(area.center(), Align2::CENTER_CENTER, t!("No messages yet"), w::font(22.0 * s), f.t.text_faint);

@@ -152,6 +152,10 @@ impl OskState {
         self.pinyin_enabled.then(|| (self.pinyin.preedit(), self.pinyin.page()))
     }
 
+    pub(super) fn composing(&self) -> bool {
+        !self.pinyin.is_empty()
+    }
+
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
         if allowed != self.chinese_layout {
             self.reset_edit_state();
@@ -1001,6 +1005,15 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
+    // Finish or edit a pending composition before interpreting shortcuts.
+    // In particular, RT must not submit the existing draft on Ctrl/Alt.
+    if state.pinyin_enabled && !state.pinyin.is_empty() && matches!(
+        action, Backspace | CaretLeft | CaretRight | PageUp | PageDown |
+            Char(' ' | '1'..='5') | Submit | Escape | Hide
+    ) {
+        state.ctrl = false;
+        state.alt = false;
+    }
     if !state.pinyin_enabled || state.ctrl || state.alt {
         state.pinyin.clear();
         out.push(action);
@@ -2072,6 +2085,33 @@ mod tests {
     }
 
     #[test]
+    fn composing_with_modifiers_consumes_rt_and_shoulder_keys() {
+        use OverlayAction::*;
+        for ctrl in [true, false] {
+            let mut state = OskState::default();
+            let mut actions = Vec::new();
+            let mut text = "草稿".to_string();
+            state.sync_target(Id::unique("modifier-draft"), &text);
+            preedit(&mut state, "nihao");
+            state.ctrl = ctrl;
+            state.alt = !ctrl;
+            compose(&mut state, Submit, &mut actions);
+            assert_eq!(actions, [Char('你'), Char('好')]);
+            for action in actions.drain(..) {
+                assert!(!apply_overlay_action(&mut state, &mut text, action, None, false).submitted);
+            }
+            assert_eq!(text, "草稿你好");
+            preedit(&mut state, "shi");
+            state.ctrl = ctrl;
+            state.alt = !ctrl;
+            compose(&mut state, CaretRight, &mut actions);
+            assert!(actions.is_empty());
+            assert_eq!(state.pinyin.page(), 2);
+            assert_eq!(state.caret, 4);
+        }
+    }
+
+    #[test]
     fn handheld_pinyin_commits_without_sending_and_never_composes_guard_codes() {
         use OverlayAction::*;
         let mut state = OskState::default();
@@ -2101,6 +2141,23 @@ mod tests {
         compose(&mut state, Char('1'), &mut actions);
         assert!(state.pinyin.is_empty());
         assert_eq!(actions, [Char('a'), Char('1')]);
+    }
+
+    #[test]
+    fn pinyin_confirmation_cannot_submit_a_chat_prefix_with_modifiers() {
+        for raw in ["ni", "zzzzzzzzzz"] {
+            for (ctrl, alt) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut state = OskState::default();
+                preedit(&mut state, raw);
+                state.ctrl = ctrl;
+                state.alt = alt;
+                let mut actions = Vec::new();
+                compose(&mut state, OverlayAction::Submit, &mut actions);
+                assert!(!actions.is_empty());
+                assert!(actions.iter().all(|op| matches!(op, OverlayAction::Char(_))));
+                assert!(!state.ctrl && !state.alt);
+            }
+        }
     }
 
     #[test]

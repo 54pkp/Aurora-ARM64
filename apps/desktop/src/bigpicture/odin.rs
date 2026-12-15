@@ -29,6 +29,17 @@ pub(super) struct GameMenu {
 }
 
 impl GameMenu {
+    pub(super) fn close_for_account_change(&mut self) {
+        if let Some(drawer) = &mut self.drawer {
+            drawer.sheet.drafts = Default::default();
+            drawer.sheet.chat_layout_cache = None;
+            drawer.sheet.osk.reset_focus();
+            if !drawer.closing {
+                drawer.close(None);
+            }
+        }
+    }
+
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
         self.paused = preparing;
         // Retain the receiver until the worker finishes tearing down EGL.
@@ -349,6 +360,7 @@ impl Drawer {
         // The root can keep receiving compositor frames while a layer is up.
         // Share the control worker but never share page stacks or egui ids.
         let bp = &mut *self.sheet;
+        bp.chat_input_blocked = self.keyboard_focus == Some(false);
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
         bp.playback = root.playback;
