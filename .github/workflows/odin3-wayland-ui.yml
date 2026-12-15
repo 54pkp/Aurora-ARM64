@@ -46,7 +46,8 @@ jobs:
           root="$RUNNER_TEMP/fixture"
           mkdir "$root"
           tar -xzf "$box/Aurora-Linux-aarch64.tar.gz" --no-same-owner -C "$root"
-          cp tools/odin3-wayland-ui/{check.py,test_check.py,Dockerfile} "$root/"
+          python3 -I -B tools/odin3-wayland-ui/test_focus.py
+          cp tools/odin3-wayland-ui/{check.py,test_check.py,focus_fixture.py,Dockerfile} "$root/"
           cp apps/desktop/src/bigpicture/odin/pinyin_probe.rs "$root/"
           jq --arg tested_by "$GITHUB_SHA" '{release_sha: .head_sha, run_id: .id, tested_by: $tested_by}' \
             "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/revisions.json"
@@ -86,6 +87,7 @@ jobs:
                 .size == (if $size == "720" then [1280,720] else [1920,1080] end) and
                 .steps == 77 and .presented == 72 and .released == 5 and
                 .privacy.log_files == 2 and .privacy.matched_files == 0 and
+                .focus == {initial:false,mapped:true,menu:false,returned:true,presented:2} and
                 (.screens | length == 11)
               ' "$out/result.json"
           )
@@ -138,6 +140,7 @@ jobs:
           bash -n "$tool/kwin-fedora.sh"
           bash -n "$tool/kwin-init"
           python3 -I -B "$tool/test_kwin.py"
+          python3 -I -B "$tool/test_focus.py"
           python3 -I -B tools/odin3-decky-vm/test_run.py
       - name: Prepare a Fedora 44 kernel and in-memory root without host mounts
         run: |
@@ -165,7 +168,7 @@ jobs:
           tool=tools/odin3-wayland-ui
           mkdir -p "$work/payload/opt/aurora" "$work/payload/app"
           install -m755 "$tool/kwin-init" "$work/payload/init"
-          cp "$tool"/{kwin_guest,check}.py tools/odin3-wayland-probe.py "$work/payload/opt/aurora/"
+          cp "$tool"/{kwin_guest,check,focus_fixture}.py tools/odin3-wayland-probe.py "$work/payload/opt/aurora/"
           cp -R "$RUNNER_TEMP/fixture/Aurora-Linux-aarch64" "$work/payload/app/"
           (cd "$work/payload" && find init app opt -print0 | cpio --quiet --null -o --owner=0:0 -H newc) >> "$work/root.cpio"
           timeout --kill-after=10s 26m python3 -u -I -B "$tool/kwin_run.py" "$work"

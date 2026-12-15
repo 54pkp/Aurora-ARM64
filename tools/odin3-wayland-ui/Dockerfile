@@ -8,7 +8,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 RUN groupadd -g 12121 fixture && useradd -u 12121 -g 12121 -d /tmp/home -s /bin/false fixture \
     && mkdir /evidence && chown fixture:fixture /evidence
 COPY ./Aurora-Linux-aarch64 /app/Aurora-Linux-aarch64
-COPY ./check.py ./test_check.py /ci/tools/odin3-wayland-ui/
+COPY ./check.py ./test_check.py ./focus_fixture.py /ci/tools/odin3-wayland-ui/
 COPY ./pinyin_probe.rs /ci/apps/desktop/src/bigpicture/odin/
 WORKDIR /app
 USER 12121:12121

@@ -11,6 +11,7 @@ EXPECTED = (
     ("mode", dict(width=1080, height=1920, rotation=270, hz=120)), ("native", None),
     ("quick", dict(steps=4)), ("menu", dict(steps=7)), ("tabs", dict(steps=5)),
     ("pinyin", dict(steps=25)), ("languages", dict(steps=36)),
+    ("focus", dict(initial=False, mapped=True, menu=False, returned=True, presented=2)),
     ("result", None), ("complete", None),
 )
 

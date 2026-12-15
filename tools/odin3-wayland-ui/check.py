@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import socket
 import stat
 import io
@@ -280,8 +281,11 @@ def trial(size, info, server_log, log):
                      lambda label: record(label, env, info["screens"], size),
                      progress=lambda route, n: print("Completed", route, n, flush=True))
             require(set(info["screens"]) == SHOTS, "incomplete screens")
+            # A distinct synthetic game owns its own xdg-shell evidence.
+            focus = runpy.run_path(str(Path(__file__).with_name("focus_fixture.py")))
+            observation = focus["exercise"](env, app, compositor, info, log, size, confirmed)
             info["stage"] = "privacy"
-    info.update(stage="complete", ok=True)
+    info.update(stage="complete", ok=True, focus=observation)
 
 
 def main():

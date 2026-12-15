@@ -81,7 +81,14 @@ def test(ui, probe, info, server, client):
                                over_map=sum(ms >= 4000 for ms in timings["mapped"]),
                                over_key=sum(ms >= 1000 for ms in timings["key"]),
                                peak_key_ms=max(timings["key"], default=0))
+            # Keep all five route counters and their TCG thresholds intact.
+            # The separate foreground game has a fresh activation lifecycle.
+            require(check_boundary(), "guest boundary changed")
+            focus = runpy.run_path(str(ROOT / "focus_fixture.py"))
+            observation = focus["exercise"](env, aurora, compositor, info, client, (1920, 1080),
+                                              ui["confirmed"], timeout=80)
             info["stage"] = "privacy"
+            return observation
 
 
 def main():
@@ -94,8 +101,9 @@ def main():
     with tempfile.TemporaryFile() as server, tempfile.TemporaryFile() as client:
         try:
             with ui["audit_private_home"](info, server, client):
-                test(ui, probe, info, server, client)
+                observation = test(ui, probe, info, server, client)
             info.update(stage="complete")
+            status("focus", **observation)
             status("result", **info)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             categories = {b"found no render device": "no-device", b"initialize egl": "egl-init",
