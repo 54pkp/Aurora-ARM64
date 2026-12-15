@@ -114,28 +114,31 @@ def main():
     def snapshot_done(view, result):
         nonlocal drawing, last
         try:
+            # Finish the async operation, even when the WebView terminated
+            # earlier in the same GLib dispatch. No new frame after settlement.
             texture = view.get_snapshot_finish(result)
-            if stopping:
+            if stopping or terminal is not None:
                 return
             if (texture.get_width(), texture.get_height()) != (width, height):
                 send({"type": "error", "message": "Invalid frame size"})
-                loop.quit()
+                settle(75)
                 return
             png = texture.save_to_png_bytes().get_data()
             require(0 < len(png) <= MAX_PNG)
             send({"type": "frame", "bytes": len(png)}, png)
             last = time.monotonic()
         except OSError:
+            # quit() alone does not fence other already-dispatched callbacks.
             # A partial frame cannot be followed by another wire message.
-            loop.quit()
+            settle(75)
             return
         except (ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
-            if not stopping:
+            if not stopping and terminal is None:
                 try:
                     send({"type": "error", "message": "Snapshot unavailable"})
                 except OSError:
                     pass
-                loop.quit()
+                settle(75)
             return
         finally:
             drawing = False
@@ -145,7 +148,7 @@ def main():
     def capture():
         nonlocal changed, drawing, scheduled
         scheduled = False
-        if drawing or stopping or not changed:
+        if drawing or stopping or terminal is not None or not changed:
             return False
         changed = False
         drawing = True
@@ -160,7 +163,7 @@ def main():
     def schedule():
         nonlocal changed, scheduled
         changed = True
-        if not scheduled and not drawing and not stopping:
+        if not scheduled and not drawing and not stopping and terminal is None:
             scheduled = True
             # Coalesce only dirty pages. No periodic screenshot or JS timer.
             delay = max(12, round(33 - (time.monotonic() - last) * 1000))

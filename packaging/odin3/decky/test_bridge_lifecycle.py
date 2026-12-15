@@ -198,6 +198,37 @@ class Bridge(unittest.TestCase):
             ("boot",), ("watch",), ("encode",), ("write",), ("quit",)
         ])
 
+    def test_snapshot_after_web_process_termination_cannot_encode_or_send(self):
+        self.start()
+        self.post("ready")
+        self.begin()
+        self.terminated()
+        closed = list(self.trace)
+        self.snapshot()
+        self.post("call", id=8)
+        self.assertFalse(self.receive(None, 1))
+        self.assertEqual(self.trace, closed)
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.status(), 74)
+
+    def test_broken_frame_is_terminal_before_queued_dispose_and_call(self):
+        self.start()
+        self.post("ready")
+        self.begin()
+        send = self.env["send"]
+
+        def broken(*_):
+            raise BrokenPipeError()
+
+        self.env["send"] = broken
+        self.snapshot()
+        self.env["send"] = send
+        self.post("call", id=7)
+        self.assertFalse(self.receive(None, 1))
+        self.post("disposed", dismounted=True, revoked=None)
+        self.assertEqual(self.status(), 75)
+        self.assertEqual(self.trace, [("boot",), ("watch",), ("encode",), ("quit",)])
+
     def test_cancelled_snapshot_does_not_interrupt_dispose(self):
         self.start(dispose_line)
         self.post("ready")
