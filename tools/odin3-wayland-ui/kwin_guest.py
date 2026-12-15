@@ -23,7 +23,7 @@ def check_boundary():
             and Path.cwd() == Path("/app") and os.getenv("HOME") == "/tmp/home"
             and Path("/dev/udmabuf").is_char_device()
             and not Path("/dev/dri").exists()
-            and not any(os.access(p, os.R_OK) for p in Path("/dev/input").glob("event*"))
+            and not Path("/dev/input").exists() and not Path("/run/guest-dev/input").exists()
             and not Path("/run/dbus/system_bus_socket").exists()
             and set(s for _, s in socket.if_nameindex()) == {"lo"}
             and "rdinit=/init" in Path("/proc/cmdline").read_text().split()

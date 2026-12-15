@@ -27,6 +27,22 @@ test -c /dev/udmabuf
 test ! -d /dev/dri
 chmod 0600 /dev/udmabuf
 chown 12121:12121 /dev/udmabuf
+# Some QEMU virt kernels add a power button even with -nodefaults.
+# Give both clients the same minimal device tree as the Sway test, plus
+# the guest-only DMA buffer allocator. Do not pass input nodes or KMS.
+if [[ -d /dev/input ]]; then echo 'VM has virtual input nodes'; fi
+mkdir -m 0700 /run/guest-dev
+mount --bind /dev /run/guest-dev
+mount -t tmpfs -o mode=0755,nosuid tmpfs /dev
+for name in null zero full random urandom udmabuf; do
+    test -c "/run/guest-dev/$name"
+    touch "/dev/$name"
+    mount --bind "/run/guest-dev/$name" "/dev/$name"
+done
+umount /run/guest-dev
+mkdir -m1777 /dev/shm
+ln -s /proc/self/fd /dev/fd
+test ! -d /dev/input
 echo 'AURORA-VM udmabuf'
 cd /app
 setpriv --reuid 12121 --regid 12121 --clear-groups --no-new-privs \
