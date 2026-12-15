@@ -2,13 +2,18 @@ name: Odin 3 Decky WebKit
 
 on:
   workflow_dispatch:
+    inputs:
+      newer_image:
+        description: Also available for comparison on Ubuntu 26.04 ARM64
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   decky-webkit:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ inputs.newer_image && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 18
     env:
       CARGO_BUILD_JOBS: "3"
@@ -28,6 +33,13 @@ jobs:
           for tool in bwrap dbus-daemon dbus-run-session dbus-uuidgen gtk4-broadwayd; do
             test -x "/usr/bin/$tool" || { echo "Missing runtime tool: $tool"; exit 2; }
           done
+          # Test host GI separately. A failed private namespace is a hard stop.
+          /usr/bin/python3 -I -B - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          gi.require_version("WebKit", "6.0")
+          print("GTK 4 and WebKitGTK 6.0 are visible to the system Python")
+          PY
           # Run the existing preflight without altering the runner's isolation policy.
           /usr/bin/python3 -I -B - <<'PY'
           import runpy

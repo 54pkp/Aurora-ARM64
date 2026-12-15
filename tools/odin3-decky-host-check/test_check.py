@@ -18,6 +18,28 @@ BIN = driver["BIN"]
 TARGET = driver["TARGET"]
 
 
+class PreflightTests(unittest.TestCase):
+    def test_exit_and_all_markers_required(self):
+        verify = driver["verify_namespace"]
+        ok = b"python\ngi\ngtk\nwebkit\n"
+        verify(SimpleNamespace(stdout=ok, stderr=b"", returncode=0))
+        for code, out, err, message in (
+            (1, b"", b"Creating new namespace failed", "private namespace"),
+            (1, b"", b"Operation not permitted", "permission denied"),
+            (1, b"", b"execvp: No such file or directory", "runtime file"),
+            (1, b"", b"exit", "interpreter"),
+            (1, b"python\n", b"", "Python GI"),
+            (1, b"python\ngi\n", b"", "GTK4"),
+            (1, b"python\ngi\ngtk\n", b"", "WebKit 6.0"),
+            (1, ok, b"", "unexpected"),
+            (0, b"bad marker", b"", "unexpected"),
+        ):
+            with self.subTest(code=code, out=out, message=message):
+                with self.assertRaisesRegex(Invalid, message) as failure:
+                    verify(SimpleNamespace(stdout=out, stderr=err + b" private data", returncode=code))
+                self.assertNotIn("private data", str(failure.exception))
+
+
 class DriverTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

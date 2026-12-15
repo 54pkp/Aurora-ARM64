@@ -176,6 +176,32 @@ def roots(repo, args, rebuilt):
     return files, payload, dest
 
 
+def verify_namespace(probe):
+    """Diagnose only fixed markers. Never forward launcher stderr or host data."""
+    markers = probe.stdout.splitlines()
+    if probe.returncode == 0 and markers == [b"python", b"gi", b"gtk", b"webkit"]:
+        return
+    if markers == [b"python"]:
+        reason = "missing Python GI inside the sandbox"
+    elif markers == [b"python", b"gi"]:
+        reason = "missing GTK4 introspection inside the sandbox"
+    elif markers == [b"python", b"gi", b"gtk"]:
+        reason = "missing WebKit 6.0 introspection inside the sandbox"
+    elif not markers:
+        err = probe.stderr.lower()
+        if b"namespace" in err:
+            reason = "bubblewrap failed to create the private namespace"
+        elif b"permission denied" in err or b"operation not permitted" in err:
+            reason = "permission denied during private sandbox setup"
+        elif b"execvp" in err or b"no such file or directory" in err:
+            reason = "missing runtime file or interpreter during sandbox setup"
+        else:
+            reason = "sandbox could not start the isolated interpreter"
+    else:
+        reason = "unexpected sandbox preflight output"
+    raise Prerequisite(reason)
+
+
 def native_prerequisites():
     need(
         sys.platform == "linux"
@@ -233,17 +259,16 @@ def native_prerequisites():
             "-I",
             "-B",
             "-c",
-            "import gi; gi.require_version('Gtk','4.0'); gi.require_version('WebKit','6.0')",
+            "print('python', flush=True); import gi; print('gi', flush=True); "
+            "gi.require_version('Gtk','4.0'); print('gtk', flush=True); "
+            "gi.require_version('WebKit','6.0'); print('webkit', flush=True)",
         ],
         env={"PATH": "/usr/bin:/bin"},
         capture_output=True,
         timeout=10,
         check=False,
     )
-    need(
-        probe.returncode == 0,
-        "private namespace or GTK4/WebKit 6.0 introspection unavailable",
-    )
+    verify_namespace(probe)
 
 
 def build_directory(repo):
