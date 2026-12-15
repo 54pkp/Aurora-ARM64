@@ -1,0 +1,33 @@
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -2544,6 +2544,10 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	// never see the background.
+ 	if (scene_output->scene->calculate_visibility) {
+ 		for (int i = list_len - 1; i >= 0; i--) {
++			// Subtracting more opaque regions cannot uncover the background.
++			if (pixman_region32_empty(&background)) {
++				break;
++			}
+ 			struct render_list_entry *entry = &list_data[i];
+ 
+ 			// We must only cull opaque regions that are visible by the node.
+@@ -2571,11 +2575,13 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		}
+ 	}
+ 
+-	wlr_render_pass_add_rect(render_pass, &(struct wlr_render_rect_options){
+-		.box = { .width = buffer->width, .height = buffer->height },
+-		.color = { .r = 0, .g = 0, .b = 0, .a = 1 },
+-		.clip = &background,
+-	});
++	if (!pixman_region32_empty(&background)) {
++		wlr_render_pass_add_rect(render_pass, &(struct wlr_render_rect_options){
++			.box = { .width = buffer->width, .height = buffer->height },
++			.color = { .r = 0, .g = 0, .b = 0, .a = 1 },
++			.clip = &background,
++		});
++	}
+ 	pixman_region32_fini(&background);
+ 
+ 	for (int i = list_len - 1; i >= 0; i--) {

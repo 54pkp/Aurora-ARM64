@@ -10,6 +10,9 @@ on:
       - packaging/odin3/experiments/sway-1.12-presentation.patch
       - packaging/odin3/experiments/odin-present.h
       - tools/test-odin3-present-history.c
+      - tools/test-odin3-touch-edges.c
+      - packaging/odin3/experiments/wlroots-0.20.2-touch-edges.patch
+      - packaging/odin3/experiments/wlroots-0.20.2-empty-background.patch
   workflow_dispatch:
 
 permissions:
@@ -34,7 +37,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = aarch64
           dnf -y --setopt=install_weak_deps=False install \
-            gcc meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
+            gcc diffutils meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
             wayland-devel wayland-protocols-devel libxkbcommon-devel \
             json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
             libinput-devel libxcb-devel libdrm-devel systemd-devel xcb-util-wm-devel \
@@ -85,4 +88,46 @@ jobs:
           path: |
             Odin3-Sway-Rotation-Lab.tar.gz
             Odin3-Sway-Rotation-Lab.tar.gz.sha256
+          if-no-files-found: error
+      - name: Compare independent touch and composition changes against the rotation build
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$PWD/private"
+          export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig"
+          export LD_LIBRARY_PATH="$prefix/lib64"
+          test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
+          cc -std=gnu11 -Wall -Wextra -Werror -O2 -fno-fast-math tools/test-odin3-touch-edges.c \
+             -o test-touch $(pkg-config --cflags --libs wlroots-0.20 wayland-server) -lm
+          ldd ./test-touch | grep -F "libwlroots-0.20.so => $prefix/lib64/"
+          ./test-touch baseline
+          test -f Odin3-Sway-Rotation-Lab/libwlroots-0.20.so
+          lab_variant() {
+            local change=$1 name=$2 mapping=$3
+            local delta="packaging/odin3/experiments/wlroots-0.20.2-$change.patch"
+            patch --batch --fuzz=0 -p1 -d wlroots-0.20.2 < "$delta"
+            meson compile -C wlr-build
+            meson install -C wlr-build --no-rebuild
+            ./test-touch "$mapping"
+            mkdir "$name"
+            cp Odin3-Sway-Rotation-Lab/{SWAY-LICENSE,WLROOTS-LICENSE,sway,swaymsg} "$name/"
+            cp -L "$prefix/lib64/libwlroots-0.20.so" "$name/"
+            if cmp -s Odin3-Sway-Rotation-Lab/libwlroots-0.20.so "$name/libwlroots-0.20.so"; then exit 1; fi
+            readelf -h "$name/libwlroots-0.20.so" | grep -E 'Machine: +AArch64$'
+            LD_LIBRARY_PATH="$PWD/$name" "$name/sway" --version | grep -F '1.12'
+            tar -czf "$name.tar.gz" "$name"
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+            patch --batch --fuzz=0 -R -p1 -d wlroots-0.20.2 < "$delta"
+          }
+          lab_variant touch-edges Odin3-Sway-Edge-Lab edge
+          lab_variant empty-background Odin3-Sway-Scene-Lab baseline
+          sha256sum Odin3-Sway-*-Lab/libwlroots-0.20.so
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Sway-Experimental-Variants
+          path: |
+            Odin3-Sway-Edge-Lab.tar.gz
+            Odin3-Sway-Edge-Lab.tar.gz.sha256
+            Odin3-Sway-Scene-Lab.tar.gz
+            Odin3-Sway-Scene-Lab.tar.gz.sha256
           if-no-files-found: error

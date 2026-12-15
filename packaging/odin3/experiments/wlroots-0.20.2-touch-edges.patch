@@ -1,0 +1,17 @@
+diff --git a/types/wlr_cursor.c b/types/wlr_cursor.c
+--- a/types/wlr_cursor.c
++++ b/types/wlr_cursor.c
+@@ -427,6 +427,13 @@
+ 
+ 	*lx = !isnan(x) ? mapping.width * x + mapping.x : cur->x;
+ 	*ly = !isnan(y) ? mapping.height * y + mapping.y : cur->y;
++
++	// Rotation can turn an exact zero into 1. Keep valid touch endpoints
++	// inside the half-open layout box, including after wl_fixed rounding.
++	if (dev && dev->type == WLR_INPUT_DEVICE_TOUCH && !wlr_box_empty(&mapping)
++			&& x >= 0 && x <= 1 && y >= 0 && y <= 1) {
++		wlr_box_closest_point(&mapping, *lx, *ly, lx, ly);
++	}
+ }
+ 
+ void wlr_cursor_warp_absolute(struct wlr_cursor *cur,
