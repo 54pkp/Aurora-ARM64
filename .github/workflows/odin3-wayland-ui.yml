@@ -110,7 +110,7 @@ jobs:
   kwin:
     if: ${{ inputs.kwin_vm }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,4 +171,6 @@ jobs:
           cp "$tool"/{kwin_guest,check,focus_fixture}.py tools/odin3-wayland-probe.py "$work/payload/opt/aurora/"
           cp -R "$RUNNER_TEMP/fixture/Aurora-Linux-aarch64" "$work/payload/app/"
           (cd "$work/payload" && find init app opt -print0 | cpio --quiet --null -o --owner=0:0 -H newc) >> "$work/root.cpio"
-          timeout --kill-after=10s 26m python3 -u -I -B "$tool/kwin_run.py" "$work"
+          # ARM TCG took 24m26s for boot and the first 41 inputs alone in run 49492232256.
+          # Leave room for the final 36 inputs and focus checks. Per-step deadlines still apply.
+          timeout --kill-after=10s 50m python3 -u -I -B "$tool/kwin_run.py" "$work"

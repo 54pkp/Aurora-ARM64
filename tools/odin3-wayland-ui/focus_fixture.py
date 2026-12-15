@@ -288,6 +288,9 @@ def journey(game, pad, info, log, confirmed, live, timeout, progress=None):
                                           focus_feedback=int(game.feedback is not None))
                 raise RuntimeError("focus transition timed out")
             if not game.input and game.pending is None and condition():
+                # Record only completed waits. Setup, sends and privacy
+                # scanning are not presentation or activation latencies.
+                info.setdefault("focus_wait_ms", {})[stage] = int((time.monotonic() - start) * 1000)
                 return
             if select.select([game.socket], [], [], min(remaining, 0.04))[0]:
                 game.feed(game.socket.recv(65536))
@@ -305,7 +308,7 @@ def journey(game, pad, info, log, confirmed, live, timeout, progress=None):
         require(pad.send(b"guide") == 5)
         game.limit = expected
         wait(target, lambda: len(game.states) == expected and
-             confirmed(os.pread(log.fileno(), 2**18, cursor), target, since, until=time.monotonic_ns()))
+             confirmed(os.pread(log.fileno(), 2**18 + 1, cursor), target, since, until=time.monotonic_ns()))
 
     game.catalogue()
     wait("globals", lambda: game.sync is None)

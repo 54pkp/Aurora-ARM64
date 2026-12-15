@@ -20,7 +20,114 @@ def frame(kind, label, second):
     return f"aurora-layer-{kind}: {label} {second * NS}\n".encode()
 
 
+def timeline(result=None):
+    for name, data in mod["EXPECTED"]:
+        if name in ui["ROUTES"]:
+            ms = result["route_ms"].get(name) if result else 42
+            waits = result["step_wait_ms"][name] if result else [42] + [0]*(data["steps"] - 1)
+            data = dict(data, route_ms=ms, step_wait_ms=waits)
+        yield name, data
+
+
 class Progress(unittest.TestCase):
+    def test_failure_prefix_is_not_a_full_log_or_a_cross_stream_match(self):
+        main = guest["main"]
+        fake = SimpleNamespace(fileno=lambda: 1)
+        client = b"ed to load"
+        reads = [client, b"fail"]
+        def sample(_):
+            return reads.pop(0)
+        sandbox = dict(ui, audit_private_home=lambda *a: contextlib.nullcontext(), read=sample)
+        files = SimpleNamespace(TemporaryFile=lambda: contextlib.nullcontext(fake))
+        def stop(*args):
+            raise RuntimeError("private-data")
+        log = io.StringIO()
+        with patch.dict(main.__globals__, check_boundary=lambda: True, test=stop, tempfile=files,
+                        runpy=SimpleNamespace(run_path=lambda p: sandbox),
+                        os=SimpleNamespace(fstat=lambda fd: SimpleNamespace(st_size=10))), contextlib.redirect_stdout(log):
+            self.assertEqual(main(), 1)
+        self.assertEqual(reads, [])
+        payload = json.loads(log.getvalue().split(" ", 2)[2])
+        self.assertEqual(payload["diagnostics"]["client_prefix_only"], 0)
+        self.assertEqual(payload["diagnostics"]["server_prefix_only"], 1)
+        self.assertNotIn("failed", payload["hints"])
+        self.assertNotIn("private-data", log.getvalue())
+
+    def test_language_options_is_only_an_intermediate_stop(self):
+        raw = frame("ui", "lang-options", 2) + frame("present", "lang-options", 4)
+        deadline, counts = guest["step_evidence"](ui["EVENT"], raw, "lang-open", NS, 5*NS, False)
+        self.assertEqual(deadline, 81*NS)
+        self.assertEqual(guest["timeout_hint"]("lang-open", counts), "options-no-link")
+        self.assertEqual(counts["options_present"], 1)
+        self.assertFalse(ui["confirmed"](raw, "lang-open", NS))
+        raw += frame("ui", "lang-open", 6) + frame("present", "lang-open", 7)
+        self.assertTrue(ui["confirmed"](raw, "lang-open", NS))
+        self.assertTrue(ui["confirmed"](raw, "lang-open", 5*NS))
+
+    def test_input_budget_exhaustion_is_terminal_only_for_current_command(self):
+        raw = frame("ui", "ime-failed", 2)
+        with self.assertRaises(RuntimeError) as error:
+            ui["confirmed"](raw, "ime-word", NS)
+        self.assertEqual(guest["failure_reason"]({}, error.exception), ["ime-budget"])
+        self.assertFalse(ui["confirmed"](raw, "ime-word", 3*NS))
+
+    def test_closed_worker_ends_wait_while_launcher_is_alive(self):
+        fn = guest["wait_step"]
+        for marker in ("map_limit", "key_limit"):
+            raw = b"aurora-layer-step: " + marker.encode() + b"\n"
+            fake = SimpleNamespace(fstat=lambda fd: SimpleNamespace(st_size=len(raw)), pread=lambda *a: raw)
+            def one_poll(ready, *args):
+                ready()
+                self.fail("worker already closed")
+            with patch.dict(fn.__globals__, os=fake), self.assertRaises(RuntimeError) as failed:
+                fn(dict(ui, wait=one_poll), 3, 0, NS, "lang-info", False, {}, None, None)
+            tags = guest["failure_reason"]({}, failed.exception)
+            self.assertEqual(mod["failure_tags"](dict(stage="languages/lang-info", hints=tags)),
+                             ["languages/lang-info", marker.replace("_", "-")])
+            with self.assertRaises(RuntimeError):
+                guest["collect_tcg"](b"aurora-layer-tcg: mapped 1\n" + raw, [], [])
+
+    def test_guide_cannot_advance_from_a_page_already_left(self):
+        raw = frame("ui", "lang-selected", 2) + frame("present", "lang-selected", 3)
+        raw += frame("present", "lang-selected", 4)
+        self.assertTrue(ui["confirmed"](raw, "lang-selected", NS))
+        raw += frame("ui", "lang-tw", 5)
+        self.assertFalse(ui["confirmed"](raw, "lang-selected", NS))
+        _, counts = guest["step_evidence"](ui["EVENT"], raw, "lang-selected", NS, 8*NS, False)
+        self.assertEqual(guest["timeout_hint"]("lang-selected", counts), "target-superseded")
+        raw += frame("ui", "lang-selected", 6) + frame("present", "lang-selected", 7)
+        self.assertTrue(ui["confirmed"](raw, "lang-selected", NS))
+
+    def test_timeout_does_not_hide_shutdown_privacy_failure(self):
+        tags = guest["failure_reason"]({"_timeout": "no-target-ui"}, RuntimeError("keyboard privacy"))
+        self.assertEqual(mod["failure_tags"](dict(stage="pinyin/ime-next", hints=tags)),
+                         ["pinyin/ime-next", "no-target-ui", "audit-hit"])
+
+    def test_host_marks_language_return_without_a_result(self):
+        rows = mod["Results"]()
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            for name, data in timeline():
+                if name == "languages":
+                    break
+                row = name if data is None else name + " " + json.dumps(data)
+                rows.accept(b"AURORA-VM " + row.encode() + b"\n")
+        lines = log.getvalue().splitlines()
+        self.assertEqual([s.split(" step ")[1] for s in lines if "languages/lang-selected " in s],
+                         ["11 of 36", "29 of 36"])
+        self.assertIn("step 36 of 36", lines[-1])
+        self.assertFalse(rows.success)
+
+    def test_guest_rejects_incomplete_audit_before_success(self):
+        clean = dict(bytes=10, profile_files=1, entries=1, log_files=2, matched_files=0, skipped=0)
+        check = ui["require_audit"]
+        check(dict(privacy=clean), require_profile=True)
+        for change, tag in ((dict(skipped=1), "audit-incomplete"), (dict(profile_files=0), "audit-empty")):
+            with self.assertRaises(RuntimeError) as failed:
+                check(dict(privacy=dict(clean, **change)), require_profile=True)
+            hints = guest["failure_reason"]({}, failed.exception)
+            self.assertEqual(mod["failure_tags"](dict(stage="privacy", hints=hints)), ["privacy", tag])
+
     def test_startup_and_focus_failures_are_not_guessed_from_log_text(self):
         for reason, expected in [("application stopped", ["process-ended"]),
                                  ("transition did not arrive", ["timeout"]),
@@ -85,7 +192,7 @@ class Progress(unittest.TestCase):
         rows = mod["Results"]()
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
-            for name, data in mod["EXPECTED"]:
+            for name, data in timeline():
                 if name == "waiting" and data["stage"] == "languages/lang-saved":
                     break
                 row = name if data is None else name + " " + json.dumps(data)
@@ -189,20 +296,23 @@ class Progress(unittest.TestCase):
 
 
 class Test(unittest.TestCase):
-    def check(self, changes=None, mode=None, focus=None, terminal=b"AURORA-VM complete\n"):
+    def check(self, changes=None, mode=None, focus=None, terminal=b"AURORA-VM complete\n", late=None):
         rows = mod["Results"]()
         counts = dict(bytes=15, entries=3, profile_files=1, log_files=2, skipped=0, matched_files=0)
         result = dict(stage="complete", steps=77, presented=72, released=5, privacy=counts,
                       route_ms=dict.fromkeys(mod["ROUTES"], 42),
+                      focus_wait_ms=dict.fromkeys(mod["WAITS"]["focus"][1:-1], 1),
                       step_wait_ms={route: [42] + [0]*(len(steps)-1) for route, steps in ui["ROUTES"].items()},
                       tcg=dict(map_ms=[7500, 4000, 3200, 2150, 1000], key_count=30,
                                over_map=2, over_key=1, peak_key_ms=1030))
-        for name, data in mod["EXPECTED"]:
+        if changes:
+            changes(result)
+        for name, data in timeline(result):
             self.assertFalse(rows.success)
             if name == "result":
                 data = result
-                if changes:
-                    changes(result)
+                if late:
+                    late(result)
             elif focus and name == "focus":
                 data = dict(data, **focus)
             elif mode and name == "mode":
@@ -218,6 +328,28 @@ class Test(unittest.TestCase):
                 self.assertNotIn("result ", output.getvalue())
         self.assertTrue(rows.finished() and rows.success)
         return json.loads(output.getvalue().splitlines()[0].removeprefix("result "))
+
+    def test_completed_waits_survive_interruption_and_must_match(self):
+        rows = mod["Results"]()
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            for name, data in timeline():
+                if name == "waiting" and data["stage"] == "languages/guide":
+                    break
+                row = name if data is None else name + " " + json.dumps(data)
+                rows.accept(b"AURORA-VM " + row.encode() + b"\n")
+        checkpoints = [json.loads(line.removeprefix("checkpoint ")) for line in log.getvalue().splitlines()
+                       if line.startswith("checkpoint ")]
+        self.assertEqual([d["route"] for d in checkpoints], ["quick", "menu", "tabs", "pinyin"])
+        self.assertEqual(checkpoints[-1]["step_wait_ms"], [42] + [0]*24)
+        self.assertNotIn("success", checkpoints[-1])
+        self.assertEqual(len(rows.checkpoints["pinyin"][1]), 25)
+        self.assertFalse(rows.success)
+        self.assertNotIn("result ", log.getvalue())
+        def rewrite(d):
+            d["step_wait_ms"]["pinyin"][0:2] = [40, 2]  # same total, different steps
+        with self.assertRaisesRegex(ValueError, "inconsistent VM result"):
+            self.check(late=rewrite)
 
     def test_terminal_evidence(self):
         self.check(terminal=b"AURORA-VM complete\r\n")
@@ -287,6 +419,13 @@ class Test(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check(changes=lambda d: d["tcg"].update(change))
 
+    def test_focus_waits_include_activation_and_repaint(self):
+        for edit in (lambda d: d.pop("returned"), lambda d: d.update(mapped=True),
+                     lambda d: d.update(guide=42), lambda d: d.update(privacy=1)):
+            with self.assertRaises(ValueError):
+                self.check(changes=lambda result: edit(result["focus_wait_ms"]))
+        self.assertEqual(self.check()["focus_wait_ms"]["returned"], 1)
+
     def test_focus_is_mandatory_and_exact(self):
         for change in (dict(initial=True), dict(mapped=False), dict(menu=True),
                        dict(returned=False), dict(presented=1), dict(presented=2.0),
@@ -295,7 +434,7 @@ class Test(unittest.TestCase):
                 self.check(focus=change)
         rows = mod["Results"]()
         with contextlib.redirect_stdout(io.StringIO()):
-            for name, data in mod["EXPECTED"]:
+            for name, data in timeline():
                 if name == "focus":
                     break
                 line = name if data is None else name + " " + json.dumps(data)

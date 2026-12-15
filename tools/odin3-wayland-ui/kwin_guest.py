@@ -48,7 +48,12 @@ def step_evidence(events, raw, target, since, now, navigation):
         at = int(stamp)
         if not since <= at <= now:
             continue
+        if target == "lang-open" and label == b"lang-options" and kind in (b"ui", b"present"):
+            # An optional intermediate stop, never a target or a timeout extension.
+            key = "options_" + kind.decode("ascii")
+            counts[key] = counts.get(key, 0) + 1
         if kind == b"ui":
+            counts["superseded"] = int(counts["target_ui"] > 0 and label != wanted)
             if label == b"ime-moving":
                 counts["move_ui"] += 1
                 if counts["move_ui"] == 1 and not counts["target_ui"] and not counts["other_ui"]:
@@ -81,9 +86,13 @@ def step_evidence(events, raw, target, since, now, navigation):
 def timeout_hint(target, counts):
     # Describe the missing evidence, not a presumed compositor failure.
     if not counts["target_ui"]:
+        if counts.get("options_ui"):
+            return "options-no-link"
         if counts["move_present"]:
             return "move-cap" if counts["step_ms"] >= MOVE_SECONDS * 1000 else "move-idle"
         return "no-target-ui"
+    if counts.get("superseded"):
+        return "target-superseded"
     if target == "closed":
         if not counts["step_unmap"]:
             return "no-unmap"
@@ -98,6 +107,14 @@ def settle_seconds(target, elapsed_ns):
     # A confirmed presentation already consumed time since the key.
     # Preserve the minimum input spacing and the full teardown grace.
     return 0.36 if target == "closed" else max(0, 120_000_000 - elapsed_ns) / SECOND
+
+
+def check_worker(raw):
+    # odin.rs closes the drawer immediately on either limit. The launcher
+    # itself remains alive, so polling its exit cannot detect this case.
+    for marker in (b"map_limit", b"key_limit"):
+        if b"aurora-layer-step: " + marker + b"\n" in raw:
+            raise RuntimeError(marker.decode("ascii"))
 
 
 def wait_step(ui, fd, cursor, since, target, navigation, info, app, compositor):
@@ -118,6 +135,7 @@ def wait_step(ui, fd, cursor, since, target, navigation, info, app, compositor):
             return False
         raw = os.pread(fd, available, cursor)
         size = len(raw)
+        check_worker(raw)
         now = time.monotonic_ns()
         deadline, info["_step"] = step_evidence(ui["EVENT"], raw, target, since, now, navigation)
         require(now < deadline, "guest transition timed out")
@@ -138,6 +156,7 @@ def wait_step(ui, fd, cursor, since, target, navigation, info, app, compositor):
 def collect_tcg(raw, maps, keys):
     # A duplicate map in one route cannot stand in for a missing map in
     # another. Each slice stops before the next Guide command.
+    check_worker(raw)
     rows = re.findall(rb"^aurora-layer-tcg: (mapped|key) ([0-9]{1,5})$", raw, re.M)
     if (not rows or rows[0][0] != b"mapped" or any(k != b"key" for k, _ in rows[1:])
             or raw.count(b"aurora-layer-tcg:") != len(rows)):
@@ -183,7 +202,9 @@ def exercise_tcg(ui, env, info, log, app, compositor):
             collect_tcg(raw, maps, keys)
             offset = end
             ui["route_time"](info, route, elapsed)
-            status(route, steps=len(steps))
+            # A later hard timeout must not erase earlier measured waits.
+            status(route, steps=len(steps), route_ms=info["route_ms"][route],
+                   step_wait_ms=info["step_wait_ms"][route])
     require(app.poll() is None and compositor.poll() is None, "ended before completion")
     info["tcg"] = dict(map_ms=maps, key_count=len(keys), over_map=sum(ms >= 4000 for ms in maps),
                        over_key=sum(ms >= 1000 for ms in keys), peak_key_ms=max(keys, default=0))
@@ -246,21 +267,31 @@ def test(ui, probe, info, server, client):
 def failure_reason(info, exc):
     # Errors from the shared wait loop during startup have no step counters.
     # Only return fixed categories; exception messages may contain paths.
-    if "_timeout" in info:
-        return [info["_timeout"]]
+    # The final privacy scan can raise while a timed-out step unwinds.
+    # Keep both findings instead of masking an audit failure.
+    tags = [info["_timeout"]] if "_timeout" in info else []
     if type(exc) is not RuntimeError:
-        return []
+        return tags
     reason = {
         "transition did not arrive": "timeout",
         "focus transition timed out": "timeout",
         "application stopped": "process-ended",
         "ended before completion": "process-ended",
+        "IME input budget exhausted": "ime-budget",
+        "map_limit": "map-limit",
+        "key_limit": "key-limit",
         "invalid TCG route markers": "invalid-tcg",
+        "step log limit": "step-log-limit",
         "TCG route log limit": "step-log-limit",
         "short TCG route log": "step-log-limit",
         "future menu evidence": "clock-mismatch",
+        "privacy audit incomplete": "audit-incomplete",
+        "profile audit empty": "audit-empty",
+        "keyboard privacy": "audit-hit",
+        "privacy boundary": "audit-boundary",
+        "privacy scan limit": "audit-limit",
     }.get(str(exc))
-    return [reason] if reason else []
+    return tags + ([reason] if reason else [])
 
 
 def main():
@@ -274,6 +305,7 @@ def main():
         try:
             with ui["audit_private_home"](info, server, client):
                 observation = test(ui, probe, info, server, client)
+            ui["require_audit"](info, require_profile=True)
             info.update(stage="complete")
             status("focus", **observation)
             status("result", **info)
@@ -286,8 +318,12 @@ def main():
                           b"cannot open shared": "library", b"could not load": "load",
                           b"compositing": "compositing", b"failed to": "failed",
                           b"dbus": "dbus", b"not found": "missing", b"aborted": "aborted"}
-            logs = (ui["read"](server) + ui["read"](client)).lower()
-            raw = ui["read"](client)
+            raw, server_raw = ui["read"](client), ui["read"](server)
+            hints = set()
+            for sample in (raw, server_raw):
+                hints.update(ui["hint_labels"](sample))
+                lower = sample.lower()
+                hints.update(label for text, label in categories.items() if text in lower)
             patterns = {
                 "mapped": rb"xdg_surface[@#].*?ack_configure",
                 "layer": rb"zwlr_layer_shell_v1[@#].*?get_layer_surface",
@@ -307,7 +343,11 @@ def main():
                 "ui": b"aurora-layer-ui:", "present": b"aurora-layer-present:",
                 "probe": b"aurora-layer-probe:", "idle": b"aurora-layer-idle:",
             }
-            counts = {k: len(re.findall(rx, raw)) for k, rx in patterns.items()}
+            counts = {k: sum(1 for _ in re.finditer(rx, raw)) for k, rx in patterns.items()}
+            # Bounded startup logs can miss later phases. Keep per-step
+            # counts separate and explicitly flag incomplete totals.
+            counts["client_prefix_only"] = int(os.fstat(client.fileno()).st_size > len(raw))
+            counts["server_prefix_only"] = int(os.fstat(server.fileno()).st_size > len(server_raw))
             counts.update(info.get("_step", {}))
             counts.update(info.get("focus_wait", {}))
             for marker in ("configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
@@ -319,9 +359,7 @@ def main():
             counts["bytes"] = len(raw)
             status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],
                    diagnostics=counts,
-                   hints=failure_reason(info, exc)
-                   + sorted(set(ui["hints"](server) + ui["hints"](client)
-                                    + [label for text, label in categories.items() if text in logs])))
+                   hints=failure_reason(info, exc) + sorted(hints))
             return 1
 
 

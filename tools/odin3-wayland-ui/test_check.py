@@ -47,6 +47,32 @@ class Test(unittest.TestCase):
                 self.assertFalse(confirmed(end + begin, label, 100))
                 self.assertFalse(confirmed(begin + end[:-1], label, 100))
 
+    def test_truncated_step_cannot_pass_or_wait_forever(self):
+        raw = b"aurora-layer-ui: guide 101\naurora-layer-present: guide 102\n"
+        self.assertTrue(ui["confirmed"](raw.ljust(2**18), "guide", 100))
+        for prefix in (raw, b""):
+            with self.assertRaisesRegex(RuntimeError, "step log limit"):
+                ui["confirmed"](prefix.ljust(2**18 + 1), "guide", 100)
+
+    def test_shutdown_audit_is_part_of_the_record(self):
+        def sample():
+            return dict(ok=False, stage="privacy", steps=77, presented=72, released=5,
+                        screens=dict.fromkeys(ui["SHOTS"]), native_wayland=True,
+                        focus=dict(initial=False, mapped=True, menu=False, returned=True, presented=2),
+                        privacy=dict(bytes=23, log_files=2, matched_files=0, skipped=0))
+
+        for update in (dict(skipped=1), dict(log_files=1), dict(matched_files=1), dict(bytes=0)):
+            info = sample()
+            info["privacy"].update(update)
+            with self.assertRaises(RuntimeError):
+                ui["finish_sway"](info)
+            self.assertFalse(info["ok"])
+            self.assertEqual(info["stage"], "privacy")
+            self.assertTrue(info["focus"]["returned"])
+        info = sample()
+        ui["finish_sway"](info)
+        self.assertTrue(info["ok"])
+
     def test_private_stream(self):
         def scan(raw):
             counts = {"bytes": 0, "matched_files": 0}

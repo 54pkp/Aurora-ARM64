@@ -17,8 +17,9 @@ EXPECTED = (
 
 # Never echo arbitrary guest strings, even if they look like a short word.
 FAILURE_TAGS = frozenset((
-    "process-ended invalid-tcg clock-mismatch "
-    "step-log-limit move-cap move-idle no-target-ui no-unmap no-destroy no-presentation unconfirmed-order "
+    "audit-incomplete audit-empty audit-hit audit-boundary audit-limit "
+    "ime-budget options-no-link map-limit key-limit process-ended invalid-tcg clock-mismatch "
+    "target-superseded step-log-limit move-cap move-idle no-target-ui no-unmap no-destroy no-presentation unconfirmed-order "
     "guest boundary kwin mode wayland ready privacy complete RuntimeError OSError ValueError "
     "TimeoutError CalledProcessError TimeoutExpired FileNotFoundError PermissionError "
     "no-device egl-init context swapchain no-match bind udmabuf unsupported library load "
@@ -65,6 +66,14 @@ def strict(actual, expected):
         else actual == expected)
 
 
+def valid_waits(name, duration, waits):
+    # Each sample and the route total independently truncate fractional ms.
+    return (type(duration) is int and 0 <= duration <= 2**31 - 1
+            and isinstance(waits, list) and len(waits) == len(WAITS[name])
+            and all(type(ms) is int and ms >= 0 for ms in waits)
+            and 0 <= duration - sum(waits) < len(waits))
+
+
 def validate(result):
     if not isinstance(result, dict):
         return False
@@ -75,12 +84,14 @@ def validate(result):
     samples = result.get("step_wait_ms")
     if not isinstance(samples, dict) or samples.keys() != ROUTES - {"focus"}:
         return False
-    for name, waits in samples.items():
-        # Each sample and the route total independently truncate fractional ms.
-        if (not isinstance(waits, list) or len(waits) != len(WAITS[name])
-                or not all(type(ms) is int and ms >= 0 for ms in waits)
-                or not 0 <= durations[name] - sum(waits) < len(waits)):
-            return False
+    if not all(valid_waits(k, durations[k], waits) for k, waits in samples.items()):
+        return False
+    focus = result.get("focus_wait_ms")
+    # Boundary and teardown audit are markers, not fixture wait loops.
+    if (not isinstance(focus, dict) or focus.keys() != set(WAITS["focus"][1:-1])
+            or any(type(ms) is not int or ms < 0 for ms in focus.values())
+            or sum(focus.values()) > durations["focus"]):
+        return False
     privacy = result.get("privacy")
     if not isinstance(privacy, dict) or privacy.keys() != {
         "bytes", "entries", "profile_files", "log_files", "matched_files", "skipped"
@@ -106,7 +117,7 @@ def validate(result):
             and privacy["log_files"] == 2 and privacy["matched_files"] == 0
             and privacy["skipped"] == 0 and strict(result, dict(
                 stage="complete", steps=77, presented=72, released=5, privacy=privacy, tcg=timing,
-                route_ms=durations, step_wait_ms=samples)))
+                route_ms=durations, step_wait_ms=samples, focus_wait_ms=focus)))
 
 
 def unique_fields(pairs):
@@ -119,9 +130,11 @@ def unique_fields(pairs):
 class Results:
     def __init__(self):
         self.summary = {"host_checkpoint_ms": {}}
+        self.checkpoints = {}
         self.started = time.monotonic_ns()
         self.index = 0
         self.success = False
+        self.ordinal = 0
 
     def accept(self, raw):
         if (len(raw) > 2048 or self.finished() or not raw.startswith(b"AURORA-VM ")
@@ -136,18 +149,31 @@ class Results:
             seen = value.get("diagnostics", {})
             print("Guest counters", {k: seen[k] for k in (
                 "mapped", "layer", "configured", "commits", "feedback", "sent", "discarded",
+                "client_prefix_only", "server_prefix_only",
                 "callback", "ui", "present", "probe", "idle", "bytes",
                 "destroyed", "closed", "attached", "detached", "frames", "syncs", "missed",
                 "configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
                 "skip", "renderer", "paint", "swap", "ack", "frame_done", "mapped_ms", "key_ms",
                 "step_ms", "quiet_ms", "limit_ms", "move_ui", "move_present", "target_ui",
-                "target_present", "other_ui", "step_paint", "step_swap", "step_frame",
+                "target_present", "options_ui", "options_present", "other_ui", "step_paint", "step_swap", "step_frame",
                 "step_unmap", "step_destroy", "focus_ms", "focus_states", "focus_frames",
                 "focus_partial", "focus_config", "focus_feedback"
             ) if isinstance(seen, dict) and type(seen.get(k)) is int and 0 <= seen[k] <= 2**31 - 1})
             print("Guest failure", failure_tags(value))
-        if step != name.encode("ascii") or not (validate(value) if name == "result"
-                                                 else strict(value, expected)):
+        if step != name.encode("ascii"):
+            raise ValueError(f"VM did not confirm {name}")
+        if name in ROUTES and name != "focus":
+            if (not isinstance(value, dict) or value.keys() != {"steps", "route_ms", "step_wait_ms"}
+                    or not strict(value["steps"], expected["steps"])
+                    or not valid_waits(name, value["route_ms"], value["step_wait_ms"])):
+                raise ValueError(f"invalid timing for {name}")
+            self.checkpoints[name] = (value["route_ms"], value["step_wait_ms"])
+        elif name == "result":
+            if not validate(value) or self.checkpoints != {
+                k: (value["route_ms"][k], waits) for k, waits in value["step_wait_ms"].items()
+            }:
+                raise ValueError("inconsistent VM result")
+        elif not strict(value, expected):
             raise ValueError(f"VM did not confirm {name}")
         self.index += 1
         self.success = self.finished()
@@ -167,8 +193,20 @@ class Results:
         # Host elapsed time survives a killed guest. Do not compare it to
         # the guest clock or treat the interval as presentation latency.
         if name == "waiting":
-            print("waiting", expected["stage"], "host_elapsed_ms", elapsed_ms, flush=True)
+            # A label can repeat during rollback. Count accepted markers, not
+            # guest-supplied counters, so the last wait is identifiable on kill.
+            self.ordinal += 1
+            route = expected["stage"].split("/")[0]
+            print("waiting", expected["stage"], "host_elapsed_ms", elapsed_ms,
+                  "step", self.ordinal, "of", len(WAITS[route]), flush=True)
+        elif name in self.checkpoints:
+            self.ordinal = 0
+            # Preserve a machine-readable prefix on outer timeout. Only
+            # validated timings are included, with no final success flag.
+            checkpoint = dict(route=name, host_elapsed_ms=elapsed_ms, **value)
+            print("checkpoint", json.dumps(checkpoint, separators=(",", ":")), flush=True)
         else:
+            self.ordinal = 0
             print(name, value if value else "", "host_elapsed_ms", elapsed_ms, flush=True)
 
     def finished(self):

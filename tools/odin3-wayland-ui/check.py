@@ -114,7 +114,7 @@ def read(log):
 
 def stages(log):
     known = {label.encode("ascii") for steps in ROUTES.values() for _, label in steps}
-    known.update((b"ime-moving", b"page"))
+    known.update((b"ime-moving", b"ime-failed", b"lang-options", b"page"))
     return [label for label in re.findall(rb"^aurora-layer-probe: ([a-z-]+)\r?\n", read(log), re.M)
             if label in known]
 
@@ -125,6 +125,9 @@ EVENT = re.compile(rb"^aurora-layer-(ui|present|release): ([a-z-]+) ([0-9]{1,20}
 
 
 def confirmed(raw, label, since, *, until=None):
+    # Read one byte past the shared step limit so a truncated prefix can
+    # neither pass as complete nor spin until a misleading focus timeout.
+    require(len(raw) <= 2**18, "step log limit")
     target = label.encode("ascii")
     expected = [(b"ui", target)]
     if target == b"closed":
@@ -136,21 +139,25 @@ def confirmed(raw, label, since, *, until=None):
         when = int(stamp)
         if until is not None and when > until:
             raise RuntimeError("future menu evidence")
+        if (when >= since and kind == b"ui" and stage == b"ime-failed"
+                and target.startswith(b"ime-")):
+            # Trial::before_frame has no further input budget.
+            raise RuntimeError("IME input budget exhausted")
         if when < at:
             continue
         if kind == b"ui":
             # A new page supersedes the pending UI. A late presentation of
             # the previous page cannot complete this step.
             at, index = when, int(stage == target)
-        elif index and (kind, stage) == expected[index]:
+        elif 0 < index < len(expected) and (kind, stage) == expected[index]:
             at, index = when, index + 1
-            if index == len(expected):
-                return True
-    return False
+    # Read the whole snapshot. If focus already moved on after a valid
+    # presentation, the next scripted action would target the wrong page.
+    return index == len(expected)
 
 
-def hints(log):
-    raw = read(log).lower()
+def hint_labels(raw):
+    raw = raw.lower()
     # No raw process, display or Wayland data in the build log.
     return [tag for tag, term in {
         "renderer": b"renderer", "wayland": b"wayland", "wlroots": b"wlroots",
@@ -264,7 +271,7 @@ def exercise(info, log, app, compositor, capture, *, timeout=18, progress=None):
                 cursor = os.fstat(log.fileno()).st_size
                 since = time.monotonic_ns()
                 pad.send(key.encode("ascii"))
-                wait(lambda: confirmed(os.pread(log.fileno(), 2**18, cursor), target, since,
+                wait(lambda: confirmed(os.pread(log.fileno(), 2**18 + 1, cursor), target, since,
                                        until=time.monotonic_ns()),
                      timeout, app, compositor)
                 elapsed += step_time(info, route, since)
@@ -276,6 +283,27 @@ def exercise(info, log, app, compositor, capture, *, timeout=18, progress=None):
             if progress:
                 progress(route, len(steps))
     require(app.poll() is None and compositor.poll() is None, "ended before completion")
+
+
+def require_audit(info, *, require_profile=False):
+    # Validate only after the child processes have stopped. Do not follow
+    # skipped links or report names in order to explain incomplete scans.
+    privacy = info.get("privacy", {})
+    require(privacy.get("log_files") == 2 and privacy.get("bytes", 0) > 0
+            and privacy.get("matched_files") == privacy.get("skipped") == 0,
+            "privacy audit incomplete")
+    if require_profile:
+        require(0 < privacy.get("profile_files", 0) <= privacy.get("entries", 0), "profile audit empty")
+
+
+def finish_sway(info):
+    require_audit(info)
+    require((info["steps"], info["presented"], info["released"]) == (77, 72, 5)
+            and set(info["screens"]) == SHOTS and len(info["screens"]) == 11
+            and info.get("native_wayland") is True, "incomplete replay")
+    require(info.get("focus") == dict(initial=False, mapped=True, menu=False,
+                                      returned=True, presented=2), "incomplete focus")
+    info.update(stage="complete", ok=True)
 
 
 def trial(size, info, server_log, log):
@@ -315,10 +343,10 @@ def trial(size, info, server_log, log):
             # A distinct synthetic game owns its own xdg-shell evidence.
             focus = runpy.run_path(str(Path(__file__).with_name("focus_fixture.py")))
             started = time.monotonic_ns()
-            observation = focus["exercise"](env, app, compositor, info, log, size, confirmed)
+            info["focus"] = focus["exercise"](env, app, compositor, info, log, size, confirmed)
             route_time(info, "focus", time.monotonic_ns() - started)
             info["stage"] = "privacy"
-    info.update(stage="complete", ok=True, focus=observation)
+    finish_sway(info)
 
 
 def main():
@@ -335,7 +363,7 @@ def main():
             info["events"] = {kind: len(re.findall(rb"^aurora-layer-" + kind.encode("ascii")
                                                   + rb": [a-z-]+ [0-9]+\r?\n", read(app), re.M))
                               for kind in ("ui", "present", "release")}
-            info["app_hints"], info["compositor_hints"] = hints(app), hints(server)
+            info["app_hints"], info["compositor_hints"] = hint_labels(read(app)), hint_labels(read(server))
             info["labels"] = [v.decode("ascii") for v in stages(app)[-5:]]
     print(json.dumps(info, sort_keys=True))
     (OUT / "result.json").write_text(json.dumps(info, indent=2, sort_keys=True))
