@@ -386,7 +386,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut decky_nav = None;
     close |= match drawer.section {
         Section::System => system_rows(&mut rows, bp, f, step),
-        Section::Performance => performance_rows(&mut rows, bp, f, step),
+        Section::Performance => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !close && decky::dedicated_session() {
+                drawer.color.before(&mut rows, f);
+            }
+            performance_rows(&mut rows, bp, f, step)
+        }
         Section::Notifications => notification_rows(&mut rows, bp, f),
         Section::Friends => friend_rows(&mut rows, bp, f),
         #[cfg(target_os = "linux")]

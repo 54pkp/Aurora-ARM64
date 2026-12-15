@@ -3091,3 +3091,8 @@
 "Another input method is already active." = "Уже используется другой метод ввода."
 "Use the game keyboard for this protected field." = "Для этого защищённого поля используйте клавиатуру самой игры."
 "No text was inserted. Check the active field and try again." = "Текст не вставлен. Проверьте активное поле и повторите попытку."
+"Before opening the menu · Last 2 s" = "Перед открытием меню · Последние 2 с"
+"Internal panel · {confirmed} of {frames} frames scanned out directly" = "Встроенный экран · Прямой вывод {confirmed} из {frames} кадров"
+"Virtual display · {frames} frames, no panel measurement" = "Виртуальный экран · Кадров {frames}, без замера панели"
+"No recent display frames." = "Нет недавних кадров."
+"Hardware feedback incomplete. Direct scanout is unconfirmed." = "Неполные данные оборудования. Прямой вывод не подтверждён."

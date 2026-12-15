@@ -148,6 +148,7 @@ class Trial(unittest.TestCase):
             "--pinyin",
             "--text=submit",
             "--late-field",
+            "--before-menu",
             "--virtual-hz=60",
         ):
             with (

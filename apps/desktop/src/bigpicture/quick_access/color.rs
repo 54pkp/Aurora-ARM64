@@ -1,7 +1,8 @@
-//! Manual capability check only. Never sample the game, change its LUTs
+//! Query compositor counts once. Never sample the game, change its LUTs
 //! or start a recurring monitoring job from the Performance page.
 use super::{DrawerRows, Frame, qa_id};
 use crate::odin_sway::color::{self, Report};
+use crate::odin_sway::feedback::{Request, View};
 use i18n::t;
 use tokio::{sync::oneshot, task::JoinHandle};
 use ui::icons;
@@ -10,10 +11,16 @@ use ui::icons;
 pub(super) struct Panel {
     pending: Option<(oneshot::Receiver<Option<Report>>, JoinHandle<()>)>,
     result: Option<Option<Report>>,
+    requested: bool,
+    counters: Option<(oneshot::Receiver<Option<View>>, JoinHandle<()>)>,
+    snapshot: Option<View>,
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        if let Some((_, task)) = self.counters.take() {
+            task.abort();
+        }
         if let Some((_, task)) = self.pending.take() {
             task.abort();
         }
@@ -25,9 +32,51 @@ impl Panel {
         match self.result {
             Some(Some(_)) => "capabilities",
             Some(None) => "unavailable",
+            None if self.snapshot.is_some_and(|v| matches!(v, View::Virtual(_))) => "before-menu",
             None => "performance",
         }
     }
+    pub(super) fn before(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
+        if !self.requested {
+            self.requested = true;
+            if let Some(request) = Request::detect(frame.app.demo) {
+                let (tx, rx) = oneshot::channel();
+                let ctx = rows.ui.ctx().clone();
+                let task = frame.app._rt.spawn(async move {
+                    if tx.send(request.read().await).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
+                self.counters = Some((rx, task));
+            }
+        }
+        if let Some((rx, _)) = &mut self.counters {
+            match rx.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                other => {
+                    self.snapshot = other.unwrap_or(None);
+                    self.counters = None;
+                }
+            }
+        }
+        let Some(snapshot) = self.snapshot else { return };
+        rows.caption(t!("Before opening the menu · Last 2 s"));
+        match snapshot {
+            View::NoFrames => rows.note(t!("No recent display frames.")),
+            View::Virtual(frames) => rows.note(&t!(
+                "Virtual display · {frames} frames, no panel measurement",
+                frames = frames
+            )),
+            View::Incomplete => rows.note(t!("Hardware feedback incomplete. Direct scanout is unconfirmed.")),
+            View::Output { frames, confirmed } => rows.note(&t!(
+                "Internal panel · {confirmed} of {frames} frames scanned out directly",
+                confirmed = confirmed,
+                frames = frames
+            )),
+        }
+        rows.separator();
+    }
+
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
         rows.separator();
         rows.caption(t!("Direct scanout and color"));

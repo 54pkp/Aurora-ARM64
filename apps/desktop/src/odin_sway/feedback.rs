@@ -1,0 +1,159 @@
+//! Query a single bounded snapshot which the bundled Sway froze when the
+//! Aurora menu was mapped. Never infer scanout from the renderer, GPU or FPS.
+use super::ipc;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{net::UnixStream, time::timeout};
+
+#[derive(Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+struct Record {
+    version: u8,
+    frames: u8,
+    hardware: u8,
+    direct: u8,
+    zero_copy: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    NoFrames,
+    Virtual(u8),
+    Incomplete,
+    Output { frames: u8, confirmed: u8 },
+}
+
+fn parse(data: &Value, virtual_output: bool) -> Option<View> {
+    let name = if virtual_output { "HEADLESS-1" } else { "DSI-1" };
+    let mut matches = data.as_array()?.iter().filter(|x| x["name"] == name && x["active"] == true);
+    let single = matches.next()?;
+    if matches.next().is_some() || single["power"] == false {
+        return None;
+    }
+    let r: Record = serde_json::from_value(single.get("aurora_before_menu")?.clone()).ok()?;
+    if r.version != 1 || r.frames > 120 || r.direct > r.frames || r.hardware > r.frames || r.zero_copy > r.direct.min(r.hardware)
+    {
+        return None;
+    }
+    Some(if virtual_output {
+        if r.hardware > 0 || r.zero_copy > 0 {
+            return None;
+        }
+        View::Virtual(r.frames)
+    } else if r.frames == 0 {
+        View::NoFrames
+    } else if r.hardware != r.frames || r.zero_copy != r.direct {
+        // Direct eligibility alone cannot establish a successful scanout.
+        View::Incomplete
+    } else {
+        View::Output {
+            frames: r.frames,
+            confirmed: r.zero_copy,
+        }
+    })
+}
+
+pub(crate) struct Request {
+    socket: PathBuf,
+    pid: i32,
+    demo: bool,
+}
+
+impl Request {
+    pub(crate) fn detect(demo: bool) -> Option<Self> {
+        let marked = |k| env::var(k).as_deref() == Ok("1");
+        if !marked("AURORA_ODIN_SESSION") {
+            return None;
+        }
+        if demo {
+            if !marked("AURORA_BEFORE_MENU_FIXTURE")
+                || !marked("AURORA_ISOLATED_PROBE")
+                || !marked("AURORA_WAYLAND_PROBE")
+                || !marked("AURORA_MENU_PROBE")
+                || env::var("XDG_RUNTIME_DIR").as_deref() != Ok("/tmp/run")
+                || Path::new("/dev/input").exists()
+                || Path::new("/dev/dri/card1").exists()
+            {
+                return None;
+            }
+        } else if env::var_os("AURORA_ISOLATED_PROBE").is_some() || env::var_os("AURORA_WAYLAND_PROBE").is_some() {
+            return None;
+        }
+        let runtime = env::var_os("XDG_RUNTIME_DIR")?;
+        let socket = PathBuf::from(env::var_os("SWAYSOCK")?);
+        let pid = env::var("AURORA_SWAY_PID").ok()?.parse::<i32>().ok()?;
+        if !socket.is_absolute() || socket.parent() != Some(Path::new(&runtime)) || pid <= 1 {
+            return None;
+        }
+        Some(Self { socket, pid, demo })
+    }
+    pub(crate) async fn read(self) -> Option<View> {
+        timeout(Duration::from_millis(400), async {
+            let mut socket = UnixStream::connect(&self.socket).await.ok()?;
+            let peer = socket.peer_cred().ok()?;
+            // SAFETY: geteuid has no preconditions.
+            if peer.pid() != Some(self.pid) || peer.uid() != unsafe { libc::geteuid() } {
+                return None;
+            }
+            let outputs = ipc::outputs(&mut socket).await.ok()?;
+            parse(&outputs, self.demo)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn require_direct_scene_and_presentation_for_the_same_output() {
+        let mut d = json!([{"name":"DSI-1","active":true,"power":true,"aurora_before_menu":{
+            "version":1,"frames":120,"hardware":120,"direct":110,"zero_copy":110
+        }}]);
+        assert_eq!(
+            parse(&d, false),
+            Some(View::Output {
+                frames: 120,
+                confirmed: 110
+            })
+        );
+        assert_eq!(parse(&d, true), None);
+        let both = json!([d[0], d[0]]);
+        assert_eq!(parse(&both, false), None);
+        for (k, v) in [
+            ("version", 2),
+            ("frames", 121),
+            ("hardware", -1),
+            ("direct", 121),
+            ("zero_copy", 111),
+        ] {
+            let mut bad = d.clone();
+            bad[0]["aurora_before_menu"][k] = json!(v);
+            assert_eq!(parse(&bad, false), None);
+        }
+        d[0]["aurora_before_menu"]["zero_copy"] = json!(0);
+        assert_eq!(parse(&d, false), Some(View::Incomplete));
+        d[0]["aurora_before_menu"]["direct"] = json!(0);
+        assert_eq!(
+            parse(&d, false),
+            Some(View::Output {
+                frames: 120,
+                confirmed: 0
+            })
+        );
+        d[0]["aurora_before_menu"]["hardware"] = json!(0);
+        assert_eq!(parse(&d, false), Some(View::Incomplete));
+        d[0]["name"] = json!("HEADLESS-1");
+        assert_eq!(parse(&d, true), Some(View::Virtual(120)));
+        assert_eq!(parse(&d, false), None);
+        d[0]["aurora_before_menu"]["hardware"] = json!(1);
+        assert_eq!(parse(&d, true), None);
+    }
+}

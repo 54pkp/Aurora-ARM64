@@ -482,6 +482,22 @@ def check_focus(pid):
     return True
 
 
+def before_menu_snapshot():
+    (ipc,) = RUNTIME.glob("sway-ipc.*.sock")
+    require(ipc.is_socket() and not ipc.is_symlink(), "invalid private socket")
+    outputs = json.loads(
+        subprocess.check_output(
+            [PACKAGE / "libexec/sway/swaymsg", "-s", str(ipc), "-rt", "get_outputs"],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+    )
+    (screen,) = [
+        s for s in outputs if s.get("active") and s.get("name") == "HEADLESS-1"
+    ]
+    return screen.get("aurora_before_menu")
+
+
 def stress_trial(args, app, pad, log, out, game_log, env):
     """Hold one real opaque EGL surface over the demo, with no render loop."""
     server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
@@ -611,6 +627,17 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 ],
             ]
             check = None
+            if args.before_menu:
+                require(
+                    before_menu_snapshot() is None, "idle sample must not be published"
+                )
+                routes = [
+                    [
+                        (b"quick", "system"),
+                        (b"next", "before-menu"),
+                        (b"back", "closed"),
+                    ]
+                ]
             if args.text:
                 check_focus(game.pid)
                 # The only game and replacement are fixed, disposable sinks.
@@ -751,6 +778,19 @@ def stress_trial(args, app, pad, log, out, game_log, env):
             for index, route in enumerate(routes):
                 for step, (key, label) in enumerate(route):
                     delta = send(key, label)
+                    if args.before_menu and label != "closed":
+                        observed = before_menu_snapshot()
+                        require(
+                            observed
+                            and observed.get("version") == 1
+                            and 1 <= observed["frames"] <= 120
+                            and observed["hardware"] == observed["zero_copy"] == 0,
+                            "expected an unconfirmed virtual sample",
+                        )
+                        require(
+                            result.setdefault("before_menu", observed) == observed,
+                            "sample changed behind menu",
+                        )
                     if args.text and label != "closed":
                         check_focus(game.pid)
                     result["navigation"].append([label, round(delta / 1e6, 3)])
@@ -787,6 +827,10 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                             capture_output=True,
                         )
                 ready(released, 1)
+                if args.before_menu:
+                    require(
+                        before_menu_snapshot() is None, "sample retained after closing"
+                    )
                 result["cycles"].append(inspect_process(app.pid)[0])
             if args.text:
 
@@ -904,11 +948,12 @@ def client(args):
         game_log = stack.enter_context(tempfile.TemporaryFile())
         out = stack.enter_context(tempfile.TemporaryFile())
         scope = {}
-        if args.text:
+        if args.text or args.before_menu:
             sockets = [p for p in RUNTIME.glob("sway-ipc.*.sock") if p.is_socket()]
             require(len(sockets) == 1, "private Sway IPC required")
             scope.update(
-                AURORA_TEXT_FIXTURE="1",
+                AURORA_TEXT_FIXTURE=str(int(bool(args.text))),
+                AURORA_BEFORE_MENU_FIXTURE=str(int(args.before_menu)),
                 SWAYSOCK=str(sockets[0]),
                 AURORA_SWAY_PID=os.environ["AURORA_STRESS_COMPOSITOR"],
             )
@@ -1241,6 +1286,7 @@ def switches(args):
         + (["--pinyin"] if args.pinyin else [])
         + (["--text", args.text] if args.text else [])
         + (["--late-field"] if args.late_field else [])
+        + (["--before-menu"] if args.before_menu else [])
         + (["--flips"] if args.flips else [])
         + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
         + (["--control"] if args.control else [])
@@ -1915,6 +1961,11 @@ def main():
         help="register the first text input after game focus",
     )
     p.add_argument(
+        "--before-menu",
+        action="store_true",
+        help="verify private pre-menu counts on an isolated virtual screen",
+    )
+    p.add_argument(
         "--text",
         choices=("submit", "cancel", "change", "protected", "absent"),
         help="private Sway text-input-v3 window, no keystrokes or clipboard",
@@ -1960,6 +2011,22 @@ def main():
         not args.late_field or (args.text and args.text != "absent" and not args.panel),
         "late field registration needs a virtual text exercise",
     )
+    if args.before_menu:
+        require(
+            args.compositor in ("sway", "sway-vk")
+            and args.lab != "stock"
+            and not (
+                args.panel
+                or args.language
+                or args.lsfg
+                or args.color
+                or args.flips
+                or args.pinyin
+                or args.text
+            ),
+            "pre-menu snapshot is virtual private Sway only",
+        )
+        args.pages = True
     if args.text:
         require(
             args.compositor in ("sway", "sway-vk")

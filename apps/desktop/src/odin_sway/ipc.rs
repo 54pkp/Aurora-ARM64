@@ -10,6 +10,7 @@ use tokio::{
 
 const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
+const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
 const WINDOW: u32 = 0x80000003;
 const MAGIC: &[u8; 6] = b"i3-ipc";
@@ -42,6 +43,10 @@ async fn request(s: &mut UnixStream, kind: u32, body: &str) -> Result<Value> {
         return Err("unexpected IPC response".into());
     }
     Ok(value)
+}
+
+pub(super) async fn outputs(s: &mut UnixStream) -> Result<Value> {
+    request(s, GET_OUTPUTS, "").await
 }
 
 pub(super) async fn window_tree(s: &mut UnixStream) -> Result<Value> {

@@ -14,6 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
 pub(crate) mod color;
+pub(crate) mod feedback;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
 pub(crate) mod text_target;

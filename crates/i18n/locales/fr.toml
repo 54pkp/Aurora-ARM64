@@ -2982,3 +2982,8 @@
 "Another input method is already active." = "Une autre méthode de saisie est déjà active."
 "Use the game keyboard for this protected field." = "Utilisez le clavier du jeu pour ce champ protégé."
 "No text was inserted. Check the active field and try again." = "Aucun texte inséré. Vérifiez le champ actif et réessayez."
+"Before opening the menu · Last 2 s" = "Avant le menu · 2 dernières secondes"
+"Internal panel · {confirmed} of {frames} frames scanned out directly" = "Écran interne · Affichage direct de {confirmed} images sur {frames}"
+"Virtual display · {frames} frames, no panel measurement" = "Écran virtuel · {frames} images, aucune mesure de la dalle"
+"No recent display frames." = "Aucune image récente."
+"Hardware feedback incomplete. Direct scanout is unconfirmed." = "Données matérielles incomplètes. Affichage direct non confirmé."

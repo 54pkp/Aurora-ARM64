@@ -2952,3 +2952,8 @@
 "Another input method is already active." = "其他输入法正在运行。"
 "Use the game keyboard for this protected field." = "此输入框受保护，请使用游戏自带的键盘。"
 "No text was inserted. Check the active field and try again." = "未插入文字，请确认输入框已选中后重试。"
+"Before opening the menu · Last 2 s" = "打开菜单前 2 秒内"
+"Internal panel · {confirmed} of {frames} frames scanned out directly" = "内屏直出 {confirmed} / {frames} 帧"
+"Virtual display · {frames} frames, no panel measurement" = "虚拟显示 {frames} 帧 · 未测实体屏"
+"No recent display frames." = "近期没有显示帧。"
+"Hardware feedback incomplete. Direct scanout is unconfirmed." = "硬件反馈不完整，无法确认直出。"

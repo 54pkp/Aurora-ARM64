@@ -7,6 +7,9 @@ on:
       - .github/workflows/odin3-rotation.yml
       - packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
       - packaging/odin3/experiments/sway-1.12-text-input.patch
+      - packaging/odin3/experiments/sway-1.12-presentation.patch
+      - packaging/odin3/experiments/odin-present.h
+      - tools/test-odin3-present-history.c
   workflow_dispatch:
 
 permissions:
@@ -55,6 +58,10 @@ jobs:
           echo "$SWAY_SHA  sway.tar.gz" | sha256sum -c -
           tar -xzf sway.tar.gz
           patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < packaging/odin3/experiments/sway-1.12-text-input.patch
+          cc -std=c11 -Wall -Wextra -Werror -Ipackaging/odin3/experiments tools/test-odin3-present-history.c -o test-present
+          ./test-present
+          cp packaging/odin3/experiments/odin-present.h "sway-$SWAY_REV/include/sway/"
+          patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < packaging/odin3/experiments/sway-1.12-presentation.patch
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build

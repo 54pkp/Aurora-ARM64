@@ -1,0 +1,111 @@
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -9,6 +9,7 @@
+ #include "config.h"
+ #include "sway/tree/node.h"
+ #include "sway/tree/view.h"
++#include "sway/odin-present.h"
+ 
+ struct sway_server;
+ struct sway_container;
+@@ -65,6 +66,8 @@
+ 	struct wlr_color_transform *color_transform;
+ 	struct wlr_ext_workspace_group_handle_v1 *ext_workspace_group;
+ 
++	struct odin_present odin;
++	struct sway_layer_surface *odin_menu;
+ 	struct timespec last_presentation;
+ 	uint32_t refresh_nsec;
+ 	int max_render_time; // In milliseconds
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -305,6 +305,11 @@
+ 
+ 	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
+ 		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
++	} else if (pending.committed & WLR_OUTPUT_STATE_BUFFER) {
++		// Sway and the private wlroots are pinned together. Only classify
++		// successful commits from this exact scene repaint.
++		odin_queue(&output->odin, output->wlr_output->commit_seq,
++			scene_output->WLR_PRIVATE.prev_scanout);
+ 	}
+ 	wlr_output_state_finish(&pending);
+ 	return 0;
+@@ -470,6 +475,16 @@
+ 	struct sway_output *output = wl_container_of(listener, output, present);
+ 	struct wlr_output_event_present *output_event = data;
+ 
++	bool physical = false;
++#if WLR_HAS_DRM_BACKEND
++	physical = wlr_output_is_drm(output->wlr_output);
++#endif
++	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
++	odin_complete(&output->odin, output_event->commit_seq,
++		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
++		output->enabled && output_event->presented,
++		physical && (output_event->flags & flags) == flags,
++		(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
+ 	if (!output->enabled || !output_event->presented) {
+ 		return;
+ 	}
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -220,6 +220,11 @@
+ 	struct sway_layer_surface *layer =
+ 		wl_container_of(listener, layer, node_destroy);
+ 
++	if (layer->output && layer->output->odin_menu == layer) {
++		layer->output->odin_menu = NULL;
++		odin_clear(&layer->output->odin);
++	}
++
+ 	// destroy the scene descriptor straight away if it exists, otherwise
+ 	// we will try to reflow still considering the destroyed node.
+ 	scene_descriptor_destroy(&layer->tree->node, SWAY_SCENE_DESC_LAYER_SHELL);
+@@ -283,6 +288,16 @@
+ 	struct wlr_layer_surface_v1 *layer_surface =
+ 				surface->scene->layer_surface;
+ 
++	if (surface->output && !surface->output->odin_menu && layer_surface->namespace &&
++			strcmp(layer_surface->namespace, "aurora-game-menu") == 0) {
++		struct timespec now;
++		if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
++			surface->output->odin_menu = surface;
++			odin_freeze(&surface->output->odin,
++				(uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec);
++		}
++	}
++
+ 	// focus on new surface
+ 	if (layer_surface->current.keyboard_interactive &&
+ 			(layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
+@@ -304,6 +319,10 @@
+ static void handle_unmap(struct wl_listener *listener, void *data) {
+ 	struct sway_layer_surface *surface = wl_container_of(
+ 			listener, surface, unmap);
++	if (surface->output && surface->output->odin_menu == surface) {
++		surface->output->odin_menu = NULL;
++		odin_clear(&surface->output->odin);
++	}
+ 	struct sway_seat *seat;
+ 	wl_list_for_each(seat, &server.input->seats, link) {
+ 		if (seat->focused_layer == surface->layer_surface) {
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -410,6 +410,16 @@
+ 	json_object_object_add(object, "max_render_time", json_object_new_int(output->max_render_time));
+ 	json_object_object_add(object, "allow_tearing", json_object_new_boolean(output->allow_tearing));
+ 	json_object_object_add(object, "hdr", json_object_new_boolean(output->hdr));
++	if (output->odin_menu && output->odin.visible) {
++		const struct odin_snapshot *before = &output->odin.before;
++		json_object *samples = json_object_new_object();
++		json_object_object_add(samples, "version", json_object_new_int(1));
++		json_object_object_add(samples, "frames", json_object_new_int(before->samples));
++		json_object_object_add(samples, "hardware", json_object_new_int(before->hardware));
++		json_object_object_add(samples, "direct", json_object_new_int(before->direct));
++		json_object_object_add(samples, "zero_copy", json_object_new_int(before->zero_copy));
++		json_object_object_add(object, "aurora_before_menu", samples);
++	}
+ }
+ 
+ json_object *ipc_json_describe_disabled_output(struct sway_output *output) {
