@@ -293,6 +293,9 @@ fn dispatch_shell_action(app: &mut SteamApp, ui: &Ui, actions: &mut Vec<Action>,
             "big_picture" => actions.push(Action::EnterBigPicture),
             "back" => app.go_back(),
             "forward" => app.go_forward(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            "check_updates" => actions.push(crate::updater::about()),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             "check_updates" => crate::updater::check(ui.ctx().clone(), true),
             "logout" => app.client.send(Command::LogOut),
             "exit" => app.request_exit(ui.ctx()),

@@ -903,7 +903,11 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
         if item(ui, icons::PLUGS, t!("Plugins")) {
             actions.push(Action::Navigate { page: "settings".into(), arg: Some("plugins".into()) });
         }
-        // Like Steam's "Check for Steam Client Updates…".
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if item(ui, icons::INFO, t!("About Aurora")) {
+            actions.push(crate::updater::about());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if item(ui, icons::REFRESH, t!("Check for Aurora updates…")) {
             crate::updater::check(ui.ctx().clone(), true);
         }

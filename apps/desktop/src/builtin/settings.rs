@@ -151,6 +151,8 @@ impl Extension for Settings {
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         use super::settings_account::AccountView;
         match arg {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Some("about") => self.section = Section::About,
             Some("plugins") => self.section = Section::Plugins,
             Some("family") => self.section = Section::Family,
             Some("security") => self.section = Section::Security,

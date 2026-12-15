@@ -1211,7 +1211,16 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             if let Some(ppi) = bp.sys_status.display_ppi {
                 display.push_str(&format!(" · {ppi:.0} PPI"));
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let [version, source, updates] = crate::updater::details().map(|(label, value)| Row::Info { label, value });
             let mut out = vec![
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                version,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                source,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                updates,
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 Row::Info { label: t!("Aurora version").into(), value: env!("CARGO_PKG_VERSION").into() },
                 Row::Info { label: t!("Mode").into(), value: mode.into() },
                 Row::Info { label: t!("Session").into(), value: bp.sys_status.session_label.clone() },

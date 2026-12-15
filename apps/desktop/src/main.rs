@@ -34,6 +34,7 @@ mod hyprland;
 mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
+#[cfg_attr(all(target_os = "linux", target_arch = "aarch64"), path = "odin_updater.rs")]
 mod updater;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
