@@ -126,6 +126,19 @@ impl Extension for Downloads {
                 self.regions = Some(list.clone());
                 self.probing = false;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::GameStarted { app_id } if !self.settings.while_playing => {
+                if let Some((_, job)) = ctx.state.held.worker() {
+                    ctx.send(client::Command::GameDownloadPause { job, game: *app_id, playing: true });
+                }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::GameStopped { app_id } => {
+                if let Some((_, job)) = ctx.state.held.worker() {
+                    ctx.send(client::Command::GameDownloadPause { job, game: *app_id, playing: false });
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::GameStarted { .. } if !self.settings.while_playing => {
                 for (id, d) in &ctx.state.downloads {
                     if matches!(d.phase, model::DownloadPhase::Downloading | model::DownloadPhase::Checking) && !d.paused {
@@ -137,6 +150,7 @@ impl Extension for Downloads {
                     ctx.toast(t!("Downloads paused while you play"));
                 }
             }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::GameStopped { .. } => {
                 for id in self.auto_paused.drain(..) {
                     ctx.send(client::Command::ResumeDownload { app_id: id });
@@ -170,7 +184,7 @@ impl Extension for Downloads {
                 queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
                 w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let clear = ctx.state.held.rows.is_empty() && held_ui::warning(&ctx.state.held).is_none();
+                let clear = ctx.state.held.is_empty() && held_ui::warning(&ctx.state.held).is_none();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let clear = true;
                 if queue.is_empty() && clear {
@@ -322,7 +336,8 @@ impl Downloads {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if d.paused {
                             if let Some(reason) = held_ui::pause_error(&ctx.state.held, d.app_id) {
-                                ui.label(w::text(reason, 13.0, t.danger));
+                                let color = if ctx.state.held.paused_for_game(d.app_id) { t.text_dim } else { t.danger };
+                                ui.label(w::text(reason, 13.0, color));
                             }
                         }
                     });
@@ -749,22 +764,103 @@ pub(crate) mod held_ui {
     }
 
     pub(crate) fn pause_error(queue: &Queue, id: model::AppId) -> Option<String> {
+        if queue.paused_for_game(id) { return Some(t!("Downloads paused while you play").to_owned()); }
         let (_, error) = queue.paused.filter(|(app, _)| *app == id)?;
         Some(format!("{} · {}  {}", t!("Paused"), install_storage::message(error), t!("Resume checks the original drive. Cancel may delete partial files.")))
     }
 
+    #[derive(Clone, Copy)]
+    struct Seen {
+        frame: u64,
+        owner: model::SteamId,
+        big_picture: bool,
+        stamp: Option<crate::odin_resume::InputStamp>,
+        focused: bool,
+    }
+
+    impl Seen {
+        fn continues(self, next: Self) -> bool {
+            self.owner == next.owner && self.big_picture == next.big_picture && self.focused && next.focused
+                && self.stamp == next.stamp && (self.frame..=self.frame.saturating_add(1)).contains(&next.frame)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn confirmation_requires_same_account_mode_focus_frame_and_wake() {
+        let (input, change) = crate::odin_resume::Input::test_pair();
+        let old = Seen { frame: 12, owner: 50, focused: true, big_picture: true, stamp: Some(input.stamp()) };
+        assert!(old.continues(Seen { frame: 13, ..old }));
+        assert!(!old.continues(Seen { frame: 14, ..old }));
+        assert!(!old.continues(Seen { owner: 51, ..old }));
+        assert!(!old.continues(Seen { big_picture: false, ..old }));
+        assert!(!old.continues(Seen { focused: false, ..old }));
+        change(crate::odin_resume::Action::PrepareForSleep);
+        change(crate::odin_resume::Action::Resume);
+        assert!(!old.continues(Seen { stamp: Some(input.stamp()), ..old }));
+    }
+
+    pub(crate) struct Visit {
+        pub id: u64,
+        seen: Seen,
+        input: Option<crate::odin_resume::Input>,
+    }
+
+    // A page that did not draw this frame must not retain an in-flight
+    // authorization, even when a response is still waiting in the channel.
+    pub(crate) fn finish(ctx: &egui::Context, state: &client::State) {
+        if state.held.is_empty() { return; }
+        let frame = ctx.cumulative_frame_nr();
+        let key = egui::Id::unique("download-confirmation-view");
+        ctx.data_mut(|d| {
+            if d.get_temp::<Seen>(key).is_some_and(|previous| previous.frame != frame) {
+                d.remove::<Seen>(key);
+                state.held.leave();
+            }
+        });
+    }
+
+    pub(crate) fn enter(ctx: &egui::Context, state: &client::State, big_picture: bool) -> Visit {
+        let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(egui::Id::NULL));
+        let seen = Seen {
+            frame: ctx.cumulative_frame_nr(), owner: state.steam_id, big_picture,
+            stamp: input.as_ref().map(|i| i.stamp()), focused: crate::bigpicture::handoff::focused(ctx),
+        };
+        let key = egui::Id::unique("download-confirmation-view");
+        let continued = ctx.data_mut(|d| {
+            let old = d.get_temp::<Seen>(key);
+            d.insert_temp(key, seen);
+            old.is_some_and(|last| last.continues(seen))
+        });
+        if !continued { state.held.leave(); }
+        Visit { id: state.held.visit(), seen, input }
+    }
+
+    impl Visit {
+        pub(crate) fn send(&self, cmd: client::Command, enqueue: impl FnOnce(client::Command)) {
+            if !self.seen.focused { return; }
+            if let (Some(input), Some(stamp)) = (&self.input, self.seen.stamp) {
+                let _ = input.if_current(stamp, || enqueue(cmd));
+            } else {
+                enqueue(cmd);
+            }
+        }
+    }
+
     pub(crate) struct View {
+        pub ticket: u64,
+        pub row_id: u64,
         pub title: String,
         pub detail: String,
         pub location: String,
         pub buttons: Vec<(Action, &'static str)>,
     }
 
-    pub(crate) fn view(state: &client::State, row: &Row) -> View {
+    fn view(state: &client::State, row: &Row, visit: u64) -> View {
         let req = &row.request;
         let title = format!("{}  #{}", state.app_name(req.app_id).unwrap_or_default(), req.app_id);
         let mut location = req.library.display().to_string();
-        let (detail, buttons) = match &row.step {
+        let (detail, buttons) = match row.step(visit) {
             Step::Review(target) => {
                 let (canonical, mount) = target.location();
                 location = format!("{} → {}   [{}]", location, canonical.join("steamapps/common").join(target.folder()).display(), mount.display());
@@ -776,8 +872,13 @@ pub(crate) mod held_ui {
             Step::Idle => {
                 let reason = match &row.reason {
                     Reason::Saved => t!("Waiting for the library or automatic downloads").to_string(),
+                    Reason::PausedFailure(reason) => {
+                        let text = t!("Download failed while paused. Review before resuming.");
+                        reason.as_ref().map_or_else(|| text.to_owned(), |r| format!("{}  {}", text, install_storage::failure(r)))
+                    }
                     Reason::Paused => t!("Paused").to_string(),
                     Reason::Legacy => t!("Original location unverified. Remove this task and choose a library again.").to_string(),
+                    Reason::ReleaseChanged => t!("Version changed or skipped. Check automatic updates or choose a new download.").to_string(),
                     Reason::NotReady => t!("Check your connection, game access and pending file operations.").to_string(),
                     Reason::Storage(text) => install_storage::failure(text),
                 };
@@ -790,7 +891,32 @@ pub(crate) mod held_ui {
         let detail = if row.commit_failed {
             format!("{}  {}", t!("Could not save. The task is still on hold. Try again."), detail)
         } else { detail };
-        View { title, detail, location, buttons }
+        View { title, detail, location, buttons, ticket: row.ticket, row_id: row.row_id }
+    }
+
+    pub(crate) fn cards(state: &client::State, visit: u64) -> impl Iterator<Item = View> + '_ {
+        let held = &state.held;
+        let rows = held.rows.iter().map(move |row| view(state, row, visit));
+        let skipped = held.skipped().map(move |item| {
+            let title = format!("{}  #{}", state.app_name(item.app_id).unwrap_or_default(), item.app_id);
+            let location = item.releases.iter().map(|r| format!("{} · #{}", r.branch, r.build_id))
+                .collect::<Vec<_>>().join("  /  ");
+            let (detail, buttons) = if item.confirming(visit) {
+                (t!("Clear all skips for this game? Canceled tasks stay removed. The next check may download an update."),
+                    vec![(Action::Back, t!("Back")), (Action::Enable, t!("Resume automatic updates"))])
+            } else {
+                let reason = if !item.unknown {
+                    t!("Skipped versions are listed below. Other verified versions can update automatically.")
+                } else {
+                    t!("Canceled version unknown. Automatic updates for this game are paused.")
+                };
+                (reason, vec![(Action::AskEnable, t!("Resume automatic updates"))])
+            };
+            let detail = if item.commit_failed { format!("{}  {}", t!("Could not save. The task is still on hold. Try again."), detail) }
+                else { detail.to_owned() };
+            View { title, detail, location, buttons, ticket: item.ticket, row_id: item.row_id }
+        });
+        rows.chain(skipped)
     }
 
     pub(super) fn desktop(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -802,12 +928,12 @@ pub(crate) mod held_ui {
                 send = Some(client::Command::RetryQueueSave);
             }
         }
-        if !held.rows.is_empty() {
+        if !held.is_empty() {
             w::section(ui, t, t!("Downloads on hold"), None);
         }
-        for row in &held.rows {
-            let card = view(ctx.state, row);
-            ui.push_id(("held", row.ticket), |ui| {
+        let visit = enter(ui.ctx(), ctx.state, false);
+        for card in cards(ctx.state, visit.id) {
+            ui.push_id(("held", card.ticket), |ui| {
                 w::card(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(w::text_bold(&card.title, 16.0, t.text));
@@ -816,7 +942,7 @@ pub(crate) mod held_ui {
                     ui.horizontal_wrapped(|ui| {
                         for (action, label) in card.buttons {
                             if w::button(ui, t, None, label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                                send = Some(client::Command::HeldDownload { ticket: row.ticket, action });
+                                send = Some(client::Command::HeldDownload { ticket: card.ticket, visit: visit.id, action });
                             }
                         }
                     });
@@ -824,6 +950,6 @@ pub(crate) mod held_ui {
             });
             ui.add_space(8.0);
         }
-        if let Some(cmd) = send { ctx.send(cmd); }
+        if let Some(cmd) = send { visit.send(cmd, |cmd| ctx.send(cmd)); }
     }
 }

@@ -30,7 +30,7 @@ impl LoginEvents {
             if account_event(&event) {
                 scoped(event);
             } else {
-                // Storage, downloads, unrelated errors and other work retain
+                // Storage, unrelated errors and other work retain
                 // their existing lifetime. Chat jobs also scope generic errors
                 // by receiving the dedicated chat sink above.
                 forward(event);
@@ -65,6 +65,9 @@ fn account_event(event: &Event) -> bool {
             | ConnectionError { .. }
             | Link(_)
             | AccountInfo { .. }
+            | Download(_)
+            | DownloadQueue(_)
+            | DownloadFinished { .. }
             | Friends(_)
             | Personas(_)
             | RecentPlayers(_)
@@ -162,6 +165,21 @@ mod tests {
             ));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn retired_download_events_do_not_repopulate_another_login() {
+        let (out, rx) = recorder();
+        let generation = LoginEvents::new(&out);
+        let old = generation.events.clone();
+        drop(generation);
+        let next = LoginEvents::new(&out);
+        old(Event::Download(Default::default()));
+        old(Event::DownloadQueue(vec![17]));
+        old(Event::DownloadFinished { app_id: 17, result: Ok(String::new()) });
+        (next.events)(Event::DownloadQueue(vec![18]));
+        assert!(matches!(rx.try_recv(), Ok(Event::DownloadQueue(q)) if q == vec![18]));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

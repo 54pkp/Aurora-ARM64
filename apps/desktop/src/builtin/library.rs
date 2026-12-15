@@ -417,6 +417,9 @@ pub struct Library {
     cloud_hold: Option<CloudHold>,
     flags: Option<super::settings::SharedFlags>,
     /// Updates already queued automatically this session.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    auto_queued: BTreeMap<AppId, Option<client::download::auto_guard::Release>>,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     auto_queued: BTreeSet<AppId>,
     /// Games whose cloud usage was looked up this session.
     cloud_checked: BTreeSet<AppId>,
@@ -555,6 +558,8 @@ impl Extension for Library {
                 Err(e) => ctx.toast(i18n::tr_dyn(e)),
             },
             client::Event::LoggedIn { steam_id, .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.account != Some(*steam_id) { self.auto_queued.clear(); }
                 self.cloud_hold = None;
                 self.family_loading = false;
                 self.preferred_copy = None;
@@ -591,6 +596,14 @@ impl Extension for Library {
             client::Event::Apps(_) => {
                 self.send_cloud_settings(ctx);
                 self.auto_update(ctx);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::HeldDownloads { owner, state } if *owner == ctx.state.steam_id => {
+                for item in state.skipped() {
+                    if self.auto_queued.get(&item.app_id).is_some_and(|next| item.blocks(next.as_ref())) {
+                        self.auto_queued.remove(&item.app_id);
+                    }
+                }
             }
             client::Event::GameStopped { .. } => self.auto_update(ctx),
             client::Event::RelaunchForSteamDrm { app_id } => {
@@ -1373,20 +1386,39 @@ impl Library {
         if !on || ctx.state.apps.is_none() {
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !ctx.state.held.catalog_ready { return; }
         let due: Vec<(AppId, std::path::PathBuf)> = ctx
             .local
             .games
             .iter()
-            .filter(|g| g.state == model::InstallState::UpdateRequired)
+            .filter(|g| {
+                if g.state == model::InstallState::UpdateRequired { return true; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if g.state == model::InstallState::Installed && ctx.state.held.has_skip(g.app_id) {
+                    // A canceled update can leave StateFlags at Installed.
+                    // Compare this installation with its exact configured branch.
+                    let (build, installed) = local::manage::installed_build(g);
+                    let branch = self.games.get(&g.app_id).map(|s| s.branch.as_str())
+                        .filter(|s| !s.is_empty()).unwrap_or(&installed);
+                    let next = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id))
+                        .and_then(|app| client::download::auto_guard::Release::lookup(branch, &app.branches));
+                    return build != 0 && next.is_some_and(|r| r.build_id != build || r.branch != installed);
+                }
+                false
+            })
             .filter(|g| self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1))
-            .filter(|g| !ctx.state.downloads.contains_key(&g.app_id) && !ctx.state.download_queue.contains(&g.app_id))
+            .filter(|g| !ctx.state.download_queue.contains(&g.app_id))
             .filter(|g| {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { !ctx.state.held.skip_auto(g.app_id) }
+                {
+                    !ctx.state.held.has(g.app_id) && !ctx.state.held.unreadable &&
+                        ctx.state.downloads.get(&g.app_id).is_none_or(|d|
+                            matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+                }
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                { let _ = g; true }
+                { !ctx.state.downloads.contains_key(&g.app_id) && self.auto_queued.insert(g.app_id) }
             })
-            .filter(|g| self.auto_queued.insert(g.app_id))
             .map(|g| (g.app_id, g.library.clone()))
             .collect();
         for (id, lib) in due {
@@ -3271,6 +3303,21 @@ impl Library {
         }
         let installed = ctx.local.games.iter().find(|g| g.app_id == id && library.as_ref().is_none_or(|root| &g.library == root));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if automatic {
+            let next = owned.and_then(|app| client::download::auto_guard::Release::lookup(&branch, &app.branches));
+            if ctx.state.held.skip_auto(id, next.as_ref()) || self.auto_queued.get(&id) == Some(&next) { return false; }
+            if s.branch.is_empty() && ctx.state.held.has_skip(id) {
+                let Some(game) = installed else { return false };
+                let (build, installed_branch) = local::manage::installed_build(game);
+                if build == 0 || branch != installed_branch { return false; }
+            }
+            self.auto_queued.insert(id, next);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (library, target) = {
             use client::download::odin::Target;
             use local::odin_storage::StorageError;
@@ -3305,7 +3352,9 @@ impl Library {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let library = library.or_else(|| installed.map(|g| g.library.clone())).or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
         let request = client::download::InstallRequest {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

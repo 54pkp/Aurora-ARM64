@@ -11,6 +11,8 @@ use std::sync::atomic::Ordering;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub mod auto_guard;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod held;
 

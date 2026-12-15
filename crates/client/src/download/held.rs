@@ -2,9 +2,11 @@
 //! Worker failures enter here only via Failure.storage. Persisted text is
 //! display-only and never authorizes a retry.
 use super::{AppId, InstallRequest, odin::Target};
+use super::auto_guard::{Release, blocked};
 use local::odin_storage::StorageError;
 use serde_json::Value;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +14,8 @@ pub enum Action {
     Review,
     Confirm,
     AskRemove,
+    AskEnable,
+    Enable,
     Remove,
     Back,
 }
@@ -20,9 +24,11 @@ pub enum Action {
 pub enum Reason {
     Saved,
     Paused,
+    PausedFailure(Option<String>),
     Legacy,
     Storage(String),
     NotReady,
+    ReleaseChanged,
 }
 
 #[derive(Clone, Debug)]
@@ -40,13 +46,57 @@ pub struct Row {
     pub row_id: u64,
     pub ticket: u64,
     pub commit_failed: bool,
+    prompt: u64,
 }
 
-fn ticket() -> u64 {
+pub(crate) fn ticket() -> u64 {
     // Process-wide, never persisted. A stale button cannot act on a new
     // session's download even for the same account and app.
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Row {
+    pub fn step(&self, visit: u64) -> &Step {
+        if self.prompt == visit { &self.step } else { &Step::Idle }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Skipped {
+    pub app_id: AppId,
+    pub row_id: u64,
+    pub releases: Vec<Release>,
+    pub unknown: bool,
+    pub ticket: u64,
+    pub commit_failed: bool,
+    prompt: Option<u64>,
+}
+
+impl Skipped {
+    pub fn blocks(&self, proposed: Option<&Release>) -> bool {
+        self.unknown || self.releases.iter().any(|r| blocked(Some(r), proposed))
+    }
+
+    pub fn confirming(&self, visit: u64) -> bool {
+        self.prompt == Some(visit)
+    }
+}
+
+fn frozen(req: &InstallRequest) -> Option<&Release> {
+    req.target.as_ref()?.release.as_ref().filter(|r| r.valid_for(&req.branch))
+}
+
+// Only distinct, explicit user cancellations consume slots. Neither
+// catalog refreshes nor attempts, failures, or restarts age these records.
+const RELEASES_PER_APP: usize = 8;
+
+#[derive(Clone, Debug)]
+struct Worker {
+    app_id: AppId,
+    job: u64,
+    games: std::collections::BTreeSet<AppId>,
+    manual_pause: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,7 +106,15 @@ pub struct Queue {
     pub unsaved: bool,
     pub unreadable: bool,
     pub damaged: bool,
-    dismissed: BTreeSet<AppId>,
+    dismissed: BTreeMap<AppId, Skipped>,
+    // Manual and restored jobs do not pass through the UI's auto_queued.
+    // Deduplicate non-storage failures for this login only.
+    failed: BTreeMap<AppId, Option<Release>>,
+    worker: Option<Worker>,
+    // Only this transient counter is shared between session and UI snapshots.
+    visit: Arc<AtomicU64>,
+    pub catalog_ready: bool,
+    pub(crate) catalog_generation: u64,
     unknown: Vec<Value>,
 }
 
@@ -65,26 +123,196 @@ impl Queue {
         self.rows.iter().any(|row| row.request.app_id == id)
     }
 
-    pub fn skip_auto(&self, id: AppId) -> bool {
-        self.has(id) || self.dismissed.contains(&id) || self.unreadable
+    pub fn visit(&self) -> u64 {
+        self.visit.load(Ordering::Acquire)
     }
 
-    pub(crate) fn admit(&mut self, id: AppId, automatic: bool) -> bool {
-        if self.has(id) || (automatic && self.skip_auto(id)) {
-            return false;
+    pub fn leave(&self) {
+        self.visit.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn has_skip(&self, id: AppId) -> bool {
+        self.dismissed.contains_key(&id)
+    }
+
+    pub fn skipped(&self) -> impl Iterator<Item = &Skipped> {
+        self.dismissed.values()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.dismissed.is_empty()
+    }
+
+    pub fn skip_auto(&self, id: AppId, release: Option<&Release>) -> bool {
+        self.has(id) || self.unreadable
+            || self.failed.get(&id).is_some_and(|last| blocked(last.as_ref(), release))
+            || self.dismissed.get(&id)
+            .is_some_and(|skip| !self.catalog_ready || skip.blocks(release))
+    }
+
+    pub(crate) fn admit_manual(&self, req: &mut InstallRequest, app: Option<&model::OwnedApp>) -> bool {
+        if self.has(req.app_id) { return false; }
+        self.pin(req, app);
+        if let Some(mark) = self.dismissed.get(&req.app_id) {
+            if frozen(req).is_some() {
+                if let Some(target) = req.target.as_mut() { target.retry = Some(mark.row_id); }
+            }
         }
-        self.dismissed.remove(&id);
         true
     }
 
-    pub(crate) fn dismiss(&mut self, id: AppId) {
-        self.dismissed.insert(id);
+    fn suppress(&mut self, app_id: AppId, release: Option<Release>) {
+        let row_id = ticket();
+        let mut item = self.dismissed.remove(&app_id).unwrap_or(Skipped {
+            app_id, row_id, releases: Vec::new(), unknown: false, ticket: row_id,
+            commit_failed: false, prompt: None,
+        });
+        match release {
+            Some(tag) => {
+                item.releases.retain(|r| r != &tag);
+                if item.releases.len() == RELEASES_PER_APP { item.releases.remove(0); }
+                item.releases.push(tag);
+            }
+            None => item.unknown = true,
+        }
+        // A new cancellation invalidates all outstanding acknowledgements.
+        item.row_id = row_id;
+        item.ticket = row_id;
+        item.commit_failed = false;
+        item.prompt = None;
+        self.dismissed.insert(app_id, item);
     }
 
-    pub(crate) fn hold(&mut self, request: InstallRequest, reason: Reason) {
+    pub(crate) fn dismiss(&mut self, req: &InstallRequest) {
+        self.suppress(req.app_id, frozen(req).cloned());
+    }
+
+    pub(crate) fn release(&self, req: &InstallRequest, app: Option<&model::OwnedApp>) -> Option<Release> {
+        let app = app.filter(|app| self.catalog_ready && app.app_id == req.app_id)?;
+        Release::lookup(&req.branch, &app.branches)
+    }
+
+    pub(crate) fn pin(&self, req: &mut InstallRequest, app: Option<&model::OwnedApp>) {
+        let release = self.release(req, app);
+        if let Some(target) = &mut req.target {
+            target.release = release;
+            target.retry = None;
+        }
+    }
+
+    fn allowed(&self, req: &InstallRequest, now: Option<&Release>, manual: bool) -> bool {
+        let pinned = frozen(req);
+        if pinned.is_some() && pinned != now { return false; }
+        let Some(mark) = self.dismissed.get(&req.app_id) else { return true };
+        if !self.catalog_ready || pinned.is_none() { return false; }
+        let retry = req.target.as_ref().and_then(|t| t.retry);
+        !mark.blocks(now) || (manual && retry == Some(mark.row_id))
+    }
+
+    /// Reviewing a storage location never grants permission to retry a
+    /// skipped version. A changed release needs a separate user decision.
+    pub(crate) fn review_current(&mut self, key: u64, apps: &std::collections::HashMap<AppId, model::OwnedApp>) -> bool {
+        let Some(index) = self.rows.iter().position(|row| row.ticket == key) else { return false };
+        let req = &self.rows[index].request;
+        let now = self.release(req, apps.get(&req.app_id));
+        if self.allowed(req, now.as_ref(), false) { return true; }
+        let row = &mut self.rows[index];
+        row.reason = Reason::ReleaseChanged;
+        row.step = Step::Idle;
+        row.ticket = ticket();
+        row.commit_failed = false;
+        false
+    }
+
+    pub(crate) fn dispatch(&mut self, req: &mut InstallRequest, app: &model::OwnedApp) -> bool {
+        let now = self.release(req, Some(app));
+        if !self.catalog_ready || req.app_id != app.app_id || !self.allowed(req, now.as_ref(), true) {
+            return false;
+        }
+        if let Some(target) = &mut req.target { target.release = now; }
+        self.worker = Some(Worker { app_id: req.app_id, job: ticket(), games: Default::default(), manual_pause: false });
+        true
+    }
+
+    /// The worker's Ok follows successful manifest publication. A progress
+    /// tick, a newer catalog or a late Ok after cancel cannot clear a mark.
+    pub(crate) fn finish(&mut self, id: AppId, active: Option<&InstallRequest>, success: bool) {
+        if !self.worker.as_ref().is_some_and(|w| w.app_id == id) { return; }
+        self.worker = None;
+        let Some(req) = active.filter(|r| success && r.app_id == id) else { return };
+        self.failed.remove(&id);
+        let Some(done) = frozen(req) else { return };
+        let Some(mark) = self.dismissed.get_mut(&id) else { return };
+        if req.target.as_ref().and_then(|t| t.retry) != Some(mark.row_id) || !mark.releases.contains(done) {
+            return;
+        }
+        mark.releases.retain(|r| r != done);
+        if mark.releases.is_empty() && !mark.unknown {
+            self.dismissed.remove(&id);
+        } else {
+            mark.ticket = ticket();
+            mark.prompt = None;
+            mark.commit_failed = false;
+        }
+    }
+
+    /// The worker can fail while paused (including before its first progress
+    /// tick). Manual intent survives failures even if Progress was reset.
+    pub(crate) fn complete(&mut self, id: AppId, req: Option<&InstallRequest>,
+        result: Result<(), Option<StorageError>>) {
+        if !self.worker.as_ref().is_some_and(|w| w.app_id == id) { return; }
+        let paused = self.manually_paused(id);
+        let previous = self.paused.take().filter(|(app, _)| *app == id).map(|(_, e)| e);
+        self.finish(id, req, result.is_ok());
+        if let (Err(storage), Some(req)) = (result, req.filter(|r| r.app_id == id)) {
+            if paused {
+                let detail = storage.or(previous).map(|e| e.to_string());
+                self.hold(req.clone(), Reason::PausedFailure(detail));
+            } else if let Some(error) = storage {
+                self.hold(req.clone(), Reason::Storage(error.to_string()));
+            } else {
+                self.failed.insert(id, frozen(req).cloned());
+            }
+        }
+    }
+
+    pub fn worker(&self) -> Option<(AppId, u64)> {
+        self.worker.as_ref().map(|w| (w.app_id, w.job))
+    }
+
+    pub fn paused_for_game(&self, id: AppId) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.app_id == id && !w.games.is_empty())
+    }
+
+    pub(crate) fn manually_paused(&self, id: AppId) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.app_id == id && w.manual_pause)
+    }
+
+    pub(crate) fn manual_control(&mut self, id: AppId, paused: bool) {
+        if let Some(w) = self.worker.as_mut().filter(|w| w.app_id == id) {
+            w.games.clear();
+            w.manual_pause = paused;
+        }
+    }
+
+    /// Only the exact worker actually paused for play may be resumed at
+    /// game exit. User actions supersede all outstanding automatic pauses.
+    pub(crate) fn game_pause(&mut self, job: u64, game: AppId, playing: bool, paused: bool) -> bool {
+        let Some(w) = self.worker.as_mut().filter(|w| w.job == job) else { return false };
+        if playing {
+            if w.manual_pause || (paused && w.games.is_empty()) { return false; }
+            w.games.insert(game);
+            !paused
+        } else {
+            w.games.remove(&game) && w.games.is_empty() && paused
+        }
+    }
+
+    pub(crate) fn hold(&mut self, mut request: InstallRequest, reason: Reason) {
+        if let Some(t) = request.target.as_mut() { t.retry = None; }
         let reason = if request.target.is_none() { Reason::Legacy } else { reason };
         let row_id = ticket();
-        self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false });
+        self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false, prompt: 0 });
     }
 
     pub(crate) fn load(input: std::io::Result<Vec<u8>>) -> Self {
@@ -99,8 +327,10 @@ impl Queue {
         let mut state = Self::default();
         for item in serde_json::from_slice::<Vec<Value>>(bytes).ok()? {
             if let Some(id) = item.get("skip_auto").and_then(Value::as_u64).and_then(|id| AppId::try_from(id).ok()) {
-                if item.as_object().is_some_and(|obj| obj.len() == 1) {
-                    state.dismiss(id);
+                if item.get("app_id").is_none() {
+                    let release = item.get("release").and_then(|v| serde_json::from_value::<Release>(v.clone()).ok())
+                        .filter(|r| r.valid_for(&r.branch));
+                    state.suppress(id, release);
                     continue;
                 }
             }
@@ -119,7 +349,10 @@ impl Queue {
             let reason = match item.get("held") {
                 None if req.target.as_ref().is_some_and(Target::restorable) => Reason::Saved,
                 None => Reason::Storage(StorageError::ConfirmationRequired.to_string()),
+                Some(value) if value == "paused_failed" => Reason::PausedFailure(
+                    item.get("pause_storage").and_then(Value::as_str).map(str::to_owned)),
                 Some(value) if value == "paused" => Reason::Paused,
+                Some(value) if value == "version" => Reason::ReleaseChanged,
                 Some(value) if value == "waiting" => Reason::NotReady,
                 Some(value) => Reason::Storage(value.as_str().map(str::to_owned)
                     .unwrap_or_else(|| StorageError::ConfirmationRequired.to_string())),
@@ -148,35 +381,53 @@ impl Queue {
             let mut item = serde_json::to_value(&row.request)?;
             match &row.reason {
                 Reason::Saved if matches!(row.step, Step::Idle) => {}
+                Reason::PausedFailure(detail) => {
+                    item["held"] = "paused_failed".into();
+                    if let Some(error) = detail { item["pause_storage"] = error.clone().into(); }
+                }
                 Reason::Paused => item["held"] = "paused".into(),
+                Reason::ReleaseChanged => item["held"] = "version".into(),
                 Reason::Storage(reason) => item["held"] = reason.clone().into(),
                 _ => item["held"] = "waiting".into(),
             }
             list.push(item);
         }
-        for id in &self.dismissed {
-            list.push(serde_json::json!({"skip_auto": id}));
+        for skip in self.skipped() {
+            if skip.unknown { list.push(serde_json::json!({"skip_auto": skip.app_id})); }
+            for release in &skip.releases {
+                list.push(serde_json::json!({"skip_auto": skip.app_id, "release": release}));
+            }
         }
         list.extend_from_slice(&self.unknown);
         Ok(serde_json::to_vec_pretty(&list)?)
     }
 
     pub(crate) fn restore(&mut self, queue: &mut VecDeque<InstallRequest>, eligible: impl Fn(AppId) -> bool) {
+        // A duplicate can precede its paused sibling in an old snapshot.
+        // Keep ambiguous entries for explicit review in either order.
+        let mut seen = std::collections::BTreeSet::new();
+        let duplicates: std::collections::BTreeSet<_> = self.rows.iter()
+            .map(|r| r.request.app_id).filter(|id| !seen.insert(*id)).collect();
         for mut row in std::mem::take(&mut self.rows) {
             if matches!(row.reason, Reason::Saved) && matches!(row.step, Step::Idle) {
-                if eligible(row.request.app_id) && !self.skip_auto(row.request.app_id)
+                if !duplicates.contains(&row.request.app_id) && eligible(row.request.app_id)
+                    && !self.skip_auto(row.request.app_id, frozen(&row.request))
                     && !queue.iter().any(|q| q.app_id == row.request.app_id)
                 {
                     queue.push_back(row.request);
                     continue;
                 }
-                row.reason = Reason::NotReady;
+                row.reason = if self.has_skip(row.request.app_id) { Reason::ReleaseChanged } else { Reason::NotReady };
             }
             self.rows.push(row);
         }
     }
 
     pub(crate) fn reject_commit(&mut self, key: u64) {
+        if let Some(skip) = self.dismissed.values_mut().find(|skip| skip.ticket == key) {
+            skip.ticket = ticket();
+            skip.commit_failed = true;
+        }
         if let Some(row) = self.rows.iter_mut().find(|row| row.ticket == key) {
             row.ticket = ticket();
             row.commit_failed = true;
@@ -184,16 +435,38 @@ impl Queue {
     }
 
     // The caller durably commits a changed queue before dispatching the worker.
-    pub(crate) fn resolve(&mut self, key: u64, action: Action, ready: bool, queue: &mut VecDeque<InstallRequest>) -> bool {
+    pub(crate) fn resolve(&mut self, key: u64, visit: u64, action: Action, ready: bool, queue: &mut VecDeque<InstallRequest>) -> bool {
+        if self.visit() != visit { return false; }
+        if let Some(skip) = self.dismissed.values_mut().find(|s| s.ticket == key) {
+            let id = skip.app_id;
+            match action {
+                Action::AskEnable => skip.prompt = Some(visit),
+                Action::Back => skip.prompt = None,
+                Action::Enable if skip.confirming(visit) => {
+                    // Do not enqueue a request or trigger a scan here.
+                    self.failed.remove(&id);
+                    self.dismissed.remove(&id);
+                    return true;
+                }
+                _ => return false,
+            }
+            skip.commit_failed = false;
+            skip.ticket = ticket();
+            return false;
+        }
         let Some(index) = self.rows.iter().position(|r| r.ticket == key) else { return false };
         let row = &mut self.rows[index];
+        if row.prompt != visit {
+            row.prompt = visit;
+            row.step = Step::Idle;
+        }
         let id = row.request.app_id;
         match (action, &row.step) {
             (Action::AskRemove, Step::Idle) => row.step = Step::Removing,
             (Action::Back, _) => row.step = Step::Idle,
             (Action::Remove, Step::Removing) => {
-                self.rows.remove(index);
-                self.dismiss(id);
+                let removed = self.rows.remove(index);
+                self.dismiss(&removed.request);
                 return true;
             }
             (Action::Review, Step::Idle) if row.request.target.is_some() => {
@@ -214,7 +487,6 @@ impl Queue {
                 } else {
                     row.request.target = Some(candidate.clone());
                     queue.push_back(self.rows.remove(index).request);
-                    self.dismissed.remove(&id);
                     return true;
                 }
                 row.step = Step::Idle;
@@ -224,5 +496,392 @@ impl Queue {
         row.commit_failed = false;
         row.ticket = ticket();
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(branch: &str, build_id: u64) -> model::OwnedApp {
+        model::OwnedApp {
+            app_id: 17, branches: vec![model::Branch { name: branch.into(), build_id, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    // Synthetic identity only. No call to preview, check, the network or a real game library.
+    fn request(branch: &str) -> InstallRequest {
+        serde_json::from_value(serde_json::json!({
+            "app_id":17, "library":"/sample", "steam_root":"/base", "branch":branch,
+            "language":"schinese", "skip_dlc":[],
+            "target":{"library":{
+                "root":"/sample","canonical":"/sample","boot":"fixture","mount":1,
+                "unique_mount":5,"mount_point":"/","device":1,"root_inode":7,"apps_inode":8
+            },"folder":"Example","update":true}
+        })).unwrap()
+    }
+
+    fn live() -> Queue {
+        Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    fn restart(q: &Queue, pending: &VecDeque<InstallRequest>) -> Queue {
+        Queue::load(Ok(q.encode(None, false, pending).unwrap()))
+    }
+
+    fn action(q: &mut Queue, ticket: u64, visit: u64, action: Action) -> bool {
+        let mut pending = VecDeque::new();
+        let committed = q.resolve(ticket, visit, action, false, &mut pending);
+        assert!(pending.is_empty(), "never recreate a removed task");
+        committed
+    }
+
+    #[test]
+    fn ordinary_cancel_survives_restart_without_blocking_a_new_verified_release() {
+        let mut q = live();
+        let mut req = request("beta");
+        q.pin(&mut req, Some(&app("beta", 14)));
+        q.dismiss(&req);
+        let mut q = restart(&q, &VecDeque::new());
+        assert!(q.rows.is_empty());
+        let proposed = |name: &str, build: u64| Release { branch: String::from(name), build_id: build };
+        assert!(q.skip_auto(17, Some(&proposed("beta", 15))), "cached apps do not lift a cancellation");
+        q.catalog_ready = true;
+        assert!(q.skip_auto(17, Some(&proposed("beta", 14))));
+        assert!(q.skip_auto(17, None));
+        assert!(!q.skip_auto(17, Some(&proposed("beta", 15))));
+        assert!(!q.skip_auto(17, Some(&proposed("public", 14))));
+        assert!(!q.skip_auto(18, None));
+    }
+
+    #[test]
+    fn removing_a_failed_worker_uses_its_pinned_build_even_after_refresh() {
+        let mut q = live();
+        let mut req = request("public");
+        q.pin(&mut req, Some(&app("public", 12)));
+        assert!(q.dispatch(&mut req, &app("public", 12)));
+        q.finish(17, Some(&req), false);
+        q.hold(req, Reason::Storage("full".into()));
+        let mut q = restart(&q, &VecDeque::new());
+        let key = q.rows[0].ticket;
+        assert!(!action(&mut q, key, 0, Action::AskRemove));
+        let key = q.rows[0].ticket;
+        assert!(action(&mut q, key, 0, Action::Remove));
+        let skip = q.skipped().next().unwrap();
+        assert_eq!(skip.releases[0].build_id, 12);
+        assert!(q.rows.is_empty());
+    }
+
+    #[test]
+    fn revalidate_before_dispatch_after_waiting_behind_another_game() {
+        let mut q = live();
+        let mut req = request("public");
+        q.pin(&mut req, Some(&app("public", 12)));
+        q.dismiss(&req);
+        q.pin(&mut req, Some(&app("public", 13)));
+        let mut restored = restart(&q, &VecDeque::from([req]));
+        restored.catalog_ready = true;
+        let mut pending = VecDeque::new();
+        restored.restore(&mut pending, |_| true);
+        let mut req = pending.pop_front().unwrap();
+        assert!(!restored.dispatch(&mut req, &app("public", 12)));
+        assert!(!restored.dispatch(&mut req, &app("public", 0)));
+        assert!(!restored.dispatch(&mut req, &app("beta", 13)));
+        assert!(restored.dispatch(&mut req, &app("public", 13)));
+        assert!(restored.has_skip(17));
+    }
+
+    #[test]
+    fn old_or_unreadable_release_requires_explicit_enable_without_enqueue() {
+        for input in [
+            r#"[{"skip_auto":17}]"#,
+            r#"[{"skip_auto":17,"release":{"branch":"beta","build_id":0}}]"#,
+            r#"[{"skip_auto":17,"release":"bad"}]"#,
+        ] {
+            let mut q = Queue::decode(input.as_bytes()).unwrap();
+            q.catalog_ready = true;
+            let candidate = Release::lookup("beta", &app("beta", 45).branches);
+            assert!(q.skip_auto(17, candidate.as_ref()));
+            let key = q.dismissed[&17].ticket;
+            assert!(!action(&mut q, key, 0, Action::Enable));
+            assert!(!action(&mut q, key, 0, Action::AskEnable));
+            assert!(!action(&mut q, key, 0, Action::Enable));
+            let next = q.dismissed[&17].ticket;
+            q.reject_commit(next);
+            assert!(q.dismissed[&17].commit_failed);
+            assert!(!action(&mut q, next, 0, Action::Enable));
+            let current = q.dismissed[&17].ticket;
+            assert!(action(&mut q, current, 0, Action::Enable));
+            assert!(restart(&q, &VecDeque::new()).is_empty());
+        }
+    }
+
+    fn release(build: u64) -> Release { Release { branch: "public".into(), build_id: build } }
+
+    fn marked(build: u64) -> Queue {
+        let mut q = live();
+        q.suppress(17, Some(release(build)));
+        q
+    }
+
+    #[test]
+    fn newer_attempt_dispatch_failure_crash_and_rollback_keep_previous_skip() {
+        let mut q = marked(12);
+        let mut req = request("public");
+        let next = app("public", 13);
+        q.pin(&mut req, Some(&next));
+        assert!(q.dispatch(&mut req, &next));
+        let mut crash = Queue::load(Ok(q.encode(Some(&req), false, &VecDeque::new()).unwrap()));
+        crash.catalog_ready = true;
+        let mut pending = VecDeque::new();
+        crash.restore(&mut pending, |_| true);
+        assert!(!crash.dispatch(&mut pending.pop_front().unwrap(), &app("public", 12)));
+        assert!(crash.skip_auto(17, Some(&release(12))));
+        q.finish(17, Some(&req), false);
+        let mut again = restart(&q, &VecDeque::new());
+        again.catalog_ready = true;
+        assert!(again.skip_auto(17, Some(&release(12))));
+        assert!(!again.skip_auto(17, Some(&release(13))));
+        assert!(again.dispatch(&mut req, &next));
+        again.finish(17, Some(&req), true);
+        assert!(again.skip_auto(17, Some(&release(12))), "success on a different release");
+    }
+
+    #[test]
+    fn explicit_retry_is_ephemeral_and_only_exact_success_clears_it() {
+        let mut q = marked(12);
+        let mut req = request("public");
+        let chosen = app("public", 12);
+        assert!(q.admit_manual(&mut req, Some(&chosen)));
+        assert!(q.has_skip(17));
+        assert!(q.dispatch(&mut req, &chosen));
+        let bytes = q.encode(Some(&req), false, &VecDeque::new()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("\"retry\""));
+        let mut after = Queue::load(Ok(bytes));
+        after.catalog_ready = true;
+        let mut pending = VecDeque::new();
+        after.restore(&mut pending, |_| true);
+        assert!(pending.is_empty() && after.has(17) && after.has_skip(17));
+        q.finish(17, Some(&req), false);
+        assert!(q.has_skip(17));
+        assert!(q.admit_manual(&mut req, Some(&chosen)));
+        assert!(q.dispatch(&mut req, &chosen));
+        q.finish(17, Some(&req), true);
+        assert!(!q.has_skip(17));
+        assert!(restart(&q, &VecDeque::new()).is_empty());
+    }
+
+    #[test]
+    fn stale_success_cannot_clear_new_cancellation_or_unknown_marker() {
+        let mut q = marked(12);
+        let mut req = request("public");
+        let chosen = app("public", 12);
+        q.admit_manual(&mut req, Some(&chosen));
+        assert!(q.dispatch(&mut req, &chosen));
+        q.dismiss(&req);
+        q.finish(17, Some(&req), true);
+        assert!(q.has_skip(17));
+        q.admit_manual(&mut req, Some(&chosen));
+        assert!(q.dispatch(&mut req, &chosen));
+        q.finish(17, None, true);
+        assert!(q.has_skip(17));
+        q.suppress(17, None);
+        q.admit_manual(&mut req, Some(&chosen));
+        assert!(q.dispatch(&mut req, &chosen));
+        q.finish(17, Some(&req), true);
+        assert!(q.dismissed[&17].unknown);
+    }
+
+    #[test]
+    fn multiple_canceled_builds_are_distinct_bounded_and_survive_restart() {
+        let mut q = marked(12);
+        q.suppress(17, Some(release(13)));
+        let mut q = restart(&q, &VecDeque::new());
+        q.catalog_ready = true;
+        assert!(q.skip_auto(17, Some(&release(12))));
+        assert!(q.skip_auto(17, Some(&release(13))));
+        assert!(!q.skip_auto(17, Some(&release(14))));
+        let mut req = request("public");
+        let selected = app("public", 13);
+        q.admit_manual(&mut req, Some(&selected));
+        assert!(q.dispatch(&mut req, &selected));
+        q.finish(17, Some(&req), true);
+        assert!(q.skip_auto(17, Some(&release(12))));
+        assert!(!q.skip_auto(17, Some(&release(13))));
+        for build in 20..60 {
+            q.suppress(17, Some(release(build)));
+            q.suppress(17, Some(release(build)));
+        }
+        let mut q = restart(&q, &VecDeque::new());
+        q.catalog_ready = true;
+        assert_eq!(q.dismissed[&17].releases.len(), RELEASES_PER_APP);
+        assert!(!q.dismissed[&17].unknown);
+        assert!(q.skip_auto(17, Some(&release(59))));
+        assert!(!q.skip_auto(17, Some(&release(60))));
+    }
+
+    #[test]
+    fn paused_restart_and_location_review_do_not_silently_change_build() {
+        let mut q = marked(12);
+        let mut req = request("public");
+        let latest = app("public", 13);
+        q.pin(&mut req, Some(&latest));
+        assert!(q.dispatch(&mut req, &latest));
+        let mut q = Queue::load(Ok(q.encode(Some(&req), true, &VecDeque::new()).unwrap()));
+        q.catalog_ready = true;
+        let mut pending = VecDeque::new();
+        q.restore(&mut pending, |_| true);
+        assert!(pending.is_empty() && matches!(q.rows[0].reason, Reason::Paused));
+        let old = std::collections::HashMap::from([(17, app("public", 12))]);
+        let key = q.rows[0].ticket;
+        assert!(!q.review_current(key, &old));
+        assert!(matches!(q.rows[0].reason, Reason::ReleaseChanged));
+        assert!(q.has_skip(17));
+        assert_ne!(q.rows[0].ticket, key);
+        let current = std::collections::HashMap::from([(17, latest)]);
+        assert!(q.review_current(q.rows[0].ticket, &current));
+        assert!(q.has_skip(17));
+    }
+
+    #[test]
+    fn play_exit_never_overrides_manual_resume_then_pause_or_manual_pause_first() {
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        let (_, job) = q.worker().unwrap();
+        assert!(!q.game_pause(job, 1, true, true), "already paused by the user");
+        assert!(!q.game_pause(job, 1, false, true));
+        assert!(q.game_pause(job, 1, true, false));
+        assert!(q.paused_for_game(17));
+        q.manual_control(17, false); // resume
+        q.manual_control(17, true); // pause
+        assert!(!q.game_pause(job, 1, false, true));
+        assert!(!q.paused_for_game(17));
+        assert!(matches!(Queue::load(Ok(q.encode(Some(&req), true, &VecDeque::new()).unwrap())).rows[0].reason, Reason::Paused));
+    }
+
+    #[test]
+    fn game_pause_is_scoped_to_the_original_worker_and_all_active_games() {
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        let (_, first) = q.worker().unwrap();
+        assert!(q.game_pause(first, 10, true, false));
+        assert!(!q.game_pause(first, 11, true, true));
+        assert!(!q.game_pause(first, 10, false, true));
+        assert!(q.game_pause(first, 11, false, true));
+        assert!(!q.game_pause(first, 11, false, true));
+        assert!(q.game_pause(first, 10, true, false));
+        q.finish(17, None, false);
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        let (_, second) = q.worker().unwrap();
+        assert_ne!(first, second);
+        assert!(!q.game_pause(first, 10, false, true));
+        assert!(!q.game_pause(second, 10, false, true));
+        assert!(!q.game_pause(first, 20, true, false));
+    }
+
+    #[test]
+    fn manual_pause_survives_manifest_network_and_storage_failures_then_restart() {
+        for storage in [None, Some(StorageError::Full)] {
+            let mut q = marked(12);
+            let mut req = request("public");
+            q.pin(&mut req, Some(&app("public", 13)));
+            assert!(q.dispatch(&mut req, &app("public", 13)));
+            let (_, job) = q.worker().unwrap();
+            assert!(q.game_pause(job, 5, true, false));
+            q.manual_control(17, false);
+            q.manual_control(17, true);
+            assert!(q.manually_paused(17));
+            assert!(!q.game_pause(job, 5, false, true));
+            q.complete(17, Some(&req), Err(storage));
+            assert!(q.worker().is_none() && q.has(17));
+            let mut next = restart(&q, &VecDeque::new());
+            next.catalog_ready = true;
+            let mut pending = VecDeque::new();
+            next.restore(&mut pending, |_| true);
+            assert!(pending.is_empty() && next.skip_auto(17, Some(&release(14))));
+            let Reason::PausedFailure(reason) = &next.rows[0].reason else { panic!("lost user pause") };
+            assert_eq!(reason.as_deref(), storage.map(|s| s.to_string()).as_deref());
+            assert_eq!(frozen(&next.rows[0].request), Some(&release(13)));
+            assert!(next.has_skip(17));
+        }
+    }
+
+    #[test]
+    fn transient_error_does_not_auto_repeat_a_manual_job_in_the_same_login() {
+        let mut q = marked(12);
+        let mut req = request("public");
+        let next = app("public", 13);
+        assert!(q.admit_manual(&mut req, Some(&next)));
+        assert!(q.dispatch(&mut req, &next));
+        q.complete(17, Some(&req), Err(None));
+        assert!(q.skip_auto(17, Some(&release(13))));
+        assert!(!q.skip_auto(17, Some(&release(14))));
+        let mut later = restart(&q, &VecDeque::new());
+        later.catalog_ready = true;
+        assert!(later.skip_auto(17, Some(&release(12))));
+        assert!(!later.skip_auto(17, Some(&release(13))));
+        assert!(q.admit_manual(&mut req, Some(&next)));
+        assert!(q.dispatch(&mut req, &next));
+        q.complete(17, Some(&req), Ok(()));
+        assert!(q.skip_auto(17, Some(&release(12))));
+        assert!(!q.skip_auto(17, Some(&release(13))));
+    }
+
+    #[test]
+    fn cancel_after_manual_pause_never_recreates_task_on_late_error() {
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        q.manual_control(17, true);
+        q.dismiss(&req);
+        q.complete(17, None, Err(Some(StorageError::Full)));
+        assert!(!q.has(17) && q.has_skip(17));
+        assert!(!q.skip_auto(17, Some(&release(14))));
+    }
+
+    #[test]
+    fn a_duplicate_saved_job_cannot_bypass_a_paused_job_in_either_order() {
+        for reversed in [false, true] {
+            let mut q = live();
+            q.hold(request("public"), Reason::Saved);
+            q.hold(request("public"), Reason::Paused);
+            if reversed { q.rows.reverse(); }
+            let mut q = restart(&q, &VecDeque::new());
+            q.catalog_ready = true;
+            let mut pending = VecDeque::new();
+            q.restore(&mut pending, |_| true);
+            assert!(pending.is_empty());
+            assert_eq!(q.rows.len(), 2);
+            assert!(q.rows.iter().any(|r| matches!(r.reason, Reason::Paused)));
+        }
+    }
+
+    #[test]
+    fn old_page_or_session_cannot_confirm_another_visit() {
+        let mut q = live();
+        q.hold(request("public"), Reason::Paused);
+        let initial = q.rows[0].ticket;
+        assert!(!action(&mut q, initial, 0, Action::AskRemove));
+        let confirm = q.rows[0].ticket;
+        let ui = q.clone();
+        ui.leave();
+        assert!(matches!(q.rows[0].step(q.visit()), Step::Idle));
+        assert!(!action(&mut q, confirm, 0, Action::Remove));
+        assert!(!action(&mut q, confirm, 1, Action::Remove));
+        let mut next = restart(&q, &VecDeque::new());
+        assert_ne!(next.rows[0].ticket, confirm);
+        assert!(!action(&mut next, confirm, 0, Action::Remove));
+        assert!(next.has(17));
+        next.dismiss(&request("beta"));
+        let key = next.dismissed[&17].ticket;
+        assert!(!action(&mut next, key, 0, Action::AskEnable));
+        let key = next.dismissed[&17].ticket;
+        next.leave();
+        assert!(!action(&mut next, key, 0, Action::Enable));
+        assert!(!action(&mut next, key, 1, Action::Enable));
+        assert!(next.dismissed.contains_key(&17));
     }
 }

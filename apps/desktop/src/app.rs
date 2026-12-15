@@ -661,6 +661,8 @@ impl SteamApp {
     }
 
     fn reset_account_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.state.held.leave();
         // Already queued UI actions may refer to the old account or its dialogs.
         actions.retain(|action| !matches!(action,
             Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
@@ -880,6 +882,8 @@ impl SteamApp {
     }
 
     fn go(&mut self, page: String, arg: Option<String>) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.prefs.page == "downloads" { self.state.held.leave(); }
         self.overlay.desktop_navigation_changed();
         self.registry.navigate(&page, arg.as_deref());
         self.prefs.page = page;
@@ -1288,6 +1292,8 @@ impl SteamApp {
     /// Hide the main window while a tray host can bring it back.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.state.held.leave();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.bigpicture.discard_hidden_input();
         ctx.forget_all_images();
         self.pending_memory_trim = 1;
@@ -1568,6 +1574,7 @@ impl SteamApp {
         let Some(monitor) = &mut self.resume else { return false };
         let Some(action) = monitor.take_action() else { return monitor.preparing() };
         self.bigpicture.invalidate_input(ctx, action.preparing());
+        self.state.held.leave();
         self.bigpicture.system.invalidate_status();
         self.cancel_steam_handoffs();
         self.autoscroll.stop();
@@ -2112,6 +2119,8 @@ impl eframe::App for SteamApp {
         };
         self.registry.tick(env);
         self.apply_actions(&ctx, actions);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::builtin::downloads::held_ui::finish(&ctx, &self.state);
         let keyboard_open = big_picture && if signed_in {
             !launch_dialog && self.bigpicture.osk_open()
         } else {

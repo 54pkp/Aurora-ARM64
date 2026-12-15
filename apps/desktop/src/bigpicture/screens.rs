@@ -2634,7 +2634,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let updates = with_library(f.app, f.actions, |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let clear = f.app.state.held.rows.is_empty() && crate::builtin::downloads::held_ui::warning(&f.app.state.held).is_none();
+    let clear = f.app.state.held.is_empty() && crate::builtin::downloads::held_ui::warning(&f.app.state.held).is_none();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let clear = true;
     if clear && active.is_empty() && queue.is_empty() && updates.is_empty() && completed.is_empty() {
@@ -2725,29 +2725,30 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 y = r.bottom() + 14.0 * s;
             }
         }
-        if !held.rows.is_empty() {
+        if !held.is_empty() {
             heading(ui, f, &mut y, t!("Downloads on hold"));
         }
-        for (n, row) in held.rows.iter().enumerate() {
-            let card = held_ui::view(&f.app.state, row);
+        let visit = held_ui::enter(ui.ctx(), &f.app.state, true);
+        for (n, card) in held_ui::cards(&f.app.state, visit.id).enumerate() {
             paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &card.title, w::font_bold(25.0 * s), f.t.text, width);
             y += 36.0 * s;
             y = paint::wrapped(&p, pos2(left, y), &card.detail, w::font(21.0 * s), f.t.away, width, 4).bottom() + 6.0 * s;
             y = paint::wrapped(&p, pos2(left, y), &card.location, w::font(19.0 * s), f.t.text_dim, width, 256).bottom() + 12.0 * s;
             // Keep the first button under the controller when the row
             // changes. Its next step is Back, never destructive confirmation.
-            let first = Id::unique(("bp-held-first", row.row_id));
+            let first = Id::unique(("bp-held-first", card.row_id));
             let mut x = left;
             let mut bottom = y;
             for (i, (action, label)) in card.buttons.iter().enumerate() {
-                let key = if i == 0 { first } else { Id::unique(("bp-held", row.ticket, i)) };
+                let key = if i == 0 { first } else { Id::unique(("bp-held", card.ticket, i)) };
                 if i == 0 && n == 0 && active.is_empty() { bp.preferred = Some(key); }
                 let wdt = paint::pill_width(ui, false, label, s).max(170.0 * s);
                 if x > left && x + wdt > left + width { x = left; y = bottom + 10.0 * s; }
                 let (rect, hit) = button(bp, ui, f, key, pos2(x, y), wdt, None, label, Kind::Secondary, None);
                 if hit.activated {
                     if !bp.focus.by_pointer { bp.focus.current = Some(first); }
-                    f.app.client.send(Command::HeldDownload { ticket: row.ticket, action: *action });
+                    let command = Command::HeldDownload { ticket: card.ticket, visit: visit.id, action: *action };
+                    visit.send(command, |cmd| f.app.client.send(cmd));
                 }
                 x = rect.right() + 14.0 * s;
                 bottom = bottom.max(rect.bottom());

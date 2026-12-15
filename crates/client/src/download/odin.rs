@@ -13,6 +13,10 @@ pub struct Target {
     library: LibraryId,
     folder: String,
     update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<super::auto_guard::Release>,
+    #[serde(skip)]
+    pub(crate) retry: Option<u64>,
 }
 
 impl Target {
@@ -43,7 +47,7 @@ impl Target {
 
     pub fn new(library: LibraryId, app: &OwnedApp) -> Result<Self, StorageError> {
         let folder = super::install_folder_name(app).map_err(|_| StorageError::UnsafeDirectory)?;
-        let target = Self { library, folder, update: false };
+        let target = Self { library, folder, update: false, release: None, retry: None };
         target.check(app.app_id)?;
         Ok(target)
     }
@@ -55,7 +59,7 @@ impl Target {
         if game.install_dir != game.library.join("steamapps/common").join(folder) {
             return Err(StorageError::UnsafeDirectory);
         }
-        let target = Self { library, folder: folder.to_owned(), update: true };
+        let target = Self { library, folder: folder.to_owned(), update: true, release: None, retry: None };
         target.check(game.app_id)?;
         Ok(target)
     }
