@@ -8,7 +8,7 @@ install_rpms() {
     dnf install -y --setopt=install_weak_deps=false --setopt=tsflags=nodocs \
         --setopt=max_parallel_downloads=10 --setopt=timeout=20 --setopt=retries=4 "$@"
 }
-install_rpms kernel-core kernel-modules-core cpio dbus-daemon dbus-tools kmod \
+install_rpms kernel-core cpio dbus-daemon dbus-tools kmod \
     findutils util-linux wayland-utils /usr/bin/kwin_wayland libxdo \
     mesa-dri-drivers mesa-libEGL mesa-libGL libglvnd-gles mesa-vulkan-drivers \
     libxkbcommon-x11 gtk3 python3 python3-pillow google-noto-sans-cjk-vf-fonts \
@@ -19,7 +19,10 @@ for bin in python3 setpriv wayland-info dbus-run-session dbus-uuidgen \
 done
 rpm -qf /usr/bin/kwin_wayland
 rpm -q kernel-core mesa-dri-drivers
+# Fedora can put the system font caches in /usr instead of /var.
+mkdir -p /var/cache/fontconfig
 fc-cache -f
+fc-match -f '%{family}' sans:lang=zh-cn | grep -qi 'CJK'
 mkdir /vm
 mapfile -t kernels < <(rpm -ql kernel-core | grep '/vmlinuz$')
 test "${#kernels[@]}" -eq 1
@@ -31,7 +34,7 @@ grep '^CONFIG_UDMABUF=' "$config"
 mkdir /vm/modules
 if grep -qx 'CONFIG_UDMABUF=m' "$config"; then
     if ! find "$modules" -name 'udmabuf.ko*' | grep -q .; then
-        install_rpms kernel-modules
+        install_rpms kernel-modules-core kernel-modules
     fi
     depmod "$kver"
     modprobe --set-version "$kver" --show-depends udmabuf > /vm/module-list
