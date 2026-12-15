@@ -88,6 +88,7 @@ pub struct AppFlags {
     /// Pop-ups for new chat messages / Steam notifications.
     pub toast_messages: bool,
     pub toast_notifications: bool,
+    pub do_not_disturb: bool,
     /// Multiple of egui's scroll distance per wheel notch / touchpad move.
     pub scroll_speed: f32,
     /// Glide each mouse-wheel notch over a few frames (off: jump at once).
@@ -422,6 +423,7 @@ pub(crate) fn switch(ui: &mut Ui, t: &Theme, title: &str, body: &str, value: &mu
 fn notifications(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
     w::page_title(ui, t, t!("Notifications"), None);
     let mut f = *flags.lock().unwrap();
+    switch(ui, t, t!("Do Not Disturb"), t!("Pause chat, Steam and achievement pop-ups without changing the settings below."), &mut f.do_not_disturb);
     switch(ui, t, t!("New chat messages"), t!("Show a pop-up when a friend messages you."), &mut f.toast_messages);
     switch(ui, t, t!("Steam notifications"), t!("Show a pop-up for gifts, items, friend requests, sales and more."), &mut f.toast_notifications);
     *flags.lock().unwrap() = f;

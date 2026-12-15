@@ -975,8 +975,7 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
 }
 
 fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>) -> bool {
-    let data = f.app.state.notifications.as_ref();
-    let unread = data.map_or(0, |n| n.unread);
+    let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     rows.heading(&t!("{n} unread", n = unread));
     rows.gap(4.0);
     if unread > 0 && !f.app.demo && rows.button(qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false) {
@@ -988,10 +987,11 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
         qa_id("notification-toasts"),
         icons::BELL,
         t!("Do Not Disturb"),
-        toggle_value(!flags.toast_notifications),
+        toggle_value(flags.do_not_disturb),
         false,
     ) {
-        shared.lock().unwrap().toast_notifications = !flags.toast_notifications;
+        shared.lock().unwrap().do_not_disturb = !flags.do_not_disturb;
+        f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
     if rows.button(
@@ -1002,12 +1002,14 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
         false,
     ) {
         shared.lock().unwrap().toast_messages = !flags.toast_messages;
+        f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
     if rows.button(qa_id("notifications-page"), icons::BELL, t!("Notifications"), icons::CARET_RIGHT, false) {
         bp.open(Page::Notifications, f.now);
         return true;
     }
+    let data = f.app.state.notifications.as_ref();
     if let Some(d) = data {
         let mut summary = Vec::new();
         if d.pending_gifts > 0 {

@@ -696,6 +696,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         }
         NOTIFICATIONS => vec![
             toggle(
+                "notif-quiet",
+                t!("Do Not Disturb"),
+                t!("Pause chat, Steam and achievement pop-ups without changing the settings below."),
+                flags.do_not_disturb,
+                flag(|x| &mut x.do_not_disturb),
+            ),
+            toggle(
                 "notif-chat",
                 t!("New chat messages"),
                 t!("Show a pop-up when a friend messages you."),

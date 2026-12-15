@@ -62,6 +62,9 @@ pub struct Prefs {
     pub toast_messages: bool,
     #[serde(default = "yes")]
     pub toast_notifications: bool,
+    /// A master mute. Older settings retain both original category choices.
+    #[serde(default)]
+    pub do_not_disturb: bool,
     /// Offline mode was on at exit: start offline again, like Steam.
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
@@ -171,6 +174,7 @@ impl Default for Prefs {
             cloud: true,
             toast_messages: true,
             toast_notifications: true,
+            do_not_disturb: false,
             wants_offline: false,
             auto_offline: false,
             favorite_friends: Vec::new(),
@@ -214,10 +218,60 @@ pub struct Activate {
     pub result: Option<Result<Vec<String>, String>>,
 }
 
+#[derive(Clone, Copy)]
+enum ToastKind {
+    Feedback,
+    Chat,
+    Steam(i32),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PopupPolicy {
+    chat: bool,
+    pub(crate) steam: bool,
+}
+
+impl PopupPolicy {
+    fn new(quiet: bool, chat: bool, steam: bool) -> Self {
+        Self { chat: chat && !quiet, steam: steam && !quiet }
+    }
+
+    fn allows(self, kind: ToastKind) -> bool {
+        match kind {
+            ToastKind::Feedback => true,
+            ToastKind::Chat => self.chat,
+            // The Steam inbox can also announce the sender of a new message.
+            ToastKind::Steam(13) => self.steam && self.chat,
+            ToastKind::Steam(_) => self.steam,
+        }
+    }
+}
+
 pub struct Toast {
+    kind: ToastKind,
     pub title: String,
     pub body: String,
     pub until: f64,
+}
+
+#[cfg(test)]
+mod popup_policy_tests {
+    use super::{PopupPolicy, ToastKind};
+
+    #[test]
+    fn do_not_disturb_keeps_feedback_and_does_not_override_categories() {
+        for chat in [false, true] {
+            for steam in [false, true] {
+                for quiet in [false, true] {
+                    let policy = PopupPolicy::new(quiet, chat, steam);
+                    assert!(policy.allows(ToastKind::Feedback));
+                    assert_eq!(policy.allows(ToastKind::Chat), !quiet && chat);
+                    assert_eq!(policy.allows(ToastKind::Steam(13)), !quiet && chat && steam);
+                    assert_eq!(policy.allows(ToastKind::Steam(5)), !quiet && steam);
+                }
+            }
+        }
+    }
 }
 
 struct SteamHandoffNotice {
@@ -421,6 +475,7 @@ impl SteamApp {
             cloud: prefs.cloud,
             toast_messages: prefs.toast_messages,
             toast_notifications: prefs.toast_notifications,
+            do_not_disturb: prefs.do_not_disturb,
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
@@ -573,7 +628,24 @@ impl SteamApp {
     }
 
     pub fn toast(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>) {
-        self.toasts.push(Toast { title: title.into(), body: body.into(), until: now + 5.0 });
+        self.push_toast(ToastKind::Feedback, now, title, body);
+    }
+
+    fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
+        self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: now + 5.0 });
+    }
+
+    // A controller may change the shared flags while the launcher is hidden.
+    // Apply the same snapshot before previews, drawing and persistence.
+    pub(crate) fn refresh_popups(&mut self) -> PopupPolicy {
+        let flags = *self.flags.lock().unwrap();
+        self.prefs.do_not_disturb = flags.do_not_disturb;
+        self.prefs.toast_messages = flags.toast_messages;
+        self.prefs.toast_notifications = flags.toast_notifications;
+        let policy = PopupPolicy::new(flags.do_not_disturb, flags.toast_messages, flags.toast_notifications);
+        self.toasts.retain(|t| policy.allows(t.kind));
+        self.overlay.set_achievement_quiet(!policy.steam);
+        policy
     }
 
     fn reload_local_async(&self, ctx: &egui::Context) {
@@ -618,6 +690,8 @@ impl SteamApp {
             self.local = l;
         }
         let now = ctx.input(|i| i.time);
+        let popups = self.refresh_popups();
+        self.toasts.retain(|t| t.until > now);
         while let Ok(e) = self.events.try_recv() {
             // Compare against the previous identity before applying the event.
             let switched = matches!(&e, Event::LoggedIn { steam_id, .. }
@@ -629,10 +703,10 @@ impl SteamApp {
             if let Event::Message(m) = &e {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
                     || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)));
-                if m.from != self.state.steam_id && !open && self.prefs.toast_messages {
+                if m.from != self.state.steam_id && !open && popups.chat {
                     let name = self.state.persona(m.from).name;
                     let body = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                    self.toast(now, name, body);
+                    self.push_toast(ToastKind::Chat, now, name, body);
                 }
             }
             if let Event::GroupMessage(m) = &e {
@@ -644,7 +718,7 @@ impl SteamApp {
                         .is_some_and(|rest| rest.split(':').next().and_then(|g| g.parse::<u64>().ok()) == Some(m.group_id));
                 let open_fw = self.friends_window.open
                     && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(m.group_id));
-                if m.from != self.state.steam_id && m.server_msg.is_none() && !open_main && !open_fw && self.prefs.toast_messages {
+                if m.from != self.state.steam_id && m.server_msg.is_none() && !open_main && !open_fw && popups.chat {
                     if let Some(g) = self.state.chat_groups.get(&m.group_id) {
                         let ch_muted = g.channel(m.chat_id).is_some_and(|c| c.unread_muted);
                         let should = !g.unread_muted && !ch_muted && (m.mentioned_me || !g.is_saved() || g.desktop_notification_level == 4);
@@ -652,15 +726,15 @@ impl SteamApp {
                             let group_name = self.state.group_display_name(g);
                             let sender = self.state.persona(m.from).display_name();
                             let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                            self.toast(now, group_name, format!("{sender}: {preview}"));
+                            self.push_toast(ToastKind::Chat, now, group_name, format!("{sender}: {preview}"));
                         }
                     }
                 }
             }
-            if let (Event::NotificationsArrived(list), true) = (&e, self.prefs.toast_notifications) {
-                for n in list.iter().filter(|n| !n.read).take(3) {
+            if let (Event::NotificationsArrived(list), true) = (&e, popups.steam) {
+                for n in list.iter().filter(|n| !n.read && popups.allows(ToastKind::Steam(n.kind))).take(3) {
                     let (_, text) = crate::shell::notification_text(&self.state, n);
-                    self.toast(now, i18n::tr_dyn("Notification"), text);
+                    self.push_toast(ToastKind::Steam(n.kind), now, i18n::tr_dyn("Notification"), text);
                 }
             }
             crate::offline_ui::on_event(self, &e, now);
@@ -744,10 +818,12 @@ impl SteamApp {
                     self.handle_game_overlay(ctx, *app_id, dialog, target, actions);
                 }
                 Event::AchievementUnlocks { app_id, since, achievements } => {
-                    self.overlay.achievement_unlocked(*app_id, *since, achievements);
+                    if popups.steam {
+                        self.overlay.achievement_unlocked(*app_id, *since, achievements);
+                    }
                 }
                 Event::GameAchievementsUnlocked { app_id, achievements } => {
-                    if self.prefs.toast_notifications && client::app_overlay_enabled(*app_id) {
+                    if popups.steam && client::app_overlay_enabled(*app_id) {
                         self.overlay.game_achievements_unlocked(*app_id, achievements);
                     }
                 }
@@ -1678,8 +1754,6 @@ impl eframe::App for SteamApp {
                 self.client.send(Command::SetAutoDownloads(f.auto_updates));
             }
             self.prefs.auto_updates = f.auto_updates;
-            self.prefs.toast_messages = f.toast_messages;
-            self.prefs.toast_notifications = f.toast_notifications;
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
@@ -2054,6 +2128,7 @@ impl eframe::App for SteamApp {
         } else {
             0.0
         };
+        self.refresh_popups();
         crate::shell::toasts(self, &ctx, keyboard_inset);
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
@@ -2067,6 +2142,7 @@ impl eframe::App for SteamApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.sync_client_preferences(true);
+        self.refresh_popups();
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
         eframe::set_value(storage, "prefs", &self.prefs);

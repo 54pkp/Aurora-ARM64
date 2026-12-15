@@ -16,13 +16,29 @@ pub(super) struct Notifications {
     seen: HashSet<u32>,
     queue: VecDeque<Achievement>,
     expires: Option<Instant>,
+    quiet: bool,
 }
 
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
-        *self = Self::default();
+        *self = Self { quiet: self.quiet, ..Self::default() };
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.session = Some((app_id, since));
+    }
+
+    pub(super) fn set_quiet(&mut self, quiet: bool) {
+        if self.quiet == quiet {
+            return;
+        }
+        self.quiet = quiet;
+        self.queue.clear();
+        self.expires = None;
+        if !quiet && let Some((_, since)) = &mut self.session {
+            // CheckAchievementUnlocks compares inclusive, whole-second timestamps.
+            // Skip the muted interval, including the ambiguous transition second.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            *since = (*since).max(now.saturating_add(1));
+        }
     }
 
     pub(super) fn poll(&mut self, client: &client::Client, ctx: &egui::Context) {
@@ -43,13 +59,13 @@ impl Notifications {
     }
 
     pub(super) fn enqueue(&mut self, app_id: AppId, since: u64, achievements: &[(u32, Achievement)]) {
-        if self.session == Some((app_id, since)) {
+        if !self.quiet && self.session == Some((app_id, since)) {
             self.queue.extend(achievements.iter().filter_map(|(id, a)| self.seen.insert(*id).then(|| a.clone())));
         }
     }
 
     pub(super) fn enqueue_stored(&mut self, app_id: AppId, achievements: &[Achievement]) {
-        if self.session.is_some_and(|(id, _)| id == app_id) {
+        if !self.quiet && self.session.is_some_and(|(id, _)| id == app_id) {
             self.queue.extend(achievements.iter().cloned());
         }
     }
@@ -104,6 +120,32 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_discards_current_pending_and_late_unlocks() {
+        let mut n = Notifications::default();
+        n.start(7);
+        n.session = Some((7, 1));
+        n.enqueue(7, 1, &[(1, Achievement::default())]);
+        n.enqueue_stored(7, &[Achievement::default()]);
+        n.expires = Some(Instant::now() + TOAST_DURATION);
+        assert!(n.visible() && n.queue.len() == 2);
+        n.set_quiet(true);
+        n.enqueue(7, 1, &[(2, Achievement::default())]);
+        n.enqueue_stored(7, &[Achievement::default()]);
+        assert!(n.queue.is_empty() && !n.visible() && n.expires.is_none());
+        n.set_quiet(false);
+        let (_, since) = n.session.unwrap();
+        assert!(since > 1);
+        n.enqueue(7, 1, &[(2, Achievement::default())]);
+        assert!(n.queue.is_empty());
+        n.enqueue(7, since, &[(3, Achievement::default())]);
+        assert_eq!(n.queue.len(), 1);
+        n.set_quiet(true);
+        n.start(8);
+        n.enqueue_stored(8, &[Achievement::default()]);
+        assert!(n.queue.is_empty());
+    }
 
     #[test]
     fn only_queues_each_unlock_once_for_the_current_session() {

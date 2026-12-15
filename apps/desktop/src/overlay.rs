@@ -399,6 +399,10 @@ impl Overlay {
         }
     }
 
+    pub(crate) fn set_achievement_quiet(&mut self, quiet: bool) {
+        self.achievement_notifications.set_quiet(quiet);
+    }
+
     pub fn achievement_unlocked(&mut self, app_id: AppId, since: u64, achievements: &[(u32, model::Achievement)]) {
         self.achievement_notifications.enqueue(app_id, since, achievements);
     }
@@ -1049,7 +1053,8 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.toggle();
         repaint_fallback(ctx);
     }
-    let notifications_enabled = app.overlay.enabled && app.prefs.toast_notifications;
+    let popups = app.refresh_popups();
+    let notifications_enabled = app.overlay.enabled && popups.steam;
     if notifications_enabled && app.overlay.game.is_some_and(|(id, _)| matches!(app.state.launch_modes.get(&id), Some(client::LaunchMode::HeadlessHost { .. }))) {
         app.overlay.achievement_notifications.poll(&app.client, ctx);
     }
@@ -1326,8 +1331,9 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     });
     let ctx = ui.ctx().clone();
     fps_hud(app, &ctx, t);
+    let popups = app.refresh_popups();
     toasts_hud(app, &ctx, t);
-    if app.prefs.toast_notifications && app.overlay.enabled {
+    if popups.steam && app.overlay.enabled {
         app.overlay.achievement_notifications.show(&ctx, t);
     }
     overview_window(app, &ctx, t);
