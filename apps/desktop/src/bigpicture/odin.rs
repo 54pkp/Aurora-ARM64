@@ -280,6 +280,9 @@ impl Drawer {
                     // the game and uses text-input-v3 activation instead.
                     if !self.closing && self.editor.is_none() {
                         self.keyboard_focus = focus;
+                        if let Some(qa) = &mut self.sheet.quick_access {
+                            qa.system_focus(focus != Some(false));
+                        }
                         if focus != Some(true) && self.sheet.guard_decky(false, &app.state) {
                             self.keys.clear();
                             self.events.clear();
@@ -319,6 +322,9 @@ impl Drawer {
         }
         if self.closing {
             return true;
+        }
+        if let Some(qa) = &mut self.sheet.quick_access {
+            qa.system_focus(self.keyboard_focus != Some(false));
         }
         if self.sheet.quick_access.is_some() && self.sheet.guard_decky(self.keyboard_focus != Some(false), &app.state) {
             self.keys.clear();

@@ -1,0 +1,484 @@
+//! Odin system controls. Only the worker is allowed to touch an audio or
+//! backlight backend. Cached requests are explicitly marked as unconfirmed.
+use super::{HostHardwareInfo, RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
+use std::time::{Duration, Instant};
+
+mod host;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Target {
+    Pulse { name: String, index: u32 },
+    Wire { id: u32, serial: u64, name: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Output {
+    pub target: Target,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Audio {
+    current: Output,
+    outputs: Vec<Output>,
+    volume: u16,
+    muted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Backlight {
+    path: PathBuf,
+    max: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Light {
+    id: Backlight,
+    raw: u32,
+    writable: bool,
+}
+
+impl Light {
+    fn percent(&self) -> u8 {
+        super::scale_brightness_percent(self.raw.into(), self.id.max.into())
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Controls {
+    pub current: Option<Output>,
+    pub outputs: Vec<Output>,
+    pub light: Option<Backlight>,
+    pub raw_volume: Option<u16>,
+    pub pending_audio: bool,
+    pub pending_light: bool,
+    pub switching: bool,
+    pub audio_error: bool,
+    pub light_error: bool,
+    pub unavailable: bool,
+    pub loading: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Request {
+    Levels { target: Target, volume: Option<u8>, mute: bool },
+    Unmute { target: Target, seen: u16 },
+    Switch { from: Target, to: Target },
+}
+
+#[derive(Clone, Default)]
+struct Job {
+    audio: Option<Request>,
+    light: Option<(Backlight, u8)>,
+    read_audio: bool,
+    read_sysfs: bool,
+    queued_at: Option<Instant>,
+}
+
+impl Job {
+    fn empty(&self) -> bool {
+        !self.read_audio && !self.read_sysfs && self.audio.is_none() && self.light.is_none()
+    }
+
+    fn levels(&mut self, target: &Target, volume: Option<u8>, mute: bool) {
+        if let Some(Request::Levels { target: old, volume: v, mute: m }) = &mut self.audio
+            && old == target
+        {
+            *v = volume.or(*v);
+            *m |= mute;
+        } else {
+            self.audio = Some(Request::Levels { target: target.clone(), volume, mute });
+        }
+    }
+}
+
+trait Backend {
+    fn begin(&mut self, _deadline: Instant) {}
+    fn audio(&mut self) -> Option<Audio>;
+    fn set_volume(&mut self, target: &Target, value: u8) -> bool;
+    fn set_mute(&mut self, target: &Target, value: bool) -> bool;
+    fn select(&mut self, target: &Target) -> bool;
+    fn light(&mut self) -> Option<Light>;
+    fn set_light(&mut self, light: &Backlight, raw: u32) -> bool;
+    fn battery(&mut self) -> Option<(u8, bool)>;
+}
+
+#[derive(Default)]
+struct Report {
+    audio: Option<Audio>,
+    light: Option<Light>,
+    battery: Option<(u8, bool)>,
+    audio_error: bool,
+    light_error: bool,
+}
+
+fn adjust_audio(backend: &mut impl Backend, request: &Request, allowed: &dyn Fn() -> bool) -> (Option<Audio>, bool) {
+    let Some(before) = backend.audio() else { return (None, false) };
+    if !allowed() {
+        return (Some(before), false);
+    }
+    match request {
+        Request::Switch { from, to } => {
+            if before.current.target != *from || !before.outputs.iter().any(|o| o.target == *to) {
+                return (Some(before), false);
+            }
+            let wrote = allowed() && backend.select(to);
+            // Never reuse the old device's volume or mute after a switch.
+            let after = backend.audio();
+            let ok = wrote && after.as_ref().is_some_and(|a| a.current.target == *to);
+            (after, ok)
+        }
+        Request::Unmute { target, seen } => {
+            if before.current.target != *target || before.volume != *seen || !before.muted {
+                return (Some(before), false);
+            }
+            let wrote = allowed() && backend.set_mute(target, false);
+            let after = backend.audio();
+            let ok =
+                wrote && after.as_ref().is_some_and(|a| a.current.target == *target && a.volume == *seen && !a.muted);
+            (after, ok)
+        }
+        Request::Levels { target, volume, mute } => {
+            if before.current.target != *target {
+                return (Some(before), false);
+            }
+            // Honor explicit mute first. Unmute is a separate, verified action.
+            if *mute {
+                let wrote = allowed() && backend.set_mute(target, true);
+                let after = backend.audio();
+                let ok = wrote
+                    && after
+                        .as_ref()
+                        .is_some_and(|a| a.current.target == *target && a.volume == before.volume && a.muted);
+                if !ok || volume.is_none() {
+                    return (after, ok);
+                }
+            }
+            let Some(pct) = *volume else {
+                return (Some(before), false);
+            };
+            let wrote = allowed() && backend.set_volume(target, pct);
+            let after = backend.audio();
+            let ok = wrote
+                && after.as_ref().is_some_and(|a| {
+                    a.current.target == *target && a.volume == u16::from(pct) && a.muted == (*mute || before.muted)
+                });
+            (after, ok)
+        }
+    }
+}
+
+fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) -> Report {
+    let started = Instant::now();
+    backend.begin(started + Duration::from_secs(3));
+    let fresh = || running() && job.queued_at.unwrap_or(started).elapsed() < Duration::from_secs(2);
+    let mut report = Report::default();
+    if let Some((key, pct)) = &job.light {
+        let max = u64::from(key.max);
+        let raw = ((u64::from((*pct).clamp(5, 100)) * max + 50) / 100).max(1) as u32;
+        let before = backend.light();
+        let wrote =
+            before.as_ref().is_some_and(|l| l.id == *key && l.writable) && fresh() && backend.set_light(key, raw);
+        report.light = backend.light();
+        report.light_error = !wrote || !report.light.as_ref().is_some_and(|l| l.id == *key && l.raw == raw);
+    } else if job.read_sysfs {
+        report.light = backend.light();
+    }
+    if job.read_sysfs {
+        report.battery = backend.battery();
+    }
+    if let Some(req) = &job.audio {
+        let (audio, ok) = adjust_audio(backend, req, &fresh);
+        report.audio = audio;
+        report.audio_error = !ok;
+    } else if job.read_audio {
+        report.audio = backend.audio();
+    }
+    report
+}
+
+#[derive(Default)]
+struct State {
+    queued: Job,
+    active: Job,
+    report: Report,
+    audio_at: Option<Instant>,
+    sysfs_at: Option<Instant>,
+    wake: Vec<egui::Context>,
+    shutdown: bool,
+    unavailable: bool,
+}
+
+impl State {
+    fn next(&mut self) -> Job {
+        self.active = std::mem::take(&mut self.queued);
+        self.active.clone()
+    }
+
+    fn complete(&mut self, report: Report) {
+        let job = std::mem::take(&mut self.active);
+        if job.read_audio || job.audio.is_some() {
+            self.report.audio = report.audio;
+            self.report.audio_error = report.audio_error;
+            self.audio_at = Some(Instant::now());
+        }
+        if job.read_sysfs || job.light.is_some() {
+            self.report.light = report.light;
+            self.report.light_error = report.light_error;
+        }
+        if job.read_sysfs {
+            self.report.battery = report.battery;
+            self.sysfs_at = Some(Instant::now());
+        }
+    }
+
+    fn switching(&self) -> bool {
+        [&self.queued, &self.active].iter().any(|j| matches!(j.audio, Some(Request::Switch { .. })))
+    }
+
+    fn cached(&self) -> SystemStatus {
+        let mut status = SystemStatus::default();
+        let state = &mut status.controls;
+        state.unavailable = self.unavailable;
+        state.loading = self.audio_at.is_none() || self.sysfs_at.is_none();
+        state.audio_error = self.report.audio_error;
+        state.light_error = self.report.light_error;
+        state.switching = self.switching();
+        if let Some((pct, charging)) = self.report.battery {
+            status.battery_percent = Some(pct);
+            status.battery_charging = charging;
+        }
+        if let Some(a) = &self.report.audio {
+            state.current = Some(a.current.clone());
+            state.outputs = a.outputs.clone();
+            state.raw_volume = Some(a.volume);
+            status.volume_percent = Some(a.volume.min(100) as u8);
+            status.volume_muted = a.muted;
+            status.can_set_volume = !state.switching && !self.unavailable;
+        }
+        if let Some(l) = &self.report.light {
+            state.light = Some(l.id.clone());
+            status.brightness_percent = Some(l.percent());
+            status.can_set_brightness = l.writable && !self.unavailable;
+        }
+        // Overlay only requests for the same device. Coalescing can replace
+        // a queued step while the previous write is still being verified.
+        for job in [&self.active, &self.queued] {
+            if matches!(job.audio, Some(Request::Unmute { .. })) {
+                state.pending_audio = true;
+                status.can_set_volume = false;
+            }
+            if let Some(Request::Levels { target, volume, mute }) = &job.audio
+                && state.current.as_ref().is_some_and(|o| o.target == *target)
+            {
+                status.volume_percent = volume.or(status.volume_percent);
+                status.volume_muted |= *mute;
+                state.pending_audio = true;
+            }
+            if let Some((key, pct)) = &job.light
+                && state.light.as_ref() == Some(key)
+            {
+                status.brightness_percent = Some(*pct);
+                state.pending_light = true;
+            }
+        }
+        status
+    }
+}
+
+type Shared = Arc<(Mutex<State>, Condvar)>;
+
+fn run(shared: Shared, mut host: impl Backend) {
+    let (lock, cv) = &*shared;
+    loop {
+        let job = {
+            let mut state = lock.lock().unwrap();
+            while !state.shutdown && state.queued.empty() {
+                state = cv.wait(state).unwrap();
+            }
+            if state.shutdown {
+                return;
+            }
+            state.next()
+        };
+        let result = execute(&mut host, &job, || !lock.lock().unwrap().shutdown);
+        let ctx = {
+            let mut state = lock.lock().unwrap();
+            if state.shutdown {
+                return;
+            }
+            state.complete(result);
+            if state.queued.empty() { std::mem::take(&mut state.wake) } else { state.wake.clone() }
+        };
+        for c in ctx {
+            c.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
+pub struct SystemMonitor {
+    hardware: &'static HostHardwareInfo,
+    shared: Shared,
+    started: bool,
+}
+
+impl Default for SystemMonitor {
+    fn default() -> Self {
+        Self { hardware: host_hardware_info(), shared: Shared::default(), started: false }
+    }
+}
+
+impl Drop for SystemMonitor {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap();
+        state.shutdown = true;
+        state.queued = Job::default();
+        state.wake.clear();
+        self.shared.1.notify_one();
+    }
+}
+
+impl SystemMonitor {
+    pub fn is_steam_deck(&self) -> bool {
+        self.hardware.is_steam_deck
+    }
+    pub fn has_touchscreen(&self) -> bool {
+        self.hardware.has_touchscreen || RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed)
+    }
+    pub fn display_ppi(&self) -> Option<f32> {
+        self.hardware.display_ppi
+    }
+    pub fn mark_touchscreen(&mut self) {
+        RUNTIME_TOUCHSCREEN.store(true, Ordering::Relaxed);
+    }
+
+    fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let shared = Arc::clone(&self.shared);
+        let failed = std::env::args_os().any(|a| a == "--demo")
+            || ["AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some())
+            || std::thread::Builder::new()
+                .name("bp-sys-ctrl".into())
+                .spawn(move || {
+                    if let Some(host) = host::Live::new() {
+                        run(shared, host);
+                    } else {
+                        let ctx = {
+                            let mut s = shared.0.lock().unwrap();
+                            s.unavailable = true;
+                            s.queued = Job::default();
+                            std::mem::take(&mut s.wake)
+                        };
+                        for c in ctx {
+                            c.request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    }
+                })
+                .is_err();
+        if failed {
+            self.shared.0.lock().unwrap().unavailable = true;
+        }
+    }
+
+    fn update(&mut self, ctx: Option<&egui::Context>, f: impl FnOnce(&mut State)) {
+        self.start();
+        let mut s = self.shared.0.lock().unwrap();
+        if s.unavailable || s.shutdown {
+            return;
+        }
+        let was_idle = s.queued.empty();
+        f(&mut s);
+        if !s.queued.empty() || !s.active.empty() {
+            if let Some(ctx) = ctx
+                && !s.wake.contains(ctx)
+            {
+                s.wake.push(ctx.clone());
+            }
+            if was_idle && !s.queued.empty() {
+                s.queued.queued_at = Some(Instant::now());
+                self.shared.1.notify_one();
+            }
+        }
+    }
+
+    pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
+        self.update(ctx, |s| {
+            if !s.active.read_sysfs && s.sysfs_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                s.queued.read_sysfs = true;
+            }
+            if want_audio
+                && !s.active.read_audio
+                && s.active.audio.is_none()
+                && s.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+            {
+                s.queued.read_audio = true;
+            }
+        });
+        let mut status = self.shared.0.lock().unwrap().cached();
+        (status.clock, status.secs_until_next_minute) = local_clock_hm();
+        status.session_label = self.hardware.session_label.clone();
+        status.is_steam_deck = self.is_steam_deck();
+        status.has_touchscreen = self.has_touchscreen();
+        status.display_ppi = self.display_ppi();
+        status
+    }
+
+    pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {
+        self.update(ctx, |s| {
+            s.queued.read_sysfs = true;
+            s.queued.read_audio = true;
+        });
+    }
+
+    pub fn unmute(&mut self, output: &Output, seen: u16, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if s.active.audio.is_none()
+                && s.queued.audio.is_none()
+                && s.report.audio.as_ref().is_some_and(|a| a.current == *output && a.muted && a.volume == seen)
+            {
+                s.queued.audio = Some(Request::Unmute { target: output.target.clone(), seen });
+            }
+        });
+    }
+
+    pub fn set_levels(&mut self, output: &Output, volume: Option<u8>, mute: bool, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if !s.switching()
+                && !matches!(s.queued.audio, Some(Request::Unmute { .. }))
+                && !matches!(s.active.audio, Some(Request::Unmute { .. }))
+                && s.report.audio.as_ref().is_some_and(|a| a.current.target == output.target)
+            {
+                s.queued.levels(&output.target, volume.map(|v| v.min(100)), mute);
+            }
+        });
+    }
+
+    pub fn switch_output(&mut self, current: &Output, next: &Output, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if s.active.audio.is_none()
+                && s.queued.audio.is_none()
+                && s.report.audio.as_ref().is_some_and(|a| a.current == *current && a.outputs.contains(next))
+                && current.target != next.target
+            {
+                s.queued.audio = Some(Request::Switch { from: current.target.clone(), to: next.target.clone() });
+            }
+        });
+    }
+
+    pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if s.report.light.as_ref().is_some_and(|l| l.writable && l.id == *key) {
+                s.queued.light = Some((key.clone(), percent.clamp(5, 100)));
+            }
+        });
+    }
+}

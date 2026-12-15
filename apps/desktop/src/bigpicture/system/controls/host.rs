@@ -1,0 +1,347 @@
+use super::{Audio, Backend, Backlight, Light, Output, Target};
+use std::path::Path;
+
+const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
+const LIMIT: u64 = 512 * 1024;
+
+pub(super) trait Executor {
+    fn begin(&mut self, _deadline: std::time::Instant) {}
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
+}
+
+pub(super) struct Timed(tokio::runtime::Runtime, std::time::Instant);
+
+impl Executor for Timed {
+    fn begin(&mut self, deadline: std::time::Instant) {
+        self.1 = deadline;
+    }
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        use std::{process::Stdio, time::Duration};
+        use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+
+        let remaining = self.1.checked_duration_since(std::time::Instant::now())?;
+        self.0.block_on(async {
+            let mut child = Command::new(tool)
+                .args(args)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            let result = timeout(remaining.min(Duration::from_millis(900)), async {
+                let mut bytes = Vec::new();
+                child.stdout.take()?.take(LIMIT + 1).read_to_end(&mut bytes).await.ok()?;
+                if bytes.len() as u64 > LIMIT || !child.wait().await.ok()?.success() {
+                    return None;
+                }
+                String::from_utf8(bytes).ok()
+            })
+            .await;
+            if let Ok(Some(output)) = result {
+                return Some(output);
+            }
+            // On timeout or excessive output, terminate and reap only our
+            // own child. kill_on_drop is the last resort if reaping stalls.
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_millis(150), child.wait()).await;
+            None
+        })
+    }
+}
+
+pub(super) struct Host<E> {
+    pub(super) exec: E,
+}
+pub(super) type Live = Host<Timed>;
+
+impl Live {
+    pub(super) fn new() -> Option<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        Some(Self { exec: Timed(runtime, std::time::Instant::now()) })
+    }
+}
+
+fn sane_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+fn label(desc: Option<&str>, name: &str) -> String {
+    let clean: String = desc
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(96)
+        .collect();
+    if clean.trim().is_empty() { name.to_owned() } else { clean.trim().to_owned() }
+}
+
+fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
+    let sinks: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mut outputs = vec![];
+    let mut active = None;
+    for sink in sinks.as_array()? {
+        let name = sink.get("name")?.as_str()?;
+        if !sane_name(name) {
+            continue;
+        }
+        let index = u32::try_from(sink.get("index")?.as_u64()?).ok()?;
+        let target = Target::Pulse { name: name.into(), index };
+        let output = Output { target, label: label(sink.get("description").and_then(|v| v.as_str()), name) };
+        if name == default {
+            if active.is_some() {
+                return None;
+            }
+            let muted = sink.get("mute")?.as_bool()?;
+            let channels = sink.get("volume")?.as_object()?;
+            let mut volume = None;
+            for ch in channels.values() {
+                let v = ch.get("value_percent")?.as_str()?.trim().strip_suffix('%')?.parse::<u16>().ok()?;
+                volume = Some(volume.unwrap_or(0).max(v));
+            }
+            active = Some((output.clone(), volume?, muted));
+        }
+        outputs.push(output);
+    }
+    let (current, volume, muted) = active?;
+    Some(Audio { current, outputs, volume, muted })
+}
+
+fn wire_output(text: &str) -> Option<Output> {
+    let id = text.lines().next()?.trim().strip_prefix("id ")?.split_once(',')?.0.parse().ok()?;
+    let property = |key: &str| {
+        text.lines().find_map(|line| {
+            let (k, v) = line.trim().trim_start_matches('*').trim().split_once('=')?;
+            (k.trim() == key).then(|| v.trim().trim_matches('"'))
+        })
+    };
+    if property("media.class")? != "Audio/Sink" {
+        return None;
+    }
+    let name = property("node.name")?;
+    let serial = property("object.serial")?.parse().ok()?;
+    Some(Output {
+        target: Target::Wire { id, serial, name: name.to_owned() },
+        label: label(property("node.description"), name),
+    })
+}
+
+fn wire_levels(text: &str) -> Option<(u16, bool)> {
+    let mut parts = text.trim().strip_prefix("Volume:")?.split_whitespace();
+    let level: f32 = parts.next()?.parse().ok()?;
+    if !level.is_finite() || level < 0.0 {
+        return None;
+    }
+    let mute = match parts.next() {
+        None => false,
+        Some("[MUTED]") => true,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(((level * 100.).round() as u16, mute))
+}
+
+impl<E: Executor> Host<E> {
+    fn pulse_text(&mut self, default: &str) -> Option<Audio> {
+        // Older pactl builds may support get-default-sink but not JSON.
+        let list = self.exec.command("pactl", &["list", "short", "sinks"])?;
+        let mut outputs = vec![];
+        for row in list.lines().filter(|s| !s.trim().is_empty()) {
+            let mut cols = row.split_whitespace();
+            let index = cols.next()?.parse().ok()?;
+            let name = cols.next()?;
+            if !sane_name(name) {
+                continue;
+            }
+            let target = Target::Pulse { name: name.into(), index };
+            outputs.push(Output { target, label: name.to_owned() });
+        }
+        let mut matching = outputs.iter().filter(|o| matches!(&o.target,Target::Pulse{name,..} if name==default));
+        let current = matching.next()?.clone();
+        if matching.next().is_some() {
+            return None;
+        }
+        let raw = self.exec.command("pactl", &["get-sink-volume", default])?;
+        let volume = raw
+            .strip_prefix("Volume:")?
+            .split_whitespace()
+            .filter_map(|v| v.strip_suffix('%'))
+            .map(str::parse::<u16>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?
+            .into_iter()
+            .max()?;
+        let muted = match self.exec.command("pactl", &["get-sink-mute", default])?.trim() {
+            "Mute: yes" => true,
+            "Mute: no" => false,
+            _ => return None,
+        };
+        Some(Audio { current, outputs, volume, muted })
+    }
+
+    fn pulse(&mut self) -> Option<Audio> {
+        let before = self.exec.command("pactl", &["get-default-sink"])?;
+        let default = before.trim();
+        if !sane_name(default) {
+            return None;
+        }
+        let audio = match self.exec.command("pactl", &["--format=json", "list", "sinks"]) {
+            Some(data) => pulse_snapshot(default, &data),
+            None => self.pulse_text(default),
+        };
+        let after = self.exec.command("pactl", &["get-default-sink"])?;
+        if default != after.trim() {
+            return None;
+        }
+        audio
+    }
+
+    fn wire_choices(&mut self, current: &Output) -> Option<Vec<Output>> {
+        let status = self.exec.command("wpctl", &["status", "-n"])?;
+        let mut audio = false;
+        let mut sinks = false;
+        let mut choices = Vec::new();
+        let mut found = false;
+        for line in status.lines() {
+            let text = line.trim_start_matches(|c: char| c.is_whitespace() || "│├└─|+-".contains(c)).trim();
+            if text.is_empty() {
+                continue;
+            }
+            if !audio {
+                audio = text == "Audio";
+                continue;
+            }
+            if !sinks {
+                if matches!(text, "Video" | "Settings") {
+                    return None;
+                }
+                sinks = text == "Sinks:";
+                continue;
+            }
+            if text.ends_with(':') || matches!(text, "Video" | "Settings") {
+                break;
+            }
+            // Never offer a video node, stream, source or unchecked numeric ID.
+            let (left, tail) = text.trim_start_matches('*').trim().split_once(". ")?;
+            let id = left.parse::<u32>().ok()?;
+            let name = tail.split_whitespace().next()?;
+            if choices.len() >= 8 || !sane_name(name) {
+                return None;
+            }
+            let item = if text.starts_with('*') {
+                if found {
+                    return None;
+                }
+                found = true;
+                current.clone()
+            } else {
+                wire_output(&self.exec.command("wpctl", &["inspect", &id.to_string()])?)?
+            };
+            if !matches!(&item.target,Target::Wire{id:i,name:n,..} if *i==id && n==name) || choices.contains(&item) {
+                return None;
+            }
+            choices.push(item);
+        }
+        found.then_some(choices)
+    }
+
+    fn wire(&mut self) -> Option<Audio> {
+        let inspect = ["inspect", DEFAULT];
+        let current = wire_output(&self.exec.command("wpctl", &inspect)?)?;
+        let Target::Wire { id, .. } = &current.target else { return None };
+        let (volume, muted) = wire_levels(&self.exec.command("wpctl", &["get-volume", &id.to_string()])?)?;
+        let outputs = self.wire_choices(&current).unwrap_or_default();
+        let after = wire_output(&self.exec.command("wpctl", &inspect)?)?;
+        if current.target != after.target {
+            return None;
+        }
+        // Without a verified inventory, keep output selection disabled.
+        Some(Audio { current, outputs, volume, muted })
+    }
+
+    pub(super) fn set_named_light(&mut self, path: &Path, raw: u32) -> bool {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|s| sane_name(s)) else {
+            return false;
+        };
+        self.exec.command("brightnessctl", &["--class=backlight", "--device", name, "set", &raw.to_string()]).is_some()
+    }
+    fn write(&mut self, target: &Target, operation: &str, value: &str) -> bool {
+        match target {
+            Target::Pulse { name, .. } => self.exec.command("pactl", &[operation, name, value]).is_some(),
+            Target::Wire { id, .. } => {
+                let op = match operation {
+                    "set-sink-volume" => "set-volume",
+                    "set-sink-mute" => "set-mute",
+                    _ => return false,
+                };
+                self.exec.command("wpctl", &[op, &id.to_string(), value]).is_some()
+            }
+        }
+    }
+}
+
+fn read_number(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_panel(path: &Path) -> Option<Light> {
+    let max = read_number(&path.join("max_brightness"))?;
+    let raw = read_number(&path.join("brightness"))?;
+    if max == 0 || raw > max {
+        return None;
+    }
+    let writable = std::fs::OpenOptions::new().write(true).open(path.join("brightness")).is_ok()
+        || (sane_name(path.file_name()?.to_str()?) && super::super::command_exists("brightnessctl"));
+    Some(Light { id: Backlight { path: path.to_owned(), max }, raw, writable })
+}
+
+pub(super) fn choose_panel(mut paths: Vec<std::path::PathBuf>, read: impl Fn(&Path) -> Option<Light>) -> Option<Light> {
+    paths.sort();
+    paths.into_iter().filter_map(|p| read(&p)).max_by_key(|p| p.writable)
+}
+
+impl<E: Executor> Backend for Host<E> {
+    fn begin(&mut self, deadline: std::time::Instant) {
+        self.exec.begin(deadline);
+    }
+    fn audio(&mut self) -> Option<Audio> {
+        self.pulse().or_else(|| self.wire())
+    }
+    fn set_volume(&mut self, target: &Target, value: u8) -> bool {
+        self.write(target, "set-sink-volume", &format!("{value}%"))
+    }
+    fn set_mute(&mut self, target: &Target, value: bool) -> bool {
+        self.write(target, "set-sink-mute", if value { "1" } else { "0" })
+    }
+    fn select(&mut self, target: &Target) -> bool {
+        match target {
+            Target::Pulse { name, .. } => self.exec.command("pactl", &["set-default-sink", name]).is_some(),
+            Target::Wire { id, .. } => self.exec.command("wpctl", &["set-default", &id.to_string()]).is_some(),
+        }
+    }
+    fn light(&mut self) -> Option<Light> {
+        let paths = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().map(|e| e.path()).collect();
+        choose_panel(paths, read_panel)
+    }
+    fn set_light(&mut self, light: &Backlight, raw: u32) -> bool {
+        use std::io::Write;
+        let path = &light.path;
+        if read_number(&path.join("max_brightness")) != Some(light.max) || !(1..=light.max).contains(&raw) {
+            return false;
+        }
+        match std::fs::OpenOptions::new().write(true).open(path.join("brightness")) {
+            Ok(mut file) => write!(file, "{raw}").is_ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.set_named_light(path, raw),
+            Err(_) => false,
+        }
+    }
+    fn battery(&mut self) -> Option<(u8, bool)> {
+        super::super::linux_read_battery()
+    }
+}

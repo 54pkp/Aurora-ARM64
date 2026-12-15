@@ -3,9 +3,21 @@
 //! brightness, and session info. All device writes are serialized and coalesced on a
 //! single background worker so rapid controller steps never land out of order.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 use std::time::{Duration, Instant};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod controls;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use controls::{Backlight, Output, SystemMonitor};
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+pub use controls::Target;
 
 static RUNTIME_TOUCHSCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -30,6 +42,8 @@ fn host_hardware_info() -> &'static HostHardwareInfo {
 /// Read-only snapshot rendered by the top bar, Quick Access drawer, and System settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemStatus {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub controls: controls::Controls,
     /// Local wall-clock time formatted as `HH:MM`.
     pub clock: String,
     /// Seconds until the next minute boundary (for idle repaint scheduling).
@@ -58,6 +72,7 @@ pub struct SystemStatus {
     pub display_ppi: Option<f32>,
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SharedAudio {
     volume_percent: Option<u8>,
@@ -66,7 +81,7 @@ struct SharedAudio {
     last_refresh: Option<Instant>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 #[derive(Default)]
 struct PendingControls {
     refresh_audio: bool,
@@ -77,12 +92,12 @@ struct PendingControls {
     shutdown: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 struct ControlWorker {
     queue: Arc<(Mutex<PendingControls>, Condvar)>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 impl ControlWorker {
     fn spawn(audio: Arc<Mutex<SharedAudio>>) -> Self {
         let queue = Arc::new((Mutex::new(PendingControls::default()), Condvar::new()));
@@ -159,7 +174,7 @@ impl ControlWorker {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 impl Drop for ControlWorker {
     fn drop(&mut self) {
         self.update(|st| st.shutdown = true);
@@ -167,6 +182,7 @@ impl Drop for ControlWorker {
 }
 
 /// Manages TTL-cached system readings and serialized non-blocking audio/brightness adjustments.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 pub struct SystemMonitor {
     last_sysfs_poll: Option<Instant>,
     battery_percent: Option<u8>,
@@ -184,6 +200,7 @@ pub struct SystemMonitor {
     display_ppi: Option<f32>,
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 impl Default for SystemMonitor {
     fn default() -> Self {
         let host = host_hardware_info();
@@ -206,6 +223,7 @@ impl Default for SystemMonitor {
     }
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 impl SystemMonitor {
     pub fn is_steam_deck(&self) -> bool {
         self.is_steam_deck
@@ -773,7 +791,7 @@ pub(crate) fn parse_battery_reading(capacity: &str, status: &str) -> Option<(u8,
     Some((pct, charging))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn linux_read_backlight() -> Option<(std::path::PathBuf, u8, bool)> {
     let entries = std::fs::read_dir("/sys/class/backlight").ok()?;
     for entry in entries.flatten() {
@@ -791,7 +809,7 @@ fn linux_read_backlight() -> Option<(std::path::PathBuf, u8, bool)> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn linux_set_brightness(dir: Option<&std::path::Path>, percent: u8) {
     let clamped = percent.clamp(5, 100);
     if let Some(path) = dir
@@ -824,7 +842,7 @@ fn command_exists(bin: &str) -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn linux_read_volume() -> Option<(u8, bool)> {
     if let Ok(out) = std::process::Command::new("wpctl")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
@@ -851,7 +869,7 @@ fn linux_read_volume() -> Option<(u8, bool)> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn linux_set_volume(percent: u8) {
     let pct = percent.min(100);
     let ok = std::process::Command::new("wpctl")
@@ -876,7 +894,7 @@ fn linux_set_volume(percent: u8) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn linux_set_mute(muted: bool) {
     let val = if muted { "1" } else { "0" };
     let ok = std::process::Command::new("wpctl")

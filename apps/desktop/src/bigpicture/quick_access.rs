@@ -19,6 +19,8 @@ use ui::{Theme, icons, widgets as w};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod color;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod host_controls;
 #[cfg(target_os = "linux")]
 mod decky;
 
@@ -122,6 +124,8 @@ pub struct QuickAccess {
     decky: decky::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     color: color::Panel,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    controls: host_controls::Panel,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -160,6 +164,8 @@ impl QuickAccess {
             decky: decky::Panel::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color: color::Panel::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            controls: host_controls::Panel::default(),
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -172,9 +178,19 @@ impl QuickAccess {
         drawer_position(now, self.opened, self.closing, OPEN_SECS, instant)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn system_focus(&mut self, focused: bool) {
+        self.controls.focus(focused);
+        if !focused && self.section == Section::System {
+            self.pending = PendingInput::default();
+        }
+    }
+
     pub fn close(&mut self, now: f64) {
         #[cfg(target_os = "linux")]
         self.decky.cancel();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.controls.cancel();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -242,6 +258,8 @@ impl QuickAccess {
                 while self.decky.back(&mut self.sections[self.section.index()]) {}
                 self.decky.cancel();
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if section == Section::System { self.controls.enter(); } else { self.controls.cancel(); }
             self.section = section;
             self.protect_decky = false;
             self.pending = PendingInput::default();
@@ -284,6 +302,21 @@ impl QuickAccess {
                     if self.sections[self.section.index()].focus.current.is_some_and(is_qa_tab) =>
                 {
                     self.step_section(if *d == Dir::Left { -1 } else { 1 }, false);
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Press::Move(d) if self.section == Section::System => {
+                    // Vertical navigation must settle before a following
+                    // horizontal step or confirm can modify a device.
+                    self.pending.press = false;
+                    self.pending.block_activate = true;
+                    if !matches!(self.pending.dir, Some(Dir::Up | Dir::Down)) {
+                        self.pending.dir = Some(*d);
+                    }
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Press::B if self.section == Section::System && self.controls.cancel() => {
+                    self.pending = PendingInput { block_activate: true, ..Default::default() };
+                    return;
                 }
                 Press::Move(d) => self.pending.dir = Some(*d),
                 Press::A => self.pending.press = !self.pending.block_activate,
@@ -347,6 +380,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     let active = !std::mem::take(&mut drawer.protect_decky) && !editing && drawer.closing.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let active = if drawer.section == Section::System {
+        let focused = ui.input(|i| i.viewport().focused != Some(false)
+            && !i.events.iter().any(|e| matches!(e,egui::Event::WindowFocused(false))));
+        if !bp.in_game() { drawer.system_focus(focused); }
+        active && drawer.controls.ready(ui.ctx())
+    } else { active };
     let pad = (32.0 * s).min(width * 0.1);
     let span = Rangef::new(panel.left() + pad, panel.right() - pad);
     let tabs = Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s));
@@ -430,7 +470,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(target_os = "linux")]
     let mut decky_nav = None;
     close |= match drawer.section {
-        Section::System => system_rows(&mut rows, bp, f, step),
+        Section::System => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            drawer.controls.show(&mut rows, bp, f, step);
+            system_rows(&mut rows, bp, f, step)
+        }
         Section::Performance => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !close && decky::dedicated_session() {
@@ -716,7 +760,8 @@ fn toggle_value(on: bool) -> &'static str {
     if on { t!("On") } else { t!("Off") }
 }
 
-fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, step: Step) -> bool {
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, step: Step) {
     let sys = &bp.sys_status;
     let has_device = sys.can_set_volume || sys.volume_percent.is_some() || sys.brightness_percent.is_some() || sys.battery_percent.is_some();
     if has_device {
@@ -753,6 +798,11 @@ fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>
     if has_device {
         rows.separator();
     }
+}
+
+fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, step: Step) -> bool {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    legacy_device_rows(rows, bp, step);
     rows.caption(t!("Account"));
     if !bp.in_game() && rows.button(qa_id("fullscreen"), icons::MONITOR, t!("Fullscreen"), toggle_value(!bp.is_windowed()), false) {
         bp.toggle_fullscreen(rows.ui.ctx());
@@ -845,6 +895,12 @@ fn level(
     {
         let percent = ((pointer.x - bar.left()) / bar.width() * 100.0).round() as u8;
         return Some(percent.clamp(minimum, 100)).filter(|pct| Some(*pct) != current);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if hit.response.as_ref().is_some_and(|r| r.clicked())
+        || (delta < 0 && current.is_some_and(|v| v <= minimum))
+    {
+        return None;
     }
     let pct = (i32::from(current.unwrap_or(0)) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
     Some(pct).filter(|pct| Some(*pct) != current)
