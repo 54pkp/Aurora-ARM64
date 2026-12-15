@@ -493,5 +493,187 @@ class CommandLine(unittest.TestCase):
         self.assertNotIn("Traceback", bad.stderr)
 
 
+class SyntheticComparison(unittest.TestCase):
+    """Constructed counters only. No archived runs or device access."""
+
+    @staticmethod
+    def egl(**changes):
+        row = dict(name="sway-vk", gpu=True, unexpected=[], status="ok", hz=60,
+                   rot=False, warmup=30, submitted=180, presented=180, discarded=0,
+                   timed_out=0, missed_slots=0, zero_copy=0, hw_clock=0, hw_completion=0,
+                   vsync=0, long=0, reported_ns=[16666667], interval=[16, 17, 18],
+                   submit_to_present=[2, 3, 4], pss=8192, cpu=1)
+        return {**row, **changes}
+
+    @staticmethod
+    def panel():
+        stages = ["full", "menu", "resumed"]
+        phases = {}
+        for s in stages:
+            direct = s != "menu"
+            rotation = 8 if direct else 1
+            phases[s] = dict(
+                submitted=60, presented=60, zero=60 if direct else 0, long=0, hardware=60,
+                longest_zero=60 if direct else 0, observations=4, refresh_ns=[8333333],
+                interval_ms=[8, 9, 10], latency_ms=[3, 4, 5],
+                verdict="primary-consistent" if direct else "no-zero-copy",
+                planes=[[47, "XR30" if direct else "XR24", rotation, "0x1",
+                         1920 if direct else 1080, 1080 if direct else 1920, 1080, 1920]],
+                flips=dict(state="aligned", matched=60, expected=60, duplicate=0, snapshots=4,
+                           framebuffers=3, planes=[47], requested_rotation=[rotation]),
+            )
+        totals = dict(submitted=180, presented=180, discarded=0, timed_out=0,
+                      missed_slots=0, zero_copy=120, hw_clock=180, hw_completion=180, vsync=180)
+        trial = dict(compositor="sway-vk", variant="on", output_hz=120, pre_rotated=False,
+                     buffer=[1920, 1080], wl_transform=0, rgb_bits=[10]*3, alpha_bits=0,
+                     streak_frames=30, phases=phases, totals=totals, atomic_failures=0)
+        return dict(phase_order=stages, percentiles=[50, 95, 99], brightness_restored=True,
+                    planes_columns=["id", "format", "kms_rotation", "modifier", "width",
+                                    "height", "dst_width", "dst_height"],
+                    comparison=PROTOCOL.copy(), runs=[trial])
+
+    def test_empty_round_does_not_pollute_latency(self):
+        empty = self.egl(presented=0, discarded=180, interval=[600]*3,
+                         submit_to_present=[500]*3)
+        result = compare([[self.egl(), empty]])
+        a, b = rows(result)
+        self.assertEqual(a["phases"]["full"]["latency_ms"][1], 3)
+        self.assertEqual(b["discarded"], 180)
+        self.assertEqual(b["phases"]["full"]["latency_ms_runs"], 0)
+        self.assertEqual(b["phases"]["full"]["interval_ms"], [None]*3)
+        self.assertIn("等待有效轮", render(result))
+        self.assertNotIn("251.5", render(result))
+
+    def test_one_frame_has_no_interval(self):
+        trial = self.egl(presented=1, discarded=179)
+        del trial["long"]
+        p = rows(compare([trial]))[0]["phases"]["full"]
+        self.assertEqual((p["interval_ms_runs"], p["latency_ms_runs"]), (0, 1))
+
+    def test_demo_needs_gpu_isolation_and_ready_time(self):
+        ok = dict(name="wayfire", ready_ui_ms=10, gpu=True, native=True, dma=True,
+                  app_gpu=True, stopped=True, unexpected=[])
+        self.assertEqual(rows(compare([ok]))[0]["native_runs"], 1)
+        for bad in (dict(gpu=False), dict(unexpected=["other"]), dict(ready_ui_ms=None),
+                    dict(status="failed"), dict(renderer="software")):
+            self.assertEqual(rows(compare([{**ok, **bad}]))[0]["native_runs"], 0)
+        self.assertEqual(compare([ok])["groups"][0]["conditions"]["output_hz"], None)
+        self.assertIn("120 Hz", render(compare([dict(ok, hz=120)])))
+        with self.assertRaises(ValueError):
+            compare([dict(ok, rot=True)])
+
+    def test_contradictory_matrix(self):
+        for change in (dict(scope="panel"), dict(fps=30), dict(output_hz=120),
+                       dict(renderer="gles2"), dict(ready_ui_ms=10),
+                       dict(comparison={"workload": "demo"}), dict(wl_transform=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare([self.egl(**change)])
+
+    def test_versions_formats_and_warmup(self):
+        a = self.egl(version="v1", compositor_version="a")
+        samples = [a, a, dict(a, version="v2"), dict(a, compositor_version="b"),
+                   dict(a, warmup=0), dict(a, rgb_bits=[8]*3, alpha_bits=8),
+                   dict(a, rgb_bits=[10]*3, alpha_bits=0), self.egl()]
+        result = compare([samples])
+        self.assertEqual(sorted(r["runs"] for r in rows(result)), [1]*6 + [2])
+        for text in ("未预热", "版本记录不全", "version=v2", "整机能耗", "暂不排名"):
+            self.assertIn(text, render(result))
+        with self.assertRaises(ValueError):
+            compare([dict(a, comparison={"version": "v2"})])
+
+    def test_primary_trace_identity(self):
+        doc = self.panel()
+        self.assertEqual(rows(compare([doc]))[0]["landscape_consistent_runs"], 1)
+        self.assertIn("同平面恢复轮", render(compare([doc])))
+        for change in (dict(planes=[89]), dict(requested_rotation=[2]),
+                       dict(framebuffers=61), dict(duplicate=False)):
+            trial = copy.deepcopy(doc)
+            trial["runs"][0]["phases"]["resumed"]["flips"].update(change)
+            score = rows(compare([trial]))[0]
+            self.assertEqual(score["recovered_runs"], 0)
+            self.assertEqual(score["phases"]["resumed"]["aligned_frames"], 0)
+        p = doc["runs"][0]["phases"]["resumed"]
+        p["planes"][0][0] = 89
+        p["flips"]["planes"] = [89]
+        self.assertEqual(rows(compare([doc]))[0]["recovered_runs"], 0)
+
+    def test_menu_and_failure_block_recovery(self):
+        for bad in (dict(status="failed"), dict(software=1), dict(atomic_failures=1)):
+            doc = self.panel()
+            doc["runs"][0].update(bad)
+            self.assertEqual(rows(compare([doc]))[0]["recovered_runs"], 0)
+        doc = self.panel()
+        menu = doc["runs"][0]["phases"]["menu"]
+        menu["flips"]["matched"] -= 1
+        self.assertEqual(rows(compare([doc]))[0]["recovered_runs"], 0)
+        menu["flips"]["matched"] += 1
+        menu["panel_crtcs"] = [1, 2]
+        self.assertEqual(rows(compare([doc]))[0]["recovered_runs"], 0)
+
+    def test_pre_rotation_never_counts_as_landscape_evidence(self):
+        doc = self.panel()
+        trial = doc["runs"][0]
+        trial.update(pre_rotated=True, wl_transform=3, buffer=[1080, 1920])
+        for phase in trial["phases"].values():
+            phase["planes"][0][2] = 1
+            phase["planes"][0][4:6] = [1080, 1920]
+            phase["flips"]["requested_rotation"] = [0]
+        result = compare([doc])
+        score = rows(result)[0]
+        self.assertEqual(score["recovered_runs"], 1)
+        self.assertIsNone(score["landscape_consistent_runs"])
+        self.assertIn("客户端预旋转", render(result))
+
+    def test_incomplete_kwin_is_not_a_timing_baseline(self):
+        doc = self.panel()
+        trial = doc["runs"][0]
+        trial.update(compositor="kwin", variant="stock", renderer="gl")
+        for phase in trial["phases"].values():
+            del phase["flips"]
+        self.assertEqual(compare([doc])["groups"][0]["kwin_timing_runs"], 1)
+        trial["phases"]["menu"]["latency_ms"] = None
+        result = compare([doc])
+        self.assertEqual(result["groups"][0]["kwin_timing_runs"], 0)
+        self.assertIn("缺少 KWin 内屏有效基线", render(result))
+        self.assertEqual(rows(result)[0]["presented"], 180)
+
+    def test_legacy_and_partial_timing(self):
+        doc = self.panel()
+        for phase in doc["runs"][0]["phases"].values():
+            del phase["flips"]["planes"]
+        self.assertEqual(rows(compare([doc]))[0]["recovered_runs"], 1)
+        a = self.egl()
+        score = rows(compare([[a, dict(a, submit_to_present=None)]]))[0]
+        self.assertEqual(score["phases"]["full"]["latency_ms_runs"], 1)
+        self.assertEqual(score["runs"], 2)
+
+    def test_trace_scope_and_reverse_conservation(self):
+        doc = self.panel()
+        doc["runs"][0]["variant"] = "stock"
+        with self.assertRaises(ValueError):
+            compare([doc])
+        doc = self.panel()
+        doc["runs"][0]["totals"]["zero_copy"] = 180
+        with self.assertRaises(ValueError):
+            compare([doc])
+
+    def test_control_or_no_zero_frames_cannot_supply_recovery_time(self):
+        row = self.panel()["runs"][0]
+        for p in row["phases"].values():
+            del p["flips"]
+            p.update(zero=0, longest_zero=0)
+        row["totals"]["zero_copy"] = 0
+        report = dict(row, size=[1920, 1080], measured=row["totals"], hz=120,
+                      first_zero_after_close_ms=3, sustained_zero_after_close_ms=100)
+        raw = dict(scope="virtual", name="sway-vk", lab="stock", pre_rotate=False,
+                   output_hz=120, report=report, comparison=PROTOCOL.copy(),
+                   scanout=dict(scope="virtual", physical=None))
+        for control in (True, False):
+            score = rows(compare([dict(raw, control_no_menu=control)]))[0]
+            self.assertIsNone(score["first_zero_after_close_ms"])
+            self.assertIsNone(score["sustained_zero_after_close_ms"])
+        self.assertEqual(report["first_zero_after_close_ms"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

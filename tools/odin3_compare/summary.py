@@ -30,40 +30,52 @@ def validate_counts(total, phases):
             and sum(p["submitted"] for p in phases) <= n
             and sum(p["submitted"] - p["presented"] for p in phases) <= drops
             and sum(p["zero"] for p in phases) <= total["zero_copy"]
+            and sum(p["presented"] - p["zero"] for p in phases) <= seen - total["zero_copy"]
             and sum(p.get("hardware", 0) for p in phases)
             <= min(total["hw_clock"], total["hw_completion"]), "稳定窗口与全程计数矛盾")
 
 
 def aligned(p):
     f = p.get("flips")
-    return bool(f and f.get("state") == "aligned"
+    planes = p.get("planes", [])
+    if not f or len(planes) != 1 or len(planes[0]) != 8:
+        return False
+    plane, _, rotation, *_ = planes[0]
+    masks = ([0], [1]) if rotation == 1 else ([rotation],)
+    # Older anonymized summaries omitted the trace plane list.
+    return bool(f.get("state") == "aligned" and count(plane, True)
+                and all(type(f.get(key)) is int for key in
+                        ("expected", "matched", "duplicate", "snapshots"))
+                and f.get("planes", [plane]) == [plane]
+                and f.get("requested_rotation") in masks
                 and f.get("matched") == f.get("expected") == p["presented"]
                 and f.get("duplicate") == 0
                 and f.get("snapshots") == p.get("observations")
                 and count(p.get("observations", 0)) >= 3
-                and count(f.get("framebuffers", 0)) >= 2)
+                and 2 <= count(f.get("framebuffers", 0)) <= p["presented"])
 
 
 def consistent(run, p):
     # Only narrow the producer's verdict. A summary cannot reconstruct ownership,
     # the exact FB timeline, or the underlying compositor decision.
     c = run["conditions"]
-    if c["scope"] != "panel" or p.get("verdict") != "primary-consistent":
+    if (c["scope"] != "panel" or p.get("verdict") != "primary-consistent"
+            or run.get("renderer") == "software" or run.get("software") or run.get("failed")):
         return False
     planes = p.get("planes", [])
     if len(planes) != 1 or len(planes[0]) != 8:
         return False
-    _, fmt, rotation, modifier, w, h, dw, dh = planes[0]
+    plane, fmt, rotation, modifier, w, h, dw, dh = planes[0]
+    if type(plane) is not int or plane <= 0 or not isinstance(modifier, str) or not modifier.strip():
+        return False
     formats = {
         (10, 10, 10, 0): {"XR30", "XB30"},
         (8, 8, 8, 8): {"AR24", "AB24"},
     }
     if fmt not in formats.get((*c["rgb_bits"], c["alpha_bits"]), set()):
         return False
-    if c["trace"] != "off":
-        masks = ([0], [1]) if rotation == 1 else ([rotation],)
-        if not aligned(p) or p["flips"].get("requested_rotation") not in masks:
-            return False
+    if c["trace"] != "off" and not aligned(p):
+        return False
     if c["output_transform"] is not None:
         expected = 1 if c["wl_transform"] else 1 << c["output_transform"]
         if rotation != expected or c["wl_transform"] not in (0, c["output_transform"]):
@@ -83,14 +95,14 @@ def inspect(run):
     c, warnings = run["conditions"], run["warnings"]
     unknown = []
     if c["workload"] == "demo":
-        return unknown
+        return ["输出刷新率"] if c["output_hz"] is None else []
     for key, label in (("fps", "应用帧率"), ("warmup", "预热"),
                        ("wl_transform", "缓冲方向"), ("output_transform", "输出方向")):
         if c[key] is None:
             unknown.append(label)
     if c["workload"] == "guide" and c["instant"] is None:
         unknown.append("动画")
-    if "alpha_bits" in c and c["alpha_bits"] is None:
+    if "rgb_bits" in c and c["alpha_bits"] is None:
         unknown.append("透明通道位深")
     if c["fps"] and c["fps"] != c["output_hz"]:
         warnings.append("应用帧率与输出刷新率不同")
@@ -102,6 +114,15 @@ def inspect(run):
         warnings.append("首张零拷贝之后才进入连续恢复，复查丢弃与间隔")
     total = run["totals"]
     validate_counts(total, list(run["phases"].values()))
+    if c["warmup"] == 0:
+        warnings.append("未预热，可能包含首帧开销")
+    if c["workload"] == "guide":
+        if run["first_zero_after_close_ms"] is not None and not total["zero_copy"]:
+            run["first_zero_after_close_ms"] = None
+            warnings.append("无零拷贝帧，排除首帧恢复时间")
+        if steady is not None and total["zero_copy"] < run["streak"]:
+            run["sustained_zero_after_close_ms"] = None
+            warnings.append("连续帧数量不足，排除持续恢复时间")
     if total["timed_out"] or total["missed_slots"]:
         warnings.append("有反馈超时或错过提交时隙")
     if c["scope"] == "panel":
@@ -131,12 +152,23 @@ def inspect(run):
             warnings.append("反馈周期偏离目标超过 1%")
         for key in ("interval_ms", "latency_ms"):
             series = p.get(key)
-            if series is None or series == [None] * 3:
+            if p["presented"] < (2 if key == "interval_ms" else 1):
+                run["separate"] = True
+                warnings.append("呈现帧数不足，相应分位数不计入统计")
+                p[key] = [None] * 3
+            elif series is None or series == [None] * 3:
                 warnings.append("缺少阶段帧间隔或提交等待分位数")
                 p[key] = [None] * 3
             else:
                 require(len(series) == 3 and all(metric(x) is not None for x in series)
                         and sorted(series) == series, "分位数应依次为 P50、P95、P99")
+    if c["scope"] == "panel":
+        ids = {plane[0] for p in run["phases"].values() for plane in p.get("planes", [])}
+        crtcs = {v for p in run["phases"].values() for v in p.get("panel_crtcs", ())}
+        if len(ids) > 1 or len(crtcs) > 1 or None in crtcs:
+            run["separate"] = True
+            run["phases"]["resumed"]["consistent"] = False
+            warnings.append("主平面或显示控制器不一致，不能确认原路径恢复")
     return unknown
 
 
@@ -165,12 +197,14 @@ def aggregate(runs):
     if len(valid) != len(runs):
         warnings.append("PSS 缺失，保留其他指标，禁止补零")
     row = dict(compositor=first["compositor"], variant=first["variant"], runs=len(runs),
-               renderer=first.get("renderer"),
+               renderer=first.get("renderer"), compositor_version=first["compositor_version"],
+               landscape_consistent_runs=None,
                pss_runs=len(valid), pss_mib=middle(valid), warnings=warnings,
                presented=None, submitted=None)
     if "native" in first:
         row["native_runs"] = sum(r["native"] for r in runs)
         row["flags"] = sorted({r["flags"] for r in runs})
+        row["ready_ui_ms_runs"] = sum(r["ready_ui_ms"] is not None for r in runs)
         row["ready_ui_ms"] = middle(r["ready_ui_ms"] for r in runs)
         if len(row["flags"]) > 1:
             warnings.append("各轮公布协议有差异")
@@ -188,12 +222,29 @@ def aggregate(runs):
         warnings.append("CPU 采样不全")
     if "resumed" in row["phases"]:
         row["recovered_runs"] = sum(r["phases"]["full"]["consistent"]
+                                    and r["phases"]["menu"]["presented"] > 0
+                                    and len(r["phases"]["menu"].get("planes", [])) == 1
+                                    and (r["conditions"]["trace"] == "off"
+                                         or aligned(r["phases"]["menu"]))
                                     and r["phases"]["resumed"]["consistent"] for r in runs)
+        c = first["conditions"]
+        if c["scope"] == "panel" and not c["wl_transform"] and c["output_transform"] is not None:
+            row["landscape_consistent_runs"] = row["recovered_runs"]
         if row["recovered_runs"] and row["sustained_zero_after_close_ms_runs"] < len(runs):
             warnings.append("缺少持续零拷贝恢复时间")
         if first["conditions"]["workload"] == "guide" and row["opening_ms_runs"] < len(runs):
             warnings.append("菜单首帧计时不全")
     return row
+
+
+def timing_observed(run):
+    """Coverage for the untraced physical baseline, never a feature or performance pass."""
+    c = run["conditions"]
+    return (c["scope"] == "panel" and c["trace"] == "off" and not run["separate"]
+            and run["atomic"] == 0 and c["warmup"] and not run["totals"]["timed_out"]
+            and all(p["interval_ms"][0] is not None and p["latency_ms"][0] is not None
+                    and p.get("refresh_ns") and 0 not in p["refresh_ns"]
+                    for p in run["phases"].values()))
 
 
 def compare(documents):
@@ -205,22 +256,30 @@ def compare(documents):
             for i, run in enumerate(unpack(doc, warnings, result["failures"], source), 1):
                 missing = inspect(run)
                 c = run["conditions"]
+                run["baseline_observed"] = (run["compositor"] == "kwin" and not missing
+                                            and bool(timing_observed(run)))
                 key = json.dumps(c, sort_keys=True)
                 group = buckets.setdefault(key, dict(source=source, conditions=c,
                                                       unknown=missing, rows={}))
                 # Missing controls and biased observations stay as single runs.
                 separate = missing or run["separate"]
                 candidate = (run["compositor"], run["variant"], run.get("renderer"),
-                             i if separate else None)
+                             run["compositor_version"], i if separate else None)
                 group["rows"].setdefault(candidate, []).append(run)
         except (KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
             raise ValueError(f"批次 {source} 格式、单位或必需字段不正确") from exc
         require(buckets or any(f["source"] == source for f in result["failures"]),
                 "输入没有测量记录")
         for group in buckets.values():
+            baseline = sum(r["baseline_observed"] for runs in group["rows"].values() for r in runs)
             group["rows"] = [aggregate(r) for r in group["rows"].values()]
             n = {r["runs"] for r in group["rows"]}
             group["warnings"] = []
+            c = group["conditions"]
+            if not c["versions"] or any(not r["compositor_version"] for r in group["rows"]):
+                group["warnings"].append("版本记录不全，批内中位数仅供描述")
+            if c["scope"] == "panel" and c["wl_transform"]:
+                group["warnings"].append("客户端预旋转，仅验证该缓冲路径，不代表普通横屏原生直出")
             if min(n) < 3:
                 group["warnings"].append("不足三轮，仅作观察")
             if len(n) > 1:
@@ -228,9 +287,10 @@ def compare(documents):
             candidates = {(r["compositor"], r["variant"], r["renderer"]) for r in group["rows"]}
             if len(candidates) == 1:
                 group["warnings"].append("无同条件对照")
-            elif group["conditions"]["scope"] == "panel" and not any(
-                    r["compositor"] == "kwin" for r in group["rows"]):
-                group["warnings"].append("本组缺 KWin 基线")
+            if c["scope"] == "panel":
+                group["kwin_timing_runs"] = baseline
+                if not baseline:
+                    group["warnings"].append("本组缺同条件、无追踪且三段计时齐全的 KWin 内屏基线")
             if group["unknown"]:
                 group["warnings"].append("条件缺项，逐轮列出")
             if group["conditions"].get("trace", "off") != "off":
@@ -240,7 +300,6 @@ def compare(documents):
     if result["failures"]:
         warnings.append("失败轮次单列，退出码无法证明失败原因或直出能力")
     if any(g["conditions"]["scope"] == "panel" for g in result["groups"]):
-        if not any(g["conditions"]["scope"] == "panel"
-                   and any(r["compositor"] == "kwin" for r in g["rows"]) for g in result["groups"]):
+        if not any(g.get("kwin_timing_runs") for g in result["groups"]):
             warnings.append("缺少 KWin 内屏有效基线，不能据此比较实屏性能")
     return result

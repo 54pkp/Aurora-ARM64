@@ -1,5 +1,6 @@
 """Read only known measurement formats. Never copy logs or process identifiers."""
 
+import re
 import runpy
 from functools import lru_cache
 from math import isfinite
@@ -99,6 +100,8 @@ def scanout(raw):
         if physical is not None:
             state = physical[stage]
             obs = raw["observations"][stage]
+            phase["panel_crtcs"] = {p.get("panel_crtc") for o in obs for p in o["planes"]
+                                     if p["type"] == "primary" and p["stable"]}
             phase.update(verdict=state["verdict"], observations=len(obs),
                          framebuffers=state.get("framebuffers"),
                          planes=[list(p) for p in {
@@ -133,6 +136,23 @@ def declaration(key, *sources):
     return values[0] if values else None
 
 
+def controls(run, scope, workload, *sources):
+    """Keep protocol/build identifiers separate without exporting arbitrary metadata."""
+    for s in sources:
+        require(s.get("scope", scope) == scope and s.get("workload", workload) == workload,
+                "显示环境或负载与测量格式不符")
+    tags = {}
+    for key in ("version", "client_version", "probe_version", "compositor_version", "build_id"):
+        values = [s[key] for s in sources if s.get(key) is not None]
+        if values:
+            require(all(v == values[0] for v in values) and isinstance(values[0], str)
+                    and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_~-]{0,79}", values[0]),
+                    "版本标识冲突或格式不符")
+            tags[key] = values[0]
+    run["compositor_version"] = tags.pop("compositor_version", None)
+    return tags
+
+
 def timed(row, scope, *sources):
     run = candidate(row["compositor"], row["variant"])
     require(row.get("scope", scope) == scope, "测量记录的显示环境矛盾")
@@ -146,6 +166,10 @@ def timed(row, scope, *sources):
     require(len(renderers) <= 1 and renderers <= {"gles2", "vulkan", "gl", "software"},
             "渲染器与后端不符或类型未知")
     run["renderer"] = next(iter(renderers), None)
+    if any(s.get("status", "ok") != "ok" for s in (row,) + sources):
+        run["separate"] = True
+        run["warnings"].append("探针未成功，排除直出与性能对照")
+        run["failed"] = True
     if run["renderer"] == "software":
         run["separate"] = True
         run["warnings"].append("软件渲染，排除性能对照")
@@ -155,6 +179,16 @@ def timed(row, scope, *sources):
     control = flag(row.get("control_no_menu", False))
     require(not control or scope == "virtual", "内屏没有无菜单对照模式")
     options = (row,) + sources
+    workload = "control" if control else "guide"
+    tags = controls(run, scope, workload, *options)
+    declaration("output_hz", *options)
+    declaration("wl_transform", *options)
+    for s in options:
+        require(s.get("pre_rotated", row["pre_rotated"]) is row["pre_rotated"]
+                and s.get("buffer", row["buffer"]) == row["buffer"]
+                and s.get("rgb_bits", row["rgb_bits"]) == row["rgb_bits"]
+                and s.get("alpha_bits", row.get("alpha_bits")) == row.get("alpha_bits"),
+                "缓冲尺寸、位深或预旋转声明矛盾")
     fps = declaration("fps", *options)
     warmup = declaration("warmup", *options)
     instant = None if control else declaration("instant", *options)
@@ -172,8 +206,10 @@ def timed(row, scope, *sources):
     phases = {s: dict(row["phases"][s]) for s in STAGES}
     traced = sum("flips" in phases[s] for s in STAGES)
     require(scope == "panel" or not traced, "虚拟输出不能包含 DRM 翻页")
+    require(not traced or run["variant"] != "stock", "逐帧翻页追踪仅适用于试验 Sway")
     trace = "on" if traced == 3 else "partial" if traced else "off"
-    conditions = dict(scope=scope, workload="control" if control else "guide",
+    conditions = dict(scope=scope, workload=workload, versions=tags,
+                      streak_frames=count(row["streak_frames"], True),
                       output_hz=count(row["output_hz"], True), fps=fps,
                       warmup=warmup, submitted=count(row["totals"]["submitted"], True),
                       buffer=row["buffer"], wl_transform=wl, output_transform=transform,
@@ -186,13 +222,16 @@ def timed(row, scope, *sources):
                pss=max(pss) if pss and None not in pss else None,
                cpu=metric(row.get("cpu_one_core_pct")),
                atomic=row.get("atomic_failures"), streak=count(row["streak_frames"], True))
-    if row.get("software"):
+    run["software"] = any(s.get("software") for s in options)
+    if run["software"]:
         run["separate"] = True
         run["warnings"].append("检测到软件渲染线索，排除性能对照")
     for key in ("opening_ms", "teardown_ms", "first_zero_after_close_ms",
                 "sustained_zero_after_close_ms"):
         run[key] = metric(row.get(key))
     require(not control or run["opening_ms"] is None, "无菜单条件却记录了打开时间")
+    if control:
+        run["first_zero_after_close_ms"] = run["sustained_zero_after_close_ms"] = None
     first = run["first_zero_after_close_ms"]
     sustained = run["sustained_zero_after_close_ms"]
     require(sustained is None or (first is not None and first <= sustained),
@@ -203,33 +242,60 @@ def timed(row, scope, *sources):
 def matrix(row, archive=None):
     run = candidate(row["name"], row.get("lab", "stock"))
     demo = "ready_ui_ms" in row
+    extra = row.get("comparison", {})
+    tags = controls(run, "virtual", "demo" if demo else "egl", row, extra)
+    renderer = extra.get("renderer", row.get("renderer"))
+    require(renderer == row.get("renderer", renderer)
+            and renderer in (None, "gles2", "gl", "vulkan", "software", "llvmpipe"),
+            "矩阵渲染器声明冲突或未知")
+    run["renderer"] = renderer
+    if renderer in ("software", "llvmpipe") or row.get("software") or extra.get("software"):
+        run["separate"] = True
+        run["warnings"].append("软件渲染，排除性能对照")
+    elif renderer and run["compositor"].startswith("sway"):
+        require(renderer == ("vulkan" if run["compositor"] == "sway-vk" else "gles2"),
+                "矩阵渲染器与 Sway 后端不符")
     if archive not in (None, "lab_smoke"):
         require(demo == (archive == "demo_60Hz"), "演示与 EGL 档案不符")
     if row.get("gpu") is not True or row.get("unexpected") != []:
         run["separate"] = True
         run["warnings"].append("GPU 或隔离检查异常，排除性能对照")
     if demo:
+        require(not any(k in row for k in ("submitted", "presented", "interval")),
+                "演示启动与 EGL 采样不能混用")
+        hz = declaration("output_hz", row, extra, {"output_hz": row.get("hz")},
+                         {"output_hz": 60 if archive == "demo_60Hz" else None})
+        require(hz != 0 and all(s.get("rot", False) is False
+                                and s.get("buffer", [1920, 1080]) == [1920, 1080]
+                                for s in (row, extra)), "演示只支持未旋转的全尺寸窗口")
+        for field in ("output_transform", "wl_transform"):
+            declaration(field, row, extra, {field: 0})
         run.update(ready_ui_ms=metric(row["ready_ui_ms"]), pss=metric(row.get("pss_kib")),
                    flags="".join(c for c in "plachsdtifgvx" if c in row.get("flags", "")),
                    native=all(row.get(k) is True for k in ("native", "dma", "app_gpu", "stopped")))
+        run["native"] = (run["native"] and not run["separate"]
+                         and run["ready_ui_ms"] is not None and row.get("status", "ok") == "ok")
         if not run["native"]:
             run["separate"] = True
             run["warnings"].append("原生窗口、DMA-BUF、GPU 或退出验证未通过")
-        run["conditions"] = dict(scope="virtual", workload="demo", output_hz=60,
+        run["conditions"] = dict(scope="virtual", workload="demo", output_hz=hz, versions=tags,
                                  series=archive,
-                                 fps=None, warmup=None, submitted=None,
+                                 fps=declaration("fps", row, extra),
+                                 warmup=declaration("warmup", row, extra), submitted=None,
                                  wl_transform=0, output_transform=0, buffer=[1920, 1080])
         return run
     require(row["status"] == "ok", "EGL 探针未成功完成")
     hz = count(row["hz"], True)
     rotated = flag(row["rot"])
-    wl = row.get("wl_transform", None if rotated else 0)
+    wl = declaration("wl_transform", row, extra, {} if rotated else {"wl_transform": 0})
     require(wl is None or count(wl) in (0, 1, 3), "未知缓冲方向")
     require(rotated or not wl, "未旋转的输出不能声明预旋转测试")
     if archive in ("paced_60Hz", "matched_rotation_120Hz"):
         require((hz, rotated) == ((60, False) if archive == "paced_60Hz" else (120, True)),
                 "历史档案与实际频率或输出旋转矛盾")
-    buffer = row.get("buffer", [1920, 1080] if wl == 0 else None)
+    buffer = row.get("buffer", extra.get("buffer", [1920, 1080] if wl == 0 else None))
+    require(extra.get("buffer", buffer) == buffer and extra.get("rot", rotated) is rotated,
+            "矩阵缓冲或旋转声明冲突")
     require(buffer in (None, [1080, 1920], [1920, 1080]), "EGL 缓冲尺寸错误")
     if wl is not None:
         require(buffer == ([1080, 1920] if wl else [1920, 1080]), "EGL 缓冲与变换矛盾")
@@ -239,17 +305,27 @@ def matrix(row, archive=None):
     defaults = {"warmup": hz // 2} if published else {}
     if not rotated or published:
         defaults["output_transform"] = 1 if rotated else 0
-    extra = row.get("comparison", {})
+    for key in ("fps", "output_hz"):
+        declaration(key, row, extra, {key: hz})
     transform = declaration("output_transform", row, extra, defaults)
     require(not rotated or transform in (None, 1, 3), "旋转输出变换值不符")
     conditions = dict(scope="virtual", workload="egl", output_hz=hz, fps=hz, series=archive,
                       warmup=declaration("warmup", row, extra, defaults),
                       submitted=count(row["submitted"], True), buffer=buffer,
                       wl_transform=wl, output_transform=transform)
+    conditions["versions"] = tags
+    for key in ("clock_id", "swap_interval_min", "alpha_bits"):
+        conditions[key] = declaration(key, row, extra)
+    bits = row.get("rgb_bits", extra.get("rgb_bits"))
+    if bits is not None:
+        require(bits == extra.get("rgb_bits", bits) and len(bits) == 3
+                and all(count(b, True) <= 32 for b in bits), "矩阵 RGB 位深错误")
+        conditions["rgb_bits"] = bits
+    long_count = row.get("long", 0) if row["presented"] < 2 else row["long"]
     run.update(conditions=conditions, totals=row, pss=metric(row.get("pss")),
                cpu=metric(row.get("cpu")), phases={"full": {
                    "presented": row["presented"], "submitted": row["submitted"],
-                   "zero": row["zero_copy"], "long": row["long"],
+                   "zero": row["zero_copy"], "long": long_count,
                    "refresh_ns": row.get("reported_ns"), "interval_ms": row.get("interval"),
                    "latency_ms": row.get("submit_to_present")}})
     if row.get("nonpositive"):
@@ -274,7 +350,7 @@ def unpack(doc, warnings, failures, source):
                 failures.append(dict(source=source, compositor=r["compositor"],
                                      exit_code=count(r["exit_code"], True)))
             else:
-                yield timed(r, "panel", r.get("comparison", {}), doc.get("comparison", {}))
+                yield timed(r, "panel", r.get("comparison", {}), doc.get("comparison", {}), doc)
         return
     if isinstance(doc, dict) and any(k in doc for k in (
             "demo_60Hz", "paced_60Hz", "matched_rotation_120Hz", "lab_smoke")):
@@ -290,7 +366,7 @@ def unpack(doc, warnings, failures, source):
         return
     for raw in doc if isinstance(doc, list) else [doc]:
         if "scanout" in raw:
-            yield timed(scanout(raw), raw["scope"], raw, raw.get("comparison", {}))
+            yield timed(scanout(raw), raw["scope"], raw, raw["report"], raw.get("comparison", {}))
         elif "name" in raw and ("ready_ui_ms" in raw or "rot" in raw):
             yield matrix(raw)
         else:
