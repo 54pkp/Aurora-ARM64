@@ -276,7 +276,9 @@ jobs:
             regions::tests:: localized_tool_labels_do_not_override manifest::audit::tests:: \
             selected_copy_tests:: launch_cancellation_never_stops_another_game tracks_game_launching_and_playing_transitions \
             launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
-            same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run)
+            same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run \
+            community_preview_ launch_mount_accepts_read_only session::odin_observer::receipts:: \
+            session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts::)
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
@@ -315,7 +317,9 @@ jobs:
             store_chart_handles_clock_rollback exact_partner_number_cannot_match_another_display_name \
             family_preference_disconnect game_page_requests_family rejected_preferred_copy offline_once_ overlay_return_tests \
             overlay_primary_button_does_not_stop_or_replace_the_current_game family_copy_ a_mismatched_layout_receipt \
-            keeping_the_current_layout_only_retires_the_displayed_request
+            keeping_the_current_layout_only_retires_the_displayed_request \
+            saved_login_ returning_to_saved_accounts saved_account_grid reachable_rows_keep_first \
+            support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller::
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
