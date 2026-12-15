@@ -227,11 +227,6 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
 
 /// Steam's "Connection error" window, in the sign-in window.
 pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &ConnectionError) {
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        choose_connection(app, err, ConnectionChoice::Back);
-        return;
-    }
-
     // The desktop dialog has only 472 logical points for the translated
     // controls. Wrap the actions and keep raw diagnostics below them.
     let id = ("connection-recovery", app.login.saved_focus, err.offline_ready);

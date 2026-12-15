@@ -15,6 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons};
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl super::SettingsState {
+    // Reuse the settings page's cold snapshot + single delayed follow-up.
+    // Do not start a second reader or interrupt an active test.
+    pub(in crate::bigpicture) fn invalidate_pad_inventory(&mut self) {
+        self.controller_cache = None;
+    }
+}
+
 const HOLD: Duration = Duration::from_millis(750);
 const QUIET: Duration = Duration::from_millis(140);
 
@@ -42,6 +51,11 @@ impl From<&DetectedController> for Device {
 }
 
 impl Device {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn available(&self, pads: &[DetectedController]) -> bool {
+        pads.iter().any(|pad| self.matches(pad) && addressable(pads, pad))
+    }
+
     /// The slot may change when a different controller disconnects.
     fn matches(&self, pad: &DetectedController) -> bool {
         pad.backend != "sysfs"
@@ -234,6 +248,29 @@ impl Test {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl BigPicture {
+    // A wake can overtake sleep without a blur or a new device count.
+    // Drop the inspection subscription and its pre-sleep Back timer.
+    pub(in crate::bigpicture) fn invalidate_pad_test(&mut self) {
+        self.settings.invalidate_pad_inventory();
+        if self.settings.input_test.take().is_some()
+            && self.page() == Page::Settings
+            && self.settings.section == CONTROLLER
+        {
+            focus_refresh(self);
+        }
+    }
+}
+
+fn focus_refresh(bp: &mut BigPicture) {
+    let id = Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()));
+    bp.focus.current = Some(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.rows_paused = None;
+    bp.scroller("rows").target = 0.0;
+}
+
 pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
     if bp.in_game() || bp.playback != Playback::Idle {
         return vec![Row::Info {
@@ -275,6 +312,15 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
                         && bp.quick_access.is_none()
                         && !bp.launch_dialog
                     {
+                        // A row can outlive its cached connection. Check the
+                        // host's latest snapshot once, before attaching the tap.
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if !pad.available(&client::poll_controllers().controllers) {
+                            bp.settings.invalidate_pad_inventory();
+                            focus_refresh(bp);
+                            ctx.request_repaint();
+                            return;
+                        }
                         bp.settings.input_test = Some(Test::begin(
                             pad,
                             display_name,
@@ -333,10 +379,7 @@ pub(in crate::bigpicture) fn input_test(
     let clear = presses.is_empty() && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
     if test.quiet(now, clear) {
         if view.disconnected {
-            let id = Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()));
-            bp.focus.current = Some(id);
-            bp.settings.last_focus = Some(id);
-            bp.scroller("rows").target = 0.0;
+            focus_refresh(bp);
         }
         bp.settings.controller_cache = None;
         bp.settings.stop_input_test();

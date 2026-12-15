@@ -152,6 +152,21 @@ fn swapped_back_waits_for_a_fresh_press_after_opening() {
 }
 
 #[test]
+fn stale_test_row_rejects_same_named_replacement_and_ambiguous_identity() {
+    let original = pad("a", 0);
+    let target = Device::from(&original);
+    let mut replacement = pad("b", 0);
+    assert!(!target.available(std::slice::from_ref(&replacement)));
+    replacement.id = original.id.clone();
+    replacement.product_id += 1;
+    assert!(!target.available(std::slice::from_ref(&replacement)));
+    assert!(!target.available(&[original.clone(), replacement]));
+    let mut moved = original;
+    moved.slot = Some(3);
+    assert!(target.available(&[pad("b", 0), moved]));
+}
+
+#[test]
 fn slot_changes_are_safe_but_removal_does_not_rebind_a_recycled_device() {
     let mut view = View::default();
     let now = Instant::now();
@@ -278,6 +293,24 @@ fn handheld_and_docked_layouts_keep_controls_on_screen() {
         }
         output.textures_delta.clear();
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn wake_drops_the_old_test_and_cache_without_stealing_unrelated_focus() {
+    let mut bp = BigPicture::default();
+    bp.open(Page::Settings, 1.0);
+    bp.settings.section = CONTROLLER;
+    bp.settings.controller_cache = Some((Instant::now(), frame(vec![pad("old", 0)])));
+    bp.settings.input_test = Some(example());
+    bp.invalidate_pad_test();
+    assert!(bp.settings.input_test.is_none());
+    assert!(bp.settings.controller_cache.is_none());
+    assert_eq!(bp.focus.current, Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()))));
+    let other = Id::unique("other");
+    bp.focus.current = Some(other);
+    bp.invalidate_pad_test();
+    assert_eq!(bp.focus.current, Some(other));
 }
 
 #[test]

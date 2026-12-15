@@ -31,12 +31,23 @@ type SharedRoute = std::sync::Arc<std::sync::Mutex<PadRoute>>;
 // occur between physical samples. A plain focused flag would miss them.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone, Default)]
-struct PadFocus(std::sync::Arc<std::sync::atomic::AtomicU64>);
+struct PadFocus(std::sync::Arc<PadFlags>);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+struct PadFlags {
+    stamp: std::sync::atomic::AtomicU64,
+    inventory_changed: AtomicBool,
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl PadFocus {
     fn stamp(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.stamp.load(Ordering::Acquire)
+    }
+
+    fn take_inventory_change(&self) -> bool {
+        self.0.inventory_changed.swap(false, Ordering::AcqRel)
     }
 
     fn set(&self, focused: bool) -> bool {
@@ -44,7 +55,7 @@ impl PadFocus {
         if (previous & 1 == 0) == focused {
             return false;
         }
-        self.0.store(previous.wrapping_add(1), Ordering::Release);
+        self.0.stamp.store(previous.wrapping_add(1), Ordering::Release);
         true
     }
 }
@@ -88,6 +99,7 @@ impl super::BigPicture {
             rx.try_iter().for_each(drop);
         }
         self.discard_root_input();
+        self.invalidate_pad_test();
         self.odin.invalidate_input(preparing);
     }
 
@@ -107,6 +119,11 @@ impl super::BigPicture {
     // The launcher and the in-game layer have independent focus owners.
     // Never drain the SDL queue here: Guide must still wake a hidden launcher.
     pub(super) fn guard_launcher(&mut self, ctx: &egui::Context, visible: bool, state: &client::State) {
+        if visible && self.active && self.page() == super::Page::Settings
+            && ctx.data(|d| d.get_temp::<PadFocus>(egui::Id::NULL)).is_some_and(|focus| focus.take_inventory_change())
+        {
+            self.settings.invalidate_pad_inventory();
+        }
         if self.quick_access.as_ref().is_some_and(|qa| qa.section == super::quick_access::Section::Decky) {
             let focused = visible && ctx.input(|i| {
                 i.raw.focused
@@ -377,7 +394,8 @@ impl Navigation {
         let previous = pad.prev_buttons;
         let stick_was_idle = !pad.stick.contains(&true);
         let was_vertical = pad.stick[..2].contains(&true);
-        let digital = sample.buttons & !previous & DPAD_BITS != 0;
+        let fresh = sample.buttons & !previous & DPAD_BITS;
+        let digital = fresh != 0;
         if digital && !stick_was_idle {
             // A D-pad press on a drifting axis still deserves a fresh
             // edge, but rolling the D-pad must not retrigger its old axis.
@@ -385,6 +403,17 @@ impl Navigation {
         }
         let previous_scroll = pad.scroll_dir;
         pad.update_sample(sample, out);
+        // Rolling a D-pad across a repeat deadline must not let the old
+        // axis overwrite the new direction. For simultaneous edges keep
+        // the shell's existing last-direction priority.
+        if digital && (sample.buttons & DPAD_BITS).count_ones() > 1 {
+            let bits = [BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT];
+            if let Some(i) = bits.iter().rposition(|bit| fresh & bit != 0) {
+                pad.blocked.buttons |= sample.buttons & DPAD_BITS & !bits[i];
+                pad.dpad = [false; 4];
+                pad.dpad[i] = true;
+            }
+        }
         if previous_scroll != pad.scroll_dir {
             // A rapid reversal can skip the neutral sample. Do not inherit
             // the opposite direction's repeat deadline.
@@ -843,6 +872,18 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 loop {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let initial = connected.is_none() && stamp == InputStamp::default();
+                    // A replacement can leave the count unchanged, or a
+                    // disconnect and reconnect can queue before a single draw.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if connected.is_some()
+                        && (connected != Some(frame.connected) || frame.pads.iter().any(|pad| !held.contains_key(&pad.id)))
+                    {
+                        let pending = focus.0.inventory_changed.swap(true, Ordering::AcqRel);
+                        // Count changes already repaint through Connected.
+                        if !pending && active && connected == Some(frame.connected) {
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    }
                     if connected != Some(frame.connected) {
                         connected = Some(frame.connected);
                         if !send(PadEvent::Connected(frame.connected)) {
@@ -1441,6 +1482,50 @@ mod tests {
         let mut fresh = client::LauncherPadSample { ly: 0.8, ..Default::default() };
         state.suppress_held(&mut fresh);
         assert_eq!(fresh.ly, 0.8);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn inventory_refresh_follows_connection_ids_even_when_count_is_unchanged() {
+        for (ids, expected) in [
+            (vec![vec![1, 2], vec![2, 1]], false),
+            (vec![vec![1, 2], vec![1, 3]], true),
+            (vec![vec![1], vec![], vec![1]], true),
+        ] {
+            let ctx = egui::Context::default();
+            let focus = PadFocus::default();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, focus.clone()));
+            let (send, frames) = mpsc::channel();
+            let (tx, _rx) = mpsc::channel();
+            for row in ids {
+                let connected = row.len();
+                let pads = row.into_iter().map(|id| client::LauncherPadSample { id, ..Default::default() }).collect();
+                send.send((InputStamp::default(), LauncherPadFrame { connected, pads })).unwrap();
+            }
+            drop(send);
+            read_pads(frames, tx, ctx);
+            assert_eq!(focus.take_inventory_change(), expected);
+            assert!(!focus.take_inventory_change());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn rolling_dpad_wins_over_a_due_repeat_until_the_old_direction_releases() {
+        let now = Instant::now();
+        let (first, repeat) = repeat_times(1);
+        let mut pad = HeldDirections::default();
+        let mut step = |time, buttons| {
+            let mut sample = client::LauncherPadSample { buttons, ..Default::default() };
+            pad.suppress_held(&mut sample);
+            Navigation::default().update(&mut pad, &sample, &mut Vec::new());
+            pad.due(time, first, repeat).collect::<Vec<_>>()
+        };
+        assert_eq!(step(now, BTN_DPAD_LEFT), [Dir::Left]);
+        assert_eq!(step(now + first, BTN_DPAD_LEFT | BTN_DPAD_UP), [Dir::Up]);
+        assert!(step(now + first + repeat, BTN_DPAD_LEFT).is_empty());
+        assert!(step(now + first * 2, 0).is_empty());
+        assert_eq!(step(now + first * 3, BTN_DPAD_LEFT), [Dir::Left]);
     }
 
     #[test]

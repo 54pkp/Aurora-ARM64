@@ -1186,9 +1186,11 @@ pub fn draw_overlay(
 // Controller shortcuts and touch releases can reach the same frame.
 // Let the user review a changed local draft before accepting it.
 fn prioritize_draft_edit(shortcut: &mut Option<OverlayAction>, operations: &mut Vec<(Id, KeyOp)>) {
-    use OverlayAction::{Backspace, Char, ForwardDelete, Submit};
-    let editing = matches!(shortcut, Some(Backspace | Char(_)))
-        || operations.iter().any(|(_, op)| matches!(op, KeyOp::Action(Backspace | ForwardDelete | Char(_))));
+    use OverlayAction::Submit;
+    // A caret key, layout switch or edit can arrive as a release in the
+    // same frame as the trigger. Keep the edit, never submit over it.
+    let editing = shortcut.is_some_and(|action| action != Submit)
+        || operations.iter().any(|(_, op)| !matches!(op, KeyOp::Action(Submit)));
     if editing {
         if *shortcut == Some(Submit) {
             *shortcut = None;
@@ -1748,7 +1750,11 @@ fn draw_panel(
     // candidate row so the next A does not append the home letter instead.
     let count = state.pinyin.candidates().len();
     let candidate = |i: usize| Id::unique(("bp-osk-pinyin", i));
-    let fallback = if count > 0 && (count + 2..=6).any(|i| state.focus.current == Some(candidate(i))) {
+    // At either end of the list the page arrow itself disappears.
+    // Focus::end keeps a still-visible arrow, otherwise use the nearest word.
+    let fallback = if count > 0 && state.focus.current == Some(candidate(1)) {
+        candidate(2)
+    } else if count > 0 && (count + 2..=7).any(|i| state.focus.current == Some(candidate(i))) {
         candidate(count + 1)
     } else {
         home_id
@@ -1769,6 +1775,12 @@ fn draw_panel(
     }
     if draft && !composing {
         prioritize_draft_edit(&mut shortcut, &mut operations);
+    } else if draft && matches!(shortcut, Some(OverlayAction::Submit | OverlayAction::Char(' ')))
+        && operations.iter().any(|(_, op)| !matches!(op, KeyOp::Action(OverlayAction::Submit)))
+    {
+        // A release may modify spelling, move a page or pick a word in
+        // the same frame as RT/Y. Preserve that explicit operation.
+        shortcut = None;
     }
     if let Some(action) = shortcut {
         compose(state, action, &mut actions);
@@ -2171,9 +2183,12 @@ mod tests {
     }
 
     fn chord(raw: &str, id: Id, input: OskInput) -> (Vec<OverlayAction>, OskState) {
+        chord_in(OskState::default(), raw, id, input)
+    }
+
+    fn chord_in(mut state: OskState, raw: &str, id: Id, input: OskInput) -> (Vec<OverlayAction>, OskState) {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-        let mut state = OskState::default();
         preedit(&mut state, raw);
         let draw = |state: &mut OskState, input, now| {
             let mut output = Vec::new();
@@ -2190,6 +2205,44 @@ mod tests {
         let actions = draw(&mut state, OskInput { confirm: true, ..input }, 1.3);
         assert!(draw(&mut state, OskInput::default(), 1.4).is_empty());
         (actions, state)
+    }
+
+    #[test]
+    fn local_draft_candidate_activation_beats_first_word_shortcuts() {
+        let slot = |i: usize| Id::unique(("bp-osk-pinyin", i));
+        let rt = OskInput { rt: true, ..Default::default() };
+        let (actions, _) = chord_in(OskState::local_draft(), "shi", slot(3), rt);
+        assert_eq!(actions, [OverlayAction::Char('时')]);
+        let space = OskInput { y: true, ..Default::default() };
+        let (actions, state) = chord_in(OskState::local_draft(), "shi", slot(7), space);
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.page(), 2);
+    }
+
+    #[test]
+    fn disappearing_next_page_arrow_leaves_focus_on_a_candidate() {
+        let slot = |i: usize| Id::unique(("bp-osk-pinyin", i));
+        let (actions, state) = chord("a", slot(7), OskInput::default());
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.page(), 2);
+        assert_eq!(state.focus.current, Some(slot(state.pinyin.candidates().len() + 1)));
+    }
+
+    #[test]
+    fn local_draft_caret_and_spelling_are_not_lost_to_a_trigger() {
+        let page = Id::unique(("bp-osk-k", 4usize, 4usize));
+        let letter = Id::unique(("bp-osk-k", 1usize, 3usize)); // e
+        let rt = || OskInput { rt: true, ..Default::default() };
+        let (actions, state) = chord_in(OskState::local_draft(), "shi", page, rt());
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.page(), 2);
+        let (actions, state) = chord_in(OskState::local_draft(), "h", letter, rt());
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.preedit(), "he");
+        let mut shortcut = Some(OverlayAction::Submit);
+        let mut operations = vec![(page, KeyOp::Action(OverlayAction::CaretRight))];
+        prioritize_draft_edit(&mut shortcut, &mut operations);
+        assert!(shortcut.is_none() && operations.len() == 1);
     }
 
     #[test]

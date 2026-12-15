@@ -10,7 +10,7 @@ use super::paint::{self, Kind};
 use super::{BigPicture, Frame};
 use crate::app::SteamApp;
 use crate::login::LoginField;
-use client::{Command, Guard, state::Phase};
+use client::{Guard, state::Phase};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use std::time::Duration;
@@ -64,8 +64,28 @@ fn splash_cancel_id() -> Id {
 fn saved_tile_id(owner: Option<u64>, offline: bool) -> Id {
     Id::unique(("bp-login-saved", owner, offline))
 }
+// Reserve space for one complete owner tile, including its account name and
+// removal warning. Navigation and painting must agree about column count.
+fn saved_layout(width: f32, height: f32, requested: f32, error: bool) -> (f32, bool) {
+    let extra = if error { 104.0 } else { 0.0 }; // three error lines plus gap
+    let compact = height < (182.0 + 248.0 + 12.0 + extra) * requested;
+    let required = if compact { 126.0 + 154.0 } else { 182.0 + 248.0 };
+    let scale = requested.min(width.max(1.0) / 360.0).min(height.max(1.0) / (required + 12.0 + extra));
+    (scale, compact)
+}
+
 fn saved_columns(width: f32, scale: f32) -> usize {
     (((width + 22.0 * scale) / (226.0 * scale)).floor() as usize).max(1)
+}
+
+/// Hovering a still visible account must not scroll it away under the pointer.
+fn saved_first_row(previous: usize, focused: Option<usize>, rows: usize, visible: usize) -> usize {
+    let start = previous.min(rows.saturating_sub(visible));
+    match focused {
+        Some(row) if row < start => row,
+        Some(row) if row >= start + visible => row + 1 - visible,
+        _ => start,
+    }
 }
 
 /// Centered, short final rows are offset from full rows. Navigate by row,
@@ -211,7 +231,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     }
     if screen_kind != LoginScreen::Saved {
         app.login.bp_forget_confirm = None;
-    } else if let Some((_, expires)) = app.login.bp_forget_confirm {
+    } else if let Some((_, _, expires)) = app.login.bp_forget_confirm {
         if now >= expires {
             app.login.bp_forget_confirm = None;
         }
@@ -302,7 +322,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
-    let mut presses = bp.drain_pad_and_keys(&ctx, typing);
+    let presses = bp.drain_pad_and_keys(&ctx, typing);
     // Back owns this batch. In particular B+A must not submit an old form,
     // and B+B must not queue a second cancellation against the next login.
     if !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::B) {
@@ -324,7 +344,6 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 true
             }
             LoginScreen::Saved => {
-                presses.clear();
                 if app.login.bp_forget_confirm.take().is_none() && app.login.offline_picker() {
                     app.login.saved_focus = app.saved.iter()
                         .find(|a| bp.focus.current == Some(saved_tile_id(Some(a.steam_id), true)))
@@ -333,7 +352,9 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                     app.state.last_error = None;
                     ctx.request_repaint();
                 }
-                false
+                bp.focus.pause_frame();
+                ctx.request_repaint();
+                return;
             }
             _ => false,
         };
@@ -388,28 +409,13 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
-    if physical_enter {
+    // Guard resolves Enter after polling the Cancel button.
+    if physical_enter && screen_kind == LoginScreen::Form {
         let busy = app.login.submitted && phase == Phase::Connecting;
-        match screen_kind {
-            LoginScreen::Form => {
-                if let Some(cmd) =
-                    crate::login::apply_form_osk_key(&mut app.login, super::osk::Key::Go, busy)
-                {
-                    app.client.send(cmd);
-                } else if !app.login.bp_osk_open
-                    && app.login.osk_field == Some(LoginField::Password)
-                {
-                    bp.focus.current = Some(form_password_id());
-                }
-            }
-            LoginScreen::Guard => {
-                if let Some(cmd) =
-                    crate::login::apply_guard_osk_key(&mut app.login, super::osk::Key::Go)
-                {
-                    app.client.send(cmd);
-                }
-            }
-            _ => {}
+        if let Some(cmd) = crate::login::apply_form_osk_key(&mut app.login, super::osk::Key::Go, busy) {
+            app.client.send(cmd);
+        } else if !app.login.bp_osk_open && app.login.osk_field == Some(LoginField::Password) {
+            bp.focus.current = Some(form_password_id());
         }
     }
 
@@ -423,12 +429,13 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         pos2(screen.right(), screen.bottom() - hint_h),
     );
 
+    let (saved_scale, compact) = saved_layout(view.width() - 2.0 * pad, view.height(), s, app.state.last_error.is_some());
     if app.login.bp_osk_open {
         bp.focus.pause_frame();
     } else {
         let saved = screen_kind == LoginScreen::Saved;
         let row = if saved {
-            dir.zip(bp.focus.current).and_then(|(d, id)| saved_vertical_target(app, id, view.width() - 2.0 * pad, s, d))
+            dir.zip(bp.focus.current).and_then(|(d, id)| saved_vertical_target(app, id, view.width() - 2.0 * pad, saved_scale, d))
         } else {
             None
         };
@@ -474,14 +481,21 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::Language => draw_language(bp, ui, &mut f),
         LoginScreen::Guard => {
             if let Phase::Guard(guards) = &phase {
-                draw_guard(bp, ui, &mut f, guards)
+                if f.app.login.bp_osk_open {
+                    let keyboard_top = screen.bottom() - osk::overlay_height(screen, s, &bp.osk);
+                    f.view.max.y = f.view.bottom().min(keyboard_top);
+                }
+                draw_guard(bp, ui, &mut f, guards, physical_enter)
             } else {
                 None
             }
         }
         LoginScreen::ConnectionError => draw_connection_error(bp, ui, &mut f),
         LoginScreen::Splash => draw_splash(bp, ui, &mut f),
-        LoginScreen::Saved => draw_saved(bp, ui, &mut f),
+        LoginScreen::Saved => {
+            f.s = saved_scale;
+            draw_saved(bp, ui, &mut f, compact, press)
+        }
         LoginScreen::Form => {
             // The side-by-side card and the saved-account row must both fit.
             // Leave the system bars, hints and keyboard at their chosen scale.
@@ -582,7 +596,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     if typing {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
-    if let Some((_, expires)) = f.app.login.bp_forget_confirm {
+    if let Some((_, _, expires)) = f.app.login.bp_forget_confirm {
         let wait = (expires - now).max(0.05);
         ctx.request_repaint_after(Duration::from_secs_f64(wait));
     }
@@ -914,18 +928,48 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
 
 // ---------- 2. Steam Guard ----------
 
-fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard]) -> Option<Id> {
-    let s = f.s;
+// Keep the actions above the hint strip or keyboard. Drop decorative space
+// before reducing text. Both confirmation and code may be offered at once.
+fn guard_layout(width: f32, height: f32, requested: f32, confirm: bool, code: bool, error: bool, keyboard: bool) -> (bool, f32) {
+    let normal = 36.0 + 56.0 + 48.0 + if confirm { 84.0 } else { 0.0 }
+        + if code { 28.0 + 70.0 + 10.0 + if error { 26.0 } else { 0.0 } } else { 12.0 }
+        + 54.0 + 12.0;
+    let compact = keyboard || height < normal * requested;
+    let needed = if compact {
+        10.0 + 38.0 + if confirm { 60.0 } else { 0.0 }
+            + if code { 28.0 + 58.0 + 10.0 + if error { 26.0 } else { 0.0 } } else { 12.0 }
+            + 54.0 + 12.0
+    } else {
+        normal
+    };
+    (compact, requested.min(width.max(1.0) / 400.0).min(height.max(1.0) / needed))
+}
+
+#[cfg(test)]
+#[test]
+fn guard_actions_fit_above_keyboard_and_short_window_footer() {
+    for (height, keyboard) in [(364.0, false), (210.0, true), (480.0, false)] {
+        let (compact, s) = guard_layout(772.0, height, 1.35, true, true, true, keyboard);
+        assert!(compact);
+        assert!((10.0 + 38.0 + 60.0 + 28.0 + 58.0 + 10.0 + 26.0 + 54.0) * s < height);
+    }
+    assert_eq!(guard_layout(1184.0, 648.0, 1.0, true, true, true, false), (false, 1.0));
+}
+
+fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard], enter: bool) -> Option<Id> {
     let p = ui.painter().clone();
     let code = guards.iter().find(|g| g.needs_code());
     let confirm = guards.iter().find(|g| matches!(g, Guard::DeviceConfirmation | Guard::EmailConfirmation));
     let osk_open = code.is_some() && f.app.login.bp_osk_open;
 
-    let col_w = (f.view.width() - 2.0 * f.pad).min(if osk_open { 820.0 * s } else { 640.0 * s });
+    let (compact, s) = guard_layout(f.view.width() - 2.0 * f.pad, f.view.height(), f.s,
+        confirm.is_some(), code.is_some(), f.app.state.guard_error.is_some(), osk_open);
+    f.s = s;
+    let col_w = (f.view.width() - 2.0 * f.pad).min(if compact { 820.0 * s } else { 640.0 * s });
     let left = f.view.center().x - col_w * 0.5;
-    let mut y = f.view.top() + if osk_open { 10.0 * s } else { 36.0 * s };
+    let mut y = f.view.top() + if compact { 10.0 * s } else { 36.0 * s };
 
-    if !osk_open {
+    if !compact {
         p.text(pos2(f.view.center().x, y), Align2::CENTER_TOP, icons::SHIELD, w::font(48.0 * s), f.t.accent);
         y += 56.0 * s;
     }
@@ -934,14 +978,14 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
         pos2(f.view.center().x, y),
         Align2::CENTER_TOP,
         t!("Steam Guard"),
-        w::font_bold(if osk_open { 28.0 * s } else { 34.0 * s }),
+        w::font_bold(if compact { 28.0 * s } else { 34.0 * s }),
         f.t.text,
         col_w,
     );
-    y += if osk_open { 38.0 * s } else { 48.0 * s };
+    y += if compact { 38.0 * s } else { 48.0 * s };
 
     if let Some(c) = confirm {
-        let card_h = if osk_open { 50.0 * s } else { 66.0 * s };
+        let card_h = if compact { 50.0 * s } else { 66.0 * s };
         let card = Rect::from_min_size(pos2(left, y), vec2(col_w, card_h));
         p.rect_filled(card, paint::radius(14.0 * s), f.t.raised);
         p.rect_stroke(card, paint::radius(14.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
@@ -954,7 +998,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
             _ => t!("Open the confirmation link Steam emailed you."),
         };
         paint::line(&p, pos2(spin_r.right() + 14.0 * s, card.center().y), Align2::LEFT_CENTER, msg, w::font(18.0 * s), f.t.text, col_w - 72.0 * s);
-        y += card_h + if osk_open { 10.0 * s } else { 18.0 * s };
+        y += card_h + if compact { 10.0 * s } else { 18.0 * s };
     }
 
     if let Some(c) = code {
@@ -968,7 +1012,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
         y += 28.0 * s;
 
         let box_w = col_w.min(360.0 * s);
-        let box_h = if osk_open { 58.0 * s } else { 70.0 * s };
+        let box_h = if compact { 58.0 * s } else { 70.0 * s };
         let code_r = Rect::from_min_size(pos2(f.view.center().x - box_w * 0.5, y), vec2(box_w, box_h));
         let hit = bp.focus.item(ui, guard_code_id(), code_r, f.view, Place::Page);
         p.rect_filled(code_r, paint::radius(14.0 * s), w::mix(f.t.surface, f.t.raised, 0.5 + 0.4 * hit.glow));
@@ -1026,11 +1070,11 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
         let bx = f.view.center().x - row_w * 0.5;
         let go_r = Rect::from_min_size(pos2(bx, y), vec2(go_w, btn_h));
         let cancel_r = Rect::from_min_size(pos2(bx + go_w + gap, y), vec2(cancel_w, btn_h));
-        if pill_btn(bp, ui, f, guard_go_id(), go_r, None, t!("Continue"), if ready { Kind::Primary } else { Kind::Muted }) && ready {
-            f.app.client.send(Command::SubmitCode(std::mem::take(&mut f.app.login.code)));
-        }
-        if pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
-            f.app.client.send(f.app.login.cancel_login());
+        let go = pill_btn(bp, ui, f, guard_go_id(), go_r, None, t!("Continue"), if ready { Kind::Primary } else { Kind::Muted });
+        let cancel = pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary);
+        if let Some(cmd) = crate::login::guard_choice(&mut f.app.login, ready && (go || enter), cancel) {
+            f.app.login.bp_osk_open = false;
+            f.app.client.send(cmd);
         }
         Some(guard_code_id())
     } else {
@@ -1203,6 +1247,8 @@ fn connection_recovery_keeps_back_reachable_with_long_labels() {
 // ---------- 4. Signing-in splash ----------
 
 fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
+    // Avatar, label, progress bar and Cancel occupy at most 258 points.
+    f.s = f.s.min(f.view.height().max(1.0) / 282.0);
     let s = f.s;
     let p = ui.painter().clone();
     let who = f
@@ -1212,7 +1258,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         .clone()
         .and_then(|a| f.app.saved.iter().find(|acc| acc.account_name == a).cloned());
     let cy = f.view.center().y;
-    let mut y = cy - 110.0 * s;
+    let mut y = cy - 129.0 * s;
 
     match &who {
         Some(acc) => {
@@ -1259,23 +1305,28 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
 // ---------- 5. Saved accounts picker ----------
 
-fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
+fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, press: bool) -> Option<Id> {
+    let initial_focus = bp.focus.current;
     let s = f.s;
     let p = ui.painter().clone();
     let avail_w = f.view.width() - 2.0 * f.pad;
-    let mut y = f.view.top() + 28.0 * s;
+    let mut y = f.view.top() + if compact { 6.0 } else { 28.0 } * s;
 
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Who's playing?"), w::font_bold(38.0 * s), f.t.text, avail_w);
-    y += 48.0 * s;
+    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Who's playing?"), w::font_bold(if compact { 27.0 * s } else { 38.0 * s }), f.t.text, avail_w);
+    y += if compact { 36.0 } else { 48.0 } * s;
     let offline = f.app.login.offline_picker();
     let hint = if offline { t!("Choose an account for this offline session.") } else { t!("Choose an account to sign in.") };
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, hint, w::font(20.0 * s), f.t.text_dim, avail_w);
-    y += 36.0 * s;
+    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, hint, w::font(if compact { 17.0 * s } else { 20.0 * s }), f.t.text_dim, avail_w);
+    y += if compact { 26.0 } else { 36.0 } * s;
     let toggle_id = Id::unique(("bp-login-offline", offline));
-    let toggle_rect = Rect::from_center_size(pos2(f.view.center().x, y + 22.0 * s), vec2((348.0 * s).min(avail_w), 44.0 * s));
+    let count = f.app.saved.len() + usize::from(!offline);
+    let per_row = saved_columns(avail_w, s);
+    let rows = count.div_ceil(per_row);
+    let toggle_width = if rows > 1 { avail_w - 112.0 * s } else { avail_w };
+    let toggle_rect = Rect::from_center_size(pos2(f.view.center().x, y + 22.0 * s), vec2((348.0 * s).min(toggle_width), 44.0 * s));
     let label = if offline { t!("Back") } else { t!("Start offline once") };
     let toggle = compact_btn(bp, ui, f, toggle_id, toggle_rect, Some(icons::PLUGS), label, offline);
-    y += 56.0 * s;
+    y += if compact { 50.0 } else { 56.0 } * s;
 
     if let Some(e) = &f.app.state.last_error {
         let error = format!("{}  {}", icons::WARNING, crate::login::login_error_text(e));
@@ -1285,14 +1336,12 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         let bounds = paint::wrapped(&p, at, &error, font, f.t.danger, width, 3);
         y = bounds.bottom() + 8.0 * s;
     }
-    y += 14.0 * s;
+    y += if compact { 8.0 } else { 14.0 } * s;
 
-    let tile = vec2(204.0 * s, 248.0 * s);
+    let tile = vec2(204.0, if compact { 154.0 } else { 248.0 }) * s;
+    let (avatar_y, avatar_size) = if compact { (44.0, 64.0) } else { (86.0, 124.0) };
     let gap = 22.0 * s;
     let accounts = f.app.saved.clone();
-    let count = accounts.len() + usize::from(!offline);
-    let per_row = saved_columns(avail_w, s);
-    let rows = count.div_ceil(per_row);
     let restored = f.app.login.saved_focus.take()
         .filter(|id| accounts.iter().any(|a| a.steam_id == *id));
     if let Some(owner) = restored {
@@ -1302,18 +1351,43 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let visible_rows = (((clip.height() + gap) / (tile.y + gap)).floor() as usize).max(1);
     let focused_row = (0..count).position(|i| {
         bp.focus.current == Some(saved_tile_id(accounts.get(i).map(|a| a.steam_id), offline))
-    }).unwrap_or(0) / per_row;
-    let first_row = (focused_row + 1).saturating_sub(visible_rows);
+    }).map(|i| i / per_row);
+    let mut first_row = saved_first_row(f.app.login.saved_first_row, focused_row, rows, visible_rows);
+    // D-pad already traverses clipped rows. Give touch and mouse users a
+    // way to reach those same accounts without adding stops to that route.
+    let mut paged = false;
+    if rows > visible_rows {
+        for (up, icon, x) in [
+            (true, icons::CARET_UP, toggle_rect.left() - 32.0 * s),
+            (false, icons::CARET_DOWN, toggle_rect.right() + 32.0 * s),
+        ] {
+            let rect = Rect::from_center_size(pos2(x, toggle_rect.center().y), vec2(44.0, 44.0) * s);
+            let enabled = if up { first_row > 0 } else { first_row + visible_rows < rows };
+            let id = Id::unique(("bp-login-page", offline, up));
+            let response = ui.interact(rect, id, egui::Sense::click());
+            let color = if !enabled { f.t.text_faint } else if response.hovered() { f.t.accent } else { f.t.text };
+            p.rect_filled(rect, paint::radius(12.0 * s), f.t.raised);
+            p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(24.0 * s), color);
+            if enabled && response.clicked() && !paged {
+                first_row = if up { first_row - 1 } else { first_row + 1 };
+                let target = if up { first_row } else { first_row + visible_rows - 1 };
+                bp.focus.current = Some(saved_tile_id(accounts.get(target * per_row).map(|a| a.steam_id), offline));
+                f.app.login.bp_forget_confirm = None;
+                paged = true;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    f.app.login.saved_first_row = first_row;
     let grid_h = rows as f32 * tile.y + (rows.saturating_sub(1)) as f32 * gap;
     let rem_h = (f.view.bottom() - y).max(tile.y);
     if grid_h < rem_h {
         y += (rem_h - grid_h) * 0.35;
     }
 
-    let mut login = None;
-    let mut forget_click = None;
-    let mut add = false;
-    let mut focused_account: Option<String> = None;
+    use crate::login::{SavedPick, single_pick};
+    let mut picks = Vec::new();
+    let mut focused_account = None;
 
     for row_idx in first_row..rows.min(first_row + visible_rows) {
         let start = row_idx * per_row;
@@ -1336,9 +1410,9 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                     .login
                     .bp_forget_confirm
                     .as_ref()
-                    .is_some_and(|(name, expires)| name == &acc.account_name && f.now < *expires);
+                    .is_some_and(|(name, id, expires)| name == &acc.account_name && *id == acc.steam_id && f.now < *expires);
                 if hit.focused {
-                    focused_account = Some(acc.account_name.clone());
+                    focused_account = Some((&acc.account_name, acc.steam_id));
                 }
                 paint::shadow(&p, shown, r, s, 0.25 + 0.55 * hit.glow, Color32::from_black_alpha(180));
                 p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
@@ -1349,7 +1423,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                     StrokeKind::Inside,
                 );
 
-                let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + 86.0 * s), vec2(124.0 * s, 124.0 * s));
+                let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + avatar_y * s), vec2(avatar_size * s, avatar_size * s));
                 if offline {
                     p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUGS, w::font(48.0 * s), f.t.accent);
                 } else if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(14.0 * s)) {
@@ -1369,7 +1443,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                         bp.focus.ring_around(shown, r);
                     }
                     if hit.activated && !bp.focus.moved && restored.is_none() {
-                        login = Some((acc.account_name.clone(), acc.steam_id));
+                        picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                     }
                     continue;
                 }
@@ -1382,19 +1456,20 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
                     p.text(xr.center(), Align2::CENTER_CENTER, if armed { icons::TRASH } else { icons::X }, w::font(14.0 * s), Color32::WHITE);
                 }
                 if x_resp.clicked() {
-                    forget_click = Some(acc.account_name.clone());
-                } else if hit.activated {
-                    login = Some((acc.account_name.clone(), acc.steam_id));
+                    picks.push(SavedPick::Forget(acc.account_name.clone(), acc.steam_id));
+                }
+                if hit.activated {
+                    picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                 }
             } else {
                 p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
                 p.rect_stroke(shown, paint::radius(r), Stroke::new(1.2 * s, w::mix(f.t.border, f.t.accent, hit.glow)), StrokeKind::Inside);
-                let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + 86.0 * s), vec2(124.0 * s, 124.0 * s));
+                let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + avatar_y * s), vec2(avatar_size * s, avatar_size * s));
                 p.rect_filled(pic, paint::radius(14.0 * s), f.t.surface);
                 p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUS, w::font(44.0 * s), w::mix(f.t.text_dim, f.t.accent, hit.glow));
                 paint::line(&p, pos2(shown.center().x, pic.bottom() + 26.0 * s), Align2::CENTER_CENTER, t!("Add account"), w::font_semibold(19.0 * s), f.t.text_dim, shown.width() - 20.0 * s);
                 if hit.activated {
-                    add = true;
+                    picks.push(SavedPick::Add);
                 }
             }
 
@@ -1405,16 +1480,35 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         y += tile.y + gap;
     }
 
-    // Disarm if focus moved away from the armed account.
-    if let Some((armed_acc, _)) = &f.app.login.bp_forget_confirm {
-        if focused_account.as_deref() != Some(armed_acc.as_str()) && forget_click.as_deref() != Some(armed_acc.as_str()) {
-            f.app.login.bp_forget_confirm = None;
-        }
+    if paged {
+        // Never dispatch a simultaneous A/X against the newly exposed row.
+        return bp.focus.current;
     }
 
-    let mut trigger_forget = forget_click;
-    if !offline && f.x && trigger_forget.is_none() {
-        trigger_forget = focused_account;
+    if !offline && f.x && let Some((name, id)) = focused_account {
+        picks.push(SavedPick::Forget(name.clone(), id));
+    }
+    // A mouse hover can redirect a controller edge before Focus::item
+    // reaches the intended tile. Do not arm or act on that other identity.
+    if ((press || f.x) && initial_focus != bp.focus.current)
+        || ((toggle || f.y) && !picks.is_empty())
+        || picks.len() > 1
+        || bp.focus.moved
+        || restored.is_some()
+    {
+        f.app.login.bp_forget_confirm = None;
+        return bp.focus.current;
+    }
+    let pick = single_pick(picks, false)
+        .filter(|pick| pick.owns_row(f.app.saved.iter().map(|a| (a.account_name.as_str(), a.steam_id))));
+
+    // Disarm if focus moved away from the armed account.
+    if let Some((name, owner, _)) = &f.app.login.bp_forget_confirm {
+        if focused_account != Some((name, *owner))
+            && !matches!(&pick, Some(SavedPick::Forget(a, id)) if a == name && id == owner)
+        {
+            f.app.login.bp_forget_confirm = None;
+        }
     }
 
     if toggle || (!offline && f.y && f.app.login.bp_forget_confirm.is_none()) {
@@ -1424,31 +1518,53 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         f.app.login.toggle_offline();
         f.app.state.last_error = None;
         ui.ctx().request_repaint();
-    } else if let Some(account) = trigger_forget {
+    } else if let Some(SavedPick::Forget(account, owner)) = pick {
         let confirmed = f
             .app
             .login
             .bp_forget_confirm
             .as_ref()
-            .is_some_and(|(a, expires)| a == &account && f.now < *expires);
+            .is_some_and(|(a, id, expires)| a == &account && *id == owner && f.now < *expires);
         if confirmed {
             client::store::remove(&account);
             f.app.saved = client::store::load();
             f.app.login.bp_forget_confirm = None;
         } else {
-            f.app.login.bp_forget_confirm = Some((account, f.now + FORGET_CONFIRM_SECS));
+            f.app.login.bp_forget_confirm = Some((account, owner, f.now + FORGET_CONFIRM_SECS));
         }
-    } else if let Some((account, owner)) = login {
+    } else if let Some(SavedPick::Login(account, owner)) = pick {
         if let Some(cmd) = f.app.login.begin_saved(account, owner, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline) {
             f.app.state.last_error = None;
             f.app.client.send(cmd);
         }
-    } else if add {
+    } else if matches!(pick, Some(SavedPick::Add)) {
         f.app.login.open_add_account();
         f.app.state.last_error = None;
     }
 
-    Some(accounts.first().map_or(toggle_id, |a| saved_tile_id(Some(a.steam_id), offline)))
+    (count > 0).then(|| saved_tile_id(accounts.get(first_row * per_row).map(|a| a.steam_id), offline)).or(Some(toggle_id))
+}
+
+#[cfg(test)]
+#[test]
+fn saved_grid_stays_still_on_hover_and_clamps_when_accounts_change() {
+    assert_eq!(saved_first_row(1, Some(1), 5, 2), 1);
+    assert_eq!(saved_first_row(1, Some(3), 5, 2), 2);
+    assert_eq!(saved_first_row(2, Some(1), 5, 2), 1);
+    assert_eq!(saved_first_row(3, None, 1, 2), 0);
+    assert_eq!(saved_first_row(3, None, 0, 1), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn saved_account_error_keeps_identity_and_remove_warning_visible() {
+    let (s, compact) = saved_layout(772.0, 364.0, 1.35, true);
+    assert!(compact);
+    assert!((126.0 + 104.0 + 154.0) * s < 364.0);
+    let cols = saved_columns(772.0, s);
+    assert_eq!(cols, 3);
+    assert_eq!(saved_adjacent(1, 8, cols, false), Some(4));
+    assert_eq!(saved_layout(1184.0, 648.0, 1.0, true), (1.0, false));
 }
 
 #[cfg(test)]

@@ -171,8 +171,10 @@ pub struct LoginForm {
     pub(crate) offline_once: OfflineOnce,
     // Owner of the pending saved request, then the focus to restore on failure.
     pub(crate) saved_focus: Option<u64>,
+    /// Top visible row in the Big Picture account picker (not an account identity).
+    pub(crate) saved_first_row: usize,
     offline_link: bool,
-    pub(crate) bp_forget_confirm: Option<(String, f64)>,
+    pub(crate) bp_forget_confirm: Option<(String, u64, f64)>,
 }
 
 impl LoginForm {
@@ -410,21 +412,51 @@ pub fn wants_tall_window(app: &SteamApp) -> bool {
 
 const BAR: f32 = 34.0;
 
+// A held Escape must not walk through multiple pages. Leave shortcuts,
+// popup dismissal and IME composition to their respective owners.
+fn desktop_back_pressed(events: &[egui::Event]) -> bool {
+    !events.iter().any(|e| matches!(e, egui::Event::Ime(_) | egui::Event::WindowFocused(false)))
+        && events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: Key::Escape, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.is_none()))
+}
+
 pub fn show(app: &mut SteamApp, ui: &mut Ui) {
     let t = app.prefs.theme.clone();
     let show_form = shows_form(app);
     let phase = app.state.phase.clone();
-    // Resolve Back before starting a QR refresh, including on the first form frame.
-    if show_form && !app.saved.is_empty() && app.ask_language.is_none()
-        && !matches!(phase, Phase::Guard(_)) && app.login.connection_error.is_none()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    // Match Big Picture's B priority before any form, QR or Guard submission.
+    if app.ask_language.is_none() && !app.login.cancelling
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && ui.input(|i| i.focused && desktop_back_pressed(&i.events))
     {
-        if let Some(cmd) = app.login.back_to_saved() {
-            app.client.send(cmd);
+        let handled = if matches!(phase, Phase::Guard(_)) {
+            app.client.send(app.login.cancel_login());
+            true
+        } else if let Some(err) = app.login.connection_error.clone() {
+            crate::offline_ui::choose_connection(app, &err, crate::offline_ui::ConnectionChoice::Back);
+            true
+        } else if wants_splash(app) {
+            app.client.send(app.login.cancel_login());
+            true
+        } else if app.login.offline_picker() {
+            app.login.toggle_offline();
+            true
+        } else if show_form && !app.saved.is_empty() {
+            if let Some(cmd) = app.login.back_to_saved() {
+                app.client.send(cmd);
+            }
+            true
+        } else {
+            false
+        };
+        if handled {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            app.state.last_error = None;
+            ui.ctx().request_repaint();
+            return;
         }
-        app.state.last_error = None;
-        ui.ctx().request_repaint();
-        return;
     }
     if show_form && app.ask_language.is_none() && app.login.connection_error.is_none()
         && let Some(cmd) = app.login.request_qr(&phase, false)
@@ -457,7 +489,12 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
             _ if app.login.cancelling => {
                 c.centered_and_justified(|ui| ui.label(w::text(t!("Cancelling sign-in…"), 15.0, t.text_dim)));
             }
-            Phase::Guard(guards) => guard(app, &mut c, &t, &guards),
+            Phase::Guard(guards) => {
+                // Guard can offer confirmation and a code together. The fixed
+                // desktop window must also fit retries, Cancel and the OSK.
+                egui::ScrollArea::vertical().id_salt("login-guard").auto_shrink([false, false])
+                    .show(&mut c, |ui| guard(app, ui, &t, &guards));
+            }
             _ if app.login.connection_error.is_some() => {
                 if let Some(err) = app.login.connection_error.clone() {
                     crate::offline_ui::connection_error(app, &mut c, &t, &err);
@@ -522,7 +559,7 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                 }
                 ui.add_space(8.0);
                 let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
-                ui.label(w::text_semibold(t!("Signing in as {name}", name = name), 15.0, t.text));
+                ui.add(egui::Label::new(w::text_semibold(t!("Signing in as {name}", name = name), 15.0, t.text)).truncate());
             }
             None => {
                 w::logo(ui, t, 48.0);
@@ -547,10 +584,54 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     });
 }
 
+// A focused tile can receive Enter while a different tile is clicked.
+// Only a single, unambiguous action may leave the picker this frame.
+pub(crate) enum SavedPick {
+    Login(String, u64),
+    Forget(String, u64),
+    Add,
+}
+
+impl SavedPick {
+    // The store indexes by name, but the UI restores focus by Steam ID.
+    // Reject a stale pair or an ambiguous row in either direction.
+    pub(crate) fn owns_row<'a>(&self, rows: impl IntoIterator<Item = (&'a str, u64)>) -> bool {
+        let (Self::Login(name, owner) | Self::Forget(name, owner)) = self else { return true };
+        let mut matching = rows.into_iter().filter(|(n, id)| n.eq_ignore_ascii_case(name) || id == owner);
+        matching.next() == Some((name.as_str(), *owner)) && matching.next().is_none()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_actions_require_one_current_name_and_owner_pair() {
+    for action in [SavedPick::Login("first".into(), 1), SavedPick::Forget("first".into(), 1)] {
+        assert!(action.owns_row([("second", 2), ("first", 1)]));
+        assert!(!action.owns_row([("first", 2)]));
+        assert!(!action.owns_row([("other", 1)]));
+        assert!(!action.owns_row([("first", 1), ("FIRST", 2)]));
+        assert!(!action.owns_row([("first", 1), ("second", 1)]));
+    }
+}
+
+pub(crate) fn single_pick(mut picks: Vec<SavedPick>, restoring: bool) -> Option<SavedPick> {
+    if restoring || picks.len() != 1 { None } else { picks.pop() }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_picker_rejects_simultaneous_actions_and_restored_focus() {
+    let first = || SavedPick::Login("first".into(), 1);
+    assert!(single_pick(vec![first(), SavedPick::Login("second".into(), 2)], false).is_none());
+    assert!(single_pick(vec![first(), SavedPick::Forget("second".into(), 2)], false).is_none());
+    assert!(single_pick(vec![first(), SavedPick::Add], false).is_none());
+    assert!(single_pick(vec![first()], true).is_none());
+    assert!(matches!(single_pick(vec![first()], false), Some(SavedPick::Login(owner, 1)) if owner == "first"));
+}
+
 /// Saved accounts as avatar tiles, like Steam's account switcher.
 fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let offline = app.login.offline_picker();
-    let back = offline && ui.input(|i| i.key_pressed(Key::Escape));
     let toggle = ui.vertical_centered(|ui| {
         ui.label(w::text_bold(t!("Who's playing?"), 22.0, t.text));
         let hint = if offline { t!("Choose an account for this offline session.") } else { t!("Choose an account to sign in.") };
@@ -558,7 +639,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         let label = if offline { t!("Back") } else { t!("Start offline once") };
         ui.link(label).clicked()
     }).inner;
-    if toggle || back {
+    if toggle {
         app.login.toggle_offline();
         app.state.last_error = None;
         ui.ctx().request_repaint();
@@ -575,9 +656,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let gap = 14.0;
     let per_row = (((ui.available_width() + gap) / (tile.x + gap)).floor() as usize).max(1);
     let row_w = per_row.min(count) as f32 * (tile.x + gap) - gap;
-    let mut login = None;
-    let mut forget = None;
-    let mut add = false;
+    let mut picks = Vec::new();
     let accounts = app.saved.clone();
     egui::ScrollArea::vertical().max_height(ui.available_height() - 10.0).show(ui, |ui| {
         for chunk in (0..count).collect::<Vec<_>>().chunks(per_row) {
@@ -608,28 +687,29 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                         ui.painter().text(pos2(rect.center().x, pic.bottom() + 35.0), Align2::CENTER_CENTER, &acc.account_name, w::font(11.5), t.text_faint);
                         if offline {
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                login = Some((acc.account_name.clone(), acc.steam_id));
+                                picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                             }
                             continue;
                         }
                         // Remove from this PC, shown on hover.
                         let x = Rect::from_center_size(pic.right_top() + vec2(-2.0, 2.0), vec2(22.0, 22.0));
-                        let xr = ui.interact(x, egui::Id::unique(("forget", i)), Sense::click());
+                        let xr = ui.interact(x, egui::Id::unique(("forget", acc.steam_id)), Sense::click());
                         if hover > 0.5 || xr.hovered() {
                             ui.painter().circle_filled(x.center(), 11.0, if xr.hovered() { t.danger } else { t.surface_hover });
                             ui.painter().text(x.center(), Align2::CENTER_CENTER, icons::X, w::font(11.0), t.text);
                         }
                         if xr.on_hover_text(t!("Remove from this PC")).clicked() {
-                            forget = Some(acc.account_name.clone());
-                        } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            login = Some((acc.account_name.clone(), acc.steam_id));
+                            picks.push(SavedPick::Forget(acc.account_name.clone(), acc.steam_id));
+                        }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                         }
                     } else {
                         ui.painter().rect_filled(pic, CornerRadius::same(8), t.surface_hover);
                         ui.painter().text(pic.center(), Align2::CENTER_CENTER, icons::PLUS, w::font(30.0), w::mix(t.text_dim, t.accent, hover));
                         ui.painter().text(pos2(rect.center().x, pic.bottom() + 18.0), Align2::CENTER_CENTER, t!("Add account"), w::font_semibold(13.5), t.text_dim);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            add = true;
+                            picks.push(SavedPick::Add);
                         }
                     }
                 }
@@ -637,19 +717,24 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             ui.add_space(gap);
         }
     });
-    if let Some((account, owner)) = login
-        && let Some(cmd) = app.login.begin_saved(account, owner, app.prefs.auto_login.as_deref(), app.prefs.wants_offline)
-    {
-        app.state.last_error = None;
-        app.client.send(cmd);
-    }
-    if let Some(account) = forget {
-        client::store::remove(&account);
-        app.saved = client::store::load();
-    }
-    if add {
-        app.login.open_add_account();
-        app.state.last_error = None;
+    let pick = single_pick(picks, restore.is_some())
+        .filter(|pick| pick.owns_row(app.saved.iter().map(|a| (a.account_name.as_str(), a.steam_id))));
+    match pick {
+        Some(SavedPick::Login(account, owner)) => {
+            if let Some(cmd) = app.login.begin_saved(account, owner, app.prefs.auto_login.as_deref(), app.prefs.wants_offline) {
+                app.state.last_error = None;
+                app.client.send(cmd);
+            }
+        }
+        Some(SavedPick::Forget(account, _)) => {
+            client::store::remove(&account);
+            app.saved = client::store::load();
+        }
+        Some(SavedPick::Add) => {
+            app.login.open_add_account();
+            app.state.last_error = None;
+        }
+        None => {}
     }
 }
 
@@ -848,6 +933,32 @@ pub(crate) fn apply_form_osk_key(
     }
 }
 
+// Physical Enter and a pointer release can arrive in either order. Only
+// dispatch after both buttons have been drawn, with cancellation first.
+pub(crate) fn guard_choice(form: &mut LoginForm, submit: bool, cancel: bool) -> Option<Command> {
+    if form.cancelling {
+        None
+    } else if cancel {
+        Some(form.cancel_login())
+    } else if submit {
+        apply_guard_osk_key(form, crate::bigpicture::login::OskKey::Go)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn guard_cancel_beats_a_simultaneous_submit_and_does_not_repeat() {
+    let mut form = LoginForm { code: "ABCDE".into(), ..Default::default() };
+    assert!(matches!(guard_choice(&mut form, true, true), Some(Command::CancelLogin)));
+    assert!(form.cancelling && form.code.is_empty());
+    assert!(guard_choice(&mut form, true, true).is_none());
+    let mut form = LoginForm { code: "ABCDE".into(), ..Default::default() };
+    assert!(matches!(guard_choice(&mut form, true, false), Some(Command::SubmitCode(_))));
+    assert!(guard_choice(&mut form, true, false).is_none());
+}
+
 pub(crate) fn apply_guard_osk_key(
     form: &mut LoginForm,
     key: crate::bigpicture::login::OskKey,
@@ -926,6 +1037,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
     }
 
     let osk_open = desktop_osk_visible(app);
+    let mut submit = false;
     if let Some(c) = code {
         app.login.osk_field = Some(LoginField::GuardCode);
         let hint = match c {
@@ -960,14 +1072,14 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
             ui.add_space(6.0);
             keyboard_toggle(app, ui, t, osk_open);
         });
-        if ready && (clicked || enter) {
-            app.client.send(Command::SubmitCode(std::mem::take(&mut app.login.code)));
-        }
+        submit = ready && (clicked || enter);
     }
 
     ui.add_space(8.0);
-    if ui.link(w::text(t!("Cancel"), 13.0, t.text_dim)).clicked() {
-        app.client.send(app.login.cancel_login());
+    let cancel = ui.link(w::text(t!("Cancel"), 13.0, t.text_dim)).clicked();
+    if let Some(cmd) = guard_choice(&mut app.login, submit, cancel) {
+        app.client.send(cmd);
+        return;
     }
 
     if code.is_some() && osk_open {
@@ -984,6 +1096,22 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
 mod tests {
     use super::*;
     use crate::bigpicture::login::OskKey;
+
+    #[test]
+    fn desktop_back_ignores_repeat_blur_composition_and_shortcuts() {
+        let escape = egui::Event::Key {
+            key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        assert!(desktop_back_pressed(std::slice::from_ref(&escape)));
+        assert!(!desktop_back_pressed(&[escape.clone(), egui::Event::WindowFocused(false)]));
+        assert!(!desktop_back_pressed(&[egui::Event::Ime(egui::ImeEvent::Commit("编辑".into())), escape.clone()]));
+        let mut repeated = escape.clone();
+        if let egui::Event::Key { repeat, .. } = &mut repeated { *repeat = true; }
+        assert!(!desktop_back_pressed(&[repeated]));
+        let mut modified = escape;
+        if let egui::Event::Key { modifiers, .. } = &mut modified { *modifiers = egui::Modifiers::SHIFT; }
+        assert!(!desktop_back_pressed(&[modified]));
+    }
 
     #[test]
     fn login_errors_keep_runtime_values_and_unknown_diagnostics() {
@@ -1199,7 +1327,7 @@ mod tests {
 
     #[test]
     fn offline_once_uses_selected_account_only_and_keeps_failure_local() {
-        let mut form = LoginForm { bp_forget_confirm: Some(("first".into(), 1.0)), ..Default::default() };
+        let mut form = LoginForm { bp_forget_confirm: Some(("first".into(), 1, 1.0)), ..Default::default() };
         form.toggle_offline();
         assert!(form.bp_forget_confirm.is_none());
         assert!(matches!(form.begin_saved("second".into(), 22, Some("first"), false),

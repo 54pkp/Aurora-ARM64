@@ -219,6 +219,24 @@ impl Draft {
     }
 }
 
+// The host batches button edges until the next WebKit keyboard frame.
+// Page/caret navigation must not also accept the old word or field. A
+// deliberate cap activation takes priority over the first-word shortcut.
+fn web_shortcuts(mut input: OskInput, composing: bool) -> OskInput {
+    if input.back {
+        return OskInput { back: true, ..Default::default() };
+    }
+    if input.lb || input.rb || input.confirm || input.y || input.lt || input.l3 || input.dir.is_some() {
+        input.rt = false;
+    }
+    // Outside composition Y edits the draft. Keep it so a simultaneous
+    // activation of Done cannot submit instead of inserting the space.
+    if input.lb || input.rb || (composing && input.confirm) {
+        input.y = false;
+    }
+    input
+}
+
 impl WebInput {
     /// One editor per WebKit process/document. Forward only foreground
     /// keyboard events from a user-activated, writable view. A page request id
@@ -385,7 +403,14 @@ impl WebInput {
             input = OskInput::default();
         }
         let spelling = draft.osk.draft_spelling();
-        let actions = draft.draw(ui, screen, s, t, now, input);
+        let input = web_shortcuts(input, draft.osk.composing());
+        let navigating = input.dir.is_some() || input.lt || input.l3;
+        let mut actions = draft.draw(ui, screen, s, t, now, input);
+        // A shoulder shortcut and a tap on Done can both emit actions.
+        // Deliver only an isolated confirmation, never a mixed edit.
+        if navigating || actions.len() > 1 {
+            actions.retain(|action| *action != OverlayAction::Submit);
+        }
         active |= !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
         if active {
             draft.expires = at + IDLE_TIMEOUT;
@@ -467,6 +492,8 @@ mod tests {
     #[test]
     fn refused_replacement_only_returns_cancel() {
         for (flag, value) in [
+            ("protected", json!(true)), ("sensitive", json!(true)), ("password", json!(true)),
+            ("autocomplete", json!("current-password")), ("secret", Value::Null),
             ("bIsPassword", json!(true)), ("isPassword", json!(true)),
             ("isPassword", json!("false")), ("cancel", json!(false)), ("cancel", Value::Null),
         ] {
@@ -657,6 +684,65 @@ mod tests {
                 self.choose(Id::unique(("bp-osk-k", row, col)));
             }
         }
+    }
+
+    #[test]
+    fn candidate_paging_wins_over_a_trigger_and_a_chooses_the_highlighted_word() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::A);
+        pad.type_letters("shi");
+        assert!(pad.frame(&[Press::Rt, Press::Rb], true).is_none());
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert_eq!(draft.osk.demo_composition(), Some(("shi", 2)));
+        assert_eq!(draft.value, "A😀中");
+        assert!(pad.frame(&[Press::Lb, Press::Y], true).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("shi", 1)));
+        pad.press(Press::Rb);
+        assert!(pad.frame(&[], true).is_none());
+        pad.editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-pinyin", 3usize)));
+        assert!(pad.frame(&[Press::A, Press::Rt], true).is_none());
+        let done = pad.frame(&[Press::Rt], true).unwrap();
+        assert_eq!((done.value.as_str(), done.caret), ("A实中", 2));
+    }
+
+    #[test]
+    fn web_caret_or_space_cannot_submit_on_the_same_frame() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        pad.press(Press::A);
+        assert!(pad.frame(&[Press::L3, Press::Rt], true).is_none());
+        assert!(pad.frame(&[Press::L3, Press::Rt], true).is_none());
+        assert!(pad.frame(&[Press::Lb, Press::Rt], true).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.caret, 1);
+        pad.editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 12usize)));
+        assert!(pad.frame(&[Press::A, Press::Rb], true).is_none());
+        assert!(pad.frame(&[Press::Rt, Press::Y], true).is_none());
+        assert!(pad.frame(&[Press::Y, Press::A], true).is_none());
+        let done = pad.frame(&[Press::Rt], true).unwrap();
+        assert_eq!((done.value.as_str(), done.caret), ("A😀  中", 5));
+    }
+
+    #[test]
+    fn web_back_cancels_only_preedit_before_cancelling_the_whole_field() {
+        let mut pad = Pad::default();
+        let mut msg = request();
+        msg["id"] = json!(1);
+        assert!(pad.editor.message(&msg).is_none());
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::A);
+        pad.type_letters("shi");
+        assert!(pad.frame(&[Press::Rt, Press::B, Press::L3], true).is_none());
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert_eq!(draft.osk.demo_composition(), Some(("", 0)));
+        assert_eq!((draft.value.as_str(), draft.anchor, draft.osk.caret), ("A😀中", Some(1), 2));
+        // The cancelled chord must not leave Caps Lock latched.
+        pad.type_letters("ni");
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("ni", 1)));
+        pad.press(Press::B);
+        assert!(pad.frame(&[Press::B, Press::Rt], true).is_none());
+        assert!(!pad.editor.is_open());
     }
 
     #[test]
