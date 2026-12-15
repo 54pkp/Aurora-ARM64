@@ -1301,6 +1301,60 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
 // ---------- 6. Sign-in form + QR ----------
 
+// LoginFailed currently carries display text only. Recognize specific engine
+// messages for presentation, never echo transport details or infer permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QrFailure {
+    Expired,
+    Connection,
+    FirstConnection,
+    Other,
+}
+
+fn qr_failure(message: Option<&str>, has_saved: bool) -> QrFailure {
+    let text = message.unwrap_or_default();
+    // EResult::describe can append an optional parenthesized detail.
+    let reason = text.split_once(" (").map_or(text, |(reason, _)| reason);
+    if reason == "The login session expired, try again" {
+        QrFailure::Expired
+    } else if matches!(reason, "request timed out" | "disconnected from Steam"
+        | "no Steam servers available" | "Steam is temporarily unavailable" | "Server busy, try again")
+        || ["websocket: ", "http: ", "io: "].iter().any(|prefix| text.starts_with(prefix))
+    {
+        if has_saved { QrFailure::Connection } else { QrFailure::FirstConnection }
+    } else {
+        QrFailure::Other
+    }
+}
+
+#[cfg(test)]
+mod qr_failure_tests {
+    use super::{QrFailure, qr_failure};
+
+    #[test]
+    fn no_saved_sign_in_and_no_connection_never_claim_expiry() {
+        for message in [
+            "request timed out", "no Steam servers available", "disconnected from Steam",
+            "websocket: connection failed", "http: failed", "io: connection refused",
+            "Steam is temporarily unavailable (detail)", "Server busy, try again",
+        ] {
+            assert_eq!(qr_failure(Some(message), false), QrFailure::FirstConnection);
+            assert_eq!(qr_failure(Some(message), true), QrFailure::Connection);
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_expiry_can_report_an_expired_code() {
+        for has_saved in [false, true] {
+            assert_eq!(qr_failure(Some("The login session expired, try again"), has_saved), QrFailure::Expired);
+            assert_eq!(qr_failure(Some("The login session expired, try again (detail)"), has_saved), QrFailure::Expired);
+            for msg in [None, Some(""), Some("Login cancelled"), Some("Unknown failure"), Some("The login session expired, try again later")] {
+                assert_eq!(qr_failure(msg, has_saved), QrFailure::Other);
+            }
+        }
+    }
+}
+
 fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> Option<Id> {
     let s = f.s;
     let p = ui.painter().clone();
@@ -1412,8 +1466,21 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         Phase::Qr(url) => crate::login::draw_qr(ui, &mut f.app.login.qr_cache, url, qr_r),
         _ if f.app.login.qr_failed => {
             p.rect_filled(qr_r, paint::radius(14.0 * s), f.t.surface);
-            p.text(qr_r.center() - vec2(0.0, 18.0 * s), Align2::CENTER_CENTER, icons::QR, w::font(44.0 * s), f.t.text_faint);
-            paint::line(&p, qr_r.center() + vec2(0.0, 24.0 * s), Align2::CENTER_CENTER, t!("This code has expired"), w::font_medium(15.0 * s), f.t.text_dim, qr_side - 20.0 * s);
+            let issue = qr_failure(f.app.state.last_error.as_deref(), !f.app.saved.is_empty());
+            let (title, detail) = match issue {
+                QrFailure::Expired => (t!("This code has expired"), None),
+                QrFailure::FirstConnection => (t!("Connection error"), Some(t!("Offline mode needs one online sign-in on this PC first."))),
+                QrFailure::Connection => (t!("Connection error"), Some(t!("Aurora can't reach the Steam servers right now."))),
+                QrFailure::Other => (t!("Something went wrong"), None),
+            };
+            let center = qr_r.center() - vec2(0.0, if detail.is_some() { 38.0 * s } else { 0.0 });
+            let icon = if detail.is_some() { icons::PLUGS } else { icons::QR };
+            p.text(center - vec2(0.0, 18.0 * s), Align2::CENTER_CENTER, icon, w::font(44.0 * s), f.t.text_faint);
+            paint::line(&p, center + vec2(0.0, 24.0 * s), Align2::CENTER_CENTER, title, w::font_medium(15.0 * s), f.t.text_dim, qr_side - 20.0 * s);
+            if let Some(text) = detail {
+                let at = pos2(qr_r.left() + 12.0 * s, qr_r.center().y + 6.0 * s);
+                paint::wrapped(&p, at, text, w::font(15.0 * s), f.t.text_dim, qr_side - 24.0 * s, 4);
+            }
         }
         _ => paint::skeleton(ui, &f.t, qr_r, paint::radius(14.0 * s)),
     }
