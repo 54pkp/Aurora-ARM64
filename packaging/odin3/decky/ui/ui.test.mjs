@@ -911,3 +911,94 @@ test("panel restoration waits for async controls and follows an opener ID across
   assert.equal(active().textContent, "详细设置");
   assert.ok(active().revealed);
 });
+
+function modalForm(t) {
+  const ui = setup(t);
+  const {api, h, mount, key, document, pointer} = ui;
+  const events = [];
+  const event = name => () => events.push(name);
+  const listeners = {
+    onPointerDown: event("down"), onPointerCancel: event("cancel"), onPointerUp: event("up"),
+  };
+  const open = () => api.showModal(h(api.ModalRoot, {onCancel: event("back"), onOK: event("submit")},
+    h(api.DialogHeader, null, "编辑设置"),
+    h(api.DialogBody, null,
+      h(api.DropdownItem, {...listeners, label: "选择", rgOptions: [{label: "默认", data: 0}],
+        onMenuWillOpen: event("open"), onMenuClosed: event("close")}),
+      h(api.TextField, {...listeners, label: "名称", onClick: event("edit")}),
+      h(api.DialogButton, {...listeners, onClick: event("apply")}, "应用"))));
+  mount(h(api.DialogButton, {onClick: open}, "设置"));
+  key("accept");
+  const modal = document.querySelector(".dfl-modal");
+  const [picker, input, apply] = modal.querySelectorAll("button,input");
+  [picker, input, apply].forEach((node, i) => { node.position = [0, i * 60]; });
+  const touch = (kind, node) => {
+    document.elementFromPoint = () => node;
+    pointer({kind, x: 20, y: 12});
+  };
+  return {...ui, events, touch, modal, picker, input, apply};
+}
+
+test("B cancels a pending form touch before invoking a modal's own back handler", t => {
+  const {picker, input, apply, events, touch, active, cancel, key} = modalForm(t);
+  key("down");
+  assert.ok(active() === input);
+  for (const target of [apply, input, picker]) {
+    touch("down", target);
+    assert.equal(cancel(), true);
+    touch("up", target);
+    touch("cancel", target);
+    assert.deepEqual(events.splice(0), ["down", "cancel", "back"]);
+    assert.ok(active() === input);
+  }
+  key("down");
+  key("accept");
+  assert.deepEqual(events, ["apply"]);
+});
+
+test("a held touch cannot activate a form button twice when A takes over", t => {
+  const {apply, events, touch, key} = modalForm(t);
+  key("down");
+  key("down");
+  touch("down", apply);
+  key("accept");
+  touch("up", apply);
+  assert.deepEqual(events, ["down", "cancel", "apply"]);
+});
+
+test("touching a passive modal title does not divert A from the selected field to submit", t => {
+  const {picker, modal, events, touch, key, active, cancel} = modalForm(t);
+  touch("tap", modal.querySelector(".dfl-header"));
+  key("accept");
+  assert.deepEqual(events, ["open"]);
+  assert.equal(cancel(), true);
+  assert.ok(active() === picker);
+  assert.deepEqual(events, ["open", "close"]);
+});
+
+test("passive nested field labels never activate a parent action, and Up returns to that action", t => {
+  const {api, h, mount, active, key, pointer, document, cancel} = setup(t);
+  const events = [];
+  for (const handler of ["onClick", "onOKButton"]) {
+    mount(h(api.Field, {key: handler, label: "编辑", [handler]: () => events.push("edit")},
+      h(api.DropdownItem, {label: "选项", description: "切换选项", rgOptions: [{data: 1, label: "一"}]}),
+      h(api.TextField, {label: "名称", description: "自定义名称"})));
+    const [row, picker, text] = document.querySelectorAll(".dfl-field");
+    for (const field of [picker, text]) {
+      for (const label of field.querySelectorAll(".dfl-label,.dfl-description")) {
+        document.elementFromPoint = () => label;
+        pointer({kind: "tap", x: 12, y: 5});
+      }
+    }
+    assert.deepEqual(events, []);
+    assert.ok(active() === row);
+    key("down");
+    key("accept");
+    assert.equal(cancel(), true);
+    assert.ok(active() === picker.querySelector("button"));
+    key("up");
+    assert.ok(active() === row);
+    key("accept");
+    assert.deepEqual(events.splice(0), ["edit"]);
+  }
+});

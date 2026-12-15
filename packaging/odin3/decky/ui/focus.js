@@ -293,9 +293,18 @@ function dispatch(node, key) {
   }
   return false;
 }
+// Pad input takes ownership before the plugin handles the key. A form can
+// consume B without unmounting, so a later touch release must not commit it.
+function beginPadInput() {
+  editing = null;
+  if (!press) return true;
+  const root = scope();
+  flushSync(() => cancelPress());
+  return visible && root === scope();
+}
 export function back() {
   if (!visible) return false;
-  editing = null;
+  if (!beginPadInput()) return true;
   const layer = layers.at(-1);
   const current = currentFocus();
   if (scope()?.contains(current) && usable(current) && dispatch(current, "back")) return true;
@@ -347,8 +356,7 @@ export function move(key) {
   if (!visible) return;
   if (key === "back") return back();
   key = ({a: "accept", secondary: "x", options: "y"})[key] ?? key;
-  if (!Object.hasOwn(buttonNames, key)) return;
-  editing = null;
+  if (!Object.hasOwn(buttonNames, key) || !beginPadInput()) return;
   const root = scope();
   if (!root) return;
   const current = currentFocus();
@@ -374,6 +382,12 @@ export function move(key) {
     return;
   }
   if (current === root && candidates(root).length) return focusFirst();
+  if (key === "up") {
+    // Geometry excludes ancestors. Let the first control return to the
+    // actionable group that Down entered, including after dismissing a menu.
+    const parent = current.parentElement?.closest("[data-decky-action]");
+    if (parent?.tabIndex >= 0 && candidates(parent)[0] === current && focus(parent)) return;
+  }
   if (key === "down" && !current.matches("button,input,textarea,select") && candidates(current).length) {
     return takeFocus(current);
   }
@@ -481,7 +495,15 @@ export function pointer({x, y, kind, delta}) {
     if (start.axis || start.target !== target) return;
   } else if (kind !== "click" && kind !== "tap") return;
   if (readOnly || !touchable(hit, target)) return;
-  if (target.matches(selector) && !flushSync(() => focus(target))) return;
+  // A nested field owns its caption. Let swipes and custom pointer handlers
+  // work there, but don't forward a caption tap to a surrounding action.
+  const field = hit.closest(".dfl-field");
+  if (field && field !== target && target.contains(field) &&
+    field.querySelector("button,input,textarea,select,[data-decky-action]")) return;
+  // Titles and padding inherit a container's tabindex=-1. Preserve the
+  // selected field instead of arming the modal's empty-state OK action.
+  const container = target === root || target.matches(".dfl-modal,[role=tabpanel]");
+  if (!container && target.matches(selector) && !flushSync(() => focus(target))) return;
   // A focus handler can synchronously disable or replace the tapped control.
   if (!touchable(hit, target)) return;
   if (target.hasAttribute("data-decky-ok")) {
