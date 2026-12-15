@@ -79,8 +79,37 @@ fn key(press: Press) -> Option<&'static str> {
         _ => return None,
     })
 }
+fn local_preview(
+    plugin: &Plugin,
+    owner: u64,
+    logged_in: bool,
+    isolated: bool,
+    disclosure: Option<(u64, &str, &str)>,
+) -> Option<super::collection_preview::Preview> {
+    let (approved_owner, name, version) = disclosure?;
+    if isolated || !logged_in || plugin.root || name != plugin.name || version.is_empty()
+        || plugin.version.as_deref() != Some(version)
+    {
+        return None;
+    }
+    super::collection_preview::Preview::for_view(owner, Some(approved_owner), name)
+}
 impl Host {
-    pub(super) fn start(f: &mut Frame<'_>, rows: &DrawerRows<'_>, plugin: &Plugin, info: Value, fixture: bool) -> Self {
+    pub(super) fn start(
+        f: &mut Frame<'_>,
+        rows: &DrawerRows<'_>,
+        plugin: &Plugin,
+        info: Value,
+        fixture: bool,
+        disclosure: Option<(u64, &str, &str)>,
+    ) -> Self {
+        let preview = local_preview(
+            plugin,
+            f.app.state.steam_id,
+            f.app.state.phase == client::state::Phase::LoggedIn,
+            fixture || f.app.demo,
+            disclosure,
+        );
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
         let read_only = plugin.name == "Odin3 NPU Power";
         let plugin = plugin.clone();
@@ -93,7 +122,7 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         f.app._rt.spawn(async move {
-            if let Err(fault) = runtime::run(plugin, info, fixture, size, recv, &client).await {
+            if let Err(fault) = runtime::run(plugin, info, preview, fixture, size, recv, &client).await {
                 let _ = client.post(Notice::Failure(fault));
             }
             client.ctx.request_repaint();

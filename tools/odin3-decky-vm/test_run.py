@@ -18,6 +18,8 @@ class Check(unittest.TestCase):
                 row = {"package": {"ok": True, "digest": "a"*64}, "blank": {"ok": True},
                        "keyboard": {"ok": True, "commands": 43, "messages": 32, "protected_fields": 13,
                                     "protected_requests": 0},
+                       "gallery": {"ok": True, "steps": 14, "frames": 14, "disposed": True,
+                                   "host_js_sha256": "a"*64},
                        "loader": {"ok": True, "cases": 5}}.get(name)
                 payload = b""
                 if row is not None:
@@ -47,6 +49,20 @@ class Check(unittest.TestCase):
         self.assertTrue(good.success and good.finished())
         with self.assertRaises(ValueError):
             good.accept(b"AURORA-VM complete\r\n")
+
+    def test_gallery_requires_valid_steps_frames_disposal_and_package(self):
+        index = run["STEPS"].index("start-gallery")
+        self.assertEqual(run["STEPS"][index-1:index+3], ("keyboard", "start-gallery", "gallery", "start-loader"))
+        for field, value in (("ok", 1), ("steps", 13), ("steps", 14.0), ("frames", 0),
+                             ("frames", 13), ("frames", 161), ("frames", True), ("frames", 1.0), ("disposed", False),
+                             ("disposed", 1), ("host_js_sha256", "b"*64), ("unexpected", "extra")):
+            with self.subTest(field=field, value=value):
+                changed = self.simulate(lambda name, row: row.update({field: value}) if name == "gallery" else None)
+                self.assertFalse(changed.success)
+        for field in ("ok", "steps", "frames", "disposed", "host_js_sha256"):
+            with self.subTest(missing=field):
+                changed = self.simulate(lambda name, row: row.pop(field) if name == "gallery" else None)
+                self.assertFalse(changed.success)
 
     def test_partial_failure_and_fixture_mismatch(self):
         for name, override in (("blank", {"ok": 1}), ("loader", {"cases": 4}),

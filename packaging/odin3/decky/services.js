@@ -8,7 +8,9 @@ import {createSettings} from "./services/settings.js";
 export function installServices({context, router, send, on, off, toasts, changed, request}) {
   const bridge = createBridge({context, send, toasts, request});
   const apps = createApps(bridge), settings = createSettings(bridge, apps);
-  let scope, collections, viewed, closePending = false;
+  const scope = Object.hasOwn(context, "accountScope") ? context.accountScope : undefined;
+  const collections = createCollections(bridge, apps, scope);
+  let disposed = false, viewed, closePending = false;
   const undo = [];
   function expose(target, fields) {
     for (const [key, value] of Object.entries(fields)) {
@@ -89,31 +91,26 @@ export function installServices({context, router, send, on, off, toasts, changed
       InitiateSleep() { throw bridge.failure("SuspendResumeStore.InitiateSleep"); },
       SetShowConfirmSleepModal() { throw bridge.failure("SuspendResumeStore.SetShowConfirmSleepModal"); },
     }),
-    loginStore: bridge.api("loginStore", {get m_strAccountName() { return scope; }}),
+    collectionStore: collections.store,
+    loginStore: bridge.api("loginStore", {get m_strAccountName() { return collections.account; }}),
   });
 
   function update(data) {
     if (!bridge.live || !data || typeof data !== "object") return;
+    if ("accountScope" in data && data.accountScope !== scope) {
+      // Do not publish another account to cached handlers in this WebView.
+      bridge.dispose();
+      collections.dispose();
+      apps.reset();
+      settings.reset();
+      viewed = undefined;
+      changed?.();
+      return;
+    }
     bridge.localize(data);
     if (data.readOnly === true) bridge.restrict();
-    const nextScope = typeof data.accountScope === "string" && data.accountScope.trim() ? data.accountScope : undefined;
-    if (!collections || ("accountScope" in data && nextScope !== scope)) {
-      if (collections) {
-        // Cached plugin functions may still target the previous account.
-        // Only a fresh WebView may write as a different signed-in account.
-        if (scope) bridge.restrict();
-        collections.dispose();
-        bridge.reset();
-        apps.reset();
-        settings.reset();
-        viewed = undefined;
-      }
-      scope = nextScope;
-      collections = createCollections(bridge, apps, scope);
-      expose(window, {collectionStore: collections.store});
-    }
     if ("viewedAppId" in data) viewed = appId(data.viewedAppId);
-    if ("collections" in data) collections.update(data.collections);
+    collections.update(data);
     apps.update(data);
     settings.update(data);
     changed?.();
@@ -124,12 +121,13 @@ export function installServices({context, router, send, on, off, toasts, changed
     update,
     cancelPendingClose() { closePending = false; },
     dispose() {
-      if (!bridge.live) return;
+      if (disposed) return;
+      disposed = true;
       bridge.dispose();
       collections.dispose();
       apps.reset();
       settings.dispose();
-      scope = viewed = undefined;
+      viewed = undefined;
       for (const restore of undo.reverse()) restore();
     },
   };

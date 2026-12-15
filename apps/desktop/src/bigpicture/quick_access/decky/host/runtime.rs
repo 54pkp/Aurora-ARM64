@@ -171,6 +171,7 @@ async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Fail
 pub(super) async fn run(
     plugin: Plugin,
     mut info: Value,
+    preview: Option<super::super::collection_preview::Preview>,
     fixture: bool,
     size: [u32; 2],
     mut actions: mpsc::Receiver<Action>,
@@ -180,6 +181,9 @@ pub(super) async fn run(
     let (mut bundle, mut info) = tokio::task::spawn_blocking(move || {
         if !fixture {
             services::extend(&mut info);
+            if let Some(view) = preview {
+                view.extend(&mut info);
+            }
         }
         let source = bundle::load(&copy).map_err(|_| Fault::Source)?;
         Ok::<_, Fault>((source, info))

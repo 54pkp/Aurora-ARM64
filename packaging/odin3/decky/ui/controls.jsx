@@ -41,7 +41,7 @@ function useFocusRecovery(props, disabled, tabIndex) {
   React.useLayoutEffect(() => {
     scheduleFocus();
     return scheduleFocus;
-  }, [disabled, tabIndex, props.hidden, props.inert, props["aria-hidden"], props["aria-disabled"],
+  }, [disabled, tabIndex, props.focusable, props.hidden, props.inert, props["aria-hidden"], props["aria-disabled"],
     props.style?.display, props.style?.visibility]);
 }
 
@@ -87,6 +87,7 @@ function Pad({element: Tag, base, props, children}) {
   return <Tag {...domProps(props)} ref={node} tabIndex={tabIndex}
     type={button ? "button" : undefined} disabled={button && disabled || undefined}
     aria-disabled={disabled || props["aria-disabled"]}
+    data-decky-no-pad={props.focusable === false || undefined}
     data-decky-action={!!(click || props.onOKButton) || undefined}
     data-decky-ok={props.onOKButton && !click && tabIndex >= 0 ? true : undefined}
     data-decky-group={!button && !click && !props.onOKButton && tabIndex >= 0 || undefined}
@@ -169,10 +170,11 @@ export function TextField({value, defaultValue, label, description, type, bIsPas
   onChange, onBlur, onFocus, onClick, maxLength, ref, bShowClearAction, ...props}) {
   const input = React.useRef(null);
   React.useImperativeHandle(ref, () => input.current, [multiline, bIsPassword, type]);
-  React.useLayoutEffect(() => {
-    scheduleFocus();
-    return scheduleFocus;
-  }, [disabled]);
+  useFocusRecovery(props, disabled);
+  const availability = {
+    hidden: props.hidden, inert: props.inert,
+    "aria-hidden": props["aria-hidden"], "aria-disabled": props["aria-disabled"],
+  };
   const password = bIsPassword || props.isPassword || props.password ||
     [type, props.inputType].some(kind => String(kind).toLowerCase() === "password");
   const protectedInput = !!(password || props.sensitive || props.protected || props.secret);
@@ -188,13 +190,13 @@ export function TextField({value, defaultValue, label, description, type, bIsPas
       onClick?.(event);
       if (!event.defaultPrevented) requestKeyboard(event.currentTarget);
     }}/>;
-  const control = bShowClearAction && !protectedInput ? <div className="dfl-split">
+  const control = bShowClearAction && !protectedInput ? <div {...availability} className="dfl-split">
     {field}
     <DialogButton className="dfl-compact" disabled={disabled || locked || value === ""}
       aria-label={text("Clear")} onClick={() => clearInput(input.current)}>×</DialogButton>
   </div> : field;
   return label != null || description != null ?
-    <Field {...{label, description, disabled}} layout="below">{control}</Field> : control;
+    <Field {...availability} {...{label, description, disabled}} layout="below">{control}</Field> : control;
 }
 
 export function SliderField({value, min = 0, max = 100, step = 1, disabled, onChange, label, description,

@@ -74,6 +74,19 @@ def main():
                         and data.get("webkit") == "passed" and data.get("host_js_sha256") == digest
                         and data.get("protected_fields") == 13 and data.get("protected_requests") == 0)
         emit("keyboard", result)
+    gallery = run("gallery", [*py, "gallery/check.py", "--host", str(HOST),
+                              "--host-js-sha256", digest, "--tcg"], seconds=145)
+    data = report("gallery", gallery, keyboard)
+    if data is not None:
+        if (gallery.returncode == 0 and set(data) == {"ok", "steps", "frames", "disposed", "host_js_sha256"}
+                and data["ok"] is True and data["disposed"] is True and data["host_js_sha256"] == digest
+                and type(data["steps"]) is int and data["steps"] == 14
+                and type(data["frames"]) is int and 14 <= data["frames"] <= 160):
+            emit("gallery", data)
+        else:
+            step = data.get("step")
+            emit("gallery", {"ok": False, "code": gallery.returncode,
+                             "step": step if type(step) is int and 0 <= step <= 14 else -1})
     proc = run("loader", [str(binary), "--tcg"], seconds=515, cwd=binary.parent)
     if proc is not None:
         try:

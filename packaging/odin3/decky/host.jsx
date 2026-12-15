@@ -13,11 +13,12 @@ import style from "./style.css";
 import {installServices} from "./services.js";
 let services,observer,closing=0;
 
-const send=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
+const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
+const send=message=>{if(alive)post(message)};
 const rpc=requests(send), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
-let dirty=false,ready=false,failed=false;
+let dirty=false,ready=false,failed=false,released=false,acknowledged=false;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
   dirty=true;
@@ -30,12 +31,16 @@ function fault(error,kind="error"){
   if(kind==="error"){
     // React can catch an initial render error and still return from flushSync.
     // A failed instance is terminal. Only a fresh WebView may try again.
-    failed=true;ready=false;
+    failed=true;alive=false;ready=false;
     rpc.dispose();
     listeners.clear();
+    // React may still be committing the failed tree. Revoke immediately,
+    // but never unmount a root from inside its own error boundary.
+    queueMicrotask(release);
   }
-  const message=String(error?.message??error??"").slice(0,200);
-  send({type:kind,message});
+  let message="Decky module error";
+  try{message=String(error?.message??error??"").slice(0,200)}catch{}
+  if(!acknowledged)post({type:kind,message});
 }
 const call=(method,...args)=>request(method,args);
 const on=(name,cb)=>{
@@ -64,6 +69,7 @@ function emit({name,args}){
   }
 }
 function toasts({title,body}={}){
+  if(!alive)return;
   const label=[title,body].filter(v=>typeof v==="string"&&v).join(" · ");
   if(!label)return;
   const el=document.getElementById("toast");
@@ -78,14 +84,25 @@ const routeHistory=[];
 let routeVersion=0,openVersion,renderVersion=0;
 const routerHook={
   addRoute(path,component,props){
-    if(alive && typeof path==="string")routes.set(path,{component,props,version:++routeVersion});
+    if(!alive||failed||typeof path!=="string")return;
+    const previous=routes.get(path);
+    routes.set(path,{component,props,version:++routeVersion});
+    retireRoute(previous);
   },
   removeRoute(path){
-    if(!alive)return;
-    const current=openRoute!=null && matchRoute(openRoute)===path;
-    if(routes.delete(path) && current){closing++;returnToParent()}
+    if(!alive||failed)return;
+    const previous=routes.get(path);
+    if(routes.delete(path))retireRoute(previous);
   },
 };
+// A more specific route can be registered after this page mounted. Only
+// retiring the registration actually on screen should pop its visit.
+function retireRoute(previous){
+  if(!previous||previous.version!==openVersion)return;
+  services?.cancelPendingClose?.();
+  closing++;
+  returnToParent();
+}
 function matchRoute(path){
   return typeof path==="string" && [...routes.keys()].filter(k=>path===k||path.startsWith(k+"/")).sort((a,b)=>b.length-a.length)[0];
 }
@@ -130,7 +147,7 @@ function returnToParent(){
 function unavailable(){return Promise.reject(new Error("This host operation is not available"))}
 const toaster={toast:toasts};
 function connect(version,name){
-  if(![1,2].includes(version)||name!==context?.name)throw new Error("Decky module identity mismatch");
+  if(!alive||![1,2].includes(version)||name!==context?.name)throw new Error("Decky module identity mismatch");
   return Object.freeze({_version:version,call,callable:method=>(...args)=>call(method,...args),
     useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,openFilePicker:unavailable,
     executeInTab:unavailable,injectCssIntoTab:unavailable,removeCssFromTab:unavailable,
@@ -162,8 +179,9 @@ class Boundary extends React.Component{
 function render(){
   const version=++renderVersion;
   const sub=routes.get(matchRoute(openRoute));
+  openVersion=sub?.version;
   const view=sub?React.createElement(sub.component,sub.props??{}):plugin.content;
-  ReactDOM.flushSync(()=>root.render(<Boundary key={openRoute??"quick"}>
+  ReactDOM.flushSync(()=>root.render(<Boundary key={openRoute==null?"quick":openVersion+":"+openRoute}>
     <div className="plugin-content">{view}</div>
   </Boundary>));
   queueMicrotask(()=>{if(alive && version===renderVersion){focusFirst();changed()}});
@@ -191,7 +209,7 @@ async function boot(data){
   if(!alive)return;
   if(typeof entry!=="function")throw new Error("No Decky default export");
   const instance=await entry();
-  if(!alive){instance?.onDismount?.();return}
+  if(!alive){dismount(instance);return}
   plugin=instance;
   if(!plugin || !("content" in plugin))throw new Error("No Decky panel");
   render();
@@ -203,26 +221,50 @@ async function boot(data){
   send({type:"mounted",routeCount:routes.size,alwaysRender:!!plugin.alwaysRender});
   changed();
 }
-function dispose(){
-  if(!alive)return;
-  alive=false;
-  rpc.dispose();
+// Teardown never waits on a plugin promise. Observe rejected cleanup as
+// well as synchronous exceptions, even if the factory resolved after exit.
+function cleanup(fn){
+  try{Promise.resolve(fn()).catch(()=>{})}catch{}
+}
+function dismount(instance){
+  cleanup(()=>instance?.onDismount?.());
+}
+function release(){
+  if(released)return;
+  released=true;
+  clearTimeout(toasts.timer);
   observer?.disconnect();
   for(const evt of ["scroll","input","change","focusin","focusout"])document.removeEventListener(evt,changed,true);
   cancelWebKeyboard();
-  const cleanup=fn=>{try{fn()}catch{/* Finish disposing even when a plugin throws. */}};
   cleanup(()=>setView(false));
   cleanup(()=>root?.unmount());
-  cleanup(()=>plugin?.onDismount?.());
+  dismount(plugin);
   cleanup(()=>services?.dispose());
   listeners.clear();routes.clear();routeHistory.length=0;prepareRouteFocus();
   if(url)URL.revokeObjectURL(url);
-  send({type:"disposed"});
+  observer=plugin=root=services=url=openRoute=null;
+}
+function dispose(){
+  if(acknowledged)return;
+  acknowledged=true;
+  alive=false;ready=false;
+  rpc.dispose();
+  release();
+  post({type:"disposed"});
 }
 window.AuroraDecky=Object.freeze({
   boot:data=>boot(data).catch(e=>fault(e)),
   reply,emit,dispose,
-  update(data){if(alive&&!failed)services?.update(data)},
+  update(data){
+    if(!alive||failed||!context||!data||typeof data!=="object")return;
+    // A partial snapshot may refresh the same view, never retarget an old
+    // factory or its cached Decky callables to another owner or package.
+    if(["accountScope","name","version"].some(key=>key in data && data[key]!==context[key])){
+      fault(new Error("Decky session changed"));
+      return;
+    }
+    services?.update(data);
+  },
   pointer(data){if(alive&&!failed&&ready)pointer(data)},
   key(k){if(!alive||failed||!ready)return;if(k==="back")back();else move(k);changed()},
   visible(visible){if(!alive||failed)return;if(!visible)cancelWebKeyboard();setView(visible)},

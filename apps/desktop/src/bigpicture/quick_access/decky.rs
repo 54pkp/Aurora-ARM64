@@ -2,6 +2,7 @@
 //! Local installation and Loader state are separate facts.
 
 mod bundle;
+mod collection_preview;
 mod context;
 mod host;
 mod inventory;
@@ -217,7 +218,10 @@ impl Panel {
                     } else {
                         context::snapshot(f, target, detail_game)
                     };
-                    self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture));
+                    // No collection disclosure decision exists in this picker yet.
+                    // Consume a one-view native decision here only after review.
+                    let disclosure = None;
+                    self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture, disclosure));
                 }
                 return self.host.as_mut().and_then(|h| h.show(rows, plugin));
             }

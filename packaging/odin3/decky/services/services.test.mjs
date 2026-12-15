@@ -158,23 +158,133 @@ test("settings and downloads publish new snapshots without replaying identical e
   assert.deepEqual(calls, [["set_setting", {key, value: true}]]);
 });
 
-test("collections save additions only, preserve drafts on failure and reject stale accounts", async t => {
-  let accepted = false;
-  const row = {id: "test", name: "Library", appids: [11]};
-  const {collectionStore, services, calls} = setup(t, {accountScope: "sample", collections: [row]}, () => accepted);
-  const existing = collectionStore.GetCollection(row.id);
-  existing.AddApps([shortcut, shortcut]);
-  await assert.rejects(existing.Save());
-  assert.equal(collectionStore.GetCollection(row.id).apps.has(shortcut.appid), false);
-  accepted = true;
-  await existing.Save();
-  assert.deepEqual(calls.at(-1)[1].appids, [shortcut.appid]);
-  assert.equal(collectionStore.GetCollection(row.id).apps.has(shortcut.appid), true);
-  const draft = collectionStore.NewUnsavedCollection("New", undefined, [game]);
-  assert.equal(collectionStore.GetCollection(draft.id), undefined);
-  services.update({accountScope: "second", collections: []});
-  await assert.rejects(draft.Save());
-  assert.equal(calls.length, 2);
+// Synthetic host snapshots only. The collection adapter must never issue RPCs.
+const scope = "local-scope";
+const group = {id: "0", name: "Library", appids: [game.appid]};
+const snapshot = {accountScope: scope, apps: [game, shortcut], collections: [group]};
+
+function unavailable() {
+  assert.equal(window.loginStore.m_strAccountName, undefined);
+  assert.equal(window.collectionStore.allGamesCollection, undefined);
+  assert.throws(() => window.collectionStore.GetCollection(group.id));
+  assert.throws(() => window.collectionStore.GetUserCollectionsByName(group.name));
+}
+
+test("collections expose only public overviews and read-only membership", t => {
+  const {collectionStore: store, loginStore, calls} = setup(t, snapshot);
+  assert.equal(loginStore.m_strAccountName, scope);
+  const {allApps} = store.allGamesCollection;
+  assert.ok(Object.isFrozen(allApps));
+  assert.deepEqual(allApps.map(a => a.appid), [game.appid, shortcut.appid]);
+  assert.equal(allApps[1].launch_options, undefined);
+  const [row] = store.GetUserCollectionsByName(group.name);
+  assert.equal(row.displayName, group.name);
+  assert.equal(row.id, "0");
+  assert.equal(row.bIsDynamic, false);
+  assert.equal(row.apps.has(11), true);
+  assert.equal(row.apps.has("11"), false);
+  assert.equal(row.apps.add, undefined);
+  assert.equal(store.GetCollection("missing"), undefined);
+  assert.deepEqual(store.GetUserCollectionsByName("missing"), []);
+  assert.deepEqual(calls, []);
+});
+
+test("collections withhold preview and identity on invalid or partial snapshots", t => {
+  const {services, calls} = setup(t, snapshot);
+  for (const invalid of [
+    {apps: [game]}, {collections: []}, {apps: null}, {collections: null},
+    {...snapshot, apps: [game, game]}, {...snapshot, apps: [{...game, hidden: true}]},
+    {...snapshot, apps: [{...game, private: true}]}, {...snapshot, apps: [{...game, appid: "11"}]},
+    {...snapshot, apps: [shortcut]}, {...snapshot, collections: [group, group]},
+    {...snapshot, collections: [group, {...group, id: "1", name: "LIBRARY"}]},
+    ...[{dynamic: true}, {name: " "}, {name: "x".repeat(41)}, {id: "\0aurora/1/0"},
+      {appids: [0]}, {appids: ["11"]}, {appids: [11, 11]}, {appids: [11, 99]}]
+      .map(fields => ({...snapshot, collections: [{...group, ...fields}]})),
+  ]) {
+    services.update(invalid);
+    unavailable();
+    services.update(snapshot);
+    assert.equal(window.collectionStore.GetCollection(group.id).apps.has(11), true);
+  }
+  services.update({...snapshot, apps: [], collections: []});
+  assert.deepEqual(window.collectionStore.allGamesCollection.allApps, []);
+  assert.deepEqual(calls, []);
+});
+
+test("collections never infer identity or grant a different account to a mounted page", t => {
+  const {services, calls} = setup(t, {collections: [group]});
+  unavailable();
+  services.update(snapshot);
+  unavailable();
+  assert.deepEqual(calls, []);
+});
+
+test("collections revoke cached handles across replacement, logout and disposal", t => {
+  const {services, calls, collectionStore: store, loginStore} = setup(t, snapshot);
+  const old = store.GetCollection("0");
+  services.update({language: "english"});
+  assert.equal(old.apps.has(11), true);
+  services.update({...snapshot, collections: []});
+  assert.throws(() => old.apps.has(11));
+  services.update({...snapshot, accountScope: "next", apps: [{...game, display_name: "Next"}]});
+  unavailable();
+  assert.throws(() => store.GetCollection("0"));
+  assert.equal(window.appStore.GetAppOverviewByAppID(11), undefined);
+  services.update(snapshot);
+  unavailable();
+  services.dispose();
+  assert.equal(loginStore.m_strAccountName, undefined);
+  assert.equal(store.allGamesCollection, undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("collections do not expose invalid scopes or inherited account fields", t => {
+  for (const accountScope of [undefined, null, true, 42, "", "  ", "12345", "user@example.invalid", "a\0b"]) {
+    const {services, calls} = setup(t, {...snapshot, accountScope});
+    unavailable();
+    assert.deepEqual(calls, []);
+    services.dispose();
+  }
+  const {services} = setup(t, snapshot);
+  services.update(Object.create(snapshot));
+  unavailable();
+});
+
+test("collections reject late reads from an old view and still clean up globals", async t => {
+  const {services, Apps, calls, collectionStore} = setup(t, snapshot);
+  services.update({accountScope: "new"});
+  await assert.rejects(Apps.GetResolutionOverrideForApp(11));
+  assert.equal(collectionStore.allGamesCollection, undefined);
+  assert.deepEqual(calls, []);
+  services.dispose();
+  assert.equal(window.loginStore, undefined);
+  assert.equal(window.collectionStore, undefined);
+});
+
+test("collections keep opaque shelf IDs lossless and reject oversized shelves", t => {
+  const groups = Array.from({length: 65}, (_, i) => ({
+    id: String(9007199254740992n + BigInt(i)), name: "Group " + i, appids: [],
+  }));
+  const {services, collectionStore: store, calls} = setup(t, {...snapshot, collections: groups.slice(0, 64)});
+  const row = store.GetCollection(groups[1].id);
+  assert.equal(row.displayName, "Group 1");
+  assert.equal(row.apps.has(11), false);
+  services.update({...snapshot, collections: groups});
+  unavailable();
+  assert.throws(() => row.apps.has(11));
+  assert.deepEqual(calls, []);
+});
+
+test("collections reject draft creation, additions and saving even with a permissive mock", async t => {
+  const {collectionStore: store, services, calls} = setup(t, snapshot, () => true);
+  const row = store.GetCollection("0");
+  assert.throws(() => store.NewUnsavedCollection("New", undefined, [game]));
+  assert.throws(() => row.AddApps([shortcut]));
+  await assert.rejects(row.Save());
+  assert.equal(row.apps.has(shortcut.appid), false);
+  services.update({accountScope: null});
+  await assert.rejects(row.Save());
+  assert.deepEqual(calls, []);
 });
 
 test("shortcut creation and controller configuration use explicit arguments", async t => {

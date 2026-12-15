@@ -49,9 +49,10 @@ test("late clock callbacks cannot cancel an answered or disposed request", async
   api.reply({id:1,result:4});
   answered();
   assert.equal(await result,4);
-  api.request("work",[]);
+  const interrupted=api.request("work",[]);
   const disposed=jobs.get(2).fn;
   api.dispose();api.dispose();disposed();
+  await assert.rejects(interrupted,/session closed/);
   await assert.rejects(api.request("work",[]),/unavailable/);
   assert.equal(jobs.size,0);
   assert.equal(messages.length,2);
@@ -64,9 +65,10 @@ test("never accept a channel override, release failed posts, and cap outstanding
   const broken=requests(()=>{throw new Error("closed")},clock);
   await assert.rejects(broken.request("work",[]),/closed/);
   assert.equal(jobs.size,0);
-  for(let i=0;i<64;i++)api.request("work",[]);
+  const full=Array.from({length:64},()=>api.request("work",[]));
   await assert.rejects(api.request("work",[]),/unavailable/);
   assert.equal(messages.length,64);
   api.dispose();
+  await Promise.all(full.map(task=>assert.rejects(task,/session closed/)));
   assert.equal(jobs.size,0);
 });

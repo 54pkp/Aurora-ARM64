@@ -24,6 +24,17 @@ mod observer;
 mod pixels;
 include!(concat!(env!("OUT_DIR"), "/real_renderer_module.rs"));
 
+// The offline runner has no library provider, account, or path to consent.
+// An uninhabited preview prevents the fixture from accessing a real Shelf.
+mod collection_preview {
+    pub(super) enum Preview {}
+    impl Preview {
+        pub(super) fn extend(self, _: &mut serde_json::Value) {
+            match self {}
+        }
+    }
+}
+
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 }

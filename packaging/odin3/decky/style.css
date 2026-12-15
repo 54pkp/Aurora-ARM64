@@ -33,6 +33,10 @@
   min-width: 0;
   box-sizing: border-box;
 }
+/* Flex layouts must not expose controls hidden by the form. */
+:is(.plugin-content, .dfl-layer) :is(.dfl-focus, .dfl-button, .dfl-split, .dfl-input, .dfl-slider)[hidden]:not([hidden="until-found" i]) {
+  display: none;
+}
 :is(.plugin-content, .dfl-layer) :where(.dfl-section) { margin-bottom: 14px; }
 :is(.plugin-content, .dfl-layer) :where(.dfl-hints) {
   margin-top: 4px;
@@ -207,6 +211,7 @@
   scroll-padding: 12px;
   box-shadow: 0 10px 36px #0008;
 }
+.dfl-layer .dfl-card:has(.dfl-tab-row) { scroll-padding-top: 68px; }
 .dfl-layer .dfl-menu-item { text-align: start; margin-bottom: 6px; }
 .dfl-layer .dfl-menu-item[aria-checked=true] { background-color: #17567a; }
 .dfl-layer .dfl-message { margin-bottom: 14px; white-space: pre-wrap; }

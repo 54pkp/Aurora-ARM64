@@ -21,8 +21,11 @@ const observed = new WeakSet();
 let panelTarget, returning = false, suspended, pendingTarget;
 const inRoute = () => globalThis.Router?.currentPath != null;
 const scope = () => layers.at(-1)?.node ?? document.querySelector(".plugin-content");
-const usable = node => !!node?.isConnected && !node.closest("[hidden],[inert],[aria-hidden=true],:disabled,[aria-disabled=true]")
+const available = node => !!node?.isConnected && !node.closest("[hidden],[inert],[aria-hidden=true],:disabled,[aria-disabled=true]")
   && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
+
+// Explicitly opting out of pad focus still allows taps and focusable children.
+const usable = node => available(node) && !node.hasAttribute("data-decky-no-pad");
 
 // Per-visit bookmarks never retain a detached page, text or field value.
 function describeTarget(node, root) {
@@ -49,8 +52,20 @@ export function prepareRouteFocus(target) {
   if (inRoute()) returning = true;
 }
 
+function pendingFocus() {
+  return layers.length ? layers.at(-1).pending : pendingTarget;
+}
+
 function restorePanelTarget(root) {
-  if (layers.length) return false;
+  const layer = layers.at(-1);
+  if (layer) {
+    if (!layer.pending) return false;
+    const {id, tag, role} = layer.pending;
+    const node = Array.from(root.querySelectorAll("[id]")).find(el => el.getAttribute("id") === id);
+    if (!node) return false;
+    layer.pending = null;
+    return node.tagName === tag && node.getAttribute("role") === role && candidates(root).includes(node) && focus(node);
+  }
   if (inRoute()) returning = true;
   else if (returning) {
     returning = false;
@@ -70,7 +85,10 @@ function restorePanelTarget(root) {
 }
 
 function cancelRouteRecovery() {
-  if (layers.length) return;
+  if (layers.length) {
+    layers.at(-1).pending = null;
+    return;
+  }
   pendingTarget = null;
   // Touch can arrive after the route render but before its focus microtask.
   if (!inRoute()) returning = false;
@@ -78,7 +96,7 @@ function cancelRouteRecovery() {
 
 // Reuse the host observer for asynchronously inserted native controls too.
 export function recoverRouteFocus(records) {
-  if (!pendingTarget || !visible || layers.length) return;
+  if (!pendingFocus() || !visible) return;
   if (records.some(r => r.type === "childList" || r.attributeName === "id")) scheduleFocus();
 }
 
@@ -180,7 +198,7 @@ export function scheduleFocus() {
     recoveryPending = false;
     const root = scope();
     const active = currentFocus(root);
-    if (root && ((!layers.length && pendingTarget) || active === root || !root.contains(active) || !usable(active) ||
+    if (root && (pendingFocus() || active === root || !root.contains(active) || !usable(active) ||
       active.hasAttribute("data-decky-fallback") || active.hasAttribute("data-decky-group"))) focusFirst();
   });
 }
@@ -217,10 +235,12 @@ export function enterLayer(node, cancel, dismiss) {
       // A background refresh may have replaced the opener. Only restore
       // a stable ID on the same page, never another row at its old index.
       if (layer.previous === scope() && layer.target?.id && !layer.opener.isConnected) {
-        const {id, tag, role} = layer.target;
         if (!layers.length) pendingTarget ??= layer.target;
-        else if (focus(candidates(layer.previous).find(el =>
-          el.getAttribute("id") === id && el.tagName === tag && el.getAttribute("role") === role))) return;
+        else {
+          // The parent dialog may still be loading its controls after B.
+          layers.at(-1).pending = layer.target;
+          if (restorePanelTarget(layer.previous)) return;
+        }
       }
       queueMicrotask(focusFirst);
     }
@@ -483,7 +503,7 @@ function rangeAt(node, x, gesture) {
 }
 
 const touchSlop = 8;
-const touchable = (hit, target) => !!target && usable(target) && scope()?.contains(hit) &&
+const touchable = (hit, target) => !!target && available(target) && scope()?.contains(hit) &&
   !hit.closest("[hidden],[inert],:disabled,[aria-disabled=true]");
 
 function sendPointer(start, type, x, y) {
@@ -582,7 +602,7 @@ export function pointer({x, y, kind, delta}) {
   // Titles and padding inherit a container's tabindex=-1. Preserve the
   // selected field instead of arming the modal's empty-state OK action.
   const container = target === root || target.matches(".dfl-modal,[role=tabpanel]");
-  if (!container && target.matches(selector) && !flushSync(() => focus(target))) return;
+  if (!container && !target.hasAttribute("data-decky-no-pad") && target.matches(selector) && !flushSync(() => focus(target))) return;
   // A focus handler can synchronously disable or replace the tapped control.
   if (!touchable(hit, target)) return;
   if (target.hasAttribute("data-decky-ok")) {

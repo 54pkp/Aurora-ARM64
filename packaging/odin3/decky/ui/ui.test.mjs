@@ -1153,6 +1153,34 @@ test("a dropdown can reuse its last onChange object across refreshed options", t
   assert.match(active().textContent, /原名称/);
 });
 
+test("a button becoming nonfocusable yields pad focus but remains touchable", async t => {
+  const {api, h, mount, buttons, active, pointer, document, key, flushSync, useState} = setup(t);
+  const actions = [];
+  const navRef = {current: null};
+  let retire;
+  function Panel() {
+    const [focusable, setFocusable] = useState(true);
+    retire = () => setFocusable(false);
+    return h(api.PanelSection, null,
+      h(api.DialogButton, {navRef, focusable, onClick: () => actions.push("tap")}, "仅触摸"),
+      h(api.DialogButton, {onClick: () => actions.push("pad")}, "下一项"));
+  }
+  mount(h(Panel));
+  await Promise.resolve();
+  const [first, second] = buttons();
+  assert.ok(active() === first);
+  flushSync(retire);
+  await Promise.resolve();
+  key("accept");
+  assert.deepEqual(actions, ["pad"]);
+  assert.ok(active() === second);
+  assert.equal(navRef.current.TakeFocus(), false);
+  document.elementFromPoint = () => first;
+  pointer({kind: "tap", x: 5, y: 5});
+  assert.deepEqual(actions, ["pad", "tap"]);
+  assert.ok(active() === second);
+});
+
 test("passive focusable groups yield to children, and nested actions run once", t => {
   const {api, h, mount, active, key, document, pointer} = setup(t);
   const actions = [];
@@ -1164,6 +1192,72 @@ test("passive focusable groups yield to children, and nested actions run once", 
   document.elementFromPoint = () => document.querySelector("button");
   pointer({kind: "tap", x: 2, y: 2});
   assert.deepEqual(actions, ["child", "child"]);
+});
+
+test("an unavailable text field never leaves a gamepad stop on its clear button", async t => {
+  const {api, h, mount, active, key, useState, flushSync, document, pointer} = setup(t);
+  let setFlags, saves = 0, edits = 0;
+  function Form() {
+    const [flags, update] = useState({});
+    setFlags = update;
+    return h(api.PanelSection, null,
+      h(api.TextField, {...flags, value: "5", label: "名称", bShowClearAction: true, onChange: () => edits++}),
+      h(api.DialogButton, {onClick: () => saves++}, "保存"));
+  }
+  mount(h(Form));
+  await Promise.resolve();
+  const field = document.querySelector("input"), clear = document.querySelector(".dfl-compact");
+  for (const flags of [{"aria-disabled": true}, {hidden: true}, {inert: true}, {"aria-hidden": "true"}]) {
+    field.focus();
+    flushSync(() => setFlags(flags));
+    await Promise.resolve();
+    assert.equal(active().textContent, "保存");
+    document.elementFromPoint = () => clear;
+    pointer({kind: "tap", x: 4, y: 4});
+    key("accept");
+    flushSync(() => setFlags({}));
+  }
+  assert.equal(edits, 0);
+  assert.equal(saves, 4);
+});
+
+test("long lists skip native disabled rows in both directions and activate each end once", t => {
+  const {api, h, mount, document, buttons, active, key} = setup(t);
+  const actions = [];
+  const rows = Array.from({length: 21}, (_, i) => i);
+  const locked = i => i % 5 === 2 || i % 5 === 3;
+  mount(h(api.Focusable, {style: {overflowY: "auto"}},
+    rows.map(i => h("button", {key: i, disabled: locked(i), onClick: () => actions.push(i)}, "设置" + i))));
+  const list = document.querySelector(".dfl-focus");
+  const items = buttons();
+  const height = 112, limit = (rows.length - 1) * 40 + 32 - height;
+  let offset = 0;
+  Object.assign(list, {clientHeight: height, scrollHeight: height + limit});
+  Object.defineProperty(list, "scrollTop", {
+    get: () => offset, set: y => { offset = Math.min(limit, Math.max(0, y)); },
+  });
+  list.getBoundingClientRect = () => ({top: 0, bottom: height, left: 0, right: 100});
+  items.forEach((item, i) => {
+    const y = i * 40;
+    item.getBoundingClientRect = () => ({top: y - offset, bottom: y + 32 - offset, left: 0, right: 100});
+    item.scrollIntoView = () => { list.scrollTop = Math.max(y + 32 - height, Math.min(offset, y)); };
+  });
+  const enabled = rows.filter(i => !locked(i));
+  assert.ok(active() === items[0]);
+  for (const [direction, order, end] of [["down", enabled, limit], ["up", [...enabled].reverse(), 0]]) {
+    for (const index of order.slice(1)) {
+      key(direction);
+      assert.ok(active() === items[index]);
+      const {top, bottom} = active().getBoundingClientRect();
+      assert.ok(top >= 0 && bottom <= height);
+    }
+    key(direction);
+    assert.equal(offset, end);
+    assert.ok(active() === items[order.at(-1)]);
+    assert.deepEqual(actions, []);
+    key("accept");
+    assert.deepEqual(actions.splice(0), [order.at(-1)]);
+  }
 });
 
 test("disabled controls cannot steal B, and becoming disabled on focus cancels touch", t => {
@@ -1179,6 +1273,51 @@ test("disabled controls cannot steal B, and becoming disabled on focus cancels t
   document.elementFromPoint = () => target;
   pointer({kind: "tap", x: 1, y: 1});
   assert.deepEqual(events, []);
+});
+
+test("a nested menu restores a late modal opener unless the player moved focus", async t => {
+  for (const moved of [false, true]) await t.test(moved ? "keep the new selection" : "restore the opener", async t => {
+    const {api, h, mount, active, key, cancel, document, flushSync, useState} = setup(t);
+    let setReady;
+    function Form() {
+      const [ready, update] = useState(true);
+      setReady = update;
+      return h(api.ModalRoot, null,
+        h(api.DialogButton, null, "首项"),
+        ready && h(api.DialogButton, {id: "edit", onClick: () =>
+          api.showContextMenu(h(api.Menu, null, h(api.MenuItem, null, "选择")))}, "编辑"),
+        h(api.DialogButton, null, "其他"));
+    }
+    mount(h(api.DialogButton, {onClick: () => api.showModal(h(Form))}, "打开"));
+    key("accept");
+    const modal = document.querySelector(".dfl-modal");
+    const [first, edit, other] = modal.querySelectorAll("button");
+    edit.position = [0, 60];
+    other.position = [0, 120];
+    key("down");
+    assert.ok(active() === edit);
+    key("accept");
+    flushSync(() => setReady(false));
+    assert.equal(edit.isConnected, false);
+    assert.equal(active().textContent, "选择");
+    assert.equal(cancel(), true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(active() === first);
+    if (moved) {
+      key("down");
+      assert.ok(active() === other);
+    }
+    flushSync(() => setReady(true));
+    await new Promise(resolve => setImmediate(resolve));
+    const replacement = modal.querySelector("[id=edit]");
+    assert.ok(replacement && replacement !== edit);
+    assert.equal(active().textContent, moved ? "其他" : "编辑");
+    assert.ok(active() === (moved ? other : replacement));
+    assert.ok(active().revealed);
+    assert.equal(cancel(), true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(active().textContent, "打开");
+  });
 });
 
 test("asynchronous modal content supersedes the empty fallback and B pops a single menu", async t => {
@@ -1434,7 +1573,7 @@ const hostScript = new Script(buildSync({
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function routePanel(t, factory, {failed = false} = {}) {
+async function routePanel(t, factory, {failed = false, beforeBoot} = {}) {
   const {env, document, host} = createDOM();
   const packets = [];
   let notify;
@@ -1445,7 +1584,7 @@ async function routePanel(t, factory, {failed = false} = {}) {
     Blob: class {}, URL: {createObjectURL: () => "fixture:entry", revokeObjectURL() {}},
     require(id) {
       assert.equal(id, "fixture:entry");
-      return () => factory(env.React.createElement, env.DFL, env.Router, env.DeckyPluginLoader.routerHook);
+      return () => factory(env.React.createElement, env.DFL, env.Router, env.DeckyPluginLoader.routerHook, env.AuroraDecky);
     },
     MutationObserver: class {
       constructor(callback) { this.callback = callback; }
@@ -1458,6 +1597,7 @@ async function routePanel(t, factory, {failed = false} = {}) {
   hostScript.runInNewContext(env);
   const bridge = env.AuroraDecky;
   t.after(() => bridge.dispose());
+  beforeBoot?.(bridge);
   await bridge.boot({name: "fixture", source: "", language: "schinese"});
   await settle();
   const sent = type => packets.filter(packet => packet.type === type);
@@ -1517,6 +1657,39 @@ test("host routes: removing a registration invalidates its descendants, even aft
   await settle();
   assert.equal(router.currentPath, "/a");
   router.GoBack();
+  assert.equal(router.currentPath, null);
+  assert.deepEqual(exits(), []);
+});
+
+test("host routes: removing a shadow or its mounted owner uses the actual visit", async t => {
+  const {router, routes, exits} = await routePanel(t, () => ({content: "panel"}));
+  routes.addRoute("/root", () => "parent");
+  router.Navigate("/root/x");
+  routes.addRoute("/root/x", () => "shadow");
+  routes.removeRoute("/root/x");
+  assert.equal(router.currentPath, "/root/x");
+  routes.addRoute("/root/x", () => "new");
+  router.CloseSideMenus();
+  routes.removeRoute("/root");
+  await settle();
+  assert.equal(router.currentPath, null);
+  assert.deepEqual(exits(), []);
+});
+
+test("host routes: replacing the active owner retires its visit once", async t => {
+  const {router, routes, exits} = await routePanel(t, () => ({content: "panel"}));
+  routes.addRoute("/parent", () => "parent");
+  routes.addRoute("/leaf", () => "old");
+  router.Navigate("/parent");
+  router.Navigate("/leaf");
+  routes.addRoute("/leaf", () => "replacement");
+  assert.equal(router.currentPath, "/parent");
+  router.Navigate("/leaf");
+  assert.equal(router.currentPath, "/leaf");
+  routes.removeRoute("/leaf");
+  assert.equal(router.currentPath, "/parent");
+  router.GoBack();
+  await settle();
   assert.equal(router.currentPath, null);
   assert.deepEqual(exits(), []);
 });
@@ -1595,6 +1768,28 @@ test("host routes: B revokes the keyboard request and its late reply cannot edit
   assert.deepEqual(edits, ["4"]);
 });
 
+test("host identity: a changed snapshot revokes both events and cached RPC handles", async t => {
+  for (const change of [{accountScope: "synthetic"}, {name: "replacement"}, {version: "2"}]) {
+    const {bridge, connect, sent} = await routePanel(t, () => ({content: "panel"}));
+    let seen = 0;
+    const api = connect();
+    const read = api.callable("synthetic_read");
+    api.addEventListener("tick", () => seen++);
+    bridge.update({name: "fixture", viewedAppId: 123});
+    bridge.emit({name: "tick", args: []});
+    assert.equal(seen, 1);
+    bridge.update(change);
+    bridge.update({name: "fixture"});
+    bridge.emit({name: "tick", args: []});
+    assert.equal(seen, 1);
+    assert.equal(sent("error").length, 1);
+    await assert.rejects(read(), /unavailable/);
+    assert.equal(sent("call").length, 0);
+    bridge.dispose();
+    assert.equal(sent("disposed").length, 1);
+  }
+});
+
 test("host routes: repeated menu close requests produce a single deferred close", async t => {
   const {router, exits} = await routePanel(t, () => ({content: "面板"}));
   router.CloseSideMenus();
@@ -1622,6 +1817,75 @@ test("host routes: B cancels a queued side-menu close even if a popup consumes B
   router.GoBack();
   await settle();
   assert.deepEqual(exits(), ["back"]);
+});
+
+test("host lifecycle: replace a pending factory with a fresh WebView before resolving it", async t => {
+  let entered, finish, retired = 0;
+  const started = new Promise(resolve => { entered = resolve; });
+  const delayed = new Promise(resolve => { finish = resolve; });
+  const previous = routePanel(t, async (h, ui, router, routes, bridge) => {
+    routes.addRoute("/shared", () => "old");
+    entered(bridge);
+    await delayed;
+    routes.removeRoute("/shared");
+    return {content: "old", onDismount() { retired++; }};
+  }, {failed: true});
+  const old = await started;
+  old.dispose();
+  let current;
+  try {
+    current = await routePanel(t, (h, ui, router, routes) => {
+      routes.addRoute("/shared", () => h(ui.DialogButton, null, "new"));
+      return {content: "panel"};
+    });
+    current.router.Navigate("/shared");
+  } finally {
+    finish();
+  }
+  const stale = await previous;
+  await settle();
+  assert.equal(retired, 1);
+  assert.equal(stale.sent("mounted").length, 0);
+  assert.equal(stale.sent("disposed").length, 1);
+  assert.equal(current.router.currentPath, "/shared");
+  assert.equal(current.active().textContent, "new");
+  assert.deepEqual(current.exits(), []);
+});
+
+test("host lifecycle: a late rejection after revocation stays in the retired WebView", async t => {
+  const stale = await routePanel(t, async (h, ui, router, routes, bridge) => {
+    bridge.dispose();
+    await settle();
+    throw new Error("late");
+  }, {failed: true});
+  assert.equal(stale.sent("disposed").length, 1);
+  for (const type of ["error", "warning", "mounted", "dirty"]) assert.deepEqual(stale.sent(type), []);
+  assert.deepEqual(stale.exits(), []);
+});
+
+test("host lifecycle: repeated sessions isolate route, event and call registrations", async t => {
+  let exits = 0, events = 0;
+  for (let i = 0; i < 10; i++) {
+    const session = await routePanel(t, (h, ui, router, routes) => {
+      if (i % 2 === 0) routes.addRoute("/optional", () => "item");
+      return {content: "panel", onDismount() { exits++; }};
+    });
+    const api = session.connect();
+    api.addEventListener("tick", () => events++);
+    session.bridge.emit({name: "tick", args: []});
+    session.bridge.visible(false);
+    session.bridge.visible(true);
+    session.bridge.dispose();
+    session.bridge.dispose();
+    session.bridge.emit({name: "tick", args: []});
+    session.bridge.reply({id: 1, result: true});
+    await assert.rejects(api.call("synthetic_read"), /unavailable/);
+    assert.equal(session.sent("mounted")[0].routeCount, i % 2 === 0 ? 1 : 0);
+    assert.equal(session.sent("disposed").length, 1);
+    assert.equal(session.sent("call").length, 0);
+    assert.equal(exits, i + 1);
+    assert.equal(events, i + 1);
+  }
 });
 
 test("host lifecycle: re-registering an event listener waits for the next dispatch", async t => {
@@ -1676,5 +1940,75 @@ test("host lifecycle: an initial React failure is never reported as a successful
   assert.equal(sent("error").length, 1);
   assert.equal(sent("mounted").length, 0);
   assert.equal(sent("dirty").length, 0);
+  assert.deepEqual(exits(), []);
+});
+
+test("host lifecycle: a late factory cannot mount or close and dismounts exactly once", async t => {
+  let handle, count = 0;
+  const panel = await routePanel(t, async (h, ui, router, routes) => {
+    handle.dispose();
+    handle.dispose();
+    await Promise.resolve();
+    routes.addRoute("/late", () => "late");
+    router.Navigate("/late");
+    router.CloseQuickAccessMenu();
+    return {content: "late", async onDismount() {
+      count++;
+      await Promise.resolve();
+      router.CloseQuickAccessMenu();
+      throw new Error("late cleanup");
+    }};
+  }, {failed: true, beforeBoot: bridge => { handle = bridge; }});
+  await settle();
+  assert.equal(count, 1);
+  assert.equal(panel.sent("disposed").length, 1);
+  for (const type of ["mounted", "dirty", "error", "warning"]) assert.equal(panel.sent(type).length, 0);
+  assert.deepEqual(panel.exits(), []);
+});
+
+test("host lifecycle: rejected cleanup and stale handles cannot re-open a disposed session", async t => {
+  let count = 0;
+  const {bridge, router, exits, sent} = await routePanel(t, () => ({
+    content: "panel", async onDismount() { count++; throw new Error("cleanup"); },
+  }));
+  router.CloseSideMenus();
+  bridge.dispose();
+  bridge.dispose();
+  router.CloseQuickAccessMenu();
+  router.GoBack();
+  await bridge.boot({name: "fixture", source: ""});
+  await settle();
+  assert.equal(count, 1);
+  assert.equal(sent("mounted").length, 1);
+  assert.equal(sent("disposed").length, 1);
+  assert.deepEqual(exits(), []);
+});
+
+test("host lifecycle: a throwing error getter cannot suppress failure or queue a close", async t => {
+  const {bridge, router, sent, exits} = await routePanel(t, (h, ui, nav) => {
+    nav.CloseSideMenus();
+    throw {get message() { throw new Error("getter"); }};
+  }, {failed: true});
+  router.CloseQuickAccessMenu();
+  bridge.key("back");
+  await settle();
+  assert.equal(sent("mounted").length, 0);
+  assert.equal(sent("error").length, 1);
+  assert.deepEqual(exits(), []);
+  bridge.dispose();
+  assert.equal(sent("disposed").length, 1);
+});
+
+test("host lifecycle: a failed React panel is released before native disposal", async t => {
+  let count = 0;
+  const {bridge, sent, exits} = await routePanel(t, h => ({
+    content: h(function Broken() { throw new Error("render"); }),
+    onDismount() { count++; throw new Error("cleanup"); },
+  }), {failed: true});
+  assert.equal(count, 1);
+  bridge.dispose();
+  assert.equal(count, 1);
+  assert.equal(sent("error").length, 1);
+  assert.equal(sent("disposed").length, 1);
   assert.deepEqual(exits(), []);
 });

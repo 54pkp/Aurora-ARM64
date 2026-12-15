@@ -46,6 +46,9 @@ jobs:
           python3 -B tools/test_odin3_power_window.py
           python3 -B tools/test_odin3_virtual_timing.py
           python3 -B tools/test_odin3_plan.py
+          python3 -B tools/test_odin3_session.py
+          python3 -B tools/test_odin3_clarion.py
+          python3 -B tools/test_odin3_ranking.py
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
           python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
@@ -59,7 +62,9 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
-          node --test services/services.test.mjs ui/ui.test.mjs keyboard.test.mjs transport.test.mjs requests.test.mjs
+          node --test services/services.test.mjs services/preview.test.mjs ui/ui.test.mjs keyboard.test.mjs \
+            transport.test.mjs requests.test.mjs transport-lifecycle.test.mjs requests-lifecycle.test.mjs
+          python3 -I -B test_bridge_lifecycle.py
           sh -n stage-host
           sh -n start-host
           python3 -I -B -c 'from pathlib import Path; compile(Path("bridge.py").read_bytes(), "bridge.py", "exec")'

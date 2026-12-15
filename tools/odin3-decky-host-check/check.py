@@ -186,7 +186,7 @@ def verify_namespace(probe):
     elif markers == [b"python", b"gi"]:
         reason = "missing GTK4 introspection inside the sandbox"
     elif markers == [b"python", b"gi", b"gtk"]:
-        reason = "missing WebKit 6.0 introspection inside the sandbox"
+        reason = "missing WebKit 6.0 introspection or a required GTK dependency inside the sandbox"
     elif not markers:
         err = probe.stderr.lower()
         if b"namespace" in err:
@@ -261,7 +261,9 @@ def native_prerequisites():
             "-c",
             "print('python', flush=True); import gi; print('gi', flush=True); "
             "gi.require_version('Gtk','4.0'); print('gtk', flush=True); "
-            "gi.require_version('WebKit','6.0'); print('webkit', flush=True)",
+            "gi.require_version('WebKit','6.0'); from gi.repository import GLib, Gtk, WebKit; "
+            "assert GLib.MainLoop and Gtk.Window and WebKit.NetworkSession and WebKit.WebView; "
+            "print('webkit', flush=True)",
         ],
         env={"PATH": "/usr/bin:/bin"},
         capture_output=True,

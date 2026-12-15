@@ -100,6 +100,8 @@ def main():
         nonlocal drawing, last
         try:
             texture = view.get_snapshot_finish(result)
+            if stopping:
+                return
             if (texture.get_width(), texture.get_height()) != (width, height):
                 send({"type": "error", "message": "Invalid frame size"})
                 loop.quit()
@@ -108,9 +110,18 @@ def main():
             require(0 < len(png) <= MAX_PNG)
             send({"type": "frame", "bytes": len(png)}, png)
             last = time.monotonic()
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
-            send({"type": "error", "message": "Snapshot unavailable"})
+        except OSError:
+            # A partial frame cannot be followed by another wire message.
             loop.quit()
+            return
+        except (ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
+            if not stopping:
+                try:
+                    send({"type": "error", "message": "Snapshot unavailable"})
+                except OSError:
+                    pass
+                loop.quit()
+            return
         finally:
             drawing = False
         if changed:
@@ -158,14 +169,24 @@ def main():
         script = "window.AuroraDecky." + action + "(" + raw + ");void 0"
         web.evaluate_javascript(script, -1, None, None, None, None)
 
+    def stop():
+        nonlocal stopping
+        stopping = True
+        evaluate("dispose", None)
+        GLib.timeout_add(500, loop.quit)
+        return False
+
     def receive(_channel, condition):
-        nonlocal buf, stopping
+        nonlocal buf
+        if stopping:
+            return False
         try:
             if condition:
                 part = os.read(0, 65536)
                 if not part:
-                    loop.quit()
-                    return False
+                    # EOF also retires the page. Give pending RPCs the same
+                    # bounded disposal window as a normal shutdown.
+                    return stop()
                 buf.extend(part)
             if len(buf) > MAX_COMMAND:
                 raise ValueError()
@@ -176,10 +197,7 @@ def main():
                 if op not in allowed:
                     raise ValueError()
                 if op == "dispose":
-                    stopping = True
-                    evaluate(op, None)
-                    GLib.timeout_add(500, loop.quit)
-                    return False
+                    return stop()
                 evaluate(op, event.get("data"))
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
             loop.quit()
@@ -194,6 +212,12 @@ def main():
                 return
             item = json.loads(raw)
             kind = item["type"]
+            if stopping:
+                if kind == "disposed":
+                    loop.quit()
+                return
+            if not started and kind != "ready":
+                return
             if kind == "ready" and not started:
                 started = True
                 evaluate("boot", boot)
@@ -205,8 +229,6 @@ def main():
                 GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, receive)
             elif kind == "dirty":
                 schedule()
-            elif kind == "disposed" and stopping:
-                loop.quit()
             elif kind in (
                 "call",
                 "cancel",

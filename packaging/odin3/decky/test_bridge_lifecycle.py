@@ -1,0 +1,184 @@
+"""Offline tests for the adjacent first-party bridge callbacks only."""
+import ast
+import json
+from pathlib import Path
+import textwrap
+from types import SimpleNamespace as NS
+import unittest
+
+
+here = Path(__file__).resolve().parent
+path = here / "bridge.py"
+source = path.read_text(encoding="utf-8-sig")
+main = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
+names = {"message", "receive", "snapshot_done", "schedule"}
+callbacks = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names | {"stop"}]
+if not names.issubset({n.name for n in callbacks}):
+    raise RuntimeError("bridge callbacks have changed")
+snippet = """def synthetic(buf, boot):
+    started = stopping = changed = drawing = scheduled = False
+    last = 0.0
+    def begin_snapshot():
+        nonlocal drawing
+        drawing = True
+"""
+for callback in callbacks:
+    snippet += textwrap.indent(ast.get_source_segment(source, callback), "    ") + "\n"
+snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing\n"
+compiled = compile(snippet, "isolated-bridge-callbacks", "exec")
+dispose_line = b'{"action":"dispose"}\n'
+
+
+class Bridge(unittest.TestCase):
+    def start(self, buffered=b""):
+        self.trace = trace = []
+
+        def record(*event):
+            trace.append(event)
+
+        def require(ok):
+            if not ok:
+                raise RuntimeError("invalid frame")
+
+        fake_glib = NS(
+            IO_IN=1, IO_HUP=2, IO_ERR=4, Error=RuntimeError,
+            timeout_add=lambda delay, callback: record("timeout", delay),
+            io_add_watch=lambda *args: record("watch"),
+        )
+        env = dict(
+            GLib=fake_glib, loop=NS(quit=lambda: record("quit")),
+            os=NS(read=lambda fd, size: dispose_line), time=NS(monotonic=lambda: 10.0),
+            json=json, MAX_POST=192 * 1024, MAX_COMMAND=8 * 1024 * 1024,
+            MAX_PNG=6 * 1024 * 1024, width=320, height=240, require=require,
+            evaluate=lambda action, data: record(action), allowed={"dispose", "emit"},
+            send=lambda item, payload=b"": record("send", item, payload),
+            capture=lambda: record("capture"),
+        )
+        self.env = env
+        exec(compiled, env)
+        self.message, self.receive, self.finish, self.begin, self.drawing = env["synthetic"](
+            bytearray(buffered), {"name": "Fixture"}
+        )
+
+    def post(self, kind, **data):
+        raw = json.dumps(dict(type=kind, **data))
+        self.message(None, NS(to_string=lambda: raw))
+
+    def snapshot(self):
+        def encode():
+            self.trace.append(("encode",))
+            return NS(get_data=lambda: b"png")
+
+        texture = NS(get_width=lambda: 320, get_height=lambda: 240, save_to_png_bytes=encode)
+        self.finish(NS(get_snapshot_finish=lambda result: texture), object())
+
+    def test_pre_ready_messages_are_ignored_then_live_calls_work(self):
+        self.start()
+        self.post("call", id=1)
+        self.post("service", id=2)
+        self.post("dirty")
+        self.post("disposed")
+        self.assertEqual(self.trace, [])
+        self.post("ready")
+        self.post("ready")
+        self.post("call", id=3)
+        self.assertEqual(self.trace, [
+            ("boot",), ("watch",), ("send", {"type": "call", "id": 3}, b"")
+        ])
+
+    def test_stopping_discards_queue_until_disposed(self):
+        self.start()
+        self.post("ready")
+        self.assertFalse(self.receive(None, 1))
+        self.assertEqual(self.trace, [("boot",), ("watch",), ("dispose",), ("timeout", 500)])
+        before = list(self.trace)
+        for kind in ("call", "cancel", "service", "back", "close", "keyboard",
+                     "mounted", "error", "warning", "dirty", "ready"):
+            with self.subTest(kind=kind):
+                self.trace[:] = before
+                self.post(kind)
+                self.assertEqual(self.trace, before)
+        self.post("disposed")
+        self.assertEqual(self.trace[-1], ("quit",))
+        self.assertEqual(self.trace.count(("quit",)), 1)
+
+    def test_coalesced_close_gets_ack_without_installing_stdin_watch(self):
+        self.start(dispose_line)
+        self.post("ready")
+        self.post("disposed")
+        self.assertEqual(self.trace, [("boot",), ("dispose",), ("timeout", 500), ("quit",)])
+
+    def test_in_flight_snapshot_is_discarded_during_shutdown(self):
+        self.start()
+        self.post("ready")
+        self.begin()
+        self.assertTrue(self.drawing())
+        self.assertFalse(self.receive(None, 1))
+        before = list(self.trace)
+        self.snapshot()
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.trace, before)
+        self.post("disposed")
+        self.assertEqual(self.trace, before + [("quit",)])
+
+    def test_live_snapshot_still_reaches_wire_once(self):
+        self.start()
+        self.post("ready")
+        self.begin()
+        self.snapshot()
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.trace, [
+            ("boot",), ("watch",), ("encode",),
+            ("send", {"type": "frame", "bytes": 3}, b"png"),
+        ])
+
+
+    def test_eof_retires_the_view_and_rejects_late_commands(self):
+        self.start()
+        self.post("ready")
+        self.env["os"].read = lambda *_: b""
+        self.assertFalse(self.receive(None, 1))
+        self.env["os"].read = lambda *_: b'{"action":"emit"}\n'
+        self.assertFalse(self.receive(None, 1))
+        self.post("call", id=4)
+        self.post("disposed")
+        self.assertEqual(self.trace, [
+            ("boot",), ("watch",), ("dispose",), ("timeout", 500), ("quit",)
+        ])
+
+    def test_partial_frame_write_failure_does_not_send_an_error_frame(self):
+        self.start()
+        self.post("ready")
+        self.begin()
+
+        def broken(*args):
+            self.trace.append(("write",))
+            raise BrokenPipeError()
+
+        self.env["send"] = broken
+        self.snapshot()
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.trace, [
+            ("boot",), ("watch",), ("encode",), ("write",), ("quit",)
+        ])
+
+    def test_cancelled_snapshot_does_not_interrupt_dispose(self):
+        self.start(dispose_line)
+        self.post("ready")
+        self.begin()
+
+        def cancelled(_):
+            raise RuntimeError()
+
+        self.finish(NS(get_snapshot_finish=cancelled), object())
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.trace, [("boot",), ("dispose",), ("timeout", 500)])
+
+    def test_invalid_action_cannot_forward_trailing_emit(self):
+        self.start(b'{"action":"invalid"}\n{"action":"emit"}\n')
+        self.post("ready")
+        self.assertEqual(self.trace, [("boot",), ("quit",)])
+
+
+if __name__ == "__main__":
+    unittest.main()

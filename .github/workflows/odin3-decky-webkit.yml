@@ -43,7 +43,9 @@ jobs:
           import gi
           gi.require_version("Gtk", "4.0")
           gi.require_version("WebKit", "6.0")
-          print("GTK 4 and WebKitGTK 6.0 are visible to the system Python")
+          from gi.repository import GLib, Gtk, WebKit
+          assert GLib.MainLoop and Gtk.Window and WebKit.NetworkSession and WebKit.WebView
+          print("GTK 4 and WebKitGTK 6.0 load in the system Python")
           PY
           # Run the existing preflight without altering the runner's isolation policy.
           /usr/bin/python3 -I -B - <<'PY'
@@ -126,6 +128,8 @@ jobs:
           bash -n "$tool/fedora.sh"
           bash -n "$tool/init"
           python3 -I -B "$tool/test_run.py"
+          python3 -I -B "$tool/gallery/test_pixels.py"
+          python3 -I -B "$tool/gallery/test_gallery.py"
           python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
           python3 -I -B tools/odin3-decky-keyboard/diagnose.py --self-test
           cd packaging/odin3/decky
@@ -161,17 +165,18 @@ jobs:
             --locked --manifest-path "$tool/Cargo.toml" --target aarch64-unknown-linux-gnu
           python3 -I -B "$tool/check.py" --host "$RUNNER_TEMP/packaged/libexec/decky" \
             --out "$RUNNER_TEMP/check"
-      - name: Boot the offline VM and require blank view, keyboard and all five host cases
+      - name: Boot the offline VM and require blank view, keyboard, gallery and all five host cases
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/guest"
           tool=tools/odin3-decky-vm
           root="$work/payload/opt/aurora"
-          mkdir -p "$root/host" "$root/keyboard"
+          mkdir -p "$root/host" "$root/keyboard" "$root/gallery"
           install -m755 "$tool/init" "$work/payload/init"
           cp "$tool/guest.py" "$root/"
           cp tools/odin3-decky-host-check/check.py "$root/host/"
           cp tools/odin3-decky-keyboard/{check.py,diagnose.py,probe.mjs} "$root/keyboard/"
+          cp "$tool"/gallery/{check.py,panel.mjs,pixels.py} "$root/gallery/"
           cp -R "$RUNNER_TEMP/packaged" "$RUNNER_TEMP/check/stage" "$root/"
           sha256sum "$root/packaged/libexec/decky/host.js" | cut -d ' ' -f 1 > "$root/digest"
           (cd "$root/stage" && sha256sum -c SHA256SUMS)

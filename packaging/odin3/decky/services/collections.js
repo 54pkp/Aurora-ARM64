@@ -1,94 +1,87 @@
-import {requireId, string} from "./bridge.js";
+import {appId} from "./bridge.js";
 
-// The scope is a host-provided opaque local identifier. Never use a login
-// name, Steam credential or a made-up fallback for the plugin's local ledger.
+// Only a complete, account-bound projection may back the collection API.
+// A shelf ID is an opaque string (including "0"), never a numeric owner ID.
+function snapshot(data, scope) {
+  if (typeof scope !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(scope) || /^\d+$/.test(scope) ||
+      !Object.hasOwn(data, "accountScope") || data.accountScope !== scope ||
+      !Object.hasOwn(data, "apps") || !Object.hasOwn(data, "collections") || !Array.isArray(data.apps) ||
+      !Array.isArray(data.collections) || data.collections.length > 64) return;
+  const visible = new Set(), names = new Set(), records = new Map();
+  for (const app of data.apps) {
+    if (!app || !Object.hasOwn(app, "appid") || !Object.hasOwn(app, "display_name")) return;
+    const id = app.appid;
+    if (!Number.isInteger(id) || !appId(id) || visible.has(id) || app.hidden || app.private ||
+        (app.app_type !== undefined && !Number.isInteger(app.app_type)) ||
+        typeof app.display_name !== "string" || !app.display_name.trim()) return;
+    visible.add(id);
+  }
+  for (const row of data.collections) {
+    if (!row || !Object.hasOwn(row, "id") || !Object.hasOwn(row, "name") || !Object.hasOwn(row, "appids")) return;
+    const {id, name, dynamic, appids} = row;
+    if (typeof id !== "string" || !id || id.trim() !== id || /\p{Cc}/u.test(id) || records.has(id) ||
+        typeof name !== "string" || !name || name.trim() !== name || /\p{Cc}/u.test(name) ||
+        [...name].length > 40 || names.has(name.toLowerCase()) ||
+        (dynamic !== undefined && dynamic !== false) || !Array.isArray(appids)) return;
+    const members = new Set(appids);
+    if (members.size !== appids.length) return;
+    for (const value of members) if (!visible.has(value)) return;
+    names.add(name.toLowerCase());
+    records.set(id, {id, name, members});
+  }
+  return records;
+}
+
 export function createCollections(bridge, apps, scope) {
   let active = true, records;
   function ready() {
-    if (!active || !scope || !records) throw bridge.failure("collectionStore");
+    if (!records) throw bridge.failure("collectionStore");
+    return records;
   }
 
-  function open(row, create = false) {
-    const {id, name} = row;
-    const members = new Set(row.appids);
-    const additions = new Set(create ? members : []);
-    let saving = false;
-    function writable() {
-      ready();
-      const current = records.get(id);
-      if (saving || row.dynamic || (create ? current : !current || current.dynamic || current.name !== name)) {
-        throw bridge.failure("save_collection");
-      }
+  function open({id, name, members}) {
+    const source = records;
+    function current() {
+      if (source !== records) throw bridge.failure("collectionStore");
     }
-    return {
-      id, displayName: name, bIsDynamic: !!row.dynamic,
-      apps: members,
-      AddApps(items) {
-        writable();
-        for (const app of items) {
-          const appid = requireId(app?.appid);
-          if (!members.has(appid)) additions.add(appid);
-          members.add(appid);
-        }
-      },
-      async Save() {
-        writable();
-        if (create && [...records.values()].some(item => item.name === name)) {
-          throw bridge.failure("save_collection");
-        }
-        const appids = [...additions];
-        if (appids.some(id => !apps.has(id))) throw bridge.failure("save_collection");
-        saving = true;
-        const previous = records;
-        try {
-          await bridge.write("save_collection", {id, name, appids, create, scope});
-          ready();
-          // A newer native snapshot takes precedence over our acknowledgement.
-          if (records === previous) {
-            const stored = records.get(id)?.appids ?? [];
-            records.set(id, {id, name, appids: [...new Set([...stored, ...appids])]});
-          }
-          create = false;
-          additions.clear();
-        } finally { saving = false; }
-      },
-    };
+    return Object.freeze({
+      get id() { current(); return id; },
+      get displayName() { current(); return name; },
+      bIsDynamic: false,
+      apps: Object.freeze({
+        has(value) {
+          current();
+          return members.has(value);
+        },
+      }),
+      AddApps() { throw bridge.failure("collectionStore.AddApps"); },
+      async Save() { throw bridge.failure("collectionStore.Save"); },
+    });
   }
 
   const store = bridge.api("collectionStore", {
-    get allGamesCollection() { return active && apps.loaded ? {allApps: apps.all()} : undefined; },
+    get allGamesCollection() { return records && apps.loaded ? {allApps: apps.all()} : undefined; },
     GetCollection(id) {
-      ready();
-      const row = records.get(id);
+      const row = ready().get(id);
       return row && open(row);
     },
     GetUserCollectionsByName(name) {
-      ready();
-      return [...records.values()].filter(row => row.name === name).map(row => open(row));
+      return [...ready().values()].filter(row => row.name === name).map(open);
     },
-    NewUnsavedCollection(name, filter, items = []) {
-      ready();
-      string(name);
-      if (filter != null || this.GetUserCollectionsByName(name).length) throw bridge.failure("save_collection");
-      if (!globalThis.crypto?.getRandomValues) throw bridge.failure("collectionStore.NewUnsavedCollection");
-      const bytes = crypto.getRandomValues(new Uint8Array(16));
-      const id = Array.from(bytes, x => x.toString(16).padStart(2, "0")).join("");
-      return open({id, name, appids: items.map(item => requireId(item?.appid))}, true);
-    },
+    NewUnsavedCollection() { throw bridge.failure("collectionStore.NewUnsavedCollection"); },
   });
 
   return {
     store,
-    update(items) {
-      records = undefined;
-      if (!Array.isArray(items)) return;
-      const next = new Map();
-      for (const row of items) {
-        if (typeof row?.id !== "string" || !row.id || typeof row.name !== "string" ||
-            !Array.isArray(row.appids) || next.has(row.id)) return;
-        next.set(row.id, row);
+    // Local adapter only. Do not advertise a new SteamUI or Decky method.
+    preview() { return Object.freeze([...ready().values()].map(open)); },
+    get account() { return records ? scope : undefined; },
+    update(data) {
+      if (!active) return;
+      if ("apps" in data || "collections" in data || "accountScope" in data) {
+        records = undefined;
+        records = snapshot(data, scope);
       }
-      records = next;
     },
     dispose() { active = false; records = undefined; },
   };
