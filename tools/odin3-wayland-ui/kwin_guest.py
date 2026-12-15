@@ -66,7 +66,8 @@ def test(ui, probe, info, server, client):
             info["stage"] = "ready"
             wait(ui["PORT"].is_socket, 60, aurora, compositor)
             status("native")
-            time.sleep(1.5)
+            # Give the cold CPU-emulated main window time to finish its first paint.
+            time.sleep(12)
             # No wlroots screencopy on KWin. Verify each actual presentation,
             # without treating the virtual display as a hardware timing sample.
             ui["exercise"](info, client, aurora, compositor, lambda label: None, timeout=80,
@@ -101,6 +102,13 @@ def main():
                 "mapped": rb"xdg_surface[@#].*?ack_configure",
                 "layer": rb"zwlr_layer_shell_v1[@#].*?get_layer_surface",
                 "configured": rb"zwlr_layer_surface_v1[@#].*?ack_configure",
+                "destroyed": rb"zwlr_layer_surface_v1[@#].*?destroy\(",
+                "closed": rb"zwlr_layer_surface_v1[@#].*?closed\(",
+                "attached": rb"wl_surface[@#].*?attach\(wl_buffer",
+                "detached": rb"wl_surface[@#].*?attach\((?:null|nil|\(nil\))",
+                "frames": rb"wl_surface[@#].*?frame\(",
+                "syncs": rb"wl_display[@#].*?sync\(",
+                "missed": rb"aurora-layer: ",
                 "commits": rb"wl_surface[@#].*?commit\(",
                 "feedback": rb"wp_presentation[@#].*?feedback\(",
                 "sent": rb"wp_presentation_feedback[@#].*?presented\(",
@@ -110,6 +118,9 @@ def main():
                 "probe": b"aurora-layer-probe:", "idle": b"aurora-layer-idle:",
             }
             counts = {k: len(re.findall(rx, raw)) for k, rx in patterns.items()}
+            for marker in ("configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
+                           "skip", "renderer", "paint", "swap", "ack", "first"):
+                counts[marker] = raw.count(b"aurora-layer-step: " + marker.encode("ascii") + b"\n")
             counts["bytes"] = len(raw)
             status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],
                    diagnostics=counts,

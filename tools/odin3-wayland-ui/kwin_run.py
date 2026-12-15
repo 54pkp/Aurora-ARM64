@@ -51,7 +51,10 @@ class Results:
             seen = value.get("diagnostics", {})
             print("Guest counters", {k: seen[k] for k in (
                 "mapped", "layer", "configured", "commits", "feedback", "sent", "discarded",
-                "callback", "ui", "present", "probe", "idle", "bytes"
+                "callback", "ui", "present", "probe", "idle", "bytes",
+                "destroyed", "closed", "attached", "detached", "frames", "syncs", "missed",
+                "configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
+                "skip", "renderer", "paint", "swap", "ack", "first"
             ) if isinstance(seen, dict) and type(seen.get(k)) is int})
             print("Guest failure", [s for s in parts if isinstance(s, str)
                                       and re.fullmatch("[A-Za-z/-]{1,35}", s)][:32])
