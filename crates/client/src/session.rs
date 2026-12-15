@@ -122,6 +122,7 @@ fn family_commands_are_stamped_before_the_connection_changes() {
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
     command: Command,
+    pub(super) auto_connect: bool,
     cloud_revision: u64,
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
     social_order: Option<u64>,
@@ -151,6 +152,7 @@ impl Queued {
         Self {
             social_order: crate::chat_delivery::stamp(&command),
             command,
+            auto_connect: false,
             cloud_revision,
             chat: None,
             cloud_review: None,
@@ -367,7 +369,7 @@ fn launch_step_cancel_and_drop_return_one_failed_receipt() {
 enum Login {
     Password { account: String, password: String },
     Qr,
-    Saved(store::SavedAccount),
+    Saved { account: store::SavedAccount, auto_connect: bool },
     /// Offline mode from the cached sign-in.
     Offline(store::SavedAccount),
 }
@@ -654,15 +656,15 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
     let mut storage_floor = 0;
     let storage: SharedStorageJobs = Default::default();
     loop {
-        let cmd = match next.take() {
-            Some(c) => c,
+        let (cmd, auto_connect) = match next.take() {
+            Some(c) => (c, false),
             None => match cmds.recv().await {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::CancelMove { .. }
                     | Command::VerifyGame { .. } | Command::CancelVerify { .. }
                     | Command::BackupGame { .. } | Command::CancelBackup { .. }
                     | Command::RestoreGame { .. } | Command::CancelRestore) && c.issued <= storage_floor => continue,
-                Some(c) => c.command,
+                Some(c) => (c.command, c.auto_connect),
                 None => return,
             },
         };
@@ -688,7 +690,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                     sink(Event::LoginFailed(format!("The saved sign-in for {account} isn't available. Sign in with your password.")));
                     continue;
                 }
-                Some(saved) => Login::Saved(saved),
+                Some(saved) => Login::Saved { account: saved, auto_connect },
                 None => {
                     sink(Event::LoginFailed(format!("No saved login for {account}")));
                     continue;
@@ -710,7 +712,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         // A saved login that can't reach Steam isn't a failed login: offer
         // offline mode instead, like Steam's "Connection error" window.
         let saved = match &login {
-            Login::Saved(a) => Some(a.clone()),
+            Login::Saved { account, .. } => Some(account.clone()),
             _ => None,
         };
         sink(Event::Connecting);
@@ -738,6 +740,400 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 sink(Event::ConnectionError { account: a.account_name, message: e.to_string(), offline_ready });
             }
             Err(e) => sink(Event::LoginFailed(e.to_string())),
+        }
+    }
+}
+
+/// Bounded retry budget for initial saved-account auto-connect when Wi-Fi/DNS
+/// finishes coming up a few seconds after Aurora starts on a cold boot.
+const INITIAL_CONNECT_BUDGET: Duration = Duration::from_secs(15);
+const INITIAL_CONNECT_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(1500),
+    Duration::from_millis(2000),
+    Duration::from_millis(3000),
+];
+const MAX_INITIAL_CONNECT_RETRIES: usize = 5;
+
+fn is_transient_dns_or_network_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "failed to lookup address information",
+        "no address associated with hostname",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "nodename nor servname provided",
+        "no such host is known",
+        "dns error",
+        "network is unreachable",
+        "network is down",
+        "host is unreachable",
+        "no route to host",
+        "cannot assign requested address",
+    ]
+    .into_iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_transient_boot_io_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkDown
+    ) || is_transient_dns_or_network_message(&e.to_string())
+}
+
+fn error_chain_has_transient_io(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = err.source();
+    while let Some(source) = cur {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            return is_transient_boot_io_error(io_err);
+        }
+        cur = source.source();
+    }
+    false
+}
+
+fn is_transient_boot_net_error(e: &net::Error) -> bool {
+    match e {
+        net::Error::NoServers | net::Error::Timeout | net::Error::Disconnected => true,
+        net::Error::Io(io_err) => is_transient_boot_io_error(io_err),
+        net::Error::Http(http_err) => {
+            http_err.is_connect() || http_err.is_timeout() || error_chain_has_transient_io(http_err)
+        }
+        net::Error::WebSocket(ws_err) => {
+            error_chain_has_transient_io(ws_err) || is_transient_dns_or_network_message(&ws_err.to_string())
+        }
+        net::Error::Decode(_) | net::Error::Truncated | net::Error::EResult(_, _) => false,
+    }
+}
+
+/// Only transient cold-boot transport/DNS failures may retry during initial
+/// auto-connect. Auth rejections, protocol errors, and cancellations never retry.
+fn is_transient_boot_connect_error(e: &Error) -> bool {
+    match e {
+        Error::Net(net_err) => is_transient_boot_net_error(net_err),
+        Error::Auth(_) | Error::Other(_) => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InitialConnectRetry {
+    deadline: tokio::time::Instant,
+    backoffs: &'static [Duration],
+    max_retries: usize,
+    attempt: usize,
+}
+
+impl InitialConnectRetry {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self::with_schedule(now, INITIAL_CONNECT_BUDGET, INITIAL_CONNECT_BACKOFFS, MAX_INITIAL_CONNECT_RETRIES)
+    }
+
+    fn with_schedule(
+        now: tokio::time::Instant,
+        budget: Duration,
+        backoffs: &'static [Duration],
+        max_retries: usize,
+    ) -> Self {
+        Self { deadline: now + budget, backoffs, max_retries, attempt: 0 }
+    }
+
+    fn next_delay(&mut self, err: &Error, now: tokio::time::Instant) -> Option<Duration> {
+        if self.attempt >= self.max_retries || !is_transient_boot_connect_error(err) {
+            return None;
+        }
+        let remaining = self.deadline.checked_duration_since(now)?;
+        let step = self
+            .backoffs
+            .get(self.attempt)
+            .or_else(|| self.backoffs.last())
+            .copied()
+            .unwrap_or(Duration::from_secs(2));
+        if remaining < step {
+            return None;
+        }
+        self.attempt += 1;
+        Some(step)
+    }
+}
+
+async fn connect_with_boot_retry<T, F, Fut>(
+    cmds: &mut Cmds,
+    next: &mut Option<Command>,
+    retry: &mut InitialConnectRetry,
+    mut connect: F,
+) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    loop {
+        match cmds.login_wait(next, connect()).await? {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                let Some(delay) = retry.next_delay(&err, tokio::time::Instant::now()) else {
+                    return Err(err);
+                };
+                tracing::info!(
+                    attempt = retry.attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "initial auto-connect hit transient network/DNS error; retrying"
+                );
+                cmds.login_wait(next, tokio::time::sleep(delay)).await?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod initial_connect_retry_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn test_commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, deferred: Default::default() })
+    }
+
+    fn dns_lookup_error() -> Error {
+        Error::Net(net::Error::Io(std::io::Error::new(
+            ErrorKind::Other,
+            "failed to lookup address information: No address associated with hostname",
+        )))
+    }
+
+    #[test]
+    fn transient_dns_and_network_errors_are_classified_for_boot_retry() {
+        assert!(is_transient_dns_or_network_message(
+            "IO error: failed to lookup address information: No address associated with hostname"
+        ));
+        assert!(is_transient_dns_or_network_message(
+            "failed to lookup address information: Temporary failure in name resolution"
+        ));
+        assert!(is_transient_dns_or_network_message("Name or service not known"));
+        assert!(is_transient_dns_or_network_message("No such host is known"));
+        assert!(is_transient_boot_connect_error(&dns_lookup_error()));
+        for kind in [
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionRefused,
+        ] {
+            let err = Error::Net(net::Error::Io(std::io::Error::new(kind, "transient")));
+            assert!(is_transient_boot_connect_error(&err), "expected {kind:?} to be retryable");
+        }
+        assert!(is_transient_boot_connect_error(&Error::Net(net::Error::Timeout)));
+        assert!(is_transient_boot_connect_error(&Error::Net(net::Error::NoServers)));
+        assert!(is_transient_boot_connect_error(&Error::Net(net::Error::Disconnected)));
+    }
+
+    #[test]
+    fn non_transient_auth_and_protocol_errors_never_retry() {
+        for code in [
+            eresult::ACCESS_DENIED,
+            eresult::INVALID_PASSWORD,
+            eresult::EXPIRED,
+            eresult::ACCOUNT_LOGON_DENIED,
+            eresult::RATE_LIMIT_EXCEEDED,
+            eresult::LOGIN_THROTTLED,
+        ] {
+            let err = Error::Net(net::Error::EResult(code, String::new()));
+            assert!(!is_transient_boot_connect_error(&err), "expected EResult {code} not to retry");
+        }
+        assert!(!is_transient_boot_connect_error(&Error::Net(net::Error::Truncated)));
+        assert!(!is_transient_boot_connect_error(&Error::Net(net::Error::Io(
+            std::io::Error::new(ErrorKind::PermissionDenied, "permission denied"),
+        ))));
+        assert!(!is_transient_boot_connect_error(&Error::Auth(auth::Error::BadKey)));
+        assert!(!is_transient_boot_connect_error(&Error::Auth(auth::Error::Crypto("invalid key".into()))));
+        assert!(!is_transient_boot_connect_error(&Error::Auth(auth::Error::Net(net::Error::Timeout))));
+        assert!(!is_transient_boot_connect_error(&Error::Other("Login cancelled".into())));
+        assert!(!is_transient_boot_connect_error(&Error::Other(
+            "The saved sign-in for alice isn't available. Sign in with your password.".into()
+        )));
+    }
+
+    #[test]
+    fn retry_schedule_uses_short_backoff_and_exhausts_budget() {
+        let start = tokio::time::Instant::now();
+        let mut retry = InitialConnectRetry::new(start);
+        let dns = dns_lookup_error();
+
+        let expected = [
+            Duration::from_millis(1500),
+            Duration::from_millis(2000),
+            Duration::from_millis(3000),
+            Duration::from_millis(3000),
+            Duration::from_millis(3000),
+        ];
+        let mut elapsed = Duration::ZERO;
+        for step in expected {
+            assert_eq!(retry.next_delay(&dns, start + elapsed), Some(step));
+            elapsed += step;
+        }
+        assert_eq!(elapsed, Duration::from_millis(12_500));
+        // Retry count cap reached -> exhausted.
+        assert_eq!(retry.next_delay(&dns, start + elapsed), None);
+
+        // Time budget also bounds retries when an attempt itself was slow.
+        let mut slow = InitialConnectRetry::new(start);
+        assert_eq!(slow.next_delay(&dns, start + Duration::from_secs(13)), Some(Duration::from_millis(1500)));
+        assert_eq!(slow.next_delay(&dns, start + Duration::from_millis(14_500)), None);
+
+        // Non-transient error does not retry or consume attempts.
+        let mut auth_check = InitialConnectRetry::new(start);
+        let denied = Error::Net(net::Error::EResult(eresult::ACCESS_DENIED, String::new()));
+        assert_eq!(auth_check.next_delay(&denied, start), None);
+        assert_eq!(auth_check.attempt, 0);
+    }
+
+    #[test]
+    fn async_boot_retry_recovers_from_transient_dns_error() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let (_tx, mut cmds) = test_commands();
+            let mut next = None;
+            const DELAYS: &[Duration] = &[Duration::from_millis(5), Duration::from_millis(10)];
+            let mut retry = InitialConnectRetry::with_schedule(
+                tokio::time::Instant::now(),
+                Duration::from_secs(2),
+                DELAYS,
+                5,
+            );
+            let mut attempts = 0usize;
+            let connected = connect_with_boot_retry(&mut cmds, &mut next, &mut retry, || {
+                attempts += 1;
+                if attempts < 3 {
+                    std::future::ready(Err(dns_lookup_error()))
+                } else {
+                    std::future::ready(Ok("connected"))
+                }
+            })
+            .await
+            .expect("should recover once DNS comes up");
+            assert_eq!(connected, "connected");
+            assert_eq!(attempts, 3);
+            assert!(next.is_none());
+        });
+    }
+
+    #[test]
+    fn async_boot_retry_exhausts_budget_and_returns_last_network_error() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let (_tx, mut cmds) = test_commands();
+            let mut next = None;
+            const DELAYS: &[Duration] = &[Duration::from_millis(5), Duration::from_millis(5)];
+            let mut retry = InitialConnectRetry::with_schedule(
+                tokio::time::Instant::now(),
+                Duration::from_secs(2),
+                DELAYS,
+                3,
+            );
+            let mut attempts = 0usize;
+            let err = connect_with_boot_retry(&mut cmds, &mut next, &mut retry, || {
+                attempts += 1;
+                std::future::ready(Err::<(), Error>(dns_lookup_error()))
+            })
+            .await
+            .unwrap_err();
+            // 1 initial attempt + 3 bounded retries = 4 total attempts.
+            assert_eq!(attempts, 4);
+            assert!(is_network(&err));
+            assert!(err.to_string().contains("No address associated with hostname"));
+            assert!(next.is_none());
+        });
+    }
+
+    #[test]
+    fn async_boot_retry_does_not_retry_auth_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let makers: [fn() -> Error; 3] = [
+                || Error::Net(net::Error::EResult(eresult::ACCESS_DENIED, String::new())),
+                || Error::Net(net::Error::EResult(eresult::INVALID_PASSWORD, String::new())),
+                || Error::Auth(auth::Error::BadKey),
+            ];
+            for make_err in makers {
+                let (_tx, mut cmds) = test_commands();
+                let mut next = None;
+                const DELAYS: &[Duration] = &[Duration::from_millis(5)];
+                let mut retry = InitialConnectRetry::with_schedule(
+                    tokio::time::Instant::now(),
+                    Duration::from_secs(10),
+                    DELAYS,
+                    5,
+                );
+                let mut attempts = 0usize;
+                let err = connect_with_boot_retry(&mut cmds, &mut next, &mut retry, || {
+                    attempts += 1;
+                    std::future::ready(Err::<(), Error>(make_err()))
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(attempts, 1, "auth failure must not retry: {err}");
+                assert!(!is_network(&err));
+            }
+        });
+    }
+
+    #[test]
+    fn async_boot_retry_interrupts_during_backoff_sleep_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        for interrupt in [
+            Command::CancelLogin,
+            Command::StartOffline { account: "alice".into() },
+        ] {
+            let is_cancel = matches!(interrupt, Command::CancelLogin);
+            rt.block_on(async move {
+                let (tx, mut cmds) = test_commands();
+                let inbox = cmds.cloud.clone();
+                let mut next = None;
+                const DELAYS: &[Duration] = &[Duration::from_secs(30)];
+                let mut retry = InitialConnectRetry::with_schedule(
+                    tokio::time::Instant::now(),
+                    Duration::from_secs(60),
+                    DELAYS,
+                    3,
+                );
+                let mut attempts = 0usize;
+                let mut interrupt_slot = Some(interrupt);
+                let result = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    connect_with_boot_retry(&mut cmds, &mut next, &mut retry, || {
+                        attempts += 1;
+                        if let Some(cmd) = interrupt_slot.take() {
+                            let tx2 = tx.clone();
+                            let inbox2 = inbox.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let _ = tx2.send(Queued::new(cmd, &inbox2));
+                            });
+                        }
+                        std::future::ready(Err::<(), Error>(dns_lookup_error()))
+                    }),
+                )
+                .await
+                .expect("interrupt must abort backoff sleep immediately");
+                assert!(result.is_err());
+                assert_eq!(attempts, 1);
+                if is_cancel {
+                    assert!(matches!(next, Some(Command::CancelLogin)));
+                } else {
+                    assert!(matches!(next, Some(Command::StartOffline { account }) if account == "alice"));
+                }
+            });
         }
     }
 }
@@ -890,12 +1286,18 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         }
         return online(None, cmds, sink, account, storage, next).await;
     }
-    let (conn, mut events) = cmds.login_wait(next, connect_any()).await??;
+    let auto_connect = matches!(login, Login::Saved { auto_connect: true, .. });
+    let (conn, mut events) = if auto_connect {
+        let mut retry = InitialConnectRetry::new(tokio::time::Instant::now());
+        connect_with_boot_retry(cmds, next, &mut retry, connect_any).await?
+    } else {
+        cmds.login_wait(next, connect_any()).await??
+    };
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })?;
     let device = Device::default();
 
     let account = match login {
-        Login::Saved(saved) | Login::Offline(saved) => saved,
+        Login::Saved { account: saved, .. } | Login::Offline(saved) => saved,
         Login::Qr => {
             let mut pending = cmds.login_wait(next, auth::begin_qr(&conn, &device)).await??;
             let Some(tokens) = guard_flow(&conn, &mut pending, cmds, sink, next).await? else {
@@ -1019,27 +1421,42 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
 }
 
 // The process identity stays in this login. Launch consent never authorizes
-// shutdown. Even a repeated click cannot send a second global request.
+// shutdown. Even a repeated click cannot send a second global request, and
+// any disconnect or reconnect invalidates a pending close review.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
+struct PendingSteamExit {
+    app_id: AppId,
+    request_id: u64,
+    turn: u64,
+    generation: u64,
+    owner: (u32, u64),
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Default)]
 struct SteamExitReview {
-    pending: Option<(AppId, u64, u64, (u32, u64))>,
+    pending: Option<PendingSteamExit>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamExitReview {
-    fn offer(&mut self, app_id: AppId, turn: u64, owner: (u32, u64)) -> Event {
+    fn offer(&mut self, app_id: AppId, turn: u64, generation: u64, owner: (u32, u64)) -> Event {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pending = Some((app_id, request_id, turn, owner));
+        self.pending = Some(PendingSteamExit { app_id, request_id, turn, generation, owner });
         Event::SteamExitRequested { app_id, request_id }
     }
 
-    fn answer(&mut self, app_id: AppId, request_id: u64, turn: u64, allow: bool) -> Option<(u32, u64)> {
-        let (app, id, issued, owner) = self.pending?;
-        if (app, id) != (app_id, request_id) { return None; }
+    fn invalidate(&mut self) {
         self.pending = None;
-        (allow && issued == turn).then_some(owner)
+    }
+
+    fn answer(&mut self, app_id: AppId, request_id: u64, turn: u64, generation: u64, allow: bool) -> Option<(u32, u64)> {
+        let pending = self.pending?;
+        if (pending.app_id, pending.request_id) != (app_id, request_id) { return None; }
+        self.pending = None;
+        (allow && pending.turn == turn && pending.generation == generation).then_some(pending.owner)
     }
 }
 
@@ -1048,22 +1465,69 @@ impl SteamExitReview {
 fn steam_handoff_exit_requires_a_separate_current_single_use_choice() {
     let mut exit = SteamExitReview::default();
     let owner = (123, 456);
-    let offer = |exit: &mut SteamExitReview| {
-        let Event::SteamExitRequested { request_id, .. } = exit.offer(42, 3, owner) else { panic!() };
+    let offer = |exit: &mut SteamExitReview, generation: u64| {
+        let Event::SteamExitRequested { request_id, .. } = exit.offer(42, 3, generation, owner) else { panic!() };
         request_id
     };
-    let first = offer(&mut exit);
-    assert_eq!(exit.answer(42, first, 3, false), None);
-    assert_eq!(exit.answer(42, first, 3, true), None);
-    let stale = offer(&mut exit);
-    assert_eq!(exit.answer(42, stale, 4, true), None);
-    assert_eq!(exit.answer(42, stale, 3, true), None);
-    let next = offer(&mut exit);
-    assert_eq!(SteamExitReview::default().answer(42, next, 3, true), None);
-    assert_eq!(exit.answer(41, next, 3, true), None);
-    assert_eq!(exit.answer(42, first, 3, true), None);
-    assert_eq!(exit.answer(42, next, 3, true), Some(owner));
-    assert_eq!(exit.answer(42, next, 3, true), None);
+    let first = offer(&mut exit, 0);
+    assert_eq!(exit.answer(42, first, 3, 0, false), None);
+    assert_eq!(exit.answer(42, first, 3, 0, true), None);
+    let stale = offer(&mut exit, 0);
+    assert_eq!(exit.answer(42, stale, 4, 0, true), None);
+    assert_eq!(exit.answer(42, stale, 3, 0, true), None);
+    let next = offer(&mut exit, 0);
+    assert_eq!(SteamExitReview::default().answer(42, next, 3, 0, true), None);
+    assert_eq!(exit.answer(41, next, 3, 0, true), None);
+    assert_eq!(exit.answer(42, first, 3, 0, true), None);
+    assert_eq!(exit.answer(42, next, 3, 0, true), Some(owner));
+    assert_eq!(exit.answer(42, next, 3, 0, true), None);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn steam_handoff_reconnect_and_disconnect_invalidate_stale_exit_requests() {
+    let mut exit = SteamExitReview::default();
+    let owner = (123, 456);
+    let Event::SteamExitRequested { request_id: before_reconnect, .. } = exit.offer(42, 3, 0, owner) else { panic!() };
+    // Even with the same cloud_turn, a bumped connection generation rejects the stale close request.
+    assert_eq!(exit.answer(42, before_reconnect, 3, 1, true), None);
+    assert_eq!(exit.answer(42, before_reconnect, 3, 0, true), None);
+
+    // Explicit invalidation on disconnect/reconnect retires a queued close approval immediately.
+    let Event::SteamExitRequested { request_id: queued_before_drop, .. } = exit.offer(42, 3, 1, owner) else { panic!() };
+    exit.invalidate();
+    assert_eq!(exit.answer(42, queued_before_drop, 3, 1, true), None);
+
+    // A stale pre-reconnect close request cannot confirm or disturb a fresh post-reconnect review.
+    let Event::SteamExitRequested { request_id: after_reconnect, .. } = exit.offer(42, 3, 2, owner) else { panic!() };
+    assert_ne!(queued_before_drop, after_reconnect);
+    assert_eq!(exit.answer(42, queued_before_drop, 3, 2, true), None);
+    assert_eq!(exit.answer(42, after_reconnect, 3, 2, true), Some(owner));
+    assert_eq!(exit.answer(42, after_reconnect, 3, 2, true), None);
+}
+
+#[cfg(test)]
+#[test]
+fn steam_handoff_exit_never_infers_cloud_sync_success() {
+    assert!(!crate::LaunchMode::OfficialSteam { anti_cheat: "Easy Anti-Cheat".into() }.uses_aurora_sync());
+    let inbox = CloudInbox::default();
+    let mut policy = inbox.login(17);
+    let first = inbox.issue_at(Some(17), true, &[], None);
+    assert!(policy.apply(first, true, vec![]));
+    let prior_upload = policy.permit(42).unwrap();
+    assert!(prior_upload.valid());
+
+    // Official-Steam handoff starts without an Aurora preflight permit; game exit
+    // must never authorize an Aurora upload or re-enable unattended cloud replay.
+    policy.started_with(42, None);
+    assert!(!prior_upload.valid());
+    assert!(!policy.finished(42));
+    assert!(!policy.can_retry(42));
+
+    policy.reconnect();
+    let after_reconnect = inbox.issue_at(Some(17), true, &[], None);
+    assert!(policy.apply(after_reconnect, true, vec![]));
+    assert!(!policy.can_retry(42));
 }
 
 /// Keep the launch data in the session. The UI can only answer an existing request.
@@ -1229,6 +1693,8 @@ fn notification_read_cannot_follow_an_old_inbox() {
 /// Data the online loop keeps between messages.
 struct Online {
     handoffs: Handoffs,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    steam_exit: SteamExitReview,
     conn: Connection,
     me: SteamId,
     account: String,
@@ -1486,6 +1952,8 @@ async fn online(
         vpad_users: HashMap::new(),
         official: HashMap::new(),
         handoffs: Handoffs::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        steam_exit: SteamExitReview::default(),
         drm_relaunch: Default::default(),
         country: String::new(),
         wallet_currency: None,
@@ -1511,8 +1979,6 @@ async fn online(
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<(u64, pics::Catalog)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut steam_exit = SteamExitReview::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut preparations = odin_stop::Preparations::default();
     // Installers, Workshop and shaders keep independent worker identities.
@@ -1916,6 +2382,8 @@ async fn online(
                         events = rx;
                         quiet_tx = Some(tx);
                     } else {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        st.steam_exit.invalidate();
                         st.set_link(Link::Offline, sink);
                     }
                 }
@@ -2134,7 +2602,7 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::ResolveSteamExit { app_id, request_id, allow }) => {
-                    let owner = steam_exit.answer(app_id, request_id, st.cloud_turn, allow);
+                    let owner = st.steam_exit.answer(app_id, request_id, st.cloud_turn, st.generation, allow);
                     if !allow { continue; }
                     if let Some(owner) = owner
                         && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.0.is_empty()
@@ -3423,7 +3891,7 @@ async fn online(
                 if let Some(owner) = review
                     && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.0.is_empty()
                 {
-                    sink(steam_exit.offer(app_id, st.cloud_turn, owner));
+                    sink(st.steam_exit.offer(app_id, st.cloud_turn, st.generation, owner));
                 }
                 // The final unlock can land between the last overlay poll and exit.
                 // Refresh only games observed in this login, in their last requested language.
@@ -5865,6 +6333,8 @@ impl Online {
         crate::state::retire_presence(self.me, self.personas.values_mut());
         self.conn = Connection::closed();
         self.generation += 1;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.steam_exit.invalidate();
         self.probing = false;
         self.from_offline = false;
         let now = unix_now();
@@ -5888,6 +6358,9 @@ impl Online {
         tracing::info!("reconnected to Steam");
         self.conn = conn;
         self.generation += 1;
+        self.handoffs.0.clear();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.steam_exit.invalidate();
         self.last_rx = std::time::Instant::now();
         self.probing = false;
         self.from_offline = false;

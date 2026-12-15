@@ -2740,6 +2740,7 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                     }
                 }
                 if let Some(src) = applied_source.as_deref().filter(|s| !s.is_empty()) {
+                    let src = crate::builtin::settings_controller::template_display_title(&current, src);
                     ui.label(w::text(t!("Applied: {source}", source = src), 12.0, t.text_dim));
                 }
             });
@@ -2790,7 +2791,8 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(w::text_semibold(&opt.label, 13.0, t.text));
+                                    let title = crate::builtin::settings_controller::template_display_title(&opt.choice, &opt.label);
+                                    ui.label(w::text_semibold(title, 13.0, t.text));
                                     let kind_lbl = match opt.origin {
                                         client::BindingOrigin::Template => t!("Template"),
                                         client::BindingOrigin::Community(_) => t!("Community"),

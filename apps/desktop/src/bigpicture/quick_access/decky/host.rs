@@ -40,7 +40,11 @@ enum ReviewKind {
     Request,
     // `disclosure` is an i18n key from the trusted declaration; `root` mirrors
     // the native plugin flag so root plugins still show the warning.
-    LocalBridge { disclosure: &'static str, root: bool },
+    LocalBridge {
+        disclosure: &'static str,
+        #[allow(dead_code)] // Retained to mirror the native plugin root flag from local_bridge.
+        root: bool,
+    },
 }
 impl Review {
     pub(super) fn bridge(id: u64, until: Instant, persistent: bool, disclosure: &'static str, root: bool) -> Self {
@@ -131,6 +135,16 @@ fn grant_owner(owner: u64, logged_in: bool, isolated: bool) -> Option<u64> {
     (!isolated && logged_in && owner != 0).then_some(owner)
 }
 
+fn bridge_allowed(
+    dedicated: bool,
+    isolated: bool,
+    collection_preview: bool,
+    preview_profile: bool,
+    isolated_probe: bool,
+) -> bool {
+    dedicated && !isolated && !collection_preview && !preview_profile && !isolated_probe
+}
+
 // Native status text for the K09 read-only local connection. The original
 // plugin panel stays visible; this line is the host's own authorization and
 // failure report, never plugin-provided text.
@@ -185,9 +199,16 @@ impl Host {
         let isolated = fixture || f.app.demo;
         let owner = grant_owner(f.app.state.steam_id, logged_in, isolated);
         let preview = local_preview(plugin, f.app.state.steam_id, logged_in, isolated, disclosure);
-        // K09: the read-only local bridge is never offered to a demo, fixture
-        // or collection-preview view, even if the machine has a real Loader.
-        let bridge_ok = !isolated && preview.is_none();
+        // K09: the read-only local bridge is only eligible on a real Odin 3
+        // session and is never offered to a demo, fixture, preview profile,
+        // collection-preview view or isolated probe.
+        let bridge_ok = bridge_allowed(
+            super::dedicated_session(),
+            isolated,
+            preview.is_some(),
+            client::store::preview_root().is_some(),
+            std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")),
+        );
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
         let read_only = plugin.name == "Odin3 NPU Power";
         let language = info["language"].as_str().unwrap_or_default().to_owned();
@@ -898,6 +919,16 @@ mod tests {
         assert_eq!(grant_owner(0, true, false), None);
         assert_eq!(grant_owner(7, false, false), None);
         assert_eq!(grant_owner(7, true, true), None);
+    }
+
+    #[test]
+    fn bridge_allowed_requires_real_odin_session_and_rejects_isolated_or_preview_modes() {
+        assert!(bridge_allowed(true, false, false, false, false));
+        assert!(!bridge_allowed(false, false, false, false, false), "non-odin");
+        assert!(!bridge_allowed(true, true, false, false, false), "fixture/demo");
+        assert!(!bridge_allowed(true, false, true, false, false), "collection preview");
+        assert!(!bridge_allowed(true, false, false, true, false), "preview profile");
+        assert!(!bridge_allowed(true, false, false, false, true), "isolated probe");
     }
 
     #[test]

@@ -351,6 +351,18 @@ fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, i
     (clicked, pressed)
 }
 
+/// Price display for a search suggestion row: `(label, original, discount)`.
+/// Returns `None` when Steam omitted a price (e.g. an unpriced/unreleased app).
+fn suggestion_price(price: &store::Price) -> Option<(String, Option<String>, u8)> {
+    price.final_.map(|_| {
+        (
+            crate::builtin::localized_price_label(&price.label()),
+            price.original_label(),
+            price.discount,
+        )
+    })
+}
+
 /// One suggested game: small header capsule, truncated title, and price on the right.
 pub(crate) fn suggestion_row(ui: &mut Ui, t: &Theme, item: &Item, selected: bool) -> egui::Response {
     let h = 48.0;
@@ -371,13 +383,15 @@ pub(crate) fn suggestion_row(ui: &mut Ui, t: &Theme, item: &Item, selected: bool
                 .max_rect(Rect::from_min_max(pos2((rect.right() - 150.0).max(pic.right() + 24.0), rect.top()), pos2(rect.right() - 10.0, rect.bottom())))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        let price_left = if item.price.final_ == Some(0) {
-            right.label(w::text_medium(t!("Free"), 13.0, text_c)).rect.left()
-        } else if item.price.final_.is_some() {
-            w::price_tag(&mut right, t, &item.price.label(), item.price.original_label().as_deref(), item.price.discount);
-            right.min_rect().left()
-        } else {
-            rect.right() - 10.0
+        let price_left = match suggestion_price(&item.price) {
+            Some((label, None, 0)) if item.price.final_ == Some(0) => {
+                right.label(w::text_medium(label, 13.0, text_c)).rect.left()
+            }
+            Some((label, original, discount)) => {
+                w::price_tag(&mut right, t, &label, original.as_deref(), discount);
+                right.min_rect().left()
+            }
+            None => rect.right() - 10.0,
         };
         let x = pic.right() + 10.0;
         let max_w = (price_left - 10.0 - x).max(16.0);
@@ -391,7 +405,7 @@ pub(crate) fn suggestion_row(ui: &mut Ui, t: &Theme, item: &Item, selected: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{next_row, prev_row};
+    use super::{next_row, prev_row, suggestion_price};
 
     #[test]
     fn keyboard_selection_moves_safely_within_bounds() {
@@ -401,6 +415,44 @@ mod tests {
         assert_eq!(prev_row(None), None);
         assert_eq!(prev_row(Some(0)), None);
         assert_eq!(prev_row(Some(2)), Some(1));
+    }
+
+    #[test]
+    fn suggestion_price_localizes_zero_cent_items_and_keeps_paid_and_discounts_intact() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let unpriced = store::Price::default();
+            assert_eq!(suggestion_price(&unpriced), None);
+
+            let free = store::Price {
+                initial: Some(0),
+                final_: Some(0),
+                discount: 0,
+                currency: "CNY".into(),
+            };
+            assert_eq!(suggestion_price(&free), Some(("免费".into(), None, 0)));
+
+            let giveaway = store::Price {
+                initial: Some(6800),
+                final_: Some(0),
+                discount: 100,
+                currency: "CNY".into(),
+            };
+            assert_eq!(
+                suggestion_price(&giveaway),
+                Some(("免费".into(), Some("¥ 68.00".into()), 100))
+            );
+
+            let discounted = store::Price {
+                initial: Some(6800),
+                final_: Some(3400),
+                discount: 50,
+                currency: "CNY".into(),
+            };
+            assert_eq!(
+                suggestion_price(&discounted),
+                Some(("¥ 34.00".into(), Some("¥ 68.00".into()), 50))
+            );
+        });
     }
 }
 

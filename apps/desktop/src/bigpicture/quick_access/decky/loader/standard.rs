@@ -140,6 +140,7 @@ impl Session {
     /// The host can provide a reviewed table of (name, version, no-argument
     /// method) triples compiled into the application. Never load this from
     /// plugin metadata. Elevated plugins still require native confirmation.
+    #[allow(dead_code)] // Retained for host-configured reviewed read-only method tables and unit tests.
     pub(in super::super) fn set_reviewed_reads(&mut self, reads: &'static [(&'static str, &'static str, &'static str)]) {
         self.reads = reads;
     }

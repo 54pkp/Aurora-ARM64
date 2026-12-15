@@ -438,24 +438,17 @@ impl Store {
                     w::button(&mut b, t, Some(icons::CART), label, w::Kind::Primary, w::Size::Sm).clicked()
                 };
                 if clicked {
-                    let price = it.formatted_price.clone().map(|p| (p, it.formatted_original.clone(), it.price.discount));
+                    let price = result_row_price(it).map(|(p, orig, disc)| (p, orig.map(str::to_owned), disc));
                     self.add_to_cart(ctx, it.app_id, pkg, &it.name, price, owned);
                 }
             }
         }
-        match &it.formatted_price {
-            _ if it.coming_soon => {
-                b.label(w::text_semibold(t!("Coming soon"), 14.0, t.text_dim));
-            }
-            Some(p) => {
-                b.horizontal(|ui| {
-                    w::price_tag(ui, t, &crate::builtin::localized_price_label(p), it.formatted_original.as_deref(), it.price.discount);
-                });
-            }
-            None if it.is_free => {
-                b.label(w::text_semibold(t!("Free"), 14.0, t.text));
-            }
-            None => {}
+        if it.coming_soon {
+            b.label(w::text_semibold(t!("Coming soon"), 14.0, t.text_dim));
+        } else if let Some((label, original, discount)) = result_row_price(it) {
+            b.horizontal(|ui| {
+                w::price_tag(ui, t, &label, original, discount);
+            });
         }
         opened
     }
@@ -482,7 +475,7 @@ impl Store {
                 let te = child.add(
                     egui::TextEdit::singleline(text)
                         .font(w::font_semibold(12.5))
-                        .horizontal_align(Align::Center)
+                        .align(Align2::CENTER_CENTER)
                         .desired_width(num.width()),
                 );
                 w::autofocus(&te, *fresh);
@@ -766,7 +759,7 @@ impl Store {
         let final_to = if target > from_rank { target.saturating_sub(1) } else { target };
 
         // Draw accent drop line across the row column.
-        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wish-drop-line")));
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("wish-drop-line")));
         let x0 = first_rect.left();
         let x1 = first_rect.right();
         p.line_segment([pos2(x0, line_y), pos2(x1, line_y)], Stroke::new(2.0, t.accent));
@@ -1390,10 +1383,37 @@ pub struct CartPopup {
     pub owned: bool,
 }
 
+/// Price display for a Browse / Wishlist row: `(label, original, discount)`.
+/// Localizes free/0-cent items while keeping paid prices and discounts intact.
+/// Returns `None` for coming-soon or unpriced/unavailable items.
+fn result_row_price(it: &QueryItem) -> Option<(String, Option<&str>, u8)> {
+    if it.coming_soon {
+        return None;
+    }
+    match &it.formatted_price {
+        Some(p) => {
+            let label = if it.is_free || it.price.final_ == Some(0) {
+                t!("Free").to_string()
+            } else {
+                crate::builtin::localized_price_label(p)
+            };
+            Some((label, it.formatted_original.as_deref(), it.price.discount))
+        }
+        None if it.is_free || (it.package_id.is_some() && it.price.final_ == Some(0)) => {
+            Some((t!("Free").to_string(), it.formatted_original.as_deref(), it.price.discount))
+        }
+        None => None,
+    }
+}
+
 // The cart carries a separate price_when_added for each copy.
-fn cart_price(raw: &str) -> &str {
+fn cart_price(raw: &str) -> String {
     let price = raw.trim();
-    if price.is_empty() { t!("Unknown") } else { price }
+    if price.is_empty() {
+        t!("Unknown").to_string()
+    } else {
+        crate::builtin::localized_price_label(price)
+    }
 }
 
 fn package_title(id: u32, title: Option<&str>) -> String {
@@ -1632,7 +1652,33 @@ fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WishView, browse_filter_count, discount_ends_at, wishlist_filter_count};
+    use super::{QueryItem, WishView, browse_filter_count, cart_price, discount_ends_at, result_row_price, wishlist_filter_count};
+
+    fn sample_query_item() -> QueryItem {
+        QueryItem {
+            app_id: 570,
+            name: "Dota 2".into(),
+            header: String::new(),
+            capsule: None,
+            price: store::Price::default(),
+            formatted_price: None,
+            formatted_original: None,
+            package_id: None,
+            giftable: false,
+            review_label: None,
+            review_percent: 0,
+            review_score: 0,
+            review_count: 0,
+            platforms: (true, false, false),
+            released: 0,
+            tags: Vec::new(),
+            coming_soon: false,
+            release_text: String::new(),
+            is_free: false,
+            demo: None,
+            discount_ends: 0,
+        }
+    }
 
     #[test]
     fn counts_browse_and_wishlist_filters_accurately() {
@@ -1659,5 +1705,77 @@ mod tests {
         assert_eq!(discount_ends_at(now, now), None);
         assert!(discount_ends_at(now + 7_200, now).is_some_and(|s| s.contains('2')));
         assert!(discount_ends_at(now + 86_400 * 5, now).is_some_and(|s| s.contains("2023")));
+    }
+
+    #[test]
+    fn result_row_and_cart_prices_localize_free_and_zero_cent_items_in_chinese() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            // Free / Free to Play formatted labels -> "免费"
+            let mut free_text = sample_query_item();
+            free_text.formatted_price = Some("Free".into());
+            assert_eq!(result_row_price(&free_text), Some(("免费".into(), None, 0)));
+
+            let mut f2p_text = sample_query_item();
+            f2p_text.formatted_price = Some("Free to Play".into());
+            assert_eq!(result_row_price(&f2p_text), Some(("免费".into(), None, 0)));
+
+            // 0-cent item even with formatted "$0.00" -> "免费"
+            let mut zero_cent = sample_query_item();
+            zero_cent.price.final_ = Some(0);
+            zero_cent.formatted_price = Some("$0.00".into());
+            assert_eq!(result_row_price(&zero_cent), Some(("免费".into(), None, 0)));
+
+            // 100%-off 0-cent giveaway preserves original price and discount badge
+            let mut giveaway = sample_query_item();
+            giveaway.price.initial = Some(6800);
+            giveaway.price.final_ = Some(0);
+            giveaway.price.discount = 100;
+            giveaway.formatted_price = Some("¥ 0.00".into());
+            giveaway.formatted_original = Some("¥ 68.00".into());
+            assert_eq!(
+                result_row_price(&giveaway),
+                Some(("免费".into(), Some("¥ 68.00"), 100))
+            );
+
+            // is_free or 0-cent package with omitted formatted_price -> "免费"
+            let mut free_flag = sample_query_item();
+            free_flag.is_free = true;
+            assert_eq!(result_row_price(&free_flag), Some(("免费".into(), None, 0)));
+
+            let mut zero_pkg = sample_query_item();
+            zero_pkg.package_id = Some(42);
+            zero_pkg.price.final_ = Some(0);
+            assert_eq!(result_row_price(&zero_pkg), Some(("免费".into(), None, 0)));
+
+            // Unpriced/unavailable item (no bpo, not free) and coming-soon stay None
+            let mut unavailable = sample_query_item();
+            unavailable.price.final_ = Some(0);
+            assert_eq!(result_row_price(&unavailable), None);
+
+            let mut coming = sample_query_item();
+            coming.coming_soon = true;
+            coming.is_free = true;
+            coming.formatted_price = Some("Free".into());
+            assert_eq!(result_row_price(&coming), None);
+
+            // Paid discounted item stays untouched
+            let mut paid = sample_query_item();
+            paid.price.initial = Some(6800);
+            paid.price.final_ = Some(3400);
+            paid.price.discount = 50;
+            paid.formatted_price = Some("¥ 34.00".into());
+            paid.formatted_original = Some("¥ 68.00".into());
+            assert_eq!(
+                result_row_price(&paid),
+                Some(("¥ 34.00".into(), Some("¥ 68.00"), 50))
+            );
+
+            // Cart price localizes free labels, keeps paid currency, and handles empty
+            assert_eq!(cart_price("Free"), "免费");
+            assert_eq!(cart_price("Free to Play"), "免费");
+            assert_eq!(cart_price("¥ 68.00"), "¥ 68.00");
+            assert_eq!(cart_price("$19.99"), "$19.99");
+            assert_eq!(cart_price("   "), i18n::tr("Unknown"));
+        });
     }
 }

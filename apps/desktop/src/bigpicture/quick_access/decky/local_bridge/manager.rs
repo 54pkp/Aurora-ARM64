@@ -18,6 +18,7 @@ use super::super::services;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -133,7 +134,7 @@ pub(in super::super) struct ManagerConfig {
 }
 
 pub(in super::super) enum Prepared {
-    /// Feature switch off, not a declared plugin, or fixture/demo.
+    /// Kill-switch active, non-Odin/fixture/demo/preview session, or not a declared plugin.
     Off,
     /// A declared plugin name matched but its identity/content did not; show a
     /// native unverified status and do not advertise the bridge.
@@ -141,11 +142,32 @@ pub(in super::super) enum Prepared {
     Ready(ManagerConfig),
 }
 
-// Default-off first phase. Never enabled for fixtures, demos or collection
-// previews (the caller passes `bridge_ok = false` for those), and never merely
-// because the environment variable has some other non-empty value.
-fn enabled(fixture: bool, bridge_ok: bool, env: Option<&str>) -> bool {
-    !fixture && bridge_ok && env == Some("1")
+#[derive(Clone, Copy)]
+struct Gate {
+    dedicated_session: bool,
+    fixture: bool,
+    bridge_ok: bool,
+    preview_profile: bool,
+    isolated_probe: bool,
+    synthetic_only: bool,
+}
+
+// Default-on on real Odin 3 sessions (`AURORA_DECKY_LOCAL_BRIDGE=0` is the
+// explicit kill-switch; `=1` stays accepted for compatibility, and any other
+// value or non-UTF-8 override fails closed). Never enabled outside a real
+// Odin 3 session or for fixtures, demos, preview profiles, collection
+// previews, isolated probes, or synthetic-only snapshots.
+fn enabled(gate: Gate, env: Option<&OsStr>) -> bool {
+    gate.dedicated_session
+        && !gate.fixture
+        && gate.bridge_ok
+        && !gate.preview_profile
+        && !gate.isolated_probe
+        && !gate.synthetic_only
+        && match env {
+            None => true,
+            Some(value) => value == OsStr::new("1"),
+        }
 }
 
 impl ManagerConfig {
@@ -165,23 +187,19 @@ fn request_state_payload(tools: Option<&Value>) -> Option<String> {
     protocol::build_request_state(tools?)
 }
 
-/// Decide whether this plugin gets a read-only local bridge. The feature is
-/// default off for the first phase (`AURORA_DECKY_LOCAL_BRIDGE=1` enables it
-/// for an isolated private session); the target and identities are compiled
-/// declarations, never page input.
-pub(in super::super) fn prepare(
+fn prepare_for(
+    gate: Gate,
+    env: Option<&OsStr>,
+    declaration: Option<&'static Declaration>,
     plugin: &Plugin,
     bundle: &Arc<Bundle>,
     info: &Value,
-    owner: Option<u64>,
-    grant: Option<&grants::Scope>,
-    fixture: bool,
-    bridge_ok: bool,
+    grant: Option<(u64, &grants::Scope)>,
 ) -> Prepared {
-    if !enabled(fixture, bridge_ok, std::env::var("AURORA_DECKY_LOCAL_BRIDGE").ok().as_deref()) {
+    if !enabled(gate, env) {
         return Prepared::Off;
     }
-    let Some(declaration) = declaration::candidate(plugin) else {
+    let Some(declaration) = declaration else {
         return Prepared::Off;
     };
     let launcher = bundle.file_sha256(&["main.py"]);
@@ -194,15 +212,12 @@ pub(in super::super) fn prepare(
     for part in declaration.backend_path {
         backend_path.push(part);
     }
-    let grant = match (owner, grant) {
-        (Some(owner), Some(scope)) if owner != 0 => Some(BridgeGrant {
-            scope: scope.clone(),
-            owner,
-            method: CAPABILITY_METHOD,
-            args: vec![declaration::capability_args(declaration)],
-        }),
-        _ => None,
-    };
+    let grant = grant.filter(|(owner, _)| *owner != 0).map(|(owner, scope)| BridgeGrant {
+        scope: scope.clone(),
+        owner,
+        method: CAPABILITY_METHOD,
+        args: vec![declaration::capability_args(declaration)],
+    });
     let persistent = declaration::persistent_allowed(declaration, backend.as_deref()) && grant.is_some();
     let tools = snapshot_tools(info);
     Prepared::Ready(ManagerConfig {
@@ -216,6 +231,39 @@ pub(in super::super) fn prepare(
         persistent,
         root: plugin.root,
     })
+}
+
+/// Decide whether this plugin gets a read-only local bridge. On real Odin 3
+/// sessions the verified bridge is enabled by default and can be disabled with
+/// `AURORA_DECKY_LOCAL_BRIDGE=0`; the target and identities are compiled
+/// declarations, never page input.
+pub(in super::super) fn prepare(
+    plugin: &Plugin,
+    bundle: &Arc<Bundle>,
+    info: &Value,
+    owner: Option<u64>,
+    grant: Option<&grants::Scope>,
+    fixture: bool,
+    bridge_ok: bool,
+) -> Prepared {
+    let gate = Gate {
+        dedicated_session: super::super::dedicated_session(),
+        fixture,
+        bridge_ok,
+        preview_profile: client::store::preview_root().is_some(),
+        isolated_probe: std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(OsStr::new("1")),
+        synthetic_only: info["syntheticOnly"] == true,
+    };
+    let env = std::env::var_os("AURORA_DECKY_LOCAL_BRIDGE");
+    prepare_for(
+        gate,
+        env.as_deref(),
+        declaration::candidate(plugin),
+        plugin,
+        bundle,
+        info,
+        owner.zip(grant),
+    )
 }
 
 struct Handle {
@@ -955,18 +1003,216 @@ async fn connection(
 
 #[cfg(test)]
 mod tests {
-    use super::{enabled, protocol, request_state_payload, snapshot_tools};
+    use super::super::super::bundle;
+    use super::super::super::inventory::{Plugin, Status};
+    use super::super::declaration::{self, Declaration, Protocol};
+    use super::{Gate, Prepared, enabled, prepare_for, protocol, request_state_payload, snapshot_tools};
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
+
+    const REAL_ODIN: Gate = Gate {
+        dedicated_session: true,
+        fixture: false,
+        bridge_ok: true,
+        preview_profile: false,
+        isolated_probe: false,
+        synthetic_only: false,
+    };
+
+    fn sha256_hex(bytes: &[u8]) -> &'static str {
+        Box::leak(format!("{:x}", Sha256::digest(bytes)).into_boxed_str())
+    }
 
     #[test]
-    fn bridge_is_default_off_and_never_enabled_for_fixtures_demos_or_previews() {
-        assert!(enabled(false, true, Some("1")));
-        assert!(!enabled(true, true, Some("1")), "fixture");
-        assert!(!enabled(false, false, Some("1")), "demo/preview");
-        assert!(!enabled(false, true, None), "default off");
-        assert!(!enabled(false, true, Some("0")));
-        assert!(!enabled(false, true, Some("true")));
-        assert!(!enabled(true, false, Some("1")));
+    fn bridge_is_default_on_for_real_odin_sessions_with_kill_switch_and_strict_fail_closed() {
+        // Real Odin 3 session: default ON when unset, and explicit "=1" stays accepted.
+        assert!(enabled(REAL_ODIN, None), "default on for real Odin 3 session");
+        assert!(enabled(REAL_ODIN, Some(OsStr::new("1"))), "explicit =1");
+
+        // Explicit kill-switch and any unrecognized or non-UTF-8 override fail closed.
+        for disabled in [
+            OsStr::new("0"),
+            OsStr::new(""),
+            OsStr::new("false"),
+            OsStr::new("off"),
+            OsStr::new("true"),
+            OsStr::new("2"),
+            OsStr::new("1 "),
+            OsStr::from_bytes(b"\xff"),
+        ] {
+            assert!(!enabled(REAL_ODIN, Some(disabled)), "{disabled:?}");
+        }
+
+        // Non-Odin sessions, fixtures, demos, previews, isolated probes and
+        // synthetic-only snapshots always fail closed, even with "=1".
+        for (label, gate) in [
+            ("non-odin session", Gate { dedicated_session: false, ..REAL_ODIN }),
+            ("fixture", Gate { fixture: true, ..REAL_ODIN }),
+            ("demo/collection preview", Gate { bridge_ok: false, ..REAL_ODIN }),
+            ("preview profile", Gate { preview_profile: true, ..REAL_ODIN }),
+            ("isolated probe", Gate { isolated_probe: true, ..REAL_ODIN }),
+            ("syntheticOnly info", Gate { synthetic_only: true, ..REAL_ODIN }),
+        ] {
+            assert!(!enabled(gate, None), "{label} with default env");
+            assert!(!enabled(gate, Some(OsStr::new("1"))), "{label} with explicit =1");
+            assert!(!enabled(gate, Some(OsStr::new("0"))), "{label} with kill-switch =0");
+        }
+    }
+
+    #[test]
+    fn prepare_enables_verified_plugin_by_default_and_fails_closed_on_kill_switch_or_mismatch() {
+        let frontend = b"export default function() { return null; }\n";
+        let launcher = b"class Plugin:\n    pass\n";
+        let backend = b"synthetic-backend-elf";
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("homebrew/plugins/Fixture Local");
+        fs::create_dir_all(folder.join("dist")).unwrap();
+        fs::create_dir_all(folder.join("bin")).unwrap();
+        fs::write(
+            folder.join("plugin.json"),
+            br#"{"name":"Fixture Local","api_version":1,"flags":[]}"#,
+        )
+        .unwrap();
+        fs::write(folder.join("package.json"), br#"{"version":"1.0.0"}"#).unwrap();
+        fs::write(folder.join("dist/index.js"), frontend).unwrap();
+        fs::write(folder.join("main.py"), launcher).unwrap();
+        fs::write(folder.join("bin/backend"), backend).unwrap();
+
+        let plugin = Plugin {
+            name: "Fixture Local".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let loaded = Arc::new(bundle::load_in(home.path(), &plugin).unwrap());
+        let info = json!({"readOnly": true, "game": null, "compatTools": []});
+
+        let decl: &'static Declaration = Box::leak(Box::new(Declaration {
+            id: "synthetic-local-read",
+            plugin_name: "Fixture Local",
+            plugin_version: "1.0.0",
+            frontend_sha256: sha256_hex(frontend),
+            launcher_sha256: sha256_hex(launcher),
+            backend_sha256: Some(sha256_hex(backend)),
+            backend_path: &["bin", "backend"],
+            url: "ws://localhost:8887/",
+            target: ("127.0.0.1", 8887),
+            protocol: Protocol::WineCellarV1,
+            capability: "fixture.local.read",
+            disclosure: "synthetic",
+        }));
+
+        // Default-on on real Odin 3 session with verified hashes -> Ready.
+        let Prepared::Ready(config) = prepare_for(REAL_ODIN, None, Some(decl), &plugin, &loaded, &info, None) else {
+            panic!("expected Ready for verified plugin on real Odin 3 session");
+        };
+        assert_eq!(config.advertisement(), json!({"url": "ws://localhost:8887/", "readOnly": true}));
+
+        // Explicit "=1" also returns Ready.
+        assert!(matches!(
+            prepare_for(REAL_ODIN, Some(OsStr::new("1")), Some(decl), &plugin, &loaded, &info, None),
+            Prepared::Ready(_)
+        ));
+
+        // Explicit kill-switch "=0" returns Off.
+        assert!(matches!(
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), Some(decl), &plugin, &loaded, &info, None),
+            Prepared::Off
+        ));
+
+        // Fixtures, demos/previews, non-Odin sessions and isolated probes return Off.
+        for gate in [
+            Gate { dedicated_session: false, ..REAL_ODIN },
+            Gate { fixture: true, ..REAL_ODIN },
+            Gate { bridge_ok: false, ..REAL_ODIN },
+            Gate { preview_profile: true, ..REAL_ODIN },
+            Gate { isolated_probe: true, ..REAL_ODIN },
+            Gate { synthetic_only: true, ..REAL_ODIN },
+        ] {
+            assert!(matches!(
+                prepare_for(gate, None, Some(decl), &plugin, &loaded, &info, None),
+                Prepared::Off
+            ));
+        }
+
+        // Non-declared plugins return Off even on real Odin 3 sessions.
+        assert!(matches!(
+            prepare_for(REAL_ODIN, None, declaration::candidate(&plugin), &plugin, &loaded, &info, None),
+            Prepared::Off
+        ));
+
+        // Unverified candidate (version mismatch, disabled status, or tampered backend) -> Unavailable.
+        let mut wrong_version = plugin.clone();
+        wrong_version.version = Some("1.0.1".into());
+        wrong_version.loaded_version = Some("1.0.1".into());
+        assert!(matches!(
+            prepare_for(REAL_ODIN, None, Some(decl), &wrong_version, &loaded, &info, None),
+            Prepared::Unavailable
+        ));
+
+        let mut disabled_plugin = plugin.clone();
+        disabled_plugin.status = Status::Disabled;
+        assert!(matches!(
+            prepare_for(REAL_ODIN, None, Some(decl), &disabled_plugin, &loaded, &info, None),
+            Prepared::Unavailable
+        ));
+
+        fs::write(folder.join("bin/backend"), b"tampered-backend-elf").unwrap();
+        assert!(matches!(
+            prepare_for(REAL_ODIN, None, Some(decl), &plugin, &loaded, &info, None),
+            Prepared::Unavailable
+        ));
+        // Kill-switch still returns Off even for a tampered candidate.
+        assert!(matches!(
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), Some(decl), &plugin, &loaded, &info, None),
+            Prepared::Off
+        ));
+
+        // Real Wine Cellar declaration rejects unverified content as Unavailable on real Odin 3,
+        // and Off for fixtures or when the kill-switch is active.
+        let wc_home = tempfile::tempdir().unwrap();
+        let wc_folder = wc_home.path().join("homebrew/plugins/Wine Cellar");
+        fs::create_dir_all(wc_folder.join("dist")).unwrap();
+        fs::create_dir_all(wc_folder.join("bin")).unwrap();
+        fs::write(
+            wc_folder.join("plugin.json"),
+            br#"{"name":"Wine Cellar","api_version":1,"flags":[]}"#,
+        )
+        .unwrap();
+        fs::write(wc_folder.join("package.json"), br#"{"version":"0.1.7"}"#).unwrap();
+        fs::write(wc_folder.join("dist/index.js"), b"export default 1;\n").unwrap();
+        fs::write(wc_folder.join("main.py"), b"class Plugin: pass\n").unwrap();
+        fs::write(wc_folder.join("bin/backend"), b"not-the-audited-binary").unwrap();
+        let wc = Plugin {
+            name: "Wine Cellar".into(),
+            version: Some("0.1.7".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("0.1.7".into()),
+        };
+        let wc_bundle = Arc::new(bundle::load_in(wc_home.path(), &wc).unwrap());
+        let wc_decl = declaration::candidate(&wc);
+        assert!(wc_decl.is_some());
+        assert!(matches!(
+            prepare_for(REAL_ODIN, None, wc_decl, &wc, &wc_bundle, &info, None),
+            Prepared::Unavailable
+        ));
+        assert!(matches!(
+            prepare_for(Gate { fixture: true, ..REAL_ODIN }, None, wc_decl, &wc, &wc_bundle, &info, None),
+            Prepared::Off
+        ));
+        assert!(matches!(
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), wc_decl, &wc, &wc_bundle, &info, None),
+            Prepared::Off
+        ));
     }
 
     #[test]

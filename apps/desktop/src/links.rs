@@ -88,7 +88,7 @@ fn handoff(ctx: &egui::Context, raw: &str, support: bool, ticket: Option<std::sy
             BUSY.fetch_sub(1, Relaxed);
         }
     }
-    if BUSY.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err() {
+    if BUSY.try_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err() {
         page_error(ctx, i18n::t!("The browser is still opening. Try again later."));
         return false;
     }
@@ -200,7 +200,7 @@ pub fn web_action(url: &str) -> Option<extensions::Action> {
 /// on Steam), like a browser. Call it before drawing the page: its widgets
 /// are added after, so they keep their own clicks and menus.
 pub fn page_url_menu(ui: &mut egui::Ui, url: &str) {
-    let resp = ui.interact(ui.max_rect(), ui.id().with("aurora-page-url-menu"), egui::Sense::click());
+    let resp = ui.interact(ui.max_rect(), ui.scope_id().with("aurora-page-url-menu"), egui::Sense::click());
     resp.context_menu(|ui| {
         if ui.button(format!("{}  {}", ui::icons::COPY, i18n::t!("Copy page URL"))).clicked() {
             ui.ctx().copy_text(url.to_string());
@@ -574,10 +574,12 @@ pub fn listen(ctx: egui::Context) -> mpsc::Receiver<LinkRequest> {
     rx
 }
 
+#[cfg(windows)]
 fn exe() -> String {
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
 }
 
+#[cfg(windows)]
 fn config_backup() -> PathBuf {
     client::store::config_dir().join("steam-protocol-backup.txt")
 }
@@ -589,6 +591,7 @@ fn reg(args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(windows)]
 const KEY: &str = r"HKCU\Software\Classes\steam\shell\open\command";
 
 /// The command currently registered for `steam://` links, if any.
@@ -929,6 +932,7 @@ pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
 }
 
 /// Whether a .url file's target is exactly this game.
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn shortcut_runs(text: &str, app_id: u32) -> bool {
     text.lines().any(|l| {
         let l = l.trim();

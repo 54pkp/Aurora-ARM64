@@ -103,15 +103,9 @@ impl Item {
         if self.title.is_empty() || matches!(self.choice, BindingChoice::Template(TemplateChoice::BuiltIn(_))) {
             origin.to_string()
         } else {
-            // Only translate the two known installed template captions.
+            // Translate known bundled template captions for display only.
             // Selection and verification always use the unmodified VDF title.
-            let title = match (&self.choice, self.title.as_str()) {
-                (BindingChoice::Template(TemplateChoice::Installed(_)), "Gamepad with High Precision Camera/Aim") =>
-                    t!("Gamepad with High Precision Camera/Aim"),
-                (BindingChoice::Template(TemplateChoice::Installed(_)), "Gamepad With Camera Controls") =>
-                    t!("Gamepad With Camera Controls"),
-                (_, raw) => raw,
-            };
+            let title = crate::builtin::settings_controller::template_display_title(&self.choice, &self.title);
             format!("{origin} · {title}")
         }
     }
@@ -264,15 +258,45 @@ mod tests {
 
     #[test]
     fn installed_templates_keep_their_source_caption_for_verification() {
-        let raw = "Gamepad With Camera Controls";
-        let mut item = Item {
-            choice: BindingChoice::Template(TemplateChoice::Installed(String::from("pad.vdf").try_into().unwrap())),
-            title: raw.into(), kind: "gamepad".into(),
+        let cases: &[(&str, &str, &str)] = &[
+            ("pad.vdf", "Gamepad With Camera Controls", t!("Gamepad With Camera Controls")),
+            ("pad_lower.vdf", "Gamepad with Camera Controls", t!("Gamepad With Camera Controls")),
+            ("fps.vdf", "Gamepad with High Precision Camera/Aim", t!("Gamepad with High Precision Camera/Aim")),
+            ("flick.vdf", "Gamepad with Flick Stick", t!("Gamepad with Flick Stick")),
+            ("deck_joy.vdf", "Gamepad with Joystick Trackpad", t!("Gamepad with Joystick Trackpad")),
+            ("deck_mouse.vdf", "Gamepad with Mouse Trackpad", t!("Gamepad with Mouse Trackpad")),
+            ("wasd.vdf", "Keyboard (WASD) and Mouse", t!("Keyboard (WASD) and Mouse")),
+            ("mouse.vdf", "Mouse Only", t!("Mouse Only")),
+            ("disabled.vdf", "Disabled", t!("Disabled")),
+        ];
+        let custom_id = BindingChoice::Custom("0123456789abcdef0123456789abcdef".to_owned().try_into().unwrap());
+        for &(file, raw, expected) in cases {
+            let mut item = Item {
+                choice: BindingChoice::Template(TemplateChoice::Installed(String::from(file).try_into().unwrap())),
+                title: raw.into(),
+                kind: "gamepad".into(),
+            };
+            assert_eq!(item.label(), format!("{} · {}", t!("Template"), expected));
+            assert_eq!(item.title, raw);
+            assert!(item.matches_header(Some(raw), Some("gamepad")));
+            assert!(!item.matches_header(Some("Different Title"), Some("gamepad")));
+
+            item.choice = BindingChoice::Community(7);
+            assert_eq!(item.label(), format!("{} · {raw}", t!("Community")));
+            assert!(item.matches_header(Some(raw), Some("gamepad")));
+
+            item.choice = custom_id.clone();
+            assert_eq!(item.label(), format!("{} · {raw}", t!("Custom layout")));
+            assert!(item.matches_header(Some(raw), Some("gamepad")));
+        }
+
+        let custom_template = Item {
+            choice: BindingChoice::Template(TemplateChoice::Installed(String::from("vendor.vdf").try_into().unwrap())),
+            title: "Vendor Custom Preset".into(),
+            kind: "gamepad".into(),
         };
-        assert!(item.label().ends_with(t!("Gamepad With Camera Controls")));
-        assert!(item.matches_header(Some(raw), Some("gamepad")));
-        item.choice = BindingChoice::Community(7);
-        assert!(item.label().ends_with(raw));
+        assert_eq!(custom_template.label(), format!("{} · Vendor Custom Preset", t!("Template")));
+        assert!(custom_template.matches_header(Some("Vendor Custom Preset"), Some("gamepad")));
     }
 
     #[test]

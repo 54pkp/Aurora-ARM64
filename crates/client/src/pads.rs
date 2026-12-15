@@ -482,7 +482,9 @@ mod sdl_dyn {
         pub pump_events: Option<unsafe extern "C" fn()>,
         pub get_error: unsafe extern "C" fn() -> *const c_char,
         pub free: unsafe extern "C" fn(*mut c_void),
+        #[cfg_attr(not(windows), allow(dead_code))]
         pub set_joystick_events: unsafe extern "C" fn(bool),
+        #[cfg_attr(not(windows), allow(dead_code))]
         pub set_gamepad_events: unsafe extern "C" fn(bool),
         pub get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
         pub type_for_id: unsafe extern "C" fn(u32) -> i32,

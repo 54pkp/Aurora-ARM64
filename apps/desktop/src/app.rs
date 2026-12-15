@@ -705,7 +705,13 @@ impl SteamApp {
                     let defer = false;
                     // Offline mode sticks across restarts until "Go online".
                     if !defer {
-                        client.send(if prefs.wants_offline { Command::StartOffline { account: acc.clone() } } else { Command::LoginSaved { account: acc.clone() } });
+                        if prefs.wants_offline {
+                            client.send(Command::StartOffline { account: acc.clone() });
+                        } else if client::store::preview_root().is_none() {
+                            client.auto_login_saved(acc.clone());
+                        } else {
+                            client.send(Command::LoginSaved { account: acc.clone() });
+                        }
                     }
                 }
             }
@@ -809,10 +815,16 @@ impl SteamApp {
         if let Some(page) = flag("page") {
             app.go(page, flag("arg"));
         }
-        app.login.saved_focus = auto_account.as_deref().and_then(|account| {
+        let auto_owner = auto_account.as_deref().and_then(|account| {
             app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(account)).map(|a| a.steam_id)
         });
+        app.login.saved_focus = auto_owner;
         app.login.loading_offline = auto_account.is_some() && app.prefs.wants_offline;
+        app.login.splash_offline_ready = !app.login.loading_offline
+            && auto_account.as_deref().zip(auto_owner).is_some_and(|(account, owner)| {
+                client::offline::load_account(owner)
+                    .is_some_and(|cache| cache.account.eq_ignore_ascii_case(account))
+            });
         app.login.signing_in = auto_account;
         // `--overlay` opens the Shift+Tab overlay right away (for previews).
         // `--friends` opens the Friends & Chat window right away (for previews).
@@ -998,6 +1010,7 @@ impl SteamApp {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.bigpicture.before_decky_event(&e, &self.state);
+            let was_online = self.state.online();
             self.state.apply(&e);
             if client::STANDALONE_ARM {
                 self.launch_progress.observe(&e, self.state.launching);
@@ -1013,6 +1026,9 @@ impl SteamApp {
                         }
                         self.login = Default::default();
                     }
+                }
+                Event::Link(link) if was_online && *link != client::Link::Online => {
+                    self.cancel_steam_exits();
                 }
                 // A cancelled login crossed into the engine's session loop.
                 // Its account was never shown, so keep the picker and defaults.
@@ -1496,6 +1512,18 @@ impl SteamApp {
         }
     }
 
+    fn cancel_steam_exits(&mut self) {
+        let mut keep = std::collections::VecDeque::new();
+        while let Some(notice) = self.steam_handoffs.pop_front() {
+            if notice.exit {
+                self.resolve_steam_handoff(notice, false);
+            } else {
+                keep.push_back(notice);
+            }
+        }
+        self.steam_handoffs = keep;
+    }
+
     fn steam_handoff_notice(&mut self, ctx: &egui::Context, input: handoff::Input) {
         use i18n::t;
         use ui::widgets as w;
@@ -1567,7 +1595,7 @@ impl SteamApp {
         let theme = &self.prefs.theme;
         let mut play = false;
         let mut cancel = false;
-        let modal = w::modal(ctx, egui::Id::new(("anti-cheat-launch", app_id))).show(ctx, |ui| {
+        let modal = w::modal(ctx, egui::Id::unique(("anti-cheat-launch", app_id))).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(w::text(icons::WARNING, 28.0, theme.danger));
             ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, theme.text));

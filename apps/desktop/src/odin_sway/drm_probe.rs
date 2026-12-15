@@ -1,0 +1,687 @@
+//! Read-only, advisory KMS plane state check for `--drm` launches on Odin 3.
+//!
+//! Hot-switching from Gamescope to Aurora Sway on `msm_dpu` can leave KMS plane
+//! `rotation` (e.g. `DRM_MODE_ROTATE_270` = 8) and `COLOR_PIPELINE` (`!= 0`)
+//! set on primary/overlay planes. Patched wlroots resets `rotation` to
+//! `DRM_MODE_ROTATE_0` on active atomic commits, but wlroots 0.20.2 does not
+//! reset `COLOR_PIPELINE`, and `--stock` wlroots resets neither.
+//!
+//! This probe never mutates KMS state, never runs in `--virtual` (headless)
+//! mode, closes its read-only DRM file descriptor immediately before Sway
+//! starts, and never blocks session launch.
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
+
+const DRM_MODE_ROTATE_0: u64 = 1 << 0;
+const DRM_MODE_ROTATE_90: u64 = 1 << 1;
+const DRM_MODE_ROTATE_180: u64 = 1 << 2;
+const DRM_MODE_ROTATE_270: u64 = 1 << 3;
+const DRM_MODE_REFLECT_X: u64 = 1 << 4;
+const DRM_MODE_REFLECT_Y: u64 = 1 << 5;
+
+const DRM_IOCTL_BASE: u32 = b'd' as u32;
+const IOC_WRITE: u32 = 1;
+const IOC_READ: u32 = 2;
+
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE: u64 = 7;
+
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+const DRM_PROP_NAME_LEN: usize = 32;
+const MAX_PLANES: usize = 256;
+const MAX_PROPS: usize = 512;
+
+const fn drm_ioc<T>(dir: u32, nr: u32) -> libc::Ioctl {
+    let size = std::mem::size_of::<T>() as u32;
+    let raw = (dir << 30) | (size << 16) | (DRM_IOCTL_BASE << 8) | nr;
+    raw as libc::Ioctl
+}
+
+// Fields match the Linux DRM UAPI struct layouts read/written by ioctl.
+#[allow(dead_code)]
+#[repr(C)]
+struct DrmSetClientCap {
+    capability: u64,
+    value: u64,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct DrmModeGetPlaneRes {
+    plane_id_ptr: u64,
+    count_planes: u32,
+    _pad: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct DrmModeObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+    _pad: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; DRM_PROP_NAME_LEN],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+const DRM_IOCTL_SET_CLIENT_CAP: libc::Ioctl = drm_ioc::<DrmSetClientCap>(IOC_WRITE, 0x0d);
+const DRM_IOCTL_MODE_GETPROPERTY: libc::Ioctl = drm_ioc::<DrmModeGetProperty>(IOC_READ | IOC_WRITE, 0xaa);
+const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::Ioctl = drm_ioc::<DrmModeGetPlaneRes>(IOC_READ | IOC_WRITE, 0xb5);
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::Ioctl = drm_ioc::<DrmModeObjGetProperties>(IOC_READ | IOC_WRITE, 0xb9);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneKind {
+    Overlay,
+    Primary,
+    Cursor,
+    Other,
+}
+
+impl PlaneKind {
+    fn from_drm(value: u64) -> Self {
+        match value {
+            0 => Self::Overlay,
+            1 => Self::Primary,
+            2 => Self::Cursor,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overlay => "overlay",
+            Self::Primary => "primary",
+            Self::Cursor => "cursor",
+            Self::Other => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlaneSnapshot {
+    id: u32,
+    kind: Option<PlaneKind>,
+    crtc_id: Option<u64>,
+    rotation: Option<u64>,
+    color_pipeline: Option<u64>,
+}
+
+impl PlaneSnapshot {
+    fn stale_rotation(&self) -> Option<u64> {
+        self.rotation.filter(|&rot| is_stale_rotation(rot))
+    }
+
+    fn stale_color_pipeline(&self) -> Option<u64> {
+        self.color_pipeline.filter(|&pipeline| is_stale_color_pipeline(pipeline))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StalePlane {
+    id: u32,
+    kind: Option<PlaneKind>,
+    crtc_id: Option<u64>,
+    rotation: Option<u64>,
+    color_pipeline: Option<u64>,
+}
+
+impl StalePlane {
+    fn describe(&self) -> String {
+        let mut meta = Vec::new();
+        if let Some(kind) = self.kind {
+            meta.push(kind.label().to_owned());
+        }
+        if let Some(crtc) = self.crtc_id.filter(|&c| c != 0) {
+            meta.push(format!("crtc={crtc}"));
+        }
+        let mut props = Vec::new();
+        if let Some(rot) = self.rotation {
+            props.push(format!("rotation={}", format_rotation(rot)));
+        }
+        if let Some(pipeline) = self.color_pipeline {
+            props.push(format!("COLOR_PIPELINE={pipeline}"));
+        }
+        if meta.is_empty() {
+            format!("plane {}: {}", self.id, props.join(", "))
+        } else {
+            format!("plane {} ({}): {}", self.id, meta.join(", "), props.join(", "))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeReport {
+    card: PathBuf,
+    planes_checked: usize,
+    stale: Vec<StalePlane>,
+}
+
+impl ProbeReport {
+    fn from_snapshots(card: PathBuf, snapshots: &[PlaneSnapshot]) -> Self {
+        let stale = snapshots
+            .iter()
+            .filter_map(|plane| {
+                let rotation = plane.stale_rotation();
+                let color_pipeline = plane.stale_color_pipeline();
+                if rotation.is_none() && color_pipeline.is_none() {
+                    return None;
+                }
+                Some(StalePlane {
+                    id: plane.id,
+                    kind: plane.kind,
+                    crtc_id: plane.crtc_id,
+                    rotation,
+                    color_pipeline,
+                })
+            })
+            .collect();
+        Self {
+            card,
+            planes_checked: snapshots.len(),
+            stale,
+        }
+    }
+
+    fn has_stale_rotation(&self) -> bool {
+        self.stale.iter().any(|p| p.rotation.is_some())
+    }
+
+    fn has_stale_color_pipeline(&self) -> bool {
+        self.stale.iter().any(|p| p.color_pipeline.is_some())
+    }
+
+    fn advisory_messages(&self, using_patched_wlroots: bool) -> Vec<String> {
+        if self.stale.is_empty() {
+            return Vec::new();
+        }
+        let details: Vec<String> = self.stale.iter().map(StalePlane::describe).collect();
+        let mut messages = vec![format!(
+            "aurora-sway: warning: stale KMS plane state on {} ({}/{} planes): {}",
+            self.card.display(),
+            self.stale.len(),
+            self.planes_checked,
+            details.join("; "),
+        )];
+        if self.has_stale_color_pipeline() {
+            messages.push(
+                "aurora-sway: safeguard: stale COLOR_PIPELINE != 0 (typically left by Gamescope hot-switch) \
+                 is not reset by wlroots 0.20.2 and may cause DRM atomic commit -EINVAL or a black screen; \
+                 recover with a clean boot directly into Aurora Sway (avoid hot-switching from Gamescope)"
+                    .to_owned(),
+            );
+        } else if self.has_stale_rotation() && using_patched_wlroots {
+            messages.push(
+                "aurora-sway: safeguard: patched wlroots resets stale KMS plane rotation to DRM_MODE_ROTATE_0 \
+                 on active atomic commits; if display startup still fails after hot-switching from Gamescope, \
+                 recover with a clean boot directly into Aurora Sway"
+                    .to_owned(),
+            );
+        } else if self.has_stale_rotation() {
+            messages.push(
+                "aurora-sway: safeguard: stock wlroots (--stock) does not reset stale KMS plane rotation \
+                 and may hit DRM atomic commit -EINVAL or a black screen; use the default patched Odin Sway \
+                 path or recover with a clean boot directly into Aurora Sway (avoid hot-switching from Gamescope)"
+                    .to_owned(),
+            );
+        }
+        messages
+    }
+}
+
+fn is_stale_rotation(rotation: u64) -> bool {
+    rotation != 0 && rotation != DRM_MODE_ROTATE_0
+}
+
+fn is_stale_color_pipeline(pipeline: u64) -> bool {
+    pipeline != 0
+}
+
+fn format_rotation(mask: u64) -> String {
+    let mut parts = Vec::new();
+    for (bit, name) in [
+        (DRM_MODE_ROTATE_0, "rotate-0"),
+        (DRM_MODE_ROTATE_90, "rotate-90"),
+        (DRM_MODE_ROTATE_180, "rotate-180"),
+        (DRM_MODE_ROTATE_270, "rotate-270"),
+        (DRM_MODE_REFLECT_X, "reflect-x"),
+        (DRM_MODE_REFLECT_Y, "reflect-y"),
+    ] {
+        if mask & bit != 0 {
+            parts.push(name);
+        }
+    }
+    let known = DRM_MODE_ROTATE_0
+        | DRM_MODE_ROTATE_90
+        | DRM_MODE_ROTATE_180
+        | DRM_MODE_ROTATE_270
+        | DRM_MODE_REFLECT_X
+        | DRM_MODE_REFLECT_Y;
+    let unknown = mask & !known;
+    if parts.is_empty() {
+        format!("0x{mask:x}")
+    } else if unknown != 0 {
+        format!("{}+0x{unknown:x}(0x{mask:x})", parts.join("|"))
+    } else {
+        format!("{}(0x{mask:x})", parts.join("|"))
+    }
+}
+
+fn prop_name_from_bytes(raw: &[u8; DRM_PROP_NAME_LEN]) -> Option<&str> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    std::str::from_utf8(&raw[..end]).ok().filter(|s| !s.is_empty())
+}
+
+fn is_card_name(name: &str) -> bool {
+    name.strip_prefix("card")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn discover_cards(sys_drm: &Path, dev_dri: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(sys_drm) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(bool, u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_card_name(name) {
+            continue;
+        }
+        let dev_node = dev_dri.join(name);
+        if fs::metadata(&dev_node).is_err() {
+            continue;
+        }
+        let is_msm_dpu = fs::read_link(entry.path().join("device/driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == OsStr::new("msm_dpu")))
+            .unwrap_or(false);
+        let card_num = name
+            .strip_prefix("card")
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        found.push((is_msm_dpu, card_num, dev_node));
+    }
+    found.sort_by_key(|(is_msm_dpu, num, _)| (!*is_msm_dpu, *num));
+    found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+fn drm_ioctl<T>(fd: RawFd, request: libc::Ioctl, arg: &mut T) -> io::Result<()> {
+    loop {
+        // SAFETY: `fd` is a valid open DRM file descriptor and `arg` matches
+        // the Linux DRM UAPI struct layout for `request`.
+        let ret = unsafe { libc::ioctl(fd, request, arg as *mut T) };
+        if ret == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn set_client_cap(fd: RawFd, capability: u64, value: u64) -> io::Result<()> {
+    let mut cap = DrmSetClientCap { capability, value };
+    drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &mut cap)
+}
+
+fn get_plane_ids(fd: RawFd) -> io::Result<Vec<u32>> {
+    let mut probe = DrmModeGetPlaneRes {
+        plane_id_ptr: 0,
+        count_planes: 0,
+        _pad: 0,
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut probe)?;
+    let count = (probe.count_planes as usize).min(MAX_PLANES);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ids = vec![0u32; count];
+    let mut req = DrmModeGetPlaneRes {
+        plane_id_ptr: ids.as_mut_ptr() as u64,
+        count_planes: count as u32,
+        _pad: 0,
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut req)?;
+    ids.truncate((req.count_planes as usize).min(count));
+    Ok(ids)
+}
+
+fn get_property_name(fd: RawFd, prop_id: u32) -> io::Result<String> {
+    let mut prop = DrmModeGetProperty {
+        values_ptr: 0,
+        enum_blob_ptr: 0,
+        prop_id,
+        flags: 0,
+        name: [0; DRM_PROP_NAME_LEN],
+        count_values: 0,
+        count_enum_blobs: 0,
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut prop)?;
+    Ok(prop_name_from_bytes(&prop.name).unwrap_or_default().to_owned())
+}
+
+fn read_plane_snapshot(
+    fd: RawFd,
+    plane_id: u32,
+    prop_names: &mut HashMap<u32, String>,
+) -> io::Result<PlaneSnapshot> {
+    let mut probe = DrmModeObjGetProperties {
+        props_ptr: 0,
+        prop_values_ptr: 0,
+        count_props: 0,
+        obj_id: plane_id,
+        obj_type: DRM_MODE_OBJECT_PLANE,
+        _pad: 0,
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut probe)?;
+    let count = (probe.count_props as usize).min(MAX_PROPS);
+    if count == 0 {
+        return Ok(PlaneSnapshot {
+            id: plane_id,
+            kind: None,
+            crtc_id: None,
+            rotation: None,
+            color_pipeline: None,
+        });
+    }
+    let mut prop_ids = vec![0u32; count];
+    let mut prop_values = vec![0u64; count];
+    let mut req = DrmModeObjGetProperties {
+        props_ptr: prop_ids.as_mut_ptr() as u64,
+        prop_values_ptr: prop_values.as_mut_ptr() as u64,
+        count_props: count as u32,
+        obj_id: plane_id,
+        obj_type: DRM_MODE_OBJECT_PLANE,
+        _pad: 0,
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut req)?;
+    let filled = (req.count_props as usize).min(count);
+
+    let mut snapshot = PlaneSnapshot {
+        id: plane_id,
+        kind: None,
+        crtc_id: None,
+        rotation: None,
+        color_pipeline: None,
+    };
+    for (&prop_id, &value) in prop_ids[..filled].iter().zip(&prop_values[..filled]) {
+        let name = prop_names
+            .entry(prop_id)
+            .or_insert_with(|| get_property_name(fd, prop_id).unwrap_or_default())
+            .as_str();
+        match name {
+            "type" => snapshot.kind = Some(PlaneKind::from_drm(value)),
+            "CRTC_ID" => snapshot.crtc_id = Some(value),
+            "rotation" => snapshot.rotation = Some(value),
+            "COLOR_PIPELINE" => snapshot.color_pipeline = Some(value),
+            _ => {}
+        }
+    }
+    Ok(snapshot)
+}
+
+fn read_planes(fd: RawFd) -> io::Result<Vec<PlaneSnapshot>> {
+    // Request universal planes, atomic properties, and (when supported by the
+    // kernel) COLOR_PIPELINE visibility on this temporary read-only fd only.
+    let _ = set_client_cap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    let _ = set_client_cap(fd, DRM_CLIENT_CAP_ATOMIC, 1);
+    let _ = set_client_cap(fd, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1);
+
+    let plane_ids = get_plane_ids(fd)?;
+    let mut prop_names = HashMap::new();
+    let mut snapshots = Vec::with_capacity(plane_ids.len());
+    for plane_id in plane_ids {
+        if let Ok(snapshot) = read_plane_snapshot(fd, plane_id, &mut prop_names) {
+            snapshots.push(snapshot);
+        }
+    }
+    Ok(snapshots)
+}
+
+fn probe_card(card: &Path) -> io::Result<Option<ProbeReport>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(card)?;
+    let planes = read_planes(file.as_raw_fd())?;
+    // Close the DRM node before returning so any implicit DRM master grant is
+    // released prior to spawning Sway.
+    drop(file);
+    if planes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ProbeReport::from_snapshots(card.to_path_buf(), &planes)))
+}
+
+fn probe_system_kms() -> Option<ProbeReport> {
+    for card in discover_cards(Path::new("/sys/class/drm"), Path::new("/dev/dri")) {
+        if let Ok(Some(report)) = probe_card(&card) {
+            return Some(report);
+        }
+    }
+    None
+}
+
+/// Advisory, read-only pre-launch check for `--drm` sessions.
+///
+/// Logs a warning and clean-boot / non-hot-switch recovery safeguard if any KMS
+/// plane still carries non-zero rotation (other than `DRM_MODE_ROTATE_0`) or a
+/// non-bypass `COLOR_PIPELINE`. Never mutates KMS state or aborts launch.
+pub(super) fn warn_if_stale_kms_state(using_patched_wlroots: bool) {
+    let Some(report) = probe_system_kms() else {
+        return;
+    };
+    for line in report.advisory_messages(using_patched_wlroots) {
+        eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn drm_uapi_layouts_and_ioctl_numbers_match_linux_abi() {
+        assert_eq!(std::mem::size_of::<DrmSetClientCap>(), 16);
+        assert_eq!(std::mem::size_of::<DrmModeGetPlaneRes>(), 16);
+        assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
+        assert_eq!(std::mem::size_of::<DrmModeGetProperty>(), 64);
+
+        assert_eq!(DRM_IOCTL_SET_CLIENT_CAP as u32, 0x4010_640d);
+        assert_eq!(DRM_IOCTL_MODE_GETPROPERTY as u32, 0xc040_64aa);
+        assert_eq!(DRM_IOCTL_MODE_GETPLANERESOURCES as u32, 0xc010_64b5);
+        assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES as u32, 0xc020_64b9);
+    }
+
+    #[test]
+    fn stale_rotation_and_color_pipeline_detection_rules() {
+        assert!(!is_stale_rotation(0));
+        assert!(!is_stale_rotation(DRM_MODE_ROTATE_0));
+        for stale in [
+            DRM_MODE_ROTATE_90,
+            DRM_MODE_ROTATE_180,
+            DRM_MODE_ROTATE_270,
+            DRM_MODE_REFLECT_X,
+            DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_Y,
+        ] {
+            assert!(is_stale_rotation(stale), "expected rotation 0x{stale:x} to be stale");
+        }
+
+        assert!(!is_stale_color_pipeline(0));
+        assert!(is_stale_color_pipeline(1));
+        assert!(is_stale_color_pipeline(71));
+
+        assert_eq!(format_rotation(DRM_MODE_ROTATE_270), "rotate-270(0x8)");
+        assert_eq!(
+            format_rotation(DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_X),
+            "rotate-90|reflect-x(0x12)"
+        );
+        assert_eq!(format_rotation(0x100), "0x100");
+        assert_eq!(format_rotation(DRM_MODE_ROTATE_270 | 0x100), "rotate-270+0x100(0x108)");
+    }
+
+    #[test]
+    fn clean_planes_emit_no_advisory_messages() {
+        let report = ProbeReport::from_snapshots(
+            PathBuf::from("/dev/dri/card1"),
+            &[
+                PlaneSnapshot {
+                    id: 42,
+                    kind: Some(PlaneKind::Primary),
+                    crtc_id: Some(118),
+                    rotation: Some(DRM_MODE_ROTATE_0),
+                    color_pipeline: Some(0),
+                },
+                PlaneSnapshot {
+                    id: 48,
+                    kind: Some(PlaneKind::Overlay),
+                    crtc_id: Some(0),
+                    rotation: Some(DRM_MODE_ROTATE_0),
+                    color_pipeline: None,
+                },
+                PlaneSnapshot {
+                    id: 54,
+                    kind: Some(PlaneKind::Cursor),
+                    crtc_id: None,
+                    rotation: None,
+                    color_pipeline: None,
+                },
+            ],
+        );
+        assert!(report.stale.is_empty());
+        assert!(!report.has_stale_rotation());
+        assert!(!report.has_stale_color_pipeline());
+        assert!(report.advisory_messages(true).is_empty());
+        assert!(report.advisory_messages(false).is_empty());
+    }
+
+    #[test]
+    fn stale_gamescope_takeover_emits_rotation_and_color_pipeline_safeguard() {
+        let report = ProbeReport::from_snapshots(
+            PathBuf::from("/dev/dri/card1"),
+            &[
+                PlaneSnapshot {
+                    id: 42,
+                    kind: Some(PlaneKind::Primary),
+                    crtc_id: Some(118),
+                    rotation: Some(DRM_MODE_ROTATE_270),
+                    color_pipeline: Some(71),
+                },
+                PlaneSnapshot {
+                    id: 48,
+                    kind: Some(PlaneKind::Overlay),
+                    crtc_id: Some(0),
+                    rotation: Some(DRM_MODE_ROTATE_0),
+                    color_pipeline: Some(0),
+                },
+            ],
+        );
+        assert_eq!(report.planes_checked, 2);
+        assert_eq!(report.stale.len(), 1);
+        assert!(report.has_stale_rotation());
+        assert!(report.has_stale_color_pipeline());
+
+        let lines = report.advisory_messages(true);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("/dev/dri/card1"));
+        assert!(lines[0].contains("1/2 planes"));
+        assert!(lines[0].contains("plane 42 (primary, crtc=118)"));
+        assert!(lines[0].contains("rotation=rotate-270(0x8)"));
+        assert!(lines[0].contains("COLOR_PIPELINE=71"));
+        assert!(lines[1].contains("COLOR_PIPELINE != 0"));
+        assert!(lines[1].contains("clean boot"));
+        assert!(lines[1].contains("Gamescope"));
+    }
+
+    #[test]
+    fn stale_rotation_only_distinguishes_patched_and_stock_wlroots() {
+        let report = ProbeReport::from_snapshots(
+            PathBuf::from("/dev/dri/card1"),
+            &[PlaneSnapshot {
+                id: 42,
+                kind: Some(PlaneKind::Primary),
+                crtc_id: Some(0),
+                rotation: Some(DRM_MODE_ROTATE_270),
+                color_pipeline: Some(0),
+            }],
+        );
+        assert!(report.has_stale_rotation());
+        assert!(!report.has_stale_color_pipeline());
+
+        let patched = report.advisory_messages(true);
+        assert_eq!(patched.len(), 2);
+        assert!(patched[0].contains("plane 42 (primary): rotation=rotate-270(0x8)"));
+        assert!(!patched[0].contains("crtc=0"));
+        assert!(patched[1].contains("DRM_MODE_ROTATE_0"));
+        assert!(patched[1].contains("clean boot"));
+
+        let stock = report.advisory_messages(false);
+        assert_eq!(stock.len(), 2);
+        assert!(stock[1].contains("stock wlroots (--stock)"));
+        assert!(stock[1].contains("clean boot"));
+    }
+
+    #[test]
+    fn discover_cards_prioritizes_msm_dpu_and_ignores_connectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_drm = tmp.path().join("sys");
+        let dev_dri = tmp.path().join("dev");
+        for dir in [
+            "card0/device",
+            "card1/device",
+            "card2/device",
+            "card1-DSI-1",
+            "renderD128",
+        ] {
+            fs::create_dir_all(sys_drm.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&dev_dri).unwrap();
+        fs::write(dev_dri.join("card0"), b"").unwrap();
+        fs::write(dev_dri.join("card1"), b"").unwrap();
+        // Deliberately omit dev_dri/card2 to verify missing nodes are skipped.
+        symlink("/sys/bus/platform/drivers/msm_dpu", sys_drm.join("card1/device/driver")).unwrap();
+        symlink("/sys/bus/platform/drivers/simpledrm", sys_drm.join("card0/device/driver")).unwrap();
+
+        let cards = discover_cards(&sys_drm, &dev_dri);
+        assert_eq!(cards, vec![dev_dri.join("card1"), dev_dri.join("card0")]);
+        assert!(discover_cards(&tmp.path().join("missing"), &dev_dri).is_empty());
+    }
+
+    #[test]
+    fn prop_name_decoding_handles_nul_termination_and_full_buffers() {
+        let mut buf = [0u8; DRM_PROP_NAME_LEN];
+        buf[..8].copy_from_slice(b"rotation");
+        assert_eq!(prop_name_from_bytes(&buf), Some("rotation"));
+
+        assert_eq!(prop_name_from_bytes(&[0u8; DRM_PROP_NAME_LEN]), None);
+
+        let full = [b'A'; DRM_PROP_NAME_LEN];
+        assert_eq!(prop_name_from_bytes(&full), Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let mut invalid = [0u8; DRM_PROP_NAME_LEN];
+        invalid[0] = 0xff;
+        assert_eq!(prop_name_from_bytes(&invalid), None);
+    }
+}

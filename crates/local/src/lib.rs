@@ -16,7 +16,6 @@ pub mod steam_settings;
 
 use model::{AppId, InstallState, InstalledGame, LocalAccount};
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -41,8 +40,11 @@ pub const MUSIC_KIND: &str = "music";
 /// the real content directory is the durable record.
 fn music_install_dir(dir: &Path) -> bool {
     let Some(parent) = dir.parent() else { return false };
-    parent.file_name() == Some(OsStr::new("music"))
-        && parent.parent().and_then(Path::file_name) == Some(OsStr::new("steamapps"))
+    parent.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(MUSIC_KIND))
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("steamapps"))
 }
 
 pub fn is_soundtrack(game: &InstalledGame) -> bool {
@@ -361,14 +363,15 @@ pub fn add_library(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Derive the Steam library root (`<lib>`) from a game's install directory
-/// (`<lib>/steamapps/common/<game>`).
+/// Derive the Steam library root (`<lib>`) from a game or soundtrack install
+/// directory (`<lib>/steamapps/common/<game>` or `<lib>/steamapps/music/<ost>`).
 pub fn library_of_install_dir(install_dir: &Path) -> Option<PathBuf> {
-    let common = install_dir.parent()?;
-    if !common.file_name()?.to_string_lossy().eq_ignore_ascii_case("common") {
+    let bucket = install_dir.parent()?;
+    let bucket_name = bucket.file_name()?.to_string_lossy();
+    if !bucket_name.eq_ignore_ascii_case("common") && !bucket_name.eq_ignore_ascii_case(MUSIC_KIND) {
         return None;
     }
-    let steamapps = common.parent()?;
+    let steamapps = bucket.parent()?;
     if !steamapps.file_name()?.to_string_lossy().eq_ignore_ascii_case("steamapps") {
         return None;
     }
@@ -747,6 +750,31 @@ pub fn validate_common_child(common: &Path, dir: &Path) -> std::result::Result<(
     Ok(())
 }
 
+/// True when an `AppState` VDF carries Steam's soundtrack audio-format
+/// configuration (`UserConfig` / `MountedConfig` audio format options).
+fn manifest_has_music_config(app: &vdf::Obj) -> bool {
+    ["UserConfig", "MountedConfig"].into_iter().any(|section| {
+        app.obj(section).is_some_and(|cfg| {
+            cfg.str("additional_audio_formats").is_some()
+                || cfg.str("optional_audio_formats").is_some()
+        })
+    })
+}
+
+fn manifest_size_on_disk(app: &vdf::Obj) -> u64 {
+    app.u64("SizeOnDisk")
+        .filter(|&bytes| bytes > 0)
+        .or_else(|| {
+            app.obj("InstalledDepots").map(|depots| {
+                depots
+                    .iter()
+                    .filter_map(|(_, v)| v.as_obj()?.u64("size"))
+                    .fold(0u64, u64::saturating_add)
+            })
+        })
+        .unwrap_or(0)
+}
+
 fn parse_manifest(path: &Path, lib: &Path, ownership: bool) -> Result<Option<InstalledGame>> {
     let doc = read_vdf(path)?;
     let Some(app) = doc.obj("AppState") else { return Ok(None) };
@@ -761,17 +789,21 @@ fn parse_manifest(path: &Path, lib: &Path, ownership: bool) -> Result<Option<Ins
     };
     let steamapps = lib.join("steamapps");
     let common = steamapps.join("common").join(raw_install_dir);
-    let music = steamapps.join("music").join(raw_install_dir);
-    // A soundtrack's content exists only under `steamapps/music`. An existing
-    // common directory stays authoritative if both ever exist, so a game row
-    // never gets redirected into the music tree.
-    let install_dir = if !common.is_dir() && music.is_dir() { music } else { common };
+    let music = steamapps.join(MUSIC_KIND).join(raw_install_dir);
+    // A soundtrack's content lives under `steamapps/music`. An existing common
+    // directory stays authoritative for colliding folder names unless the
+    // manifest itself carries Steam's soundtrack audio-format configuration.
+    let install_dir = if music.is_dir() && (!common.is_dir() || manifest_has_music_config(app)) {
+        music
+    } else {
+        common
+    };
     Ok(Some(InstalledGame {
         app_id,
         name,
         install_dir,
         library: lib.to_path_buf(),
-        size_on_disk: app.u64("SizeOnDisk").unwrap_or(0),
+        size_on_disk: manifest_size_on_disk(app),
         last_updated: app.u64("LastUpdated").filter(|&t| t > 0),
         last_update_bytes: app.u64("BytesDownloaded").filter(|&b| b > 0),
         last_played: app.u64("LastPlayed").filter(|&t| t > 0),
@@ -1061,6 +1093,10 @@ mod tests {
             library_of_install_dir(Path::new("/mnt/sdb1/SteamLibrary/steamapps/common/Besiege")),
             Some(PathBuf::from("/mnt/sdb1/SteamLibrary"))
         );
+        assert_eq!(
+            library_of_install_dir(Path::new("/mnt/sdb1/SteamLibrary/steamapps/music/Album OST")),
+            Some(PathBuf::from("/mnt/sdb1/SteamLibrary"))
+        );
         assert_eq!(library_of_install_dir(Path::new("/tmp/some/other/dir")), None);
     }
 
@@ -1131,5 +1167,37 @@ mod tests {
         assert_eq!(music_content_dir(&row, true), None);
         assert_eq!(music_content_dir(&audio, false), None);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn music_config_in_manifest_resolves_music_dir_and_depot_size_fallback() {
+        let lib = std::env::temp_dir().join(format!("sir-local-music-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&lib);
+        let apps = lib.join("steamapps");
+        fs::create_dir_all(apps.join("common").join("Shared Title")).unwrap();
+        fs::create_dir_all(apps.join("music").join("Shared Title")).unwrap();
+
+        let manifest = concat!(
+            "\"AppState\"\n{\n",
+            "\t\"appid\"\t\"8100\"\n",
+            "\t\"name\"\t\"Shared Title Soundtrack\"\n",
+            "\t\"installdir\"\t\"Shared Title\"\n",
+            "\t\"StateFlags\"\t\"4\"\n",
+            "\t\"SizeOnDisk\"\t\"0\"\n",
+            "\t\"UserConfig\"\n\t{\n\t\t\"additional_audio_formats\"\t\"flac\"\n\t}\n",
+            "\t\"InstalledDepots\"\n\t{\n",
+            "\t\t\"8101\"\n\t\t{\n\t\t\t\"manifest\"\t\"1\"\n\t\t\t\"size\"\t\"1500\"\n\t\t}\n",
+            "\t\t\"8102\"\n\t\t{\n\t\t\t\"manifest\"\t\"2\"\n\t\t\t\"size\"\t\"2500\"\n\t\t}\n",
+            "\t}\n",
+            "}\n",
+        );
+        fs::write(apps.join("appmanifest_8100.acf"), manifest).unwrap();
+
+        let rows = scan_library(&lib);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].install_dir, apps.join("music").join("Shared Title"));
+        assert!(is_soundtrack(&rows[0]));
+        assert_eq!(rows[0].size_on_disk, 4000);
+        let _ = fs::remove_dir_all(&lib);
     }
 }

@@ -474,7 +474,7 @@ fn page_stats(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, list: &[model::PageStat]) {
             let r = ui.scope(|ui| stat(ui, t, &s.value, &s.label, t.text)).response;
             let mut resp = ui.interact(
                 r.rect,
-                ui.id().with(("page_stat", i, &s.label)),
+                ui.scope_id().with(("page_stat", i, &s.label)),
                 if s.url.is_empty() { Sense::hover() } else { Sense::click() },
             );
             if !s.tooltip.is_empty() {

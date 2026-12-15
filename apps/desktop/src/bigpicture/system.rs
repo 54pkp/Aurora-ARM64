@@ -822,7 +822,7 @@ fn linux_read_battery() -> Option<(u8, bool)> {
     best
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
 pub(crate) fn parse_battery_reading(capacity: &str, status: &str) -> Option<(u8, bool)> {
     let pct = capacity.trim().parse::<u8>().ok().filter(|p| *p <= 100)?;
     Some((pct, status.trim().eq_ignore_ascii_case("charging")))
@@ -946,7 +946,7 @@ fn linux_set_mute(muted: bool) {
 }
 
 /// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` output, e.g. `"Volume: 0.72 [MUTED]"`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
 pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     let line = output.lines().next()?.trim();
     let rest = line.strip_prefix("Volume:")?.trim();
@@ -958,7 +958,7 @@ pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
 }
 
 /// Parse `pactl get-sink-volume @DEFAULT_SINK@` output, e.g. `"Volume: front-left: 45875 /  70% / -9.3 dB"`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
 pub(crate) fn parse_pactl_volume(output: &str) -> Option<u8> {
     for token in output.split_whitespace() {
         if let Some(num) = token.strip_suffix('%')

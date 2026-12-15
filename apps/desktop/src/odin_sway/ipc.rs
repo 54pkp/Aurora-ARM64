@@ -132,10 +132,10 @@ impl Events<UnixStream> {
         Ok(Self { stream, commands })
     }
 
-    pub(super) async fn follow(mut self, pid: u32) {
+    pub(super) async fn follow(mut self, pid: u32, headless: bool) {
         let enabled = std::env::var_os("AURORA_GAME_FOCUS").as_deref() != Some(std::ffi::OsStr::new("0"));
         let watch = Watch::new(pid, move |p| if enabled { super::focus::process(p, pid) } else { None });
-        if let Err(e) = self.run(pid, watch).await {
+        if let Err(e) = self.run(pid, watch, headless).await {
             // An unavailable window manager interface must never kill games.
             eprintln!("aurora-sway: window events stopped: {e}");
         }
@@ -144,11 +144,20 @@ impl Events<UnixStream> {
 
 }
 
+fn park_split_enabled(headless: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    super::drm_default_enabled(headless, value)
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
-    pub(super) async fn run<F: Fn(u32) -> Option<Process>>(&mut self, pid: u32, watch: Watch<F>) -> Result<()> {
-        // Keep workspace parking opt-in until return across focus/output
-        // changes has passed the physical panel checks.
-        let park_split = std::env::var_os("AURORA_SWAY_PARK_SPLIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    pub(super) async fn run<F: Fn(u32) -> Option<Process>>(
+        &mut self,
+        pid: u32,
+        watch: Watch<F>,
+        headless: bool,
+    ) -> Result<()> {
+        // Default-enable workspace parking on real --drm sessions unless
+        // explicitly disabled with AURORA_SWAY_PARK_SPLIT=0; keep --virtual opt-in.
+        let park_split = park_split_enabled(headless, std::env::var_os(super::PARK_SPLIT).as_deref());
         self.run_with(pid, watch, park_split).await
     }
 
@@ -481,5 +490,22 @@ mod tests {
                     assert!(recv(&mut rx).await.is_err());
                 }
             })
+    }
+
+    #[test]
+    fn drm_enables_split_parking_unless_explicitly_zero() {
+        use std::ffi::OsStr;
+
+        assert!(park_split_enabled(false, None));
+        assert!(park_split_enabled(false, Some(OsStr::new("1"))));
+        assert!(park_split_enabled(false, Some(OsStr::new(""))));
+        assert!(park_split_enabled(false, Some(OsStr::new("yes"))));
+        assert!(!park_split_enabled(false, Some(OsStr::new("0"))));
+
+        assert!(!park_split_enabled(true, None));
+        assert!(!park_split_enabled(true, Some(OsStr::new("0"))));
+        assert!(!park_split_enabled(true, Some(OsStr::new(""))));
+        assert!(!park_split_enabled(true, Some(OsStr::new("yes"))));
+        assert!(park_split_enabled(true, Some(OsStr::new("1"))));
     }
 }

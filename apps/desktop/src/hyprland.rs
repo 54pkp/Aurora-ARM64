@@ -404,6 +404,7 @@ fn window_area(w: &HyprWindow) -> i64 {
 }
 
 /// Select the best matching window from a list by PID set and optional title.
+#[allow(dead_code)] // Retained for Hyprland overlay window lookup paths and unit tests.
 pub fn select_window_by_pid_title<'a>(
     windows: &'a [HyprWindow],
     pids: &[u32],
@@ -431,6 +432,7 @@ pub fn select_window_by_pid_title<'a>(
 }
 
 /// Find a game/client window matching any candidate PID, falling back to exact title.
+#[allow(dead_code)] // Retained for Hyprland overlay window lookup paths and unit tests.
 pub fn find_window_by_pid_title(pids: &[u32], title: &str) -> Option<HyprWindow> {
     let all = clients();
     select_window_by_pid_title(&all, pids, title).cloned()
@@ -449,6 +451,7 @@ pub fn select_overlay_window<'a>(
 }
 
 /// Find Aurora's overlay window managed by Hyprland.
+#[allow(dead_code)] // Retained for Hyprland overlay window lookup paths and unit tests.
 pub fn find_overlay_window(our_pid: u32, overlay_title: &str) -> Option<HyprWindow> {
     let all = clients();
     select_overlay_window(&all, our_pid, overlay_title).cloned()

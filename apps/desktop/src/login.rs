@@ -156,6 +156,8 @@ pub struct LoginForm {
     /// Covers both a one-time choice and ordinary offline recovery. This
     /// affects the pending UI only, never the stored offline preference.
     pub(crate) loading_offline: bool,
+    /// Cached offline snapshot exists for the saved account currently on the splash.
+    pub(crate) splash_offline_ready: bool,
     /// A saved login couldn't reach Steam ("Connection error").
     pub connection_error: Option<crate::offline_ui::ConnectionError>,
     /// Which field receives desktop OSK / Big Picture login text input.
@@ -262,7 +264,33 @@ impl LoginForm {
             saved_login(account, previous, wants_offline)
         };
         self.loading_offline = matches!(&command, Command::StartOffline { .. });
+        self.splash_offline_ready = false;
         Some(command)
+    }
+
+    pub(crate) fn can_start_offline_now(&self) -> bool {
+        !self.cancelling
+            && !self.loading_offline
+            && self.offline_once == OfflineOnce::Normal
+            && self.splash_offline_ready
+            && self.signing_in.is_some()
+            && self.saved_focus.is_some_and(|id| id != 0)
+    }
+
+    /// Switch an in-flight saved online sign-in (such as initial auto-connect
+    /// waiting on Wi-Fi/DNS) straight to a one-time offline session.
+    pub(crate) fn start_offline_now(&mut self) -> Option<Command> {
+        if !self.can_start_offline_now() {
+            return None;
+        }
+        let account = self.signing_in.clone()?;
+        self.loading_offline = true;
+        self.splash_offline_ready = false;
+        self.submitted = true;
+        self.connection_error = None;
+        self.offline_link = false;
+        self.offline_once = OfflineOnce::Starting;
+        Some(Command::StartOffline { account })
     }
 
     pub(crate) fn awaiting_saved(&self, account: &str) -> bool {
@@ -335,6 +363,7 @@ impl LoginForm {
         self.submitted = false;
         self.signing_in = None;
         self.loading_offline = false;
+        self.splash_offline_ready = false;
         self.show_password = false;
     }
 
@@ -577,7 +606,16 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         let bar = Rect::from_min_max(pos2(x0.max(r.left()), r.top()), pos2((x0 + seg).min(r.right()), r.bottom()));
         ui.painter().rect_filled(bar, CornerRadius::same(2), t.accent);
         ui.ctx().request_repaint();
-        ui.add_space(14.0);
+        ui.add_space(12.0);
+        if app.login.can_start_offline_now() {
+            if ui.link(w::text(t!("Start in offline mode"), 12.5, t.accent)).clicked() {
+                if let Some(cmd) = app.login.start_offline_now() {
+                    app.state.last_error = None;
+                    app.client.send(cmd);
+                }
+            }
+            ui.add_space(4.0);
+        }
         if ui.link(w::text(t!("Cancel"), 12.5, t.text_dim)).clicked() {
             app.client.send(app.login.cancel_login());
         }
@@ -1472,5 +1510,51 @@ mod tests {
         form.password = "better".into();
         let _ = form.submit_password();
         assert!(form.password_error.is_none());
+    }
+
+    #[test]
+    fn splash_offline_switch_is_immediate_single_use_and_drops_stale_connection_error() {
+        use client::{Event, Link};
+        let mut form = LoginForm {
+            signing_in: Some("Alice".into()),
+            saved_focus: Some(42),
+            splash_offline_ready: true,
+            ..Default::default()
+        };
+        assert!(form.can_start_offline_now());
+        assert!(matches!(
+            form.start_offline_now(),
+            Some(Command::StartOffline { account }) if account == "Alice"
+        ));
+        assert!(form.loading_offline);
+        assert!(!form.splash_offline_ready);
+        assert_eq!(form.offline_once, OfflineOnce::Starting);
+        assert!(!form.can_start_offline_now());
+        assert!(form.start_offline_now().is_none());
+        // Stale online errors or late online LoggedIn before Link::Offline are rejected.
+        assert!(!form.admit_event(&Event::ConnectionError {
+            account: "Alice".into(),
+            message: "websocket: IO error: failed to lookup address information: No address associated with hostname".into(),
+            offline_ready: true,
+        }));
+        assert!(!form.admit_event(&Event::LoggedIn { steam_id: 42, account: "Alice".into() }));
+        assert!(form.admit_event(&Event::Link(Link::Offline)));
+        assert!(form.admit_event(&Event::LoggedIn { steam_id: 42, account: "alice".into() }));
+    }
+
+    #[test]
+    fn splash_cancel_clears_offline_ready_and_returns_cancel_command() {
+        let mut form = LoginForm {
+            signing_in: Some("Alice".into()),
+            saved_focus: Some(42),
+            splash_offline_ready: true,
+            ..Default::default()
+        };
+        assert!(matches!(form.cancel_login(), Command::CancelLogin));
+        assert!(form.cancelling);
+        assert!(form.signing_in.is_none());
+        assert!(!form.splash_offline_ready);
+        assert!(!form.can_start_offline_now());
+        assert!(form.start_offline_now().is_none());
     }
 }

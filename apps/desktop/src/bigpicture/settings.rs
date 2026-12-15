@@ -22,12 +22,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use ui::{icons, widgets as w};
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct StorageEntry {
     path: PathBuf,
     free_bytes: Option<u64>,
-    games: usize,
-    used_bytes: u64,
+    summary: local::ContentSummary,
 }
 
 /// What Big Picture's settings remember while open (including cached probes).
@@ -338,37 +337,68 @@ fn library_name(v: u8) -> &'static str {
     }
 }
 
-fn start_storage_probe(f: &Frame, ctx: egui::Context) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
-    let libraries = f.app.local.libraries.clone();
+fn summarize_libraries(
+    libraries: &[PathBuf],
+    copies: &[model::InstalledGame],
+    is_soundtrack: impl Fn(&model::InstalledGame) -> bool,
+) -> Vec<(PathBuf, local::ContentSummary)> {
+    libraries
+        .iter()
+        .map(|lib| {
+            let summary = local::summarize_installed_with(
+                copies.iter().filter(|g| &g.library == lib),
+                &is_soundtrack,
+            );
+            (lib.clone(), summary)
+        })
+        .collect()
+}
+
+fn storage_summaries(f: &Frame) -> Vec<(PathBuf, local::ContentSummary)> {
     // An app can have a real copy on each drive. The library grid has
     // already collapsed those copies to one tile.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let copies = &f.app.local.installations;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let copies = &f.app.local.games;
-    let game_stats: Vec<(PathBuf, u64)> = copies
-        .iter()
-        .map(|g| (g.library.clone(), g.size_on_disk))
-        .collect();
+    summarize_libraries(&f.app.local.libraries, copies, |game| {
+        crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, game.app_id)
+    })
+}
+
+fn format_storage_detail(summary: local::ContentSummary, free_bytes: Option<u64>) -> String {
+    let size = ui::bytes(summary.bytes());
+    let installed = if summary.soundtracks == 0 {
+        t!("{n} games · {size}", n = summary.games, size = size)
+    } else {
+        t!(
+            "{n} games · {m} soundtracks · {size}",
+            n = summary.games,
+            m = summary.soundtracks,
+            size = size
+        )
+    };
+    let free_text = free_bytes
+        .map(|b| t!("{free} free", free = ui::bytes(b)))
+        .unwrap_or_else(|| "—".into());
+    format!("{installed} · {free_text}")
+}
+
+fn start_storage_probe(
+    f: &Frame,
+    ctx: egui::Context,
+    summaries: Vec<(PathBuf, local::ContentSummary)>,
+) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
     let (tx, rx) = std::sync::mpsc::channel();
     f.app._rt.spawn_blocking(move || {
-        let mut entries = Vec::with_capacity(libraries.len());
-        for lib in libraries {
-            let mut games = 0usize;
-            let mut used_bytes = 0u64;
-            for (g_lib, size) in &game_stats {
-                if *g_lib == lib {
-                    games += 1;
-                    used_bytes = used_bytes.saturating_add(*size);
-                }
-            }
-            entries.push(StorageEntry {
-                free_bytes: local::manage::available_space(&lib),
-                path: lib,
-                games,
-                used_bytes,
-            });
-        }
+        let entries = summaries
+            .into_iter()
+            .map(|(path, summary)| StorageEntry {
+                free_bytes: local::manage::available_space(&path),
+                path,
+                summary,
+            })
+            .collect();
         let cache = crate::image_cache::size();
         let _ = tx.send((entries, cache));
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -612,13 +642,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
-            let need_refresh = bp
-                .settings
-                .storage_cache
-                .as_ref()
-                .is_none_or(|(at, _, _)| at.elapsed() > Duration::from_secs(15));
+            let current = storage_summaries(f);
+            let need_refresh = bp.settings.storage_cache.as_ref().is_none_or(|(at, entries, _)| {
+                at.elapsed() > Duration::from_secs(15)
+                    || entries.len() != current.len()
+                    || entries
+                        .iter()
+                        .zip(&current)
+                        .any(|(entry, (path, summary))| entry.path != *path || entry.summary != *summary)
+            });
             if need_refresh && bp.settings.storage_rx.is_none() {
-                bp.settings.storage_rx = Some(start_storage_probe(f, ctx.clone()));
+                bp.settings.storage_rx = Some(start_storage_probe(f, ctx.clone(), current));
             }
             let (entries, cache_size) = bp
                 .settings
@@ -635,19 +669,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 });
             } else {
                 for entry in entries {
-                    let free_text = entry
-                        .free_bytes
-                        .map(|b| t!("{free} free", free = ui::bytes(b)))
-                        .unwrap_or_else(|| "—".into());
-                    let detail = format!(
-                        "{} · {} · {}",
-                        t!("{n} games", n = entry.games),
-                        ui::bytes(entry.used_bytes),
-                        free_text
-                    );
                     out.push(Row::Info {
                         label: entry.path.display().to_string(),
-                        value: detail,
+                        value: format_storage_detail(entry.summary, entry.free_bytes),
                     });
                 }
             }
@@ -1886,5 +1910,91 @@ mod tests {
         assert_eq!(super::super::ModeLabelsInput { demo: true, ..base }.system_mode(), t!("Steam Deck preview"));
         assert_eq!(super::super::ModeLabelsInput { steam_deck: true, ..base }.system_mode(), t!("Steam Deck"));
         assert_eq!(super::super::ModeLabelsInput { deck_preview: false, ..base }.system_mode(), t!("Big Picture"));
+    }
+
+    fn installed_row(app_id: u32, lib: &str, bucket: &str, folder: &str, size_on_disk: u64) -> model::InstalledGame {
+        let library = PathBuf::from(lib);
+        model::InstalledGame {
+            app_id,
+            name: folder.into(),
+            install_dir: library.join("steamapps").join(bucket).join(folder),
+            library,
+            size_on_disk,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn storage_summaries_separate_soundtracks_from_games_per_library() {
+        let lib_a = PathBuf::from("/mnt/internal/Steam");
+        let lib_b = PathBuf::from("/mnt/sd/SteamLibrary");
+        let copies = vec![
+            installed_row(100, "/mnt/internal/Steam", "common", "Game A", 1_000),
+            installed_row(101, "/mnt/internal/Steam", "common", "Game B", 2_000),
+            // Soundtrack scanned under steamapps/music
+            installed_row(200, "/mnt/internal/Steam", "music", "Game A OST", 500),
+            // Soundtrack whose folder collided with common, classified via PICS kind
+            installed_row(201, "/mnt/internal/Steam", "common", "Colliding OST", 300),
+            installed_row(300, "/mnt/sd/SteamLibrary", "common", "Game C", 4_000),
+        ];
+        let summaries = summarize_libraries(&[lib_a.clone(), lib_b.clone()], &copies, |g| {
+            local::is_soundtrack(g) || g.app_id == 201
+        });
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].0, lib_a);
+        assert_eq!(summaries[0].1.games, 2);
+        assert_eq!(summaries[0].1.soundtracks, 2);
+        assert_eq!(summaries[0].1.game_bytes, 3_000);
+        assert_eq!(summaries[0].1.soundtrack_bytes, 800);
+        assert_eq!(summaries[0].1.bytes(), 3_800);
+
+        assert_eq!(summaries[1].0, lib_b);
+        assert_eq!(summaries[1].1.games, 1);
+        assert_eq!(summaries[1].1.soundtracks, 0);
+        assert_eq!(summaries[1].1.game_bytes, 4_000);
+        assert_eq!(summaries[1].1.soundtrack_bytes, 0);
+    }
+
+    #[test]
+    fn storage_detail_formats_games_and_soundtracks_separately() {
+        let games_only = local::ContentSummary {
+            games: 13,
+            soundtracks: 0,
+            game_bytes: 2 * 1024 * 1024 * 1024,
+            soundtrack_bytes: 0,
+        };
+        let detail_games = format_storage_detail(games_only, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(
+            detail_games,
+            format!(
+                "{} · {}",
+                t!("{n} games · {size}", n = 13, size = ui::bytes(games_only.bytes())),
+                t!("{free} free", free = ui::bytes(10 * 1024 * 1024 * 1024)),
+            )
+        );
+
+        let mixed = local::ContentSummary {
+            games: 108,
+            soundtracks: 1,
+            game_bytes: 50 * 1024 * 1024 * 1024,
+            soundtrack_bytes: 256 * 1024 * 1024,
+        };
+        let detail_mixed = format_storage_detail(mixed, None);
+        assert_eq!(
+            detail_mixed,
+            format!(
+                "{} · —",
+                t!(
+                    "{n} games · {m} soundtracks · {size}",
+                    n = 108,
+                    m = 1,
+                    size = ui::bytes(mixed.bytes()),
+                ),
+            )
+        );
     }
 }

@@ -26,6 +26,7 @@ pub(crate) struct WebInput {
 
 /// Deliberately no Debug, logging, clipboard or deferred delivery queue.
 pub(crate) struct WebCommit {
+    #[allow(dead_code)]
     pub(crate) focus: u64,
     pub(crate) value: String,
     /// Collapsed DOM selection, in UTF-16 code units.

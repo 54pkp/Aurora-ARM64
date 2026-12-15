@@ -1030,7 +1030,8 @@ impl ControllerPage {
                         t.text_dim,
                     ));
                 } else {
-                    ui.label(w::text_medium(t!("Active source: {source}", source = &report.active_source), 13.0, t.text));
+                    let source = template_display_title(&report.active_choice, &report.active_source);
+                    ui.label(w::text_medium(t!("Active source: {source}", source = source), 13.0, t.text));
                 }
                 if !report.active_controller_type.is_empty() {
                     w::pill(ui, &report.active_controller_type, t.accent, t.accent.gamma_multiply(0.14));
@@ -1927,6 +1928,88 @@ fn choice_label(choice: &BindingChoice, report: &InputConfigReport) -> String {
     }
 }
 
+fn normalize_template_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Translate known bundled standard controller template titles for display.
+/// Unrecognized or user-authored titles return `None` so callers keep the raw
+/// caption untouched.
+pub(crate) fn localized_template_title(raw: &str) -> Option<&'static str> {
+    match normalize_template_title(raw).as_str() {
+        "gamepad" => Some(t!("Gamepad")),
+        "generic gamepad" => Some(t!("Generic Gamepad")),
+        "standard gamepad" => Some(t!("Standard Gamepad")),
+        "gamepad + gyro" => Some(t!("Gamepad + Gyro")),
+        "gamepad with camera controls" => Some(t!("Gamepad With Camera Controls")),
+        "gamepad with high precision camera/aim"
+        | "gamepad with high-precision camera/aim"
+        | "gamepad with high precision camera / aim"
+        | "gamepad with high-precision camera / aim" => Some(t!("Gamepad with High Precision Camera/Aim")),
+        "gamepad with camera controls / gyro" | "gamepad with camera controls/gyro" => {
+            Some(t!("Gamepad with Camera Controls / Gyro"))
+        }
+        "gamepad with joystick trackpad" => Some(t!("Gamepad with Joystick Trackpad")),
+        "gamepad with mouse trackpad" => Some(t!("Gamepad with Mouse Trackpad")),
+        "gamepad with mouse-like joystick" | "gamepad with mouse like joystick" => {
+            Some(t!("Gamepad with Mouse-Like Joystick"))
+        }
+        "gamepad with trackpad camera" => Some(t!("Gamepad with Trackpad Camera")),
+        "gamepad with flick stick" | "gamepad with flickstick" => Some(t!("Gamepad with Flick Stick")),
+        "gamepad with gyro" | "gamepad with gyro controls" => Some(t!("Gamepad with Gyro")),
+        "gamepad with gyro camera" => Some(t!("Gamepad with Gyro Camera")),
+        "gamepad with gyro aim" => Some(t!("Gamepad with Gyro Aim")),
+        "gamepad with mouse" => Some(t!("Gamepad with Mouse")),
+        "keyboard (wasd) and mouse" => Some(t!("Keyboard (WASD) and Mouse")),
+        "keyboard (wasd) & mouse" => Some(t!("Keyboard (WASD) & Mouse")),
+        "keyboard (wasd) and mouse with gyro" | "keyboard (wasd) & mouse with gyro" => {
+            Some(t!("Keyboard (WASD) and Mouse with Gyro"))
+        }
+        "keyboard (wasd) and mouse with flick stick"
+        | "keyboard (wasd) & mouse with flick stick"
+        | "keyboard (wasd) and mouse with flickstick" => Some(t!("Keyboard (WASD) and Mouse with Flick Stick")),
+        "wasd & mouse" => Some(t!("WASD & Mouse")),
+        "wasd and mouse" => Some(t!("WASD and Mouse")),
+        "keyboard and mouse" | "keyboard & mouse" => Some(t!("Keyboard and Mouse")),
+        "mouse and keyboard" | "mouse & keyboard" => Some(t!("Mouse and Keyboard")),
+        "high-precision mouse/camera"
+        | "high precision mouse/camera"
+        | "high-precision mouse / camera"
+        | "high precision mouse / camera" => Some(t!("High-Precision Mouse/Camera")),
+        "precision mouse" => Some(t!("Precision Mouse")),
+        "mouse only" | "mouse-only" => Some(t!("Mouse Only")),
+        "web browser" => Some(t!("Web Browser")),
+        "desktop configuration" => Some(t!("Desktop Configuration")),
+        "big picture configuration" => Some(t!("Big Picture Configuration")),
+        "guide button chord configuration" => Some(t!("Guide Button Chord Configuration")),
+        "disabled" => Some(t!("Disabled")),
+        "twin stick" | "twin-stick" => Some(t!("Twin Stick")),
+        "twin stick gamepad" | "twin-stick gamepad" => Some(t!("Twin Stick Gamepad")),
+        "side scroller" | "side-scroller" => Some(t!("Side Scroller")),
+        "2d platformer" => Some(t!("2D Platformer")),
+        _ => None,
+    }
+}
+
+/// Display title for a binding option or active source. Only bundled/installed
+/// template entries are localized; custom, community, and local file names are
+/// always preserved verbatim.
+pub(crate) fn template_display_title<'a>(choice: &BindingChoice, raw: &'a str) -> &'a str {
+    match choice {
+        BindingChoice::Template(_) => localized_template_title(raw).unwrap_or(raw),
+        _ => raw,
+    }
+}
+
 fn option_label(opt: &client::BindingOption) -> String {
     match opt.origin {
         BindingOrigin::UserFile => t!("User: {name}", name = opt.label.strip_prefix("User: ").unwrap_or(&opt.label)),
@@ -1935,7 +2018,7 @@ fn option_label(opt: &client::BindingOption) -> String {
         BindingOrigin::Official(id) if opt.controller_type.is_empty() => t!("Official Workshop #{id}", id = id),
         BindingOrigin::Official(id) => format!("{} ({})", t!("Official Workshop #{id}", id = id), opt.controller_type),
         BindingOrigin::CustomFile => t!("Custom: {name}", name = opt.label.strip_prefix("Custom: ").unwrap_or(&opt.label)),
-        BindingOrigin::Template => t!("Template: {name}", name = &opt.label),
+        BindingOrigin::Template => t!("Template: {name}", name = template_display_title(&opt.choice, &opt.label)),
         BindingOrigin::Community(id) if opt.label.is_empty() => t!("Community #{id}", id = id),
         BindingOrigin::Community(_) => t!("Community: {name}", name = &opt.label),
         BindingOrigin::Custom => t!("Custom: {name}", name = &opt.label),
@@ -1965,6 +2048,153 @@ fn a_missing_explicit_game_is_not_replaced_by_a_same_named_entry() {
     distinguish_games(&mut games);
     assert_ne!(games[0].1, games[2].1);
     assert_eq!(games[1].1, "唯一");
+}
+
+#[cfg(test)]
+mod template_title_tests {
+    use super::*;
+
+    fn installed(name: &str) -> BindingChoice {
+        BindingChoice::Template(TemplateChoice::Installed(name.to_owned().try_into().unwrap()))
+    }
+
+    fn custom_id() -> BindingChoice {
+        BindingChoice::Custom("0123456789abcdef0123456789abcdef".to_owned().try_into().unwrap())
+    }
+
+    #[test]
+    fn every_builtin_template_vdf_title_has_a_localized_entry() {
+        for tmpl in BuiltInTemplate::ALL {
+            let choice = BindingChoice::Template(TemplateChoice::BuiltIn(tmpl));
+            let doc = client::binding_document(&choice, std::path::Path::new(""), 0, 0).unwrap();
+            let raw = doc.title().expect("built-in template should define a title");
+            let localized = localized_template_title(raw);
+            assert!(localized.is_some(), "missing template title localization for {raw:?}");
+            assert_eq!(template_display_title(&choice, raw), localized.unwrap());
+        }
+    }
+
+    #[test]
+    fn bundled_standard_and_camera_preset_titles_normalize_and_translate() {
+        let cases: &[(&str, &str)] = &[
+            ("Gamepad", t!("Gamepad")),
+            ("  gamepad  ", t!("Gamepad")),
+            ("Generic Gamepad", t!("Generic Gamepad")),
+            ("Standard Gamepad", t!("Standard Gamepad")),
+            ("Gamepad + Gyro", t!("Gamepad + Gyro")),
+            ("Gamepad With Camera Controls", t!("Gamepad With Camera Controls")),
+            ("Gamepad with Camera Controls", t!("Gamepad With Camera Controls")),
+            ("Gamepad   with   Camera   Controls", t!("Gamepad With Camera Controls")),
+            ("Gamepad with High Precision Camera/Aim", t!("Gamepad with High Precision Camera/Aim")),
+            ("Gamepad With High-Precision Camera / Aim", t!("Gamepad with High Precision Camera/Aim")),
+            ("Gamepad with Camera Controls / Gyro", t!("Gamepad with Camera Controls / Gyro")),
+            ("Gamepad with Camera Controls/Gyro", t!("Gamepad with Camera Controls / Gyro")),
+            ("Gamepad with Joystick Trackpad", t!("Gamepad with Joystick Trackpad")),
+            ("Gamepad with Mouse Trackpad", t!("Gamepad with Mouse Trackpad")),
+            ("Gamepad with Mouse-Like Joystick", t!("Gamepad with Mouse-Like Joystick")),
+            ("Gamepad with Mouse Like Joystick", t!("Gamepad with Mouse-Like Joystick")),
+            ("Gamepad with Trackpad Camera", t!("Gamepad with Trackpad Camera")),
+            ("Gamepad with Flick Stick", t!("Gamepad with Flick Stick")),
+            ("Gamepad with Gyro", t!("Gamepad with Gyro")),
+            ("Gamepad with Gyro Camera", t!("Gamepad with Gyro Camera")),
+            ("Gamepad with Gyro Aim", t!("Gamepad with Gyro Aim")),
+            ("Gamepad with Mouse", t!("Gamepad with Mouse")),
+            ("Keyboard (WASD) and Mouse", t!("Keyboard (WASD) and Mouse")),
+            ("Keyboard (WASD) & Mouse", t!("Keyboard (WASD) & Mouse")),
+            ("Keyboard (WASD) and Mouse with Gyro", t!("Keyboard (WASD) and Mouse with Gyro")),
+            ("Keyboard (WASD) and Mouse with Flick Stick", t!("Keyboard (WASD) and Mouse with Flick Stick")),
+            ("WASD & Mouse", t!("WASD & Mouse")),
+            ("WASD and Mouse", t!("WASD and Mouse")),
+            ("Keyboard and Mouse", t!("Keyboard and Mouse")),
+            ("Mouse and Keyboard", t!("Mouse and Keyboard")),
+            ("High-Precision Mouse/Camera", t!("High-Precision Mouse/Camera")),
+            ("High Precision Mouse / Camera", t!("High-Precision Mouse/Camera")),
+            ("Precision Mouse", t!("Precision Mouse")),
+            ("Mouse Only", t!("Mouse Only")),
+            ("Mouse-Only", t!("Mouse Only")),
+            ("Web Browser", t!("Web Browser")),
+            ("Desktop Configuration", t!("Desktop Configuration")),
+            ("Big Picture Configuration", t!("Big Picture Configuration")),
+            ("Guide Button Chord Configuration", t!("Guide Button Chord Configuration")),
+            ("Disabled", t!("Disabled")),
+            ("Twin Stick", t!("Twin Stick")),
+            ("Twin Stick Gamepad", t!("Twin Stick Gamepad")),
+            ("Side Scroller", t!("Side Scroller")),
+            ("Side-Scroller", t!("Side Scroller")),
+            ("2D Platformer", t!("2D Platformer")),
+        ];
+        let choice = installed("standard.vdf");
+        for &(raw, expected) in cases {
+            assert_eq!(localized_template_title(raw), Some(expected), "failed for {raw:?}");
+            assert_eq!(template_display_title(&choice, raw), expected, "failed display for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn custom_community_local_and_unknown_titles_are_preserved_verbatim() {
+        let same_as_template = "Gamepad With Camera Controls";
+        for choice in [
+            custom_id(),
+            BindingChoice::Community(42),
+            BindingChoice::LocalFile(PathBuf::from("my_gamepad.vdf")),
+            BindingChoice::Workshop(99),
+            BindingChoice::Auto,
+        ] {
+            assert_eq!(template_display_title(&choice, same_as_template), same_as_template);
+            assert_eq!(template_display_title(&choice, "My Boss Fight Layout"), "My Boss Fight Layout");
+            assert_eq!(template_display_title(&choice, "我的自定义手柄方案"), "我的自定义手柄方案");
+        }
+
+        // Unknown installed template captions pass through without mangling.
+        let unknown_template = installed("vendor_arcade_stick.vdf");
+        assert_eq!(localized_template_title("Arcade Fightstick Pro"), None);
+        assert_eq!(template_display_title(&unknown_template, "Arcade Fightstick Pro"), "Arcade Fightstick Pro");
+        assert_eq!(localized_template_title(""), None);
+        assert_eq!(localized_template_title("   "), None);
+    }
+
+    #[test]
+    fn option_label_localizes_templates_without_mutating_raw_identifiers() {
+        let template_opt = client::BindingOption {
+            choice: installed("gamepad_fps.vdf"),
+            origin: BindingOrigin::Template,
+            controller_type: "controller_xboxone".into(),
+            label: "Gamepad with High Precision Camera/Aim".into(),
+            path: Some(PathBuf::from("gamepad_fps.vdf")),
+            workshop_id: None,
+        };
+        assert_eq!(
+            option_label(&template_opt),
+            t!("Template: {name}", name = t!("Gamepad with High Precision Camera/Aim")),
+        );
+        assert_eq!(template_opt.label, "Gamepad with High Precision Camera/Aim");
+
+        let custom_opt = client::BindingOption {
+            choice: custom_id(),
+            origin: BindingOrigin::Custom,
+            controller_type: "controller_xboxone".into(),
+            label: "Gamepad With Camera Controls".into(),
+            path: None,
+            workshop_id: None,
+        };
+        assert_eq!(
+            option_label(&custom_opt),
+            t!("Custom: {name}", name = "Gamepad With Camera Controls"),
+        );
+
+        let community_opt = client::BindingOption {
+            choice: BindingChoice::Community(77),
+            origin: BindingOrigin::Community(77),
+            controller_type: "controller_ps5".into(),
+            label: "Gamepad with Flick Stick".into(),
+            path: None,
+            workshop_id: Some(77),
+        };
+        assert_eq!(
+            option_label(&community_opt),
+            t!("Community: {name}", name = "Gamepad with Flick Stick"),
+        );
+    }
 }
 
 fn available_games(ctx: &Ctx) -> Vec<(AppId, String, PathBuf)> {

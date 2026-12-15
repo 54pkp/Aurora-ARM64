@@ -586,7 +586,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let (id, name, when) = &shelf_games[i];
             let dim = installed.is_none_or(|rows| !rows.contains_key(id));
             capsule(bp, ui, f, r, &hit, i + 1, *id, name, &ui::ago(*when), dim);
-            if hit.focused && !hit.activated && hit.response.is_some() {
+            if hit.focused && !hit.activated && hit.response.is_some() && !is_soundtrack_app(&f.app.state, &f.app.local, *id) {
                 manage = Some((Id::unique(("bp-recent", *id)), *id));
             }
             if hit.activated {
@@ -868,6 +868,24 @@ fn reachable_rows_keep_first_live_copy_and_skip_missing_primary() {
     assert!(reachable_rows(paths, |_| false).is_empty());
 }
 
+/// Directory to probe when verifying whether an installed row's content exists
+/// on disk. For a PICS-owned music app whose manifest fell back to `common`,
+/// probe the sibling `steamapps/music/<folder>` path instead so a same-named
+/// game folder never falsely marks an un-downloaded soundtrack ready.
+fn folder_probe_path(state: &client::State, game: &model::InstalledGame) -> std::path::PathBuf {
+    let owned_music = state
+        .apps
+        .as_ref()
+        .and_then(|apps| apps.get(&game.app_id))
+        .is_some_and(|app| local::is_music_kind(&app.kind));
+    if owned_music && !local::is_soundtrack(game) {
+        if let Some(folder) = game.install_dir.file_name() {
+            return game.library.join("steamapps").join(local::MUSIC_KIND).join(folder);
+        }
+    }
+    game.install_dir.clone()
+}
+
 fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -876,7 +894,7 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     for game in folder_rows(app) {
         game.app_id.hash(&mut h);
         (game.state as u8).hash(&mut h);
-        game.install_dir.hash(&mut h);
+        folder_probe_path(&app.state, game).hash(&mut h);
         game.last_updated.hash(&mut h);
     }
     let fingerprint = h.finish();
@@ -887,8 +905,12 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
         return check;
     }
     let check = FolderCheck { fingerprint, ready: Default::default() };
-    let paths: Vec<_> =
-        folder_rows(app).iter().enumerate().filter(|(_, g)| complete_manifest(g.state)).map(|(index, g)| (g.app_id, index, g.install_dir.clone())).collect();
+    let paths: Vec<_> = folder_rows(app)
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| complete_manifest(g.state))
+        .map(|(index, g)| (g.app_id, index, folder_probe_path(&app.state, g)))
+        .collect();
     if paths.is_empty() || app.demo {
         let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
     } else {
@@ -924,11 +946,31 @@ fn played_status(minutes: Option<u64>, last_played: u64) -> Option<bool> {
 }
 
 impl LibraryFilters {
+    #[cfg(test)]
     fn matches(self, app: Option<&model::OwnedApp>, played: Option<bool>, size: u64, hidden: bool) -> bool {
+        let soundtrack = app.is_some_and(|o| local::is_music_kind(&o.kind));
+        self.matches_entry(app, soundtrack, played, size, hidden)
+    }
+
+    fn matches_entry(
+        self,
+        app: Option<&model::OwnedApp>,
+        soundtrack: bool,
+        played: Option<bool>,
+        size: u64,
+        hidden: bool,
+    ) -> bool {
+        let kind_matches = self.kind.is_none_or(|kind| {
+            if local::is_music_kind(kind) {
+                soundtrack
+            } else {
+                !soundtrack && app.is_some_and(|o| o.kind.eq_ignore_ascii_case(kind))
+            }
+        });
         self.hidden == hidden
             && (self.played.is_none() || self.played == played)
             && (!self.large || size >= 10 * 1024 * 1024 * 1024)
-            && self.kind.is_none_or(|kind| app.is_some_and(|o| o.kind.eq_ignore_ascii_case(kind)))
+            && kind_matches
             && self.deck.is_none_or(|rating| app.map_or(0, |o| o.deck) == rating)
             && (!self.controller || app.is_some_and(|o| o.categories.contains(&28)))
     }
@@ -1066,7 +1108,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             let minutes = played.minutes;
             let last_played = played.last.unwrap_or(0);
             let size = valid.map_or(0, |g| g.size_on_disk);
-            if !filters.matches(e.owned, played_status(minutes, last_played), size, hidden.contains(&e.app_id)) {
+            if !filters.matches_entry(e.owned, soundtrack, played_status(minutes, last_played), size, hidden.contains(&e.app_id)) {
                 return None;
             }
             let local_name = local.map_or("", |g| g.name.as_str());
@@ -1601,22 +1643,22 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         if near {
             let game_installed = game.installed;
             let favorite = game.favorite;
-            let local = folders
+            let ready_row = folders
                 .ready
                 .get()
                 .and_then(|rows| rows.get(&id))
-                .and_then(|&i| folder_rows(f.app).get(i))
-                .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id));
+                .and_then(|&i| folder_rows(f.app).get(i));
+            let local = ready_row.or_else(|| f.app.local.games.iter().find(|g| g.app_id == id));
             // Music is excluded from the Installed count/filter above. When a
-            // soundtrack is listed through All or the Soundtracks type, use
-            // the folder check again so downloaded audio is still marked as
-            // installed instead of looking like a re-download.
+            // soundtrack is listed through All or the Soundtracks type, reuse
+            // the background folder check (which probes `steamapps/music`) so
+            // downloaded audio shows as Installed without per-frame disk I/O.
             let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
-            let installed = game_installed
-                || (soundtrack && music_copy(&f.app.state, &f.app.local, id).is_some());
+            let installed = game_installed || (soundtrack && ready_row.is_some());
             let caption = match local.map(|g| g.state) {
                 Some(model::InstallState::Downloading) => t!("Downloading").to_string(),
                 Some(model::InstallState::Unknown) => t!("Unknown install state").to_string(),
+                Some(_) if soundtrack && folders.ready.get().is_none() => t!("Checking install folders…").to_string(),
                 Some(_) if soundtrack => {
                     if installed { t!("Installed").to_string() } else { t!("Not downloaded").to_string() }
                 }
@@ -1808,16 +1850,106 @@ mod library_tests {
         assert_eq!(page_index(Some(3), 12, 5, 2, false), Some(3));
         assert_eq!(page_index(Some(3), 12, 1, 5, true), Some(8));
     }
+
+    #[test]
+    fn folder_probe_path_resolves_music_dir_for_pics_soundtracks() {
+        let mut state = client::State::default();
+        state.apps = Some([
+            (10, model::OwnedApp { app_id: 10, kind: "music".into(), ..Default::default() }),
+            (11, model::OwnedApp { app_id: 11, kind: "game".into(), ..Default::default() }),
+        ].into_iter().collect());
+        let lib = std::path::PathBuf::from("/fixture");
+        let colliding_ost = model::InstalledGame {
+            app_id: 10,
+            name: "Shared OST".into(),
+            install_dir: lib.join("steamapps").join("common").join("Shared"),
+            library: lib.clone(),
+            size_on_disk: 1024,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let game = model::InstalledGame {
+            app_id: 11,
+            name: "Shared Game".into(),
+            install_dir: lib.join("steamapps").join("common").join("Shared"),
+            library: lib.clone(),
+            size_on_disk: 4096,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        assert_eq!(
+            folder_probe_path(&state, &colliding_ost),
+            lib.join("steamapps").join("music").join("Shared")
+        );
+        assert_eq!(
+            folder_probe_path(&state, &game),
+            lib.join("steamapps").join("common").join("Shared")
+        );
+    }
+
+    #[test]
+    fn soundtrack_type_filter_matches_offline_music_and_excludes_from_games() {
+        let music_filter = LibraryFilters { kind: Some("music"), ..Default::default() };
+        let game_filter = LibraryFilters { kind: Some("game"), ..Default::default() };
+        // Offline soundtrack detected via steamapps/music (no PICS OwnedApp).
+        assert!(music_filter.matches_entry(None, true, None, 1024, false));
+        assert!(!game_filter.matches_entry(None, true, None, 1024, false));
+        // Online game is never matched by Soundtracks.
+        let game = model::OwnedApp { app_id: 1, kind: "game".into(), ..Default::default() };
+        assert!(!music_filter.matches_entry(Some(&game), false, None, 4096, false));
+        assert!(game_filter.matches_entry(Some(&game), false, None, 4096, false));
+    }
+
+    #[test]
+    fn soundtrack_detail_primary_action_never_launches_or_installs() {
+        assert_eq!(soundtrack_primary_action(true), SoundtrackAction::BrowseFiles);
+        assert_eq!(soundtrack_primary_action(false), SoundtrackAction::StorePage);
+    }
 }
 
 // ---------- Game page ----------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoundtrackAction {
+    BrowseFiles,
+    StorePage,
+}
+
+/// Primary button for a Steam soundtrack detail page: browse its real audio
+/// folder when downloaded under `steamapps/music`, otherwise open its store
+/// page. Never offer Play, Install, or Update for audio-only content.
+fn soundtrack_primary_action(has_music_dir: bool) -> SoundtrackAction {
+    if has_music_dir {
+        SoundtrackAction::BrowseFiles
+    } else {
+        SoundtrackAction::StorePage
+    }
+}
+
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     bp.bg_want = Some(id);
-    let installed = bp.installation(f.app, id).cloned();
-    let name = f.app.state.app_name(id).map(String::from).or_else(|| installed.as_ref().map(|g| g.name.clone())).unwrap_or_default();
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
+    let soundtrack_copy = soundtrack.then(|| music_copy(&f.app.state, &f.app.local, id)).flatten();
+    let installed = if soundtrack {
+        soundtrack_copy.clone()
+    } else {
+        bp.installation(f.app, id).cloned()
+    };
+    let name = f
+        .app
+        .state
+        .app_name(id)
+        .map(String::from)
+        .or_else(|| installed.as_ref().map(|g| g.name.clone()))
+        .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()))
+        .unwrap_or_default();
 
     let (k, dy) = appear(ui, bp, 0);
     let logo = Rect::from_min_size(pos2(f.view.left() + f.pad, top + 70.0 * s + dy * s), vec2(620.0 * s, 230.0 * s));
@@ -1830,13 +1962,109 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
     let mut y = top + 350.0 * s;
-    let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
     let is_fav = with_library(f.app, f.actions, |lib, _| lib.is_favorite(id)).unwrap_or(false);
     if f.x {
         with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
         bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
     }
-    if f.y && !soundtrack {
+    let place_btn = |bp: &mut BigPicture, ui: &Ui, f: &Frame, btn_id: Id, ic: &str, lbl: &str, k: Kind, x: &mut f32, y: &mut f32| -> bool {
+        let wdt = paint::pill_width(ui, true, lbl, s);
+        if *x > left && *x + wdt > right {
+            *x = left;
+            *y += 84.0 * s;
+        }
+        let (r, hit) = button(bp, ui, f, btn_id, pos2(*x, *y), 0.0, Some(ic), lbl, k, None);
+        *x = r.right() + 18.0 * s;
+        hit.activated
+    };
+
+    if soundtrack {
+        // Soundtracks are audio content, not launchable games. Never invoke
+        // Play, Install, Launch preview, Compatibility, Controller, or Manage.
+        let primary = soundtrack_primary_action(soundtrack_copy.is_some());
+        let (label, icon) = match primary {
+            SoundtrackAction::BrowseFiles => (t!("Browse files"), icons::FOLDER),
+            SoundtrackAction::StorePage => (t!("Store page"), icons::STORE),
+        };
+        let main_id = Id::unique(("bp-game-main", id));
+        bp.preferred = Some(main_id);
+        let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), label, Kind::Primary, None);
+        if main.activated {
+            match primary {
+                SoundtrackAction::BrowseFiles => {
+                    if let Some(copy) = &soundtrack_copy {
+                        local::open_folder(&copy.install_dir);
+                    }
+                }
+                SoundtrackAction::StorePage => bp.open(Page::StoreApp(id), f.now),
+            }
+        }
+        let mut x = b.right() + 18.0 * s;
+        if place_btn(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-game-fav", id)),
+            icons::STAR,
+            if is_fav { t!("Favorited") } else { t!("Favorite") },
+            if is_fav { Kind::Primary } else { Kind::Secondary },
+            &mut x,
+            &mut y,
+        ) {
+            with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
+            bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+        }
+        if primary != SoundtrackAction::StorePage
+            && place_btn(bp, ui, f, Id::unique(("bp-game-store", id)), icons::STORE, t!("Store page"), Kind::Secondary, &mut x, &mut y)
+        {
+            bp.open(Page::StoreApp(id), f.now);
+        }
+        if !f.app.demo && id != 0 && f.app.state.steam_id != 0
+            && place_btn(bp, ui, f, Id::unique(("bp-game-support", id)), icons::INFO, t!("Support"), Kind::Secondary, &mut x, &mut y)
+        {
+            bp.open(Page::Support(f.app.state.steam_id, Some(id)), f.now);
+        }
+        y += 72.0 * s + 36.0 * s;
+        if let Some(copy) = &soundtrack_copy {
+            y = paint::wrapped(
+                ui.painter(),
+                pos2(left, y),
+                &copy.install_dir.display().to_string(),
+                w::font(19.0 * s),
+                f.t.text_dim,
+                right - left,
+                usize::MAX,
+            )
+            .bottom()
+                + 14.0 * s;
+        }
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            w::font(19.0 * s),
+            f.t.text_dim,
+            right - left,
+            usize::MAX,
+        )
+        .bottom()
+            + 24.0 * s;
+        let mut facts: Vec<(String, String)> = vec![(t!("Type").into(), t!("Soundtracks").into())];
+        if let Some(copy) = &soundtrack_copy {
+            facts.push((t!("Size").into(), ui::bytes(copy.size_on_disk)));
+        }
+        let p = ui.painter().clone();
+        let mut fx = left;
+        for (label, value) in &facts {
+            p.text(pos2(fx, y), Align2::LEFT_TOP, label.to_uppercase(), w::font_bold(15.0 * s), f.t.text_faint);
+            let r = p.text(pos2(fx, y + 26.0 * s), Align2::LEFT_TOP, value, w::font_semibold(28.0 * s), f.t.text);
+            fx = r.right().max(fx + 180.0 * s) + 60.0 * s;
+        }
+        return y + 100.0 * s - top + 40.0 * s;
+    }
+
+    let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
+    if f.y {
         bp.open(Page::GameManage(id), f.now);
     }
     let target = game_button(bp.in_game(), f.app.state.playing, id, action);
@@ -1894,16 +2122,6 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         }
     }
     let mut x = b.right() + 18.0 * s;
-    let place_btn = |bp: &mut BigPicture, ui: &Ui, f: &Frame, btn_id: Id, ic: &str, lbl: &str, k: Kind, x: &mut f32, y: &mut f32| -> bool {
-        let wdt = paint::pill_width(ui, true, lbl, s);
-        if *x > left && *x + wdt > right {
-            *x = left;
-            *y += 84.0 * s;
-        }
-        let (r, hit) = button(bp, ui, f, btn_id, pos2(*x, *y), 0.0, Some(ic), lbl, k, None);
-        *x = r.right() + 18.0 * s;
-        hit.activated
-    };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if bp.slot.active(id) && place_btn(bp, ui, f, Id::unique(("bp-change-copy", id)), icons::DRIVES,
         t!("Choose an installed copy"), Kind::Secondary, &mut x, &mut y)
@@ -1919,16 +2137,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     {
         f.app.client.send(if verifying { Command::CancelVerify { app_id: id } } else { Command::CancelDownload { app_id: id } });
     }
-    if !soundtrack
-        && place_btn(bp, ui, f, Id::unique(("bp-game-manage", id)), icons::SLIDERS, t!("Manage"), Kind::Secondary, &mut x, &mut y)
-    {
+    if place_btn(bp, ui, f, Id::unique(("bp-game-manage", id)), icons::SLIDERS, t!("Manage"), Kind::Secondary, &mut x, &mut y) {
         bp.open(Page::GameManage(id), f.now);
-    }
-    if soundtrack
-        && let Some(copy) = music_copy(&f.app.state, &f.app.local, id)
-        && place_btn(bp, ui, f, Id::unique(("bp-game-browse", id)), icons::FOLDER, t!("Browse files"), Kind::Secondary, &mut x, &mut y)
-    {
-        local::open_folder(&copy.install_dir);
     }
     if place_btn(
         bp,
@@ -2153,6 +2363,19 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let left = f.view.left() + f.pad;
     let mut y = top + 24.0 * s;
     heading(ui, f, &mut y, t!("Compatibility"));
+    if is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        empty(
+            bp,
+            ui,
+            f,
+            y,
+            icons::FOLDER,
+            t!("Soundtracks"),
+            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            None,
+        );
+        return y - top + 320.0 * s;
+    }
     let Some(installed) = bp.installation(f.app, id) else {
         empty(bp, ui, f, y, icons::WARNING, t!("Game is not installed"), "", None);
         return y - top + 320.0 * s;
@@ -2461,8 +2684,9 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
         }
         for (i, line) in lines.iter().enumerate() {
             let label = Store::cart_label(line, &titles);
+            let price = crate::builtin::localized_price_label(line.price.trim());
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
-            compact_row(bp, ui, f, Id::unique(("bp-cart-row", i)), rect, icons::CART, &label, &line.price);
+            compact_row(bp, ui, f, Id::unique(("bp-cart-row", i)), rect, icons::CART, &label, &price);
             y += 82.0 * s;
         }
     }
@@ -2554,18 +2778,39 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     y - top + 20.0 * s
 }
 
+fn store_tile_price(owned: bool, price: &store::Price) -> String {
+    if owned {
+        t!("In your library").to_string()
+    } else {
+        crate::builtin::localized_price_label(&price.label())
+    }
+}
+
+fn store_tile_discount(owned: bool, price: &store::Price) -> Option<String> {
+    (price.discount > 0 && !owned).then(|| format!("-{}%", price.discount))
+}
+
+fn store_app_buy_label(details: Option<&store::Details>) -> String {
+    let price = details.and_then(crate::builtin::localized_details_price).unwrap_or_default();
+    if price.is_empty() {
+        t!("Buy in the store window").to_string()
+    } else {
+        t!("Buy for {price}", price = price)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, item: &store::Item, shown: Option<bool>, large: bool) {
     let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&item.app_id));
-    let price = if owned { t!("In your library").to_string() } else { crate::builtin::localized_price_label(&item.price.label()) };
+    let price = store_tile_price(owned, &item.price);
     let color = if owned { f.t.online } else { f.t.text_dim };
     // Not checked against the content filter yet: a placeholder.
     let urls: Vec<&str> = if shown.is_none() { vec![] } else if large { item.large.as_deref().into_iter().chain(std::iter::once(item.header.as_str())).collect() } else { vec![item.header.as_str()] };
     let drawn = wide(bp, ui, f, r, hit, order, &urls, &item.name, &price, color);
-    if item.price.discount > 0 && !owned {
+    if let Some(discount) = store_tile_discount(owned, &item.price) {
         let badge = Rect::from_min_size(drawn.right_bottom() - vec2(84.0 * f.s, 40.0 * f.s), vec2(76.0 * f.s, 32.0 * f.s));
         ui.painter().rect_filled(badge, paint::radius(8.0 * f.s), f.t.discount);
-        ui.painter().text(badge.center(), Align2::CENTER_CENTER, format!("-{}%", item.price.discount), w::font_bold(19.0 * f.s), Color32::from_rgb(0xBE, 0xEE, 0x11));
+        ui.painter().text(badge.center(), Align2::CENTER_CENTER, discount, w::font_bold(19.0 * f.s), Color32::from_rgb(0xBE, 0xEE, 0x11));
     }
     if hit.focused && shown == Some(true) {
         bp.bg_want = Some(item.app_id);
@@ -2651,8 +2896,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             f.app.client.send(Command::RequestFreeLicense { app_id: id });
         }
     } else {
-        let price = details.as_ref().and_then(|d| d.price.as_ref().map(|p| crate::builtin::localized_price_label(&p.label())).or(d.price_text.clone())).unwrap_or_default();
-        let label = if price.is_empty() { t!("Buy in the store window").to_string() } else { t!("Buy for {price}", price = price) };
+        let label = store_app_buy_label(details.as_deref());
         let (r, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::CART), &label, Kind::Primary, None);
         if hit.activated {
             // Paying happens in the normal window's store (Steam takes payment on its website).
@@ -2892,7 +3136,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         empty(bp, ui, f, top, icons::DOWNLOAD, t!("Loading…"), "", None);
         return 500.0 * s;
     };
-    if apps.get(&id).is_none_or(|app| app.is_dlc()) {
+    if apps.get(&id).is_none_or(|app| app.is_dlc() || local::is_music_kind(&app.kind)) {
         *bp.stack.last_mut().expect("install page is stacked") = Page::StoreApp(id);
         return 0.0;
     }
@@ -4103,6 +4347,81 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
         ui.painter().text(area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), f.t.text_dim);
     }
     f.view.height()
+}
+
+#[cfg(test)]
+mod store_price_tests {
+    use super::{store_app_buy_label, store_tile_discount, store_tile_price};
+    use i18n::t;
+
+    #[test]
+    fn big_picture_store_prices_localize_free_items_while_preserving_owned_paid_and_discounts() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let zero_cent = store::Price {
+                initial: Some(0),
+                final_: Some(0),
+                discount: 0,
+                currency: "CNY".into(),
+            };
+            let missing_price = store::Price::default();
+            let giveaway = store::Price {
+                initial: Some(6800),
+                final_: Some(0),
+                discount: 100,
+                currency: "CNY".into(),
+            };
+            let paid = store::Price {
+                initial: Some(6800),
+                final_: Some(6800),
+                discount: 0,
+                currency: "CNY".into(),
+            };
+            let discounted = store::Price {
+                initial: Some(6800),
+                final_: Some(3400),
+                discount: 50,
+                currency: "CNY".into(),
+            };
+
+            // Owned items always show "已在库中" and suppress the discount badge.
+            assert_eq!(store_tile_price(true, &zero_cent), "已在库中");
+            assert_eq!(store_tile_discount(true, &zero_cent), None);
+            assert_eq!(store_tile_price(true, &discounted), "已在库中");
+            assert_eq!(store_tile_discount(true, &discounted), None);
+
+            // Unowned free / 0-cent items localize to "免费".
+            assert_eq!(store_tile_price(false, &zero_cent), "免费");
+            assert_eq!(store_tile_discount(false, &zero_cent), None);
+            assert_eq!(store_tile_price(false, &missing_price), "免费");
+            assert_eq!(store_tile_discount(false, &missing_price), None);
+
+            // 100%-off 0-cent giveaway localizes to "免费" while keeping "-100%" badge.
+            assert_eq!(store_tile_price(false, &giveaway), "免费");
+            assert_eq!(store_tile_discount(false, &giveaway).as_deref(), Some("-100%"));
+
+            // Paid amounts and discount badges stay intact.
+            assert_eq!(store_tile_price(false, &paid), "¥ 68.00");
+            assert_eq!(store_tile_discount(false, &paid), None);
+            assert_eq!(store_tile_price(false, &discounted), "¥ 34.00");
+            assert_eq!(store_tile_discount(false, &discounted).as_deref(), Some("-50%"));
+
+            // Store app buy button localizes raw price_text and 0-cent details.
+            let mut details = store::Details::default();
+            assert_eq!(store_app_buy_label(None), t!("Buy in the store window"));
+            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy in the store window"));
+
+            details.price_text = Some("Free to Play".into());
+            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
+            details.price_text = Some("Free".into());
+            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
+            details.price_text = Some("$19.99".into());
+            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "$19.99"));
+            details.price = Some(zero_cent);
+            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
+            details.price = Some(discounted);
+            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "¥ 34.00"));
+        });
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

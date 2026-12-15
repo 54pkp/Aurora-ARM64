@@ -57,6 +57,7 @@ impl Monitor {
     }
 
     /// For owners that must await completion before replacing a monitor.
+    #[allow(dead_code)] // Retained for callers and tests awaiting monitor teardown before replacement.
     pub(crate) async fn shutdown(mut self) {
         self.task.abort();
         let _ = (&mut self.task).await;
@@ -92,6 +93,7 @@ pub(crate) fn start(
 enum Endpoint {
     System,
     #[cfg(test)]
+    #[allow(dead_code)]
     Private {
         address: String,
         expected_uid: u32,
@@ -99,6 +101,7 @@ enum Endpoint {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn start_test(
     handle: &Handle,
     address: &str,

@@ -21,7 +21,7 @@ pub(crate) mod profile;
 mod reviews;
 pub mod settings;
 mod settings_account;
-mod settings_controller;
+pub(crate) mod settings_controller;
 mod storage_ui;
 pub mod store;
 mod workshop;
@@ -145,12 +145,12 @@ pub(crate) fn music_copy(
 }
 
 /// Steam returns free prices as untranslated English text. Map those labels
-/// to the existing localization keys without touching real currency amounts.
+/// to the shared `"Free"` localization key (`"免费"` in Simplified Chinese)
+/// without touching real currency amounts.
 fn free_price_key(label: &str) -> Option<&'static str> {
-    if label.eq_ignore_ascii_case("free") {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("free") || trimmed.eq_ignore_ascii_case("free to play") {
         Some("Free")
-    } else if label.eq_ignore_ascii_case("free to play") {
-        Some("Free to Play")
     } else {
         None
     }
@@ -163,6 +163,38 @@ pub(crate) fn localized_price_label(label: &str) -> String {
         Some(key) => i18n::tr(key).to_string(),
         None => label.to_string(),
     }
+}
+
+/// Display price text for a store details page (`store::Details`), handling
+/// structured 0-cent/paid `Price` values as well as raw `price_text`
+/// fallbacks and `is_free`.
+pub(crate) fn localized_details_price(details: &::store::Details) -> Option<String> {
+    if let Some(price) = &details.price {
+        Some(localized_price_label(&price.label()))
+    } else if let Some(text) = details.price_text.as_deref() {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| localized_price_label(trimmed))
+    } else if details.is_free {
+        Some(i18n::tr("Free").to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_language<R>(lang: i18n::Lang, f: impl FnOnce() -> R) -> R {
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    struct Reset(i18n::Lang);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            i18n::set_language(self.0);
+        }
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = Reset(i18n::language());
+    i18n::set_language(lang);
+    f()
 }
 
 /// The games whose page data (store details, news…) is kept in memory: the
@@ -208,10 +240,85 @@ mod price_label_tests {
     fn free_price_labels_map_to_localization_keys_and_paid_amounts_stay_untouched() {
         assert_eq!(free_price_key("Free"), Some("Free"));
         assert_eq!(free_price_key("FREE"), Some("Free"));
-        assert_eq!(free_price_key("Free to Play"), Some("Free to Play"));
+        assert_eq!(free_price_key(" Free "), Some("Free"));
+        assert_eq!(free_price_key("Free to Play"), Some("Free"));
+        assert_eq!(free_price_key("FREE TO PLAY"), Some("Free"));
+        assert_eq!(free_price_key(" Free to Play "), Some("Free"));
         assert_eq!(free_price_key("$19.99"), None);
-        assert_eq!(localized_price_label("$19.99"), "$19.99");
-        assert_eq!(localized_price_label("4 480₸"), "4 480₸");
+        assert_eq!(free_price_key("¥ 68.00"), None);
+        assert_eq!(free_price_key(""), None);
+
+        with_language(i18n::Lang::English, || {
+            assert_eq!(localized_price_label("Free"), "Free");
+            assert_eq!(localized_price_label("Free to Play"), "Free");
+            assert_eq!(localized_price_label("$19.99"), "$19.99");
+            assert_eq!(localized_price_label("4 480₸"), "4 480₸");
+        });
+    }
+
+    #[test]
+    fn simplified_chinese_localizes_free_and_zero_cent_prices_without_touching_paid_or_discounts() {
+        with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(localized_price_label("Free"), "免费");
+            assert_eq!(localized_price_label("FREE"), "免费");
+            assert_eq!(localized_price_label(" Free "), "免费");
+            assert_eq!(localized_price_label("Free to Play"), "免费");
+            assert_eq!(localized_price_label("FREE TO PLAY"), "免费");
+            assert_eq!(localized_price_label(" Free to Play "), "免费");
+
+            // 0-cent and missing-price store::Price values localize to "免费".
+            let zero_cent = ::store::Price {
+                initial: Some(0),
+                final_: Some(0),
+                discount: 0,
+                currency: "CNY".into(),
+            };
+            assert_eq!(localized_price_label(&zero_cent.label()), "免费");
+            assert_eq!(localized_price_label(&::store::Price::default().label()), "免费");
+
+            // 100%-off giveaway keeps original price & discount badge while localizing final price.
+            let giveaway = ::store::Price {
+                initial: Some(6800),
+                final_: Some(0),
+                discount: 100,
+                currency: "CNY".into(),
+            };
+            assert_eq!(localized_price_label(&giveaway.label()), "免费");
+            assert_eq!(giveaway.original_label().as_deref(), Some("¥ 68.00"));
+            assert_eq!(giveaway.discount, 100);
+
+            // Paid prices and discounts stay intact.
+            assert_eq!(localized_price_label("$19.99"), "$19.99");
+            assert_eq!(localized_price_label("¥ 68.00"), "¥ 68.00");
+            assert_eq!(localized_price_label("4 480₸"), "4 480₸");
+            assert_eq!(localized_price_label("1 999 ₽"), "1 999 ₽");
+            let discounted = ::store::Price {
+                initial: Some(6800),
+                final_: Some(3400),
+                discount: 50,
+                currency: "CNY".into(),
+            };
+            assert_eq!(localized_price_label(&discounted.label()), "¥ 34.00");
+            assert_eq!(discounted.original_label().as_deref(), Some("¥ 68.00"));
+            assert_eq!(discounted.discount, 50);
+
+            // Details helper localizes structured 0-cent, raw price_text, and is_free.
+            let mut details = ::store::Details::default();
+            assert_eq!(localized_details_price(&details), None);
+            details.is_free = true;
+            assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
+            details.is_free = false;
+            details.price_text = Some("Free to Play".into());
+            assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
+            details.price_text = Some("Free".into());
+            assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
+            details.price_text = Some("¥ 68.00".into());
+            assert_eq!(localized_details_price(&details).as_deref(), Some("¥ 68.00"));
+            details.price = Some(zero_cent);
+            assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
+            details.price = Some(discounted);
+            assert_eq!(localized_details_price(&details).as_deref(), Some("¥ 34.00"));
+        });
     }
 }
 

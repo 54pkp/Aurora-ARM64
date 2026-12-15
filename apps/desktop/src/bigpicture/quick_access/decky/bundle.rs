@@ -22,7 +22,9 @@ use std::{
 };
 
 const MAX_SOURCE: u64 = 8 * 1024 * 1024;
+#[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset serving and unit tests.
 const MAX_RESOURCE: u64 = 8 * 1024 * 1024;
+#[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset serving and unit tests.
 const MAX_RESOURCES: usize = 512;
 const MAX_GRANT_DEPTH: usize = 16;
 const MAX_GRANT_DIRS: usize = 256;
@@ -48,7 +50,9 @@ pub(super) enum Issue {
     Ambiguous,
     Changed,
     ScanLimit,
+    #[allow(dead_code)] // Returned by Bundle::resource / resource_type for Decky frontend asset serving and tests.
     ResourcePath,
+    #[allow(dead_code)] // Returned by Bundle::resource for Decky frontend asset serving and tests.
     ResourceLimit,
 }
 
@@ -74,6 +78,7 @@ pub(super) struct Bundle {
     pub source: String,
     pub sha256: String,
     installation: Installation,
+    #[allow(dead_code)] // Pinned asset digest cache used by Bundle::resource and unit tests.
     resources: Mutex<HashMap<String, (Key, [u8; 32])>>,
     grant: Mutex<GrantState>,
 }
@@ -103,6 +108,7 @@ impl fmt::Debug for Bundle {
     }
 }
 
+#[allow(dead_code)] // Returned by Bundle::resource for Decky frontend asset serving and unit tests.
 pub(super) struct Resource {
     pub bytes: Vec<u8>,
     pub mime: &'static str,
@@ -122,7 +128,7 @@ pub(super) fn load(plugin: &Plugin) -> Result<Bundle, Issue> {
     load_in(base.home_dir(), plugin)
 }
 
-fn load_in(home: &Path, plugin: &Plugin) -> Result<Bundle, Issue> {
+pub(super) fn load_in(home: &Path, plugin: &Plugin) -> Result<Bundle, Issue> {
     let (installation, entry) = locate(home, plugin)?;
     let source = String::from_utf8(entry.read(MAX_SOURCE)?).map_err(|_| Issue::Invalid("dist/index.js UTF-8"))?;
     if source.trim().is_empty() {
@@ -169,6 +175,7 @@ impl Bundle {
 
     /// A single quoted JSON value for an isolated script, never executable
     /// source pasted into markup. JSON.parse recovers every original byte.
+    #[allow(dead_code)] // Retained for isolated Decky frontend script embedding and unit tests.
     pub fn source_json(&self) -> String {
         serde_json::to_string(&self.source)
             .expect("serializing a UTF-8 string is infallible")
@@ -182,6 +189,7 @@ impl Bundle {
     /// Dist-relative module or asset only. The caller must strip its own
     /// origin and reject encoded separators before passing a relative name.
     /// No external scheme, dot component, HTML document or host path is accepted.
+    #[allow(dead_code)] // Retained for Decky frontend dist/ asset serving and unit tests.
     pub fn resource(&self, path: &str) -> Result<Resource, Issue> {
         let mime = resource_type(path)?;
         let node = self.installation.resource(path)?;
@@ -531,6 +539,7 @@ fn open_file_rel(root: &Node, parts: &[OsString]) -> Result<Node, Issue> {
     dir.child(last, "grant file", false)
 }
 
+#[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset MIME validation and unit tests.
 fn resource_type(path: &str) -> Result<&'static str, Issue> {
     if path.len() > 512
         || path.split('/').count() > 8
@@ -747,6 +756,7 @@ impl Installation {
 
     // Serving an asset must not rescan the plugin catalogue or accidentally
     // combine the old module with a newly installed version.
+    #[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset serving and unit tests.
     fn resource(&self, path: &str) -> Result<Node, Issue> {
         let mut dist = self.open_verified()?.folder.dir("dist", "dist")?;
         let mut parts = path.rsplitn(2, '/');

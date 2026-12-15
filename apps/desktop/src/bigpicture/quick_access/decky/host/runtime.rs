@@ -605,6 +605,16 @@ async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> grant
         .unwrap_or(grants::RevokeOutcome::Failed)
 }
 
+fn runtime_bridge_ok(
+    caller_bridge_ok: bool,
+    fixture: bool,
+    has_preview: bool,
+    has_session: bool,
+    synthetic_only: bool,
+) -> bool {
+    caller_bridge_ok && !fixture && !has_preview && has_session && !synthetic_only
+}
+
 pub(super) async fn run(
     plugin: Plugin,
     mut info: Value,
@@ -617,6 +627,7 @@ pub(super) async fn run(
     owner: Option<u64>,
 ) -> R<()> {
     let owner = owner.filter(|&id| id != 0 && !fixture);
+    let has_preview = preview.is_some();
     let copy = plugin.clone();
     let (mut bundle, mut info, grant) = tokio::task::spawn_blocking(move || {
         if !fixture {
@@ -658,10 +669,17 @@ pub(super) async fn run(
     info["name"] = json!(plugin.name);
     info["version"] = json!(plugin.version);
     info["visible"] = Value::Bool(true);
-    // K09: only a declared plugin with a matching identity/content gets the
-    // read-only local bridge. The switch is default off for this first phase.
+    // K09: only a verified declared plugin on a real Odin 3 session gets the
+    // read-only local bridge (default on; AURORA_DECKY_LOCAL_BRIDGE=0 disables).
     let source = std::mem::take(&mut bundle.source);
     let bundle = Arc::new(bundle);
+    let bridge_eligible = runtime_bridge_ok(
+        bridge_ok,
+        fixture,
+        has_preview,
+        session.is_some(),
+        info["syntheticOnly"] == true,
+    );
     let bridge = local_bridge::prepare(
         &plugin,
         &bundle,
@@ -669,7 +687,7 @@ pub(super) async fn run(
         owner,
         grant.as_ref().map(|(_, scope)| scope),
         fixture,
-        bridge_ok,
+        bridge_eligible,
     );
     // The page's services become read-only when the local bridge is advertised
     // (contexts.js splits UI interactivity from service readOnly).
@@ -1550,5 +1568,15 @@ mod tests {
         let mut empty: Option<()> = None;
         assert!(!invalidate_grants(&mut empty, &view_gen));
         assert_eq!(view_gen.active(), after);
+    }
+
+    #[test]
+    fn runtime_bridge_gate_fails_closed_for_fixture_preview_synthetic_or_missing_session() {
+        assert!(runtime_bridge_ok(true, false, false, true, false));
+        assert!(!runtime_bridge_ok(false, false, false, true, false), "caller disallowed");
+        assert!(!runtime_bridge_ok(true, true, false, true, false), "fixture");
+        assert!(!runtime_bridge_ok(true, false, true, true, false), "collection preview");
+        assert!(!runtime_bridge_ok(true, false, false, false, false), "no loader session");
+        assert!(!runtime_bridge_ok(true, false, false, true, true), "syntheticOnly info");
     }
 }

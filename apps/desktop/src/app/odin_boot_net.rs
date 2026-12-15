@@ -112,6 +112,7 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
         || !app.saved.iter().any(|s| s.steam_id == wait.owner && s.account_name == wait.account)
     {
         form.signing_in = None;
+        form.splash_offline_ready = false;
         ctx.request_repaint();
         return;
     }
@@ -119,12 +120,20 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
         app.boot_net = Some(wait);
         return;
     }
-    if let Some(delay) = wait.check(Instant::now(), no_route) {
+    let now = Instant::now();
+    if let Some(delay) = wait.check(now, no_route) {
         app.boot_net = Some(wait);
         ctx.request_repaint_after(delay);
         return;
     }
-    app.client.send(client::Command::LoginSaved { account: wait.account });
+    // If a default route arrived before the deadline, DNS resolution can still
+    // lag a few seconds behind NetworkManager; allow bounded auto-connect retries.
+    // If the route wait itself timed out, do a single attempt without doubling delay.
+    if now >= wait.deadline {
+        app.client.send(client::Command::LoginSaved { account: wait.account });
+    } else {
+        app.client.auto_login_saved(wait.account);
+    }
 }
 
 #[cfg(test)]

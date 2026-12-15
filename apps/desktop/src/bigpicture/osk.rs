@@ -240,6 +240,7 @@ impl OskState {
         }
     }
 
+    #[cfg(test)]
     pub fn max_cols(&self) -> usize {
         self.rows().iter().map(|r| r.chars().count()).max().unwrap_or(10)
     }
@@ -459,6 +460,7 @@ fn physical_candidate(key: egui::Key, text: &str) -> Option<usize> {
 }
 
 /// Consume text-editing events in their original order and leave navigation to Big Picture.
+#[cfg(test)]
 pub fn edit_physical(
     state: &mut OskState,
     text: &mut String,

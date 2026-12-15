@@ -288,4 +288,27 @@ mod tests {
         assert_eq!(process_start(&raw.replace(") S ", ") Z ")), None);
         assert_eq!(process_start("111 (steam) S 1"), None);
     }
+
+    #[test]
+    fn exit_quiet_window_resets_on_installer_or_unreadable_and_vetoes_non_idle_clients() {
+        let start = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.sample(start, Some(Launch::Game)), Action::Started);
+        assert_eq!(w.sample(start + Duration::from_secs(1), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(start + Duration::from_secs(2), Some(Launch::Installer)), Action::Wait);
+        assert_eq!(w.sample(start + Duration::from_secs(3), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(start + Duration::from_secs(4), None), Action::Wait);
+        assert_eq!(w.sample(start + Duration::from_secs(5), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(start + Duration::from_secs(6), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(start + Duration::from_secs(7), Some(Launch::Other)), Action::Finished);
+
+        let owner = Some((12, 345));
+        assert!(!may_close(Some(Launch::Installer), owner, owner));
+        assert!(!may_close(Some(Launch::Game), owner, owner));
+        assert!(!may_close(Some(Launch::Busy), owner, owner));
+        assert!(!may_close(None, owner, owner));
+        assert!(!may_close(Some(Launch::Other), owner, None));
+        assert!(!may_close(Some(Launch::Other), None, owner));
+        assert!(may_close(Some(Launch::Other), owner, owner));
+    }
 }

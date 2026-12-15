@@ -1673,7 +1673,8 @@ impl Store {
                             match &d.price {
                                 Some(p) => w::price_tag(ui, t, &crate::builtin::localized_price_label(&p.label()), p.original_label().as_deref(), p.discount),
                                 None => {
-                                    ui.label(w::text_semibold(d.price_text.clone().unwrap_or_default(), 15.0, t.text));
+                                    let text = crate::builtin::localized_details_price(&d).unwrap_or_default();
+                                    ui.label(w::text_semibold(text, 15.0, t.text));
                                 }
                             }
                         }

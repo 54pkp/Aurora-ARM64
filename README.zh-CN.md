@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-16 02:39（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-16 05:20（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》和《TUNIC》已在奥丁 3 上进入菜单，玩家确认两款游戏的手柄输入有效。**《讨鬼传 2》经授权交给官方 Steam 启动后卡在标题画面之前。现阶段建议保留原有启动入口。
 
@@ -22,11 +22,11 @@
 
 [构建 `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) 的 ARM64 测试有 1469 项通过，3 项忽略。新版在 120 Hz 内屏启动时，自动登录早于网络就绪而失败。手动重试一次后，Aurora 识别到 SD 卡 109 条安装记录、机身 13 条。卡上有一张原声带，游戏库的「已安装」显示 121 款游戏。
 
-**本轮实机结果**　86 个操作场景中，58 个通过、17 个失败、8 个受阻，另有 3 项观察记录。下轮只复测这 17 个失败场景，全部通过后再做完整回归。下表的 118 项按完整流程独立计数。
+**本轮实机结果**　首轮已冻结 86 个独立场景（58 通过、17 失败、8 受阻、3 观察）。第二轮在 Odin 3 真实 120 Hz 内屏上（独立 Sway 1.12，零 Gamescope、零 Steam、零 DSI 报错，基于 `7b2d13f`）对 17 项失败场景逐一复测，**目前已通过 13/17 项**（`A04`、`B03`、`C05`、`D02`、`D04`、`E02`、`E03`、`F02`、`H09`、`I02`、`K06`、`K07`、`P04`）。剩余 4 项待清零后进入完整回归：`L12`（原声带 `steamapps/music` 识别）、`K09`（Wine Cellar 0.1.7 默认启用已校验本机桥）、`D07`（退出云同步保护与重连旧请求失效）及 `D05`（《讨鬼传 2》标题画面，需用户单次明确确认官方 Steam 交接）。下表的 118 项按完整流程独立计数，不与局部复测混算。
 
-**开发构建**　[构建 `6d19219`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49608074956) 已通过 Linux ARM64 工作流：修正手柄布局分组测试，并本地化商店免费价格。[K06/K07 权限批次](https://github.com/54pkp/Aurora-ARM64/commit/dd44af5) 加入可逐项撤销的 Decky 持久授权；随后[对齐 host-check](https://github.com/54pkp/Aurora-ARM64/commit/608a4c6) 的步骤已通过，但完整工作流仍需修正重复按键测试夹具，独立复审发现的 P1 问题正在修复。另一个批次正在合并 Btrfs 子卷、原声带识别、系统电源菜单和 Sway 焦点恢复，并在 P1 修复后推送。K09 的 Wine Cellar 本机桥第一阶段已实现并默认关闭（需 `AURORA_DECKY_LOCAL_BRIDGE=1`）；复审发现整页只读冻结了标签导航、新翻译键尚未并入、真实进程树与归属校验不符，相关修订正在进行。Sway 占位窗口改动仍默认关闭。
+**开发构建**　本轮整合批次已合入 `L12`、`K09`、`D07`、冷启动 Wi-Fi/DNS 短暂延迟自动重试（`A04` 强化）、wlroots KMS 平面旋转重置补丁（`A05`）、商店免费价格与 36 项标准手柄模板全量中文化，并清零全部 ARM64 编译警告，随后推送一次以归档绿灯 CI。掌机上继续保留首轮基线 `7bc2aea`、官方游戏模式及原启动入口作为回退路径。
 
-**当前限制**　《VVVVVV》经 FEX 进入标题画面后与 Aurora 各占半屏，调整窗口和退出后恢复界面仍需人工操作。早期《TUNIC》测试中 Steam API 初始化失败。真实游戏直出、成就、联机和云存档仍未通过验收。首轮之后尚未进行新的实体屏测试；掌机仍保留 `7bc2aea`、官方游戏模式与原启动入口。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
+**当前限制**　`L12`、`K09` 与 `D07` 尚待本地构建在掌机内屏复核确认，`D05` 需待用户明确同意单次官方 Steam 交接。Sway Vulkan 与 KWin Wayland 实体屏 A/B 对照、真实游戏直接扫描输出、《TUNIC》Steamworks 兼容、成就、联机及云存档冲突处理仍待清零后在完整回归中验收。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
 
 <!-- odin3-progress:begin -->
 
@@ -60,16 +60,16 @@
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。实机库内离线拼音输入 `nihao` 可选「你好」，能双向翻页，取消后续拼音会保留已提交文字 | 核对开机网络延迟下的自动登录和游戏输入 |
-| [游戏库与存储](docs/odin3-library.zh-CN.md) | [延迟挂载检测](apps/desktop/src/app/odin_boot_media.rs)在重试登录后识别到 SD 卡上的游戏。一个复审批次加入机身 Btrfs 子卷识别，并在库、下载和存储视图中区分原声带与游戏。中文页两行可用空间曾被截断，该修复仍待实体屏复测 | 复测机身目标、可用空间和原声带分类，保留换盘保护 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 《VVVVVV》使用 FEX，《TUNIC》使用 Proton 11 ARM64，两款均已验证手柄输入。本轮《VVVVVV》进入全屏后不到 40 毫秒便退出全屏。一个复审批次让启动器在焦点和输出变化时保持停放 | 验证自动全屏、退出焦点及 Steamworks |
-| [官方 Steam 启动](crates/client/src/launch/steam_watch.rs) | 《讨鬼传 2》依赖安装结束后，Aurora 继续等待实际游戏。小窗口占满屏幕后游戏无响应。再次启动时选择取消，官方客户端没有重开 | 排查卡住原因，保护退出时的云同步 |
+| [游戏库与存储](docs/odin3-library.zh-CN.md) | 第二轮实体屏已验证存储页完整可用空间（`B03`：SD 卡 `145.7 GB` / 机身 `47.2 GB`）及机身 Btrfs 子卷可选（`I02`）。原声带 `steamapps/music` 识别（`L12`）已并入本批 | 在实体屏复核 `L12` 原声带计数与「浏览文件」行为 |
+| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 第二轮实体屏已验证《VVVVVV》经 FEX 原生 Wayland 独占 `1920×1080` 全屏且 Aurora 自动停放（`E02`），退出后自动回到详情并聚焦「开始游戏」、零残留进程（`E03`）；1×1 空窗口不再抢全屏黑屏（`D04`） | 验证《TUNIC》Proton 11 ARM64 + Steamworks 兼容及真实游戏直出 |
+| [官方 Steam 启动](crates/client/src/launch/steam_watch.rs) | 第二轮已验证交接确认框明确说明可能打开官方窗口与云同步、默认焦点在取消、单次有效（`D02`）；重连后旧退出请求失效保护（`D07`）已并入 | 实机复核 `D07` 退出保护，获单次确认后再测 `D05`《讨鬼传 2》 |
 | [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | Aurora 自研的 32 位和 64 位 Windows 组件在较早版本中各通过 33 项离线测试，常规 ARM64 包未包含这两份 DLL。新增[离线工具](tools/odin3-guest-pair.py)比对配对文件、架构与来源记录 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
-| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 重启后 Aurora 自动打开 InputPlumber 临时手柄，实测《TUNIC》方向键和《VVVVVV》A 键有效 | 热插拔、重映射、触控、震动和焦点归还 |
-| [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind。退出账号、大屏和应用均可取消。一个复审批次加入锁定、睡眠（logind suspend）、重启和关机入口，逐次确认并说明原因；锁定依赖真实的会话锁屏处理者 | 核对授权、取消、锁定可用性和唤醒恢复 |
+| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 第二轮实体屏已验证随附标准手柄模板中文标题（`F02`），并保留 InputPlumber 在《VVVVVV》与《TUNIC》中的手柄输入 | 热插拔、重映射、陀螺仪、触控、震动和焦点归还 |
+| [系统与休眠](docs/odin3-resume.zh-CN.md) | 第二轮实体屏已验证 `模式 · Odin 3 游戏模式`（`H09`）及「系统电源」菜单（`P04`：后退、睡眠、重新启动、关机，默认取消确认并如实说明锁定不可用原因） | 实机核对休眠唤醒与内屏 DSI 稳定性 |
 | [云存档](docs/odin3-cloud-chat.zh-CN.md) | 更换 SD 卡后，即使新卡同名存档与云端一致，也会复核原待传版本。查看待传列表不会启动上传 | 用两个库的隔离样本检查冲突处理和取消 |
-| [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 商店实测可分段拼音选词，返回保留搜索焦点。免费项目现使用本地化的免费价格标签。好友、新闻和直播列表均可加载 | 复测免费价格本地化，再核对重连和通知 |
-| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Loader 3.3.1 显示 8 个可见插件、1 个隐藏插件。一个权限批次加入单次/持久授权选择、逐项撤销和清理路径；独立复审发现的 P1 问题正在修复。拒绝轮询请求后曾出现重复弹窗 | 验证拒绝、持久授权、复用、撤销和生命周期 |
-| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | NPU Power 原界面只读显示动态温度和功耗。拒绝 Vela 的请求后可见原面板。Wine Cellar 的 x86-64 后端已通过 FEX 监听。一个默认关闭的本机 WebSocket 桥正在复审；真实工具状态尚未验证 | 核对 Wine Cellar 的真实状态和其他插件获准后的调用 |
+| [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 第二轮实体屏已验证商店免费价格中文化（`C05`：显示「免费」、付费 DLC 金额与「已在库中」），以及多段拼音搜索与焦点恢复。好友、新闻和直播列表均可加载 | 核对断线重连、通知与完整聊天流程 |
+| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 第二轮实体屏已验证拒绝后抑制重复弹窗与单次返回退出（`K06`），以及 `LSFG-VK + SGSR` 默认拒绝、`始终允许` 复用与「已保存的权限」逐项撤销后再次询问（`K07`）。`Odin3 NPU Power 0.1.1` 保持全程只读 | 验证插件安装/升级生命周期及未知第三方插件隔离 |
+| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | NPU Power 原界面只读显示动态温度和功耗；LSFG 获明确授权后渲染 `120.13 Hz` 实时面板。Wine Cellar 0.1.7 已校验本机桥（`K09`）已在本批改为默认启用（保留 `=0` 关闭开关） | 在实体屏复核 Wine Cellar 真实兼容工具状态（`K09`） |
 
 更新[验收清单](docs/odin3-game-mode.zh-CN.md)后运行 `python tools/odin3-progress.py`，可同步生成中英文进度表。加上 `--check` 只检查两份表格，不修改文件。
 

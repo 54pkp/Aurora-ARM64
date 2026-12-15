@@ -14,6 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
 pub(crate) mod color;
+mod drm_probe;
 pub(crate) mod feedback;
 mod focus;
 #[path = "odin_sway/ipc.rs"]
@@ -26,6 +27,28 @@ const HELPER: &str = "--odin-sway-ready";
 const HANDSHAKE: &str = "AURORA_SWAY_HANDSHAKE";
 const EXE: &str = "AURORA_SWAY_EXECUTABLE";
 const PROBE: &str = "AURORA_ISOLATED_PROBE";
+const DEFER_PLACEHOLDER: &str = "AURORA_SWAY_DEFER_PLACEHOLDER";
+const PARK_SPLIT: &str = "AURORA_SWAY_PARK_SPLIT";
+
+fn drm_default_enabled(headless: bool, value: Option<&OsStr>) -> bool {
+    if headless {
+        value == Some(OsStr::new("1"))
+    } else {
+        value != Some(OsStr::new("0"))
+    }
+}
+
+fn defer_placeholder_env(headless: bool, value: Option<&OsStr>) -> Option<&'static str> {
+    drm_default_enabled(headless, value).then_some("1")
+}
+
+fn apply_placeholder_deferral(cmd: &mut Command, headless: bool, value: Option<&OsStr>) {
+    if let Some(enabled) = defer_placeholder_env(headless, value) {
+        cmd.env(DEFER_PLACEHOLDER, enabled);
+    } else {
+        cmd.env_remove(DEFER_PLACEHOLDER);
+    }
+}
 
 pub(super) fn entrypoint() -> Option<Result<()>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -251,9 +274,17 @@ fn finished(name: &str, status: ExitStatus) -> Result<()> {
     Ok(())
 }
 
+fn check_prelaunch_kms(settings: Settings, probe: impl FnOnce(bool)) {
+    // Only probe physical KMS state for --drm launches, never --virtual headless.
+    if !settings.headless {
+        probe(settings.lab.is_some());
+    }
+}
+
 async fn supervise(request: Settings) -> Result<()> {
     let exe = env::current_exe()?;
     let plan = plan::select(request, exe.parent().ok_or("missing application directory")?);
+    check_prelaunch_kms(plan, drm_probe::warn_if_stale_kms_state);
     let mut retryable = false;
     let first = run_once(plan, &mut retryable).await;
     if first.is_err() && request != plan && retryable {
@@ -298,6 +329,7 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
         .env_remove("WLR_DRM_DEVICES")
         .env_remove("WLR_RENDER_DRM_DEVICE")
         .env_remove("WLR_BACKENDS");
+    apply_placeholder_deferral(&mut cmd, settings.headless, env::var_os(DEFER_PLACEHOLDER).as_deref());
     if settings.headless {
         cmd.env("WLR_BACKENDS", "headless")
             .env("WLR_HEADLESS_OUTPUTS", "1")
@@ -336,6 +368,8 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
             .env("WAYLAND_DISPLAY", displays.wayland)
             .env_remove("WLR_ODIN_SCANOUT_ROTATION")
             .env_remove("WLR_ODIN_TRACE_FLIPS")
+            .env_remove(DEFER_PLACEHOLDER)
+            .env_remove(PARK_SPLIT)
             .env_remove("DISPLAY");
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);
@@ -347,7 +381,7 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
         let outcome = tokio::select! {
             v = app.wait() => finished("Aurora", v?),
             v = sway.wait() => Err(format!("Sway ended before Aurora: {}", v?).into()),
-            _ = events.follow(app_pid) => unreachable!(),
+            _ = events.follow(app_pid, settings.headless) => unreachable!(),
             _ = term.recv() => Ok(()),
             _ = intr.recv() => Ok(()),
             _ = hup.recv() => Ok(()),
@@ -406,5 +440,52 @@ mod tests {
             assert!(Displays::parse(&msg, runtime, false).is_err());
         }
         assert!(Displays::parse(br#"["/test/s","wayland-0","host:1"]"#, runtime, false).is_err());
+    }
+
+    #[test]
+    fn drm_enables_placeholder_deferral_unless_explicitly_zero() {
+        assert_eq!(defer_placeholder_env(false, None), Some("1"));
+        assert_eq!(defer_placeholder_env(false, Some(OsStr::new("1"))), Some("1"));
+        assert_eq!(defer_placeholder_env(false, Some(OsStr::new(""))), Some("1"));
+        assert_eq!(defer_placeholder_env(false, Some(OsStr::new("yes"))), Some("1"));
+        assert_eq!(defer_placeholder_env(false, Some(OsStr::new("0"))), None);
+
+        assert_eq!(defer_placeholder_env(true, None), None);
+        assert_eq!(defer_placeholder_env(true, Some(OsStr::new("0"))), None);
+        assert_eq!(defer_placeholder_env(true, Some(OsStr::new(""))), None);
+        assert_eq!(defer_placeholder_env(true, Some(OsStr::new("yes"))), None);
+        assert_eq!(defer_placeholder_env(true, Some(OsStr::new("1"))), Some("1"));
+
+        let env_entry = |headless, value| {
+            let mut cmd = Command::new("sway");
+            apply_placeholder_deferral(&mut cmd, headless, value);
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new(DEFER_PLACEHOLDER))
+                .map(|(_, v)| v.map(OsStr::to_os_string))
+        };
+        assert_eq!(env_entry(false, None), Some(Some(OsStr::new("1").to_os_string())));
+        assert_eq!(env_entry(false, Some(OsStr::new("0"))), Some(None));
+        assert_eq!(env_entry(true, None), Some(None));
+        assert_eq!(env_entry(true, Some(OsStr::new("1"))), Some(Some(OsStr::new("1").to_os_string())));
+    }
+
+    #[test]
+    fn prelaunch_kms_probe_runs_only_for_drm_sessions() {
+        for args in [vec!["--virtual"], vec!["--virtual", "--vulkan"]] {
+            let s = Settings::parse(&args).unwrap();
+            check_prelaunch_kms(s, |_| panic!("KMS probe must not run in headless mode"));
+        }
+        for (args, expected_patched) in [
+            (vec!["--drm"], false),
+            (vec!["--drm", "--stock"], false),
+            (vec!["--drm", "--lab-on"], true),
+            (vec!["--drm", "--lab-off"], true),
+        ] {
+            let s = Settings::parse(&args).unwrap();
+            let mut observed = None;
+            check_prelaunch_kms(s, |patched| observed = Some(patched));
+            assert_eq!(observed, Some(expected_patched), "{args:?}");
+        }
     }
 }

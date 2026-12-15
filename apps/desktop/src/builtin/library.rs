@@ -229,6 +229,7 @@ impl CustomGame {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunningShortcut {
     pub(crate) launch_id: u64,
+    #[allow(dead_code)]
     pub(crate) pid: u32,
     pub(crate) app_id: Option<u32>,
 }
@@ -1744,6 +1745,7 @@ impl Library {
     }
 
     /// Whether a game passes the advanced filters.
+    #[cfg(test)]
     fn adv_match(&self, e: &Entry, playtime: &HashMap<AppId, u64>, owns_history: bool) -> bool {
         let music = super::is_soundtrack_entry(e.owned, e.installed);
         self.adv_match_kind(e, playtime, owns_history, music)
@@ -4700,7 +4702,7 @@ impl Library {
         let steam_root = local::find_steam_root();
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let mut play = false;
-        ui::widgets::modal(ui.ctx(), egui::Id::new(("drm-notice", id))).show(ui.ctx(), |ui| {
+        ui::widgets::modal(ui.ctx(), egui::Id::unique(("drm-notice", id))).show(ui.ctx(), |ui| {
             ui.set_width(480.0);
             ui.label(w::text(icons::SHIELD, 28.0, t.accent));
             ui.label(w::text_bold(t!("Before {name} starts", name = name), 20.0, t.text));

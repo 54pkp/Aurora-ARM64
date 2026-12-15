@@ -135,6 +135,9 @@ fn prompt_key(owner: SteamId, id: AppId) -> Id {
 }
 
 pub(super) fn needs_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bool {
+    if crate::builtin::is_soundtrack_app(&app.state, &app.local, id) {
+        return false;
+    }
     if multiple(app, id) {
         return true;
     }

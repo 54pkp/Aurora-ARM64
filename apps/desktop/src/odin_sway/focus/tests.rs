@@ -708,7 +708,7 @@ async fn split_ipc_reads_survive_a_timer_and_a_late_dialog_cancels_the_switch() 
             .await;
         };
         tokio::select! {
-            state=events.run(APP,Watch::new(APP,process))=>panic!("observer ended early: {state:?}"),
+            state=events.run_with(APP,Watch::new(APP,process),false)=>panic!("observer ended early: {state:?}"),
             done=timeout(Duration::from_secs(2),scenario)=>done.unwrap(),
         };
     }

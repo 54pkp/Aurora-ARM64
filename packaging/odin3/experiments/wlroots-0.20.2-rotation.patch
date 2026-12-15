@@ -1,13 +1,17 @@
 --- a/backend/drm/atomic.c
 +++ b/backend/drm/atomic.c
-@@ -518,6 +518,13 @@
+@@ -518,6 +518,17 @@
  	}
  	atomic_add(atom, crtc->id, crtc->props.mode_id, state->mode_id);
  	atomic_add(atom, crtc->id, crtc->props.active, active);
-+	// KMS retains plane properties. Preserve rotation on cursor-only updates
-+	// and reset it on the first ordinary buffer or when disabling the plane.
++	// KMS retains plane properties across compositor switches (e.g. Gamescope
++	// leaving DRM_MODE_ROTATE_270). Always program rotation when active so
++	// ordinary composited frames reset stale KMS rotation to DRM_MODE_ROTATE_0,
++	// while still preserving rotation on cursor-only updates and resetting on
++	// plane disable.
 +	uint32_t rotation = active ? state->primary_viewport.odin_rotation : 0;
-+	if (rotation || crtc->primary->viewport.odin_rotation) {
++	if (crtc->primary->props.rotation != 0 &&
++			(active || crtc->primary->viewport.odin_rotation)) {
 +		atomic_add(atom, crtc->primary->id, crtc->primary->props.rotation,
 +			rotation ? rotation : DRM_MODE_ROTATE_0);
 +	}

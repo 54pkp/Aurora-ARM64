@@ -958,6 +958,20 @@ impl Client {
         self.send_with_review(cmd, None);
     }
 
+    /// Sign in with a saved account during initial app startup, allowing a
+    /// bounded automatic retry loop if the OS network/DNS stack is still coming up.
+    pub fn auto_login_saved(&self, account: String) {
+        let cmd = Command::LoginSaved { account };
+        match &self.tx {
+            ClientTx::Engine(tx, inbox) => {
+                let mut queued = session::Queued::new(cmd, inbox);
+                queued.auto_connect = true;
+                let _ = tx.send(queued);
+            }
+            ClientTx::Custom(tx) => { let _ = tx.send(cmd); }
+        }
+    }
+
     /// None means deliver only to the current game. Never retry as a launch.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub fn join_friend(&self, owner: SteamId, friend: SteamId, app_id: AppId, connect: String, install_dir: Option<PathBuf>) -> bool {

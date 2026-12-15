@@ -21,13 +21,12 @@
 //! * close, blur, page switch, account switch, plugin unload, fingerprint
 //!   change and revocation close the bridge and drop late frames.
 //!
-//! The real 0.1.7 declaration has no audited `bin/backend` hash, so "Always
-//! allow" is not offered for it (fail closed; compat decision K09-D3). The K07
-//! persistent path is implemented and tested with a complete synthetic
-//! declaration so a supplied backend hash can enable it without changing the
-//! bridge. The feature is behind `AURORA_DECKY_LOCAL_BRIDGE=1` for the first
-//! phase and is never active in fixtures, demos, preview profiles or
-//! non-declared plugins.
+//! The audited 0.1.7 declaration pins the frontend, launcher and `bin/backend`
+//! hashes, so verified Wine Cellar 0.1.7 sessions enable the read-only local
+//! bridge by default on real Odin 3 sessions (`AURORA_DECKY_LOCAL_BRIDGE=0`
+//! disables it as an explicit kill-switch). The bridge stays strictly
+//! fail-closed for fixtures, demos, preview profiles, collection previews,
+//! isolated probes, non-Odin sessions and non-declared or unverified plugins.
 
 mod declaration;
 mod manager;
