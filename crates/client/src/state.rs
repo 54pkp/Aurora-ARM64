@@ -221,6 +221,11 @@ impl State {
                 self.guard_error = None;
             }
             Event::GuardCodeRejected(msg) => self.guard_error = Some(msg.clone()),
+            Event::LoginCancelled => {
+                self.phase = Phase::LoggedOut;
+                self.guard_error = None;
+                self.last_error = None;
+            }
             Event::LoginFailed(msg) => {
                 *self = State { last_error: Some(msg.clone()), ..Default::default() };
             }

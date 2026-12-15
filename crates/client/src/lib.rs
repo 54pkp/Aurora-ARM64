@@ -647,6 +647,8 @@ pub enum Event {
     GuardRequired { guards: Vec<Guard> },
     GuardCodeRejected(String),
     LoginFailed(String),
+    /// The user left a pending sign-in before it completed.
+    LoginCancelled,
     /// A saved login couldn't reach Steam (no network, servers down). The
     /// login itself is fine; offline mode is possible if `offline_ready`.
     ConnectionError { account: String, message: String, offline_ready: bool },

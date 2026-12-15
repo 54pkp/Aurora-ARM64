@@ -46,7 +46,30 @@ pub struct LoginForm {
 }
 
 impl LoginForm {
+    pub(crate) fn awaiting_saved(&self, account: &str) -> bool {
+        self.signing_in.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(account))
+    }
+
+    pub(crate) fn cancel_login(&mut self) -> Command {
+        // Do not immediately request another QR challenge after cancelling Guard.
+        *self = Self {
+            account: std::mem::take(&mut self.account),
+            adding: self.adding,
+            qr_failed: self.signing_in.is_none(),
+            ..Default::default()
+        };
+        Command::CancelLogin
+    }
+
+    pub(crate) fn back_to_saved(&mut self) -> Option<Command> {
+        let pending = self.qr_requested || self.submitted;
+        *self = Self::default();
+        pending.then_some(Command::CancelLogin)
+    }
+
     pub fn on_failed(&mut self, msg: &str) {
+        self.code.clear();
+        self.qr_cache = None;
         if self.submitted {
             self.password_error = Some(msg.to_string());
         } else {
@@ -230,9 +253,7 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         ui.ctx().request_repaint();
         ui.add_space(14.0);
         if ui.link(w::text(t!("Cancel"), 12.5, t.text_dim)).clicked() {
-            app.client.send(Command::CancelLogin);
-            app.login.submitted = false;
-            app.login.signing_in = None;
+            app.client.send(app.login.cancel_login());
         }
     });
 }
@@ -421,8 +442,9 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                 if !app.saved.is_empty() {
                     ui.label(w::text("·", 12.5, t.text_faint));
                     if ui.link(w::text(t!("Saved accounts"), 12.5, t.text_dim)).clicked() {
-                        app.login.adding = false;
-                        app.login.password_error = None;
+                        if let Some(cmd) = app.login.back_to_saved() {
+                            app.client.send(cmd);
+                        }
                     }
                 }
             });
@@ -607,8 +629,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
 
     ui.add_space(8.0);
     if ui.link(w::text(t!("Cancel"), 13.0, t.text_dim)).clicked() {
-        app.client.send(Command::CancelLogin);
-        app.login.submitted = false;
+        app.client.send(app.login.cancel_login());
     }
 
     if code.is_some() && osk_open {
@@ -625,6 +646,36 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
 mod tests {
     use super::*;
     use crate::bigpicture::login::OskKey;
+
+    #[test]
+    fn stale_failure_cannot_reopen_a_cancelled_or_replaced_saved_account() {
+        let mut form = LoginForm { signing_in: Some("Alice".into()), ..Default::default() };
+        assert!(form.awaiting_saved("alice"));
+        let _ = form.cancel_login();
+        assert!(!form.awaiting_saved("Alice"));
+        assert!(!form.qr_failed); // opening Add Account later should offer a fresh QR
+        form.signing_in = Some("Bob".into());
+        assert!(!form.awaiting_saved("Alice"));
+        assert!(form.awaiting_saved("Bob"));
+    }
+
+    #[test]
+    fn returning_to_saved_accounts_cancels_once_and_forgets_the_form() {
+        let mut form = LoginForm {
+            account: "fixture".into(), password: "dummy".into(), code: "ABCDE".into(),
+            qr_requested: true, adding: true, qr_cache: Some(("synthetic".into(), vec![true], 1)),
+            ..Default::default()
+        };
+        assert!(matches!(form.back_to_saved(), Some(Command::CancelLogin)));
+        assert!(form.back_to_saved().is_none());
+        assert!(form.account.is_empty() && form.password.is_empty() && form.code.is_empty());
+        assert!(form.qr_cache.is_none() && !form.adding && !form.qr_requested && !form.qr_failed);
+        form.submitted = true;
+        form.adding = true;
+        form.code = "ABC".into();
+        assert!(matches!(form.cancel_login(), Command::CancelLogin));
+        assert!(form.adding && form.qr_failed && !form.submitted && form.code.is_empty());
+    }
 
     #[test]
     fn saved_picker_keeps_offline_only_for_the_previous_account() {

@@ -309,22 +309,17 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                         app.login.bp_forget_confirm = None;
                     } else {
                         match screen_kind {
-                            LoginScreen::Guard => {
-                                app.client.send(Command::CancelLogin);
-                                app.login.submitted = false;
-                            }
-                            LoginScreen::Splash => {
-                                app.client.send(Command::CancelLogin);
-                                app.login.submitted = false;
-                                app.login.signing_in = None;
+                            LoginScreen::Guard | LoginScreen::Splash => {
+                                app.client.send(app.login.cancel_login());
                             }
                             LoginScreen::ConnectionError => {
                                 app.login.connection_error = None;
                                 app.state.last_error = None;
                             }
                             LoginScreen::Form if !app.saved.is_empty() => {
-                                app.login.adding = false;
-                                app.login.password_error = None;
+                                if let Some(cmd) = app.login.back_to_saved() {
+                                    app.client.send(cmd);
+                                }
                                 app.state.last_error = None;
                             }
                             _ => {}
@@ -957,8 +952,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
             f.app.client.send(Command::SubmitCode(std::mem::take(&mut f.app.login.code)));
         }
         if pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
-            f.app.client.send(Command::CancelLogin);
-            f.app.login.submitted = false;
+            f.app.client.send(f.app.login.cancel_login());
         }
         Some(guard_code_id())
     } else {
@@ -966,8 +960,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
         let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
         let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, 54.0 * s));
         if pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
-            f.app.client.send(Command::CancelLogin);
-            f.app.login.submitted = false;
+            f.app.client.send(f.app.login.cancel_login());
         }
         Some(guard_cancel_id())
     }
@@ -1140,9 +1133,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
     let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, 52.0 * s));
     if pill_btn(bp, ui, f, splash_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
-        f.app.client.send(Command::CancelLogin);
-        f.app.login.submitted = false;
-        f.app.login.signing_in = None;
+        f.app.client.send(f.app.login.cancel_login());
     }
 
     Some(splash_cancel_id())
@@ -1457,8 +1448,9 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         let saved_w = (paint::text_width(&p, t!("Saved accounts"), w::font_semibold(17.0 * s)) + 44.0 * s).max(180.0 * s);
         let saved_r = Rect::from_min_size(pos2(kbd_r.right() + 12.0 * s, y), vec2(saved_w, 44.0 * s));
         if compact_btn(bp, ui, f, form_saved_btn_id(), saved_r, Some(icons::USERS), t!("Saved accounts"), false) {
-            f.app.login.adding = false;
-            f.app.login.password_error = None;
+            if let Some(cmd) = f.app.login.back_to_saved() {
+                f.app.client.send(cmd);
+            }
             f.app.state.last_error = None;
         }
     }

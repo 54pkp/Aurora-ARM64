@@ -82,20 +82,105 @@ impl Queued {
     }
 }
 struct Cmds {
+    deferred: std::collections::VecDeque<Queued>,
     rx: mpsc::UnboundedReceiver<Queued>,
     cloud: CloudInbox,
     auto_downloads: bool,
 }
 
 impl Cmds {
+    // Poll the command queue before a slow network step, including when a
+    // reply and a cancellation are both ready. Keep the complete queued
+    // metadata for other commands; never move it to a replacement login.
+    async fn login_wait<F: std::future::Future>(
+        &mut self, next: &mut Option<Command>, step: F,
+    ) -> Result<F::Output, Error> {
+        use std::task::Poll;
+        let mut step = std::pin::pin!(step);
+        std::future::poll_fn(|cx| {
+            loop {
+                match self.rx.poll_recv(cx) {
+                    Poll::Pending => return step.as_mut().poll(cx).map(Ok),
+                    Poll::Ready(Some(item)) => match item.command {
+                        Command::CancelLogin | Command::LoginPassword { .. } | Command::LoginSaved { .. }
+                        | Command::StartOffline { .. } | Command::LoginQr => *next = Some(item.command),
+                        _ => {
+                            self.deferred.push_back(item);
+                            continue;
+                        }
+                    },
+                    Poll::Ready(None) => {}
+                }
+                return Poll::Ready(Err(Error::Other("Login cancelled".into())));
+            }
+        }).await
+    }
+
     async fn recv(&mut self) -> Option<Queued> {
-        let cmd = self.rx.recv().await;
+        let cmd = match self.deferred.pop_front() {
+            Some(item) => Some(item),
+            None => self.rx.recv().await,
+        };
         if let Some(Queued { command: Command::SetAutoDownloads(on), .. }) = &cmd {
             self.auto_downloads = *on;
         }
         cmd
     }
 }
+
+#[cfg(test)]
+mod login_wait_tests {
+    use super::*;
+    use std::future::{Future, pending, ready};
+    use std::task::{Context, Poll, Waker};
+
+    fn commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, deferred: Default::default() })
+    }
+
+    #[test]
+    fn cancel_or_switch_wins_over_ready_login_and_drops_a_stalled_step() {
+        let (tx, mut cmds) = commands();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut next = None;
+        let inbox = cmds.cloud.clone();
+        let owner = std::sync::Arc::new(());
+        let held = owner.clone();
+        {
+            let mut step = std::pin::pin!(cmds.login_wait(&mut next, async move {
+                pending::<()>().await;
+                drop(held);
+            }));
+            assert!(step.as_mut().poll(&mut cx).is_pending());
+            tx.send(Queued::new(Command::CancelLogin, &inbox)).unwrap();
+            assert!(matches!(step.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+        assert!(matches!(next.take(), Some(Command::CancelLogin)));
+        tx.send(Queued::new(Command::StartOffline { account: "cached".into() }, &inbox)).unwrap();
+        let committed = std::cell::Cell::new(false);
+        let result = std::pin::pin!(cmds.login_wait(&mut next, async { committed.set(true) })).poll(&mut cx);
+        assert!(matches!(result, Poll::Ready(Err(_))));
+        assert!(!committed.get());
+        assert!(matches!(next, Some(Command::StartOffline { account }) if account == "cached"));
+    }
+
+    #[test]
+    fn guard_input_is_not_lost_and_shutdown_cancels_without_another_login() {
+        let (tx, mut cmds) = commands();
+        let mut next = None;
+        let mut cx = Context::from_waker(Waker::noop());
+        tx.send(Queued::new(Command::SubmitCode("TEST".into()), &cmds.cloud)).unwrap();
+        assert!(matches!(std::pin::pin!(cmds.login_wait(&mut next, ready(7))).poll(&mut cx), Poll::Ready(Ok(7))));
+        assert!(matches!(std::pin::pin!(cmds.recv()).poll(&mut cx),
+            Poll::Ready(Some(Queued { command: Command::SubmitCode(code), .. })) if code == "TEST"));
+        drop(tx);
+        assert!(matches!(std::pin::pin!(cmds.login_wait(&mut next, pending::<()>())).poll(&mut cx), Poll::Ready(Err(_))));
+        assert!(next.is_none());
+    }
+}
+
 
 // A single FIFO carries both edges. A short game can start and exit before
 // this loop next runs. Separate channels would let exit overtake startup.
@@ -326,7 +411,7 @@ fn handle_storage_command(
 }
 
 pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox) {
-    let mut cmds = Cmds { rx, auto_downloads: true, cloud };
+    let mut cmds = Cmds { rx, auto_downloads: true, cloud, deferred: Default::default() };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -348,6 +433,11 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         let login = match cmd {
             Command::LoginPassword { account, password } => Login::Password { account, password },
             Command::LoginQr => Login::Qr,
+            Command::CancelLogin => {
+                // A network error may already be in the UI queue.
+                sink(Event::LoginCancelled);
+                continue;
+            }
             Command::LoginSaved { account } => match store::credentials(&account) {
                 // No token in the credential store (none on this system, or
                 // it was cleared): the password is needed again.
@@ -382,11 +472,13 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         };
         sink(Event::Connecting);
         let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
+        cmds.deferred.clear();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { storage_floor = crate::download::held::ticket(); }
         match outcome {
             Ok(reason) => sink(Event::LoggedOut { reason }),
-            Err(_) if next.is_some() => {} // replaced by a newer login
+            Err(_) if cmds.rx.is_closed() => return,
+            Err(_) if next.is_some() => {} // cancelled or replaced; dispatch the queued command above
             Err(e) if saved.is_some() && is_network(&e) => {
                 let Some(a) = saved else { continue };
                 tracing::warn!("can't reach Steam for {}: {e}", a.account_name);
@@ -447,6 +539,43 @@ struct Logon {
     public_ip: u32,
 }
 
+// A QR login can start without an id. Never replace an already known
+// account with a different one or persist id zero as a confirmed login.
+fn confirmed_login(expected: SteamId, reply: Option<SteamId>) -> Option<SteamId> {
+    let id = reply.filter(|&id| id != 0).unwrap_or(expected);
+    (id != 0 && (expected == 0 || login_events::same_login(expected, id))).then_some(id)
+}
+
+fn current_sign_in(attempt: &store::SavedAccount, saved: &store::SavedAccount) -> bool {
+    login_events::same_login(attempt.steam_id, saved.steam_id)
+        && attempt.account_name.eq_ignore_ascii_case(&saved.account_name)
+        && !attempt.refresh_token.is_empty()
+        && attempt.refresh_token == saved.refresh_token
+}
+
+#[test]
+fn login_owner_must_match_and_old_denials_do_not_forget_new_sign_ins() {
+    assert_eq!(confirmed_login(0, Some(10)), Some(10));
+    assert_eq!(confirmed_login(0, None), None);
+    assert_eq!(confirmed_login(10, None), Some(10));
+    assert_eq!(confirmed_login(10, Some(20)), None);
+    let mut old = store::SavedAccount {
+        steam_id: 10, account_name: "alice".into(), refresh_token: "synthetic".into(),
+        persona_name: String::new(), avatar_hash: None, guard_data: None,
+    };
+    let mut current = old.clone();
+    current.account_name = "ALICE".into();
+    assert!(current_sign_in(&old, &current));
+    current.steam_id = 20;
+    assert!(!current_sign_in(&old, &current));
+    current.steam_id = 10;
+    current.refresh_token = "replaced".into();
+    assert!(!current_sign_in(&old, &current));
+    current.refresh_token.clear();
+    old.refresh_token.clear();
+    assert!(!current_sign_in(&old, &current));
+}
+
 /// `ClientLogon` with the saved refresh token, on a fresh connection.
 async fn logon(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount) -> Result<Logon, Error> {
     let device = Device::default();
@@ -475,12 +604,16 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
     let reply = wait_for(events, emsg::CLIENT_LOGON_RESPONSE).await?;
     let resp: CMsgClientLogonResponse = reply.body()?;
     if resp.eresult() != eresult::OK {
-        if matches!(resp.eresult(), eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED) {
+        // A rejected request must not forget a different or renewed saved sign-in.
+        if matches!(resp.eresult(), eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED)
+            && store::credentials(&account.account_name).is_some_and(|saved| current_sign_in(account, &saved))
+        {
             store::remove(&account.account_name);
         }
         return Err(net::Error::EResult(resp.eresult(), String::new()).into());
     }
-    let steam_id = reply.header.steamid.filter(|&s| s != 0).unwrap_or(account.steam_id);
+    let steam_id = confirmed_login(account.steam_id, reply.header.steamid)
+        .ok_or_else(|| Error::Other("Steam could not confirm the selected account. Sign in again.".into()))?;
     conn.set_session(steam_id, reply.header.client_sessionid());
     let public_ip = match resp.public_ip.as_ref().and_then(|ip| ip.ip.as_ref()) {
         Some(c_msg_ip_address::Ip::V4(v)) => *v,
@@ -499,19 +632,20 @@ async fn reconnect(account: store::SavedAccount) -> Result<(Connection, net::con
 
 async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>, storage: &SharedStorageJobs) -> Result<String, Error> {
     if let Login::Offline(account) = &login {
+        cmds.login_wait(next, std::future::ready(())).await?;
         if offline::load_account_for(account.steam_id, &account.account_name).is_none() {
             return Err(Error::Other("This account hasn't signed in online on this PC yet, so it can't start in offline mode.".into()));
         }
-        return online(None, cmds, sink, account, storage).await;
+        return online(None, cmds, sink, account, storage, next).await;
     }
-    let (conn, mut events) = connect_any().await?;
+    let (conn, mut events) = cmds.login_wait(next, connect_any()).await??;
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })?;
     let device = Device::default();
 
     let account = match login {
         Login::Saved(saved) | Login::Offline(saved) => saved,
         Login::Qr => {
-            let mut pending = auth::begin_qr(&conn, &device).await?;
+            let mut pending = cmds.login_wait(next, auth::begin_qr(&conn, &device)).await??;
             let Some(tokens) = guard_flow(&conn, &mut pending, cmds, sink, next).await? else {
                 return Err(Error::Other("Login cancelled".into()));
             };
@@ -526,7 +660,9 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         }
         Login::Password { account, password } => {
             let guard_data = store::credentials(&account).and_then(|a| a.guard_data);
-            let mut pending = auth::begin(&conn, &account, &password, guard_data, &device).await?;
+            let mut pending = cmds.login_wait(
+                next, auth::begin(&conn, &account, &password, guard_data, &device),
+            ).await??;
             drop(password);
             let Some(tokens) = guard_flow(&conn, &mut pending, cmds, sink, next).await? else {
                 return Err(Error::Other("Login cancelled".into()));
@@ -542,9 +678,10 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         }
     };
 
-    let info = logon(&conn, &mut events, &account).await?;
+    let info = cmds.login_wait(next, logon(&conn, &mut events, &account)).await??;
+    let account = store::SavedAccount { steam_id: info.steam_id, ..account };
     store::upsert(account.clone());
-    online(Some((conn, events, info)), cmds, sink, &account, storage).await
+    online(Some((conn, events, info)), cmds, sink, &account, storage, next).await
 }
 
 async fn guard_flow(
@@ -564,7 +701,7 @@ async fn guard_flow(
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Some(t) = pending.poll(conn).await? {
+                if let Some(t) = cmds.login_wait(next, pending.poll(conn)).await?? {
                     return Ok(Some(t));
                 }
                 if pending.challenge_url != shown_url {
@@ -575,17 +712,17 @@ async fn guard_flow(
                 }
             }
             cmd = cmds.recv() => match cmd.map(|item| item.command) {
-                Some(Command::SubmitCode(code)) => match pending.submit_code(conn, &code).await {
+                Some(Command::SubmitCode(code)) => match cmds.login_wait(next, pending.submit_code(conn, &code)).await? {
                     Ok(()) => {
-                        if let Some(t) = pending.poll(conn).await? {
+                        if let Some(t) = cmds.login_wait(next, pending.poll(conn)).await?? {
                             return Ok(Some(t));
                         }
                     }
                     Err(e) => sink(Event::GuardCodeRejected(e.to_string())),
                 },
-                Some(Command::CancelLogin) | None => return Ok(None),
-                Some(c @ (Command::LoginPassword { .. } | Command::LoginSaved { .. }
-                    | Command::StartOffline { .. } | Command::LoginQr)) => {
+                None => return Ok(None),
+                Some(c @ (Command::CancelLogin | Command::LoginPassword { .. }
+                    | Command::LoginSaved { .. } | Command::StartOffline { .. } | Command::LoginQr)) => {
                     *next = Some(c);
                     return Ok(None);
                 }
@@ -839,6 +976,7 @@ async fn online(
     sink: &Sink,
     account: &store::SavedAccount,
     storage: &SharedStorageJobs,
+    next_login: &mut Option<Command>,
 ) -> Result<String, Error> {
     // Workers outlive their spawning future. Revoke this generation on every
     // exit, before run() announces the end of the login. Reconnects stay here.
@@ -1238,13 +1376,25 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
-                Some(Command::LogOut) => {
+                // A success may already have crossed the login boundary
+                // when the picker sends Cancel or another explicit selection.
+                Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginSaved { .. }
+                    | Command::LoginPassword { .. } | Command::StartOffline { .. })) => {
+                    if !matches!(c, Command::LogOut | Command::CancelLogin) {
+                        *next_login = Some(c);
+                    }
                     st.record_active_unconnected_play();
                     let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                     return Ok("Logged out".into());
                 }
                 Some(Command::GoOnline) => {
                     if st.link != Link::Online && reconnecting.is_none() {
+                        // Offline mode needs a verified local catalog, not a live credential.
+                        // Do not send an empty token or lose access to that account on rejection.
+                        if account.refresh_token.is_empty() {
+                            sink(Event::Error("No saved sign-in is available. Sign out and sign in again to go online.".into()));
+                            continue;
+                        }
                         st.from_offline = st.link == Link::Offline;
                         retry_at = Some(tokio::time::Instant::now());
                     }
@@ -2506,9 +2656,8 @@ async fn online(
                     _ => 1,
                 };
                 st.set_link(Link::Reconnecting { attempt, retry_in: 0 }, sink);
-                let mut acc = store::find(&st.account).unwrap_or_else(|| account.clone());
-                acc.refresh_token = st.refresh_token.clone();
-                reconnecting = Some(Box::pin(reconnect(acc)));
+                // Keep the name, id and credential from a single confirmed sign-in.
+                reconnecting = Some(Box::pin(reconnect(account.clone())));
             }
             result = wait_reconnect(&mut reconnecting), if reconnecting.is_some() => {
                 reconnecting = None;

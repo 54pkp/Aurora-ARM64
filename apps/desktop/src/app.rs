@@ -742,6 +742,11 @@ impl SteamApp {
         let popups = self.refresh_popups();
         self.toasts.retain(|t| t.until > now);
         while let Ok(e) = self.events.try_recv() {
+            // A previous saved login can fail after Cancel or a newer
+            // selection. Drop it before offline_ui can reopen that account.
+            if matches!(&e, Event::ConnectionError { account, .. } if !self.login.awaiting_saved(account)) {
+                continue;
+            }
             // Compare against the previous identity before applying the event.
             let switched = matches!(&e, Event::LoggedIn { steam_id, .. }
                 if self.state.steam_id != 0 && self.state.steam_id != *steam_id);
@@ -801,10 +806,14 @@ impl SteamApp {
             match &e {
                 Event::LoggedIn { account, .. } => {
                     self.cancel_steam_handoffs();
-                    if !self.demo {
-                        self.prefs.auto_login = Some(account.clone());
+                    // A late success can precede the queued switch. Preserve
+                    // the new selection until its own result arrives.
+                    if self.login.signing_in.is_none() || self.login.awaiting_saved(account) {
+                        if !self.demo {
+                            self.prefs.auto_login = Some(account.clone());
+                        }
+                        self.login = Default::default();
                     }
-                    self.login = Default::default();
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
@@ -830,7 +839,11 @@ impl SteamApp {
                     self.toast(now, i18n::t!("Your cart change hasn't been confirmed. Reload to check it."), "");
                 }
                 Event::LoginFailed(msg) => {
-                    self.prefs.auto_login = None;
+                    // A background QR refresh or a different account failing
+                    // must not erase the saved offline account selection.
+                    if self.prefs.auto_login.as_deref().is_some_and(|last| self.login.awaiting_saved(last)) {
+                        self.prefs.auto_login = None;
+                    }
                     self.saved = client::store::load();
                     self.login.on_failed(msg);
                 }
