@@ -41,12 +41,16 @@ jobs:
           root="$RUNNER_TEMP/fixture"
           mkdir "$root"
           tar -xzf "$box/Aurora-Linux-aarch64.tar.gz" --no-same-owner -C "$root"
-          cp tools/odin3-wayland-ui/{check.py,Dockerfile} "$root/"
-          python3 -I -B tools/odin3-wayland-ui/test_check.py
+          cp tools/odin3-wayland-ui/{check.py,test_check.py,Dockerfile} "$root/"
+          cp apps/desktop/src/bigpicture/odin/pinyin_probe.rs "$root/"
+          jq --arg tested_by "$GITHUB_SHA" '{release_sha: .head_sha, run_id: .id, tested_by: $tested_by}' \
+            "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/revisions.json"
       - name: Build an isolated Sway test environment
         run: |
           docker build --tag aurora-wayland-ci "$RUNNER_TEMP/fixture"
-      - name: Require all four journeys at both resolutions on a native Wayland surface
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint /usr/bin/python3 aurora-wayland-ci -I -B /ci/tools/odin3-wayland-ui/test_check.py
+      - name: Require all five journeys at both resolutions on a native Wayland surface
         id: demo-check
         run: |
           set -euo pipefail
@@ -55,14 +59,29 @@ jobs:
             size=$1
             out="$RUNNER_TEMP/captures/$size"
             mkdir -p "$out"
+            cp "$RUNNER_TEMP/revisions.json" "$out/" || exit 1
             id=$(docker create --network none --cap-drop ALL --security-opt no-new-privileges \
                    --pids-limit 512 --memory=4g --shm-size=256m aurora-wayland-ci "$size")
             trap 'docker rm -f "$id" >/dev/null' EXIT
             rc=0
             timeout -k 8s 240s docker start -a "$id" || rc=$?
             docker cp "$id:/evidence/." "$out/" || exit 1
+            python3 -I -B - "$out" <<'PY' || exit 1
+          from pathlib import Path
+          import hashlib, json, sys
+          root = Path(sys.argv[1])
+          result = json.loads((root / "result.json").read_bytes())
+          checksums = {p.stem: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob("*.png")}
+          if checksums != result["screens"]:
+              raise SystemExit("screenshot digest mismatch")
+          PY
             test "$rc" = 0 && test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0 &&
-              jq -e '.ok and .native_wayland and (.screens | length == 11)' "$out/result.json"
+              jq -e --arg size "$size" '
+                .ok == true and .stage == "complete" and .native_wayland == true and
+                .size == (if $size == "720" then [1280,720] else [1920,1080] end) and
+                .steps == 77 and .presented == 72 and .released == 5 and
+                (.screens | length == 11)
+              ' "$out/result.json"
           )
           for size in 720 1080; do
             check_screen "$size" || result=1
@@ -76,5 +95,6 @@ jobs:
           retention-days: 5
           if-no-files-found: warn
           path: |
+            ${{ runner.temp }}/captures/*/revisions.json
             ${{ runner.temp }}/captures/*/result.json
             ${{ runner.temp }}/captures/*/*.png

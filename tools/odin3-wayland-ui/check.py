@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import re
 import socket
-import struct
+import io
 import subprocess
 import sys
 import tempfile
 import time
+
+from PIL import Image
 
 RUN = Path("/tmp/run")
 OUT = Path("/evidence")
@@ -28,6 +30,8 @@ ROUTES = {
     "quick": [("guide", "guide"), ("quick", "system"), ("prev", "decky"), ("quick", "closed")],
     "menu": [("guide", "guide"), ("home", "home"), ("next", "library"),
              ("quick", "system"), ("next", "performance"), ("back", "library"), ("guide", "closed")],
+    "tabs": [("guide", "guide"), ("home", "home"), ("next", "library"),
+             ("prev", "home"), ("back", "closed")],
     "pinyin": [("guide", "guide"), ("home", "home"), ("next", "library"),
                *(("ime", "ime-" + label) for label in IME), ("guide", "closed")],
     "languages": [("guide", "guide"), ("home", "home"),
@@ -44,9 +48,22 @@ def require(value, message):
 
 
 def png(image):
-    require(len(image) > 1024 and image.startswith(b"\x89PNG\r\n\x1a\n")
-            and image[12:16] == b"IHDR", "empty screen")
-    return struct.unpack_from(">II", image, 16)
+    require(1024 < len(image) <= 16 * 1024 * 1024, "invalid screenshot length")
+    try:
+        with Image.open(io.BytesIO(image), formats=["PNG"]) as picture:
+            require(picture.size in {(1280, 720), (1920, 1080)}, "invalid screen size")
+            picture.verify()
+        with Image.open(io.BytesIO(image), formats=["PNG"]) as picture:
+            # A valid header or different timestamps on an empty surface
+            # cannot demonstrate that the compositor showed any UI.
+            picture.load()
+            gray = picture.convert("L")
+            dark, light = gray.getextrema()
+            require(light - dark >= 32 and sum(n > 0 for n in gray.histogram()) >= 12,
+                    "blank screenshot")
+            return picture.size
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise RuntimeError("broken PNG") from None
 
 
 def record(label, env, output, size):
@@ -94,7 +111,32 @@ def read(log):
 
 
 def stages(log):
-    return re.findall(rb"aurora-layer-probe: ([a-z-]+)\r?\n", read(log))
+    known = {label.encode("ascii") for steps in ROUTES.values() for _, label in steps}
+    known.update((b"ime-moving", b"page"))
+    return [label for label in re.findall(rb"^aurora-layer-probe: ([a-z-]+)\r?\n", read(log), re.M)
+            if label in known]
+
+
+# Drawing a page emits "probe" before it is submitted. Require the matching
+# wp_presentation event, or the two worker teardown markers on close.
+EVENT = re.compile(rb"^aurora-layer-(ui|present|release): ([a-z-]+) ([0-9]{1,20})\r?\n", re.M)
+
+
+def confirmed(raw, label, since):
+    target = label.encode("ascii")
+    expected = [(b"ui", target)]
+    if target == b"closed":
+        expected.extend([(b"release", b"unmap"), (b"release", b"destroy")])
+    else:
+        expected.append((b"present", target))
+    for kind, stage, stamp in EVENT.findall(raw):
+        when = int(stamp)
+        if when >= since and (kind, stage) == expected[0]:
+            since = when
+            expected.pop(0)
+            if not expected:
+                return True
+    return False
 
 
 def hints(log):
@@ -146,10 +188,13 @@ def trial(size, info, server_log, log):
                 for route, steps in ROUTES.items():
                     for key, target in steps:
                         info["stage"] = route + "/" + target
-                        begin = len(stages(log))
+                        cursor = os.fstat(log.fileno()).st_size
+                        since = time.monotonic_ns()
                         pad.send(key.encode("ascii"))
-                        wait(lambda: target.encode() in stages(log)[begin:], 18, app, compositor)
+                        wait(lambda: confirmed(os.pread(log.fileno(), 2**18, cursor), target, since),
+                             18, app, compositor)
                         info["steps"] += 1
+                        info["released" if target == "closed" else "presented"] += 1
                         record(target, env, info["screens"], size)
                         time.sleep(0.36 if target == "closed" else 0.12)
                     print("Completed", route, len(steps), flush=True)
@@ -162,12 +207,16 @@ def main():
     size = {"1080": (1920,1080), "720": (1280,720)}.get(sys.argv[1] if len(sys.argv) == 2 else "")
     if not size:
         return 2
-    info = dict(mode="headless-sway", size=list(size), ok=False, screens={}, steps=0, stage="boundary")
+    info = dict(mode="headless-sway", size=list(size), ok=False, screens={}, steps=0,
+                presented=0, released=0, stage="boundary")
     with tempfile.TemporaryFile() as server, tempfile.TemporaryFile() as app:
         try:
             trial(size, info, server, app)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             info["error"] = str(e) if type(e) is RuntimeError else type(e).__name__
+            info["events"] = {kind: len(re.findall(rb"^aurora-layer-" + kind.encode("ascii")
+                                                  + rb": [a-z-]+ [0-9]+\r?\n", read(app), re.M))
+                              for kind in ("ui", "present", "release")}
             info["app_hints"], info["compositor_hints"] = hints(app), hints(server)
             info["labels"] = [v.decode("ascii") for v in stages(app)[-5:]]
     print(json.dumps(info, sort_keys=True))
