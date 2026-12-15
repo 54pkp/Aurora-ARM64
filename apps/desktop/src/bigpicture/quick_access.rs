@@ -690,7 +690,7 @@ fn live_banner(
     download: Option<&DownloadStatus>,
 ) -> bool {
     if let Some(id) = playing {
-        running_game(rows, f, id);
+        running_game(rows, &f.app.state, id);
         let view = rows.button(Id::unique(("bp-qa-view", id)), icons::PLAY, t!("View game"), "", false);
         let armed = stop.armed(id, f.now);
         let label = if armed { t!("Select again to stop") } else { t!("Stop game") };

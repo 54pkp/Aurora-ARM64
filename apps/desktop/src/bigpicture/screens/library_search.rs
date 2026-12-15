@@ -43,26 +43,54 @@ fn separator(ch: char) -> bool {
     ch.is_whitespace()
         || matches!(
             ch,
-            '-' | '_' | '–' | '—' | ':' | '.' | '·' | '・' | '\'' | '’' | '(' | ')' | '[' | ']' | '【' | '】' | '®' | '™'
+            '-' | '_' | '–' | '—' | ':' | '.' | '·' | '・' | '\'' | '‘' | '’' | '(' | ')' | '[' | ']' | '【' | '】' | '®' | '™'
         )
 }
 
 struct Term {
     key: String,
+    // Sorted byte offsets in `key` where the query had a separator (such as
+    // a Pinyin apostrophe), preventing one Hanzi syllable from spanning it.
+    breaks: Vec<usize>,
     skip_separators: bool,
     has_latin: bool,
 }
 
 impl Term {
     fn new(raw: &str) -> Self {
-        let mut key: String = folded(raw).collect();
+        let mut key = String::new();
+        let mut breaks = Vec::new();
+        let mut pending_break = false;
+        for ch in folded(raw) {
+            if separator(ch) {
+                if !key.is_empty() {
+                    pending_break = true;
+                }
+            } else {
+                if pending_break {
+                    breaks.push(key.len());
+                    pending_break = false;
+                }
+                key.push(ch);
+            }
+        }
         // A punctuation-only query still searches for that punctuation.
-        let skip_separators = key.chars().any(|ch| !separator(ch));
-        if skip_separators {
-            key.retain(|ch| !separator(ch));
+        let skip_separators = !key.is_empty();
+        if !skip_separators {
+            key = folded(raw).collect();
+        } else if pending_break {
+            breaks.push(key.len());
         }
         let has_latin = key.bytes().any(|b| b.is_ascii_lowercase());
-        Self { key, skip_separators, has_latin }
+        Self { key, breaks, skip_separators, has_latin }
+    }
+
+    fn next_break(&self, at: usize) -> (usize, bool) {
+        let idx = self.breaks.partition_point(|&b| b <= at);
+        match self.breaks.get(idx) {
+            Some(&b) => (b, true),
+            None => (self.key.len(), false),
+        }
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -103,16 +131,35 @@ impl Term {
                     }
                     next.push(at + ch.len_utf8());
                 }
+                if readings.is_empty() {
+                    continue;
+                }
+                let (limit, has_break) = self.next_break(at);
+                let seg = &self.key[at..limit];
                 for (_, code) in readings {
-                    if rest.as_bytes()[0] != code.as_bytes()[0] {
+                    if seg.as_bytes()[0] != code.as_bytes()[0] {
                         continue;
                     }
-                    // The last syllable may still be incomplete while typing.
-                    if code.starts_with(rest) {
+                    // Without a following separator, the last syllable may still be incomplete.
+                    if !has_break && code.starts_with(seg) {
+                        return true;
+                    }
+                    if at + 1 == self.key.len() {
                         return true;
                     }
                     next.push(at + 1); // ASCII initial
-                    if rest.starts_with(code.as_ref()) {
+                    if matches!(code.as_bytes(), [b'z' | b'c' | b's', b'h', ..])
+                        && matches!(seg.as_bytes(), [_, b'h', ..])
+                    {
+                        if at + 2 == self.key.len() {
+                            return true;
+                        }
+                        next.push(at + 2); // Digraph initial (zh/ch/sh)
+                    }
+                    if seg.starts_with(code.as_ref()) {
+                        if at + code.len() == self.key.len() {
+                            return true;
+                        }
                         next.push(at + code.len());
                     }
                 }
@@ -220,5 +267,145 @@ mod tests {
         let title = "重".repeat(96);
         assert!(Query::new(&"chongzhong".repeat(48)).matches(&title));
         assert!(!Query::new(&"z".repeat(97)).matches(&title));
+    }
+
+    #[test]
+    fn repeated_polyphones_with_digraphs_and_breaks_stay_bounded() {
+        let title = "重".repeat(96);
+        assert!(Query::new(&"chzh".repeat(48)).matches(&title));
+        assert!(!Query::new(&"chzh".repeat(49)).matches(&title));
+        assert!(Query::new(&"zh'".repeat(96)).matches(&title));
+        assert!(!Query::new(&"zh'".repeat(97)).matches(&title));
+    }
+
+    #[test]
+    fn digraph_pinyin_initials_match_abbreviations_and_mixed_queries() {
+        for key in ["chq", "zhq", "chqing", "zhqing", "ＣＨＱ", "ZHq", "ch'q", "zh'q"] {
+            assert!(Query::new(key).matches("重庆"), "{key}");
+        }
+        for key in ["shq", "zhch", "chz", "chongz"] {
+            assert!(!Query::new(key).matches("重庆"), "{key}");
+        }
+
+        for key in ["lch", "lch2", "liech2", "ch2"] {
+            assert!(Query::new(key).matches("列车2"), "{key}");
+        }
+        for key in ["lch3", "lzh2", "lsh2", "zh2"] {
+            assert!(!Query::new(key).matches("列车2"), "{key}");
+        }
+        assert!(Query::new("xhliech2").matches("星河列车2"));
+        assert!(Query::new("xhlch2").matches("星河列车2"));
+        assert!(Query::new("chTest").matches("车：Test"));
+        assert!(Query::new("chq").matches("车庆"));
+        assert!(!Query::new("zhq").matches("车庆"));
+        assert!(!Query::new("chq").matches("西庆"));
+
+        for key in ["shh", "shhe", "sh'h", "sh河", "s'h", "sh'", "shan'"] {
+            assert!(Query::new(key).matches("山河"), "{key}");
+        }
+        for key in ["chh", "zhh", "shx"] {
+            assert!(!Query::new(key).matches("山河"), "{key}");
+        }
+        for key in ["chzh", "zhch", "chch", "zhzh", "chongzh", "zhongch"] {
+            assert!(Query::new(key).matches("重重"), "{key}");
+        }
+        assert!(!Query::new("chzhch").matches("重重"));
+        assert!(Query::new("chzhch").matches("重重重"));
+
+        // Non-digraph z/c/s readings must not match zh/ch/sh digraphs.
+        for key in ["sh", "s'h", "san'he", "sanh", "san'"] {
+            assert!(Query::new(key).matches("三河"), "{key}");
+        }
+        for key in ["shh", "shhe", "sh'h", "sh河"] {
+            assert!(!Query::new(key).matches("三河"), "{key}");
+        }
+        for key in ["sh'", "sa'", "s'an", "sa'n"] {
+            assert!(!Query::new(key).matches("三"), "{key}");
+        }
+        for key in ["cq", "c'q", "ciq", "ci'q", "ci'"] {
+            assert!(Query::new(key).matches("次庆"), "{key}");
+        }
+        for key in ["chq", "ch'q", "chqing"] {
+            assert!(!Query::new(key).matches("次庆"), "{key}");
+        }
+        assert!(!Query::new("ch'").matches("次"));
+        for key in ["zq", "z'q", "ziq", "zi'q", "zi'"] {
+            assert!(Query::new(key).matches("自庆"), "{key}");
+        }
+        for key in ["zhq", "zh'q", "zhqing"] {
+            assert!(!Query::new(key).matches("自庆"), "{key}");
+        }
+        assert!(!Query::new("zh'").matches("自"));
+    }
+
+    #[test]
+    fn query_separators_enforce_pinyin_syllable_boundaries_without_breaking_latin() {
+        for key in ["xi'an", "xi’an", "xi‘an", "xi＇an", "西‘an", "xi-an", "x'a", "xi'a", "xi'", "x'a'", "xi'a'", "xi'an'"] {
+            assert!(Query::new(key).matches("西安"), "{key}");
+        }
+        assert!(!Query::new("xi'an").matches("西"));
+        assert!(!Query::new("xi'an").matches("星安"));
+        assert!(Query::new("xian").matches("先"));
+        assert!(!Query::new("xi'an").matches("先"));
+        assert!(!Query::new("xi‘an").matches("先"));
+        for key in ["a'", "an'"] {
+            assert!(Query::new(key).matches("安"), "{key}");
+        }
+        assert!(!Query::new("a'n").matches("安"));
+
+        for key in ["nv'lü", "nü'lü", "nü'lv", "nü'", "nv'", "--nü''lü--"] {
+            assert!(Query::new(key).matches("女旅"), "{key}");
+        }
+        assert!(!Query::new("--nü''lü--").matches("女"));
+        assert!(Query::new("--nü''lü--").matches("NÜ-LÜ"));
+        assert!(!Query::new("n'v").matches("女"));
+        assert!(!Query::new("n'ü").matches("女"));
+
+        for key in ["xing'he", "xing'h", "x'he", "xing'河", "xing'", "'he", "xing''he", "xing：he"] {
+            assert!(Query::new(key).matches("星河"), "{key}");
+        }
+        for key in ["xi'ng", "x'ing", "xi'n", "xi'"] {
+            assert!(!Query::new(key).matches("星"), "{key}");
+        }
+
+        assert!(!Query::new("yu'e").matches("乐"));
+        assert!(!Query::new("li'e").matches("列"));
+        for key in ["ch'ong", "cho'ng", "zh'ong", "c'h", "z'h", "ch'o"] {
+            assert!(!Query::new(key).matches("重"), "{key}");
+        }
+        for key in ["c'he", "ch'e", "c'h"] {
+            assert!(!Query::new(key).matches("车"), "{key}");
+        }
+        for key in ["c'h", "c'he", "ch'h", "ch河"] {
+            assert!(Query::new(key).matches("车河"), "{key}");
+        }
+        assert!(!Query::new("ch'e").matches("车河"));
+
+        assert!(Query::new("sha").matches("山"));
+        for key in ["sha'", "s'h", "sh'an", "sha'n"] {
+            assert!(!Query::new(key).matches("山"), "{key}");
+        }
+        assert!(!Query::new("星heyi-").matches("星河：音乐"));
+        assert!(Query::new("星heyin-").matches("星河：音乐"));
+
+        // Punctuation-only query and Latin / mixed-script separator tolerance stay intact.
+        assert!(Query::new("‘").matches("星‘河"));
+        assert!(!Query::new("‘").matches("星河"));
+        assert!(!Query::new("‘").matches("Moon-Base"));
+        assert!(Query::new("星河").matches("星‘河"));
+        assert!(Query::new("xinghe").matches("星‘河"));
+        assert!(Query::new("Moon‘Base").matches("Moon-Base"));
+        assert!(Query::new("xi‘an").matches("XIAN"));
+        assert!(Query::new("Moon-Base").matches("MoonBase"));
+        assert!(Query::new("Moon-Base").matches("ＭｏｏｎＢＡＳＥ"));
+        assert!(Query::new("Moon-Base").matches("星河：MoonBase"));
+        assert!(Query::new("Te-st").matches("星河：Test"));
+        assert!(Query::new("xinghe-ÉTÉ").matches("星河：été"));
+        assert!(Query::new("É'TÉ").matches("星河：été"));
+        assert!(!Query::new("xi-ÉTÉ").matches("星：été"));
+        assert!(Query::new("星-河").matches("星河"));
+        assert!(Query::new("Moon-").matches("Moon-Base: 2"));
+        assert!(Query::new("Moon-").matches("Ｍｏｏｎ—ＢＡＳＥ：２"));
+        assert!(Query::new("xi'an").matches("星河：xian"));
     }
 }

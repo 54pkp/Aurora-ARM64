@@ -333,7 +333,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         open_style: false,
     };
     let mut action = match menu.view {
-        View::Main => main_rows(&mut rows, f),
+        View::Main => main_rows(&mut rows, &f.app.state),
         View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game()),
         view => confirm_rows(&mut rows, f, view, download, ready && dir.is_none(), press.then_some(previous).flatten()),
     };
@@ -441,10 +441,10 @@ enum MenuAction {
     Quit,
 }
 
-fn main_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>) -> Option<MenuAction> {
+fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAction> {
     let mut action = None;
-    if let Some(id) = f.app.state.playing {
-        running_game(rows, f, id);
+    if let Some(id) = state.playing {
+        running_game(rows, state, id);
         if rows.button(menu_id("game"), icons::PLAY, t!("Game details"), "", false) {
             action = Some(MenuAction::Page(Page::Game(id)));
         }
@@ -453,14 +453,11 @@ fn main_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>) -> Option<MenuAction> {
         }
         rows.separator();
     }
-    let downloads = active_downloads(&f.app.state).count()
-        + f.app
-            .state
-            .download_queue
+    let downloads = active_downloads(state).count()
+        + state.download_queue
             .iter()
-            .filter(|id| !f.app.state.downloads.get(id).is_some_and(is_active_download))
+            .filter(|id| !state.downloads.get(id).is_some_and(is_active_download))
             .count();
-    let state = &f.app.state;
     let online = state
         .friends
         .iter()
@@ -481,10 +478,10 @@ fn main_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>) -> Option<MenuAction> {
             action = Some(MenuAction::Tab(tab));
         }
     }
-    if f.app.state.steam_id != 0
+    if state.steam_id != 0
         && rows.button(menu_id("profile"), icons::USER_CIRCLE, t!("Profile"), "", false)
     {
-        action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
+        action = Some(MenuAction::Page(Page::Profile(state.steam_id)));
     }
     if rows.button(menu_id("quick-access"), icons::SLIDERS, t!("Quick Access"), "", false) {
         action = Some(MenuAction::QuickAccess);
@@ -664,7 +661,7 @@ pub(super) fn avatar(ui: &Ui, t: &Theme, rect: Rect, hash: Option<&str>, color: 
     ui.painter().circle_stroke(rect.center(), radius + s, Stroke::new(2.0 * s, color));
 }
 
-pub(super) fn running_game(rows: &mut DrawerRows<'_>, f: &Frame<'_>, id: AppId) {
+pub(super) fn running_game(rows: &mut DrawerRows<'_>, state: &client::State, id: AppId) {
     let s = rows.s;
     let rect = rows.next_rect(66.0);
     let p = rows.ui.painter();
@@ -683,7 +680,7 @@ pub(super) fn running_game(rows: &mut DrawerRows<'_>, f: &Frame<'_>, id: AppId) 
         p,
         pos2(x, rect.bottom() - 10.0 * s),
         Align2::LEFT_BOTTOM,
-        &game_name(&f.app.state, id),
+        &game_name(state, id),
         w::font_bold(23.0 * s),
         rows.theme.text,
         rect.width() - 32.0 * s,
@@ -982,6 +979,136 @@ mod tests {
         assert!(menu.closing.is_none());
         menu.input(&[(Press::B, false)], 2.0);
         assert!(menu.closing.is_some());
+    }
+}
+
+// Replay the real offline event order and pad menu without a client, a
+// controller reader, a display, a game process or the layer test socket.
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn offline_pad_reaches_settings_and_game_details() {
+    use client::{Event, Link, State, state::Phase};
+
+    for size in [vec2(1280.0, 720.0), vec2(1920.0, 1080.0)] {
+        let mut state = State::default();
+        state.apply(&Event::Link(Link::Offline));
+        assert!(state.phase != Phase::LoggedIn);
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert!(state.phase == Phase::LoggedIn && !state.online());
+
+        let ctx = egui::Context::default();
+        // Bind the menu's named weights to embedded egui fonts. No font discovery.
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_medium(18.0), w::font_semibold(21.0), w::font_bold(23.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        let mut bp = BigPicture::default();
+        assert!(bp.handle_pad_press(&ctx, Press::Guide, true, false));
+        assert!(bp.active && !bp.in_game() && bp.queued.is_empty());
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let s = super::scale(screen, 1.0, None, 1.0, true);
+        let panel = Rect::from_min_size(screen.min, vec2(560.0 * s, size.y));
+        let clip = Rect::from_min_max(pos2(0.0, 106.0 * s), menu_footer(panel, s, View::Main).right_top());
+        let theme = Theme::default();
+        let draw = |bp: &mut BigPicture, menu: &mut Menu, state: &State, key: Option<Press>| {
+            if let Some(key) = key {
+                assert!(!bp.handle_pad_press(&ctx, key, true, state.playing.is_some()));
+                let presses = bp.drain_presses(Vec::new(), 1.0);
+                assert_eq!(presses, [(key, false)]);
+                assert!(menu.input(&presses, 1.0) == Outcome::None);
+            }
+            let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
+            let mut nav = Some(menu.take_navigation(active));
+            let mut action = None;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let clip = Rect::from_min_max(clip.min, menu_footer(panel, s, menu.view).right_top());
+                let (dir, press) = nav.take().unwrap_or_default();
+                menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut menu.focus, clip,
+                    span: panel.x_range().shrink(28.0 * s), y: clip.top() + 16.0 * s,
+                    s, active, place: Place::Page, open_style: false,
+                };
+                let picked = match menu.view {
+                    View::Main => main_rows(&mut rows, state),
+                    View::Power => power_rows(&mut rows, false, false),
+                    _ => panic!("unexpected confirmation"),
+                };
+                if let Some(picked) = picked {
+                    assert!(action.replace(picked).is_none());
+                }
+                let home = menu.view.default_item();
+                menu.focus.end(&[home], home);
+            });
+            action
+        };
+
+        let origin = Id::unique("fixture-home-tile");
+        bp.focus.current = Some(origin);
+        let settings = ["library", "store", "downloads", "friends", "profile", "quick-access", "settings"];
+        for (dir, path, target) in [
+            (Dir::Down, settings.as_slice(), Page::Settings),
+            (Dir::Up, &["stop", "game"][..], Page::Game(42)),
+        ] {
+            if target == Page::Game(42) {
+                state.apply(&Event::GameStarted { app_id: 42 });
+            }
+            bp.open_menu(0.0);
+            let mut menu = bp.menu.take().unwrap();
+            assert!(draw(&mut bp, &mut menu, &state, None).is_none());
+            assert!(menu.on_home());
+            for key in path {
+                assert!(draw(&mut bp, &mut menu, &state, Some(Press::Move(dir))).is_none());
+                assert_eq!(menu.focus.current, Some(menu_id(key)));
+            }
+            if target == Page::Settings {
+                // Continue from the real Settings row with the same menu and focus.
+                // Inspect actions only. Never run the launcher's action dispatcher.
+                assert!(draw(&mut bp, &mut menu, &state, Some(Press::Move(Dir::Down))).is_none());
+                assert_eq!(menu.focus.current, Some(menu_id("power")));
+                let Some(MenuAction::View(View::Power)) = draw(&mut bp, &mut menu, &state, Some(Press::A)) else {
+                    panic!("expected the power submenu");
+                };
+                menu.set_view(View::Power);
+                assert!(draw(&mut bp, &mut menu, &state, None).is_none());
+                assert_eq!(menu.focus.current, Some(menu_id("back")));
+                assert!(!bp.handle_pad_press(&ctx, Press::B, true, false));
+                let first = bp.drain_presses(Vec::new(), 1.1);
+                assert_eq!(first, [(Press::B, false)]);
+                assert!(menu.input(&first, 1.1) == Outcome::None);
+                assert!(!menu.dismiss_outside(1.1));
+                assert!(menu.on_home() && menu.cancelled);
+                assert!(draw(&mut bp, &mut menu, &state, None).is_none());
+                assert!(menu.on_home() && !menu.cancelled);
+                assert_eq!(bp.page(), Page::Tab(Tab::Home));
+                assert_eq!(bp.focus.current, Some(origin));
+                assert!(bp.active && menu.closing.is_none());
+                for key in settings {
+                    assert!(draw(&mut bp, &mut menu, &state, Some(Press::Move(Dir::Down))).is_none());
+                    assert_eq!(menu.focus.current, Some(menu_id(key)));
+                }
+            }
+            let (rect, place) = menu.focus.focused().unwrap();
+            assert_eq!(place, Place::Page);
+            assert!(clip.contains_rect(rect));
+            let Some(MenuAction::Page(page)) = draw(&mut bp, &mut menu, &state, Some(Press::A)) else {
+                panic!("confirm must open the focused page");
+            };
+            assert_eq!(page, target);
+            bp.open(page, 2.0);
+            assert_eq!(bp.page(), target);
+            assert!(!bp.handle_pad_press(&ctx, Press::B, true, state.playing.is_some()));
+            let back = bp.drain_presses(Vec::new(), 3.0);
+            assert_eq!(back, [(Press::B, false)]);
+            bp.back(3.0);
+            assert!(bp.active && !bp.in_game() && !state.online());
+            assert_eq!(bp.page(), Page::Tab(Tab::Home));
+            assert_eq!(bp.focus.current, Some(origin));
+        }
     }
 }
 
