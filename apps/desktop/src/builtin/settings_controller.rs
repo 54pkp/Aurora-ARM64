@@ -25,8 +25,52 @@ enum BindingsTab {
 }
 
 #[derive(Default)]
+struct ControllerSelection {
+    id: Option<String>,
+    explicit: bool,
+}
+
+impl ControllerSelection {
+    fn pick(&mut self, id: &str) {
+        self.id = Some(id.to_owned());
+        self.explicit = true;
+    }
+
+    fn refresh<'a>(&mut self, mut ids: impl Iterator<Item = &'a str> + Clone) {
+        if let Some(current) = self.id.as_deref()
+            && ids.clone().filter(|id| *id == current).count() == 1
+        {
+            return;
+        }
+        // Initially show the first pad. After a deliberate selection, losing
+        // the connection must not turn another controller into the test target.
+        self.id = if self.explicit { None } else { ids.next().map(str::to_owned) };
+    }
+}
+
+#[test]
+fn explicit_controller_never_follows_a_reused_slot() {
+    let mut selection = ControllerSelection::default();
+    selection.refresh(["a", "b"].into_iter());
+    assert_eq!(selection.id.as_deref(), Some("a"));
+    selection.pick("b");
+    selection.refresh(["b", "a"].into_iter());
+    assert_eq!(selection.id.as_deref(), Some("b"));
+    for ids in [vec!["a", "c"], vec![], vec!["b", "a"]] {
+        selection.refresh(ids.into_iter());
+        assert!(selection.id.is_none());
+    }
+    selection.pick("a");
+    selection.refresh(["b", "a"].into_iter());
+    assert_eq!(selection.id.as_deref(), Some("a"));
+    selection.refresh(["a", "a"].into_iter());
+    assert!(selection.id.is_none());
+}
+
+#[derive(Default)]
 pub struct ControllerPage {
-    selected_controller: Option<String>,
+    owner: Option<model::SteamId>,
+    selected_controller: ControllerSelection,
     selected_app: Option<AppId>,
     inspected_app: Option<AppId>,
     inspected_choice: Option<BindingChoice>,
@@ -49,7 +93,59 @@ pub struct ControllerPage {
     editor_dirty: bool,
 }
 
+#[test]
+fn local_reset_only_invalidates_the_matching_pending_apply() {
+    let key = LayoutRequest { account: 1, app_id: 7, request_id: 5 };
+    let mut page = ControllerPage { downloading_req: Some((key, 9)), ..Default::default() };
+    page.supersede_download(8);
+    assert_eq!(page.downloading_req, Some((key, 9)));
+    page.supersede_download(7);
+    assert!(page.downloading_req.is_none());
+}
+
+#[test]
+fn layout_requests_and_editor_do_not_cross_login_boundaries() {
+    let mut page = ControllerPage::default();
+    page.on_event(&client::Event::LoggedIn { steam_id: 1, account: String::new() });
+    let key = page.next_request(1, 7);
+    page.selected_controller.pick("pad");
+    page.selected_app = Some(7);
+    page.downloading_req = Some((key, 9));
+    page.inspect_req = Some(key);
+    page.editor_title = "draft".into();
+    page.on_event(&client::Event::LoggedIn { steam_id: 1, account: String::new() });
+    assert_eq!(page.downloading_req, Some((key, 9)));
+    assert_eq!(page.editor_title, "draft");
+    page.on_event(&client::Event::LoggedIn { steam_id: 2, account: String::new() });
+    assert!(page.downloading_req.is_none() && page.inspect_req.is_none() && page.editor_title.is_empty());
+    assert_eq!(page.selected_controller.id.as_deref(), Some("pad"));
+    page.downloading_req = Some((page.next_request(2, 7), 9));
+    page.on_event(&client::Event::LoggedOut { reason: String::new() });
+    assert!(page.downloading_req.is_none());
+    assert_ne!(page.next_request(1, 7), key);
+}
+
 impl ControllerPage {
+    // Retire this login's results and drafts, keeping physical selection
+    // and the request sequence independent of the account.
+    fn rebind(&mut self, owner: Option<model::SteamId>) {
+        *self = Self {
+            owner,
+            selected_controller: std::mem::take(&mut self.selected_controller),
+            next_req_id: self.next_req_id,
+            ..Self::default()
+        };
+    }
+
+    // A newer local selection or reset supersedes this game's pending apply.
+    // Other games may still finish a previously requested download.
+    fn supersede_download(&mut self, app_id: AppId) {
+        if self.downloading_req.is_some_and(|(req, _)| req.app_id == app_id) {
+            self.downloading_req = None;
+        }
+    }
+
+
     fn next_request(&mut self, account: u32, app_id: AppId) -> LayoutRequest {
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
         LayoutRequest { account, app_id, request_id: self.next_req_id }
@@ -67,6 +163,10 @@ impl ControllerPage {
     /// Receive async inspection, community layout, and download results from the Steam engine.
     pub fn on_event(&mut self, event: &client::Event) {
         match event {
+            client::Event::LoggedIn { steam_id, .. } if self.owner != Some(*steam_id) => self.rebind(Some(*steam_id)),
+            client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. } => {
+                self.rebind(None);
+            }
             client::Event::InputConfigInspected { key, report }
                 if self.inspect_req == Some(*key) && self.selected_app == Some(key.app_id) =>
             {
@@ -98,14 +198,16 @@ impl ControllerPage {
                 self.downloading_req = None;
                 match result {
                     Ok(choice) => {
-                        self.community_error = None;
                         client::set_app_binding(key.app_id, choice.clone());
                         if self.selected_app == Some(key.app_id) {
+                            self.community_error = None;
                             self.inspected_app = None;
                         }
                     }
                     Err(err) => {
-                        self.community_error = Some(err.clone());
+                        if self.selected_app == Some(key.app_id) {
+                            self.community_error = Some(err.clone());
+                        }
                     }
                 }
             }
@@ -175,6 +277,7 @@ impl ControllerPage {
             });
             ui.add_space(6.0);
 
+            self.selected_controller.refresh(snapshot.controllers.iter().map(|c| c.id.as_str()));
             if snapshot.controllers.is_empty() {
                 w::panel(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -197,20 +300,11 @@ impl ControllerPage {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(i18n::tr_dyn(note), 12.0, t.away)).wrap());
                 }
-                self.selected_controller = None;
                 return;
             }
 
-            if self
-                .selected_controller
-                .as_ref()
-                .is_none_or(|id| !snapshot.controllers.iter().any(|c| &c.id == id))
-            {
-                self.selected_controller = snapshot.controllers.first().map(|c| c.id.clone());
-            }
-
-            for c in &snapshot.controllers {
-                let selected = self.selected_controller.as_deref() == Some(c.id.as_str());
+            for (index, c) in snapshot.controllers.iter().enumerate() {
+                let selected = self.selected_controller.id.as_deref() == Some(c.id.as_str());
                 let fill = if selected { w::active_fill(t) } else { t.raised };
                 let stroke = if selected {
                     Stroke::new(1.5, t.accent)
@@ -228,7 +322,7 @@ impl ControllerPage {
                         ui.label(w::text(icons::CONTROLLER, 22.0, if selected { t.accent } else { t.text_dim }));
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(w::text_semibold(&c.name, 14.0, t.text));
+                                ui.label(w::text_semibold(format!("#{} · {}", index + 1, c.name), 14.0, t.text));
                                 let fam_label = family_label(c.family);
                                 w::pill(ui, fam_label, t.accent, t.accent.gamma_multiply(0.14));
                                 if cfg.families.is_enabled(c.family) {
@@ -243,15 +337,18 @@ impl ControllerPage {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if c.has_rumble
                                 && cfg.calibration.rumble_enabled
-                                && w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm).clicked()
+                                && ui.push_id(("controller-rumble", &c.id), |ui| {
+                                    w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm).clicked()
+                                }).inner
                             {
                                 client::trigger_test_rumble(&c.id);
                             }
                         });
                     });
                 });
-                if resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.selected_controller = Some(c.id.clone());
+                let row_id = ui.make_persistent_id(("controller-row", &c.id));
+                if ui.interact(resp.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.selected_controller.pick(&c.id);
                 }
                 ui.add_space(6.0);
             }
@@ -269,23 +366,23 @@ impl ControllerPage {
         snapshot: &client::DetectionSnapshot,
         cal: &PadCalibration,
     ) {
-        let selected = self
-            .selected_controller
-            .as_deref()
-            .and_then(|id| snapshot.controllers.iter().find(|c| c.id == id))
-            .or_else(|| snapshot.controllers.first());
+        let selected = self.selected_controller.id.as_deref().and_then(|id| {
+            let mut matches = snapshot.controllers.iter().enumerate().filter(|(_, c)| c.id == id);
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        });
 
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(w::text_semibold(t!("Test Device Inputs"), 16.0, t.text));
-                if let Some(c) = selected {
-                    ui.label(w::text(format!("·  {}", c.name), 13.0, t.text_dim));
+                if let Some((index, c)) = selected {
+                    ui.label(w::text(format!("·  #{} · {}", index + 1, c.name), 13.0, t.text_dim));
                 }
             });
             ui.add_space(6.0);
 
-            let Some(c) = selected else {
+            let Some((_, c)) = selected else {
                 ui.label(w::text(t!("Select a connected controller above to inspect live sticks, triggers, buttons and motion sensors."), 13.0, t.text_dim));
                 return;
             };
@@ -511,6 +608,7 @@ impl ControllerPage {
         let Some(report) = self.report.clone() else { return };
 
         let mut picked = current_choice.clone();
+        let mut confirmed = false;
         let chosen_label = choice_label(&picked, &report);
 
         ui.horizontal_wrapped(|ui| {
@@ -520,13 +618,13 @@ impl ControllerPage {
                 .selected_text(chosen_label)
                 .width(290.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut picked, BindingChoice::Auto, t!("Automatic (default)"));
+                    confirmed |= ui.selectable_value(&mut picked, BindingChoice::Auto, t!("Automatic (default)")).clicked();
                     let has_templates = report.available.iter().any(|o| o.origin == BindingOrigin::Template);
                     if has_templates {
                         ui.separator();
                         ui.label(w::caption_text(t, t!("TEMPLATES")));
                         for opt in report.available.iter().filter(|o| o.origin == BindingOrigin::Template) {
-                            ui.selectable_value(&mut picked, opt.choice.clone(), option_label(opt));
+                            confirmed |= ui.selectable_value(&mut picked, opt.choice.clone(), option_label(opt)).clicked();
                         }
                     }
                     let has_others = report.available.iter().any(|o| o.origin != BindingOrigin::Template);
@@ -534,7 +632,7 @@ impl ControllerPage {
                         ui.separator();
                         ui.label(w::caption_text(t, t!("GAME & SAVED LAYOUTS")));
                         for opt in report.available.iter().filter(|o| o.origin != BindingOrigin::Template) {
-                            ui.selectable_value(&mut picked, opt.choice.clone(), option_label(opt));
+                            confirmed |= ui.selectable_value(&mut picked, opt.choice.clone(), option_label(opt)).clicked();
                         }
                     }
                 });
@@ -542,6 +640,7 @@ impl ControllerPage {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Steam Input VDF", &["vdf"]).pick_file() {
                     if client::read_layout(&path).is_ok() {
                         picked = BindingChoice::LocalFile(path);
+                        confirmed = true;
                     } else {
                         ctx.toast(t!("That file does not look like a Steam Input controller configuration."));
                     }
@@ -661,6 +760,11 @@ impl ControllerPage {
             }
         });
 
+        // Re-selecting the current option is an explicit preference too.
+        // Cancel the stale apply without writing an unchanged layout.
+        if confirmed || binding_changed {
+            self.supersede_download(app_id);
+        }
         if binding_changed {
             client::set_app_binding(app_id, picked.clone());
             self.inspect_now(ctx, app_id, install_dir, &picked);
@@ -1082,6 +1186,7 @@ impl ControllerPage {
                     match client::save_custom_layout(account, app_id, &doc) {
                         Ok(choice) => {
                             self.editor_dirty = false;
+                            self.supersede_download(app_id);
                             client::set_app_binding(app_id, choice.clone());
                             self.inspect_now(ctx, app_id, install_dir, &choice);
                             ctx.toast(t!("Custom controller layout saved and applied."));

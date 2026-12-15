@@ -1797,28 +1797,36 @@ fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mu
 fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let mut y = top + 24.0 * s;
+    let mut y = top + 12.0 * s;
     heading(ui, f, &mut y, t!("Steam Input"));
     bp.bg_want = Some(id);
     let current = client::app_controller(id);
     let width = f.view.width() - 2.0 * f.pad;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let summary = super::settings::game_input::description(id, current);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let note = summary.as_str();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let note = t!("Override controller handling for this game.");
-    let line = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
-    y = line.bottom() + 24.0 * s;
+    let line = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(17.5 * s), f.t.text_dim, width, usize::MAX);
+    y = line.bottom() + 12.0 * s;
+    let step = ((f.view.height() - (y - top)) / 4.0).clamp(40.0 * s, 60.0 * s);
+    let size = vec2(width.min(950.0 * s), step - 6.0 * s);
     for (choice, label) in [(0, t!("Use the default settings")), (1, t!("Enable Steam Input")), (2, t!("Disable Steam Input"))] {
         let row = Id::unique(("bp-game-steam-input", id, choice));
         if choice == current {
             bp.preferred = Some(row);
         }
         let selected = choice == current;
-        let (_, hit) = button(bp, ui, f, row, pos2(left, y), 520.0 * s, selected.then_some(icons::CHECK), label,
-            if selected { Kind::Primary } else { Kind::Secondary }, None);
+        let icon = if selected { icons::CHECK } else { icons::CONTROLLER };
+        let hit = compact_row(bp, ui, f, row, Rect::from_min_size(pos2(left, y), size), icon, label, "");
         if hit.activated && !selected {
             with_library(f.app, f.actions, |lib, _| lib.set_game_controller(id, choice));
         }
-        y += 84.0 * s;
+        y += step;
     }
-    let (_, hit) = button(bp, ui, f, Id::unique(("bp-game-controller-settings", id)), pos2(left, y), 520.0 * s, Some(icons::GEAR), t!("Controller settings"), Kind::Secondary, None);
+    let hit = compact_row(bp, ui, f, Id::unique(("bp-game-controller-settings", id)),
+        Rect::from_min_size(pos2(left, y), size), icons::GEAR, t!("Controller settings"), "");
     if hit.activated {
         bp.settings.open_at(super::settings::CONTROLLER);
         bp.open(Page::Settings, f.now);

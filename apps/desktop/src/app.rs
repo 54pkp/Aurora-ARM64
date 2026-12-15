@@ -1906,6 +1906,11 @@ impl eframe::App for SteamApp {
             }
         });
         let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty();
+        let bp_failure = self.bigpicture.active && signed_in_now && !launch_dialog
+            && !self.exiting && !self.confirm_exit
+            && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed(_)));
+        let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
+        let launch_dialog = launch_dialog || bp_failure;
         self.bigpicture.launch_dialog = launch_dialog;
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
@@ -2170,6 +2175,8 @@ impl eframe::App for SteamApp {
                 self.steam_handoff_notice(&ctx, input);
             } else if !self.anti_cheat_notices.is_empty() {
                 self.anti_cheat_notice(&ctx);
+            } else if bp_failure {
+                crate::launch_popup::show_failure(self, &ctx, dismiss_failure);
             }
         }
         let env = Env {

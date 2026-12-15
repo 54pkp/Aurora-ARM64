@@ -83,6 +83,9 @@ fn account_event(event: &Event) -> bool {
             | Cart(_)
             | CartStatus(_)
             | StoreRecommendations(_)
+            | InputConfigInspected { .. }
+            | ControllerLayouts { .. }
+            | ControllerLayoutDownloaded { .. }
             | DiscoveryQueue(_)
             | FollowedApps(_)
             | AppFollowed { .. }
@@ -168,6 +171,22 @@ mod tests {
     fn recorder() -> (Sink, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         (Arc::new(move |e| tx.send(e).unwrap()), rx)
+    }
+
+    #[test]
+    fn controller_layouts_retire_with_their_login_even_if_the_key_is_reused() {
+        let (out, rx) = recorder();
+        let old = LoginEvents::new(&out).events.clone();
+        let current = LoginEvents::new(&out);
+        let key = crate::LayoutRequest { account: 1, app_id: 7, request_id: 1 };
+        old(Event::InputConfigInspected { key, report: Default::default() });
+        old(Event::ControllerLayouts { key, result: Ok(Default::default()) });
+        old(Event::ControllerLayoutDownloaded { key, result: Ok(crate::BindingChoice::Community(9)) });
+        assert!(rx.try_recv().is_err());
+        (current.events)(Event::ControllerLayoutDownloaded { key, result: Ok(crate::BindingChoice::Community(10)) });
+        assert!(matches!(rx.try_recv(), Ok(Event::ControllerLayoutDownloaded {
+            result: Ok(crate::BindingChoice::Community(10)), ..
+        })));
     }
 
     #[test]

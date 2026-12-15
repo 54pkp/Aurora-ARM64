@@ -3,6 +3,9 @@
 //! (returning to the section rail from the leftmost value or non-choice rows),
 //! A toggles/advances, and slow filesystem/hardware queries are TTL-cached.
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) mod game_input;
+mod pad_details;
 mod pad_test;
 pub(super) use pad_test::input_test;
 
@@ -847,6 +850,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 ),
                 controller_toggle("ctrl-gyro", t!("Enable gyroscope & motion sensors"), cal.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
             ];
+            if !bp.in_game() {
+                out.insert(2, pad_details::shortcuts(ctx, swap));
+            }
             out.splice(2..2, pad_test::rows(bp, &devices));
             if cal.gyro_enabled {
                 let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
@@ -891,18 +897,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 },
             ]);
-            for pad in devices.controllers {
-                let value = pad
-                    .battery_percent
-                    .map(|n| format!("{n}% · {}", pad.backend))
-                    .unwrap_or_else(|| pad.backend.to_string());
-                out.push(Row::Info { label: pad.name.clone(), value });
+            for (index, pad) in devices.controllers.iter().enumerate() {
+                out.push(pad_details::device(ctx, index, pad, &cfg.families));
                 if pad.has_rumble && cal.rumble_enabled {
                     let pad_id = pad.id.clone();
                     out.push(Row::Button {
                         key: format!("ctrl-rumble-{}", pad.id),
                         icon: icons::CONTROLLER,
-                        label: t!("Test vibration: {controller}", controller = pad.name),
+                        label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad.name)),
                         danger: false,
                         checked: false,
                         act: act(move |_, _, _| client::trigger_test_rumble(&pad_id)),

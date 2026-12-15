@@ -77,6 +77,53 @@ fn a_short_back_press_is_a_test_and_holds_do_not_combine_across_pads() {
 }
 
 #[test]
+fn back_requires_a_release_on_each_attached_controller() {
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    for (swap, back) in [(false, 0x2000), (true, 0x1000)] {
+        let mut v = View::default();
+        v.ingest(&device, &frame(vec![pad("a", 0)]), swap, now);
+        for n in 1..=2 {
+            v.ingest(&device, &frame(vec![pad("b", back), pad("a", 0)]), swap, now + HOLD * n);
+            assert!(!v.exit && v.held.is_none());
+        }
+        // An unrelated stuck Back must not block the original controller.
+        for n in 3..=4 {
+            v.ingest(&device, &frame(vec![pad("b", back), pad("a", back)]), swap, now + HOLD * n);
+        }
+        assert!(v.exit);
+    }
+}
+
+#[test]
+fn guide_release_and_replacement_cannot_start_or_inherit_a_back_hold() {
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    for (swap, back) in [(false, 0x2000), (true, 0x1000)] {
+        let mut v = View::default();
+        for (n, buttons) in [0, back | 0x0400, back, back, 0, back].into_iter().enumerate() {
+            v.ingest(&device, &frame(vec![pad("a", 0), pad("b", buttons)]), swap, now + HOLD * n as u32);
+            assert!(!v.exit);
+        }
+        let mut other = pad("b", back);
+        other.product_id += 1;
+        v.ingest(&device, &frame(vec![other, pad("a", 0)]), swap, now + HOLD * 6);
+        assert!(!v.exit && v.held.is_none());
+    }
+}
+
+#[test]
+fn stuck_second_pad_does_not_block_a_fresh_back_on_the_first() {
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    let mut v = View::default();
+    for (n, buttons) in [0, 0x2000, 0x2000].into_iter().enumerate() {
+        v.ingest(&device, &frame(vec![pad("a", buttons), pad("b", 0x2000)]), false, now + HOLD * n as u32);
+    }
+    assert!(v.exit);
+}
+
+#[test]
 fn swapped_back_waits_for_a_fresh_press_after_opening() {
     let mut view = View::default();
     let now = Instant::now();
@@ -122,7 +169,9 @@ fn slot_changes_are_safe_but_removal_does_not_rebind_a_recycled_device() {
     assert!(view.disconnected && view.live.is_none() && view.seen.0 == 0);
     view.ingest(&device, &frame(vec![pad("a", 0x1000)]), false, now);
     assert!(view.disconnected && view.live.is_none());
-    // The remaining controller can still return to the refresh row.
+    // The remaining controller can still return to the refresh row
+    // after a neutral report on its new connection.
+    view.ingest(&device, &frame(vec![pad("b", 0)]), false, now);
     for elapsed in [Duration::ZERO, HOLD] {
         view.ingest(&device, &frame(vec![pad("b", 0x2000)]), false, now + elapsed);
     }
@@ -263,6 +312,10 @@ fn modal_consumes_menu_shortcuts_and_restores_refresh_focus_after_disconnect() {
     );
     let test = bp.settings.input_test.as_mut().unwrap();
     assert!(!test.leaving && bp.menu.is_none() && bp.quick_access.is_none());
+    test.shared.lock().unwrap().held = Some(("test".into(), Instant::now() - HOLD));
+    render(&mut bp, &[]);
+    let test = bp.settings.input_test.as_mut().unwrap();
+    assert!(!test.leaving, "a stale sample cannot complete a hold");
     *test.shared.lock().unwrap() = View {
         disconnected: true,
         ..Default::default()

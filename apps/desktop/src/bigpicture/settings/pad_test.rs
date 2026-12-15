@@ -17,7 +17,7 @@ use ui::{Theme, icons};
 const HOLD: Duration = Duration::from_millis(750);
 const QUIET: Duration = Duration::from_millis(140);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Device {
     id: String,
     name: String,
@@ -103,7 +103,7 @@ struct View {
     live: Option<LiveInput>,
     seen: Buttons,
     disconnected: bool,
-    armed: bool,
+    armed: Vec<Arc<Device>>,
     held: Option<(String, Instant)>,
     exit: bool,
     opening: Option<Buttons>,
@@ -137,10 +137,21 @@ impl View {
             self.live = None;
             self.seen = Buttons::default();
         }
-        // An incomplete first publication cannot establish that the
-        // back button was released before entering the tester.
+        // Only a release on this connection authorizes its next Back hold.
+        // Forget missing, ambiguous and chorded sources independently.
+        let pads = &all.controllers;
+        let unique = |p: &DetectedController| pads.iter().filter(|other| other.id == p.id).count() == 1;
+        self.armed.retain(|device| {
+            pads.iter().any(|p| {
+                device.matches(p) && unique(p) && p.live.raw_buttons & (back | 0x0400) != (back | 0x0400)
+            })
+        });
         if self.live.is_some() || self.disconnected {
-            self.armed |= all.controllers.iter().all(|p| p.live.raw_buttons & back == 0);
+            for p in pads {
+                if p.live.raw_buttons & back == 0 && unique(p) && !self.armed.iter().any(|d| d.matches(p)) {
+                    self.armed.push(Arc::new(Device::from(p)));
+                }
+            }
         }
         let old = self.held.as_ref().map(|h| h.0.as_str());
         let down = all
@@ -148,9 +159,10 @@ impl View {
             .iter()
             // Guide + A/B is a chord, not a long press of back.
             .filter(|pad| pad.live.raw_buttons & (back | 0x0400) == back)
+            .filter(|p| self.armed.iter().any(|d| d.matches(p)))
             .min_by_key(|pad| Some(pad.id.as_str()) != old);
         match down {
-            Some(pad) if self.armed => {
+            Some(pad) => {
                 if old != Some(pad.id.as_str()) {
                     self.held = Some((pad.id.clone(), now));
                 }
@@ -282,15 +294,8 @@ pub(in crate::bigpicture) fn input_test(
     let now = Instant::now();
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key;
-    if let Some((_, start)) = &view.held
-        && !test.leaving
-    {
-        test.leaving |= now.saturating_duration_since(*start) >= HOLD;
-        if !test.leaving {
-            ui.ctx()
-                .request_repaint_after(HOLD.saturating_sub(now.saturating_duration_since(*start)));
-        }
-    }
+    // Only the reader can confirm that Back stayed down. A repaint
+    // after a stalled or disconnected sample is not a fresh observation.
     let clicked = display::draw(ui, theme, s, &test.pad, &view, test.calibration, test.leaving, swap);
     test.leaving |= clicked;
     // Drain the launcher queue and key/pointer releases. The host reader
@@ -382,7 +387,6 @@ fn example() -> Test {
     let view = View {
         live: Some(input),
         seen: Buttons(0x41001 | 0x4208),
-        armed: true,
         ..Default::default()
     };
     Test {

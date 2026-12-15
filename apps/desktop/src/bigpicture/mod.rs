@@ -619,6 +619,21 @@ impl BigPicture {
         true
     }
 
+    // The error belongs to the root viewport. Never replay its dismissal
+    // as Enter on the next page or let a second press reach the game tile.
+    pub(crate) fn take_launch_failure(&mut self, focused: bool) -> bool {
+        let close = self.queued.iter().any(|p| matches!(p, Press::A | Press::B));
+        self.queued.clear();
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.handoff_tap = None;
+        // A key pressed beneath this modal must not commit on release.
+        // Keep the text, candidate page and preedit intact.
+        self.osk.discard_presses();
+        self.osk.set_confirm_down(false);
+        focused && close
+    }
+
     pub fn feed_input(&mut self, raw: &mut egui::RawInput) {
         for (key, modifiers) in self.modal_keys.drain(..) {
             for pressed in [true, false] {
@@ -2013,11 +2028,12 @@ impl BigPicture {
         let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
             || (page.library_field() && self.library_search_open)
             || self.profile.active_text_mut(&page).is_some();
+        let swap_ab = input::swapped_ab();
         let glyph = |press| {
             if !pad_mode && press == Press::X && keyboard_delete {
                 ("Backspace", false)
             } else {
-                glyph_for(press, pad_mode)
+                glyph_for(press, pad_mode, swap_ab)
             }
         };
         let width = |press, label: &str, scale| {
@@ -2261,10 +2277,10 @@ pub(crate) fn tab_label(f: &Frame, tab: Tab) -> String {
 }
 
 /// The glyph for a press: controller buttons, or keys.
-pub(crate) fn glyph_for(p: Press, pad: bool) -> (&'static str, bool) {
+pub(crate) fn glyph_for(p: Press, pad: bool, swap_ab: bool) -> (&'static str, bool) {
     match (p, pad) {
-        (Press::A, true) => ("A", true),
-        (Press::B, true) => ("B", true),
+        (Press::A, true) => (if swap_ab { "B" } else { "A" }, true),
+        (Press::B, true) => (if swap_ab { "A" } else { "B" }, true),
         (Press::X, true) => ("X", true),
         (Press::Y, true) => ("Y", true),
         (Press::Lb, true) => ("LB", false),
@@ -2291,6 +2307,33 @@ pub(crate) fn glyph_for(p: Press, pad: bool) -> (&'static str, bool) {
 #[cfg(test)]
 mod guide_tests {
     use super::*;
+
+    #[test]
+    fn hints_follow_the_physical_buttons_but_not_on_keyboard() {
+        for (swap, confirm, back) in [(false, "A", "B"), (true, "B", "A")] {
+            assert_eq!(glyph_for(Press::A, true, swap), (confirm, true));
+            assert_eq!(glyph_for(Press::B, true, swap), (back, true));
+            assert_eq!(glyph_for(Press::A, false, swap), ("Enter", false));
+            assert_eq!(glyph_for(Press::B, false, swap), ("Esc", false));
+            assert_eq!(glyph_for(Press::X, true, swap), ("X", true));
+        }
+    }
+
+    #[test]
+    fn launch_failure_consumes_the_whole_pad_batch_without_forwarding_enter() {
+        let mut bp = BigPicture::default();
+        for (focused, press, expected) in [
+            (false, Press::A, false), (true, Press::Guide, false),
+            (true, Press::A, true), (true, Press::B, true),
+        ] {
+            bp.queued.extend([press, Press::Guide]);
+            bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
+            bp.pointer_hint = Some(Press::A);
+            assert_eq!(bp.take_launch_failure(focused), expected);
+            assert!(bp.modal_keys.is_empty());
+            assert!(bp.drain_presses(Vec::new(), 1.0).is_empty());
+        }
+    }
 
     #[test]
     fn launched_shortcuts_keep_their_own_profiles_and_never_resolve_an_ambiguous_target() {

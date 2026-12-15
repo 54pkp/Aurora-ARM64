@@ -269,6 +269,11 @@ static SWAP_AB: AtomicBool = AtomicBool::new(false);
 static REPEAT_LEVEL: AtomicU8 = AtomicU8::new(1);
 static STICK_LEVEL: AtomicU8 = AtomicU8::new(1);
 
+/// Physical A/B legends must use the same mapping as the pad reader.
+pub(super) fn swapped_ab() -> bool {
+    SWAP_AB.load(Ordering::Relaxed)
+}
+
 /// Apply the controller settings.
 pub fn tune(swap_ab: bool, repeat: u8, stick: u8) {
     SWAP_AB.store(swap_ab, Ordering::Relaxed);
@@ -371,6 +376,17 @@ impl HeldDirections {
         // Hotplug can expose the same held shortcut first as Misc and
         // then as Guide+South (or vice versa). Carry the block across
         // overlapping reports on this pad only, before clearing old bits.
+        // Some reconnects report the held face button before Guide.
+        // Keep independent Guide taps and newly pressed partners usable.
+        if sample.buttons & BTN_GUIDE != 0 && blocked.buttons & (BTN_A | BTN_B | BTN_X) != 0 {
+            let partners = BTN_A | BTN_X | if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { 0 };
+            let down = sample.buttons & partners;
+            if down != 0 && down & !blocked.buttons == 0 {
+                blocked.buttons = (blocked.buttons & sample.buttons) | BTN_GUIDE;
+                self.guide_down = false;
+            }
+        }
+
         if blocked.misc || blocked.buttons & BTN_GUIDE != 0 {
             let confirm = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
             let quick = BTN_A | confirm;
@@ -1255,6 +1271,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn reconnected_face_then_guide_needs_release_but_fresh_chords_still_work() {
+        let run = |face, second| {
+            let raw = |buttons| client::LauncherPadSample { buttons, ..Default::default() };
+            let mut state = HeldDirections::baseline(raw(face));
+            let mut out = Vec::new();
+            for buttons in [face, second, 0, BTN_GUIDE, 0] {
+                let mut sample = raw(buttons);
+                state.suppress_held(&mut sample);
+                state.update_sample(&sample, &mut out);
+            }
+            out
+        };
+        for face in [BTN_A, BTN_X] {
+            assert_eq!(run(face, face | BTN_GUIDE), [Press::Guide]);
+            assert_eq!(run(face, BTN_GUIDE), [Press::Guide, Press::Guide]);
+        }
+        let both = BTN_A | BTN_X | BTN_GUIDE;
+        assert_eq!(run(BTN_A, both), [Press::ToggleOsk, Press::Guide]);
+        assert_eq!(run(BTN_X, both), [Press::QuickAccess, Press::Guide]);
     }
 
     #[test]

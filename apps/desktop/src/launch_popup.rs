@@ -27,6 +27,26 @@ impl LaunchPopup {
     }
 }
 
+/// In Big Picture the separate, always-on-top viewport cannot consume
+/// launcher pad events. Keep the error visible until explicitly dismissed.
+pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
+    let Some(LaunchPopup { app_id, name, stage: Stage::Failed(error), .. }) = &app.launch_popup else { return };
+    let t = &app.prefs.theme;
+    let mut close = false;
+    let modal = w::modal(ctx, egui::Id::new(("bp-launch-failure", *app_id))).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.label(w::text_bold(name, 20.0, t.text));
+        ui.add(egui::Label::new(w::text(i18n::tr_dyn(error.as_str()), 15.0, t.danger)).wrap());
+        let button = w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md);
+        w::autofocus(&button, true);
+        close = button.clicked();
+    });
+    if dismiss || close || modal.should_close() {
+        app.launch_popup = None;
+        ctx.request_repaint();
+    }
+}
+
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     let Some(p) = &app.launch_popup else { return };
     let now = ctx.input(|i| i.time);

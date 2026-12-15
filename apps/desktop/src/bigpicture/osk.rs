@@ -1455,7 +1455,7 @@ fn draw_panel(
         x4[6],
         if composing { "取消拼音" } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
-        Some("B"),
+        Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
         CapStyle::Modifier,
         KeyOp::Action(OverlayAction::Hide),
         None,
@@ -2014,6 +2014,21 @@ mod tests {
         compose(&mut state, Char('!'), &mut actions);
         assert_eq!(actions, [Char('你'), Char('好'), Char('游'), Char('戏'), Char('!')]);
         assert!(state.pinyin.is_empty());
+    }
+
+    #[test]
+    fn launch_error_blocks_held_keys_without_discarding_preedit() {
+        let mut bp = crate::bigpicture::BigPicture::default();
+        preedit(&mut bp.osk, "shi");
+        assert!(bp.osk.pinyin.next_page());
+        held_keys(&mut bp.osk);
+        bp.osk.set_confirm_down(true);
+        bp.queued.push(super::super::input::Press::B);
+        assert!(bp.take_launch_failure(true));
+        assert!(bp.osk.confirm_hold.is_none() && !bp.osk.confirm_down && bp.osk.pointer_hold.is_none());
+        assert!(bp.osk.pad_clicks.is_empty() && bp.osk.pad_holds.iter().all(Option::is_none));
+        assert_eq!(bp.osk.pinyin.preedit(), "shi");
+        assert_eq!(bp.osk.pinyin.page(), 2);
     }
 
     #[test]
