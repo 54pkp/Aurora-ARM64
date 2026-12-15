@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y qemu-system-arm cpio
+          sudo apt-get install --no-install-recommends -y qemu-system-arm cpio zstd
           qemu-system-aarch64 --version
           image=registry.fedoraproject.org/fedora@sha256:348d4f7da78e2e32ab65e74de059745e9ddbaf853ee557bf47dd4c4d5f9f9fdb
           work="$RUNNER_TEMP/guest"
@@ -149,6 +149,7 @@ jobs:
           docker cp "$id:/vm/kernel" "$work/kernel"
           docker cp "$id:/vm/root.cpio" "$work/root.cpio"
           file "$work/kernel"
+          python3 -I -B tools/odin3-decky-vm/image.py "$work"
           test -s "$work/root.cpio"
       - name: Compile the native host fixture outside the guest
         run: |

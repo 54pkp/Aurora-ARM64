@@ -1,5 +1,7 @@
 import contextlib
 import io
+import gzip
+import struct
 import json
 import runpy
 from pathlib import Path
@@ -23,6 +25,17 @@ class Check(unittest.TestCase):
                     payload = b" " + json.dumps(row).encode()
                 stages.accept(b"AURORA-VM " + name.encode() + payload + b"\r\n")
         return stages
+
+    def test_arm64_image_and_efi_header(self):
+        image = runpy.run_path(str(Path(__file__).with_name("image.py")))["image"]
+        uncompressed = bytes(56) + b"ARM\x64" + bytes(64)
+        self.assertEqual(image(uncompressed), uncompressed)
+        body = gzip.compress(uncompressed)
+        header = b"MZ\0\0zimg" + struct.pack("<II", 64, len(body)) + bytes(8) + b"gzip" + bytes(36)
+        self.assertEqual(image(header + body + b"trailer"), uncompressed)
+        for invalid in (header + body[:-1], bytes(72), header[:24] + b"???!" + header[28:] + body):
+            with self.assertRaises(ValueError):
+                image(invalid)
 
     def test_requires_complete_ordered_results(self):
         empty = run["Results"]("a" * 64)

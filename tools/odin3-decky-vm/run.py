@@ -61,7 +61,7 @@ def verify(root):
     cmd = ["/usr/bin/qemu-system-aarch64", "-nodefaults", "-no-user-config", "-no-reboot",
            "-machine", "virt,accel=tcg,gic-version=3", "-cpu", "max", "-smp", "3", "-m", "5120",
            "-nic", "none", "-display", "none", "-monitor", "none", "-serial", "stdio",
-           "-kernel", "kernel", "-initrd", "root.cpio",
+           "-kernel", "Image", "-initrd", "root.cpio",
            "-append", "console=ttyAMA0 rdinit=/init panic=1 quiet"]
     with subprocess.Popen(cmd, cwd=root, env={"PATH": "/usr/bin:/bin", "LANG": "C"},
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
