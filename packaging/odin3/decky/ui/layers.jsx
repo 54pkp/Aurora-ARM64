@@ -142,7 +142,7 @@ export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCanc
   const cancel = () => finish(onCancel);
   return <ModalRoot {...props} onCancel={cancel} bCancelDisabled={bCancelDisabled || pending}>
     <DialogHeader>{strTitle}</DialogHeader>
-    <DialogBody>{strDescription && <div className="dfl-message">{strDescription}</div>}{children}</DialogBody>
+    <DialogBody aria-disabled={pending || undefined}>{strDescription && <div className="dfl-message">{strDescription}</div>}{children}</DialogBody>
     <DialogFooter>
       <DialogButton className={bDestructiveWarning ? "dfl-danger" : "dfl-primary"}
         disabled={bOKDisabled || pending} onClick={() => finish(onOK)}>

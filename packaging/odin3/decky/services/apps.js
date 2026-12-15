@@ -2,6 +2,14 @@ import {appId, requireId, channel, string} from "./bridge.js";
 
 const SHORTCUT = 0x40000000;
 
+// Match services.rs::resolution. No inference from screen size, UI scale
+// or the global Gamescope setting. null is an explicit host answer.
+function validResolution(value) {
+  if (value === null || value === "Default" || value === "Native") return true;
+  if (typeof value !== "string" || !/^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/.test(value)) return false;
+  return value.split("x").every(n => Number(n) <= 65535);
+}
+
 function overview(row) {
   const local = typeof row.installed === "boolean" ? Object.freeze({installed: row.installed}) : undefined;
   const name = typeof row.display_name === "string" ? row.display_name : undefined;
@@ -42,6 +50,7 @@ export function createApps(bridge) {
   const library = new Map(), rows = new Map(), listeners = new Map(), loading = new Map();
   const summaries = new WeakMap();
   let game, allApps, loaded = false;
+  let beforeGame, activeSource, displayRevision = 0;
   function summary(row) {
     if (!row) return undefined;
     if (!summaries.has(row)) summaries.set(row, overview(row));
@@ -125,9 +134,20 @@ export function createApps(bridge) {
     }),
     GetResolutionOverrideForApp(id) {
       const appid = requireId(id);
-      const resolution = lookup(id)?.resolution;
-      if (typeof resolution === "string" || resolution === null) return Promise.resolve(resolution);
-      return bridge.read("get_resolution", {appid}, r => typeof r === "string" || r === null);
+      const revision = displayRevision;
+      const row = appId(activeSource?.appid) === appid ? activeSource : library.get(appid);
+      if (row?.hidden === true || row?.private === true) {
+        return Promise.reject(new Error("SteamUI unavailable: get_resolution"));
+      }
+      const cached = row && Object.hasOwn(row, "resolution");
+      const result = cached ? Promise.resolve(row.resolution)
+        : bridge.read("get_resolution", {appid}, validResolution);
+      return result.then(value => {
+        if (revision !== displayRevision || !validResolution(value)) {
+          throw new Error("SteamUI unavailable: get_resolution");
+        }
+        return value;
+      });
     },
     SetAppResolutionOverride: (id, value) => bridge.write("set_resolution", {
       appid: requireId(id), resolution: string(value),
@@ -167,6 +187,7 @@ export function createApps(bridge) {
     running: () => game && appStore.GetAppOverviewByAppID(game.appid),
     update(data) {
       if (!("apps" in data || "game" in data)) return;
+      displayRevision++;
       const old = new Map([...listeners.keys()].map(id => [id, rows.get(id)]));
       const previous = appId(game?.appid);
       if ("game" in data) game = appId(data.game?.appid) ? data.game : undefined;
@@ -184,14 +205,26 @@ export function createApps(bridge) {
             rows.set(id, item);
           }
         }
-      } else if (previous && previous !== current && !library.has(previous)) {
-        rows.delete(previous);
-        loading.delete(previous);
+      } else if (previous && activeSource) {
+        // Unproject the previous game first, including on same-ID replacement.
+        // A temporary running title or install state must not become library data.
+        if (beforeGame) rows.set(previous, beforeGame);
+        else {
+          rows.delete(previous);
+          loading.delete(previous);
+        }
       }
-      if (current && ("game" in data || !rows.has(current))) {
+      // Once a catalog has superseded the running projection, never revive
+      // a removed entry from the obsolete game object.
+      const superseded = current && !("game" in data) && !activeSource;
+      activeSource = beforeGame = undefined;
+      if (superseded && !rows.has(current)) game = undefined;
+      if (current && game && ("game" in data || !rows.has(current))) {
         // A game-only transition must not erase details fetched for other
         // library rows. Conversely a library refresh supersedes old game data.
-        rows.set(current, {...rows.get(current), ...game});
+        beforeGame = rows.get(current);
+        activeSource = game;
+        rows.set(current, {...beforeGame, ...game});
         if ("launch_options" in game || "compat_tool" in game) loading.delete(current);
       }
       for (const [id, previousRow] of old) publish(id, previousRow);
@@ -202,7 +235,8 @@ export function createApps(bridge) {
       library.clear();
       rows.clear();
       loading.clear();
-      game = undefined;
+      displayRevision++;
+      game = activeSource = beforeGame = undefined;
       allApps = undefined;
       loaded = false;
     },

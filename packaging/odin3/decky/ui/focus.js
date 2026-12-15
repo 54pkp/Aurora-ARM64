@@ -188,6 +188,7 @@ export function enterLayer(node, cancel, dismiss) {
     return;
   }
   const layer = {node, cancel, dismiss, opener: currentFocus(), previous: scope()};
+  layer.target = describeTarget(layer.opener, layer.previous);
   editing = null;
   cancelPress();
   layers.push(layer);
@@ -201,12 +202,23 @@ export function enterLayer(node, cancel, dismiss) {
     if (next) {
       next.previous = layer.previous;
       next.opener = layer.opener;
+      next.target = layer.target;
       return;
     }
     if (layer.previous) layer.previous.inert = false;
     editing = null;
     cancelPress();
-    if (visible && !focus(layer.opener)) queueMicrotask(focusFirst);
+    if (visible && !focus(layer.opener)) {
+      // A background refresh may have replaced the opener. Only restore
+      // a stable ID on the same page, never another row at its old index.
+      if (layer.previous === scope() && layer.target?.id && !layer.opener.isConnected) {
+        const {id, tag, role} = layer.target;
+        if (!layers.length) pendingTarget ??= layer.target;
+        else if (focus(candidates(layer.previous).find(el =>
+          el.getAttribute("id") === id && el.tagName === tag && el.getAttribute("role") === role))) return;
+      }
+      queueMicrotask(focusFirst);
+    }
   };
 }
 
@@ -387,6 +399,23 @@ function scroll(node, delta) {
   }
 }
 
+// Scrolling past the last action to read trailing text must stay possible.
+// Clipped controls remain navigation candidates, but cannot accept blindly.
+function clipped(node) {
+  const rect = node.getBoundingClientRect();
+  let top = Math.max(0, rect.top), bottom = Math.min(globalThis.innerHeight ?? Infinity, rect.bottom);
+  let left = Math.max(0, rect.left), right = Math.min(globalThis.innerWidth ?? Infinity, rect.right);
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    const {overflowX, overflowY} = getComputedStyle(el);
+    const x = overflowX && overflowX !== "visible", y = overflowY && overflowY !== "visible";
+    if (!x && !y) continue;
+    const box = el.getBoundingClientRect();
+    if (x) { left = Math.max(left, box.left); right = Math.min(right, box.right); }
+    if (y) { top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+  }
+  return top >= bottom || left >= right;
+}
+
 export function move(key) {
   if (!visible) return;
   if (key === "back") return back();
@@ -396,6 +425,7 @@ export function move(key) {
   if (!root) return;
   const current = currentFocus();
   if (!root.contains(current) || !usable(current)) return focusFirst();
+  if (key === "accept" && current !== root && clipped(current)) return focus(current);
   if (dispatch(current, key)) return;
   if (key === "accept") {
     if (!readOnly && current !== root) flushSync(() => current.click());
@@ -527,7 +557,8 @@ export function pointer({x, y, kind, delta}) {
       sendPointer(start, "pointermove", x, y);
       return;
     }
-    sendPointer(start, "pointerup", x, y);
+    // A control can consume a long press by canceling pointerup.
+    if (!sendPointer(start, "pointerup", x, y)) return;
     if (start.axis || start.target !== target) return;
   } else if (kind !== "click" && kind !== "tap") return;
   if (readOnly || !touchable(hit, target)) return;

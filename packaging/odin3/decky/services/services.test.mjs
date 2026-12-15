@@ -227,3 +227,107 @@ test("changing account prevents pending writes from crossing the boundary", asyn
   assert.throws(() => Apps.SetAppLaunchOptions(11, "later"));
   assert.equal(calls.length, 1);
 });
+
+test("running overlays expire without corrupting the public library row", async t => {
+  const base = {...game, resolution: "Default"};
+  const live = {...game, display_name: "Live", installed: false, resolution: "Native"};
+  const {services, Apps, appStore, router, calls} = setup(t, {apps: [base, shortcut], game: live});
+  const read = () => Apps.GetResolutionOverrideForApp(11);
+  assert.equal(await read(), "Native");
+  assert.equal(router.MainRunningApp.display_name, "Live");
+  services.update({viewedAppId: shortcut.appid});
+  assert.equal(await read(), "Native");
+  services.update({game: shortcut});
+  assert.equal(router.MainRunningApp.appid, shortcut.appid);
+  const old = appStore.GetAppOverviewByAppID(11);
+  assert.equal(old.display_name, "A");
+  assert.equal(old.GetPerClientData("local").installed, true);
+  assert.equal(await read(), "Default");
+  services.update({game: null});
+  assert.equal(router.MainRunningApp, undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("unknown overrides stay unknown despite screen, settings or prior values", async t => {
+  const {services, Apps, calls} = setup(t, {
+    game: {...game, resolution: "Native"}, apps: [{...game, resolution: "Default"}],
+    screen: {width: 1600, height: 900, uiScale: 2},
+    settings: {gamescope_game_resolution_global: "1280x720"},
+  }, () => undefined);
+  const read = () => Apps.GetResolutionOverrideForApp("11");
+  assert.equal(await read(), "Native");
+  services.update({game});
+  await assert.rejects(read());
+  assert.deepEqual(calls, [["get_resolution", {appid: 11}]]);
+  services.update({game: {...game, resolution: null}});
+  assert.equal(await read(), null);
+  services.update({apps: [{...game, resolution: "800x600"}]});
+  assert.equal(await read(), "800x600");
+  assert.equal(calls.length, 1);
+});
+
+test("cached and asynchronous resolution readers enforce identical dimensions", async t => {
+  let reply;
+  const {Apps, services, calls} = setup(t, {}, () => reply);
+  const read = () => Apps.GetResolutionOverrideForApp(11);
+  for (const invalid of [0, -1, true, false, {}, [], "01", "4294967296"]) {
+    assert.throws(() => Apps.GetResolutionOverrideForApp(invalid));
+  }
+  assert.equal(calls.length, 0);
+  for (const value of [null, "Native", "Default", "1x1", "65535x65535",
+    "", " 1x1", "01x1", "1x0", "1X2", "65536x1", "1x65536", "1x1\n", "1x2 extra", [], {}, false, 1080]) {
+    const valid = [null, "Native", "Default", "1x1", "65535x65535"].includes(value);
+    reply = value;
+    for (const current of [game, {...game, resolution: value}]) {
+      services.update({game: current});
+      if (valid) assert.equal(await read(), value);
+      else await assert.rejects(read());
+    }
+  }
+  assert.ok(calls.every(([method]) => method === "get_resolution"));
+});
+
+test("late override reads cannot survive game, catalog, account or disposal changes", async t => {
+  let finish;
+  const {Apps, services} = setup(t, {accountScope: "one"},
+    () => new Promise(resolve => { finish = resolve; }));
+  const read = () => Apps.GetResolutionOverrideForApp(11);
+  const delayed = read();
+  services.update({game: shortcut});
+  services.update({game: {...game, resolution: "Default"}});
+  finish("Native");
+  await assert.rejects(delayed);
+  assert.equal(await read(), "Default");
+  const local = read();
+  services.update({apps: [game]});
+  await assert.rejects(local);
+  const cross = read();
+  services.update({accountScope: "two", game, apps: [game]});
+  finish("Native");
+  await assert.rejects(cross);
+  const final = read();
+  services.dispose();
+  finish(null);
+  await assert.rejects(final);
+});
+test("restricted rows never reveal an override or issue a read", async t => {
+  const {Apps, services, calls} = setup(t);
+  for (const key of ["private", "hidden"]) {
+    const restricted = {...game, [key]: true, resolution: "Native"};
+    services.update({game: restricted});
+    await assert.rejects(Apps.GetResolutionOverrideForApp(11));
+    services.update({game: null, apps: [restricted]});
+    await assert.rejects(Apps.GetResolutionOverrideForApp(11));
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("catalog supersession does not resurrect an older running projection", async t => {
+  const {Apps, services, router} = setup(t, {game: {...game, display_name: "Old", resolution: "Native"}});
+  services.update({apps: [{...game, display_name: "Fresh", resolution: "640x480"}]});
+  assert.equal(router.MainRunningApp.display_name, "Fresh");
+  assert.equal(await Apps.GetResolutionOverrideForApp(11), "640x480");
+  services.update({apps: []});
+  assert.equal(router.MainRunningApp, undefined);
+  await assert.rejects(Apps.GetResolutionOverrideForApp(11));
+});

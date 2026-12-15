@@ -595,6 +595,113 @@ test("range taps and horizontal drags include final x without scrolling or dupli
 });
 
 
+test("a consumed long press cannot also activate a click or OK action", t => {
+  const {api, h, mount, document, pointer, active, cancel} = setup(t);
+  for (const action of ["onClick", "onOKButton"]) {
+    const events = [];
+    let held = true;
+    mount(h(api.DialogButton, {
+      onPointerUp: event => {
+        if (held) { events.push("hold"); event.preventDefault(); }
+      },
+      onPointerCancel: () => events.push("cancel"),
+      [action]: () => events.push("tap"),
+    }, "操作"));
+    document.elementFromPoint = active;
+    const touch = kind => pointer({kind, x: 10, y: 10});
+    touch("move");
+    touch("down");
+    touch("up");
+    touch("down");
+    cancel();
+    touch("up");
+    held = false;
+    touch("down");
+    touch("up");
+    assert.deepEqual(events, ["hold", "cancel", "tap"]);
+  }
+});
+
+test("A reveals a clipped action before invoking it at either end of a scrolling form", t => {
+  const {api, h, mount, active, key, document} = setup(t);
+  const actions = [];
+  mount(h(api.Focusable, {style: {overflowY: "auto"}},
+    h(api.DialogButton, {onOKButton: () => actions.push("OK")}, "应用")));
+  const list = document.querySelector(".dfl-focus");
+  const button = active();
+  Object.assign(list, {clientHeight: 180, scrollHeight: 600});
+  let offset = 0;
+  Object.defineProperty(list, "scrollTop", {
+    get: () => offset, set: y => { offset = Math.min(420, Math.max(0, y)); },
+  });
+  list.getBoundingClientRect = () => ({top: 200, bottom: 380, left: 0, right: 100});
+  let position = 10;
+  button.getBoundingClientRect = () => ({
+    top: 200 + position - offset, bottom: 230 + position - offset, left: 0, right: 100,
+  });
+  button.scrollIntoView = () => { list.scrollTop = position - 10; };
+  for (const direction of ["down", "up"]) {
+    position = direction === "down" ? 10 : 550;
+    button.scrollIntoView();
+    for (let i = 0; i < 4; i++) key(direction);
+    assert.equal(offset, direction === "down" ? 420 : 0);
+    key("accept");
+    assert.deepEqual(actions, []);
+    const {top, bottom} = button.getBoundingClientRect();
+    assert.ok(top >= 200 && bottom <= 380);
+    key("accept");
+    assert.deepEqual(actions.splice(0), ["OK"]);
+  }
+});
+
+test("closing a modal restores a remounted opener after its nested menu and loading state", async t => {
+  const {api, h, mount, active, buttons, key, cancel} = setup(t);
+  const page = version => h(api.PanelSection, null,
+    h(api.DialogButton, null, "首项"),
+    h(api.DialogButton, {key: version, id: "edit", onClick: () => api.showModal(h(api.ModalRoot, null,
+      h(api.Dropdown, {rgOptions: [{label: "默认", data: 0}]})))}, "编辑"));
+  mount(page(1));
+  buttons()[1].position = [0, 60];
+  key("down");
+  key("accept");
+  const picker = active();
+  key("accept");
+  mount(h(api.Spinner));
+  assert.equal(cancel(), true);
+  await Promise.resolve();
+  assert.ok(active() === picker);
+  assert.equal(cancel(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  mount(page(2));
+  assert.equal(active().textContent, "编辑");
+  assert.ok(active().revealed);
+});
+
+test("a pending confirmation blocks edits by touch, A and B until it settles", async t => {
+  const {api, h, mount, document, pointer, key, active, cancel} = setup(t);
+  const events = [];
+  let finish;
+  mount(h(api.DialogButton, {onClick: () => api.showModal(h(api.ConfirmModal, {
+    onOK: () => { events.push("submit"); return new Promise(resolve => { finish = resolve; }); },
+    onCancel: () => events.push("cancel"),
+  }, h(api.ToggleField, {checked: false, onChange: () => events.push("toggle")})))}, "入口"));
+  const opener = active();
+  key("accept");
+  const tap = selector => {
+    document.elementFromPoint = () => document.querySelector(selector);
+    pointer({kind: "tap", x: 5, y: 5});
+  };
+  tap(".dfl-primary");
+  await Promise.resolve();
+  key("accept");
+  tap("[role=switch]");
+  assert.equal(cancel(), true);
+  finish(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["submit"]);
+  assert.ok(active() === opener);
+});
+
 test("cancel without coordinates, replacement down and hiding release the pointer once", t => {
   const {send, events, show} = touchPanel(t);
   send("down", 40, 20);
