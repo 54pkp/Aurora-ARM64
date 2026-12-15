@@ -242,8 +242,9 @@ pub struct Overlay {
     take_shot_requested: bool,
     /// App ID whose notes are currently loaded, and debounce timestamp for saving.
     notes_app: Option<AppId>,
-    // TextEdit stores focus and undo state separately from its backing String.
-    notes_epoch: u64,
+    // Notes and pasted links share game/account boundaries. TextEdit keeps
+    // focus and undo state separately from the cleared backing strings.
+    editor_epoch: u64,
     notes_dirty: Option<Instant>,
     /// Whether Aurora's live controller layout bridge is active for the running game.
     controller_route_enabled: Option<bool>,
@@ -324,7 +325,7 @@ impl Overlay {
             screenshot_saves: Vec::new(),
             take_shot_requested: false,
             notes_app: None,
-            notes_epoch: 0,
+            editor_epoch: 0,
             notes_dirty: None,
             controller_route_enabled: None,
             controller_applied_source: None,
@@ -627,7 +628,7 @@ impl Overlay {
     }
 
     fn retire_game_tools(&mut self) {
-        self.notes_epoch = self.notes_epoch.wrapping_add(1);
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
         self.close_panel(Win::Notes);
         self.close_panel(Win::Screenshots);
         self.close_panel(Win::Community);
@@ -656,7 +657,7 @@ impl Overlay {
         self.input.clear();
         self.search.clear();
         self.pending.clear();
-        self.notes_epoch = self.notes_epoch.wrapping_add(1);
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
         self.close_panel(Win::Notes);
         self.close_panel(Win::Screenshots);
         self.pending_steam_links.clear();
@@ -1767,29 +1768,45 @@ fn clock() -> String {
 const STRIP: f32 = 76.0;
 
 
+// Keep the exit control separate even on a narrow fallback viewport.
+// A running game has nine tools, the preview has Friends and Steam pages.
+fn strip_lanes(width: f32, game: bool) -> (f32, f32) {
+    let count = if game { 9.0 } else { 2.0 };
+    let side = ((width - 800.0) * 0.5).max(72.0).min(width * 0.25);
+    let cell = ((width - 2.0 * side - 6.0 * (count - 1.0)) / count).floor().max(1.0);
+    (side, cell)
+}
+
 fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let full = ui.max_rect();
     let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP));
     ui.painter().rect_filled(strip, CornerRadius::ZERO, t.chrome);
     ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, Stroke::new(1.0, t.border));
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(strip.shrink2(vec2(24.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+    let (side, cell) = strip_lanes(strip.width(), app.overlay.game.is_some());
+    let inset = (side * 0.1).min(24.0);
+    let mid = strip.shrink2(vec2(side, 0.0));
+    let left = Rect::from_min_max(strip.min + vec2(inset, 0.0), pos2(mid.left() - 6.0, strip.bottom()));
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)));
+    c.set_clip_rect(c.clip_rect().intersect(left));
     // The game: its art opens the overview.
     match app.overlay.game {
         Some((id, since)) => {
-            let (r, resp) = c.allocate_exact_size(vec2(118.0, 55.0), Sense::click());
+            let (r, resp) = c.allocate_exact_size(vec2(left.width().clamp(1.0, 118.0), 55.0), Sense::click());
             let name = app.state.app_name(id).unwrap_or("").to_string();
             w::image_or_title(&c, t, r, &art::header(id), &name, CornerRadius::same(4));
             if resp.on_hover_text(t!("Game overview")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 let s = app.overlay.win_mut(Win::Overview);
                 s.open = !s.open;
             }
-            c.add_space(14.0);
-            c.vertical(|ui| {
-                ui.add_space(16.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(w::text_bold(&name, 18.0, t.text));
-                ui.label(w::text(format!("{}  {}", icons::CLOCK, session_text(since)), 12.5, t.text_dim));
-            });
+            if left.width() >= 212.0 {
+                c.add_space(14.0);
+                c.vertical(|ui| {
+                    ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(w::text_bold(&name, 18.0, t.text)).truncate()).on_hover_text(&name);
+                    ui.add(egui::Label::new(w::text(format!("{}  {}", icons::CLOCK, session_text(since)), 12.5, t.text_dim)).truncate());
+                });
+            }
         }
         None => {
             w::logo(&mut c, t, 26.0);
@@ -1798,13 +1815,13 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     }
     // Window buttons in the middle, like Steam's toolbar.
     let game = app.overlay.game.map(|g| g.0);
-    let mid = Rect::from_center_size(strip.center(), vec2(800.0, STRIP));
     let mut m = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(Layout::left_to_right(Align::Center)));
+    m.set_clip_rect(m.clip_rect().intersect(mid));
     m.spacing_mut().item_spacing.x = 6.0;
     let unread = app.state.total_unread();
     let mut toggle = |m: &mut Ui, win: Win, icon: &str, label: &str, badge: usize| {
         let on = app.overlay.win(win).open;
-        if strip_button(m, t, icon, label, on, badge).clicked() {
+        if strip_button(m, t, icon, label, on, badge, cell).clicked() {
             let s = app.overlay.win_mut(win);
             s.open = !s.open;
         }
@@ -1829,7 +1846,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             (icons::CHATS, t!("Discussions"), View::Forum { app: id, forum: String::new() }, matches!(now, Some(View::Forum { .. } | View::Thread(_)))),
         ];
         for (icon, label, view, on) in links {
-            if strip_button(&mut m, t, icon, label, on, 0).clicked() {
+            if strip_button(&mut m, t, icon, label, on, 0, cell).clicked() {
                 if on {
                     app.overlay.win_mut(Win::Community).open = false;
                 } else {
@@ -1839,15 +1856,19 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         }
     }
     let pages_open = app.overlay.win(Win::Pages).open;
-    if strip_button(&mut m, t, icons::LINK, t!("Steam pages"), pages_open, 0).clicked() {
+    if strip_button(&mut m, t, icons::LINK, t!("Steam pages"), pages_open, 0, cell).clicked() {
         app.overlay.win_mut(Win::Pages).open = !pages_open;
         app.overlay.raise_pages = !pages_open;
     }
     // Clock and close on the right.
-    let right = Rect::from_min_max(pos2(strip.right() - 420.0, strip.top()), pos2(strip.right() - 24.0, strip.bottom()));
+    let right = Rect::from_min_max(pos2(mid.right() + 6.0, strip.top()), strip.max - vec2(inset, 0.0));
     let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
+    r.set_clip_rect(r.clip_rect().intersect(right));
     if w::icon_button(&mut r, t, icons::X, t!("Close (Shift+Tab)"), false, 0).clicked() {
         app.overlay.close();
+    }
+    if right.width() < 128.0 {
+        return;
     }
     r.add_space(10.0);
     r.vertical(|ui| {
@@ -1856,14 +1877,18 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             ui.add_space(14.0);
             ui.label(w::text_bold(clock(), 22.0, t.text));
             let hint = if app.overlay.game.is_some() { t!("Shift+Tab or Esc to return to the game") } else { t!("Esc to close") };
-            ui.label(w::text(hint, 11.5, t.text_faint));
+            ui.add(egui::Label::new(w::text(hint, 11.5, t.text_faint)).truncate()).on_hover_text(hint);
         });
     });
 }
 
-fn strip_button(ui: &mut Ui, t: &Theme, icon: &str, label: &str, on: bool, badge: usize) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), w::font_medium(11.5), t.text);
-    let width = galley.size().x.max(44.0) + 20.0;
+fn strip_button(ui: &mut Ui, t: &Theme, icon: &str, label: &str, on: bool, badge: usize, cell: f32) -> egui::Response {
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), w::font_medium(11.5), t.text);
+    job.wrap.max_width = (cell - 8.0).max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let width = (galley.size().x.max(44.0) + 20.0).min(cell);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 58.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     let p = ui.painter();
@@ -1878,7 +1903,7 @@ fn strip_button(ui: &mut Ui, t: &Theme, icon: &str, label: &str, on: bool, badge
         p.circle_filled(c, 8.0, t.danger);
         p.text(c, Align2::CENTER_CENTER, badge.min(99).to_string(), w::font_bold(10.0), Color32::WHITE);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 
@@ -1890,9 +1915,55 @@ fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, action
         if std::mem::take(&mut app.overlay.raise_pages) {
             ctx.move_to_top(ui.layer_id());
         }
-        steam_pages_tabs(app, ui, t, actions);
-        aurora_page(app, ui, t, actions);
+        let specs = app.registry.pages();
+        steam_pages_tabs(app, ui, t, actions, &specs);
+        if app.overlay.tab.is_none() {
+            if let Some(id) = overlay_page_picker(ui, t, &specs) {
+                // Navigate on the next pass; the opening click belongs only to the picker.
+                app.overlay.show_page(id, None);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            aurora_page(app, ui, t, actions);
+        }
     });
+}
+
+fn page_choices(specs: &[extensions::PageSpec]) -> impl Iterator<Item = &extensions::PageSpec> {
+    specs.iter().filter(|page| {
+        page.placement != extensions::Placement::Hidden && !page.id.is_empty() && !page.title.trim().is_empty()
+    })
+}
+
+fn overlay_page_picker(ui: &mut Ui, t: &Theme, specs: &[extensions::PageSpec]) -> Option<String> {
+    let mut picked = None;
+    ui.add_space(10.0);
+    ui.label(w::text_semibold(t!("Open a tab"), 16.0, t.text));
+    ui.add_space(6.0);
+    let choices: Vec<_> = page_choices(specs).collect();
+    if choices.is_empty() {
+        ui.label(t!("This page isn't available."));
+        return None;
+    }
+    egui::ScrollArea::vertical().id_salt("overlay-page-picker").show(ui, |ui| {
+        let width = ui.available_width().max(1.0);
+        let cols = (width / 180.0).floor().clamp(1.0, 4.0);
+        let cell = ((width - ui.spacing().item_spacing.x * (cols - 1.0)) / cols).floor().max(1.0);
+        for row in choices.chunks(cols as usize) {
+            ui.horizontal(|ui| {
+                for page in row {
+                    let title = i18n::tr_dyn(&page.title);
+                    let label = if page.icon.is_empty() { title.clone() } else { format!("{}  {title}", page.icon) };
+                    let button = egui::Button::new(w::text_medium(label, 15.0, t.text)).truncate();
+                    let response = ui.push_id(&page.id, |ui| ui.add_sized(vec2(cell, 48.0), button)).inner;
+                    if response.on_hover_text(title).clicked() {
+                        picked = Some(page.id.clone());
+                    }
+                }
+            });
+        }
+    });
+    picked
 }
 
 // Closing a background tab must not move focus. Closing the active one
@@ -1928,7 +1999,20 @@ fn neighboring_page(pages: &[PageTab], active: u64, backwards: bool) -> Option<u
     Some(pages[(index + step) % pages.len()].id)
 }
 
-fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
+fn link_editor_id(epoch: u64) -> egui::Id {
+    egui::Id::unique(("overlay-steam-link", epoch))
+}
+
+// A Steam link can represent an action. Enter that confirms an IME
+// candidate or accompanies a blur must never also open the destination.
+fn page_link_enter(events: &[egui::Event]) -> bool {
+    !events.iter().any(|e| matches!(e, egui::Event::Ime(_) | egui::Event::WindowFocused(false)))
+        && events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: Key::Enter, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.is_none()))
+}
+
+fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, specs: &[extensions::PageSpec]) {
     if app.overlay.open && app.overlay.pages.len() > 1
         && ui.ctx().top_layer_id() == Some(ui.layer_id())
         && !ui.ctx().text_edit_focused()
@@ -1940,7 +2024,6 @@ fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Ve
     {
         app.overlay.tab = neighboring_page(&app.overlay.pages, id, backwards).or(Some(id));
     }
-    let specs = app.registry.pages();
     egui::Frame::new()
         .fill(t.chrome)
         .stroke(Stroke::new(1.0, t.border))
@@ -1950,7 +2033,7 @@ fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Ve
             ui.horizontal(|ui| {
                 ui.menu_button(format!("{} {}", icons::PLUS, icons::CARET_DOWN), |ui| {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for page in &specs {
+                        for page in specs {
                             if ui.button(i18n::tr_dyn(&page.title)).clicked() {
                                 app.overlay.show_page(page.id.clone(), None);
                                 ui.close();
@@ -1993,11 +2076,13 @@ fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Ve
                 ui.label(w::text(icons::LINK, 15.0, t.link_color()));
                 let submit = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let open = w::button(ui, t, None, t!("Open"), w::Kind::Secondary, w::Size::Sm).clicked();
+                    let editor = link_editor_id(app.overlay.editor_epoch);
                     let input = ui.add(egui::TextEdit::singleline(&mut app.overlay.steam_link)
+                        .id(editor)
                         .hint_text(t!("Paste a Steam link"))
                         .char_limit(2048)
                         .desired_width(ui.available_width()));
-                    open || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    open || (input.lost_focus() && !input.changed() && ui.input(|i| i.focused && page_link_enter(&i.events)))
                 }).inner;
                 if submit {
                     let raw = app.overlay.steam_link.trim();
@@ -2050,6 +2135,15 @@ fn window_frame(t: &Theme, opacity: f32) -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
+fn page_panel_bounds(mut screen: Rect) -> Rect {
+    // Window::constrain_to uses the outer size. Keep at least the 160 pt
+    // minimum height on very small viewports and preserve non-zero origins.
+    if screen.height() >= STRIP + 160.0 {
+        screen.min.y += STRIP;
+    }
+    screen
+}
+
 /// One overlay window, Steam style: a title row with pin and close. While the
 /// overlay is closed only pinned windows show, see-through and click-through.
 fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title: &str, pos: Pos2, size: Vec2, body: impl FnOnce(&mut SteamApp, &mut Ui)) {
@@ -2060,7 +2154,7 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     }
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
-    egui::Window::new(title)
+    let mut window = egui::Window::new(title)
         .id(egui::Id::unique(("ov-window", win as u8)))
         .title_bar(false)
         .frame(window_frame(t, opacity))
@@ -2070,12 +2164,16 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
         .resizable(true)
         .movable(active)
         .interactable(active)
-        .collapsible(false)
-        .show(ctx, |ui| {
+        .collapsible(false);
+    if active && matches!(win, Win::Pages | Win::Community | Win::Chat) {
+        window = window.constrain_to(page_panel_bounds(ctx.content_rect()));
+    }
+    window.show(ctx, |ui| {
             ui.multiply_opacity(opacity.max(0.35));
             if active {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).truncate().selectable(false));
+                    // Reserve the right edge first. A long translated page or
+                    // chat title must never push Close outside a narrow window.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
@@ -2086,6 +2184,10 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                         if s.pinned {
                             ui.add(egui::Slider::new(&mut level, 0.2..=1.0).show_value(false)).on_hover_text(t!("Opacity over the game"));
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).truncate().selectable(false))
+                                .on_hover_text(title);
+                        });
                     });
                 });
                 ui.add_space(4.0);
@@ -2509,7 +2611,7 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
         ui.add_space(6.0);
         let size = ui.available_size();
         let active = app.overlay.is_visible();
-        let editor = egui::Id::unique(("overlay-notes", id, app.overlay.notes_epoch));
+        let editor = egui::Id::unique(("overlay-notes", id, app.overlay.editor_epoch));
         if !active {
             ui.memory_mut(|m| m.surrender_focus(editor));
         }
@@ -2922,5 +3024,117 @@ mod overlay_return_tests {
                 assert!(!take_overlay_back(ui.ctx(), false));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_page_tests {
+    use super::*;
+
+    #[test]
+    fn picker_keeps_registered_order_without_hidden_targets() {
+        use extensions::PageSpec;
+        let pages = [
+            PageSpec::new("one", "First", "").main(),
+            PageSpec::new("internal", "Requires a target", "").hidden(),
+            PageSpec::new("two", "Second", ""),
+            PageSpec::new("", "Missing", ""),
+            PageSpec::new("empty", "  ", ""),
+        ];
+        let ids = page_choices(&pages).map(|p| p.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["one", "two"]);
+        assert!(page_choices(&[]).next().is_none());
+    }
+
+    #[test]
+    fn narrow_toolbar_reserves_exit_even_with_long_labels() {
+        for width in [480.0, 640.0, 800.0, 960.0, 1280.0, 1920.0] {
+            for (game, count) in [(true, 9.0), (false, 2.0)] {
+                let (side, cell) = strip_lanes(width, game);
+                assert!(side - (side * 0.1).min(24.0) - 6.0 >= 40.0);
+                assert!(count * cell + (count - 1.0) * 6.0 <= width - 2.0 * side);
+            }
+        }
+    }
+
+    #[test]
+    fn active_pages_leave_the_return_strip_accessible() {
+        for height in [180.0, 240.0, 360.0, 720.0, 1080.0] {
+            let screen = Rect::from_min_size(pos2(11.0, 17.0), vec2(640.0, height));
+            let bounds = page_panel_bounds(screen);
+            assert_eq!(bounds.left(), screen.left());
+            assert_eq!(bounds.max, screen.max);
+            assert!(bounds.height() >= 160.0);
+            if height >= 240.0 {
+                assert_eq!(bounds.top(), screen.top() + STRIP);
+            }
+        }
+    }
+
+    #[test]
+    fn link_enter_excludes_repeat_blur_and_ime_commit() {
+        let enter = egui::Event::Key {
+            key: Key::Enter, pressed: true, repeat: false, physical_key: None, modifiers: egui::Modifiers::NONE,
+        };
+        assert!(page_link_enter(std::slice::from_ref(&enter)));
+        assert!(!page_link_enter(&[enter.clone(), egui::Event::WindowFocused(false)]));
+        assert!(!page_link_enter(&[egui::Event::Ime(egui::ImeEvent::Commit("合成".into())), enter.clone()]));
+        let mut repeat = enter;
+        if let egui::Event::Key { repeat, .. } = &mut repeat { *repeat = true; }
+        assert!(!page_link_enter(&[repeat]));
+    }
+
+    #[test]
+    fn picker_draws_only_visible_page_titles_without_navigating() {
+        let pages = [
+            extensions::PageSpec::new("visible", "Visible fixture", "").main(),
+            extensions::PageSpec::new("hidden", "Hidden fixture", "").hidden(),
+        ];
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 200.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            assert_eq!(overlay_page_picker(ui, &Theme::default(), &pages), None);
+        });
+        let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"Visible fixture"));
+        assert!(!texts.contains(&"Hidden fixture"));
+    }
+
+    #[test]
+    fn rendered_strip_buttons_leave_exit_lane_clear() {
+        let theme = Theme::default();
+        for width in [480.0, 960.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 160.0));
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let (side, cell) = strip_lanes(width, true);
+            let mid = screen.shrink2(vec2(side, 0.0));
+            let _ = ctx.run_ui(raw, |ui| {
+                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(Layout::left_to_right(Align::Center)));
+                row.spacing_mut().item_spacing.x = 6.0;
+                for _ in 0..9 {
+                    let response = strip_button(&mut row, &theme, "", "An exceptionally long title", false, 0, cell);
+                    assert!(response.rect.right() <= mid.right() + 0.5);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn pasted_link_editor_isolated_across_account_and_game_boundaries() {
+        let a = link_editor_id(1);
+        let b = link_editor_id(2);
+        assert_ne!(a, b);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.memory_mut(|m| m.request_focus(a));
+            assert!(!ui.memory(|m| m.has_focus(b)));
+        });
     }
 }
