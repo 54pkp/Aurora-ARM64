@@ -347,6 +347,78 @@ mod tests {
     }
 
     #[test]
+    fn api_call_result_signature_and_callback_message_layout() {
+        use crate::CallbackMsg;
+        use std::mem::{align_of, offset_of, size_of};
+
+        // On x86 the call handle still occupies two stack slots. Check the
+        // actual export's type without invoking it or selecting a client.
+        let _: unsafe extern "C" fn(i32, u64, *mut u8, i32, i32, *mut bool) -> bool =
+            crate::Steam_GetAPICallResult;
+        let (size, align, size_offset) = match usize::BITS {
+            32 => (16, 4, 12),
+            64 => (24, 8, 16),
+            bits => panic!("unexpected pointer width {bits}"),
+        };
+        assert_eq!(size_of::<CallbackMsg>(), size);
+        assert_eq!(align_of::<CallbackMsg>(), align);
+        assert_eq!(offset_of!(CallbackMsg, user), 0);
+        assert_eq!(offset_of!(CallbackMsg, callback), 4);
+        assert_eq!(offset_of!(CallbackMsg, param), 8);
+        assert_eq!(offset_of!(CallbackMsg, size), size_offset);
+    }
+
+    #[test]
+    fn api_call_completion_keeps_high_bits_and_completion_order() {
+        // Private state only. Never drain a process-wide queue or run callbacks.
+        let mut g = Global {
+            session: None,
+            hello_tried: false,
+            started: Instant::now(),
+            queue: VecDeque::new(),
+            current: None,
+            calls: HashMap::new(),
+            next_call: 1,
+            stats: StatsState::default(),
+            other_stats: HashMap::new(),
+            rich: Vec::new(),
+            strings: HashSet::new(),
+            streams: HashMap::new(),
+            next_handle: 1,
+            read_results: HashMap::new(),
+            files: Vec::new(),
+            tickets: HashMap::new(),
+            encrypted_ticket: None,
+        };
+        let low = g.new_call();
+        assert_eq!(low, 1);
+        assert!(g.queue.is_empty());
+        // Both IDs have identical low halves. Finish the second request first.
+        g.next_call = 0x1234_5678_0000_0001;
+        let payload = user_stats_received(42, RESULT_OK, 7);
+        let high = g.call_now(cb::USER_STATS_RECEIVED, payload.clone());
+        assert_eq!(high, 0x1234_5678_0000_0001);
+        g.complete(low, cb::USER_STATS_RECEIVED, Vec::new(), true);
+
+        // SteamAPICallCompleted_t is always 16 bytes, independent of the
+        // pointer-sized CallbackMsg envelope. Check literal LE wire bytes.
+        let (kind, first) = g.queue.pop_front().unwrap();
+        assert_eq!(kind, 703);
+        assert_eq!(first, [1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0x4d, 4, 0, 0, 24, 0, 0, 0]);
+        let (kind, second) = g.queue.pop_front().unwrap();
+        assert_eq!(kind, 703);
+        assert_eq!(second, [1, 0, 0, 0, 0, 0, 0, 0, 0x4d, 4, 0, 0, 0, 0, 0, 0]);
+        assert!(g.queue.is_empty());
+        assert_eq!(g.calls.len(), 2);
+        assert_eq!(g.calls[&high].callback, 1101);
+        assert_eq!(g.calls[&high].data, payload);
+        assert!(!g.calls[&high].failed);
+        assert_eq!(g.calls[&low].callback, 1101);
+        assert!(g.calls[&low].data.is_empty());
+        assert!(g.calls[&low].failed);
+    }
+
+    #[test]
     fn callback_bytes() {
         let v = user_stats_received(480, 1, 76561197960287930);
         assert_eq!(v.len(), 24);
