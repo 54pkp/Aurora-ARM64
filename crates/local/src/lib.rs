@@ -37,6 +37,11 @@ pub struct LocalState {
     pub steam_root: PathBuf,
     pub libraries: Vec<PathBuf>,
     pub games: Vec<InstalledGame>,
+    /// Storage views need all copies. Keep the normal game list keyed by AppId.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub installations: Vec<InstalledGame>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub incomplete_scans: Vec<PathBuf>,
     pub accounts: Vec<LocalAccount>,
     /// Per-app `LaunchOptions` read from Steam's `localconfig.vdf` (trimmed, non-empty).
     pub steam_launch_options: HashMap<AppId, String>,
@@ -120,6 +125,17 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin_storage::remember_libraries(&libraries);
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut incomplete_scans: Vec<_> = install_locations(&root, None).into_iter()
+        .filter(|path| path != &root && !libraries.contains(path))
+        .collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut games: Vec<InstalledGame> = libraries.iter().flat_map(|lib| {
+        let (rows, complete) = scan_rows(lib, false);
+        if !complete { incomplete_scans.push(lib.clone()); }
+        rows
+    }).collect();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let mut games: Vec<InstalledGame> = libraries
         .iter()
         .flat_map(|lib| scan_library(lib))
@@ -135,9 +151,23 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
         .filter_map(|(&id, u)| Some((id, u.launch_options.clone()?)))
         .collect();
     games.sort_by_key(|g| g.name.to_lowercase());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installations = {
+        let all = games.clone();
+        let mut seen = std::collections::HashSet::new();
+        games.retain(|g| seen.insert(g.app_id));
+        all
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     games.dedup_by_key(|g| g.app_id);
 
-    Ok(LocalState { steam_root: root, libraries, games, accounts, steam_launch_options })
+    Ok(LocalState {
+        steam_root: root, libraries, games, accounts, steam_launch_options,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        installations,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        incomplete_scans,
+    })
 }
 
 fn dirs() -> Option<directories::ProjectDirs> {
@@ -420,29 +450,50 @@ pub fn library_folders(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) { return a == b; }
     let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
     norm(a).trim_end_matches('\\') == norm(b).trim_end_matches('\\')
 }
 
 /// Read every `appmanifest_*.acf` in one library.
 pub fn scan_library(lib: &Path) -> Vec<InstalledGame> {
-    let apps = lib.join("steamapps");
-    let Ok(entries) = fs::read_dir(&apps) else { return Vec::new() };
-    entries
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("appmanifest_") && name.ends_with(".acf")
-        })
-        .filter_map(|e| match parse_manifest(&e.path(), lib) {
-            Ok(g) => g,
+    scan_rows(lib, false).0
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn move_owners(lib: &Path) -> std::result::Result<Vec<InstalledGame>, String> {
+    let (rows, complete) = scan_rows(lib, true);
+    if !complete { return Err("Some library files could not be read. Check the drive and rescan.".into()); }
+    Ok(rows)
+}
+
+fn scan_rows(lib: &Path, ownership: bool) -> (Vec<InstalledGame>, bool) {
+    let mut games = Vec::new();
+    let Ok(entries) = fs::read_dir(lib.join("steamapps")) else { return (games, false) };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else { complete = false; continue };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") { continue; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            complete = false;
+            continue;
+        }
+        match parse_manifest(&entry.path(), lib, ownership) {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Ok(Some(g)) if name != format!("appmanifest_{}.acf", g.app_id) => complete = false,
+            Ok(Some(g)) => games.push(g),
+            Ok(None) if ownership => complete = false,
+            Ok(None) => {}
             Err(err) => {
+                complete = false;
                 tracing::warn!("{err}");
-                None
             }
-        })
-        .collect()
+        }
+    }
+    (games, complete)
 }
 
 /// Tools and runtimes that show up as "apps" but aren't games.
@@ -579,12 +630,12 @@ pub fn validate_common_child(common: &Path, dir: &Path) -> std::result::Result<(
     Ok(())
 }
 
-fn parse_manifest(path: &Path, lib: &Path) -> Result<Option<InstalledGame>> {
+fn parse_manifest(path: &Path, lib: &Path, ownership: bool) -> Result<Option<InstalledGame>> {
     let doc = read_vdf(path)?;
     let Some(app) = doc.obj("AppState") else { return Ok(None) };
-    let Some(app_id) = app.u64("appid").map(|v| v as AppId) else { return Ok(None) };
+    let Some(app_id) = app.u64("appid").and_then(|v| AppId::try_from(v).ok()) else { return Ok(None) };
     let name = app.str("name").unwrap_or("Unknown").to_string();
-    if is_tool(app_id, &name) {
+    if !ownership && is_tool(app_id, &name) {
         return Ok(None);
     }
     let Some(raw_install_dir) = app.str("installdir").filter(|s| is_valid_folder_name(s)) else {

@@ -408,7 +408,11 @@ pub enum Command {
     WorkshopSubscribe { app_id: AppId, file_id: u64 },
     /// Check an installed game's files against Steam's manifests, shown on
     /// the Downloads page like Steam's "Verify integrity of game files".
-    VerifyGame { game: model::InstalledGame, steam_root: PathBuf },
+    VerifyGame {
+        game: model::InstalledGame, steam_root: PathBuf,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        selection: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
+    },
     CancelVerify { app_id: AppId },
     /// Move an installed game (and its manifest / workshop content) to another library folder.
     MoveGame {
@@ -418,10 +422,18 @@ pub enum Command {
     },
     CancelMove { app_id: AppId },
     /// Back up an installed game's manifest and files into `dest_dir`.
-    BackupGame { game: model::InstalledGame, dest_dir: PathBuf },
+    BackupGame {
+        game: model::InstalledGame, dest_dir: PathBuf,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        selection: (local::odin_storage::LibraryId, local::odin_storage::BackupFolder),
+    },
     CancelBackup { app_id: AppId },
     /// Restore a game backup (Aurora or standard Steam `.acf` backup) into `dest_library`.
-    RestoreGame { backup_dir: PathBuf, dest_library: PathBuf },
+    RestoreGame {
+        backup_dir: PathBuf, dest_library: PathBuf,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        selection: (local::odin_storage::LibraryId, local::manage::BackupInfo),
+    },
     CancelRestore,
     /// Add a free-to-play game to the account, like Steam's "Play Game" /
     /// "Add to Library" on a free game's store page.
@@ -612,13 +624,13 @@ impl std::fmt::Debug for Command {
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
-            Command::VerifyGame { game, steam_root } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
+            Command::VerifyGame { game, steam_root, .. } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
             Command::MoveGame { game, dest_library, .. } => f.debug_struct("MoveGame").field("app_id", &game.app_id).field("dest_library", dest_library).finish(),
             Command::CancelMove { app_id } => f.debug_struct("CancelMove").field("app_id", app_id).finish(),
-            Command::BackupGame { game, dest_dir } => f.debug_struct("BackupGame").field("app_id", &game.app_id).field("dest_dir", dest_dir).finish(),
+            Command::BackupGame { game, dest_dir, .. } => f.debug_struct("BackupGame").field("app_id", &game.app_id).field("dest_dir", dest_dir).finish(),
             Command::CancelBackup { app_id } => f.debug_struct("CancelBackup").field("app_id", app_id).finish(),
-            Command::RestoreGame { backup_dir, dest_library } => f.debug_struct("RestoreGame").field("backup_dir", backup_dir).field("dest_library", dest_library).finish(),
+            Command::RestoreGame { backup_dir, dest_library, .. } => f.debug_struct("RestoreGame").field("backup_dir", backup_dir).field("dest_library", dest_library).finish(),
             Command::CancelRestore => f.write_str("CancelRestore"),
             Command::RequestFreeLicense { app_id } => f.debug_struct("RequestFreeLicense").field("app_id", app_id).finish(),
             Command::SyncWorkshop { app_id } => f.debug_struct("SyncWorkshop").field("app_id", app_id).finish(),

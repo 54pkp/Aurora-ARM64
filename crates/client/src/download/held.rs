@@ -288,6 +288,9 @@ impl Queue {
 
     pub(crate) fn dispatch(&mut self, req: &mut InstallRequest, app: &model::OwnedApp) -> bool {
         let now = self.release(req, Some(app));
+        // A depot may reuse public files on a known beta, but a missing
+        // or locked beta must not install public files under that beta name.
+        if req.branch != "public" && now.is_none() { return false; }
         if !self.catalog_ready || req.app_id != app.app_id || !self.allowed(req, now.as_ref(), true) {
             return false;
         }
@@ -598,6 +601,23 @@ mod tests {
 
     fn live() -> Queue {
         Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    #[test]
+    fn unverified_nonpublic_branch_cannot_dispatch_public_content() {
+        let mut locked = app("beta", 9);
+        locked.branches[0].password = true;
+        let mut duplicate = app("beta", 9);
+        duplicate.branches.push(model::Branch { name: "beta".into(), build_id: 10, ..Default::default() });
+        for unavailable in [locked, duplicate, app("beta", 0), app("Beta", 9), app("public", 9)] {
+            let mut q = live();
+            let mut req = request("beta");
+            q.pin(&mut req, Some(&unavailable));
+            assert!(!q.dispatch(&mut req, &unavailable));
+            assert!(q.worker().is_none());
+        }
+        assert!(live().dispatch(&mut request("beta"), &app("beta", 9)));
+        assert!(live().dispatch(&mut request("public"), &app("public", 0)));
     }
 
     #[test]

@@ -154,6 +154,12 @@ fn lock_directory(directory: &File) -> Result<std::sync::Arc<File>, StorageError
     Ok(std::sync::Arc::new(anchor))
 }
 
+/// A cancelled install may still own the directory while blocking writes drain.
+pub(crate) fn reserve_library(id: &LibraryId) -> Result<std::sync::Arc<File>, StorageError> {
+    let checked = odin_storage::recheck(id.root(), Some(id))?;
+    lock_directory(checked.steamapps())
+}
+
 pub(super) fn open_writer(req: &InstallRequest) -> Result<(Placement, std::sync::Arc<File>), StorageError> {
     let expected = req.target.as_ref().map(|t| &t.library);
     let checked = odin_storage::recheck(&req.library, expected)?;

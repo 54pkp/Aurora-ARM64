@@ -41,7 +41,64 @@ impl Default for DownloadSettings {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct PlayPolicy {
+    owner: u64,
+    games: Vec<model::AppId>,
+    bound: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl PlayPolicy {
+    // Bind once per worker. Repeated progress must respect a manual resume.
+    fn sync(&mut self, worker: Option<u64>, allow: bool, edge: Option<(model::AppId, bool)>, mut send: impl FnMut(u64, model::AppId, bool)) {
+        let next = worker.filter(|_| !allow);
+        let changed = self.bound != next;
+        if changed && self.bound.is_some() && self.bound == worker {
+            // Permission changed on the same worker. Never resume a replacement.
+            if let Some(job) = worker {
+                for &game in &self.games { send(job, game, false); }
+            }
+        }
+        if let Some((game, started)) = edge {
+            if self.games.contains(&game) != started {
+                if started { self.games.push(game); } else { self.games.retain(|&id| id != game); }
+                if !changed {
+                    if let Some(job) = next { send(job, game, started); }
+                }
+            }
+        }
+        if changed {
+            self.bound = next;
+            if let Some(job) = next {
+                for &game in &self.games { send(job, game, true); }
+            }
+        }
+    }
+}
+
+#[test]
+fn play_policy_tracks_late_workers_and_live_settings() {
+    let mut policy = PlayPolicy::default();
+    let mut events = Vec::new();
+    let mut send = |job, game, playing| events.push((job, game, playing));
+    policy.sync(None, false, Some((10, true)), &mut send);
+    policy.sync(Some(1), false, None, &mut send);
+    policy.sync(Some(1), false, Some((10, true)), &mut send);
+    policy.sync(Some(1), false, Some((11, true)), &mut send);
+    policy.sync(Some(2), false, None, &mut send);
+    policy.sync(Some(2), true, None, &mut send);
+    policy.sync(Some(2), true, Some((10, false)), &mut send);
+    policy.sync(Some(2), false, None, &mut send);
+    policy.sync(Some(2), false, Some((11, false)), &mut send);
+    assert_eq!(events, [(1,10,true), (1,11,true), (2,10,true), (2,11,true),
+                        (2,10,false), (2,11,false), (2,11,true), (2,11,false)]);
+}
+
 pub struct Downloads {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    play: PlayPolicy,
     flags: super::settings::SharedFlags,
     /// Regions measured from this PC, fastest first.
     regions: Option<Vec<model::DownloadRegion>>,
@@ -50,6 +107,7 @@ pub struct Downloads {
     settings: DownloadSettings,
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     /// Downloads we paused because a game started.
     auto_paused: Vec<model::AppId>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
@@ -71,7 +129,12 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
-        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None }
+        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None,
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            auto_paused: Vec::new(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            play: Default::default(),
+            history: Default::default(), last_sample: None, dragging: None, pending_order: None }
     }
 
     /// Record the current speeds once a second while anything runs; the
@@ -111,32 +174,28 @@ impl Extension for Downloads {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if self.play.owner != ctx.state.steam_id {
+                self.play = PlayPolicy { owner: ctx.state.steam_id, ..Default::default() };
+                self.pending_order = None;
+                self.dragging = None;
+            }
+            let edge = match event {
+                client::Event::GameStarted { app_id } => Some((*app_id, true)),
+                client::Event::GameStopped { app_id } => Some((*app_id, false)),
+                _ => None,
+            };
+            self.sync_play(ctx, edge);
+        }
         match event {
             client::Event::LoggedIn { .. } => {
                 self.sent = None;
                 self.region_sent = false;
             }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            client::Event::LoggedOut { .. } => {
-                self.auto_paused.clear();
-                self.pending_order = None;
-                self.dragging = None;
-            }
             client::Event::Regions(list) => {
                 self.regions = Some(list.clone());
                 self.probing = false;
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            client::Event::GameStarted { app_id } if !self.settings.while_playing => {
-                if let Some((_, job)) = ctx.state.held.worker() {
-                    ctx.send(client::Command::GameDownloadPause { job, game: *app_id, playing: true });
-                }
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            client::Event::GameStopped { app_id } => {
-                if let Some((_, job)) = ctx.state.held.worker() {
-                    ctx.send(client::Command::GameDownloadPause { job, game: *app_id, playing: false });
-                }
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::GameStarted { .. } if !self.settings.while_playing => {
@@ -225,10 +284,13 @@ impl Extension for Downloads {
 
     fn settings(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
         let t = ctx.theme.clone();
-        self.sync_limits(ctx);
         self.settings_card(ui, &t, ctx);
+        self.sync_limits(ctx);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
+        {
+            self.flags.lock().unwrap().auto_window = self.settings.auto_window();
+            self.sync_play(ctx, None);
+        }
         true
     }
 
@@ -258,6 +320,8 @@ impl Downloads {
         let moved = s.region != self.settings.region;
         self.settings = s;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.sync_play(ctx, None);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
         self.sync_limits(ctx);
         if moved {
@@ -278,6 +342,14 @@ impl Downloads {
             ctx.send(client::Command::ProbeRegions);
         }
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn sync_play(&mut self, ctx: &Ctx, edge: Option<(model::AppId, bool)>) {
+        let worker = ctx.state.held.worker().map(|(_, job)| job);
+        self.play.sync(worker, self.settings.while_playing, edge, |job, game, playing| {
+            ctx.send(client::Command::GameDownloadPause { job, game, playing });
+        });
     }
 
     fn sync_limits(&mut self, ctx: &Ctx) {

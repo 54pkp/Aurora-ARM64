@@ -178,6 +178,12 @@ impl Extension for Settings {
 
     fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
         self.acct.family_event(event, _ctx.state);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. })
+        {
+            self.restore = None;
+        }
         self.controller.on_event(event);
     }
 
@@ -1154,6 +1160,12 @@ fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
 /// Pick a folder and remember it as a library folder (games installed there show up).
 fn add_library_folder(ctx: &mut Ctx) {
     if let Some(p) = rfd::FileDialog::new().pick_folder() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        match local::odin_storage::register_restore_library(&p) {
+            Ok(_) => ctx.act(extensions::Action::ReloadLocal),
+            Err(e) => ctx.toast(super::library::install_storage::message(e)),
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         match local::add_library(&p) {
             Ok(()) => ctx.act(extensions::Action::ReloadLocal),
             Err(e) => ctx.toast(format!("{}: {e}", p.display())),
@@ -1192,6 +1204,10 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
         if w::button(ui, t, Some(icons::FOLDER), t!("Add library folder…"), w::Kind::Secondary, w::Size::Sm).clicked() {
             add_library_folder(ctx);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if w::button(ui, t, None, t!("Rescan libraries"), w::Kind::Secondary, w::Size::Sm).clicked() {
+            ctx.act(extensions::Action::ReloadLocal);
+        }
         if w::button(ui, t, Some(icons::RESTORE), t!("Restore game backup…"), w::Kind::Secondary, w::Size::Sm).clicked() {
             *restore = Some(super::storage_ui::StorageDialog::Restore(super::storage_ui::RestoreDialog::new(ctx)));
         }
@@ -1210,8 +1226,22 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
     if ctx.local.libraries.is_empty() {
         w::empty(ui, t, icons::DRIVES, t!("No library folders found"), t!("Add a folder to install games into."));
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for lib in &ctx.local.incomplete_scans {
+        if !ctx.local.libraries.contains(lib) {
+            ui.label(w::text(format!("{}  ·  {}", lib.display(), t!("This library is offline")), 13.0, t.danger));
+        }
+    }
     for lib in &ctx.local.libraries {
-        let games: Vec<_> = ctx.local.games.iter().filter(|g| &g.library == lib).collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let inventory = &ctx.local.installations;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let inventory = &ctx.local.games;
+        let games: Vec<_> = inventory.iter().filter(|g| &g.library == lib).collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if ctx.local.incomplete_scans.contains(lib) {
+            ui.label(w::text(t!("Some library files could not be read. Check the drive and rescan."), 13.0, t.danger));
+        }
         let size: u64 = games.iter().map(|g| g.size_on_disk).sum();
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());

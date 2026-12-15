@@ -71,6 +71,11 @@ const END_MAGIC: u32 = 0x32C4_15AB;
 /// Parse a depot manifest. Returns `None` if filenames are encrypted
 /// (Steam stores those decrypted, so this is rare).
 pub fn read_manifest(data: &[u8]) -> Result<Option<Vec<FileEntry>>, String> {
+    read_manifest_for(data, None)
+}
+
+fn read_manifest_for(data: &[u8], expected: Option<(u32, u64)>) -> Result<Option<Vec<FileEntry>>, String> {
+    let mut identity = None;
     let mut pos = 0;
     let mut payload = None;
     let mut encrypted = false;
@@ -87,10 +92,19 @@ pub fn read_manifest(data: &[u8]) -> Result<Option<Vec<FileEntry>>, String> {
         match magic {
             PAYLOAD_MAGIC => payload = Some(proto::ContentManifestPayload::decode(body).map_err(|e| e.to_string())?),
             METADATA_MAGIC => {
-                encrypted = proto::ContentManifestMetadata::decode(body).map(|m| m.filenames_encrypted()).unwrap_or(false);
+                let meta = proto::ContentManifestMetadata::decode(body).map_err(|e| e.to_string())?;
+                if identity.replace((meta.depot_id(), meta.gid_manifest())).is_some() {
+                    return Err("Depot manifest identity mismatch".into());
+                }
+                encrypted = meta.filenames_encrypted();
             }
             SIGNATURE_MAGIC => {}
             other => return Err(format!("unknown manifest section {other:#x}")),
+        }
+    }
+    if let Some((depot, gid)) = expected {
+        if depot == 0 || gid == 0 || identity != expected {
+            return Err("Depot manifest identity mismatch".into());
         }
     }
     if encrypted {
@@ -132,12 +146,93 @@ pub struct VerifyReport {
     /// Depots whose manifest isn't on disk (needs the downloader to fetch it).
     pub unchecked_depots: Vec<u32>,
     pub cancelled: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) source: Option<(crate::odin_storage::LibraryId, PathBuf, Option<u64>)>,
 }
 
 impl VerifyReport {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn applies_to(&self, game: &InstalledGame) -> bool {
+        self.source.as_ref().is_some_and(|(id, dir, updated)| {
+            dir == &game.install_dir && *updated == game.last_updated
+                && crate::odin_storage::scanned_library(&game.library).as_ref() == Ok(id)
+        })
+    }
+
     pub fn healthy(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.cancelled || self.files == 0 || self.ok != self.files || !self.unchecked_depots.is_empty() {
+            return false;
+        }
         self.missing.is_empty() && self.corrupt.is_empty()
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn verify_stream(
+    mut reader: impl Read,
+    mut bytes: u64,
+    buf: &mut [u8],
+    progress: &Progress,
+    mut digest: impl FnMut(&[u8]),
+) -> bool {
+    while !progress.cancel.load(Ordering::Relaxed) {
+        let n = match reader.read(buf) {
+            Ok(0) => return bytes == 0 && !progress.cancel.load(Ordering::Relaxed),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let Some(remaining) = bytes.checked_sub(n as u64) else {
+            return false;
+        };
+        bytes = remaining;
+        digest(&buf[..n]);
+        progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    false
+}
+#[test]
+fn incomplete_stream_never_counts_as_verified() {
+    struct Fault;
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+    let p = Progress::default();
+    let mut buf = [0; 2];
+    let stream = &b"abc"[..];
+    assert!(verify_stream(stream, 3, &mut buf, &p, |_| {}));
+    assert!(verify_stream(&b""[..], 0, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(stream, 2, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(stream, 4, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(stream.chain(Fault), 3, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(stream, 3, &mut buf, &p, |_| p
+        .cancel
+        .store(true, Ordering::Relaxed)));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn verify_selected(
+    steam_root: &Path, game: &InstalledGame, progress: &Progress,
+    selection: Result<crate::odin_storage::LibraryId, crate::odin_storage::StorageError>,
+) -> VerifyReport {
+    let Ok(id) = selection else { return VerifyReport::default() };
+    let probe = || {
+        let folder = game.install_dir.file_name()?.to_str()?;
+        let lib = crate::odin_storage::recheck(&game.library, Some(&id)).ok()?;
+        lib.check_game(folder, crate::odin_storage::GameTarget::Existing).ok()??;
+        let (_, _, actual, _, _, bytes) = parse_and_validate_acf(&manifest_file(game), Some(game.app_id)).ok()?;
+        (actual == folder && game.install_dir == game.library.join("steamapps/common").join(folder)).then_some(bytes)
+    };
+    let Some(before) = probe() else { return VerifyReport::default() };
+    let mut result = verify(steam_root, game, progress);
+    if !result.cancelled && probe().as_ref() != Some(&before) {
+        return VerifyReport::default();
+    }
+    result.source = Some((id, game.install_dir.clone(), game.last_updated));
+    result
 }
 
 /// Hash every file of every installed depot and compare with the manifests.
@@ -146,14 +241,15 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
     let mut work: Vec<FileEntry> = Vec::new();
     for d in installed_depots(game) {
         let path = steam_root.join("depotcache").join(format!("{}_{}.manifest", d.depot, d.manifest));
-        match fs::read(&path).map_err(|e| e.to_string()).and_then(|b| read_manifest(&b)) {
+        match fs::read(&path).map_err(|e| e.to_string()).and_then(|b| read_manifest_for(&b, Some((d.depot, d.manifest)))) {
             Ok(Some(files)) => work.extend(files),
             Ok(None) | Err(_) => report.unchecked_depots.push(d.depot),
         }
     }
     work.sort_by(|a, b| a.path.cmp(&b.path));
     work.dedup_by(|a, b| a.path == b.path);
-    progress.total_bytes.store(work.iter().map(|f| f.size).sum(), Ordering::Relaxed);
+    let Some(total) = work.iter().try_fold(0u64, |n, f| n.checked_add(f.size)) else { return report };
+    progress.total_bytes.store(total, Ordering::Relaxed);
     report.files = work.len();
 
     let canon_install = ensure_real_dir(&game.install_dir, "install_dir").ok();
@@ -169,16 +265,23 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         };
         let Some(ref canon_root) = canon_install else {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
             report.corrupt.push(f.path);
             progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
             continue;
         };
         let Ok(full) = resolve_inside_no_symlinks(&game.install_dir, canon_root, &rel) else {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
             report.corrupt.push(f.path);
             progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
             continue;
         };
-        let Ok(meta_pre) = fs::symlink_metadata(&full) else {
+        let metadata = fs::symlink_metadata(&full);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(&metadata, Err(e) if e.kind() != std::io::ErrorKind::NotFound) {
+            break;
+        }
+        let Ok(meta_pre) = metadata else {
             report.missing.push(f.path);
             progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
             continue;
@@ -189,11 +292,13 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         }
         let Ok(mut file) = fs::File::open(&full) else {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
             report.missing.push(f.path);
             progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
             continue;
         };
         let Ok(fmeta) = file.metadata() else {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
             report.corrupt.push(f.path);
             progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
             continue;
@@ -204,6 +309,14 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         }
         let mut hasher = Sha1::new();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if f.sha1.len() != 20 || !verify_stream(&mut file, f.size, &mut buf, progress, |part| hasher.update(part)) {
+            // Leave this file uncounted. odin_verify::classify reports Incomplete,
+            // not corruption or success, if the manifest or read is incomplete.
+            report.cancelled = progress.cancel.load(Ordering::Relaxed);
+            break;
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         loop {
             match file.read(&mut buf) {
                 Ok(0) => break,
@@ -372,6 +485,8 @@ pub struct BackupInfo {
     pub install_dir: String,
     pub build_id: u64,
     pub total_bytes: u64,
+    // Bind the bytes used for inspection, including non-display fields.
+    metadata_digest: [u8; 32],
     pub is_aurora: bool,
     pub file_count: usize,
 }
@@ -706,6 +821,8 @@ fn copy_file_verified_with_buf(
         progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
     dst_file.flush().map_err(|e| format!("could not flush {}: {e}", dst.display()))?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    dst_file.sync_all().map_err(|e| format!("could not sync {}: {e}", dst.display()))?;
     drop(dst_file);
 
     #[cfg(unix)]
@@ -734,10 +851,14 @@ fn copy_file_verified_with_buf(
 }
 
 fn write_bytes_new_verified(dst: &Path, bytes: &[u8]) -> Result<String, String> {
-    let mut f = fs::OpenOptions::new()
+    write_tracked(dst, bytes, &mut Created::default())
+}
+
+fn write_tracked(dst: &Path, bytes: &[u8], created: &mut Created) -> Result<String, String> {
+    let mut f = created.create(dst, fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dst)
+        .open(dst))
         .map_err(|e| format!("could not create {}: {e}", dst.display()))?;
     f.write_all(bytes).map_err(|e| format!("could not write {}: {e}", dst.display()))?;
     f.sync_all().map_err(|e| format!("could not sync {}: {e}", dst.display()))?;
@@ -745,7 +866,7 @@ fn write_bytes_new_verified(dst: &Path, bytes: &[u8]) -> Result<String, String> 
     let expected = hex_encode(&Sha256::digest(bytes));
     let (len, got) = sha256_file(dst)?;
     if len != bytes.len() as u64 || got != expected {
-        let _ = fs::remove_file(dst);
+        // The caller cleans up its own staging paths.
         return Err(format!("verification failed for {}", dst.display()));
     }
     Ok(expected)
@@ -1017,6 +1138,13 @@ fn prepare_dst_targets(
     has_ws_content: bool,
 ) -> Result<DstTargets, String> {
     let (dst_steamapps, canon_dst_steamapps) = ensure_real_subdir(dst_library, canon_dst_lib, "steamapps", "destination steamapps")?;
+    prepare_apps_targets(dst_steamapps, canon_dst_steamapps, app_id, folder_name, has_ws_acf, has_ws_content)
+}
+
+fn prepare_apps_targets(
+    dst_steamapps: PathBuf, canon_dst_steamapps: PathBuf,
+    app_id: AppId, folder_name: &str, has_ws_acf: bool, has_ws_content: bool,
+) -> Result<DstTargets, String> {
     let (dst_common, canon_dst_common) = ensure_real_subdir(&dst_steamapps, &canon_dst_steamapps, "common", "destination common")?;
     let dst_dir = dst_common.join(folder_name);
     crate::validate_common_child(&dst_common, &dst_dir)?;
@@ -1059,7 +1187,45 @@ fn prepare_dst_targets(
     })
 }
 
+// Tags can repeat after a process restart. A name alone never authorizes
+// removing an interrupted operation's files. Track exclusive creation and
+// forget each temporary name as soon as it has been published.
+#[derive(Default)]
+struct Created(Vec<PathBuf>);
+impl Created {
+    fn create<T>(&mut self, path: &Path, result: std::io::Result<T>) -> std::io::Result<T> {
+        let value = result?;
+        self.0.push(path.to_owned());
+        Ok(value)
+    }
+    fn publish(&mut self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        rename_new(src, dst)?;
+        self.0.retain(|p| p != src);
+        Ok(())
+    }
+    fn owns(&self, path: &Path) -> bool {
+        self.0.iter().any(|p| p == path)
+    }
+}
+
+#[test]
+fn stage_names_must_be_exclusively_created() {
+    let mut created = Created::default();
+    let a = Path::new("stage");
+    let b = Path::new("other");
+    created.create(a, Ok(())).unwrap();
+    for kind in [
+        std::io::ErrorKind::AlreadyExists,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        assert!(created.create::<()>(b, Err(kind.into())).is_err());
+        assert!(!created.owns(b));
+    }
+    assert!(created.owns(a));
+}
+
 struct StagedInstall {
+    created: Created,
     stage_game: PathBuf,
     stage_ws: Option<PathBuf>,
     stage_ws_acf: Option<PathBuf>,
@@ -1083,6 +1249,7 @@ impl StagedInstall {
     fn new(targets: &DstTargets, prefix: &str, app_id: AppId, has_ws_content: bool, has_ws_acf: bool) -> Self {
         let tag = next_temp_tag();
         Self {
+            created: Created::default(),
             stage_game: targets.dst_common.join(format!(".aurora-{prefix}-{app_id}-{tag}")),
             stage_ws: targets.dst_ws_content_parent.as_ref().filter(|_| has_ws_content).map(|p| p.join(format!(".aurora-{prefix}-ws-{app_id}-{tag}"))),
             stage_ws_acf: targets.dst_ws_root.as_ref().filter(|_| has_ws_acf).map(|p| p.join(format!(".aurora-{prefix}-wsacf-{app_id}-{tag}.tmp"))),
@@ -1091,30 +1258,30 @@ impl StagedInstall {
     }
 
     fn cleanup(&self) {
-        let _ = remove_tree_safe(&self.stage_game);
+        if self.created.owns(&self.stage_game) { let _ = remove_tree_safe(&self.stage_game); }
         if let Some(p) = &self.stage_ws {
-            let _ = remove_tree_safe(p);
+            if self.created.owns(p) { let _ = remove_tree_safe(p); }
         }
         if let Some(p) = &self.stage_ws_acf {
-            let _ = fs::remove_file(p);
+            if self.created.owns(p) { let _ = fs::remove_file(p); }
         }
-        let _ = fs::remove_file(&self.stage_manifest);
+        if self.created.owns(&self.stage_manifest) { let _ = fs::remove_file(&self.stage_manifest); }
     }
 
-    fn commit(self, targets: &DstTargets) -> Result<(), String> {
-        if let Err(e) = rename_new(&self.stage_game, &targets.dst_dir) {
+    fn commit(mut self, targets: &DstTargets) -> Result<(), String> {
+        if let Err(e) = self.created.publish(&self.stage_game, &targets.dst_dir) {
             self.cleanup();
             return Err(format!("could not finalize {}: {e}", targets.dst_dir.display()));
         }
         if let (Some(sws), Some(dws)) = (&self.stage_ws, &targets.dst_ws_content)
-            && let Err(e) = rename_new(sws, dws)
+            && let Err(e) = self.created.publish(sws, dws)
         {
             let _ = remove_tree_safe(&targets.dst_dir);
             self.cleanup();
             return Err(format!("could not finalize workshop {}: {e}", dws.display()));
         }
         if let (Some(sws_acf), Some(dws_acf)) = (&self.stage_ws_acf, &targets.dst_ws_acf)
-            && let Err(e) = rename_new(sws_acf, dws_acf)
+            && let Err(e) = self.created.publish(sws_acf, dws_acf)
         {
             if let Some(dws) = &targets.dst_ws_content {
                 let _ = remove_tree_safe(dws);
@@ -1123,7 +1290,7 @@ impl StagedInstall {
             self.cleanup();
             return Err(format!("could not finalize workshop manifest {}: {e}", dws_acf.display()));
         }
-        if let Err(e) = rename_new(&self.stage_manifest, &targets.dst_manifest) {
+        if let Err(e) = self.created.publish(&self.stage_manifest, &targets.dst_manifest) {
             if let Some(dws_acf) = &targets.dst_ws_acf {
                 let _ = fs::remove_file(dws_acf);
             }
@@ -1136,6 +1303,141 @@ impl StagedInstall {
         }
         Ok(())
     }
+}
+
+// Reserve one private directory so a repeated process/tag cannot authorize
+// cleanup of another operation's temporary files.
+fn publish_move_acf(tmp: &Path, bytes: &[u8], dst: &Path) -> Result<(), String> {
+    fs::create_dir(tmp).map_err(|e| format!("could not reserve {}: {e}", tmp.display()))?;
+    let file = tmp.join("manifest");
+    let result = write_bytes_new_verified(&file, bytes)
+        .and_then(|_| rename_new(&file, dst).map_err(|e| e.to_string()));
+    if result.is_err() { let _ = fs::remove_file(file); }
+    let _ = fs::remove_dir(tmp);
+    result
+}
+
+const MOVE_CHANGED: &str = "Files changed during the move. Check both libraries before trying again.";
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn sync_move_directories(src: &ValidatedSource, targets: &DstTargets) -> Result<(), String> {
+    let sync = |dir: &Path| {
+        ensure_real_dir(dir, "move destination")?;
+        fs::File::open(dir).and_then(|file| file.sync_all())
+            .map_err(|e| format!("could not sync {}: {e}", dir.display()))
+    };
+    let tree = |root: &Path, list: &WalkedTree| {
+        for rel in list.dirs.iter().rev() { sync(&root.join(rel))?; }
+        sync(root)
+    };
+    tree(&targets.dst_dir, &src.game_tree)?;
+    if let Some((_, list)) = &src.ws_content {
+        tree(targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, list)?;
+    }
+    if let Some(p) = &targets.dst_ws_content_parent { sync(p)?; }
+    if let Some(p) = &targets.dst_ws_root { sync(p)?; }
+    sync(&targets.dst_common)?;
+    // The root can be our own /proc/self/fd/N anchor, unlike its children.
+    fs::File::open(&targets.dst_steamapps).and_then(|file| file.sync_all())
+        .map_err(|e| format!("could not sync {}: {e}", targets.dst_steamapps.display()))
+}
+
+fn check_move_manifests(src: &ValidatedSource, targets: &DstTargets) -> Result<(), String> {
+    let same = |path: &Path, expected: &[u8]| -> Result<(), String> {
+        ensure_real_file(path, "manifest")?;
+        if fs::read(path).map_err(|e| e.to_string())? != expected {
+            return Err(MOVE_CHANGED.into());
+        }
+        Ok(())
+    };
+    same(&src.src_manifest, &src.manifest_bytes)?;
+    same(&targets.dst_manifest, &src.manifest_bytes)?;
+    if let Some((path, bytes)) = &src.ws_acf {
+        same(path, bytes)?;
+        same(targets.dst_ws_acf.as_deref().ok_or(MOVE_CHANGED)?, bytes)?;
+    }
+    Ok(())
+}
+
+// Detect changes to earlier files while later files and the final volume
+// probe are being checked. Keep a fixed-size summary, not a second file list.
+fn move_revision(src: &ValidatedSource, game: &InstalledGame, targets: &DstTargets) -> Result<[u8; 32], String> {
+    let mut hash = Sha256::new();
+    let mut record = |path: &Path| -> Result<(), String> {
+        let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if crate::is_symlink_or_reparse(&m) { return Err(MOVE_CHANGED.into()); }
+        hash.update(m.len().to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hash.update(m.dev().to_le_bytes());
+            hash.update(m.ino().to_le_bytes());
+            hash.update(m.ctime().to_le_bytes());
+            hash.update(m.ctime_nsec().to_le_bytes());
+        }
+        Ok(())
+    };
+    let mut tree = |from: &Path, to: &Path, list: &WalkedTree| -> Result<(), String> {
+        for base in [from, to] {
+            record(base)?;
+            for rel in list.dirs.iter().chain(list.files.iter().map(|f| &f.0)) {
+                record(&base.join(rel))?;
+            }
+        }
+        Ok(())
+    };
+    tree(&game.install_dir, &targets.dst_dir, &src.game_tree)?;
+    if let Some((from, list)) = &src.ws_content {
+        tree(from, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, list)?;
+    }
+    Ok(hash.finalize().into())
+}
+
+// A game may save progress during a long copy. Compare the current bytes,
+// including same-length edits, before deleting anything on the source volume.
+fn check_move_tree(from: &Path, to: &Path, expected: &WalkedTree, progress: &Progress) -> Result<(), String> {
+    let current = walk_dir_no_symlinks(from)?;
+    if current.dirs != expected.dirs || current.files != expected.files {
+        return Err(MOVE_CHANGED.into());
+    }
+    let target = ensure_real_dir(to, "moved game")?;
+    let mut a = vec![0u8; IO_BUF_BYTES];
+    let mut b = vec![0u8; IO_BUF_BYTES];
+    for (rel, size, _) in &expected.files {
+        let dst = resolve_inside_no_symlinks(to, &target, rel)?;
+        ensure_real_file(&dst, "moved file")?;
+        let mut source = fs::File::open(from.join(rel)).map_err(|e| e.to_string())?;
+        let mut copy = fs::File::open(dst).map_err(|e| e.to_string())?;
+        let mut left = *size;
+        while left > 0 {
+            if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
+            let n = left.min(IO_BUF_BYTES as u64) as usize;
+            source.read_exact(&mut a[..n]).map_err(|e| e.to_string())?;
+            copy.read_exact(&mut b[..n]).map_err(|e| e.to_string())?;
+            if a[..n] != b[..n] { return Err(MOVE_CHANGED.into()); }
+            left -= n as u64;
+        }
+        if source.read(&mut a[..1]).map_err(|e| e.to_string())? != 0
+            || copy.read(&mut b[..1]).map_err(|e| e.to_string())? != 0
+        {
+            return Err(MOVE_CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
+// Never recursively delete entries which arrived after the original walk.
+fn remove_moved_files(root: &Path, tree: &WalkedTree) -> Result<(), String> {
+    let canonical = ensure_real_dir(root, "source folder")?;
+    for (rel, _, _) in &tree.files {
+        let path = resolve_inside_no_symlinks(root, &canonical, rel)?;
+        fs::remove_file(path).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
+    }
+    for rel in tree.dirs.iter().rev() {
+        let path = resolve_inside_no_symlinks(root, &canonical, rel)?;
+        fs::remove_dir(path).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
+    }
+    fs::remove_dir(root).map_err(|e| format!("{MOVE_CHANGED} {e}"))
 }
 
 /// Move an installed game (plus its manifest and any workshop content) to `dst_library`.
@@ -1155,7 +1457,24 @@ pub fn move_game_checked(
     game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool,
     check: impl Fn(MoveStep) -> Result<(), String>,
 ) -> Result<MoveReport, String> {
-    let src = validate_game_source(game)?;
+    move_between(game, dst_library, progress, allow_rename, None, check)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn move_game_locked(
+    game: &InstalledGame, dst_library: &Path, progress: &Progress,
+    from: &fs::File, to: &fs::File, check: impl Fn(MoveStep) -> Result<(), String>,
+) -> Result<MoveReport, String> {
+    use std::os::fd::AsRawFd;
+    let anchor = |dir: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    move_between(game, dst_library, progress, true, Some((&anchor(from), &anchor(to))), check)
+}
+
+fn move_between(
+    game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool,
+    anchors: Option<(&Path, &Path)>, check: impl Fn(MoveStep) -> Result<(), String>,
+) -> Result<MoveReport, String> {
+    let mut src = validate_game_source(game)?;
     ensure_safe_input_path(dst_library, "destination library")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
     if canon_dst_lib == src.canon_lib {
@@ -1166,14 +1485,32 @@ pub fn move_game_checked(
     }
 
     check(MoveStep::Prepare)?;
-    let targets = prepare_dst_targets(
-        dst_library,
-        &canon_dst_lib,
-        game.app_id,
-        &src.folder_name,
-        src.ws_acf.is_some(),
-        src.ws_content.is_some(),
-    )?;
+    let mut anchored;
+    let (game, targets) = if let Some((from, to)) = anchors {
+        let dst_apps = canon_dst_lib.join("steamapps");
+        if from.canonicalize().map_err(|e| e.to_string())? != src.canon_lib.join("steamapps")
+            || to.canonicalize().map_err(|e| e.to_string())? != dst_apps
+        {
+            return Err(MOVE_CHANGED.into());
+        }
+        anchored = game.clone();
+        anchored.install_dir = from.join("common").join(&src.folder_name);
+        src.src_manifest = from.join(format!("appmanifest_{}.acf", game.app_id));
+        let workshop = from.join("workshop");
+        if let Some((path, _)) = &mut src.ws_acf {
+            *path = workshop.join(format!("appworkshop_{}.acf", game.app_id));
+        }
+        if let Some((path, _)) = &mut src.ws_content {
+            *path = workshop.join("content").join(game.app_id.to_string());
+        }
+        let targets = prepare_apps_targets(to.to_owned(), dst_apps, game.app_id, &src.folder_name,
+            src.ws_acf.is_some(), src.ws_content.is_some())?;
+        (&anchored, targets)
+    } else {
+        let targets = prepare_dst_targets(dst_library, &canon_dst_lib, game.app_id, &src.folder_name,
+            src.ws_acf.is_some(), src.ws_content.is_some())?;
+        (game, targets)
+    };
     let has_ws = src.ws_acf.is_some() || src.ws_content.is_some();
 
     let ws_bytes = src.ws_content.as_ref().map_or(0, |(_, t)| t.total_bytes);
@@ -1196,6 +1533,7 @@ pub fn move_game_checked(
     // Fast path on the same filesystem: atomic rename after full source validation.
     if allow_rename && same_filesystem(&src.canon_common, &targets.canon_dst_common) && ws_same_fs {
         check(MoveStep::Prepare)?;
+        if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
         match rename_new(&game.install_dir, &targets.dst_dir) {
             Ok(()) => {
                 let res = (|| -> Result<(), String> {
@@ -1207,8 +1545,7 @@ pub fn move_game_checked(
                     }
                     if let (Some((_, ws_bytes)), Some(dst_acf_p)) = (&src.ws_acf, &targets.dst_ws_acf) {
                         let tmp = targets.dst_ws_root.as_ref().unwrap().join(format!(".aurora-move-wsacf-{}.tmp", next_temp_tag()));
-                        if let Err(e) = write_bytes_new_verified(&tmp, ws_bytes).and_then(|_| rename_new(&tmp, dst_acf_p).map_err(|e| e.to_string())) {
-                            let _ = fs::remove_file(&tmp);
+                        if let Err(e) = publish_move_acf(&tmp, ws_bytes, dst_acf_p) {
                             if let (Some((src_ws_dir, _)), Some(dst_ws_dir)) = (&src.ws_content, &targets.dst_ws_content) {
                                 let _ = rename_new(dst_ws_dir, src_ws_dir);
                             }
@@ -1217,8 +1554,7 @@ pub fn move_game_checked(
                         }
                     }
                     let tmp_acf = targets.dst_steamapps.join(format!(".aurora-move-acf-{}.tmp", next_temp_tag()));
-                    if let Err(e) = write_bytes_new_verified(&tmp_acf, &src.manifest_bytes).and_then(|_| rename_new(&tmp_acf, &targets.dst_manifest).map_err(|e| e.to_string())) {
-                        let _ = fs::remove_file(&tmp_acf);
+                    if let Err(e) = publish_move_acf(&tmp_acf, &src.manifest_bytes, &targets.dst_manifest) {
                         if let Some(dst_acf_p) = &targets.dst_ws_acf {
                             let _ = fs::remove_file(dst_acf_p);
                         }
@@ -1231,7 +1567,13 @@ pub fn move_game_checked(
                     // Keep BOTH source manifests until the new main manifest is
                     // durable and the originally selected volumes still match.
                     check(MoveStep::Renamed)?;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        sync_move_directories(&src, &targets)?;
+                        check(MoveStep::Renamed)?;
+                    }
                     parse_and_validate_acf(&targets.dst_manifest, Some(game.app_id))?;
+                    check_move_manifests(&src, &targets)?;
                     if let Some((old, _)) = &src.ws_acf {
                         fs::remove_file(old).map_err(|e| format!("moved game, but could not remove {}: {e}", old.display()))?;
                     }
@@ -1244,7 +1586,7 @@ pub fn move_game_checked(
                     app_id: game.app_id,
                     from_library: game.library.clone(),
                     to_library: dst_library.to_path_buf(),
-                    new_install_dir: targets.dst_dir,
+                    new_install_dir: dst_library.join("steamapps/common").join(&src.folder_name),
                     bytes_moved: total_bytes,
                     files_moved,
                     workshop_moved: has_ws,
@@ -1264,20 +1606,20 @@ pub fn move_game_checked(
         return Err(format!("Not enough free space in destination library (need {total_bytes} bytes, {avail} available)."));
     }
 
-    let staged = StagedInstall::new(&targets, "move", game.app_id, src.ws_content.is_some(), src.ws_acf.is_some());
+    let mut staged = StagedInstall::new(&targets, "move", game.app_id, src.ws_content.is_some(), src.ws_acf.is_some());
     let stage_res = (|| -> Result<(), String> {
-        fs::create_dir(&staged.stage_game).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
+        staged.created.create(&staged.stage_game, fs::create_dir(&staged.stage_game)).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
         copy_walked_tree(&game.install_dir, &staged.stage_game, &src.game_tree, progress)?;
 
         if let (Some((src_ws_dir, ws_tree)), Some(sws)) = (&src.ws_content, &staged.stage_ws) {
-            fs::create_dir(sws).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
+            staged.created.create(sws, fs::create_dir(sws)).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
             copy_walked_tree(src_ws_dir, sws, ws_tree, progress)?;
         }
         if let (Some((_, ws_bytes)), Some(sws_acf)) = (&src.ws_acf, &staged.stage_ws_acf) {
-            write_bytes_new_verified(sws_acf, ws_bytes)?;
+            write_tracked(sws_acf, ws_bytes, &mut staged.created)?;
             progress.done_bytes.fetch_add(ws_bytes.len() as u64, Ordering::Relaxed);
         }
-        write_bytes_new_verified(&staged.stage_manifest, &src.manifest_bytes)?;
+        write_tracked(&staged.stage_manifest, &src.manifest_bytes, &mut staged.created)?;
         progress.done_bytes.fetch_add(src.manifest_bytes.len() as u64, Ordering::Relaxed);
 
         if progress.cancel.load(Ordering::Relaxed) {
@@ -1292,6 +1634,10 @@ pub fn move_game_checked(
         return Err(e);
     }
 
+    if progress.cancel.load(Ordering::Relaxed) {
+        staged.cleanup();
+        return Err("Operation cancelled.".into());
+    }
     staged.commit(&targets)?;
 
     // Verify destination manifest parses cleanly before removing source.
@@ -1300,15 +1646,28 @@ pub fn move_game_checked(
     }
 
     check(MoveStep::Copied)?;
-    // Remove source only after destination succeeded and verified.
+    check_move_manifests(&src, &targets)?;
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        sync_move_directories(&src, &targets)?;
+        let revision = move_revision(&src, game, &targets)?;
+        check_move_tree(&game.install_dir, &targets.dst_dir, &src.game_tree, progress)?;
+        if let Some((path, tree)) = &src.ws_content {
+            check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
+        }
+        check(MoveStep::Copied)?;
+        if revision != move_revision(&src, game, &targets)? { return Err(MOVE_CHANGED.into()); }
+        check_move_manifests(&src, &targets)?;
+    }
+    if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
+    if let Some((path, tree)) = &src.ws_content {
+        remove_moved_files(path, tree)?;
+    }
+    remove_moved_files(&game.install_dir, &src.game_tree)?;
+    if let Some((path, _)) = &src.ws_acf {
+        fs::remove_file(path).map_err(|e| format!("moved game, but could not remove {}: {e}", path.display()))?;
+    }
     fs::remove_file(&src.src_manifest).map_err(|e| format!("moved game, but could not remove {}: {e}", src.src_manifest.display()))?;
-    if let Some((src_ws_acf, _)) = &src.ws_acf {
-        fs::remove_file(src_ws_acf).map_err(|e| format!("moved game, but could not remove {}: {e}", src_ws_acf.display()))?;
-    }
-    if let Some((src_ws_dir, _)) = &src.ws_content {
-        remove_tree_safe(src_ws_dir)?;
-    }
-    remove_tree_safe(&game.install_dir)?;
 
     if total_bytes == 0 {
         progress.done_bytes.store(1, Ordering::Relaxed);
@@ -1318,7 +1677,7 @@ pub fn move_game_checked(
         app_id: game.app_id,
         from_library: game.library.clone(),
         to_library: dst_library.to_path_buf(),
-        new_install_dir: targets.dst_dir,
+        new_install_dir: dst_library.join("steamapps/common").join(&src.folder_name),
         bytes_moved: total_bytes,
         files_moved,
         workshop_moved: has_ws,
@@ -1368,13 +1727,13 @@ pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress)
 
     ensure_not_exists_or_symlink(&final_meta, "aurora-backup.json")?;
     ensure_not_exists_or_symlink(&final_acf, "backup appmanifest")?;
-    if fs::symlink_metadata(&final_common).is_ok() {
+    if backup_entry(&final_common)?.is_some() {
         let _ = ensure_real_dir(&final_common, "backup common")?;
         ensure_not_exists_or_symlink(&final_game_dir, "backup game folder")?;
     }
 
     let has_ws = src.ws_acf.is_some() || src.ws_content.is_some();
-    if has_ws && fs::symlink_metadata(backup_dir.join("workshop")).is_ok() {
+    if has_ws {
         ensure_not_exists_or_symlink(&backup_dir.join("workshop"), "backup workshop folder")?;
     }
 
@@ -1556,9 +1915,42 @@ pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress)
     })
 }
 
+/// Publish a new backup folder on the exact drive selected by the user.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn backup_selected(
+    game: &InstalledGame, dest: &Path, progress: &Progress,
+    source: &crate::odin_storage::LibraryId, parent: &crate::odin_storage::BackupFolder,
+) -> Result<BackupReport, String> {
+    use crate::odin_storage::{GameTarget, StorageError, recheck};
+    let check = || -> Result<PathBuf, StorageError> {
+        let folder = game.install_dir.file_name().and_then(|n| n.to_str()).ok_or(StorageError::UnsafeDirectory)?;
+        recheck(&game.library, Some(source))?.check_game(folder, GameTarget::Existing)?;
+        parent.destination(dest)
+    };
+    let pinned = check().map_err(|e| e.to_string())?;
+    ensure_not_exists_or_symlink(&pinned, "backup folder")?;
+    let stage = pinned.with_file_name(format!(".aurora-export-{}-{}", game.app_id, next_temp_tag()));
+    fs::create_dir(&stage).map_err(|e| format!("could not create backup folder: {e}"))?;
+    let result = (|| {
+        let mut report = backup_game(game, &stage, progress)?;
+        check().map_err(|e| e.to_string())?;
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("Operation cancelled.".into());
+        }
+        rename_new(&stage, &pinned).map_err(|e| format!("could not publish backup: {e}"))?;
+        report.backup_dir = dest.to_owned();
+        report.manifest_path = dest.join("aurora-backup.json");
+        Ok(report)
+    })();
+    if result.is_err() {
+        let _ = remove_tree_safe(&stage);
+    }
+    result
+}
+
 fn publish_backup(artifacts: &[(PathBuf, PathBuf, bool)]) -> Result<(), String> {
     for (index, (source, dest, _)) in artifacts.iter().enumerate() {
-        if let Err(e) = fs::rename(source, dest) {
+        if let Err(e) = rename_new(source, dest) {
             for (_, moved, directory) in artifacts[..index].iter().rev() {
                 if *directory {
                     let _ = remove_tree_safe(moved);
@@ -1575,6 +1967,7 @@ fn publish_backup(artifacts: &[(PathBuf, PathBuf, bool)]) -> Result<(), String> 
 enum BackupLayout {
     Aurora {
         manifest: BackupManifest,
+        digest: [u8; 32],
         game_dir: PathBuf,
         acf_path: PathBuf,
         ws_acf_path: Option<PathBuf>,
@@ -1712,14 +2105,23 @@ fn read_and_validate_aurora_backup(backup_dir: &Path) -> Result<BackupLayout, St
         }
     }
 
-    Ok(BackupLayout::Aurora { manifest, game_dir, acf_path, ws_acf_path, ws_content_dir })
+    Ok(BackupLayout::Aurora { digest: Sha256::digest(raw.as_bytes()).into(), manifest, game_dir, acf_path, ws_acf_path, ws_content_dir })
+}
+
+// Only an absent optional entry permits trying another layout.
+fn backup_entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
+    }
 }
 
 fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
     let mut candidates = Vec::new();
     let mut search_roots = vec![backup_dir.to_path_buf()];
     let steamapps_sub = backup_dir.join("steamapps");
-    if let Ok(m) = fs::symlink_metadata(&steamapps_sub) {
+    if let Some(m) = backup_entry(&steamapps_sub)? {
         if crate::is_symlink_or_reparse(&m) {
             return Err(format!("refusing symlink at {}", steamapps_sub.display()));
         }
@@ -1730,7 +2132,8 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
 
     for root in search_roots {
         let entries = fs::read_dir(&root).map_err(|e| format!("could not read {}: {e}", root.display()))?;
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("could not read {}: {e}", root.display()))?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let Some(id_str) = name.strip_prefix("appmanifest_").and_then(|s| s.strip_suffix(".acf")) else {
@@ -1741,15 +2144,15 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
             let (parsed_id, game_name, install_dir, build_id, _, acf_bytes) = parse_and_validate_acf(&acf_path, Some(id))?;
             let common_candidate = root.join("common").join(&install_dir);
             let direct_candidate = root.join(&install_dir);
-            let game_dir = if fs::symlink_metadata(&common_candidate).is_ok() {
-                if let Ok(cm) = fs::symlink_metadata(&root.join("common"))
+            let game_dir = if backup_entry(&common_candidate)?.is_some() {
+                if let Some(cm) = backup_entry(&root.join("common"))?
                     && (crate::is_symlink_or_reparse(&cm) || !cm.is_dir())
                 {
                     return Err(format!("refusing symlink common directory in {}", root.display()));
                 }
                 let _ = ensure_real_dir(&common_candidate, "backup game folder")?;
                 common_candidate
-            } else if root == backup_dir && fs::symlink_metadata(&direct_candidate).is_ok() {
+            } else if root == backup_dir && backup_entry(&direct_candidate)?.is_some() {
                 let _ = ensure_real_dir(&direct_candidate, "backup game folder")?;
                 direct_candidate
             } else {
@@ -1759,22 +2162,21 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
             let ws_root = root.join("workshop");
             let mut ws_acf = None;
             let mut ws_content_dir = None;
-            if let Ok(wm) = fs::symlink_metadata(&ws_root)
+            if let Some(wm) = backup_entry(&ws_root)?
                 && !crate::is_symlink_or_reparse(&wm)
                 && wm.is_dir()
             {
                 let wp = ws_root.join(format!("appworkshop_{parsed_id}.acf"));
-                if fs::symlink_metadata(&wp).is_ok() {
+                if backup_entry(&wp)?.is_some() {
                     let _ = ensure_real_file(&wp, "workshop manifest")?;
-                    if let Ok(bytes) = fs::read(&wp) {
-                        ws_acf = Some((wp, bytes));
-                    }
+                    let bytes = fs::read(&wp).map_err(|e| format!("could not read {}: {e}", wp.display()))?;
+                    ws_acf = Some((wp, bytes));
                 }
                 let ws_content_root = ws_root.join("content");
-                if fs::symlink_metadata(&ws_content_root).is_ok() {
+                if backup_entry(&ws_content_root)?.is_some() {
                     let _ = ensure_real_dir(&ws_content_root, "workshop content root")?;
                     let wc = ws_content_root.join(parsed_id.to_string());
-                    if fs::symlink_metadata(&wc).is_ok() {
+                    if backup_entry(&wc)?.is_some() {
                         let _ = ensure_real_dir(&wc, "workshop content")?;
                         ws_content_dir = Some(wc);
                     }
@@ -1814,7 +2216,7 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
 fn inspect_backup_layout(backup_dir: &Path) -> Result<BackupLayout, String> {
     ensure_safe_input_path(backup_dir, "backup folder")?;
     let _ = ensure_real_dir(backup_dir, "backup folder")?;
-    if fs::symlink_metadata(backup_dir.join("aurora-backup.json")).is_ok() {
+    if backup_entry(&backup_dir.join("aurora-backup.json"))?.is_some() {
         read_and_validate_aurora_backup(backup_dir)
     } else {
         find_standard_backup(backup_dir)
@@ -1823,46 +2225,99 @@ fn inspect_backup_layout(backup_dir: &Path) -> Result<BackupLayout, String> {
 
 /// Inspect a backup folder quickly for UI confirmation before restoring.
 pub fn inspect_backup(backup_dir: &Path) -> Result<BackupInfo, String> {
-    match inspect_backup_layout(backup_dir)? {
-        BackupLayout::Aurora { manifest, .. } => Ok(BackupInfo {
+    Ok(backup_info(&inspect_backup_layout(backup_dir)?))
+}
+
+fn backup_info(layout: &BackupLayout) -> BackupInfo {
+    match layout {
+        BackupLayout::Aurora { manifest, digest, .. } => BackupInfo {
+            metadata_digest: *digest,
             app_id: manifest.app_id,
-            name: manifest.name,
-            install_dir: manifest.install_dir,
+            name: manifest.name.clone(),
+            install_dir: manifest.install_dir.clone(),
             build_id: manifest.build_id,
             total_bytes: manifest.total_bytes,
             is_aurora: true,
             file_count: manifest.files.len(),
-        }),
-        BackupLayout::Standard { app_id, name, install_dir, build_id, estimated_bytes, .. } => Ok(BackupInfo {
-            app_id,
-            name,
-            install_dir,
-            build_id,
-            total_bytes: estimated_bytes,
+        },
+        BackupLayout::Standard { app_id, name, install_dir, build_id, estimated_bytes, acf_bytes, ws_acf, .. } => BackupInfo {
+            metadata_digest: {
+                let mut hash = Sha256::new();
+                hash.update(Sha256::digest(acf_bytes));
+                if let Some((_, bytes)) = ws_acf {
+                    hash.update(Sha256::digest(bytes));
+                }
+                hash.finalize().into()
+            },
+            app_id: *app_id,
+            name: name.clone(),
+            install_dir: install_dir.clone(),
+            build_id: *build_id,
+            total_bytes: *estimated_bytes,
             is_aurora: false,
             file_count: 0,
-        }),
+        },
     }
 }
 
 /// Restore a game backup (Aurora `aurora-backup.json` or standard Steam `.acf` + game files) into `dst_library`.
 pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) -> Result<RestoreReport, String> {
+    restore_game_checked(backup_dir, dst_library, progress, None, None, |_| Ok(()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn restore_selected(
+    backup_dir: &Path, dst_library: &Path, progress: &Progress,
+    info: &BackupInfo, target: &crate::odin_storage::LibraryId,
+) -> Result<RestoreReport, String> {
+    use crate::odin_storage::{GameTarget, recheck};
+    use std::os::fd::AsRawFd;
+    let pinned = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
+    let apps = PathBuf::from(format!("/proc/self/fd/{}", pinned.steamapps().as_raw_fd()));
+    restore_game_checked(backup_dir, dst_library, progress, Some(info), Some(&apps), |peak| {
+        let current = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
+        current.check_game(&info.install_dir, GameTarget::Fresh).map_err(|e| e.to_string())?;
+        if peak.is_some() {
+            current.space().require_peak(peak).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+/// The worker must validate the exact layout it will use. Check the selected
+/// volume before making directories, staging bytes and publishing or cleaning up.
+fn restore_game_checked(
+    backup_dir: &Path, dst_library: &Path, progress: &Progress,
+    expected: Option<&BackupInfo>, anchor: Option<&Path>, check: impl Fn(Option<u64>) -> Result<(), String>,
+) -> Result<RestoreReport, String> {
     let layout = inspect_backup_layout(backup_dir)?;
+    if let Some(info) = expected {
+        if &backup_info(&layout) != info {
+            return Err("The backup changed. Select the backup folder again.".into());
+        }
+        check(Some(info.total_bytes))?;
+    }
     ensure_safe_input_path(dst_library, "destination library")?;
     let canon_backup = ensure_real_dir(backup_dir, "backup folder")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
 
+    let prepare = |app_id: AppId, folder: &str, ws_acf: bool, ws_content: bool| {
+        if let Some(apps) = anchor {
+            prepare_apps_targets(apps.to_owned(), canon_dst_lib.join("steamapps"), app_id, folder, ws_acf, ws_content)
+        } else {
+            prepare_dst_targets(dst_library, &canon_dst_lib, app_id, folder, ws_acf, ws_content)
+        }
+    };
     match layout {
-        BackupLayout::Aurora { manifest, game_dir, acf_path, ws_acf_path, ws_content_dir } => {
+        BackupLayout::Aurora { manifest, game_dir, acf_path, ws_acf_path, ws_content_dir, .. } => {
             // Reject any symlinks or unsafe entries inside the backup tree before copying.
             let _ = walk_dir_no_symlinks(&game_dir)?;
             if let Some(ws_dir) = &ws_content_dir {
                 let _ = walk_dir_no_symlinks(ws_dir)?;
             }
 
-            let targets = prepare_dst_targets(
-                dst_library,
-                &canon_dst_lib,
+            check(None)?;
+            let targets = prepare(
                 manifest.app_id,
                 &manifest.install_dir,
                 ws_acf_path.is_some(),
@@ -1877,14 +2332,12 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 Some(p) => Some(fs::read(p).map_err(|e| format!("could not read {}: {e}", p.display()))?),
                 None => None,
             };
-            let total_bytes = manifest
-                .files
-                .iter()
-                .map(|f| f.size)
-                .sum::<u64>()
-                .saturating_add(manifest.workshop_files.iter().map(|f| f.size).sum::<u64>())
+            let total_bytes = manifest.files.iter().chain(&manifest.workshop_files)
+                .try_fold(0u64, |sum, f| sum.checked_add(f.size))
+                .ok_or("The required space is too large")?
                 .saturating_add(acf_bytes.len() as u64)
                 .saturating_add(ws_acf_bytes.as_ref().map_or(0, |b| b.len() as u64));
+            check(Some(total_bytes))?;
             if let Some(avail) = available_space(&targets.canon_dst_common)
                 && avail < total_bytes
             {
@@ -1894,10 +2347,10 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
             progress.total_bytes.store(total_bytes.max(1), Ordering::Relaxed);
             progress.done_bytes.store(0, Ordering::Relaxed);
 
-            let staged = StagedInstall::new(&targets, "restore", manifest.app_id, ws_content_dir.is_some(), ws_acf_bytes.is_some());
+            let mut staged = StagedInstall::new(&targets, "restore", manifest.app_id, ws_content_dir.is_some(), ws_acf_bytes.is_some());
             let canon_backup_game = ensure_real_dir(&game_dir, "backup game folder")?;
             let stage_res = (|| -> Result<(), String> {
-                fs::create_dir(&staged.stage_game).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
+                staged.created.create(&staged.stage_game, fs::create_dir(&staged.stage_game)).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
                 let canon_stage = ensure_real_dir(&staged.stage_game, "restore staging")?;
                 for d in &manifest.dirs {
                     let rel = validate_rel_path(d)?;
@@ -1920,7 +2373,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 }
                 if let (Some(src_ws_dir), Some(sws)) = (&ws_content_dir, &staged.stage_ws) {
                     let canon_ws_src = ensure_real_dir(src_ws_dir, "backup workshop content")?;
-                    fs::create_dir(sws).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
+                    staged.created.create(sws, fs::create_dir(sws)).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
                     let canon_sws = ensure_real_dir(sws, "workshop staging")?;
                     for d in &manifest.workshop_dirs {
                         let rel = validate_rel_path(d)?;
@@ -1942,13 +2395,13 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                     }
                 }
                 if let (Some(bytes), Some(sws_acf)) = (&ws_acf_bytes, &staged.stage_ws_acf) {
-                    let got = write_bytes_new_verified(sws_acf, bytes)?;
+                    let got = write_tracked(sws_acf, bytes, &mut staged.created)?;
                     if !got.eq_ignore_ascii_case(manifest.appworkshop_sha256.as_deref().unwrap_or("")) {
                         return Err("Backup integrity check failed for appworkshop manifest.".into());
                     }
                     progress.done_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 }
-                let got_acf = write_bytes_new_verified(&staged.stage_manifest, &acf_bytes)?;
+                let got_acf = write_tracked(&staged.stage_manifest, &acf_bytes, &mut staged.created)?;
                 if !got_acf.eq_ignore_ascii_case(&manifest.appmanifest_sha256) {
                     return Err("Backup integrity check failed for appmanifest.".into());
                 }
@@ -1959,11 +2412,16 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 Ok(())
             })();
 
+            check(None)?;
             if let Err(e) = stage_res {
                 staged.cleanup();
                 return Err(e);
             }
 
+            if progress.cancel.load(Ordering::Relaxed) {
+                staged.cleanup();
+                return Err("Operation cancelled.".into());
+            }
             staged.commit(&targets)?;
             if total_bytes == 0 {
                 progress.done_bytes.store(1, Ordering::Relaxed);
@@ -1973,7 +2431,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 app_id: manifest.app_id,
                 name: manifest.name,
                 library: dst_library.to_path_buf(),
-                install_dir: targets.dst_dir,
+                install_dir: dst_library.join("steamapps/common").join(&manifest.install_dir),
                 bytes_restored: total_bytes,
                 files_restored: manifest.files.len() + manifest.workshop_files.len(),
                 verified_aurora: true,
@@ -1986,9 +2444,8 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 None => None,
             };
 
-            let targets = prepare_dst_targets(
-                dst_library,
-                &canon_dst_lib,
+            check(None)?;
+            let targets = prepare(
                 app_id,
                 &install_dir,
                 ws_acf.is_some(),
@@ -2003,6 +2460,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 .saturating_add(ws_tree.as_ref().map_or(0, |(_, t)| t.total_bytes))
                 .saturating_add(acf_bytes.len() as u64)
                 .saturating_add(ws_acf.as_ref().map_or(0, |(_, b)| b.len() as u64));
+            check(Some(total_bytes))?;
             if let Some(avail) = available_space(&targets.canon_dst_common)
                 && avail < total_bytes
             {
@@ -2012,19 +2470,19 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
             progress.total_bytes.store(total_bytes.max(1), Ordering::Relaxed);
             progress.done_bytes.store(0, Ordering::Relaxed);
 
-            let staged = StagedInstall::new(&targets, "restore", app_id, ws_tree.is_some(), ws_acf.is_some());
+            let mut staged = StagedInstall::new(&targets, "restore", app_id, ws_tree.is_some(), ws_acf.is_some());
             let stage_res = (|| -> Result<(), String> {
-                fs::create_dir(&staged.stage_game).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
+                staged.created.create(&staged.stage_game, fs::create_dir(&staged.stage_game)).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
                 copy_walked_tree(&game_dir, &staged.stage_game, &game_tree, progress)?;
                 if let (Some((src_ws_dir, wt)), Some(sws)) = (&ws_tree, &staged.stage_ws) {
-                    fs::create_dir(sws).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
+                    staged.created.create(sws, fs::create_dir(sws)).map_err(|e| format!("could not create workshop staging {}: {e}", sws.display()))?;
                     copy_walked_tree(src_ws_dir, sws, wt, progress)?;
                 }
                 if let (Some((_, bytes)), Some(sws_acf)) = (&ws_acf, &staged.stage_ws_acf) {
-                    write_bytes_new_verified(sws_acf, bytes)?;
+                    write_tracked(sws_acf, bytes, &mut staged.created)?;
                     progress.done_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 }
-                write_bytes_new_verified(&staged.stage_manifest, &acf_bytes)?;
+                write_tracked(&staged.stage_manifest, &acf_bytes, &mut staged.created)?;
                 progress.done_bytes.fetch_add(acf_bytes.len() as u64, Ordering::Relaxed);
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err("Operation cancelled.".into());
@@ -2032,11 +2490,16 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 Ok(())
             })();
 
+            check(None)?;
             if let Err(e) = stage_res {
                 staged.cleanup();
                 return Err(e);
             }
 
+            if progress.cancel.load(Ordering::Relaxed) {
+                staged.cleanup();
+                return Err("Operation cancelled.".into());
+            }
             staged.commit(&targets)?;
             if total_bytes == 0 {
                 progress.done_bytes.store(1, Ordering::Relaxed);
@@ -2047,7 +2510,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 app_id,
                 name,
                 library: dst_library.to_path_buf(),
-                install_dir: targets.dst_dir,
+                install_dir: dst_library.join("steamapps/common").join(&install_dir),
                 bytes_restored: total_bytes,
                 files_restored,
                 verified_aurora: false,
@@ -2059,6 +2522,24 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_requires_the_installed_depot_and_full_gid() {
+        let mut data = PAYLOAD_MAGIC.to_le_bytes().to_vec();
+        data.extend(0u32.to_le_bytes());
+        assert!(read_manifest_for(&data, Some((42, u64::MAX))).is_err());
+        let meta = proto::ContentManifestMetadata {
+            depot_id: Some(42), gid_manifest: Some(u64::MAX), ..Default::default()
+        }.encode_to_vec();
+        for n in 1..=2 {
+            data.extend(METADATA_MAGIC.to_le_bytes());
+            data.extend((meta.len() as u32).to_le_bytes());
+            data.extend(&meta);
+            assert_eq!(read_manifest_for(&data, Some((42, u64::MAX))).is_ok(), n == 1);
+            assert!(read_manifest_for(&data, Some((42, 7))).is_err());
+            assert!(read_manifest_for(&data, Some((41, u64::MAX))).is_err());
+        }
+    }
 
     #[test]
     fn parses_a_manifest() {

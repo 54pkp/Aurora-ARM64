@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod owned_parts;
+
 pub struct DepotJob {
     pub depot: u32,
     pub manifest: Manifest,
@@ -277,7 +280,9 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, None, None).await
+    install_inner(cdn, dir, jobs, progress, None, None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None,
+    ).await
 }
 
 // Only the caller knows which drive was confirmed. Pass the final set of
@@ -289,7 +294,7 @@ pub async fn install_checked(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), None).await
+    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), None, None).await
 }
 
 /// Keep the locked directory descriptor and its FD-relative paths valid
@@ -299,12 +304,29 @@ pub async fn install_pinned(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     writer: Arc<File>, preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer)).await
+    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer), None).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub async fn install_recorded(
+    cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
+    writer: Arc<File>, parts: Arc<owned_parts::Parts>,
+    preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
+) -> Result<Report> {
+    let result = install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer.clone()), Some(parts.clone())).await;
+    // The pin also outlives the async caller if it leaves during cleanup.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _pin = writer;
+        parts.cleanup();
+    }).await;
+    result
 }
 
 async fn install_inner(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     preflight: Option<Preflight>, writer: Option<Arc<File>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    parts: Option<Arc<owned_parts::Parts>>,
 ) -> Result<Report> {
     progress.set_phase(Phase::Checking);
     let dir_buf = dir.to_path_buf();
@@ -313,6 +335,8 @@ async fn install_inner(
     // Run blocking manifest validation, existing-file SHA-1 checking, and `.sirpart`
     // preallocation on a blocking thread so tokio's async workers stay responsive.
     let plan_writer = writer.clone();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let stage = parts.clone();
     let (jobs, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _pin = plan_writer;
         let dir = dir_buf.as_path();
@@ -414,7 +438,11 @@ async fn install_inner(
             if progress_plan.cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            let staged: Vec<_> = files.iter().map(|(path, _, f)| (part_path(path), f.size)).collect();
+            let staged: Vec<_> = files.iter().enumerate().map(|(_idx, (path, _, f))| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(stage) = &stage { return (stage.planned(dir, _idx), f.size); }
+                (part_path(path), f.size)
+            }).collect();
             check(&staged)?;
             if progress_plan.cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
@@ -430,11 +458,26 @@ async fn install_inner(
         }
 
         // Pre-allocate partial files.
-        for (path, rel, f) in &files {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(stage) = &stage {
+            if progress_plan.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+            stage.begin(dir)?;
+        }
+        for (_idx, (path, rel, f)) in files.iter().enumerate() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if stage.is_some() && progress_plan.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
             let checked = resolve_inside(dir, rel)?;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(stage) = &stage {
+                if f.size != 0 && f.chunks.is_empty() {
+                    return Err(Error::Format("missing file chunks".into()));
+                }
+                stage.allocate(_idx, rel, f.size)?;
+                continue;
+            }
             let part = part_path(&checked);
             ensure_not_symlink(&part)?;
             let file = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
@@ -443,6 +486,12 @@ async fn install_inner(
         // Empty files are complete immediately.
         for (path, rel, f) in &files {
             if f.chunks.is_empty() {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if stage.is_some() {
+                    if progress_plan.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+                    progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 resolve_inside(dir, rel)?;
                 finish_file(path)?;
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
@@ -466,7 +515,7 @@ async fn install_inner(
     // files use positional writes (`pwrite`/`seek_write`) instead of open+close per chunk.
     let open_handles: Arc<Mutex<HashMap<usize, Arc<File>>>> = Arc::new(Mutex::new(HashMap::new()));
     let reused = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
+    let clock = Arc::new(Mutex::new(RateClock::default()));
     let dir_buf = dir.to_path_buf();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
     let writes = Arc::new(Semaphore::new(concurrency));
@@ -481,7 +530,10 @@ async fn install_inner(
             dir_buf.clone(),
         );
         let writes = writes.clone();
+        let clock = clock.clone();
         let chunk_writer = writer.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let stage = parts.clone();
         async move {
             loop {
                 if progress.cancel.load(Ordering::Relaxed) {
@@ -513,11 +565,11 @@ async fn install_inner(
                         }
                         None => {
                             progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
-                            download(&cdn, &w, &progress, started).await?
+                            download(&cdn, &w, &progress, &clock).await?
                         }
                     }
                 }
-                None => download(&cdn, &w, &progress, started).await?,
+                None => download(&cdn, &w, &progress, &clock).await?,
             };
             let data_len = data.len() as u64;
             let file_idx = w.file;
@@ -536,9 +588,14 @@ async fn install_inner(
                         Some(h) => h,
                         None => {
                             resolve_inside(&dir_buf, rel)?;
-                            let part = part_path(path);
-                            ensure_not_symlink(&part)?;
-                            let f = Arc::new(OpenOptions::new().write(true).open(&part)?);
+                            let open = || -> Result<File> {
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                if let Some(stage) = &stage { return stage.open(file_idx); }
+                                let part = part_path(path);
+                                ensure_not_symlink(&part)?;
+                                Ok(OpenOptions::new().write(true).open(&part)?)
+                            };
+                            let f = Arc::new(open()?);
                             let mut map = open_handles.lock().unwrap();
                             if map.len() >= 32 {
                                 map.clear();
@@ -547,13 +604,22 @@ async fn install_inner(
                         }
                     }
                 };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(stage) = &stage { stage.check(file_idx, &handle, false)?; }
                 write_file_at(&handle, chunk_offset, &data)?;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(stage) = &stage { stage.check(file_idx, &handle, true)?; }
                 drop(handle);
                 progress.disk_done.fetch_add(data_len, Ordering::Relaxed);
                 progress.written.fetch_add(data_len, Ordering::Relaxed);
                 if remaining[file_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
                     // Release any cached handle BEFORE rename (mandatory on Windows).
                     open_handles.lock().unwrap().remove(&file_idx);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if stage.is_some() {
+                        progress.files_done.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     resolve_inside(&dir_buf, rel)?;
                     finish_file(path)?;
                     progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -585,22 +651,26 @@ async fn install_inner(
 
     // Remove files the new version no longer has and apply executable bits on blocking thread.
     progress.set_phase(Phase::Finishing);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(stage) = parts {
+        let pin = writer.clone();
+        let state = progress.clone();
+        let count = files.len();
+        tokio::task::spawn_blocking(move || {
+            let _pin = pin;
+            stage.commit(&state, count)
+        }).await.map_err(|e| Error::Format(format!("install commit task failed: {e}")))??;
+    }
     let dir_finish = dir.to_path_buf();
     let removed = tokio::task::spawn_blocking(move || -> usize {
         let _pin = writer;
         let dir = dir_finish.as_path();
-        let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
         let mut removed = 0usize;
-        for job in &jobs {
-            if let Some(old) = &job.old {
-                let keep: std::collections::HashSet<String> = job.manifest.files.iter().map(|f| key_of(&f.name)).collect();
-                for f in old.files.iter().filter(|f| !f.directory && !keep.contains(&key_of(&f.name))) {
-                    if let Ok(path) = resolve_inside(dir, &f.name)
-                        && fs::remove_file(path).is_ok()
-                    {
-                        removed += 1;
-                    }
-                }
+        for f in obsolete_files(&jobs) {
+            if let Ok(path) = resolve_inside(dir, &f.name)
+                && fs::remove_file(path).is_ok()
+            {
+                removed += 1;
             }
         }
         #[cfg(unix)]
@@ -628,9 +698,23 @@ async fn install_inner(
     Ok(report)
 }
 
-async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) -> Result<Vec<u8>> {
+// Ownership can move between depots on a branch or language change.
+// Finalization must protect every path in the new plan, including files
+// already present and skipped during the write phase.
+fn obsolete_files(jobs: &[DepotJob]) -> impl Iterator<Item = &FileEntry> {
+    let key = |name: &str| name.replace('\\', "/").to_lowercase();
+    let mut keep = std::collections::HashSet::new();
+    if jobs.iter().any(|job| job.old.is_some()) {
+        keep.extend(jobs.iter().flat_map(|job| &job.manifest.files).map(|file| key(&file.name)));
+    }
+    jobs.iter().filter_map(|job| job.old.as_ref()).flat_map(|old| &old.files)
+        .filter(move |file| !file.directory && !keep.contains(&key(&file.name)))
+}
+
+async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..3 {
+        let requested = Instant::now();
         let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
         let len = raw.len() as u64;
         let key = w.key.clone();
@@ -648,8 +732,8 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
         .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
         match decoded {
             Ok(Some(data)) => {
-                let total = progress.downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                throttle(progress, total, started).await;
+                progress.downloaded.fetch_add(len, Ordering::Relaxed);
+                throttle(progress, len, requested, clock).await?;
                 return Ok(data);
             }
             Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
@@ -659,17 +743,64 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
     Err(last.unwrap_or(Error::NoServers))
 }
 
-/// Keep the average rate under the user's limit.
-async fn throttle(progress: &Progress, total: u64, started: Instant) {
-    let limit = progress.limit_kbps.load(Ordering::Relaxed);
-    if limit == 0 {
-        return;
+/// One pacing timeline per install, shared by all chunk workers. Only
+/// reserve newly verified bytes, never reprice the entire download.
+#[derive(Default)]
+struct RateClock {
+    limit: u64,
+    next: Option<Instant>,
+}
+
+impl RateClock {
+    fn reserve(&mut self, requested: Instant, limit: u64, bytes: u64) -> Option<Instant> {
+        if limit != self.limit {
+            self.limit = limit;
+            self.next = None;
+        }
+        if limit == 0 { return None; }
+        let cost = Duration::from_secs_f64(bytes as f64 / (limit as f64 * 1024.0));
+        let deadline = self.next.unwrap_or(requested).max(requested) + cost;
+        self.next = Some(deadline);
+        Some(deadline)
     }
-    let should_take = Duration::from_secs_f64(total as f64 / (limit as f64 * 1024.0));
-    let took = started.elapsed();
-    if should_take > took {
-        tokio::time::sleep(should_take - took).await;
+}
+
+async fn throttle(progress: &Progress, bytes: u64, requested: Instant, clock: &Mutex<RateClock>) -> Result<()> {
+    let (limit, deadline) = {
+        let mut clock = clock.lock().unwrap();
+        let limit = progress.limit_kbps.load(Ordering::Relaxed);
+        (limit, clock.reserve(requested, limit, bytes))
+    };
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) { return Err(Error::Cancelled); }
+        let Some(deadline) = deadline else { return Ok(()) };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if progress.limit_kbps.load(Ordering::Relaxed) != limit {
+            // A new chunk need not arrive during the unlimited interval.
+            let mut clock = clock.lock().unwrap();
+            if clock.limit == limit && progress.limit_kbps.load(Ordering::Relaxed) != limit {
+                clock.next = None;
+            }
+            return Ok(());
+        }
+        if wait.is_zero() {
+            return Ok(());
+        }
+        // React to a changed budget or cancellation even at very low rates.
+        tokio::time::sleep(wait.min(Duration::from_millis(200))).await;
     }
+}
+
+#[test]
+fn rate_clock_shares_slots_and_resets_on_limit_change() {
+    let mut clock = RateClock::default();
+    let t = Instant::now();
+    assert_eq!(clock.reserve(t, 0, 1 << 30), None);
+    assert_eq!(clock.reserve(t, 256, 1 << 20), Some(t + Duration::from_secs(4)));
+    assert_eq!(clock.reserve(t, 256, 1 << 20), Some(t + Duration::from_secs(8)));
+    assert_eq!(clock.reserve(t, 1024, 1 << 20), Some(t + Duration::from_secs(1)));
+    let later = t + Duration::from_secs(60);
+    assert_eq!(clock.reserve(later, 1024, 1 << 20), Some(later + Duration::from_secs(1)));
 }
 
 fn read_range(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -883,6 +1014,21 @@ mod exec_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn finishing_keeps_files_that_move_between_depots() {
+        let manifest = |names: &[&str]| Manifest {
+            files: names.iter().map(|name| empty_file(name)).collect(),
+            ..Default::default()
+        };
+        let jobs = [
+            DepotJob { depot: 1, key: vec![], manifest: manifest(&["base"]),
+                old: Some(manifest(&["shared.bin", "Audio\\line.wav", "obsolete.bin"])) },
+            DepotJob { depot: 2, key: vec![], manifest: manifest(&["shared.bin", "audio/line.wav"]), old: None },
+        ];
+        let obsolete: Vec<_> = obsolete_files(&jobs).map(|f| f.name.as_str()).collect();
+        assert_eq!(obsolete, ["obsolete.bin"]);
+    }
 
     fn empty_file(name: &str) -> FileEntry {
         FileEntry {

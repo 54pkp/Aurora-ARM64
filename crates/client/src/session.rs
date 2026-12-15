@@ -43,7 +43,10 @@ fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::ReorderDownloads(_)
-        | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. })
+        | Command::CancelMove { .. } | Command::CancelVerify { .. }
+        | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
+        | Command::BackupGame { .. } | Command::CancelBackup { .. }
+        | Command::RestoreGame { .. } | Command::CancelRestore)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -265,8 +268,25 @@ fn spawn_storage_ticker(
     });
 }
 
+// Keep the existing account/app guard on the blocking worker. It survives
+// reconnect and is shared with manual sync, automatic upload and launch.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn storage_permit(owner: Option<SteamId>, app: AppId, moving: Option<&std::path::Path>) -> Result<Option<CloudGuard>, String> {
+    let Some(owner) = owner else { return Ok(None) };
+    let guard = cloud_lock(owner, app).try_lock_owned()
+        .map_err(|_| "Steam Cloud is already syncing this game.".to_owned())?;
+    if let Some(dir) = moving
+        && !matches!(offline::pending_claim(owner, app, dir)?, offline::Claim::Absent)
+    {
+        return Err("Saves pending. Reconnect to verify them or review them in Steam Cloud settings.".into());
+    }
+    Ok(Some(guard))
+}
+
 fn handle_storage_command(
     cmd: Command,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    owner: Option<SteamId>,
     jobs: &SharedStorageJobs,
     is_running: impl FnOnce(AppId) -> bool,
     is_downloading: impl FnOnce(AppId) -> bool,
@@ -317,7 +337,10 @@ fn handle_storage_command(
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let result = crate::odin_storage::run(selection, &game, &dest_library, &progress);
+                let result = (|| {
+                    let _cloud = storage_permit(owner, app_id, Some(&game.install_dir))?;
+                    crate::odin_storage::run(selection, &game, &dest_library, &progress)
+                })();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let result = local::manage::move_game(&game, &dest_library, &progress);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -337,7 +360,15 @@ fn handle_storage_command(
             }
             None
         }
-        Command::BackupGame { game, dest_dir } => {
+        Command::BackupGame {
+            game, dest_dir,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection,
+        } => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if jobs.lock().unwrap().backing_up.contains_key(&game.app_id) {
+                return None;
+            }
             let app_id = game.app_id;
             if is_running(app_id) {
                 sink(Event::BackupFinished { app_id, result: Err("Close the game before backing it up.".into()) });
@@ -357,15 +388,35 @@ fn handle_storage_command(
             sink(Event::BackupProgress { app_id, done_bytes: 0, total_bytes: game.size_on_disk.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (tick_gate, tick_done) = (gate.clone(), done.clone());
             spawn_storage_ticker(p_tick, d_tick, move |done_bytes, total_bytes| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let _order = tick_gate.lock().unwrap();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if tick_done.load(std::sync::atomic::Ordering::Relaxed) { return; }
                 s_tick(Event::BackupProgress { app_id, done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let result = (|| {
+                    let _cloud = storage_permit(owner, app_id, None)?;
+                    let _writer = crate::download::odin::reserve_library(&selection.0).map_err(|e| e.to_string())?;
+                    local::manage::backup_selected(&game, &dest_dir, &progress, &selection.0, &selection.1)
+                })();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let result = local::manage::backup_game(&game, &dest_dir, &progress);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let _order = gate.lock().unwrap();
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 jobs2.lock().unwrap().backing_up.remove(&app_id);
                 sink2(Event::BackupFinished { app_id, result });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                jobs2.lock().unwrap().backing_up.remove(&app_id);
             });
             None
         }
@@ -375,11 +426,19 @@ fn handle_storage_command(
             }
             None
         }
-        Command::RestoreGame { backup_dir, dest_library } => {
+        Command::RestoreGame {
+            backup_dir, dest_library,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection,
+        } => {
             if jobs.lock().unwrap().restoring.is_some() {
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 sink(Event::RestoreFinished { result: Err("Another backup restore is already in progress.".into()) });
                 return None;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (target, info) = selection;
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let info = match local::manage::inspect_backup(&backup_dir) {
                 Ok(i) => i,
                 Err(e) => {
@@ -407,15 +466,35 @@ fn handle_storage_command(
             sink(Event::RestoreProgress { app_id, name: name.clone(), done_bytes: 0, total_bytes: info.total_bytes.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (p_tick, d_tick, s_tick, n_tick) = (progress.clone(), done.clone(), sink.clone(), name);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (tick_gate, tick_done) = (gate.clone(), done.clone());
             spawn_storage_ticker(p_tick, d_tick, move |done_bytes, total_bytes| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let _order = tick_gate.lock().unwrap();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if tick_done.load(std::sync::atomic::Ordering::Relaxed) { return; }
                 s_tick(Event::RestoreProgress { app_id, name: n_tick.clone(), done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let result = (|| {
+                    let _cloud = storage_permit(owner, app_id, None)?;
+                    let _writer = crate::download::odin::reserve_library(&target).map_err(|e| e.to_string())?;
+                    local::manage::restore_selected(&backup_dir, &dest_library, &progress, &info, &target)
+                })();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let result = local::manage::restore_game(&backup_dir, &dest_library, &progress);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let _order = gate.lock().unwrap();
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
-                jobs2.lock().unwrap().restoring = None;
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { jobs2.lock().unwrap().restoring = None; }
                 sink2(Event::RestoreFinished { result });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { jobs2.lock().unwrap().restoring = None; }
             });
             None
         }
@@ -441,12 +520,19 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Some(c) => c,
             None => match cmds.recv().await {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(c) if matches!(c.command, Command::MoveGame { .. }) && c.issued <= storage_floor => continue,
+                Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::CancelMove { .. }
+                    | Command::VerifyGame { .. } | Command::CancelVerify { .. }
+                    | Command::BackupGame { .. } | Command::CancelBackup { .. }
+                    | Command::RestoreGame { .. } | Command::CancelRestore) && c.issued <= storage_floor => continue,
                 Some(c) => c.command,
                 None => return,
             },
         };
-        let Some(cmd) = handle_storage_command(cmd, &storage, |_| false, |_| false, |_| false, &sink) else {
+        let Some(cmd) = handle_storage_command(
+            cmd,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            None,
+            &storage, |_| false, |_| false, |_| false, &sink) else {
             continue;
         };
         let login = match cmd {
@@ -493,7 +579,16 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
         cmds.deferred.clear();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { storage_floor = crate::download::held::ticket(); }
+        {
+            storage_floor = crate::download::held::ticket();
+            let jobs = storage.lock().unwrap();
+            for job in jobs.moving.values() {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            for active in jobs.backing_up.values().chain(jobs.restoring.iter().map(|(_, p)| p)) {
+                active.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         match outcome {
             Ok(reason) => sink(Event::LoggedOut { reason }),
             Err(_) if cmds.rx.is_closed() => return,
@@ -1482,7 +1577,11 @@ async fn online(
                 {
                     sink(Event::StoreError("This game is being updated, verified, or moved. You can play when that finishes.".into()));
                 }
-                Some(Command::VerifyGame { game, steam_root }) => {
+                Some(Command::VerifyGame {
+                    game, steam_root,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    selection,
+                }) => {
                     let app_id = game.app_id;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if st.verifying.contains_key(&app_id) {
@@ -1521,6 +1620,9 @@ async fn online(
                             }
                         });
                         tokio::task::spawn_blocking(move || {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            let report = local::manage::verify_selected(&steam_root, &game, &progress, selection);
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             let report = local::manage::verify(&steam_root, &game, &progress);
                             *result.lock().unwrap() = Some(report);
                         });
@@ -2533,14 +2635,26 @@ async fn online(
                 }
                 Some(other) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Command::MoveGame { game, .. } = &other
-                        && st.held.has(game.app_id)
                     {
-                        sink(Event::StoreError("Review the pending task in Downloads first.".into()));
-                        continue;
+                        let transfer = match &other {
+                            Command::RestoreGame { selection: (_, info), .. } => Some(info.app_id),
+                            Command::BackupGame { game, .. } | Command::MoveGame { game, .. } => Some(game.app_id),
+                            _ => None,
+                        };
+                        if transfer.is_some_and(|id| st.held.has(id)) {
+                            sink(Event::StoreError("Review the pending task in Downloads first.".into()));
+                            continue;
+                        }
+                        if transfer.is_some_and(|id| st.cloud_files_busy(id) || st.cloud_active.contains_key(&id)
+                            || st.cloud_reviews.contains_key(&id)) {
+                            sink(Event::StoreError("Another file operation is already in progress for this game.".into()));
+                            continue;
+                        }
                     }
                     if let Some(unhandled) = handle_storage_command(
                         other,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        Some(st.me),
                         storage,
                         |id| st.running.contains_key(&id),
                         |id| st.active.as_ref().is_some_and(|(a, _)| *a == id) || st.queue.iter().any(|q| q.app_id == id),

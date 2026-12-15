@@ -635,7 +635,20 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
         .iter()
         .filter_map(|(id, v)| {
             let id: u32 = id.parse().ok()?;
+            if id == 0 { return None; }
             let o = v.as_obj()?;
+            // A malformed DLC reference must not become base content or a
+            // different owned product via truncation. Keep shared references
+            // out of the ordinary depot pool even if the source ID is broken.
+            let mut refs = o.iter().filter(|(k, _)| k.eq_ignore_ascii_case("dlcappid"));
+            let dlc_app = match refs.next() {
+                None => None,
+                Some((_, value)) => {
+                    let dlc = value.as_str()?.trim().parse::<AppId>().ok()?;
+                    if dlc == 0 || refs.next().is_some() { return None; }
+                    Some(dlc)
+                }
+            };
             let config = o.obj("config");
             let c = |k: &str| config.and_then(|c| c.str(k)).unwrap_or_default().to_string();
             let mut manifests = Vec::new();
@@ -658,8 +671,10 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
                 language: c("language"),
                 realm: c("realm"),
                 low_violence: c("lowviolence") == "1",
-                dlc_app: o.u64("dlcappid").map(|d| d as AppId),
-                shared_install: o.str("sharedinstall") == Some("1") || o.u64("depotfromapp").is_some(),
+                dlc_app,
+                shared_install: o.get("depotfromapp").is_some() || o.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("sharedinstall") && v.as_str().map(str::trim) != Some("0")
+                }),
                 manifests,
             })
         })
@@ -786,6 +801,23 @@ mod tests {
         assert_eq!(app.launch[1].beta_key, "");
         assert_eq!(app.launch[2].executable, "start-tModLoader.sh");
         assert_eq!(app.launch[2].beta_key, "");
+    }
+
+    #[test]
+    fn invalid_depot_references_never_become_base_content() {
+        let info = vdf::parse(r#""depots" {
+            "0" { "manifests" { "public" "1" } }
+            "1" { "dlcappid" "bad" }
+            "2" { "dlcappid" "4294967395" }
+            "3" { "dlcappid" "99" "DLCAppID" "100" }
+            "4" { "depotfromapp" "bad" }
+            "5" { "dlcappid" "99" "sharedinstall" "0" }
+            "6" { "sharedinstall" "1" }
+            "7" { "dlcappid" "0" }
+        }"#).unwrap();
+        let depots = super::parse_depots(&info);
+        assert_eq!(depots.iter().map(|d| (d.id, d.dlc_app, d.shared_install)).collect::<Vec<_>>(),
+            [(4, None, true), (5, Some(99), false), (6, None, true)]);
     }
 
     #[test]

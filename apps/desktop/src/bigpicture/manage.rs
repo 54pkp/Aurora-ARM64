@@ -164,7 +164,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         .unwrap_or_else(|| format!("App {id}"));
 
     let (snap, op_busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id), lib.is_app_busy(cx, id))
+        let snapshot = lib.game_manage_snapshot(id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let snapshot = {
+            let mut value = snapshot;
+            if !installed.as_ref().is_some_and(|g| lib.checked_copy(g)) {
+                value.verify_report = None;
+            }
+            value
+        };
+        (snapshot, lib.is_app_busy(cx, id))
     })
     .unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

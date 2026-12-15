@@ -205,3 +205,68 @@ impl CheckedLibrary {
         Ok(game.map(|d| d.file))
     }
 }
+
+/// Only after the user explicitly picks an existing folder. Never create a
+/// missing parent or update Steam's libraryfolders.vdf.
+#[cfg(target_arch = "aarch64")]
+pub fn register_restore_library(root: &Path) -> Result<LibraryId, StorageError> {
+    if !valid_root(root) {
+        return Err(StorageError::UnsafeDirectory);
+    }
+    let canonical = fs::canonicalize(root).map_err(io_error)?;
+    let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
+    let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
+    let point = PathBuf::from(OsString::from_vec(mount::mount_point(&table, base.mount)?));
+    mount::check_location(&canonical, &point, None)?;
+    if base.child("steamapps", &canonical)?.is_none() {
+        base.writable()?;
+        fs::create_dir(fd_path(&base.file).join("steamapps")).map_err(io_error)?;
+    }
+    let (id, _) = preview(root, Some(&point))?;
+    if id.canonical != canonical || id.mount != base.mount || id.device != base.device || id.root_inode != base.inode {
+        return Err(StorageError::LibraryChanged);
+    }
+    crate::remember_install_location(&id)?;
+    Ok(id)
+}
+
+/// Keep the chosen directory open through publication, including across remounts.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Debug)]
+pub struct BackupFolder {
+    root: PathBuf,
+    dir: std::sync::Arc<File>,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl BackupFolder {
+    pub fn select(root: &Path) -> Result<Self, StorageError> {
+        if !valid_root(root) {
+            return Err(StorageError::UnsafeDirectory);
+        }
+        let canonical = fs::canonicalize(root).map_err(io_error)?;
+        let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
+        let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
+        let point = PathBuf::from(OsString::from_vec(mount::mount_point(&table, base.mount)?));
+        mount::check_location(&canonical, &point, None)?;
+        base.writable()?;
+        Ok(Self { root: root.to_owned(), dir: std::sync::Arc::new(base.file) })
+    }
+
+    pub(crate) fn destination(&self, dest: &Path) -> Result<PathBuf, StorageError> {
+        if dest.parent() != Some(self.root.as_path()) {
+            return Err(StorageError::UnsafeDirectory);
+        }
+        let name = dest.file_name().ok_or(StorageError::UnsafeDirectory)?;
+        let current = Self::select(&self.root)?;
+        let identity = |file: &File| -> Result<_, StorageError> {
+            let m = file.metadata().map_err(io_error)?;
+            let info = fs::read(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(io_error)?;
+            Ok((mount::fd_mount_id(&info)?, m.dev(), m.ino()))
+        };
+        if identity(&self.dir)? != identity(&current.dir)? {
+            return Err(StorageError::LibraryChanged);
+        }
+        Ok(fd_path(&self.dir).join(name))
+    }
+}

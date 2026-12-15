@@ -31,6 +31,10 @@ pub(super) struct MoveDialog {
     name: String,
     libraries: Vec<PathBuf>,
     dest: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    source: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    target: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
 }
 
 impl MoveDialog {
@@ -39,14 +43,21 @@ impl MoveDialog {
             .local
             .libraries
             .iter()
-            .filter(|l| !same_lib(l, &game.library))
+            .filter(|l| !same_move_library(l, &game.library))
             .cloned()
             .collect();
         let dest = libraries
             .iter()
             .max_by_key(|l| available_space(l).unwrap_or(0))
             .cloned();
-        Self { game, name, libraries, dest }
+        Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            source: local::odin_storage::scanned_library(&game.library),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: dest.as_deref().ok_or(local::odin_storage::StorageError::Unavailable)
+                .and_then(local::odin_storage::scanned_library),
+            game, name, libraries, dest,
+        }
     }
 
     fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
@@ -70,7 +81,7 @@ impl MoveDialog {
             });
             ui.add_space(10.0);
             ui.label(w::text(t!("Current folder:"), 12.5, t.text_dim));
-            ui.add(egui::Label::new(w::text(self.game.install_dir.display().to_string(), 12.5, t.text).monospace()).truncate());
+            ui.add(egui::Label::new(w::text(self.game.install_dir.display().to_string(), 12.5, t.text).monospace()).wrap());
             ui.add_space(10.0);
             ui.label(w::text_medium(t!("Destination library folder"), 12.5, t.text_dim));
             if self.libraries.is_empty() {
@@ -85,20 +96,34 @@ impl MoveDialog {
                     t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into()))
                 );
                 if w::radio_value(ui, t, &mut picked_dest, lib.clone(), w::text(label, 13.5, t.text)).changed() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { self.target = local::odin_storage::scanned_library(&picked_dest); }
                     self.dest = Some(picked_dest.clone());
                 }
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    if same_lib(&p, &self.game.library) {
+                    if same_move_library(&p, &self.game.library) {
                         ctx.toast(t!("Choose a different library folder."));
                     } else {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        match local::odin_storage::register_restore_library(&p) {
+                            Ok(id) => {
+                                self.target = Ok(id);
+                                ctx.act(Action::ReloadLocal);
+                            }
+                            Err(e) => {
+                                ctx.toast(super::library::install_storage::message(e));
+                                return;
+                            }
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         if let Err(e) = local::add_library(&p) {
                             ctx.toast(format!("{}: {e}", p.display()));
                         } else {
                             ctx.act(Action::ReloadLocal);
                         }
-                        if !self.libraries.iter().any(|l| same_lib(l, &p)) {
+                        if !self.libraries.iter().any(|l| same_move_library(l, &p)) {
                             self.libraries.push(p.clone());
                         }
                         self.dest = Some(p);
@@ -137,7 +162,9 @@ impl MoveDialog {
         if go && let Some(dest_library) = self.dest.clone() {
             ctx.send(Command::MoveGame {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                selection: client::odin_storage::Selection::capture(&self.game.library, &dest_library),
+                selection: self.source.clone().and_then(|from| {
+                    client::odin_storage::Selection::selected(from, self.target.clone()?)
+                }),
                 game: self.game.clone(), dest_library,
             });
             return false;
@@ -151,11 +178,17 @@ pub(super) struct BackupDialog {
     name: String,
     folder: Option<PathBuf>,
     target: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    selection: Result<(local::odin_storage::LibraryId, local::odin_storage::BackupFolder), local::odin_storage::StorageError>,
 }
 
 impl BackupDialog {
     pub(super) fn new(game: InstalledGame, name: String) -> Self {
-        Self { game, name, folder: None, target: None }
+        Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection: Err(local::odin_storage::StorageError::Unavailable),
+            game, name, folder: None, target: None,
+        }
     }
 
     fn compute_target(base: &Path, name: &str, app_id: AppId) -> PathBuf {
@@ -190,6 +223,12 @@ impl BackupDialog {
             ui.horizontal(|ui| {
                 if w::button(ui, t, Some(icons::FOLDER), t!("Choose backup folder…"), w::Kind::Secondary, w::Size::Sm).clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            use local::odin_storage::{BackupFolder, scanned_library};
+                            self.selection = scanned_library(&self.game.library)
+                                .and_then(|source| Ok((source, BackupFolder::select(&p)?)));
+                        }
                         self.target = Some(Self::compute_target(&p, &self.name, app));
                         self.folder = Some(p);
                     }
@@ -234,7 +273,19 @@ impl BackupDialog {
         });
 
         if go && let Some(dest_dir) = self.target.clone() {
-            ctx.send(Command::BackupGame { game: self.game.clone(), dest_dir });
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let selection = match &self.selection {
+                Ok(plan) => plan.clone(),
+                Err(e) => {
+                    ctx.toast(super::library::install_storage::message(*e));
+                    return true;
+                }
+            };
+            ctx.send(Command::BackupGame {
+                game: self.game.clone(), dest_dir,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                selection,
+            });
             return false;
         }
         !close
@@ -246,6 +297,8 @@ pub(super) struct RestoreDialog {
     inspected: Option<Result<BackupInfo, String>>,
     libraries: Vec<PathBuf>,
     dest_library: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    selection: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
 }
 
 impl RestoreDialog {
@@ -255,7 +308,12 @@ impl RestoreDialog {
             .iter()
             .max_by_key(|l| available_space(l).unwrap_or(0))
             .cloned();
-        Self { backup_dir: None, inspected: None, libraries, dest_library }
+        Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection: dest_library.as_deref().ok_or(local::odin_storage::StorageError::Unavailable)
+                .and_then(local::odin_storage::scanned_library),
+            backup_dir: None, inspected: None, libraries, dest_library,
+        }
     }
 
     fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
@@ -295,7 +353,7 @@ impl RestoreDialog {
                             ui.horizontal(|ui| {
                                 ui.label(w::text_semibold(&info.name, 14.5, t.text));
                                 if info.is_aurora {
-                                    w::pill(ui, t!("Aurora verified"), t.play, t.play.gamma_multiply(0.15));
+                                    w::pill(ui, t!("Aurora backup"), t.play, t.play.gamma_multiply(0.15));
                                 } else {
                                     w::pill(ui, t!("Steam backup"), t.accent, t.accent.gamma_multiply(0.15));
                                 }
@@ -328,11 +386,25 @@ impl RestoreDialog {
                     t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into()))
                 );
                 if w::radio_value(ui, t, &mut picked_lib, lib.clone(), w::text(label, 13.5, t.text)).changed() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { self.selection = local::odin_storage::scanned_library(&picked_lib); }
                     self.dest_library = Some(picked_lib.clone());
                 }
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    match local::odin_storage::register_restore_library(&p) {
+                        Ok(id) => {
+                            self.selection = Ok(id);
+                            ctx.act(Action::ReloadLocal);
+                        }
+                        Err(e) => {
+                            ctx.toast(super::library::install_storage::message(e));
+                            return;
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     if let Err(e) = local::add_library(&p) {
                         ctx.toast(format!("{}: {e}", p.display()));
                     } else {
@@ -376,7 +448,20 @@ impl RestoreDialog {
         });
 
         if go && let (Some(backup_dir), Some(dest_library)) = (self.backup_dir.clone(), self.dest_library.clone()) {
-            ctx.send(Command::RestoreGame { backup_dir, dest_library });
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let selection = match (&self.selection, self.inspected.as_ref().and_then(|r| r.as_ref().ok())) {
+                (Ok(id), Some(info)) => (id.clone(), info.clone()),
+                (Err(e), _) => {
+                    ctx.toast(super::library::install_storage::message(*e));
+                    return true;
+                }
+                _ => return true,
+            };
+            ctx.send(Command::RestoreGame {
+                backup_dir, dest_library,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                selection,
+            });
             return false;
         }
         !close
@@ -437,6 +522,10 @@ fn is_downloading(ctx: &Ctx, app_id: AppId) -> bool {
         .get(&app_id)
         .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
         || ctx.state.download_queue.contains(&app_id)
+}
+
+fn same_move_library(a: &Path, b: &Path) -> bool {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) { a == b } else { same_lib(a, b) }
 }
 
 fn same_lib(a: &Path, b: &Path) -> bool {

@@ -238,3 +238,6 @@ impl Space {
         Ok(peak)
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use linux::{BackupFolder, register_restore_library};

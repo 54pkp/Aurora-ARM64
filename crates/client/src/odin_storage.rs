@@ -23,6 +23,10 @@ impl Selection {
         distinct(from, to)?;
         let from = odin_storage::scanned_library(from)?;
         let to = odin_storage::scanned_library(to)?;
+        Self::selected(from, to)
+    }
+
+    pub fn selected(from: LibraryId, to: LibraryId) -> Result<Self, StorageError> {
         distinct(from.canonical_root(), to.canonical_root())?;
         Ok(Self { from, to })
     }
@@ -89,10 +93,17 @@ pub(crate) fn run(
             .map(|_| ())
             .map_err(|e| e.to_string())
     };
+    // Both locks are nonblocking. Never wait in reverse order for another transfer.
+    let _from = crate::download::odin::reserve_library(&selection.from).map_err(|e| e.to_string())?;
+    let _to = crate::download::odin::reserve_library(&selection.to).map_err(|e| e.to_string())?;
     check(MoveStep::Prepare)?;
     // Discovery deduplicates app IDs. Check the underlying manifest rows
     // before moving a directory that another application may still need.
-    let rows = local::scan_library(&game.library);
+    let rows = local::move_owners(&game.library)?;
+    let folder = game.install_dir.file_name().ok_or_else(|| StorageError::UnsafeDirectory.to_string())?;
+    if local::move_owners(dest)?.iter().any(|g| g.app_id == game.app_id || g.install_dir.file_name() == Some(folder)) {
+        return Err(StorageError::Occupied.to_string());
+    }
     let mut matching = rows.iter().filter(|g| g.install_dir == game.install_dir);
     let first = matching
         .next()
@@ -102,10 +113,10 @@ pub(crate) fn run(
             "Multiple manifests refer to this game folder. Check the library before moving.".into(),
         );
     }
-    if first.last_updated != game.last_updated {
+    if first.last_updated != game.last_updated || first.size_on_disk != game.size_on_disk || first.state != game.state {
         return Err(StorageError::LibraryChanged.to_string());
     }
-    local::manage::move_game_checked(game, dest, progress, true, check)
+    local::manage::move_game_locked(game, dest, progress, &_from, &_to, check)
 }
 
 #[cfg(test)]

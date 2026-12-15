@@ -536,9 +536,15 @@ impl Extension for Library {
             self.cloud_hold = None;
             self.cloud_checked.clear();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            self.reports.clear();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
+                if matches!(self.pending.as_deref(), Some("verify" | "restore")) {
+                    self.pending = None;
+                }
+                self.storage_dialog = None;
+                if let Some(props) = &mut self.props {
+                    props.storage_dialog = None;
+                }
+                self.reports.clear();
                 self.switch_collections(None);
                 self.account = None;
                 // Login failures and connection errors invalidate the picker too.
@@ -553,6 +559,8 @@ impl Extension for Library {
         match event {
             client::Event::VerifyFinished { app_id, result } => self.verify_finished(ctx, *app_id, result),
             client::Event::MoveFinished { app_id, result } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                self.reports.remove(app_id);
                 let name = ctx
                     .state
                     .app_name(*app_id)
@@ -3720,7 +3728,11 @@ impl Library {
     fn start_verify(&mut self, ctx: &mut Ctx, g: &InstalledGame) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.reports.remove(&g.app_id);
-        ctx.send(Command::VerifyGame { game: g.clone(), steam_root: ctx.local.steam_root.clone() });
+        ctx.send(Command::VerifyGame {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection: local::odin_storage::scanned_library(&g.library),
+            game: g.clone(), steam_root: ctx.local.steam_root.clone(),
+        });
         ctx.navigate("downloads", None);
     }
 
@@ -3728,8 +3740,7 @@ impl Library {
     fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<VerifyReport, String>) {
         use local::odin_verify::{Outcome, classify};
 
-        // This receipt does not identify the verified library. Never use it
-        // to pick a destination, even if just one copy remains after a rescan.
+        // A receipt must never choose a repair destination after a rescan.
         self.reports.remove(&id);
         let report = match result {
             Ok(r) => r,
@@ -3741,7 +3752,11 @@ impl Library {
         let name = ctx.state.app_name(id).map(String::from)
             .or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()))
             .unwrap_or_else(|| id.to_string());
-        let outcome = classify(report);
+        let outcome = if !report.cancelled && !ctx.local.games.iter().any(|g| g.app_id == id && report.applies_to(g)) {
+            Outcome::Incomplete
+        } else {
+            classify(report)
+        };
         let message = match outcome {
             Outcome::Cancelled => t!("{name}: verification cancelled.", name = name),
             Outcome::Incomplete => t!("Verification of {name} was incomplete. Check the storage device and file lists, then retry.", name = name),
@@ -6622,6 +6637,11 @@ impl Library {
         self.queue_install_as(ctx, id, Some(library), platform.into());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn checked_copy(&self, game: &InstalledGame) -> bool {
+        self.reports.get(&game.app_id).is_some_and(|report| report.applies_to(game))
+    }
+
     /// Per-game settings & state snapshot for Big Picture's Manage page.
     pub(crate) fn game_manage_snapshot(&self, id: AppId) -> GameManageSnapshot {
         let s = self.games.get(&id);
@@ -6766,6 +6786,8 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.reports.remove(&g.app_id);
         ctx.send(Command::VerifyGame {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection: local::odin_storage::scanned_library(&g.library),
             game: g.clone(),
             steam_root: ctx.local.steam_root.clone(),
         });

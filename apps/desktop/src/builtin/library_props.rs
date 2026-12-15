@@ -722,14 +722,17 @@ impl Library {
             ui.label(w::text(t!("Verifying files…"), 13.5, t.text_dim));
             w::progress(ui, t, d.fraction(), ui.available_width());
         }
-        if let Some(r) = self.reports.get(&app) {
+        let report = self.reports.get(&app);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let report = report.filter(|r| r.applies_to(g));
+        if let Some(r) = report {
             ui.add_space(10.0);
             let (icon, color) = if r.healthy() { (icons::CHECK, t.play) } else { (icons::WARNING, t.away) };
             ui.label(w::text_semibold(format!("{icon}  {}", t!("Last check: {ok} of {total} files OK", ok = r.ok, total = r.files)), 14.0, color));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !r.healthy() && !self.is_app_busy(ctx, app) && !ctx.state.download_held(app) {
                 let mut selected = None;
-                for copy in local::odin_verify::manual_targets(app, &ctx.local.games) {
+                for copy in local::odin_verify::manual_targets(app, &ctx.local.installations).filter(|copy| r.applies_to(copy)) {
                     ui.push_id(("odin-manual-update", ctx.state.steam_id, app, &copy.install_dir), |ui| {
                         ui.label(w::text(copy.install_dir.display().to_string(), 12.5, t.text_dim).monospace());
                         if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update this installation"), w::Kind::Secondary, w::Size::Sm).clicked() {
