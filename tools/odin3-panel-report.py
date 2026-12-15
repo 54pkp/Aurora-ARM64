@@ -155,6 +155,20 @@ def summarize(trial):
         "pre_rotated": trial["pre_rotate"],
         "output_hz": trial["output_hz"],
     }
+    if "panel_timing" in trial:
+        mode = trial["panel_timing"]
+        require(isinstance(mode, dict) and mode.keys() == {
+                    "width", "height", "refresh_mhz", "clock_khz", "htotal", "vtotal"
+                } and all(count(n) and 0 < n < 2**32 for n in mode.values()),
+                "invalid panel timing")
+        h, v = mode["htotal"], mode["vtotal"]
+        require((mode["width"], mode["height"]) == (1080, 1920)
+                and 1080 <= h <= 65535 and 1920 <= v <= 65535
+                and mode["refresh_mhz"] == (mode["clock_khz"] * 1_000_000 // h + v // 2) // v
+                and result["output_hz"] in (60, 120)
+                and abs(mode["refresh_mhz"] - result["output_hz"] * 1000) < 500,
+                "active panel timing differs from the requested output")
+        result["panel_timing"] = mode
     for key in (
         "buffer",
         "wl_transform",

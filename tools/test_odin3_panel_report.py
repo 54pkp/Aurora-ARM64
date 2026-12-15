@@ -48,6 +48,17 @@ def example_trial():
 
 
 class PanelEvidence(unittest.TestCase):
+    def test_only_verified_progressive_panel_timing_is_retained(self):
+        mode = dict(width=1080, height=1920, refresh_mhz=120160,
+                    clock_khz=288384, htotal=1200, vtotal=2000)
+        self.assertNotIn("panel_timing", panel["summarize"](example_trial()))
+        good = dict(example_trial(), panel_timing=mode)
+        self.assertEqual(panel["summarize"](good)["panel_timing"], mode)
+        for changed in (dict(refresh_mhz=120000), dict(vtotal=0), dict(hz=120),
+                        dict(refresh_mhz=60080, clock_khz=144192)):
+            with self.assertRaises(ValueError):
+                panel["summarize"](dict(good, panel_timing=dict(mode, **changed)))
+
     def test_aggregate_pacing_and_close_evidence_without_raw_events(self):
         rows = [{"start": True, "brightness": 5}, {"trial": example_trial()},
                 {"end": True, "brightness": 5, "secs": 1}]

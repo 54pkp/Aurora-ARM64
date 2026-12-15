@@ -42,12 +42,18 @@ def require(test, message):
 
 def stop(child):
     if child.poll() is None:
-        child.terminate()
+        # Defer the trial alarm and cancellation until this child is reaped.
+        blocked = {signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
         try:
-            child.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait(timeout=2)
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=2)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 @contextlib.contextmanager
@@ -1424,7 +1430,64 @@ def panel_brightness():
     return raw / maximum
 
 
-def seed_kwin(original, target, hz, brightness):
+def mode_rate(mode):
+    """Keep only native progressive DSI timings from odin3-planes."""
+    require(isinstance(mode, dict) and mode.keys() == {
+        "width", "height", "refresh_mhz", "clock_khz", "htotal", "vtotal"
+    } and all(type(v) is int and 0 < v < 2**32 for v in mode.values()),
+            "invalid panel timing")
+    h, v = mode["htotal"], mode["vtotal"]
+    require(mode["width"] == 1080 and mode["height"] == 1920
+            and 1080 <= h <= 65535 and 1920 <= v <= 65535
+            and mode["refresh_mhz"] == (mode["clock_khz"] * 1_000_000 // h + v // 2) // v,
+            "inconsistent panel timing")
+    return mode["refresh_mhz"]
+
+
+def observed_mode(snapshot):
+    modes = snapshot["advertised"]
+    require(isinstance(modes, list) and 1 <= len(modes) <= 128, "no native panel modes")
+    for mode in modes:
+        mode_rate(mode)
+    active = snapshot["active"]
+    mode_rate(active)
+    require(active in modes, "current mode is not advertised")
+    return active
+
+
+def panel_rate(root, hz):
+    # A disconnected preflight may have saved the actual native millihertz.
+    # Never synthesize a custom timing. Without a snapshot, keep the legacy
+    # nominal request and still verify the active CRTC during the trial.
+    path = root / "panel-modes.json"
+    if not path.exists():
+        return None
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536,
+            "invalid panel mode snapshot")
+    data = json.loads(path.read_bytes())
+    observed_mode(data)
+    rates = {m["refresh_mhz"] for m in data["advertised"] if abs(m["refresh_mhz"] - hz * 1000) < 500}
+    require(len(rates) == 1, "no unique advertised panel rate")
+    return rates.pop()
+
+
+def active_panel_mode(root):
+    result = subprocess.run([root / "odin3-planes", "--panel-modes"],
+                            capture_output=True, timeout=2, check=True)
+    require(0 < len(result.stdout) <= 65536, "panel timing unavailable")
+    return observed_mode(json.loads(result.stdout))
+
+
+def verify_panel_mode(before, after, hz):
+    require(mode_rate(before) == mode_rate(after) and before == after,
+            "panel mode changed during trial")
+    require(type(hz) is int and hz in (60, 120)
+            and abs(before["refresh_mhz"] - hz * 1000) < 500,
+            "panel did not select the requested refresh rate")
+    return before
+
+
+def seed_kwin(original, target, hz, brightness, native_mhz=None):
     require(
         original.is_file()
         and not original.is_symlink()
@@ -1434,8 +1497,25 @@ def seed_kwin(original, target, hz, brightness):
     data = json.loads(original.read_bytes())
     (outputs,) = [group["data"] for group in data if group["name"] == "outputs"]
     (selected,) = [x for x in outputs if x.get("connectorName") == "DSI-1"]
-    mode = selected["mode"].get("basic", selected["mode"])
-    require(hz in (60, 120) and "cvt" not in selected["mode"], "unsupported panel mode")
+    require(hz in (60, 120), "unsupported panel mode")
+    saved = selected["mode"]
+    if "cvt" in saved:
+        # KWin 6.8 also serializes native DRM timings as cvt. Request an
+        # advertised mode via readLegacyMode, never retime the saved clock.
+        timing = saved["cvt"]
+        require(
+            isinstance(timing, dict)
+            and set(saved) <= {"cvt", "flags"}
+            and type(saved.get("flags")) is int
+            and saved["flags"] in (0, 1)  # native or Preferred
+            and type(timing.get("clock")) is int
+            and timing["clock"] > 0
+            and (timing.get("hdisplay"), timing.get("vdisplay")) == (1080, 1920),
+            "unsupported KWin DRM timing",
+        )
+        selected["mode"] = mode = {"width": 1080, "height": 1920}
+    else:
+        mode = saved.get("basic", saved)
     require(
         [mode["width"], mode["height"]] == [1080, 1920]
         and selected["transform"] in ("Rotated270", "Rotated90"),
@@ -1443,7 +1523,14 @@ def seed_kwin(original, target, hz, brightness):
     )
     selected["scale"] = 1.0
     selected["autoRotation"] = "Never"
-    mode["refreshRate"] = hz * 1000
+    if native_mhz is not None:
+        require(type(native_mhz) is int and abs(native_mhz - hz * 1000) < 500,
+                "mismatched native rate")
+        # Match an advertised mode by size/rate even if the saved selection
+        # used a different Preferred flag or a detailed timing block.
+        selected["mode"] = {"width": 1080, "height": 1920, "refreshRate": native_mhz}
+    else:
+        mode["refreshRate"] = hz * 1000
     # Do not apply a stale desktop brightness when starting a temporary session.
     require(0 < brightness <= 1, "invalid panel brightness")
     selected["brightness"] = brightness
@@ -1468,6 +1555,7 @@ def compositor(args, root, env):
                 config / "kwinoutputconfig.json",
                 args.hz,
                 panel_brightness(),
+                native_mhz=panel_rate(root, args.hz),
             )
         else:
             virtual_tools()["seed_virtual_kwin"](
@@ -1541,7 +1629,10 @@ def verified_socket(runtime, proc, *, jay=False):
         # Jay also creates a private .jay control socket.
         if p.name.endswith(".jay"):
             continue
-        if p.is_symlink() or not p.is_socket() or p.stat().st_uid != os.geteuid():
+        try:
+            if p.is_symlink() or not p.is_socket() or p.stat().st_uid != os.geteuid():
+                continue
+        except FileNotFoundError:
             continue
         with socket.socket(socket.AF_UNIX) as peer:
             peer.settimeout(0.6)
@@ -1884,6 +1975,10 @@ def execute(args):
     runtime = Path(env["XDG_RUNTIME_DIR"])
     require(not list(runtime.glob("wayland-*")), "display socket already present")
     server_env = env.copy()
+    if args.panel:
+        # Default to paths relative to the disposable HOME.
+        for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+            server_env.pop(key, None)
     launch = compositor(args, root, server_env)
     result = {
         "scope": "panel" if args.panel else "virtual",
@@ -1898,6 +1993,7 @@ def execute(args):
         "tick_hz": os.sysconf("SC_CLK_TCK"),
     }
     with tempfile.TemporaryFile() as log:
+        completed = False
         try:
             with running(launch, env=server_env, stderr=log, stdout=log) as server:
                 jay = args.compositor == "jay-virtual"
@@ -1909,6 +2005,8 @@ def execute(args):
                 display, render_pid = connection if jay else (connection, server.pid)
                 time.sleep(0.4)
                 if args.panel:
+                    before_mode = active_panel_mode(root)
+                    verify_panel_mode(before_mode, before_mode, args.hz)
                     cmd = sandbox(root, args, display)
                 else:
                     cmd = [
@@ -1968,6 +2066,12 @@ def execute(args):
                         == (() if args.stress else PHASES),
                         "client trial failed",
                     )
+                require(server.poll() is None, "compositor exited during trial")
+                if args.panel:
+                    result["panel_timing"] = verify_panel_mode(
+                        before_mode, active_panel_mode(root), args.hz
+                    )
+            completed = True
         finally:
             raw = os.pread(log.fileno(), 8 * 1024 * 1024, 0).decode(errors="replace")
             result["log_counts"] = {
@@ -1984,7 +2088,7 @@ def execute(args):
                     "failed to open device",
                 )
             }
-            if "report" not in result:
+            if not completed:
                 print(json.dumps({"failed": result["log_counts"]}), file=sys.stderr)
     if not args.stress:
         result["scanout"] = evidence(result, parse_flips(raw) if args.flips else None)
@@ -2042,6 +2146,31 @@ def check_panel(args):
         in os.environ["DBUS_SESSION_BUS_ADDRESS"],
         "temporary home and private bus required",
     )
+    for directory in (home, home / "run", home / "config"):
+        forbidden = 0o077 if directory == home / "run" else 0o022
+        require(
+            directory.is_dir()
+            and directory.resolve(strict=True) == directory
+            and directory.stat().st_uid == os.getuid()
+            and not directory.stat().st_mode & forbidden,
+            "private panel directories required",
+        )
+    if args.compositor == "kwin":
+        require(
+            not any(
+                key in os.environ
+                for key in (
+                    "KWIN_DRM_DEVICES",
+                    "KWIN_RENDER_NODES",
+                    "KWIN_DRM_NO_DIRECT_SCANOUT",
+                )
+            ),
+            "unexpected KWin device or scanout override",
+        )
+        require(
+            len(os.fsencode(home / "run/wayland-kwin-test")) < 108,
+            "KWin socket path too long",
+        )
     require(
         [
             p.parent.name
@@ -2053,7 +2182,8 @@ def check_panel(args):
     )
     for proc in Path("/proc").glob("[0-9]*/comm"):
         try:
-            name = proc.read_text().strip()
+            # Linux comm can end in a partial UTF-8 sequence.
+            name = proc.read_text(encoding="utf-8", errors="replace").strip()
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
         require(

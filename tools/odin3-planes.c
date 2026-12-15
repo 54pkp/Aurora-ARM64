@@ -337,11 +337,67 @@ static bool color_caps(int fd, drmModePlaneResPtr list, uint32_t internal, uint3
     return ok;
 }
 
+/* Use the programmed timing, not the rounded vrefresh field. The physical
+ * screen under test supports progressive scan. Do not reinterpret an
+ * interlaced, doublescan or multiplied mode as a progressive one. */
+static uint32_t refresh_mhz(const drmModeModeInfo *mode)
+{
+    if (!mode->clock || mode->hdisplay != 1080 || mode->vdisplay != 1920 ||
+        mode->htotal < mode->hdisplay || mode->vtotal < mode->vdisplay ||
+        (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) ||
+        mode->vscan > 1)
+        return 0;
+    uint64_t rate = ((uint64_t)mode->clock * 1000000 / mode->htotal
+                     + mode->vtotal / 2) / mode->vtotal;
+    return rate <= UINT32_MAX ? (uint32_t)rate : 0;
+}
+
+static void emit_mode(const drmModeModeInfo *m)
+{
+    printf("{\"width\":%u,\"height\":%u,\"refresh_mhz\":%" PRIu32
+           ",\"clock_khz\":%" PRIu32 ",\"htotal\":%u,\"vtotal\":%u}",
+           (unsigned)m->hdisplay, (unsigned)m->vdisplay, refresh_mhz(m),
+           m->clock, (unsigned)m->htotal, (unsigned)m->vtotal);
+}
+
+static bool panel_modes(int fd, uint32_t internal, uint32_t connector)
+{
+    if (!internal || !connector)
+        return false;
+    drmModeConnectorPtr c = drmModeGetConnectorCurrent(fd, connector);
+    drmModeCrtcPtr crtc = drmModeGetCrtc(fd, internal);
+    bool ok = c && c->connection == DRM_MODE_CONNECTED && crtc && crtc->mode_valid
+        && refresh_mhz(&crtc->mode) && c->count_modes > 0 && c->count_modes <= 128
+        && panel_crtc(fd, NULL) == internal;
+    if (ok) {
+        printf("{\"active\":");
+        emit_mode(&crtc->mode);
+        printf(",\"advertised\":[");
+        bool first = true;
+        for (int i = 0; i < c->count_modes; i++) {
+            if (!refresh_mhz(&c->modes[i]))
+                continue;
+            if (!first)
+                putchar(',');
+            first = false;
+            emit_mode(&c->modes[i]);
+        }
+        puts("]}");
+        ok = !first;
+    }
+    if (crtc)
+        drmModeFreeCrtc(crtc);
+    if (c)
+        drmModeFreeConnector(c);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     bool caps = argc == 2 && !strcmp(argv[1], "--color-caps");
-    if (argc != 1 && !caps) {
-        fputs("usage: odin3-planes [--color-caps]\n", stderr);
+    bool modes = argc == 2 && !strcmp(argv[1], "--panel-modes");
+    if (argc != 1 && !caps && !modes) {
+        fputs("usage: odin3-planes [--color-caps|--panel-modes]\n", stderr);
         return 2;
     }
     if (geteuid() == 0 || access("/sys/class/drm/card1-DSI-1/status", R_OK)) {
@@ -365,8 +421,8 @@ int main(int argc, char **argv)
     }
     uint32_t connector = 0;
     uint32_t internal = panel_crtc(fd, &connector);
-    if (caps) {
-        bool ok = color_caps(fd, list, internal, connector);
+    if (caps || modes) {
+        bool ok = caps ? color_caps(fd, list, internal, connector) : panel_modes(fd, internal, connector);
         drmModeFreePlaneResources(list);
         close(fd);
         return ok ? 0 : 1;

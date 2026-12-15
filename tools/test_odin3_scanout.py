@@ -818,6 +818,53 @@ width: 1080 px, height: 1920 px, refresh: 120.000 Hz,
                 probe["check_virtual_feedback"](bad, 120)
         probe["check_virtual_feedback"]([8333333, 8333333], 120)
 
+    def test_panel_mode_uses_advertised_millihertz_and_checks_active_timing(self):
+        mode = dict(width=1080, height=1920, htotal=1200, vtotal=2000,
+                    clock_khz=288384, refresh_mhz=120160)
+        low = dict(mode, clock_khz=144192, refresh_mhz=60080)
+        snapshot = dict(active=mode, advertised=[low, mode])
+        self.assertEqual(scan["observed_mode"](snapshot), mode)
+        self.assertEqual(scan["verify_panel_mode"](mode, mode, 120), mode)
+        self.assertEqual(scan["verify_panel_mode"](low, low, 60), low)
+        other = dict(mode, clock_khz=288000, refresh_mhz=120000)
+        for after, hz in ((low, 120), (mode, 60), (other, 120), (dict(mode, vtotal=0), 120),
+                          (dict(mode, clock_khz=120), 120), (dict(mode, serial=1234), 120)):
+            with self.subTest(hz=hz, after=after), self.assertRaises(RuntimeError):
+                scan["verify_panel_mode"](mode, after, hz)
+        with self.assertRaises(RuntimeError):
+            scan["observed_mode"](dict(snapshot, active=other))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertIsNone(scan["panel_rate"](root, 120))
+            path = root / "panel-modes.json"
+            path.write_text(json.dumps(snapshot))
+            self.assertEqual(scan["panel_rate"](root, 60), 60080)
+            self.assertEqual(scan["panel_rate"](root, 120), 120160)
+            path.write_text(json.dumps(dict(snapshot, advertised=[mode, other])))
+            for hz in (60, 120):
+                with self.assertRaises(RuntimeError):
+                    scan["panel_rate"](root, hz)
+
+    def test_kwin_preserves_desktop_timing_and_requests_a_native_rate(self):
+        original = {"connectorName": "DSI-1", "transform": "Rotated270", "highDynamicRange": True,
+                    "mode": {"flags": 1, "cvt": {"clock": 288384, "hdisplay": 1080, "vdisplay": 1920,
+                                                  "htotal": 1200, "vtotal": 2000}}}
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "source"
+            new = Path(d) / "private"
+            source = json.dumps([dict(name="outputs", data=[original])])
+            old.write_text(source)
+            scan["seed_kwin"](old, new, 60, 0.7, native_mhz=60080)
+            data = json.loads(new.read_text())[0]["data"][0]
+            self.assertEqual(old.read_text(), source)
+            self.assertEqual(data["mode"], dict(width=1080, height=1920, refreshRate=60080))
+            self.assertTrue(data["highDynamicRange"])
+            for flags in (2, 8, 16, True, None):
+                original["mode"]["flags"] = flags
+                old.write_text(json.dumps([dict(name="outputs", data=[original])]))
+                with self.assertRaises(RuntimeError):
+                    scan["seed_kwin"](old, Path(d) / "invalid", 60, 0.7)
+
     def test_kwin_seed_is_private_and_one_to_one(self):
         with tempfile.TemporaryDirectory() as d:
             old = Path(d) / "desktop"
