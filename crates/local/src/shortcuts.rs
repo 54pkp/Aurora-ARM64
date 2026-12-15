@@ -22,7 +22,7 @@ impl Shortcut {
     /// file (`Game.exe`), so the extension goes.
     pub fn display_name(&self) -> String {
         let n = self.name.trim();
-        let n = if n.is_empty() { Path::new(&self.exe).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() } else { n.to_string() };
+        let n = if n.is_empty() { exe_file_name(&self.exe).to_string() } else { n.to_string() };
         match n.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && ["exe", "bat", "cmd", "lnk", "sh", "appimage", "x86_64"].contains(&ext.to_lowercase().as_str()) => stem.to_string(),
             _ => n,
@@ -30,76 +30,220 @@ impl Shortcut {
     }
 }
 
-/// Steam keeps paths in double quotes.
-fn unquote(s: &str) -> String {
-    s.trim().trim_matches('"').to_string()
+fn exe_file_name(exe: &str) -> &str {
+    exe.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("")
 }
 
-/// Parse a `shortcuts.vdf`.
-pub fn parse(data: &[u8]) -> Vec<Shortcut> {
+/// Steam keeps paths in double quotes.
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    s.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s).to_string()
+}
+
+/// Keep unquoted paths intact. Only an explicitly closed quote followed by
+/// whitespace can delimit inline arguments. Do not repair malformed targets.
+fn split_exe(raw: &str) -> Option<(&str, &str)> {
+    let s = raw.trim();
+    let Some(after) = s.strip_prefix('"') else {
+        return (!s.is_empty()).then_some((s, ""));
+    };
+    let (path, rest) = after.split_once('"')?;
+    if path.is_empty() || path.trim() != path || !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((path, rest.trim()))
+}
+
+fn norm_dir(s: &str) -> &str {
+    // A backslash is a valid filename character on Linux. Do not collapse
+    // Windows drive roots or turn an absolute root into an empty directory.
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with(':') { s } else { trimmed }
+}
+
+fn same_launch(a: &Shortcut, b: &Shortcut) -> bool {
+    a.exe == b.exe && a.launch_options == b.launch_options && norm_dir(&a.start_dir) == norm_dir(&b.start_dir)
+}
+
+fn normalize_shortcuts(items: Vec<Shortcut>) -> Vec<Shortcut> {
+    let mut out: Vec<Shortcut> = Vec::new();
+    for s in items {
+        if let Some(existing) = out.iter_mut().find(|o| o.app_id == s.app_id && same_launch(o, &s)) {
+            // Never upgrade a missing app ID or visibility from another record.
+            existing.hidden |= s.hidden || existing.name.is_empty() != s.name.is_empty();
+            if existing.icon.is_empty() {
+                existing.icon = s.icon;
+            }
+        } else {
+            out.push(s);
+        }
+    }
+    let mut id_counts = std::collections::HashMap::<u32, usize>::new();
+    for s in &out {
+        if s.app_id != 0 {
+            *id_counts.entry(s.app_id).or_insert(0) += 1;
+        }
+    }
+    for s in &mut out {
+        if s.app_id != 0 && id_counts.get(&s.app_id).copied().unwrap_or(0) > 1 {
+            s.app_id = 0;
+        }
+    }
+    out
+}
+
+/// Match launch::shell_words and UserOptions::parse. Only a complete word
+/// is a wrapper placeholder, including when quoted or written in upper case.
+/// Retain the original byte offsets so no other option is reformatted.
+fn command_end(s: &str) -> Result<Option<usize>, ()> {
+    let mut quote = None;
+    let mut word = String::new();
+    for (at, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if word.eq_ignore_ascii_case("%command%") {
+                    return Ok(Some(at));
+                }
+                word.clear();
+            }
+            None => word.push(c),
+        }
+    }
+    if quote.is_some() { Err(()) } else { Ok(None) }
+}
+
+fn merge_launch_options(inline: &str, options: &str) -> Option<String> {
+    if inline.is_empty() {
+        return Some(options.to_string());
+    }
+    // A placeholder from Exe would turn its arguments into a wrapper command.
+    if command_end(inline).ok()?.is_some() {
+        return None;
+    }
+    match command_end(options).ok()? {
+        Some(end) => Some(format!("{} {inline}{}", &options[..end], &options[end..])),
+        None if options.is_empty() => Some(inline.to_string()),
+        None => Some(format!("{inline} {options}")),
+    }
+}
+
+fn parse_raw(data: &[u8]) -> Vec<Shortcut> {
     let Ok(root) = vdf::binary::parse(data) else { return Vec::new() };
     let Some(list) = root.obj("shortcuts") else { return Vec::new() };
     list.iter()
         .filter_map(|(_, v)| v.as_obj())
-        .map(|o| Shortcut {
-            // Steam has written both spellings over the years.
-            name: o.str("AppName").or_else(|| o.str("appname")).unwrap_or_default().trim().to_string(),
-            exe: unquote(o.str("Exe").or_else(|| o.str("exe")).unwrap_or_default()),
-            start_dir: unquote(o.str("StartDir").unwrap_or_default()),
-            launch_options: o.str("LaunchOptions").unwrap_or_default().trim().to_string(),
-            icon: unquote(o.str("icon").unwrap_or_default()),
-            hidden: o.str("IsHidden").is_some_and(|h| h != "0"),
-            // Binary KeyValues encodes signed i32. Some writers emit u32 text.
-            // Never truncate a corrupt wider value to another game's ID.
-            app_id: o.str("appid").and_then(|a| a.parse::<u32>().ok()
-                .or_else(|| a.parse::<i32>().ok().map(|id| id as u32))).unwrap_or(0),
+        .filter_map(|o| {
+            // The VDF reader already matches key names case-insensitively.
+            let (exe, inline) = split_exe(o.str("Exe")?)?;
+            let options = o.str("LaunchOptions").unwrap_or_default().trim();
+            let start_dir = unquote(o.str("StartDir").unwrap_or_default());
+            if start_dir.trim() != start_dir || start_dir.starts_with('"') || start_dir.ends_with('"') {
+                return None;
+            }
+            Some(Shortcut {
+                name: o.str("AppName").unwrap_or_default().trim().to_string(),
+                exe: exe.to_owned(),
+                start_dir,
+                launch_options: merge_launch_options(inline, options)?,
+                icon: unquote(o.str("icon").unwrap_or_default()),
+                hidden: o.str("IsHidden").is_some_and(|h| {
+                    let h = h.trim();
+                    !h.is_empty() && h != "0" && !h.eq_ignore_ascii_case("false")
+                }),
+                // Binary KeyValues encodes signed i32. Some writers emit u32 text.
+                // Never truncate a corrupt wider value to another game's ID.
+                app_id: o
+                    .str("appid")
+                    .and_then(|a| {
+                        let a = a.trim();
+                        a.parse::<u32>().ok().or_else(|| a.parse::<i32>().ok().map(|id| id as u32))
+                    })
+                    .unwrap_or(0),
+            })
         })
-        .filter(|s| !s.exe.trim().is_empty())
         .collect()
 }
 
-/// The `shortcuts.vdf` files of a Steam install: this account's first,
-/// else every account's on this PC.
-pub fn files(steam_root: &Path, account_id: Option<u32>) -> Vec<PathBuf> {
-    let userdata = steam_root.join("userdata");
+/// Parse a `shortcuts.vdf`.
+pub fn parse(data: &[u8]) -> Vec<Shortcut> {
+    normalize_shortcuts(parse_raw(data))
+}
+
+fn account_shortcut_file(userdata: &Path, id: u32) -> Option<PathBuf> {
+    (id != 0).then(|| userdata.join(id.to_string()).join("config").join("shortcuts.vdf"))
+}
+
+fn is_account_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| s.parse::<u32>().is_ok_and(|id| id != 0 && id.to_string() == s))
+}
+
+fn select_files(
+    userdata: &Path,
+    account_id: Option<u32>,
+    is_file: impl Fn(&Path) -> bool,
+    account_dirs: impl FnOnce(&Path) -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
     if let Some(id) = account_id {
-        let f = userdata.join(id.to_string()).join("config").join("shortcuts.vdf");
-        if f.is_file() {
-            return vec![f];
-        }
+        return account_shortcut_file(userdata, id).filter(|f| is_file(f)).into_iter().collect();
     }
-    let mut out: Vec<PathBuf> = std::fs::read_dir(&userdata)
-        .map(|d| d.flatten().map(|e| e.path().join("config").join("shortcuts.vdf")).filter(|f| f.is_file()).collect())
-        .unwrap_or_default();
+    let mut out: Vec<PathBuf> = account_dirs(userdata)
+        .into_iter()
+        .filter(|d| d.file_name().is_some_and(is_account_dir_name))
+        .map(|d| d.join("config").join("shortcuts.vdf"))
+        .filter(|f| is_file(f))
+        .collect();
     out.sort();
     out
+}
+
+/// The `shortcuts.vdf` files of a Steam install: only this account's when
+/// `account_id` is `Some`, else every numeric account's on this PC.
+pub fn files(steam_root: &Path, account_id: Option<u32>) -> Vec<PathBuf> {
+    if steam_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let userdata = steam_root.join("userdata");
+    select_files(
+        &userdata,
+        account_id,
+        Path::is_file,
+        |dir| std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default(),
+    )
 }
 
 /// Every non-Steam game in a Steam install (see [`files`]), without
 /// duplicates. A shared launcher may serve multiple game profiles or start directories.
 pub fn load(steam_root: &Path, account_id: Option<u32>) -> Vec<Shortcut> {
-    let mut out: Vec<Shortcut> = Vec::new();
+    let mut raw = Vec::new();
     for f in files(steam_root, account_id) {
         let Ok(data) = std::fs::read(&f) else { continue };
-        for s in parse(&data) {
-            if !out.iter().any(|o| o.app_id == s.app_id && o.exe == s.exe && o.launch_options == s.launch_options && o.start_dir == s.start_dir) {
-                out.push(s);
-            }
-        }
+        raw.extend(parse_raw(&data));
     }
-    out
+    normalize_shortcuts(raw)
 }
 
-/// Look up Steam's non-Steam shortcut app id for `exe` (if registered in
+fn unique_app_id_for_exe(shortcuts: &[Shortcut], exe: &Path) -> Option<u32> {
+    if exe.as_os_str().is_empty() {
+        return None;
+    }
+    let mut matched = shortcuts.iter().filter(|s| Path::new(&s.exe) == exe);
+    let first = matched.next()?;
+    if matched.next().is_some() || first.app_id == 0 {
+        return None;
+    }
+    Some(first.app_id)
+}
+
+/// Look up Steam's non-Steam shortcut app id for `exe` (if uniquely registered in
 /// `shortcuts.vdf` with a non-zero id), so Aurora can reuse Steam's Proton prefix.
 pub fn app_id_for_exe(steam_root: &Path, account_id: Option<u32>, exe: &Path) -> Option<u32> {
     if steam_root.as_os_str().is_empty() {
         return None;
     }
-    load(steam_root, account_id)
-        .into_iter()
-        .find(|s| s.app_id != 0 && Path::new(&s.exe) == exe)
-        .map(|s| s.app_id)
+    unique_app_id_for_exe(&load(steam_root, account_id), exe)
 }
 
 #[cfg(test)]
@@ -217,5 +361,137 @@ mod tests {
         assert_eq!(super::app_id_for_exe(&root, Some(99), std::path::Path::new("C:\\Games\\old.exe")), None);
         assert_eq!(super::app_id_for_exe(&root, Some(99), std::path::Path::new("/missing.exe")), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_shortcut_identity_quotes_unicode_duplicates_and_owner_scoping() {
+        let mut v = Vec::new();
+        let obj = |v: &mut Vec<u8>, k: &str| {
+            v.push(0x00);
+            v.extend_from_slice(k.as_bytes());
+            v.push(0);
+        };
+        let s = |v: &mut Vec<u8>, k: &str, val: &str| {
+            v.push(0x01);
+            v.extend_from_slice(k.as_bytes());
+            v.push(0);
+            v.extend_from_slice(val.as_bytes());
+            v.push(0);
+        };
+        let i = |v: &mut Vec<u8>, k: &str, val: i32| {
+            v.push(0x02);
+            v.extend_from_slice(k.as_bytes());
+            v.push(0);
+            v.extend_from_slice(&val.to_le_bytes());
+        };
+
+        obj(&mut v, "shortcuts");
+        // 0: Standalone Chinese exe with spaces, quoted + inline arg + percent sign in LaunchOptions.
+        obj(&mut v, "0");
+        i(&mut v, "appid", 1001);
+        s(&mut v, "AppName", "");
+        s(&mut v, "Exe", "\"/games/我的游戏/黑神话 悟空.exe\" --profile \"中文\"");
+        s(&mut v, "StartDir", "\"/games/我的游戏/\"");
+        s(&mut v, "LaunchOptions", "PROTON_LOG=1 %command%");
+        v.push(0x08);
+        // 1: Exact duplicate of 0 (trailing slash difference only) -> collapsed, preserves id 1001.
+        obj(&mut v, "1");
+        i(&mut v, "appid", 1001);
+        s(&mut v, "Exe", "\"/games/我的游戏/黑神话 悟空.exe\" --profile \"中文\"");
+        s(&mut v, "StartDir", "\"/games/我的游戏\"");
+        s(&mut v, "LaunchOptions", "PROTON_LOG=1 %command%");
+        v.push(0x08);
+        // 2 & 3: Distinct standalone Chinese games sharing duplicate appid 2002 -> both kept, ids cleared to 0.
+        obj(&mut v, "2");
+        i(&mut v, "appid", 2002);
+        s(&mut v, "AppName", "仙剑奇侠传");
+        s(&mut v, "Exe", "/games/中文目录/仙剑 奇侠传.sh");
+        v.push(0x08);
+        obj(&mut v, "3");
+        i(&mut v, "appid", 2002);
+        s(&mut v, "AppName", "");
+        s(&mut v, "Exe", "\"C:\\游戏\\轩辕剑.exe\"");
+        v.push(0x08);
+        // 4 & 5: Shared launcher with two distinct profiles and distinct appids -> both kept, exe lookup ambiguous.
+        obj(&mut v, "4");
+        i(&mut v, "appid", 3001);
+        s(&mut v, "AppName", "Profile A");
+        s(&mut v, "Exe", "\"/usr/bin/flatpak\" run com.example.A");
+        v.push(0x08);
+        obj(&mut v, "5");
+        i(&mut v, "appid", 3002);
+        s(&mut v, "AppName", "Profile B");
+        s(&mut v, "Exe", "\"/usr/bin/flatpak\" run com.example.B");
+        v.push(0x08);
+        v.push(0x08);
+        v.push(0x08);
+
+        let list = super::parse(&v);
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].exe, "/games/我的游戏/黑神话 悟空.exe");
+        assert_eq!(list[0].launch_options, "PROTON_LOG=1 %command% --profile \"中文\"");
+        assert_eq!(list[0].display_name(), "黑神话 悟空");
+        assert_eq!(list[0].app_id, 1001);
+
+        assert_eq!(list[1].name, "仙剑奇侠传");
+        assert_eq!(list[1].exe, "/games/中文目录/仙剑 奇侠传.sh");
+        assert_eq!(list[1].app_id, 0);
+        assert_eq!(list[2].exe, "C:\\游戏\\轩辕剑.exe");
+        assert_eq!(list[2].display_name(), "轩辕剑");
+        assert_eq!(list[2].app_id, 0);
+
+        assert_eq!(list[3].exe, "/usr/bin/flatpak");
+        assert_eq!(list[3].launch_options, "run com.example.A");
+        assert_eq!(list[3].app_id, 3001);
+        assert_eq!(list[4].app_id, 3002);
+
+        // Unique standalone Chinese exe resolves cleanly; colliding or shared-launcher exes return None.
+        assert_eq!(super::unique_app_id_for_exe(&list, std::path::Path::new("/games/我的游戏/黑神话 悟空.exe")), Some(1001));
+        assert_eq!(super::unique_app_id_for_exe(&list, std::path::Path::new("/games/中文目录/仙剑 奇侠传.sh")), None);
+        assert_eq!(super::unique_app_id_for_exe(&list, std::path::Path::new("/usr/bin/flatpak")), None);
+
+        // Owner scoping (pure in-memory): missing explicit account never falls back to another account; id 0 rejected.
+        let ud = std::path::Path::new("/steam/userdata");
+        let f99 = ud.join("99").join("config").join("shortcuts.vdf");
+        let f42 = ud.join("42").join("config").join("shortcuts.vdf");
+        let dirs = |_: &std::path::Path| vec![ud.join("0"), ud.join("99.bak"), ud.join("99"), ud.join("42")];
+        assert_eq!(super::select_files(ud, Some(42), |p| p == f99, dirs), Vec::<std::path::PathBuf>::new());
+        assert_eq!(super::select_files(ud, Some(0), |p| p == f99, dirs), Vec::<std::path::PathBuf>::new());
+        assert_eq!(super::select_files(ud, Some(99), |p| p == f99, dirs), vec![f99.clone()]);
+        assert_eq!(super::select_files(ud, None, |p| p == f99 || p == f42, dirs), vec![f42, f99]);
+    }
+
+    #[test]
+    fn merge_inline_arguments_matches_wrapper_words_and_preserves_explicit_language() {
+        let inline = r#"run "app name""#;
+        for marker in ["%command%", "%COMMAND%", "'%Command%'", "\"%command%\""] {
+            let options = format!("env X=1 {marker} --lang=\"zh-CN\" --scale=100%");
+            let expected = format!("env X=1 {marker} {inline} --lang=\"zh-CN\" --scale=100%");
+            assert_eq!(super::merge_launch_options(inline, &options), Some(expected));
+        }
+        for literal in [r#"--hint="%command%" --fmt=100%"#, "'a %command% b' %%command%% %command%2"] {
+            assert_eq!(super::merge_launch_options(inline, literal), Some(format!("{inline} {literal}")));
+        }
+        assert!(super::merge_launch_options("--flag %COMMAND%", "--lang=de").is_none());
+        assert!(super::split_exe("\"/games/not closed").is_none());
+        assert!(super::split_exe("\"/games/run\"suffix").is_none());
+    }
+
+    #[test]
+    fn duplicate_metadata_never_grants_visibility_or_infers_an_id() {
+        let missing = super::Shortcut { exe: "/bin/game".into(), hidden: true, ..Default::default() };
+        let known = super::Shortcut { app_id: 123, name: "Game".into(), hidden: false, ..missing.clone() };
+        let hidden = super::Shortcut { hidden: true, ..known.clone() };
+        for input in [
+            vec![missing.clone(), known.clone(), hidden.clone()],
+            vec![hidden, known, missing],
+        ] {
+            let list = super::normalize_shortcuts(input);
+            assert_eq!(list.len(), 2);
+            assert!(list.iter().all(|s| s.hidden));
+            assert_eq!(super::unique_app_id_for_exe(&list, std::path::Path::new("/bin/game")), None);
+        }
+        assert_ne!(super::norm_dir("/games/path\\"), super::norm_dir("/games/path"));
+        assert_ne!(super::norm_dir("C:/"), super::norm_dir("C:"));
     }
 }

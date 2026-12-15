@@ -7,6 +7,7 @@ mod tests;
 
 use super::{BigPicture, CONTROLLER, Page, Row, act};
 use crate::bigpicture::{Playback, input::Press};
+use super::pad_details::{addressable, controller_label};
 use client::{DetectedController, DetectionSnapshot, LiveInput, PadCalibration};
 use egui::{Context, Id, Ui};
 use i18n::t;
@@ -43,7 +44,8 @@ impl From<&DetectedController> for Device {
 impl Device {
     /// The slot may change when a different controller disconnects.
     fn matches(&self, pad: &DetectedController) -> bool {
-        self.id == pad.id
+        pad.backend != "sysfs"
+            && self.id == pad.id
             && self.backend == pad.backend
             && self.name == pad.name
             && self.vendor == pad.vendor_id
@@ -68,7 +70,8 @@ impl Buttons {
 
 fn rounded(v: f32, scale: f32, min: f32, max: f32) -> f32 {
     if v.is_finite() {
-        (v.clamp(min, max) * scale).round() / scale
+        let r = (v.clamp(min, max) * scale).round() / scale;
+        if r == 0.0 { 0.0 } else { r }
     } else {
         0.0
     }
@@ -112,12 +115,16 @@ struct View {
 
 impl View {
     fn ingest(&mut self, chosen: &Device, all: &DetectionSnapshot, swap: bool, now: Instant) -> bool {
+        self.ingest_pads(chosen, &all.controllers, swap, now)
+    }
+
+    fn ingest_pads(&mut self, chosen: &Device, pads: &[DetectedController], swap: bool, now: Instant) -> bool {
         let previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
-        let mut matching = all.controllers.iter().filter(|p| chosen.matches(p));
+        let match_count = pads.iter().filter(|p| p.backend != "sysfs" && p.id.trim() == chosen.id.trim()).count();
         if !self.disconnected
-            && let Some(pad) = matching.next()
-            && matching.next().is_none()
+            && match_count == 1
+            && let Some(pad) = pads.iter().find(|p| chosen.matches(p) && addressable(pads, p))
         {
             let pressed = Buttons::from_live(&pad.live);
             // A held confirm or stuck button on entry must not mark that
@@ -126,7 +133,8 @@ impl View {
             pending.0 &= pressed.0;
             self.seen.0 |= pressed.0 & !pending.0;
             self.live = Some(visible(&pad.live));
-        } else if !self.stale && self.live.is_none() && !self.disconnected {
+            self.stale = false;
+        } else if match_count == 0 && !self.stale && self.live.is_none() && !self.disconnected {
             // An inspection can start halfway through a host enumeration.
             // One empty publication at that boundary is inconclusive.
             self.stale = true;
@@ -136,11 +144,12 @@ impl View {
             self.disconnected = true;
             self.live = None;
             self.seen = Buttons::default();
+            self.opening = None;
+            self.stale = false;
         }
         // Only a release on this connection authorizes its next Back hold.
         // Forget missing, ambiguous and chorded sources independently.
-        let pads = &all.controllers;
-        let unique = |p: &DetectedController| pads.iter().filter(|other| other.id == p.id).count() == 1;
+        let unique = |p: &DetectedController| addressable(pads, p);
         self.armed.retain(|device| {
             pads.iter().any(|p| {
                 device.matches(p) && unique(p) && p.live.raw_buttons & (back | 0x0400) != (back | 0x0400)
@@ -154,8 +163,7 @@ impl View {
             }
         }
         let old = self.held.as_ref().map(|h| h.0.as_str());
-        let down = all
-            .controllers
+        let down = pads
             .iter()
             // Guide + A/B is a chord, not a long press of back.
             .filter(|pad| pad.live.raw_buttons & (back | 0x0400) == back)
@@ -190,10 +198,12 @@ pub(super) struct Test {
 }
 
 impl Test {
-    fn begin(pad: Device, ctx: &Context, swap: bool) -> Self {
+    fn begin(mut pad: Device, label: String, ctx: &Context, swap: bool) -> Self {
         let shared = Arc::new(Mutex::new(View::default()));
         let data = shared.clone();
         let watch = pad.clone();
+        // Match against the exact observed name. Only the display copy is sanitized.
+        pad.name = label;
         let wake = ctx.clone();
         let guard = DetectionSnapshot::inspect_inputs(move |next| {
             let changed = data
@@ -236,26 +246,41 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            if item.backend == "sysfs" {
+            let display_name = controller_label(item);
+            if !addressable(&devices.controllers, item) {
                 return Row::Info {
-                    label: item.name.clone(),
-                    value: t!("No permissions").into(),
+                    label: display_name,
+                    value: (if item.backend == "sysfs" { t!("No permissions") } else { t!("Input unavailable") }).into(),
                 };
             }
+            let key = format!("ctrl-test-{}", item.id);
             let pad = Device::from(item);
             Row::Button {
-                key: format!("ctrl-test-{}", pad.id),
+                key,
                 icon: icons::CONTROLLER,
                 label: t!(
                     "Test input · {number} · {controller}",
                     number = index + 1,
-                    controller = &pad.name
+                    controller = &display_name
                 ),
                 checked: false,
                 danger: false,
                 act: act(move |bp, f, ctx| {
-                    if bp.playback == Playback::Idle && !bp.in_game() {
-                        bp.settings.input_test = Some(Test::begin(pad, ctx, f.app.prefs.bigpicture_swap_ab));
+                    if bp.playback == Playback::Idle
+                        && !bp.in_game()
+                        && bp.settings.input_test.is_none()
+                        && bp.page() == Page::Settings
+                        && bp.settings.section == CONTROLLER
+                        && bp.menu.is_none()
+                        && bp.quick_access.is_none()
+                        && !bp.launch_dialog
+                    {
+                        bp.settings.input_test = Some(Test::begin(
+                            pad,
+                            display_name,
+                            ctx,
+                            f.app.prefs.bigpicture_swap_ab,
+                        ));
                         ctx.request_repaint();
                     }
                 }),
@@ -285,7 +310,11 @@ pub(in crate::bigpicture) fn input_test(
         || bp.quick_access.is_some()
         || bp.launch_dialog
     {
+        bp.settings.controller_cache = None;
         bp.settings.stop_input_test();
+        bp.pointer_hint = None;
+        bp.flash = None;
+        ui.ctx().request_repaint();
         return true;
     }
 
@@ -320,7 +349,7 @@ pub(in crate::bigpicture) fn input_test(
         if let Some(since) = test.quiet_since {
             ui.ctx()
                 .request_repaint_after(QUIET.saturating_sub(now.saturating_duration_since(since)));
-        } else if !presses.is_empty() || back_key {
+        } else if !presses.is_empty() || back_key || clicked {
             ui.ctx().request_repaint();
         }
     }
@@ -409,5 +438,186 @@ fn example() -> Test {
             gyro_enabled: true,
             ..Default::default()
         },
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use client::{ConnectionKind, ControllerFamily};
+
+    fn detected(id: &str, name: &str, backend: &'static str, raw_buttons: u16) -> DetectedController {
+        DetectedController {
+            id: id.into(),
+            name: name.into(),
+            backend,
+            family: ControllerFamily::Xbox,
+            vendor_id: 0x045e,
+            product_id: 0x02ea,
+            connection: ConnectionKind::Wired,
+            slot: None,
+            battery_percent: None,
+            has_rumble: false,
+            has_gyro: false,
+            live: LiveInput { raw_buttons, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn sysfs_shadow_does_not_block_back_hold_and_reconnect_requires_reselection() {
+        let t0 = Instant::now();
+        let chosen = Device::from(&detected("pad-1", "Xbox", "SDL3", 0));
+        let mut view = View::default();
+
+        // Live SDL3 pad alongside a same-id sysfs shadow still tracks and arms for Back hold.
+        assert!(view.ingest_pads(
+            &chosen,
+            &[detected("pad-1", "Xbox", "SDL3", 0), detected("pad-1", "Xbox", "sysfs", 0)],
+            false,
+            t0,
+        ));
+        assert!(view.live.is_some());
+        assert_eq!(view.armed.len(), 1);
+        assert!(view.armed[0].backend == "SDL3");
+
+        // Disconnect clears live/seen/opening; a reconnected same-id pad stays disconnected but can arm Back hold to exit.
+        assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "sysfs", 0)], false, t0 + Duration::from_millis(50)));
+        assert!(view.disconnected && view.live.is_none() && view.opening.is_none());
+        assert!(view.armed.is_empty());
+
+        assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "SDL3", 0)], false, t0 + Duration::from_millis(100)));
+        assert!(view.disconnected && view.live.is_none());
+        assert_eq!(view.armed.len(), 1);
+
+        assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "SDL3", 0x2000)], false, t0 + Duration::from_millis(150)));
+        assert!(!view.exit);
+        assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "SDL3", 0x2000)], false, t0 + Duration::from_millis(150) + HOLD));
+        assert!(view.exit);
+    }
+
+    #[test]
+    fn no_active_test_button_for_missing_or_duplicate_ids() {
+        let blank_a = detected("", "  \n ", "SDL3", 0);
+        let blank_b = detected("   ", "\t", "SDL3", 0);
+        let dup_a = detected("dup", "Pad", "SDL3", 0);
+        let dup_b = detected("dup", "Pad", "SDL3", 0);
+        let unique = detected("ok-1", "Pad", "SDL3", 0);
+        let sysfs_same = detected("ok-1", "Pad", "sysfs", 0);
+        let pads = vec![blank_a, blank_b, dup_a, dup_b, unique, sysfs_same];
+
+        assert_eq!(controller_label(&pads[0]), "Xbox");
+        let bp = BigPicture::default();
+        let snapshot = DetectionSnapshot { backend: "SDL3", controllers: pads, note: None };
+        let items = rows(&bp, &snapshot);
+        let keys: Vec<_> = items.iter().filter_map(|row| match row {
+            Row::Button { key, .. } => Some(key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, ["ctrl-test-ok-1"]);
+    }
+
+    #[test]
+    fn ambiguous_duplicate_disconnects_immediately_and_cancel_reversal_resets_hold_and_quiet() {
+        let t0 = Instant::now();
+        let chosen = Device::from(&detected("dup", "Xbox", "SDL3", 0));
+
+        // Two identical matching pads on entry disconnect immediately instead of stalling in `stale`.
+        let mut dup_view = View::default();
+        assert!(dup_view.ingest_pads(
+            &chosen,
+            &[detected("dup", "Xbox", "SDL3", 0), detected("dup", "Xbox", "SDL3", 0)],
+            false,
+            t0,
+        ));
+        assert!(dup_view.disconnected && !dup_view.stale && dup_view.armed.is_empty());
+
+        // Under swap=true, A (0x1000) is Back; holding B (0x2000) or chord Guide+A (0x1400) must not exit,
+        // and releasing before HOLD cancels without carrying timer progress to the next press.
+        let mut view = View::default();
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0)], true, t0));
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0x2000)], true, t0 + HOLD));
+        assert!(!view.exit);
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0x1000)], true, t0 + HOLD));
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0x1400)], true, t0 + HOLD + Duration::from_millis(500)));
+        assert!(!view.exit && view.held.is_none() && view.armed.is_empty());
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0x1000)], true, t0 + HOLD + HOLD));
+        assert!(!view.exit);
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0)], true, t0 + HOLD * 2 + Duration::from_millis(20)));
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0x1000)], true, t0 + HOLD * 2 + Duration::from_millis(40)));
+        assert!(!view.exit);
+        assert!(view.ingest_pads(&chosen, &[detected("dup", "Xbox", "SDL3", 0x1000)], true, t0 + HOLD * 3 + Duration::from_millis(40)));
+        assert!(view.exit);
+
+        // Quiet release barrier resets when input is not clear and only finishes after QUIET.
+        let mut test = example();
+        test.leaving = true;
+        assert!(!test.quiet(t0, true));
+        assert!(!test.quiet(t0 + Duration::from_millis(100), false));
+        assert!(test.quiet_since.is_none());
+        assert!(!test.quiet(t0 + Duration::from_millis(120), true));
+        assert!(test.quiet(t0 + Duration::from_millis(120) + QUIET, true));
+    }
+
+    #[test]
+    fn visible_clamps_axis_extremes_sanitizes_non_finite_and_canonicalizes_negative_zero() {
+        let extreme = LiveInput {
+            raw_lx: f32::NAN,
+            raw_ly: f32::INFINITY,
+            lx: f32::NEG_INFINITY,
+            ly: -2.5,
+            raw_rx: 2.5,
+            raw_ry: -0.004,
+            rx: -0.0,
+            ry: 0.004,
+            raw_lt: -0.4,
+            lt: 1.7,
+            raw_rt: f32::NAN,
+            rt: -0.0,
+            gyro: [f32::NAN, -5000.0, -0.04],
+            accel: [5000.0, f32::INFINITY, -0.0],
+            ..Default::default()
+        };
+        let v = visible(&extreme);
+        assert!(v == visible(&extreme));
+        assert_eq!((v.raw_lx, v.raw_ly, v.lx, v.ly), (0.0, 0.0, 0.0, -1.0));
+        assert_eq!((v.raw_rx, v.raw_ry, v.rx, v.ry), (1.0, 0.0, 0.0, 0.0));
+        assert_eq!((v.raw_lt, v.lt, v.raw_rt, v.rt), (0.0, 1.0, 0.0, 0.0));
+        assert_eq!(v.gyro, [0.0, -999.0, 0.0]);
+        assert_eq!(v.accel, [999.0, 0.0, 0.0]);
+        for zero in [v.raw_ry, v.rx, v.rt, v.gyro[2], v.accel[2]] {
+            assert_eq!(zero.to_bits(), 0.0_f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn device_lost_mid_interaction_clears_state_and_sanitizes_labels() {
+        let t0 = Instant::now();
+        let chosen = Device::from(&detected("pad-1", "Xbox", "SDL3", 0));
+        let mut view = View::default();
+
+        // Enumeration boundary -> device appears -> active button & Back hold -> lost mid-interaction.
+        assert!(view.ingest_pads(&chosen, &[], false, t0));
+        assert!(view.stale && !view.disconnected && view.live.is_none());
+        assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "SDL3", 0)], false, t0 + Duration::from_millis(20)));
+        assert!(!view.stale && view.live.is_some());
+        assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "SDL3", 0x2001)], false, t0 + Duration::from_millis(40)));
+        assert_eq!(view.seen.0, 0x2001);
+        assert!(view.held.is_some());
+
+        // Device unplugged while Back is held: clears live/seen/opening/held/stale immediately.
+        let backup = detected("pad-2", "DualSense\nEdge", "SDL3", 0);
+        assert_eq!(controller_label(&backup), "DualSense Edge");
+        let mut unnamed_generic = detected("pad-3", " \t\n ", "SDL3", 0);
+        unnamed_generic.family = ControllerFamily::Generic;
+        assert_eq!(controller_label(&unnamed_generic), t!("Generic"));
+        let unnamed_xbox = detected("pad-4", "\r\n", "SDL3", 0);
+        assert_eq!(controller_label(&unnamed_xbox), ControllerFamily::Xbox.label());
+
+        assert!(view.ingest_pads(&chosen, &[backup], false, t0 + Duration::from_millis(200)));
+        assert!(view.disconnected && !view.stale && view.live.is_none());
+        assert_eq!(view.seen.0, 0);
+        assert!(view.opening.is_none() && view.held.is_none() && !view.exit);
+        assert_eq!(view.armed.len(), 1);
+        assert_eq!(view.armed[0].id, "pad-2");
     }
 }

@@ -4,19 +4,74 @@ use client::{ConnectionKind, ControllerFamily, DetectedController, FamilyToggles
 use egui::{Context, Id};
 use i18n::t;
 
+// A sysfs row describes hardware, not an independent input stream.
+pub(super) fn addressable(pads: &[DetectedController], pad: &DetectedController) -> bool {
+    let id = pad.id.trim();
+    pad.backend != "sysfs" && !pad.backend.trim().is_empty() && !id.is_empty()
+        && pads.iter().filter(|other| other.backend != "sysfs" && other.id.trim() == id).count() == 1
+}
+
+fn family_label(pad: &DetectedController) -> &'static str {
+    match pad.family {
+        ControllerFamily::Generic => t!("Generic"),
+        other => other.label(),
+    }
+}
+
+pub(super) fn controller_label(pad: &DetectedController) -> String {
+    let raw = &pad.name;
+    let clean = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() { family_label(pad).to_owned() } else { clean }
+}
+
+fn safe_transport(pad: &DetectedController) -> String {
+    if pad.backend == "sysfs" {
+        return t!("Input unavailable").to_owned();
+    }
+    let backend = pad.backend.trim();
+    match (backend.is_empty(), pad.battery_percent) {
+        (false, Some(percent @ 0..=100)) => format!("{backend} · {percent}%"),
+        (false, _) => backend.to_owned(),
+        (true, Some(percent @ 0..=100)) => format!("{percent}%"),
+        (true, _) => t!("Unknown").to_owned(),
+    }
+}
+
+fn current_page(ctx: &Context, id: Id, count: usize) -> usize {
+    ctx.data(|data| data.get_temp::<usize>(id)).unwrap_or(0).min(count - 1)
+}
+
+fn store_page(ctx: &Context, id: Id, current: usize, next: usize) -> bool {
+    if next == current {
+        return false;
+    }
+    ctx.data_mut(|data| data.insert_temp(id, next));
+    ctx.request_repaint();
+    true
+}
+
 // Keep just a page index in egui memory. Always rebuild the values from
 // the current snapshot. No subscriptions, device probes or preference writes.
 fn pages(ctx: &Context, key: String, label: &str, entries: &[(&str, &str)]) -> Row {
     let id = Id::unique(("bp-controller-detail", &key));
     let count = entries.len();
-    let index = ctx.data(|data| data.get_temp::<usize>(id)).unwrap_or(0).min(count - 1);
+    if count == 0 {
+        return choice(key, label, "", String::new(), true, true, step_act(|_, _, _, _| {}));
+    }
+    let index = current_page(ctx, id, count);
     let (value, note) = entries[index];
     choice(
         key, label, note, value.to_owned(), index == 0, index + 1 == count,
         step_act(move |_, _, ctx, delta| {
-            let next = step_index(count, index, delta, delta > 1);
-            ctx.data_mut(|data| data.insert_temp(id, next));
-            ctx.request_repaint();
+            let current = current_page(ctx, id, count);
+            let next = step_index(count, current, delta, delta > 1);
+            store_page(ctx, id, current, next);
         }),
     )
 }
@@ -34,29 +89,27 @@ pub(super) fn shortcuts(ctx: &Context, swap: bool) -> Row {
     ])
 }
 
-pub(super) fn device(ctx: &Context, index: usize, pad: &DetectedController, families: &FamilyToggles) -> Row {
-    let family = match pad.family {
-        ControllerFamily::Generic => t!("Generic"),
-        other => other.label(),
-    };
+pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], families: &FamilyToggles) -> Row {
+    let pad = &pads[index];
+    let family = family_label(pad);
+    let unique = addressable(pads, pad);
     let connection = match pad.connection {
         ConnectionKind::Wired => t!("Wired"),
         ConnectionKind::Wireless => t!("Wireless"),
         ConnectionKind::Unknown => t!("Unknown"),
     };
-    let status = if pad.backend == "sysfs" {
+    let status = if !unique {
         t!("Input unavailable")
     } else if families.is_enabled(pad.family) {
         t!("Steam Input allowed for this type")
     } else {
         t!("Steam Input off for this type")
     };
-    let transport = match pad.battery_percent {
-        _ if pad.backend == "sysfs" => t!("Input unavailable").to_owned(),
-        Some(percent @ 0..=100) => format!("{} · {percent}%", pad.backend),
-        _ => pad.backend.to_owned(),
-    };
-    pages(ctx, format!("ctrl-detail-{}", pad.id), &format!("#{} · {}", index + 1, pad.name), &[
+    let transport = safe_transport(pad);
+    let name = controller_label(pad);
+    // Keep stable IDs across order changes. Ambiguous rows use a separate namespace.
+    let key = if unique { format!("ctrl-detail-{}", pad.id) } else { format!("ctrl-info-{index}") };
+    pages(ctx, key, &format!("#{} · {}", index + 1, name), &[
         (connection, &transport),
         (family, status),
         (&format!("#{}", index + 1), t!("Detection order only. Game order unknown.")),
@@ -80,14 +133,14 @@ mod tests {
     fn matching_names_keep_distinct_focus_keys_and_follow_snapshot_order() {
         let ctx = Context::default();
         let cfg = FamilyToggles::default();
-        let first = pad("a");
-        let second = pad("b");
-        let Row::Choice { key: a, .. } = device(&ctx, 0, &first, &cfg) else { panic!() };
-        let Row::Choice { key: b, label, note, .. } = device(&ctx, 1, &second, &cfg) else { panic!() };
+        let mut pads = [pad("a"), pad("b")];
+        let Row::Choice { key: a, .. } = device(&ctx, 0, &pads, &cfg) else { panic!() };
+        let Row::Choice { key: b, label, note, .. } = device(&ctx, 1, &pads, &cfg) else { panic!() };
         assert_ne!(a, b);
         assert_eq!(label, "#2 · Twin");
         assert_eq!(note, "SDL3 · 0%");
-        let Row::Choice { key, label, .. } = device(&ctx, 0, &second, &cfg) else { panic!() };
+        pads.swap(0, 1);
+        let Row::Choice { key, label, .. } = device(&ctx, 0, &pads, &cfg) else { panic!() };
         assert_eq!(key, b);
         assert_eq!(label, "#1 · Twin");
     }
@@ -102,5 +155,68 @@ mod tests {
             let Row::Choice { value, .. } = shortcuts(&ctx, swap) else { panic!() };
             assert_eq!(value, expected);
         }
+    }
+
+    #[test]
+    fn partial_device_data_keeps_safe_labels_and_distinct_keys() {
+        let ctx = Context::default();
+        let cfg = FamilyToggles::default();
+        let mut first = pad("");
+        first.name = "  \n\t ".into();
+        first.backend = "";
+        first.battery_percent = Some(42);
+        let mut second = pad("   ");
+        second.name = "\r".into();
+        second.family = ControllerFamily::Generic;
+        second.backend = "";
+        second.battery_percent = None;
+        let partial = [first, second];
+        let Row::Choice { key: k1, label: l1, note: n1, .. } = device(&ctx, 0, &partial, &cfg) else { panic!() };
+        let Row::Choice { key: k2, label: l2, note: n2, .. } = device(&ctx, 1, &partial, &cfg) else { panic!() };
+        assert_ne!(k1, k2);
+        assert_eq!(l1, "#1 · Xbox");
+        assert_eq!(n1, "42%");
+        assert_eq!(l2, format!("#2 · {}", t!("Generic")));
+        assert_eq!(n2, t!("Unknown"));
+        let mut sysfs = pad("s");
+        sysfs.backend = "sysfs";
+        sysfs.battery_percent = Some(80);
+        let Row::Choice { note: sysfs_note, .. } = device(&ctx, 0, &[sysfs], &cfg) else { panic!() };
+        assert_eq!(sysfs_note, t!("Input unavailable"));
+        let mut spaced = pad("m");
+        spaced.name = "  Xbox\n\tPad  ".into();
+        let Row::Choice { label: spaced_label, .. } = device(&ctx, 0, &[spaced], &cfg) else { panic!() };
+        assert_eq!(spaced_label, "#1 · Xbox Pad");
+    }
+
+    #[test]
+    fn ambiguous_devices_never_share_detail_focus_or_test_targets() {
+        let ctx = Context::default();
+        let cfg = FamilyToggles::default();
+        let mut shadow = pad("ok");
+        shadow.backend = "sysfs";
+        let pads = [pad("dup"), pad("dup"), pad("dup-0"), pad(" "), pad("slot-3"), shadow, pad("ok")];
+        let mut keys = std::collections::HashSet::new();
+        for (i, item) in pads.iter().enumerate() {
+            let Row::Choice { key, .. } = device(&ctx, i, &pads, &cfg) else { panic!() };
+            assert!(keys.insert(key));
+            assert_eq!(addressable(&pads, item), matches!(i, 2 | 4 | 6));
+        }
+    }
+
+    #[test]
+    fn step_page_advances_from_latest_index_and_ignores_bound_noops() {
+        let ctx = Context::default();
+        let id = Id::unique(("bp-controller-detail", "ctrl-detail-a"));
+        let cur = current_page(&ctx, id, 3);
+        assert!(!store_page(&ctx, id, cur, step_index(3, cur, -1, false)));
+        let cur = current_page(&ctx, id, 3);
+        assert!(store_page(&ctx, id, cur, step_index(3, cur, 1, false)));
+        let cur = current_page(&ctx, id, 3);
+        assert!(store_page(&ctx, id, cur, step_index(3, cur, 1, false)));
+        assert_eq!(current_page(&ctx, id, 3), 2);
+        assert!(!store_page(&ctx, id, 2, step_index(3, 2, 1, false)));
+        assert!(store_page(&ctx, id, 2, step_index(3, 2, -1, false)));
+        assert_eq!(current_page(&ctx, id, 3), 1);
     }
 }

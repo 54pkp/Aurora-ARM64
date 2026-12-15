@@ -918,13 +918,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 },
             ]);
             for (index, pad) in devices.controllers.iter().enumerate() {
-                out.push(pad_details::device(ctx, index, pad, &cfg.families));
-                if pad.has_rumble && cal.rumble_enabled {
+                out.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
+                if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
                     let pad_id = pad.id.clone();
                     out.push(Row::Button {
                         key: format!("ctrl-rumble-{}", pad.id),
                         icon: icons::CONTROLLER,
-                        label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad.name)),
+                        label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad))),
                         danger: false,
                         checked: false,
                         act: act(move |_, _, _| client::trigger_test_rumble(&pad_id)),

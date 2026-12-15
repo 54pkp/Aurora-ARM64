@@ -36,14 +36,18 @@ fn policy(mode: u8, families: &FamilyToggles) -> String {
     t!("Allowed controller types · {types}", types = list)
 }
 
-pub(in crate::bigpicture) fn description(id: model::AppId, mode: u8) -> String {
-    let label = source(&client::app_binding(id));
+fn describe(binding: &BindingChoice, mode: u8, families: &FamilyToggles) -> String {
+    let label = source(binding);
     let saved = t!("Layout preference · {layout}", layout = label);
-    let policy = policy(mode, &client::controller_settings().families);
+    let policy = policy(mode, families);
     // Do not infer game support from the saved layout.
     // This is a preference, not a receipt from the game.
     let gap = t!("In-game layout support depends on the game and launch method.");
     format!("{saved}\n{policy}\n{gap}")
+}
+
+pub(in crate::bigpicture) fn description(id: model::AppId, mode: u8) -> String {
+    describe(&client::app_binding(id), mode, &client::controller_settings().families)
 }
 
 #[cfg(test)]
@@ -69,5 +73,24 @@ mod tests {
             let binding = BindingChoice::Template(TemplateChoice::BuiltIn(item));
             assert_ne!(source(&binding), source(&BindingChoice::Auto));
         }
+    }
+
+    #[test]
+    fn game_override_returning_to_global_reflects_current_families_and_auto_layout() {
+        let families = FamilyToggles { xbox: false, playstation: true, switch_pro: true, generic: false };
+        let disabled = describe(&BindingChoice::LocalFile("test-only.vdf".into()), 2, &families);
+        assert!(disabled.contains(t!("Local layout file")));
+        assert!(disabled.contains(t!("Steam Input is disabled for this game.")));
+        assert!(!disabled.contains("PlayStation"));
+
+        let global = describe(&BindingChoice::Auto, 0, &families);
+        assert!(global.contains(t!("Automatic (default)")));
+        assert!(global.contains("PlayStation · Switch Pro"));
+        assert!(!global.contains("Xbox"));
+
+        let none = FamilyToggles { xbox: false, playstation: false, switch_pro: false, generic: false };
+        let global_off = describe(&BindingChoice::Auto, 0, &none);
+        assert!(global_off.contains(t!("All controller types are off in Controller settings.")));
+        assert!(!global_off.contains("PlayStation"));
     }
 }
