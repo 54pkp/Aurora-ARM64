@@ -47,6 +47,101 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     }
 }
 
+// ARM Big Picture owns one fullscreen surface. Progress must not become
+// a second Wayland toplevel or a modal that takes the game's pad input.
+pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
+    let Some(p) = &app.launch_popup else { return };
+    if matches!(p.stage, Stage::Failed(_)) {
+        return; // show_failure owns dismissal.
+    }
+    let now = ctx.input(|i| i.time);
+    if let Some(until) = progress_deadline(p, app.state.launching, app.state.playing) {
+        if now >= until {
+            app.launch_popup = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+    }
+    match progress_card(ctx, &app.prefs.theme, p) {
+        Some(ProgressAction::Cancel) => {
+            app.client.send(Command::cancel_launch(p.app_id));
+            app.launch_popup = None;
+        }
+        Some(ProgressAction::Close) => app.launch_popup = None,
+        None => return,
+    }
+    ctx.request_repaint();
+}
+
+pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
+    if app.launch_popup.as_ref()
+        .and_then(|p| progress_deadline(p, app.state.launching, app.state.playing))
+        .is_some_and(|until| now >= until)
+    {
+        app.launch_popup = None;
+    }
+}
+
+// Don't lose the eventual failure dialog just because preparation took
+// longer than 45 seconds. A live preparation wakes us through client events.
+fn progress_deadline(p: &LaunchPopup, launching: Option<AppId>, playing: Option<AppId>) -> Option<f64> {
+    match p.stage {
+        Stage::Launching if launching == Some(p.app_id) => None,
+        Stage::Launching => Some(p.since + 45.0),
+        Stage::Running(at) if playing == Some(p.app_id) => Some(at + 2.5),
+        Stage::Running(_) => Some(0.0),
+        Stage::Failed(_) => None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ProgressAction {
+    Close,
+    Cancel,
+}
+
+fn progress_card(ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup) -> Option<ProgressAction> {
+    use egui::PointerButton::Primary;
+
+    let preparing = matches!(popup.stage, Stage::Launching);
+    let focused = crate::bigpicture::handoff::focused(ctx);
+    let mut action = None;
+    let width = (ctx.content_rect().width() - 64.0).clamp(1.0, 420.0);
+    egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 64.0))
+        .order(egui::Order::Foreground)
+        .default_size(vec2(width + 38.0, 90.0))
+        .fade_in(false)
+        .movable(false)
+        .show(ctx, |ui| {
+            w::card(t).stroke(Stroke::new(1.0, t.border)).show(ui, |ui| {
+                ui.set_width(width);
+                ui.add(egui::Label::new(w::text_bold(&popup.name, 17.0, t.text)).truncate());
+                ui.horizontal_wrapped(|ui| {
+                    if preparing {
+                        ui.label(w::text(t!("Preparing to launch…"), 14.0, t.text_dim));
+                    } else {
+                        ui.label(w::text(t!("Running"), 14.0, t.play));
+                    }
+                    // Keep Big Picture navigation on the current page. Only
+                    // a direct click/tap may act here, never a forwarded Enter.
+                    if !focused {
+                        ui.disable();
+                    }
+                    if w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked_by(Primary) {
+                        action = Some(ProgressAction::Close);
+                    }
+                    if preparing
+                        && w::button(ui, t, None, t!("Cancel"), w::Kind::Danger, w::Size::Md).clicked_by(Primary)
+                    {
+                        action = Some(ProgressAction::Cancel);
+                    }
+                });
+            });
+        });
+    action
+}
+
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     let Some(p) = &app.launch_popup else { return };
     let now = ctx.input(|i| i.time);
@@ -122,5 +217,56 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     }
     if close {
         app.launch_popup = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_tracks_only_its_own_preparation_and_running_game() {
+        let mut popup = LaunchPopup::new(42, "示例".into(), 1.0);
+        assert_eq!(progress_deadline(&popup, None, None), Some(46.0));
+        assert_eq!(progress_deadline(&popup, Some(42), None), None);
+        assert_eq!(progress_deadline(&popup, Some(7), None), Some(46.0));
+        popup.stage = Stage::Running(80.0);
+        assert_eq!(progress_deadline(&popup, None, Some(42)), Some(82.5));
+        assert_eq!(progress_deadline(&popup, None, None), Some(0.0));
+        assert_eq!(progress_deadline(&popup, None, Some(7)), Some(0.0));
+        popup.stage = Stage::Failed("fixture".into());
+        assert_eq!(progress_deadline(&popup, None, None), None);
+    }
+
+    #[test]
+    fn progress_uses_the_root_without_requesting_focus() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_medium(14.0), w::font_bold(17.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        let theme = ui::Theme::default();
+        let mut popup = LaunchPopup::new(42, "Test 游戏 ".repeat(16), 1.0);
+        for stage in [Stage::Launching, Stage::Running(2.0)] {
+            popup.stage = stage;
+            for size in [vec2(1280.0, 720.0), vec2(480.0, 800.0)] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                for _ in 0..2 {
+                    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    let mut out = ctx.run_ui(raw, |_| {
+                        assert_eq!(progress_card(&ctx, &theme, &popup), None);
+                    });
+                    out.textures_delta.clear();
+                    assert_eq!(out.viewport_output.len(), 1);
+                    assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
+                    assert!(ctx.memory(|m| m.focused()).is_none());
+                }
+                let id = egui::Id::unique(("bp-launch-progress", popup.app_id));
+                let card = ctx.memory(|m| m.area_rect(id)).unwrap();
+                assert!(card.is_positive() && screen.contains_rect(card), "{card:?}");
+            }
+        }
     }
 }

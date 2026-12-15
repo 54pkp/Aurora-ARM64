@@ -12,6 +12,8 @@ use crate::bigpicture::handoff;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_protocol;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_boot_media;
 
 /// Shared theme manager state between `SteamApp` and `Settings → Appearance`.
 pub struct ThemeState {
@@ -415,6 +417,8 @@ pub struct SteamApp {
     pub local: LocalState,
     local_tx: mpsc::Sender<LocalState>,
     local_rx: mpsc::Receiver<LocalState>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    boot_media: Option<odin_boot_media::Watch>,
     pub registry: Registry,
     pub prefs: Prefs,
     pub saved: Vec<SavedAccount>,
@@ -719,6 +723,8 @@ impl SteamApp {
             events,
             state: State::default(),
             content_language: i18n::language().steam_name(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            boot_media: odin_boot_media::Watch::start(&local, &cc.egui_ctx, demo),
             local,
             local_tx,
             local_rx,
@@ -886,8 +892,19 @@ impl SteamApp {
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.exiting && self.state.launching.is_none() && self.state.playing.is_none()
+            && self.boot_media.as_ref().is_some_and(|w| w.arrived(&self.local))
+        {
+            self.reload_local_async(ctx);
+        }
         let now = ctx.input(|i| i.time);
         let popups = self.refresh_popups();
+        if client::STANDALONE_ARM && self.bigpicture.active {
+            // Retire stale progress before a generic Error can claim it,
+            // even when Wayland has stopped painting the hidden root.
+            crate::launch_popup::expire_progress(self, now);
+        }
         self.toasts.retain(|t| t.until > now);
         while let Ok(e) = self.events.try_recv() {
             if !content_reply_matches(&e, language) { continue; }
@@ -1049,6 +1066,15 @@ impl SteamApp {
                     }
                 }
                 Event::GameStopped { app_id } => {
+                    // A hidden Wayland root may not paint again until after
+                    // the next Run link has already checked launch_popup.
+                    if client::STANDALONE_ARM && self.bigpicture.active
+                        && self.launch_popup.as_ref().is_some_and(|p| {
+                            p.app_id == *app_id && matches!(p.stage, crate::launch_popup::Stage::Running(_))
+                        })
+                    {
+                        self.launch_popup = None;
+                    }
                     let current = self.overlay.game.map(|(id, _)| id);
                     let renderer = self.overlay.ingame.as_ref().map(|s| s.conn.app_id);
                     crate::overlay::retire_game(self, ctx, *app_id);
@@ -2101,7 +2127,11 @@ impl eframe::App for SteamApp {
             }
             crate::friends_window::show(self, &ctx, &mut actions);
             crate::overlay::show(self, &ctx, &mut actions);
-            crate::launch_popup::show(self, &ctx);
+            // A detached Big Picture root must not leave a separate
+            // always-on-top launch window over the game.
+            if !client::STANDALONE_ARM || !self.bigpicture.active {
+                crate::launch_popup::show(self, &ctx);
+            }
             crate::tray::show(self, &ctx);
             let env = Env {
                 state: &self.state,
@@ -2315,7 +2345,11 @@ impl eframe::App for SteamApp {
             crate::friends_window::show(self, &ctx, &mut actions);
             crate::overlay::show(self, &ctx, &mut actions);
             if !launch_dialog {
-                crate::launch_popup::show(self, &ctx);
+                if !client::STANDALONE_ARM {
+                    crate::launch_popup::show(self, &ctx);
+                } else if !self.exiting && !self.confirm_exit {
+                    crate::launch_popup::show_progress(self, &ctx);
+                }
             }
             crate::tray::show(self, &ctx);
         } else if big_picture {
