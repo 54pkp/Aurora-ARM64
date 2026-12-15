@@ -16,3 +16,40 @@ fn rejects_action_amplification_through_repeated_preset_references() {
     );
     assert!(LayoutDocument::parse(&cfg).is_err());
 }
+
+#[test]
+fn localized_title_skips_blank_values_without_changing_ordered_bindings() {
+    let cfg = r##""controller_mappings" {
+        "title" "#Title_Demo"
+        "localization" {
+            "english" { "Title_Demo" "   " }
+            "schinese" { "#Title_Demo" "  手持预设  " }
+        }
+        "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" {
+            "binding" "xinput_button B" "binding" "xinput_button A"
+        } } } } } }
+    }"##;
+    let doc = LayoutDocument::parse(cfg).unwrap();
+    let before = doc.write();
+    assert_eq!(doc.title(), Some("手持预设"));
+    let input = doc.mappings().path(&["group", "inputs", "button_a"]).unwrap();
+    assert_eq!(vdf::controller::commands(input).collect::<Vec<_>>(), ["xinput_button B", "xinput_button A"]);
+    assert_eq!(doc.write(), before);
+    assert_eq!(LayoutDocument::parse(&before).unwrap(), doc);
+}
+
+#[test]
+fn localized_title_keeps_the_existing_language_and_key_priority() {
+    let cfg = r##""controller_mappings" {
+        "title" " #Pad "
+        "localization" {
+            "schinese" { "Pad" "Other" }
+            "english" { "#Pad" "Alternate" "Pad" " Primary " }
+        }
+    }"##;
+    assert_eq!(LayoutDocument::parse(cfg).unwrap().title(), Some("Primary"));
+    for name in [" ", "#", "#missing"] {
+        let text = format!(r##""controller_mappings" {{ "title" "{name}" }}"##);
+        assert!(LayoutDocument::parse(&text).unwrap().title().is_none());
+    }
+}

@@ -23,7 +23,15 @@ impl Record {
     }
 
     fn summary(&self) -> &'static str {
-        if self.download == Some(false) { t!("Last download failed") } else { self.status() }
+        if self.subscription() == Some(false) {
+            t!("Unsubscribed")
+        } else if self.download == Some(false) {
+            t!("Last download failed")
+        } else if self.subscription().is_none() && self.download == Some(true) {
+            t!("Last download succeeded")
+        } else {
+            self.status()
+        }
     }
 
     fn status(&self) -> &'static str {
@@ -40,16 +48,35 @@ pub(crate) struct History {
     owner: SteamId,
     items: ReadCache<u64, Record, 96>,
     errors: ReadCache<AppId, bool, 32>,
+    blocked: ReadCache<(AppId, u64), (), 96>,
 }
 
 fn title(s: &str) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(96).collect()
 }
 
+fn format_item_label(id: u64, name: &str) -> String {
+    if name.is_empty() { format!("#{id}") } else { format!("#{id}  {name}") }
+}
+
+fn format_detail_header(id: u64, state: &str, name: &str) -> String {
+    if name.is_empty() { format!("#{id} · {state}") } else { format!("#{id} · {state}  {name}") }
+}
+
 impl History {
     pub(crate) fn bind(&mut self, owner: SteamId) {
         if self.owner != owner {
             *self = Self { owner, ..Default::default() };
+        }
+    }
+
+    fn hide(&mut self, app: AppId, file: u64) {
+        self.blocked.insert((app, file), ());
+        self.items.retain(|id, row| *id != file || (row.app != 0 && row.app != app));
+        // Remove the actual cached text. A later eviction from the bounded
+        // visibility cache must not unmask an old parent's title.
+        for parent in self.items.values_mut().filter(|row| row.app == app) {
+            parent.related.retain(|(child, _)| *child != file);
         }
     }
 
@@ -60,37 +87,73 @@ impl History {
                 let e = &item.entry;
                 if *file_id == 0 || *file_id != e.id || e.app_id == 0 || item.file_type != 0 { return; }
                 if item.banned || e.mature || e.spoiler {
-                    self.items.retain(|id, _| id != file_id);
+                    self.hide(e.app_id, *file_id);
                     return;
                 }
-                let row = self.items.get_or_default(*file_id);
-                if row.app != 0 && row.app != e.app_id { return; }
-                row.app = e.app_id;
-                row.title = title(&e.title);
-                row.detail_subscribed = item.subscribed;
-                row.related.clear();
-                for child in &item.required {
-                    if child.id == 0 || child.id == e.id || child.app_id != e.app_id || child.mature || child.spoiler
-                        || row.related.iter().any(|(id, _)| *id == child.id) { continue; }
-                    row.related.push((child.id, title(&child.title)));
-                    if row.related.len() == 32 { break; }
+                if self.items.get(file_id).is_some_and(|r| r.app != 0 && r.app != e.app_id)
+                    || self.blocked.contains_key(&(e.app_id, *file_id)) { return; }
+                let same_app = |child: &&client::hub::FileEntry| {
+                    child.id != 0 && child.id != e.id && child.app_id == e.app_id
+                };
+                // Filter unsafe duplicates before picking any display title.
+                for child in item.required.iter().filter(same_app).filter(|c| c.mature || c.spoiler) {
+                    self.hide(e.app_id, child.id);
                 }
+                let mut related = Vec::<(u64, String)>::new();
+                for child in item.required.iter().filter(same_app) {
+                    if child.mature || child.spoiler || self.blocked.contains_key(&(e.app_id, child.id))
+                        || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
+                    if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
+                        if name.is_empty() { *name = title(&child.title); }
+                    } else if related.len() < 32 && !item.required.iter().any(|c| {
+                        c.id == child.id && c.app_id == e.app_id && (c.mature || c.spoiler)
+                    }) {
+                        related.push((child.id, title(&child.title)));
+                    }
+                }
+                let row = self.items.get_or_default(*file_id);
+                row.app = e.app_id;
+                let fresh_title = title(&e.title);
+                if !fresh_title.is_empty() {
+                    row.title = fresh_title;
+                }
+                row.detail_subscribed = item.subscribed;
+                for (cid, name) in &mut related {
+                    if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
+                        *name = prev.clone();
+                    }
+                }
+                row.related = related;
             }
             Event::WorkshopSubscribed { file_id, result: Ok(()) }
             | Event::WorkshopUnsubscribed { file_id, result: Ok(()) } if *file_id != 0 => {
                 // These events carry no app id. Wait for a matching detail or report.
-                self.items.get_or_default(*file_id).change = Some(matches!(event, Event::WorkshopSubscribed { .. }));
+                let known = self.items.get(file_id).map(|row| row.app).unwrap_or(0);
+                if self.blocked.iter().any(|(&(app, id), _)| id == *file_id && (known == 0 || known == app)) {
+                    return;
+                }
+                let sub = matches!(event, Event::WorkshopSubscribed { .. });
+                let row = self.items.get_or_default(*file_id);
+                if sub && row.change == Some(false) {
+                    // Re-subscribing after an explicit unsubscribe invalidates prior transfer state.
+                    row.download = None;
+                }
+                row.change = Some(sub);
             }
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
-                self.errors.insert(*app_id, result.is_err());
+                if result.is_err() {
+                    self.errors.insert(*app_id, true);
+                } else {
+                    self.errors.retain(|id, _| id != app_id);
+                }
                 if let Ok(report) = result {
                     // Reports omit unchanged items. They do not prove a subscription
                     // or a usable installation, and carry no title visibility flags.
                     for (id, ok) in report.downloaded.iter().map(|a| (a.0, true))
                         .chain(report.failed.iter().map(|a| (a.0, false))) {
-                        if id == 0 { continue; }
+                        if id == 0 || self.blocked.contains_key(&(*app_id, id)) { continue; }
+                        if self.items.get(&id).is_some_and(|r| r.app != 0 && r.app != *app_id) { continue; }
                         let row = self.items.get_or_default(id);
-                        if row.app != 0 && row.app != *app_id { continue; }
                         row.app = *app_id;
                         row.download = Some(ok);
                     }
@@ -101,12 +164,47 @@ impl History {
     }
 
     pub(crate) fn has(&self, app: AppId) -> bool {
-        self.errors.contains_key(&app) || self.items.values().any(|r| r.app == app)
+        app != 0 && (self.errors.get(&app) == Some(&true) || self.items.values().any(|r| r.app == app))
+    }
+
+    fn allows(&self, demo: bool, session_owner: SteamId, page_owner: SteamId, app: AppId) -> bool {
+        !demo && page_owner != 0 && page_owner == session_owner && page_owner == self.owner && app != 0
     }
 
     fn detail(&self, app: AppId, id: u64) -> Option<&Record> {
-        if app == 0 || id == 0 { return None; }
+        if app == 0 || id == 0 || self.blocked.contains_key(&(app, id)) { return None; }
         self.items.get(&id).filter(|r| r.app == app)
+    }
+
+    fn listed_ids(&self, app: AppId) -> Vec<u64> {
+        if app == 0 { return Vec::new(); }
+        let mut ids: Vec<_> = self.items.iter()
+            .filter(|&(id, r)| r.app == app && !self.blocked.contains_key(&(app, *id)))
+            .map(|(&id, r)| {
+                let tier = match r.subscription() {
+                    Some(true) => 0u8,
+                    None => 1,
+                    Some(false) => 2,
+                };
+                (tier, id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn related_rows(&self, app: AppId, id: u64) -> Vec<(u64, String, &'static str, bool)> {
+        let Some(item) = self.detail(app, id) else { return Vec::new(); };
+        item.related.iter()
+            .filter(|&(child, _)| !self.blocked.contains_key(&(app, *child))
+                && !self.items.get(child).is_some_and(|r| r.app != 0 && r.app != app))
+            .map(|(child, name)| {
+                let cached = self.detail(app, *child);
+                let label = cached.filter(|r| !r.title.is_empty()).map_or(name.as_str(), |r| r.title.as_str()).to_string();
+                let state = cached.map_or(t!("Subscription unknown"), Record::summary);
+                (*child, label, state, cached.is_some())
+            })
+            .collect()
     }
 }
 
@@ -118,15 +216,15 @@ fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
-    if f.app.demo || owner == 0 || owner != f.app.state.steam_id || owner != bp.workshop.owner || app == 0
-        || selected.is_some_and(|id| bp.workshop.detail(app, id).is_none()) {
+    if !bp.workshop.allows(f.app.demo, f.app.state.steam_id, owner, app) {
         bp.back(f.now);
         return 0.0;
     }
     let s = f.s;
+    let (x, rw) = (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad);
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Workshop activity"));
-    let rect = |y| Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 64.0 * s));
+    let rect = |y| Rect::from_min_size(pos2(x, y), vec2(rw, 64.0 * s));
     if compact_row(bp, ui, f, Id::unique(("ws-back", owner, app, selected)), rect(y),
         icons::CARET_LEFT, t!("Back"), t!("Read only")).activated {
         bp.back(f.now);
@@ -139,38 +237,41 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     }
     if let Some(id) = selected {
         if let Some(item) = bp.workshop.detail(app, id) {
-            caption(ui, f, &mut y, &format!("#{id} · {}  {}", item.status(), item.title));
-            if let Some(ok) = item.download {
+            let header = format_detail_header(id, item.status(), &item.title);
+            let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
+            let related = bp.workshop.related_rows(app, id);
+            caption(ui, f, &mut y, &header);
+            if let Some(ok) = download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
             caption(ui, f, &mut y, t!("Known related items only. Missing dependencies cannot be verified."));
-            for (child, name) in &item.related {
-                let cached = bp.workshop.detail(app, *child);
-                let state = cached.map_or(t!("Subscription unknown"), Record::summary);
+            for (child, name, state, navigable) in related {
                 let bounds = rect(y);
                 let key = Id::unique(("ws-related", owner, app, id, child));
                 let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
-                if hit.activated && cached.is_some() {
+                if hit.activated && navigable {
                     // Dependencies can form cycles. Keep a single detail page above the list.
-                    let target = Page::Workshop(owner, app, Some(*child));
+                    let target = Page::Workshop(owner, app, Some(child));
                     bp.replace_top(target, f.now);
                     return 0.0;
                 }
                 if hit.focused { bp.focus.ring_around(bounds, 8.0 * s); }
+                let row_text = format_detail_header(child, state, &name);
                 paint::wrapped(ui.painter(), pos2(bounds.left() + 10.0 * s, y + 6.0 * s),
-                    &format!("#{child} · {state}  {name}"), w::font(19.0 * s), if cached.is_some() { f.t.accent } else { f.t.text },
+                    &row_text, w::font(19.0 * s), if navigable { f.t.accent } else { f.t.text },
                     bounds.width() - 20.0 * s, 2);
                 y += 72.0 * s;
             }
+        } else {
+            // Keep Back reachable on eviction but never echo a stale or foreign ID.
+            caption(ui, f, &mut y, t!("No cached Workshop records."));
         }
     } else {
-        let mut ids: Vec<_> = bp.workshop.items.iter().filter(|(_, r)| r.app == app)
-            .map(|(&id, r)| (r.subscription() != Some(true), id)).collect();
-        ids.sort_unstable();
+        let ids = bp.workshop.listed_ids(app);
         if ids.is_empty() { caption(ui, f, &mut y, t!("No cached Workshop records.")); }
-        for (_, id) in ids {
-            let Some(item) = bp.workshop.items.get(&id) else { continue };
-            let label = format!("#{id}  {}", item.title);
+        for id in ids {
+            let Some(item) = bp.workshop.detail(app, id) else { continue };
+            let label = format_item_label(id, &item.title);
             let hint = item.summary();
             if compact_row(bp, ui, f, Id::unique(("ws-item", owner, app, id)), rect(y),
                 icons::CUBE, &label, hint).activated {
@@ -283,5 +384,152 @@ mod tests {
         assert!(h.detail(11, 8).is_none());
         h.bind(42);
         assert!(h.detail(11, 7).is_none());
+    }
+
+    #[test]
+    fn stale_errors_blocked_rows_unsubscribed_feedback_and_partial_titles() {
+        let mut h = History::default();
+        h.bind(41);
+
+        // Clean empty sync must not create a ghost app; prior error clears on clean sync.
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report::default()) });
+        assert!(!h.has(11));
+        h.event(&Event::WorkshopSync { app_id: 11, result: Err("offline".into()) });
+        assert!(h.has(11));
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report::default()) });
+        assert!(!h.has(11));
+
+        // Unsubscribing overrides stale download-failure summary without erasing record history.
+        h.event(&detail());
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![], failed: vec![(8, "b".into(), "err".into())],
+        }) });
+        assert_eq!(h.related_rows(11, 7)[0].2, t!("Last download failed"));
+        h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
+        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Unsubscribed"));
+        assert_eq!(h.related_rows(11, 7)[0].2, t!("Unsubscribed"));
+
+        // Fresher child detail updates related row title; blank partial title preserves existing title.
+        let mut renamed = file(8, 11);
+        renamed.title = "Fresh Child".into();
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: renamed, subscribed: false, ..Default::default()
+        }) }));
+        assert_eq!(h.related_rows(11, 7)[0].1, "Fresh Child");
+        let mut blank = file(8, 11);
+        blank.title = "   ".into();
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: blank, subscribed: false, ..Default::default()
+        }) }));
+        assert_eq!(h.detail(11, 8).unwrap().title, "Fresh Child");
+
+        // Banned child disappears from list & parent related rows and cannot be resurrected by sync/subscribe.
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: file(8, 11), banned: true, ..Default::default()
+        }) }));
+        assert!(h.detail(11, 8).is_none());
+        assert_eq!(h.listed_ids(11), vec![7]);
+        assert!(h.related_rows(11, 7).is_empty());
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![(8, "banned".into())], failed: vec![],
+        }) });
+        h.event(&Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
+        assert!(h.detail(11, 8).is_none());
+        assert_eq!(h.listed_ids(11), vec![7]);
+        assert_eq!(format_item_label(8, ""), "#8");
+        assert_eq!(format_detail_header(8, t!("Subscription unknown"), ""), format!("#8 · {}", t!("Subscription unknown")));
+    }
+
+    #[test]
+    fn distinguishes_subscribed_downloaded_resubscribed_and_unsubscribed_rows() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        // Item 9 downloaded via sync only (subscription still unknown, summary surfaces transfer outcome).
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![(9, "mod9".into())], failed: vec![(8, "mod8".into(), "unavailable".into())],
+        }) });
+        let downloaded_only = h.detail(11, 9).unwrap();
+        assert_eq!(downloaded_only.subscription(), None);
+        assert_eq!(downloaded_only.status(), t!("Subscription unknown"));
+        assert_eq!(downloaded_only.summary(), t!("Last download succeeded"));
+
+        // Unsubscribing moves item 8 to the bottom tier; re-subscribing clears stale pre-unsubscribe failure.
+        h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
+        assert_eq!(h.listed_ids(11), vec![7, 9, 8]);
+        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Unsubscribed"));
+
+        h.event(&Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
+        let resub = h.detail(11, 8).unwrap();
+        assert_eq!(resub.subscription(), Some(true));
+        assert_eq!(resub.download, None);
+        assert_eq!(resub.summary(), t!("Subscribed"));
+        assert_eq!(h.listed_ids(11), vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn missing_detail_recovery_and_reordered_results_stay_stable() {
+        let mut h = History::default();
+        h.bind(41);
+
+        // Security/visibility guard stays intact while missing detail stays recoverable on-page.
+        assert!(h.allows(false, 41, 41, 11));
+        assert!(!h.allows(true, 41, 41, 11));
+        assert!(!h.allows(false, 41, 42, 11));
+        assert!(!h.allows(false, 41, 41, 0));
+        assert!(h.detail(11, 77).is_none());
+
+        // Reordered clean item response cannot resurrect a banned item within the same session.
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: file(8, 11), banned: true, ..Default::default()
+        }) }));
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: file(8, 11), subscribed: true, ..Default::default()
+        }) }));
+        assert!(h.detail(11, 8).is_none());
+
+        // Preserve the dependency sort order from the server and fill duplicate blank titles.
+        let blank_nine = || FileEntry { title: "  ".into(), ..file(9, 11) };
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+            entry: file(7, 11), subscribed: true,
+            required: vec![file(10, 11), blank_nine(), file(9, 11), file(8, 11)],
+            ..Default::default()
+        }) }));
+        let rows: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, name, _, _)| (id, name)).collect();
+        assert_eq!(rows, vec![(10, "项目 10".into()), (9, "项目 9".into())]);
+
+        // A subsequent reorder changes order but preserves the cached display title.
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+            entry: file(7, 11), subscribed: true,
+            required: vec![blank_nine(), file(10, 11)],
+            ..Default::default()
+        }) }));
+        let rows: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, name, _, _)| (id, name)).collect();
+        assert_eq!(rows, vec![(9, "项目 9".into()), (10, "项目 10".into())]);
+    }
+
+    #[test]
+    fn hidden_dependency_scrubs_cached_titles_and_does_not_hide_a_foreign_game() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+            entry: file(7, 12), banned: true, ..Default::default()
+        }) }));
+        assert!(h.detail(11, 7).is_some());
+        assert_eq!(h.related_rows(11, 7).len(), 1);
+        let mut hidden_child = file(8, 11);
+        hidden_child.spoiler = true;
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 6, result: Ok(Item {
+            entry: file(6, 11), required: vec![file(8, 11), hidden_child], ..Default::default()
+        }) }));
+        assert!(h.detail(11, 7).unwrap().related.is_empty());
+        assert!(h.detail(11, 6).unwrap().related.is_empty());
+        for id in 100..200 { h.hide(11, id); }
+        assert!(h.related_rows(11, 7).is_empty());
+        h.bind(42);
+        assert!(!h.has(11));
+        h.event(&detail());
+        assert_eq!(h.related_rows(11, 7).len(), 1);
     }
 }

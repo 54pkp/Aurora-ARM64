@@ -54,6 +54,13 @@ pub fn commands(input: &Obj) -> impl Iterator<Item = &str> {
     })
 }
 
+fn lookup_localized<'a>(lang: &'a Obj, token: &str, raw: &str) -> Option<&'a str> {
+    lang.str(token)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| lang.str(raw).map(str::trim).filter(|s| !s.is_empty()))
+}
+
 impl LayoutDocument {
     pub fn parse(text: &str) -> Result<Self, LayoutError> {
         if text.len() > MAX_BYTES {
@@ -84,22 +91,15 @@ impl LayoutDocument {
     }
 
     pub fn title(&self) -> Option<&str> {
-        let raw = self.mappings().str("title").filter(|title| !title.is_empty())?;
+        let raw = self.mappings().str("title").map(str::trim).filter(|title| !title.is_empty())?;
         if let Some(token) = raw.strip_prefix('#') {
+            if token.trim().is_empty() { return None; }
             if let Some(loc) = self.mappings().obj("localization") {
-                if let Some(val) = loc
-                    .obj("english")
-                    .and_then(|lang| lang.str(token))
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(val) = loc.obj("english").and_then(|lang| lookup_localized(lang, token, raw)) {
                     return Some(val);
                 }
                 for (_, lang_val) in loc.iter() {
-                    if let Some(val) = lang_val
-                        .as_obj()
-                        .and_then(|lang| lang.str(token))
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(val) = lang_val.as_obj().and_then(|lang| lookup_localized(lang, token, raw)) {
                         return Some(val);
                     }
                 }

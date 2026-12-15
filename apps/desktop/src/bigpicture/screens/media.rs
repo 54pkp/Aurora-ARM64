@@ -12,6 +12,17 @@ struct Album {
     path: PathBuf,
     names: Vec<std::ffi::OsString>,
     at: usize,
+    label: String,
+    inspected: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp(u64, u64, u64, i64, i64);
+
+fn stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    (meta.is_file() && meta.len() > 0 && meta.len() <= 64 << 20)
+        .then(|| FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
 }
 
 fn fd(dir: &File) -> PathBuf {
@@ -23,8 +34,64 @@ fn allowed(root: &Path, owner: u64, game: AppId) -> bool {
 }
 
 fn supported(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = path.file_name() else { return false };
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.starts_with(b".") {
+        return false;
+    }
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();
     ["jpg", "jpeg", "png"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+fn sanitize_filename(name: &std::ffi::OsStr) -> String {
+    let raw = name.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        if matches!(c, ' ' | '\t' | '\u{00A0}' | '\u{3000}') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn display_name(names: &[std::ffi::OsString], at: usize) -> String {
+    let Some(current) = names.get(at) else { return String::new() };
+    let clean = sanitize_filename(current);
+    let base = if clean.is_empty() || clean.starts_with('.') {
+        format!("#{}", at + 1)
+    } else {
+        clean
+    };
+    let ambiguous = names
+        .iter()
+        .enumerate()
+        .any(|(i, other)| i != at && sanitize_filename(other) == base);
+    if ambiguous {
+        format!("{base} (#{})", at + 1)
+    } else {
+        base
+    }
 }
 
 fn location(root: &Path, owner: u64, game: AppId) -> Option<PathBuf> {
@@ -66,14 +133,21 @@ fn scan(root: &Path, owner: u64, game: AppId, shared: bool) -> std::io::Result<O
     let mut files = Vec::new();
     for entry in std::fs::read_dir(fd(&dir))? {
         let entry = entry?;
-        let path = entry.path();
-        if supported(&path) && entry.file_type()?.is_file() {
-            files.push((entry.metadata()?.modified()?, entry.file_name()));
+        if !supported(&entry.path()) {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.is_file() {
+            files.push((meta.modified()?, entry.file_name()));
         }
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     let names = files.into_iter().map(|(_, name)| name).collect();
-    Ok(Some(Album { dir, path, names, at: 0 }))
+    Ok(Some(Album { dir, path, names, at: 0, label: String::new(), inspected: None }))
 }
 
 impl Album {
@@ -86,16 +160,15 @@ impl Album {
             return None;
         }
         let name = self.names.get(self.at)?;
-        std::fs::symlink_metadata(fd(&self.dir).join(name)).ok()?.is_file().then(|| self.path.join(name))
+        let meta = std::fs::symlink_metadata(fd(&self.dir).join(name)).ok()?;
+        (self.inspected? == stamp(&meta)?).then(|| self.path.join(name))
     }
 
-    fn image(&self) -> Option<egui::ColorImage> {
+    fn image(&mut self) -> Option<egui::ColorImage> {
         let path = fd(&self.dir).join(self.names.get(self.at)?);
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > 64 << 20 {
-            return None;
-        }
+        self.inspected = Some(stamp(&meta)?);
         Screenshots::decode_file(file, Some((1920, 1200))).ok()
     }
 }
@@ -110,6 +183,7 @@ pub(in crate::bigpicture) struct Gallery {
     album: Option<Album>,
     texture: Option<egui::TextureHandle>,
     failed: bool,
+    refresh: bool,
     pub(in crate::bigpicture) step: i8,
 }
 
@@ -122,6 +196,34 @@ fn advance(i: usize, len: usize, step: i8) -> usize {
         -1 => i.checked_sub(1).unwrap_or(len - 1),
         1 => (i + 1) % len,
         _ => i,
+    }
+}
+
+/// Resolve the selected index after a gallery re-scan (new arrival, reorder,
+/// or removal): keep identity by filename when still present, otherwise land
+/// on the appropriate neighbor without skipping or repeating an entry.
+fn selection(
+    names: &[std::ffi::OsString],
+    previous: Option<&std::ffi::OsStr>,
+    previous_at: usize,
+    step: i8,
+    neighbor: Option<&std::ffi::OsStr>,
+) -> usize {
+    let len = names.len();
+    if len == 0 {
+        return 0;
+    }
+    if let Some(idx) = previous.and_then(|name| names.iter().position(|n| n.as_os_str() == name)) {
+        return advance(idx, len, step);
+    }
+    // A simultaneous arrival can shift the deleted file's former index.
+    if let Some(idx) = neighbor.and_then(|name| names.iter().position(|n| n.as_os_str() == name)) {
+        return idx;
+    }
+    match step {
+        1 => if previous_at < len { previous_at } else { 0 },
+        -1 => previous_at.min(len).checked_sub(1).unwrap_or(len - 1),
+        _ => previous_at.min(len - 1),
     }
 }
 
@@ -142,7 +244,24 @@ fn shared_after_change(shared: bool, fresh: bool, toggle: bool) -> bool {
     !fresh && (shared != toggle)
 }
 
+/// Effective `(shared_label, show_copy)` before `Gallery::update` runs on this frame,
+/// preventing a 1-frame flash of a previous owner/game's source label or `Copy path`.
+fn frame_controls(same_scope: bool, shared: bool, has_shot: bool) -> (bool, bool) {
+    (same_scope && shared, same_scope && has_shot)
+}
+
 impl Gallery {
+    fn matches(&self, owner: u64, game: AppId, root: &Path) -> bool {
+        owner as u32 != 0 && game != 0
+            && self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == game && r == root)
+    }
+
+    fn same_scope(&self, app: &SteamApp, id: AppId) -> bool {
+        !app.demo
+            && app.state.phase == client::state::Phase::LoggedIn
+            && self.matches(app.state.steam_id, id, &app.local.steam_root)
+    }
+
     fn update(&mut self, app: &SteamApp, ctx: &egui::Context, id: AppId, toggle: bool) {
         let owner = app.state.steam_id;
         let root = &app.local.steam_root;
@@ -150,31 +269,49 @@ impl Gallery {
             *self = Self { failed: true, ..Default::default() };
             return;
         }
-        let fresh = !self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == id && r == root);
+        let fresh = !self.same_scope(app, id);
         let switch = toggle && !fresh;
         if fresh || switch {
             // Drop the previous receiver, directory and texture together.
-            *self = Self { scope: Some((owner, id, root.clone())), shared: shared_after_change(self.shared, fresh, toggle), ..Default::default() };
+            *self = Self {
+                scope: Some((owner, id, root.clone())),
+                shared: shared_after_change(self.shared, fresh, toggle),
+                ..Default::default()
+            };
         }
         let shared = self.shared;
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return,
                 Ok(Ok(Some((album, image)))) => {
+                    self.failed = false;
                     self.album = Some(album);
                     self.texture = image.map(|im| ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
                 }
-                Ok(Ok(None)) => {}
-                _ => self.failed = true,
+                Ok(Ok(None)) => {
+                    self.failed = false;
+                    self.album = None;
+                    self.texture = None;
+                }
+                _ => {
+                    self.failed = true;
+                    self.album = None;
+                    self.texture = None;
+                }
             }
             self.pending = None;
         }
         let step = std::mem::take(&mut self.step);
-        if !fresh && !switch && (step == 0 || self.album.as_ref().is_none_or(|a| a.names.len() < 2)) {
+        let refresh = std::mem::take(&mut self.refresh);
+        if !fresh && !switch && !refresh && step == 0 {
             return;
         }
-        let previous = self.album.take();
-        self.texture = None;
+        // Keep displaying the same-scope frame during a user-requested read.
+        // Only carry over the selected filename and one adjacent candidate.
+        let prev_sel = self.album.as_ref().map(|a| {
+            let neighbor = advance(a.at, a.names.len(), step);
+            (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
+        });
         let root = root.clone();
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
@@ -183,16 +320,15 @@ impl Gallery {
             if tx.is_closed() {
                 return;
             }
-            let album = match previous {
-                Some(a) => Ok(Some(a)),
-                None => scan(&root, owner, id, shared),
-            };
+            let album = scan(&root, owner, id, shared);
             if tx.is_closed() {
                 return;
             }
+            let (prev_name, prev_at, neighbor) = prev_sel.unwrap_or_default();
             let result = album.map(|a| {
                 a.map(|mut a| {
-                    a.at = advance(a.at, a.names.len(), step);
+                    a.at = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
+                    a.label = display_name(&a.names, a.at);
                     let image = a.image();
                     (a, image)
                 })
@@ -223,22 +359,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     if hit.focused {
         bp.focus.hide_ring();
     }
-    let label = if bp.media.shared { t!("Current account") } else { t!("Shared local screenshots") };
+    let same = bp.media.same_scope(f.app, id);
+    let (show_shared, show_copy) = frame_controls(same, bp.media.shared, bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len()));
+    let label = if show_shared { t!("Current account") } else { t!("Shared local screenshots") };
     let toggle = control(bp, 0, label);
-    let copy = bp.media.album.as_ref().is_some_and(|a| !a.names.is_empty()) && control(bp, 1, t!("Copy path"));
+    let copy = show_copy && control(bp, 1, t!("Copy path"));
     let gallery = &mut bp.media;
-    if hit.activated {
+    if same && hit.activated {
         let pointer = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos());
         gallery.step = if pointer.is_some_and(|pos| pos.x < area.center().x) { -1 } else { 1 };
     }
-    gallery.update(f.app, ui.ctx(), id, toggle);
+    // Act on the file visible at the time of the click, before consuming
+    // any newly completed selection. A scope change never exposes Copy.
     if copy && !toggle && let Some(album) = &gallery.album {
         if let Some(path) = album.backup_path().and_then(|path| path.into_os_string().into_string().ok()) {
             ui.ctx().copy_text(path);
         } else {
+            gallery.refresh = true;
             f.app.toast(f.now, t!("Unable to load local screenshots"), "");
         }
     }
+    gallery.update(f.app, ui.ctx(), id, toggle);
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     let title = f
         .app
@@ -250,7 +391,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let y = area.top() + 23.0 * s;
     paint::line(&p, pos2(area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
     let center = area.shrink2(vec2(52.0 * s, 52.0 * s));
-    let album = gallery.album.as_ref().filter(|a| !a.names.is_empty());
+    let album = gallery.album.as_ref().filter(|a| a.at < a.names.len());
     if let Some(a) = album {
         let count = format!("{} / {}", a.at + 1, a.names.len());
         paint::line(
@@ -262,12 +403,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             f.t.text_dim,
             140.0 * s,
         );
-        let label: String = a.names[a.at].to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+        let label = &a.label;
         paint::line(
             &p,
             pos2(area.center().x, area.bottom() - 22.0 * s),
             Align2::CENTER_CENTER,
-            &label,
+            label,
             w::font(19.0 * s),
             f.t.text_dim,
             area.width(),
@@ -367,5 +508,84 @@ mod tests {
                 assert!(title > 0.0 && title + 140.0 * s < width);
             }
         }
+    }
+
+    #[test]
+    fn selection_tracks_file_across_arrival_reorder_and_removal() {
+        let os = |items: &[&str]| items.iter().copied().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let cur = std::ffi::OsStr::new("截图2.png");
+
+        // New screenshot arriving at index 0 keeps identity and steps accurately.
+        let arrived = os(&["截图4.png", "截图3.png", "截图2.png", "截图1.png"]);
+        assert_eq!(selection(&arrived, Some(cur), 1, 0, None), 2);
+        assert_eq!(selection(&arrived, Some(cur), 1, 1, None), 3);
+        assert_eq!(selection(&arrived, Some(cur), 1, -1, None), 1);
+
+        // Reordered gallery stays anchored to the same filename on refresh.
+        let reordered = os(&["截图1.png", "截图3.png", "截图2.png"]);
+        assert_eq!(selection(&reordered, Some(cur), 1, 0, None), 2);
+        assert_eq!(selection(&reordered, Some(cur), 1, 1, None), 0);
+
+        // Removed current item (start, middle, end) lands on true neighbor without skipping.
+        let removed_mid = os(&["截图3.png", "截图1.png"]);
+        assert_eq!(selection(&removed_mid, Some(cur), 1, 0, None), 1);
+        assert_eq!(selection(&removed_mid, Some(cur), 1, 1, None), 1);
+        assert_eq!(selection(&removed_mid, Some(cur), 1, -1, None), 0);
+        assert_eq!(selection(&removed_mid, Some(std::ffi::OsStr::new("截图0.png")), 2, 1, None), 0);
+        assert_eq!(selection(&removed_mid, Some(std::ffi::OsStr::new("截图0.png")), 2, -1, None), 1);
+
+        // Empty gallery (e.g. SD card removal / all deleted) returns 0 cleanly.
+        assert_eq!(selection(&[], Some(cur), 1, 1, None), 0);
+    }
+
+    #[test]
+    fn changing_owner_game_or_root_disables_the_old_shared_frame() {
+        let root = Path::new("/synthetic");
+        let gallery = Gallery { shared: true, scope: Some((1, 7, root.to_owned())), ..Default::default() };
+        assert!(gallery.matches(1, 7, root));
+        for (owner, game, dir) in [(0, 7, root), (2, 7, root), (1, 8, root), (1, 7, Path::new("/new"))] {
+            let same = gallery.matches(owner, game, dir);
+            assert_eq!(frame_controls(same, gallery.shared, true), (false, false));
+            assert!(!shared_after_change(gallery.shared, !same, false));
+        }
+    }
+
+    #[test]
+    fn simultaneous_arrival_and_removal_follows_the_old_neighbor() {
+        use std::ffi::{OsStr, OsString};
+        let new = ["4.png", "3.png", "1.png"].map(OsString::from);
+        let old = Some(OsStr::new("2.png"));
+        assert_eq!(selection(&new, old, 1, 1, Some(OsStr::new("1.png"))), 2);
+        assert_eq!(selection(&new, old, 1, -1, Some(OsStr::new("3.png"))), 1);
+        for shared in [false, true] {
+            assert_eq!(frame_controls(false, shared, true), (false, false));
+            assert_eq!(frame_controls(true, shared, false), (shared, false));
+        }
+    }
+
+    #[test]
+    fn filters_hidden_sidecars_and_disambiguates_sanitized_filenames() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!supported(Path::new("/synthetic/._shot1.jpg")));
+        assert!(!supported(Path::new("/synthetic/.hidden.png")));
+        assert!(!supported(Path::new("/synthetic/clip.webp")));
+        assert!(supported(Path::new("/synthetic/截图1.png")));
+
+        let names = vec![
+            std::ffi::OsString::from("截图.png"),
+            std::ffi::OsString::from("截图\u{200B}.png"),
+            std::ffi::OsString::from("图\u{202E}gnp.jpg"),
+            std::ffi::OsStr::from_bytes(b"shot_\xff.jpg").to_os_string(),
+            std::ffi::OsStr::from_bytes(b"shot_\xfe.jpg").to_os_string(),
+            std::ffi::OsString::from("\x07\u{200B}.png"),
+        ];
+        assert_eq!(display_name(&names, 0), "截图.png (#1)");
+        assert_eq!(display_name(&names, 1), "截图.png (#2)");
+        assert_eq!(display_name(&names, 2), "图gnp.jpg");
+        assert_eq!(display_name(&names, 3), "shot_\u{FFFD}.jpg (#4)");
+        assert_eq!(display_name(&names, 4), "shot_\u{FFFD}.jpg (#5)");
+        assert_eq!(display_name(&names, 5), "#6");
+        assert_eq!(frame_controls(false, true, true), (false, false));
+        assert_eq!(frame_controls(true, true, true), (true, true));
     }
 }
