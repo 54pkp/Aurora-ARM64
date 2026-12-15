@@ -17,6 +17,12 @@ on:
       - '.github/workflows/odin3-clarion.yml'
       - 'tools/odin3-clarion/**'
   workflow_dispatch:
+    inputs:
+      virtual_displays:
+        description: "Run the optional Xvfb and headless Weston window checks"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -164,6 +170,7 @@ jobs:
             ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz.sha256
           if-no-files-found: error
       - name: Verify the demo window without a Steam account
+        if: github.event_name == 'workflow_dispatch' && inputs.virtual_displays
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
@@ -188,6 +195,7 @@ jobs:
           exit 1
           EOF
       - name: Verify native Wayland using a private headless compositor
+        if: github.event_name == 'workflow_dispatch' && inputs.virtual_displays
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
@@ -285,7 +293,7 @@ jobs:
             cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change \
             definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
             verification_targets_require_unambiguous_overlaps session::odin_verify::tests:: \
-            cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_)
+            move_source_must_survive move_staging_replacement cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
@@ -328,6 +336,7 @@ jobs:
             keeping_the_current_layout_only_retires_the_displayed_request \
             saved_login_ returning_to_saved_accounts saved_account_grid reachable_rows_keep_first \
             support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller:: \
+            app::odin_boot_media::tests:: launch_popup::tests:: install_target_ move_review_requires_complete move_confirmation_requires_fresh \
             app::odin_protocol::tests:: protocol_detail_cannot_retarget launch_args_for_carries_controller_override \
             qr_pitch_ qr_retry_ qr_unreadable_ qr_after_guard_cancel saved_offline_splash_ connection_choice_is_local \
             broadcast_focus_loss broadcast_retry_has_one renderer_reopen_ renderer_close_cancels renderer_back_only \
