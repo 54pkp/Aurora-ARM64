@@ -1,0 +1,260 @@
+//! Guide + X on a native game. Compose into a disposable, local draft and
+//! commit the entire string to the active Wayland field only on confirmation.
+//! This is independent of the Steamworks request-and-callback API.
+use super::super::{
+    Press,
+    osk::{self, OskInput, OskState},
+    paint,
+};
+use super::pinyin_probe;
+use crate::odin_layer::text::Status;
+use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use ui::{Theme, widgets as w};
+
+pub(super) struct Editor {
+    osk: OskState,
+    draft: String,
+    status: Status,
+    since: Option<f64>,
+    closed: bool,
+    submit: bool,
+    // Only advanced by the fixed demo destination in a virtual session.
+    exercise: Option<u8>,
+    budget: u8,
+}
+
+impl Editor {
+    pub(super) fn new() -> Self {
+        Self {
+            osk: OskState::game_draft(),
+            draft: String::new(),
+            status: Status::Waiting,
+            since: None,
+            closed: false,
+            submit: false,
+            exercise: None,
+            budget: 0,
+        }
+    }
+    pub(super) fn change(&mut self, status: Status) {
+        if self.status == status {
+            return;
+        }
+        self.since = None;
+        if self.status == Status::Active && status != Status::Active {
+            // The new field must not see the previous field's draft, even
+            // momentarily, and must not inherit a pending button release.
+            self.draft.clear();
+            self.osk.reset_focus();
+            self.submit = false;
+            self.exercise = None;
+        }
+        self.status = status;
+        self.closed |= status == Status::Lost;
+    }
+
+    pub(super) fn label(&self) -> Option<&'static str> {
+        if self.closed {
+            return None;
+        }
+        Some(match self.status {
+            Status::Waiting => "text-waiting",
+            Status::Busy => "text-busy",
+            Status::Protected => "text-protected",
+            Status::Unsupported => "text-unsupported",
+            Status::Lost => return None,
+            Status::Active => match (self.exercise, self.draft.as_str()) {
+                (Some(4), "你好游戏库") => "text-composed",
+                (Some(_), _) => "text-typing",
+                _ => "text-ready",
+            },
+        })
+    }
+
+    pub(super) fn take_submission(&mut self) -> Option<String> {
+        if self.submit && self.closed && self.status == Status::Active && !self.draft.is_empty() {
+            self.submit = false;
+            Some(std::mem::take(&mut self.draft))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn preview(&mut self, finish: bool) {
+        if self.closed || self.status != Status::Active {
+            return;
+        }
+        match (finish, self.exercise, self.draft.as_str()) {
+            (false, None, "") => {
+                self.exercise = Some(0);
+                self.budget = 160;
+            }
+            (true, Some(4), "你好游戏库") => {
+                self.exercise = Some(5);
+                self.budget = 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn demo_key(&mut self) -> Option<Press> {
+        if self.budget == 0 {
+            return None;
+        }
+        self.budget -= 1;
+        let (raw, _) = self.osk.demo_composition()?;
+        match (self.exercise?, self.draft.as_str(), raw) {
+            (0, "", "nihao") => {
+                self.exercise = Some(1);
+                Some(Press::Y)
+            }
+            (0, "", _) => pinyin_probe::letter(&self.osk, "nihao"),
+            (1, "你好", _) => {
+                self.exercise = Some(2);
+                pinyin_probe::letter(&self.osk, "youxiku")
+            }
+            (2, "你好", "youxiku") => {
+                self.exercise = Some(3);
+                Some(Press::Rt)
+            }
+            (2, "你好", _) => pinyin_probe::letter(&self.osk, "youxiku"),
+            (3, "你好游戏库", "") => {
+                self.exercise = Some(4);
+                None
+            }
+            (5, "你好游戏库", "") => Some(Press::Rt),
+            _ => None,
+        }
+    }
+
+    pub(super) fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, keys: &mut Vec<Press>) {
+        if self.closed {
+            return;
+        }
+        let p = ui.painter();
+        if self.status != Status::Active {
+            let elapsed = now - *self.since.get_or_insert(now);
+            if elapsed >= 2.3
+                || keys
+                    .iter()
+                    .any(|k| matches!(k, Press::B | Press::ToggleOsk | Press::Guide | Press::QuickAccess))
+            {
+                self.closed = true;
+                return;
+            }
+            keys.clear();
+            let msg = match self.status {
+                Status::Busy => t!("Another input method is already active."),
+                Status::Protected => t!("Use the game keyboard for this protected field."),
+                Status::Unsupported => t!("This window does not support Wayland text input."),
+                _ => t!("Select a text field in the game, then press Guide + X."),
+            };
+            let size = vec2((840.0 * s).min(screen.width() * 0.94), 78.0 * s);
+            let box_ = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 94.0 * s), size);
+            p.rect_filled(box_, paint::radius(16.0 * s), t.surface);
+            paint::line(
+                p,
+                box_.center(),
+                Align2::CENTER_CENTER,
+                msg,
+                w::font_semibold(22.0 * s),
+                t.text,
+                box_.width() - 30.0 * s,
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64((2.3 - elapsed).max(0.01)));
+            return;
+        }
+        self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
+        self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
+        if self.exercise.is_some()
+            && keys.is_empty()
+            && let Some(key) = self.demo_key()
+        {
+            keys.push(key);
+        }
+        if self.exercise.is_some_and(|step| step < 4) && self.budget > 0 {
+            ui.ctx().request_repaint();
+        }
+        let mut input = OskInput::default();
+        for press in keys.drain(..) {
+            if matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
+                self.closed = true;
+                return;
+            }
+            input.handle_press(press, false);
+        }
+        let top = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
+        let box_ = Rect::from_min_max(
+            pos2(screen.left(), (top - 92.0 * s).max(screen.top())),
+            pos2(screen.right(), top),
+        );
+        p.rect_filled(box_, 0.0, t.bg);
+        let caption = paint::line(
+            p,
+            pos2(box_.left() + 30.0 * s, box_.center().y),
+            Align2::LEFT_CENTER,
+            t!("Game keyboard"),
+            w::font_semibold(24.0 * s),
+            t.text,
+            box_.width() * 0.30,
+        );
+        let field = Rect::from_min_max(
+            pos2(caption.right() + 25.0 * s, box_.top() + 14.0 * s),
+            pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
+        );
+        p.rect_filled(field, paint::radius(12.0 * s), t.surface);
+        osk::paint_single_line_field(
+            p,
+            field.shrink2(vec2(18.0 * s, 2.0 * s)),
+            &self.draft,
+            t!("Enter text to insert into the game"),
+            w::font(23.0 * s),
+            t,
+            now,
+            true,
+            self.osk.caret,
+            self.osk.selected_all,
+        );
+        for action in osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input) {
+            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(1000), false);
+            if result.hide {
+                self.closed = true;
+                break;
+            }
+            if result.submitted && !self.draft.is_empty() {
+                self.submit = true;
+                self.closed = true;
+                break;
+            }
+            if result.changed {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn draft_is_never_replayed_on_field_change_or_after_delivery() {
+        for state in [Status::Protected, Status::Busy, Status::Lost, Status::Unsupported] {
+            let mut e = Editor::new();
+            e.change(Status::Active);
+            e.draft = "test".into();
+            e.submit = true;
+            e.change(state);
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+        }
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.draft = "你好".into();
+        e.submit = true;
+        assert!(e.take_submission().is_none());
+        e.closed = true;
+        assert_eq!(e.take_submission().as_deref(), Some("你好"));
+        assert_eq!(e.take_submission(), None);
+    }
+}

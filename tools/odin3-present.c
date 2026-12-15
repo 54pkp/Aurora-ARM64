@@ -33,6 +33,7 @@
 #include <wayland-egl.h>
 #include "xdg-shell-client.h"
 #include "presentation-time-client.h"
+#include "text-input-client.h"
 
 #define NS INT64_C(1000000000)
 enum { WIDTH = 1920, HEIGHT = 1080 };
@@ -121,6 +122,89 @@ static void mode(void *data, struct wl_output *out, uint32_t flags, int32_t w,
     (void)data; (void)out; (void)flags; (void)w; (void)h; (void)refresh;
 }
 
+/* Synthetic text sink for the private headless fixture only. Do not read
+ * the seat's keyboard, surrounding text, clipboard or any real window. */
+static bool text_probe, protected_field, text_enabled, received, accepted;
+static struct wl_seat *text_seat;
+static struct zwp_text_input_manager_v3 *text_manager;
+
+static void text_capabilities(void *data, struct wl_seat *seat, uint32_t capabilities)
+{
+    (void)data; (void)seat; (void)capabilities;
+}
+
+static void text_enter(void *data, struct zwp_text_input_v3 *input, struct wl_surface *target)
+{
+    (void)data;
+    if (target != surface || text_enabled)
+        fail("unexpected_text_focus");
+    text_enabled = true;
+    zwp_text_input_v3_enable(input);
+    zwp_text_input_v3_set_content_type(input,
+        protected_field ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA : ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+        protected_field ? ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD : ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+    zwp_text_input_v3_set_cursor_rectangle(input, 60, 72, 680, 48);
+    zwp_text_input_v3_commit(input);
+    puts("{\"input\":\"entered\"}");
+    fflush(stdout);
+}
+
+static void text_leave(void *data, struct zwp_text_input_v3 *input, struct wl_surface *target)
+{
+    (void)data; (void)input;
+    if (target != surface)
+        fail("unexpected_text_leave");
+    text_enabled = false;
+    puts("{\"input\":\"left\"}");
+    fflush(stdout);
+}
+
+static void text_preedit(void *data, struct zwp_text_input_v3 *input,
+                         const char *text, int32_t begin, int32_t end)
+{
+    (void)data; (void)input; (void)begin; (void)end;
+    if (text && *text)
+        fail("uncommitted_text_received");
+}
+
+static void text_receive(void *data, struct zwp_text_input_v3 *input, const char *text)
+{
+    (void)data; (void)input;
+    if (!text_enabled || protected_field || received || !text || strcmp(text, "你好游戏库"))
+        fail("invalid_text_commit");
+    received = true;
+}
+
+static void text_delete(void *data, struct zwp_text_input_v3 *input, uint32_t before, uint32_t after)
+{
+    (void)data; (void)input; (void)before; (void)after;
+    fail("unexpected_text_deletion");
+}
+
+static void text_done(void *data, struct zwp_text_input_v3 *input, uint32_t serial)
+{
+    (void)data; (void)input; (void)serial;
+    if (received && !accepted) {
+        accepted = true;
+        puts("{\"input\":\"accepted\"}");
+        fflush(stdout);
+    }
+}
+
+static void text_start(void)
+{
+    static const struct zwp_text_input_v3_listener events = {
+        .enter = text_enter, .leave = text_leave, .preedit_string = text_preedit,
+        .commit_string = text_receive, .delete_surrounding_text = text_delete, .done = text_done
+    };
+    if (!text_seat || !text_manager)
+        fail("text_input_missing");
+    struct zwp_text_input_v3 *input =
+        zwp_text_input_manager_v3_get_text_input(text_manager, text_seat);
+    if (!input || zwp_text_input_v3_add_listener(input, &events, NULL) < 0)
+        fail("text_input_setup");
+}
+
 static void global(void *data, struct wl_registry *registry, uint32_t id,
                    const char *name, uint32_t version)
 {
@@ -128,7 +212,14 @@ static void global(void *data, struct wl_registry *registry, uint32_t id,
     static const struct wl_output_listener outputs = { .geometry = geometry, .mode = mode };
     static const struct xdg_wm_base_listener wm_events = { .ping = ping };
     static const struct wp_presentation_listener clock_events = { .clock_id = clock_id };
-    if (!compositor && !strcmp(name, wl_compositor_interface.name)) {
+    if (text_probe && !text_manager && !strcmp(name, zwp_text_input_manager_v3_interface.name)) {
+        text_manager = wl_registry_bind(registry, id, &zwp_text_input_manager_v3_interface, 1);
+    } else if (text_probe && !text_seat && !strcmp(name, wl_seat_interface.name)) {
+        static const struct wl_seat_listener seat_events = { .capabilities = text_capabilities };
+        text_seat = wl_registry_bind(registry, id, &wl_seat_interface, 1);
+        if (!text_seat || wl_seat_add_listener(text_seat, &seat_events, NULL) < 0)
+            fail("text_seat_setup");
+    } else if (!compositor && !strcmp(name, wl_compositor_interface.name)) {
         compositor = wl_registry_bind(registry, id, &wl_compositor_interface,
                                       version >= 2 ? 2 : 1);
     } else if (pre_rotate && !strcmp(name, wl_output_interface.name)) {
@@ -574,6 +665,12 @@ int main(int argc, char **argv)
     int warmup = argc > 3 ? number(argv[3], 0, 1200) : 30;
     bool isolated = enabled("AURORA_ISOLATED_PROBE");
     pre_rotate = enabled("AURORA_PROBE_PRE_ROTATE");
+    text_probe = enabled("AURORA_PROBE_TEXT");
+    protected_field = enabled("AURORA_PROBE_PROTECTED");
+    if (text_probe && (!isolated || !enabled("AURORA_PROBE_HOLD") ||
+        access("/dev/input", F_OK) == 0 || access("/dev/dri/card1", F_OK) == 0 ||
+        !getenv("XDG_RUNTIME_DIR") || strcmp(getenv("XDG_RUNTIME_DIR"), "/tmp/run")))
+        fail("text_sink_requires_virtual_fixture");
     const char *socket_name = getenv("WAYLAND_DISPLAY");
     if ((!isolated && !enabled("AURORA_ALLOW_PHYSICAL_PROBE")) ||
         !socket_name || !*socket_name || getenv("WAYLAND_SOCKET"))
@@ -605,6 +702,8 @@ int main(int argc, char **argv)
     if (isolated && enabled("AURORA_PROBE_HOLD")) {
         if (samples[n + warmup - 1].state != PRESENTED)
             fail("no_static_frame");
+        if (text_probe)
+            text_start();
         alarm(46);
         puts("{\"stationary\":true,\"fullscreen\":true}");
         fflush(stdout);

@@ -77,6 +77,14 @@ Valve 将[客户端语言](https://partner.steamgames.com/doc/api/ISteamUtils#Ge
 
 `--rehearse --pinyin` 在离线演示的游戏库搜索框演练固定词组。测试只允许请求下一步，按真实焦点几何逐步移动方向键并选键，用页码和字段状态验收。报告中没有输入或候选词。仅显式测试截图会显示固定样例。
 
+`e1be3b5` 在同一台 Odin 3 的隔离 Sway GLES2 60 Hz、Sway Vulkan 和 KWin 120 Hz 上完成 21 步拼音演练及 36 步长语言列表往返。拼音测试依次检查 52、61、77 个临时文件和程序标准错误，没有匹配固定样例的原文或 JSON 转义串。此检查限于临时用户目录和日志，不能推断实际游戏保存了什么。
+
+### 游戏内手动入口
+
+[游戏键盘](../apps/desktop/src/bigpicture/odin/game_keyboard.rs) 通过 [Sway 窗口核对](../apps/desktop/src/odin_sway/text_target.rs) 和 [Wayland 输入法](../apps/desktop/src/odin_layer/text.rs) 处理 Guide＋X。仅在 Aurora 专用 Sway 会话支持原生全屏游戏，要求应用实现 text-input-v3、激活普通输入框，并位于当前游戏的启动分组。输入层不获取键盘焦点。先在本地草稿选词，再显式确认插入整个字符串。提交前确认同一焦点、窗口和输入法激活周期。没有输入框、已占用、密码或隐藏字段均不回退到全局粘贴。失焦时丢弃草稿。启动 Aurora 前设 `AURORA_GAME_KEYBOARD=0` 可单独停用，内置键盘仍保留。
+
+[固定测试窗口](../tools/odin3-present.c) 在虚拟 Sway 使用 `--rehearse --text submit|cancel|change|protected|absent` 核对实际收取次数、焦点和关闭。只在临时根目录和虚拟输出带固定演示参数时接受测试阶段。Steamworks 请求回调、XWayland、Wine 等需独立验证。
+
 ## 游戏键盘复现方案
 
 1. **先做无存档的测试程序。** 针对本仓库支持的每个接口版本核对参数、返回值、回调编号、结构布局、对齐、尾零和两个关闭方法。用独立样例分别触发对话框、浮动和手动路径。公开页面未说明的行为保留为待测项。旧版缺少的方法不插入接口表。

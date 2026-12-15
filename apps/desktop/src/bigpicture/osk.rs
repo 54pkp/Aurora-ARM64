@@ -33,6 +33,7 @@ pub struct OskState {
     pub cyrillic: bool,
     chinese_layout: bool,
     pinyin_enabled: bool,
+    game_draft: bool,
     pinyin: super::pinyin::Pinyin,
     pub shift: bool,
     pub caps: bool,
@@ -68,6 +69,7 @@ impl Default for OskState {
             cyrillic: false,
             chinese_layout: false,
             pinyin_enabled: false,
+            game_draft: false,
             pinyin: Default::default(),
             shift: false,
             caps: false,
@@ -99,6 +101,12 @@ impl Default for OskState {
 }
 
 impl OskState {
+    /// A local, single-line game draft has no system clipboard, tabs or
+    /// launcher function-key actions. Those caps offer editing actions instead.
+    pub(super) fn game_draft() -> Self {
+        Self { game_draft: true, ..Default::default() }
+    }
+
     /// A key can be committed on release. A release from the previous field,
     /// layout or composition must never type into a new one.
     fn discard_presses(&mut self) {
@@ -1178,6 +1186,9 @@ fn draw_panel(
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
     let pinyin_enabled = state.pinyin_enabled;
     let chinese_layout = state.chinese_layout;
+    let draft = state.game_draft;
+    let composing = pinyin_enabled && !state.pinyin.is_empty();
+    let commit_label = if !composing { None } else if state.pinyin.candidates().is_empty() { Some("输入字母") } else { Some("选首词") };
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
@@ -1229,13 +1240,13 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 1usize, 0usize)),
         x1[0],
-        if shift { "⇧ Tab" } else { "Tab" },
+        if draft { "End" } else if shift { "⇧ Tab" } else { "Tab" },
         None,
         None,
         if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier },
-        KeyOp::Action(OverlayAction::Tab),
-        Some(KeyOp::Action(OverlayAction::BackTab)),
-        Some("⇧ Tab"),
+        KeyOp::Action(if draft { OverlayAction::End } else { OverlayAction::Tab }),
+        (!draft).then_some(KeyOp::Action(OverlayAction::BackTab)),
+        (!draft).then_some("⇧ Tab"),
     );
     for (ci, (lo, hi, _)) in r1.iter().enumerate() {
         let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
@@ -1275,7 +1286,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 2usize, 12usize)),
         x2[12],
-        go_label,
+        commit_label.unwrap_or(go_label),
         None,
         Some("R2"),
         CapStyle::Accent,
@@ -1310,11 +1321,11 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
         x4[0],
-        "Fn",
+        if draft { "Home" } else { "Fn" },
         None,
         None,
         if master_bar { CapStyle::ActiveModifier } else { CapStyle::Utility },
-        KeyOp::ToggleMasterBar,
+        if draft { KeyOp::Action(OverlayAction::Home) } else { KeyOp::ToggleMasterBar },
         None,
         None,
     );
@@ -1332,7 +1343,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 2usize)),
         x4[2],
-        t!("Space"),
+        commit_label.unwrap_or_else(|| t!("Space")),
         None,
         Some("Y"),
         CapStyle::Char,
@@ -1365,18 +1376,18 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 5usize)),
         x4[5],
-        t!("Paste"),
+        if draft { t!("Select all") } else { t!("Paste") },
         None,
         None,
         CapStyle::Modifier,
-        KeyOp::Action(OverlayAction::Paste),
+        KeyOp::Action(if draft { OverlayAction::SelectAll } else { OverlayAction::Paste }),
         None,
         None,
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
         x4[6],
-        t!("Hide"),
+        if composing { "取消拼音" } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some("B"),
         CapStyle::Modifier,

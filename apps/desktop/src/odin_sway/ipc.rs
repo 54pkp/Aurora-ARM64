@@ -44,6 +44,10 @@ async fn request(s: &mut UnixStream, kind: u32, body: &str) -> Result<Value> {
     Ok(value)
 }
 
+pub(super) async fn window_tree(s: &mut UnixStream) -> Result<Value> {
+    request(s, GET_TREE, "").await
+}
+
 pub(super) struct Events {
     stream: UnixStream,
     commands: UnixStream,

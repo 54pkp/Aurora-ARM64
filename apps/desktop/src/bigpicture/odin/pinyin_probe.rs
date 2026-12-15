@@ -7,6 +7,7 @@ use egui::Id;
 enum Input {
     Type(&'static str),
     SelectSecond,
+    Layout,
     Button(Press),
 }
 
@@ -31,6 +32,10 @@ const STEPS: &[(Input, &str, &str, &str, usize)] = &[
     (Button(Rt), "ime-enter", "你好游戏库", "", 0),
     (Button(B), "ime-hide", "你好游戏库", "", 0),
     (Button(ToggleOsk), "ime-reopen", "你好游戏库", "", 0),
+    (Type("shi"), "ime-switching", "你好游戏库", "shi", 1),
+    (Input::Layout, "ime-english", "你好游戏库", "", 0),
+    (Input::Layout, "ime-cyrillic", "你好游戏库", "", 0),
+    (Input::Layout, "ime-chinese", "你好游戏库", "", 0),
     (Button(ToggleOsk), "ime-done", "你好游戏库", "", 0),
 ];
 
@@ -39,6 +44,20 @@ pub(super) struct Trial {
     done: usize,
     running: bool,
     budget: u8,
+}
+
+pub(super) fn letter(osk: &super::super::osk::OskState, text: &str) -> Option<Press> {
+    let (raw, _) = osk.demo_composition()?;
+    let ch = text.strip_prefix(raw)?.chars().next()?;
+    let target = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        .iter()
+        .enumerate()
+        .find_map(|(r, keys)| keys.find(ch).map(|c| Id::unique(("bp-osk-k", r + 1, c + 1))))?;
+    if osk.focus.current == Some(target) {
+        Some(Press::A)
+    } else {
+        osk.focus.demo_direction(target).map(Press::Move)
+    }
 }
 
 impl Trial {
@@ -78,14 +97,8 @@ impl Trial {
         let target = match STEPS[self.done].0 {
             Button(key) => return Some(key),
             SelectSecond => Id::unique(("bp-osk-pinyin", 3usize)),
-            Type(text) => {
-                let (raw, _) = bp.osk.demo_composition()?;
-                let ch = text.strip_prefix(raw)?.chars().next()?;
-                ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(r, keys)| keys.find(ch).map(|c| Id::unique(("bp-osk-k", r + 1, c + 1))))?
-            }
+            Type(text) => return bp.osk_open().then(|| letter(&bp.osk, text)).flatten(),
+            Input::Layout => Id::unique(("bp-osk-k", 4usize, 1usize)),
         };
         if !bp.osk_open() {
             return None;
@@ -104,7 +117,12 @@ impl Trial {
             if bp.osk_open() == open
                 && (!open || bp.osk.focus.current.is_some())
                 && bp.library_query == query
-                && bp.osk.demo_composition() == Some((raw, page))
+                && match label {
+                    "ime-english" | "ime-cyrillic" => {
+                        bp.osk.demo_composition().is_none() && bp.osk.cyrillic == (label == "ime-cyrillic")
+                    }
+                    _ => bp.osk.demo_composition() == Some((raw, page)),
+                }
             {
                 self.done += 1;
                 self.running = false;

@@ -12,6 +12,8 @@ mod bridge;
 pub(crate) use bridge::guard;
 mod damage;
 mod gate;
+mod game_keyboard;
+use crate::odin_sway::text_target::Owner;
 pub(crate) mod language_probe;
 mod pinyin_probe;
 mod plumber;
@@ -41,6 +43,7 @@ enum ProbeEvent {
     PanelInfo,
     Language(bool),
     Pinyin,
+    Text(bool),
     Preview(&'static str),
 }
 
@@ -61,6 +64,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     {
         return None;
     }
+    let text = env::var("AURORA_TEXT_FIXTURE").as_deref() == Ok("1")
+        && env::var("HOME").as_deref() == Ok("/tmp/home") && !Path::new("/dev/dri/card1").exists();
     let pinyin = env::var("AURORA_PINYIN_FIXTURE").as_deref() == Ok("1")
         && env::var("HOME").as_deref() == Ok("/tmp/home") && !Path::new("/dev/dri/card1").exists();
     let language = language_probe::enabled();
@@ -83,6 +88,10 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
                         b"sysmem" => "sysmem",
                         _ => "review",
                     })
+                } else if text && &buf[..len] == b"text" {
+                    ProbeEvent::Key(Press::ToggleOsk)
+                } else if text && matches!(&buf[..len], b"compose" | b"insert") {
+                    ProbeEvent::Text(&buf[..len] == b"insert")
                 } else if pinyin && &buf[..len] == b"ime" {
                     ProbeEvent::Pinyin
                 } else if language && matches!(&buf[..len],b"lang" | b"lang-up") {
@@ -127,15 +136,16 @@ struct Drawer {
     sheet: Box<BigPicture>,
     lsfg_fixture: bool,
     ime: pinyin_probe::Trial,
+    editor: Option<game_keyboard::Editor>,
     started: Instant,
     last_label: Option<&'static str>,
     damage: damage::Damage,
 }
 
 impl Drawer {
-    fn open(main: &Context, app: &SteamApp, press: Press) -> std::io::Result<Self> {
+    fn open(main: &Context, app: &SteamApp, press: Press, keyboard: Option<Owner>) -> std::io::Result<Self> {
         let started = Instant::now();
-        let host = Host::open(main.clone())?;
+        let host = Host::open(main.clone(), keyboard)?;
         let ctx = Context::default();
         let t = &app.prefs.theme;
         egui_extras::install_image_loaders(&ctx);
@@ -167,7 +177,8 @@ impl Drawer {
             dirty: true,
             next,
             events: vec![],
-            keys: vec![press],
+            keys: if keyboard.is_some() { vec![] } else { vec![press] },
+            editor: keyboard.map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
             lsfg_fixture: false,
             ime: Default::default(),
@@ -190,6 +201,12 @@ impl Drawer {
                 Ok(Message::Ready) => {
                     self.slot = true;
                     self.mapped |= self.submitted;
+                }
+                Ok(Message::Text(status)) => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.change(status);
+                        self.dirty = true;
+                    }
                 }
                 Ok(Message::Input(e)) => {
                     self.events.push(e);
@@ -260,6 +277,11 @@ impl Drawer {
         let mut transitioned = false;
         let mut out = self.ctx.run_ui(raw, |ui| {
             transitioned = false;
+            if let Some(editor) = &mut self.editor {
+                let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
+                editor.frame(ui, screen, s, &app.prefs.theme, now, &mut self.keys);
+                return;
+            }
             if bp.surface == PictureSurface::Pages {
                 bp.queued.append(&mut self.keys);
                 bp.frame(app, ui, actions);
@@ -330,7 +352,9 @@ impl Drawer {
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);
-        let label = if !bp.active {
+        let label = if let Some(editor) = &self.editor {
+            editor.label()
+        } else if !bp.active {
             None
         } else if bp.menu.is_some() {
             Some("guide")
@@ -380,6 +404,11 @@ impl Drawer {
         }
         if label.is_none() {
             self.closing = true;
+            if let Some(text) = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission)
+                && self.host.commit_text(text)
+            {
+                return true;
+            }
             self.host.close();
             return true;
         }
@@ -489,6 +518,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         drawer.dirty = true;
                     }
                 }
+                ProbeEvent::Text(finish) => {
+                    if let Some(drawer) = &mut state.drawer
+                        && !drawer.closing
+                        && let Some(editor) = &mut drawer.editor
+                    {
+                        editor.preview(finish);
+                        drawer.dirty = true;
+                    }
+                }
                 ProbeEvent::Pinyin => {
                     if let Some(drawer) = &mut state.drawer {
                         pinyin_probe::Trial::start(drawer);
@@ -575,14 +613,24 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 drawer.keys.push(key);
                 drawer.dirty = true;
             }
-        } else if key == Press::ToggleOsk {
-            // No active text sink: return the held pad immediately. Never
-            // convert a missing target into a Guide press or a global paste.
-            if let Some(bridge) = &mut layer.controller {
-                bridge.notify(plumber::CLOSED);
-            }
-        } else if (probe || target != Playback::Idle) && matches!(key, Press::Guide | Press::QuickAccess) {
-            match Drawer::open(main, app, key) {
+        } else if (probe || target != Playback::Idle) && matches!(key, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
+            let keyboard = if key == Press::ToggleOsk {
+                if probe {
+                    Some(Owner::Demo)
+                } else if let Some(id) = target.profile()
+                    && std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0")
+                {
+                    Some(Owner::Game(id))
+                } else {
+                    if let Some(bridge) = &mut layer.controller {
+                        bridge.notify(plumber::CLOSED);
+                    }
+                    continue;
+                }
+            } else {
+                None
+            };
+            match Drawer::open(main, app, key, keyboard) {
                 Ok(drawer) => layer.drawer = Some(drawer),
                 Err(e) => {
                     eprintln!("aurora-layer: failed to start: {e}");

@@ -16,6 +16,7 @@ use tokio::time::timeout;
 pub(crate) mod color;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
+pub(crate) mod text_target;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELPER: &str = "--odin-sway-ready";

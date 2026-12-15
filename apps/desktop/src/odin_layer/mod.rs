@@ -2,6 +2,8 @@
 //! stop seeing the layer when it closes, including if the frontend goes away.
 mod egl;
 mod seat;
+pub(crate) mod text;
+use crate::odin_sway::text_target::{Guard, Owner};
 
 use std::{
     io::{self, Write},
@@ -56,17 +58,23 @@ pub(crate) enum Message {
     Configure([u32; 2]),
     Ready,
     Input(egui::Event),
+    Text(text::Status),
     Closed,
+}
+
+enum Work {
+    Render(Frame),
+    Commit(String),
 }
 
 pub(crate) struct Host {
     pub events: Receiver<Message>,
-    frames: SyncSender<Frame>,
+    frames: SyncSender<Work>,
     wake: UnixStream,
 }
 
 impl Host {
-    pub fn open(repaint: egui::Context) -> io::Result<Self> {
+    pub fn open(repaint: egui::Context, keyboard: Option<Owner>) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
         let (frames, receiver) = mpsc::sync_channel(1);
         let (wake, socket) = UnixStream::pair()?;
@@ -79,11 +87,16 @@ impl Host {
             size: None,
             clock_id: None,
             seat: Default::default(),
+            text: None,
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
             let mut state = state;
-            if let Err(e) = worker(&mut state, socket, receiver) {
-                eprintln!("aurora-layer: {e}");
+            if let Err(e) = worker(&mut state, socket, receiver, keyboard) {
+                if keyboard.is_some() {
+                    eprintln!("aurora-layer: private game keyboard unavailable");
+                } else {
+                    eprintln!("aurora-layer: {e}");
+                }
             }
             state.send(Message::Closed);
         })?;
@@ -91,7 +104,11 @@ impl Host {
     }
 
     pub fn submit(&mut self, frame: Frame) -> bool {
-        self.frames.try_send(frame).is_ok() && self.wake.write_all(&[1]).is_ok()
+        self.frames.try_send(Work::Render(frame)).is_ok() && self.wake.write_all(&[1]).is_ok()
+    }
+
+    pub fn commit_text(&mut self, text: String) -> bool {
+        self.frames.try_send(Work::Commit(text)).is_ok() && self.wake.write_all(&[1]).is_ok()
     }
 
     // Keep the receiver alive until the worker has released the EGL surface,
@@ -115,6 +132,7 @@ struct State {
     size: Option<[u32; 2]>,
     clock_id: Option<u32>,
     seat: seat::Input,
+    text: Option<text::Session>,
 }
 
 impl State {
@@ -219,20 +237,37 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> fo
     }
 }
 
-fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> Result<()> {
+fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keyboard: Option<Owner>) -> Result<()> {
     use std::io::Read;
-    let conn = Connection::connect_to_env()?;
+    let (target, conn) = if let Some(owner) = keyboard {
+        Guard::connect(owner)?
+    } else {
+        (None, Connection::connect_to_env()?)
+    };
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&q, 1..=5, ())?;
     let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
-    let _seat = seat::bind(&globals, &q);
+    let seat = seat::bind(&globals, &q);
+    if target.is_some() {
+        let session = text::Session::bind(&globals, seat.as_ref(), &q);
+        state.send(Message::Text(session.status()));
+        state.text = Some(session);
+    } else if keyboard.is_some() {
+        state.send(Message::Text(text::Status::Unsupported));
+    }
     let surface = compositor.create_surface(&q, ());
-    let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, "aurora-game-menu".into(), &q, ());
+    let namespace = if keyboard.is_some() { "aurora-game-keyboard" } else { "aurora-game-menu" };
+    let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, namespace.into(), &q, ());
     layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
     layer.set_size(0, 0);
     layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    // Taking keyboard focus would deactivate the game's text-input-v3 field.
+    layer.set_keyboard_interactivity(if keyboard.is_some() {
+        KeyboardInteractivity::None
+    } else {
+        KeyboardInteractivity::Exclusive
+    });
     // The first commit must be empty. No EGL surface until configure/ack.
     surface.commit();
     let mut renderer = None;
@@ -291,8 +326,20 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Frame>) -> R
             if wake.read(&mut [0])? == 0 {
                 break;
             }
-            let Ok(frame) = frames.try_recv() else {
-                break;
+            let frame = match frames.try_recv() {
+                Err(_) => break,
+                Ok(Work::Render(frame)) => frame,
+                Ok(Work::Commit(value)) => {
+                    if let Some(target) = &target && target.unchanged() {
+                        // Drain pending focus/deactivation events first, then
+                        // use the input method's current done serial exactly once.
+                        queue.roundtrip(state)?;
+                        if !state.closed && state.text.as_mut().is_some_and(|t| t.commit(value)) {
+                            conn.flush()?;
+                        }
+                    }
+                    break;
+                }
             };
             let size = state.size.ok_or("frame before configure")?;
             if renderer.is_none() {

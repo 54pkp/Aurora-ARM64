@@ -102,6 +102,7 @@ class Trial(unittest.TestCase):
             "--color",
             "--language",
             "--pinyin",
+            "--text=submit",
             "--virtual-hz=60",
         ):
             with (

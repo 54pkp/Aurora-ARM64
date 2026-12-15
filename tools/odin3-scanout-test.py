@@ -451,11 +451,14 @@ def stress_trial(args, app, pad, log, out, game_log, env):
     server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
     result = {"intervals": {}, "cycles": []}
     game = None
+    alternate = None
 
     def live():
         require(app.poll() is None, "demo exited early")
         if game is not None:
             require(game.poll() is None, "static surface exited early")
+        if alternate is not None:
+            require(alternate.poll() is None, "second text target exited")
         require(os.fstat(log.fileno()).st_size < 2**22, "oversized trace")
 
     def sample(phase):
@@ -471,10 +474,23 @@ def stress_trial(args, app, pad, log, out, game_log, env):
         }
 
     def send(key, label):
+        nonlocal alternate
         live()
         cursor = os.fstat(log.fileno()).st_size
         start = time.monotonic_ns()
-        if key:
+        if key == b"focus-away":
+            require(
+                args.text == "change" and alternate is None, "unexpected second window"
+            )
+            alternate = targets.enter_context(
+                running(
+                    ["/app/odin3-present", str(args.hz), "10", "4"],
+                    env=dict(env, AURORA_PROBE_HOLD="1", AURORA_PROBE_TEXT="1"),
+                    stdout=other,
+                    stderr=game_log,
+                )
+            )
+        elif key:
             pad.send(key)
         prefix = "ui" if label == "closed" else "present"
         pattern = re.compile(rf"aurora-layer-{prefix}: {label} (\d+)\n".encode("ascii"))
@@ -487,7 +503,10 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 return int(at[1])
 
         try:
-            at = ready(matched, 5.5 if not key or key == b"ime" else 1.5)
+            at = ready(
+                matched,
+                6.5 if not key or key in (b"ime", b"compose", b"focus-away") else 1.5,
+            )
         except RuntimeError as error:
             trace = os.pread(log.fileno(), 2**18, cursor)
             labels = re.findall(rb"aurora-layer-probe: ([a-z-]+)", trace)
@@ -507,12 +526,21 @@ def stress_trial(args, app, pad, log, out, game_log, env):
     time.sleep(0.8)
     if not args.pages:
         sample("launcher")
-    with running(
-        ["/app/odin3-present", str(args.hz), "10", "4"],
-        env=dict(env, AURORA_PROBE_HOLD="1"),
-        stdout=out,
-        stderr=game_log,
-    ) as surface:
+    with (
+        contextlib.ExitStack() as targets,
+        tempfile.TemporaryFile() as other,
+        running(
+            ["/app/odin3-present", str(args.hz), "10", "4"],
+            env=dict(
+                env,
+                AURORA_PROBE_HOLD="1",
+                AURORA_PROBE_TEXT=str(int(bool(args.text) and args.text != "absent")),
+                AURORA_PROBE_PROTECTED=str(int(args.text == "protected")),
+            ),
+            stdout=out,
+            stderr=game_log,
+        ) as surface,
+    ):
         game = surface
 
         def stationary():
@@ -546,6 +574,27 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 ],
             ]
             check = None
+            if args.text:
+                # The only game and replacement are fixed, disposable sinks.
+                # The socket carries stage names, never button IDs or text.
+                if args.text in ("absent", "protected"):
+                    notice = (
+                        "text-waiting" if args.text == "absent" else "text-protected"
+                    )
+                    routes = [[(b"text", notice), (None, "closed")]]
+                else:
+                    final = {
+                        "submit": b"insert",
+                        "cancel": b"back",
+                        "change": b"focus-away",
+                    }[args.text]
+                    routes = [
+                        [
+                            (b"text", "text-ready"),
+                            (b"compose", "text-composed"),
+                            (final, "closed"),
+                        ]
+                    ]
             if args.pinyin:
                 routes = [
                     [
@@ -571,6 +620,10 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                                 "enter",
                                 "hide",
                                 "reopen",
+                                "switching",
+                                "english",
+                                "cyrillic",
+                                "chinese",
                                 "done",
                             )
                         ),
@@ -676,7 +729,11 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                                 "lang-uk",
                             )
                         )
-                        and (not args.pinyin or step in (4, 7, 10, 14, 15, 18))
+                        and (
+                            not args.pinyin
+                            or step in (4, 7, 10, 14, 15, 18, 20, 21, 22)
+                        )
+                        and (not args.text or label != "closed")
                     ):
                         subprocess.run(
                             [
@@ -691,7 +748,44 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         )
                 ready(released, 1)
                 result["cycles"].append(inspect_process(app.pid)[0])
-            if args.pinyin:
+            if args.text:
+
+                def events(f):
+                    return re.findall(
+                        rb'\{"input":"([a-z]+)"\}', os.pread(f.fileno(), 4096, 0)
+                    )
+
+                def complete():
+                    live()
+                    return (args.text != "submit" or b"accepted" in events(out)) and (
+                        args.text != "change" or b"entered" in events(other)
+                    )
+
+                ready(complete, 2)
+                primary = events(out)
+                secondary = events(other)
+                require(
+                    primary.count(b"accepted") == int(args.text == "submit"),
+                    "unexpected insert count",
+                )
+                require(
+                    primary.count(b"entered") >= int(args.text != "absent"),
+                    "input did not focus",
+                )
+                require(
+                    (b"left" in primary) == (args.text == "change"),
+                    "unexpected game focus change",
+                )
+                require(
+                    b"accepted" not in secondary, "draft reached replacement window"
+                )
+                result["text"] = {
+                    "case": args.text,
+                    "accepted": primary.count(b"accepted"),
+                    "focus_lost": b"left" in primary,
+                    "second_focused": b"entered" in secondary,
+                }
+            if args.pinyin or args.text:
                 require(
                     os.environ.get("HOME") == "/tmp/home", "private keyboard test only"
                 )
@@ -761,6 +855,15 @@ def client(args):
         log = stack.enter_context(tempfile.TemporaryFile())
         game_log = stack.enter_context(tempfile.TemporaryFile())
         out = stack.enter_context(tempfile.TemporaryFile())
+        scope = {}
+        if args.text:
+            sockets = [p for p in RUNTIME.glob("sway-ipc.*.sock") if p.is_socket()]
+            require(len(sockets) == 1, "private Sway IPC required")
+            scope.update(
+                AURORA_TEXT_FIXTURE="1",
+                SWAYSOCK=str(sockets[0]),
+                AURORA_SWAY_PID=os.environ["AURORA_STRESS_COMPOSITOR"],
+            )
         app = stack.enter_context(
             running(
                 [PACKAGE / "launch-aurora"],
@@ -772,6 +875,7 @@ def client(args):
                     AURORA_COLOR_FIXTURE=str(int(args.color)),
                     AURORA_LANGUAGE_FIXTURE=str(int(args.language)),
                     AURORA_PINYIN_FIXTURE=str(int(args.pinyin)),
+                    **scope,
                 ),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -1087,6 +1191,7 @@ def switches(args):
         + (["--color"] if args.color else [])
         + (["--language"] if args.language else [])
         + (["--pinyin"] if args.pinyin else [])
+        + (["--text", args.text] if args.text else [])
         + (["--flips"] if args.flips else [])
         + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
         + (["--control"] if args.control else [])
@@ -1752,6 +1857,11 @@ def main():
         help="verify the native plugin panel with virtual data",
     )
     p.add_argument(
+        "--text",
+        choices=("submit", "cancel", "change", "protected", "absent"),
+        help="private Sway text-input-v3 window, no keystrokes or clipboard",
+    )
+    p.add_argument(
         "--pinyin",
         action="store_true",
         help="type through the controller keyboard in offline demo library search",
@@ -1788,6 +1898,20 @@ def main():
         ),
         "flip correlation needs an isolated Sway panel lab",
     )
+    if args.text:
+        require(
+            args.compositor in ("sway", "sway-vk")
+            and not (
+                args.panel
+                or args.language
+                or args.lsfg
+                or args.color
+                or args.flips
+                or args.pinyin
+            ),
+            "text input is virtual Sway only",
+        )
+        args.pages = True
     if args.pinyin:
         require(
             not (args.panel or args.language or args.lsfg or args.color or args.flips),

@@ -361,6 +361,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "windows 0.62.2",
  "windows-sys 0.61.2",
