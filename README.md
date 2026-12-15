@@ -10,9 +10,9 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 15 Dec 2026, 12:37 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 15 Dec 2026, 13:37 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
-The ARM64 package, native Wayland interface, internal display scanout under specific conditions and original Decky plugin interfaces have run on the handheld. **A full session with a real game still needs verification.** Keep your current launcher available. Aurora requires confirmation each time it needs to open the official Steam UI.
+**TUNIC and VVVVVV both reached their menus on the handheld.** The player confirmed controller input in both games. The official Steam interface stayed closed. Keep your existing launcher available while we work on SD card discovery, fullscreen behavior and Steamworks compatibility.
 
 <a name="整体进度"></a>
 
@@ -20,27 +20,27 @@ The ARM64 package, native Wayland interface, internal display scanout under spec
 
 **Desktop feature port.** [19 upstream features](docs/odin3-core-coverage.zh-CN.md) have an entry point or implementation on ARM64. These range from sign-in and library management to game launch and cloud saves. Full workflows still need testing. Upstream lists Remote Play and Game Recording as unsupported.
 
-**Handheld game mode.** [Build `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) recorded 1,327 passing Rust test runs and 3 ignored. Both the [Sway virtual display](https://github.com/54pkp/Aurora-ARM64/actions/runs/49539068595) and [Decky VM](https://github.com/54pkp/Aurora-ARM64/actions/runs/49539049236) passed. The isolated handheld test passed five host scenarios, including rejection of duplicate calls.
+**Handheld game mode.** The [physical test](docs/odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测) used [build `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) with the Gamescope WSI layer disabled and Simplified Chinese selected. The [newer build](https://github.com/54pkp/Aurora-ARM64/actions/runs/49551085447) adds a check for late SD mounts and keeps launch progress in the main window. The ARM64 test suite failed on a Pinyin candidate selection case. This build has not been deployed.
 
-**On the built-in screen**, Aurora ran full screen under Sway at 120 Hz. KWin could not report the panel mode and Sway did not confirm menu presentation within one second. This run cannot rank direct scanout performance. Sign-in and controller setup timed out. We checked the installations and executables for VVVVVV and TUNIC. Both title screens remain unverified.
+**On the built-in screen**, the display ran at 120 Hz under Sway after a reboot. This run did not measure game frame rates or direct scanout. VVVVVV required manual storage refresh and window placement. TUNIC loaded the existing Valve client library, but Steam API initialization failed. Achievements, online play and cloud sync remain unverified.
 
 <!-- odin3-progress:begin -->
 
-**12/118 acceptance checks passed (10.2%).** 77 in development, 10 untested and 19 with known gaps.
+**12/118 acceptance checks passed (10.2%).** 80 in development, 4 untested and 22 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Builds, sessions and rollback | 7 | 2 | 3 | 2 | 0 |
-| Wayland, direct scanout and HDR | 23 | 8 | 13 | 1 | 1 |
+| Builds, sessions and rollback | 7 | 2 | 3 | 1 | 1 |
+| Wayland, direct scanout and HDR | 23 | 8 | 14 | 0 | 1 |
 | Accounts, offline mode and Chinese support | 11 | 0 | 11 | 0 | 0 |
 | Home, library and installation | 11 | 0 | 11 | 0 | 0 |
-| Game launch, overlay and cloud saves | 17 | 0 | 10 | 6 | 1 |
+| Game launch, overlay and cloud saves | 17 | 0 | 12 | 2 | 3 |
 | Controllers and in-game keyboard | 5 | 0 | 5 | 0 | 0 |
 | System controls, performance and suspend | 9 | 0 | 8 | 1 | 0 |
 | Store, social features and community | 8 | 0 | 8 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 2 | 3 | 0 | 1 |
 | Plugin features and interoperability | 21 | 0 | 5 | 0 | 16 |
-| **Total** | 118 | 12 | 77 | 10 | 19 |
+| **Total** | 118 | 12 | 80 | 4 | 22 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
@@ -52,14 +52,14 @@ The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-
 
 | Module | Current evidence | Next check |
 | --- | --- | --- |
-| [Builds and sessions](docs/odin3-wayland.zh-CN.md) | [Build `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) includes English and Chinese quick starts. Both archives passed [package checks](tools/odin3-bundle-check/README.zh-CN.md). The Sway and Decky tests used the same release. | Cold boot, failed upgrade, rollback and logout |
+| [Builds and sessions](docs/odin3-wayland.zh-CN.md) | Cold boot entered Chinese Aurora on the 120 Hz internal panel using stock Sway. A previous session change caused a black screen and display timeouts. | Recheck session switching, rollback and logout |
 | [Direct scanout](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | In a Sway Vulkan hardware rotation test, the panel scanned out 149/149 frames directly before the menu opened, 0/105 while open and 213/213 after closing. | Repeat on KWin and compare game frame times and power on the physical display |
 | [Auto HDR and frame generation](docs/odin3-hdr.zh-CN.md) | Both Sway Vulkan and KWin advertised PQ input on virtual outputs. The plugin menu returned focus with LSFG and SGSR enabled together. | Verify panel color, generated frames and direct scanout in the same run |
 | [Accounts and language](docs/odin3-keyboard-research.zh-CN.md) | QR sign-in worked on an earlier build. The new [offline picker](apps/desktop/src/bigpicture/login.rs) preserves the default account. Offline Pinyin supports phrases and paging with history off by default. Each game keeps its own language. | Reconnect offline accounts and test game naming fields |
-| [Library and storage](docs/odin3-library.zh-CN.md) | Press Y at Home to manage a game. [Choose a copy](apps/desktop/src/bigpicture/slot.rs) when both drives have it. Legacy collections stay local. Manual shortcut import preserves launch options and never writes back to Steam. | Interrupt an update, remount the SD card and verify both libraries. Whole-game recovery after power loss is unverified. |
-| [Launching games](docs/odin3-launch-check.zh-CN.md) | The new [launch checks](crates/client/src/launch.rs) retain the chosen volume through a cloud conflict. Cancelling preparation prevents late work from starting the game. A running game has its own stop action. | Test *VVVVVV* on SD and *TUNIC* on internal storage through the title screen, controls, menu and exit |
+| [Library and storage](docs/odin3-library.zh-CN.md) | Press Y at Home to manage a game. [Choose a copy](apps/desktop/src/bigpicture/slot.rs) when both drives have it. Legacy collections stay local. Manual shortcut import preserves launch options and never writes back to Steam. Refreshing storage found 109 games on the SD card after a late mount. The [startup fix](apps/desktop/src/app/odin_boot_media.rs) watches for missing configured cards for up to 90 seconds. | Retest discovery on cold boot and after card removal |
+| [Launching games](docs/odin3-launch-check.zh-CN.md) | VVVVVV ran through FEX and TUNIC through Proton 11 ARM64. Both accepted controller input and exited. VVVVVV needed window adjustments. TUNIC reported a Steam API initialization failure. | Automatic fullscreen, menu handoff and Steamworks integration |
 | [Windows game components](crates/steamclient/src/lib.rs) | Aurora’s 32-bit and 64-bit Windows components each passed 33 offline tests on a previous revision. The ARM64 release omits both DLLs. An [offline verifier](tools/odin3-guest-pair.py) now checks paired files against build records. | Check host compatibility and per-game selection before testing under Proton |
-| [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | The new [layout picker](apps/desktop/src/bigpicture/screens/controller_layout.rs) previews local profiles. Confirmed changes apply to the game across accounts on this device. Duplicate device IDs cannot receive test vibration. | Physical buttons, touch, rumble, reconnect and input handoff |
+| [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | Aurora opened the temporary InputPlumber controller after reboot. The player confirmed directional input in TUNIC and A in VVVVVV. | Test hotplug, remapping, touch, vibration and focus return |
 | [System controls and suspend](docs/odin3-resume.zh-CN.md) | Aurora listens to logind. Synthetic tests cover wake input, keyboard cancellation, audio and brightness readback. | Verify the controller, focus, audio and screen after suspend and under load |
 | [Cloud saves](docs/odin3-cloud-chat.zh-CN.md) | A remounted SD card with matching filenames cannot clear another card’s pending save just by matching the cloud copy. Viewing pending saves never starts an upload. | Test conflicts and cancellation with isolated saves on both drives |
 | [Store and community](docs/odin3-core-coverage.zh-CN.md) | Group chat tracks visible messages. An unresolved cart edit stays pending after a failed refresh. The new [family copy picker](apps/desktop/src/bigpicture/manage/family_copy.rs) compares DLC before asking for explicit confirmation to update Steam. | Check reconnect, browser handoff and notifications using test data |

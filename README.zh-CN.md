@@ -10,35 +10,35 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-15 20:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-15 21:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
-目前已在掌机上验证 ARM64 整包、原生 Wayland 界面、特定条件下的内屏直出和原装 Decky 插件界面。**尚未完成真实游戏从启动到退出的整轮验收**，建议保留原有的日常启动入口。当前构建不会自动打开官方 Steam 界面。
+**《TUNIC》和《VVVVVV》都已在掌机上进入菜单，玩家确认两款游戏的手柄输入有效。** 测试期间官方 Steam 界面保持关闭。SD 卡识别、全屏切换和 Steamworks 兼容仍需完善，建议保留原有启动入口。
 
 ## 整体进度
 
 **上游功能移植**方面，[19 项上游功能](docs/odin3-core-coverage.zh-CN.md)在 ARM64 源码中已有入口或实现，涵盖登录、库管理、游戏启动和云存档等。各项完整流程仍需验收。上游明确未支持远程畅玩和游戏录制。
 
-**掌机游戏模式**按下表单独验收。[构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) 的 Rust 测试累计通过 1,327 次，跳过 3 次。[Sway 虚拟屏](https://github.com/54pkp/Aurora-ARM64/actions/runs/49539068595)和 [Decky 虚拟机](https://github.com/54pkp/Aurora-ARM64/actions/runs/49539049236)均通过。掌机隔离环境也通过了 5 个宿主场景，包括拒绝重复调用。
+**掌机游戏模式**的[实体屏复测](docs/odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测)使用[构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552)，临时禁用 Gamescope WSI 图层并指定简体中文。[新版构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49551085447)增加了对 SD 卡延迟挂载的检测，并把启动进度放入主窗口。ARM64 测试中有一项拼音选词用例失败，新版尚未部署到掌机。
 
-**实体屏测试**中，Aurora 已在 Sway 下以 120 Hz 全屏显示。KWin 读取面板模式失败，Sway 未在一秒内确认菜单呈现，本轮无法比较直出性能。账号连接和手柄初始化均超时，《VVVVVV》和《TUNIC》仅核对了安装位置和可执行文件，尚未验证标题画面。
+**实体屏测试**中，重启后 Sway 以 120 Hz 驱动内屏，未测量游戏帧率或直出率。《VVVVVV》需要手动刷新存储并调整窗口。《TUNIC》加载了已有的 Valve 客户端库，但 Steam API 初始化失败。成就、联机和云同步尚未验证。
 
 <!-- odin3-progress:begin -->
 
-**整体验收进度为 12/118（10.2%）。** 另有 77 项开发中，10 项待测，19 项存在已知缺口。
+**整体验收进度为 12/118（10.2%）。** 另有 80 项开发中，4 项待测，22 项存在已知缺口。
 
 | 模块 | 合计 | 实机已验证 | 开发中 | 未测 | 缺口 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 构建、会话与回退 | 7 | 2 | 3 | 2 | 0 |
-| Wayland、直出与 HDR | 23 | 8 | 13 | 1 | 1 |
+| 构建、会话与回退 | 7 | 2 | 3 | 1 | 1 |
+| Wayland、直出与 HDR | 23 | 8 | 14 | 0 | 1 |
 | 账号、离线与中文 | 11 | 0 | 11 | 0 | 0 |
 | 首页、游戏库与安装 | 11 | 0 | 11 | 0 | 0 |
-| 游戏启动、叠加层与云存档 | 17 | 0 | 10 | 6 | 1 |
+| 游戏启动、叠加层与云存档 | 17 | 0 | 12 | 2 | 3 |
 | 手柄与游戏内键盘 | 5 | 0 | 5 | 0 | 0 |
 | 系统、性能与休眠 | 9 | 0 | 8 | 1 | 0 |
 | 商店、社交与社区 | 8 | 0 | 8 | 0 | 0 |
 | Decky Loader 与界面宿主 | 6 | 2 | 3 | 0 | 1 |
 | 插件功能与跨插件配合 | 21 | 0 | 5 | 0 | 16 |
-| **合计** | 118 | 12 | 77 | 10 | 19 |
+| **合计** | 118 | 12 | 80 | 4 | 22 |
 
 按[游戏模式验收清单](docs/odin3-game-mode.zh-CN.md)逐行等权统计。只有整行通过才计入分子，含明确标注的掌机隔离测试。另列的 7 条历史基线与构建记录不参与计算。该比例衡量验证覆盖率，无法推算剩余工时或可玩游戏比例。
 
@@ -50,14 +50,14 @@
 
 | 模块 | 已实现或已观察到的行为 | 下一项验收 |
 | --- | --- | --- |
-| [构建与会话](docs/odin3-wayland.zh-CN.md) | [构建 `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) 附中英文快速入门，基础包和掌机测试整包均通过[归档检查](tools/odin3-bundle-check/README.zh-CN.md)。Sway 与 Decky 使用同一构建产物 | 冷启动、升级失败回退、注销与会话恢复 |
+| [构建与会话](docs/odin3-wayland.zh-CN.md) | 重启后通过标准 Sway 进入 120 Hz 中文界面。此前切换会话曾导致内屏黑屏和显示提交超时 | 复测会话切换、回退和注销 |
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。新[离线选择器](apps/desktop/src/bigpicture/login.rs)保留原默认账号。离线拼音支持整词和翻页，默认不记历史。游戏沿用各自语言 | 验证离线账号重连和游戏命名框 |
-| [游戏库与存储](docs/odin3-library.zh-CN.md) | 在首页按 Y 管理游戏，双库安装时可[选择副本](apps/desktop/src/bigpicture/slot.rs)。无账号标记的旧收藏仅在本机查看。手动导入快捷方式保留启动参数，不写回 Steam | 中断更新、重挂 SD 卡并核验两个库。断电后整款游戏的恢复仍待验证 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 新的[启动检查](crates/client/src/launch.rs)在云冲突处理期间保留选中的卷。准备阶段可取消后续启动，已运行的游戏有独立停止操作 | 先测 SD 卡上的《VVVVVV》和机身的《TUNIC》，验证标题画面、手柄、快捷菜单、退出 |
+| [游戏库与存储](docs/odin3-library.zh-CN.md) | 在首页按 Y 管理游戏，双库安装时可[选择副本](apps/desktop/src/bigpicture/slot.rs)。无账号标记的旧收藏仅在本机查看。手动导入快捷方式保留启动参数，不写回 Steam SD 卡挂载晚于首次扫描。手动刷新后识别 109 款游戏。[启动修复](apps/desktop/src/app/odin_boot_media.rs)对缺失的已配置移动库监听挂载事件，最长 90 秒 | 复测冷启动、拔卡与重挂载 |
+| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 《VVVVVV》经 FEX 启动，《TUNIC》经 Proton 11 ARM64 启动。两者手柄有效，退出后无残留游戏分组。前者需手动处理分屏，后者 Steam API 初始化失败 | 自动全屏、游戏内菜单、Steamworks 兼容 |
 | [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | Aurora 自研的 32 位和 64 位 Windows 组件在较早版本中各通过 33 项离线测试，常规 ARM64 包未包含这两份 DLL。新增[离线工具](tools/odin3-guest-pair.py)比对配对文件、架构与来源记录 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
-| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 新增[布局选择器](apps/desktop/src/bigpicture/screens/controller_layout.rs)可预览本机配置。确认修改后，本机各账号按游戏共用该偏好。设备标识重复时禁用振动测试 | 实体按键、触控、震动、重连和游戏间输入交接 |
+| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 重启后 Aurora 自动打开 InputPlumber 临时手柄，实测《TUNIC》方向键和《VVVVVV》A 键有效 | 热插拔、重映射、触控、震动和焦点归还 |
 | [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind 休眠通知。模拟测试覆盖唤醒后首击、键盘取消、音量和亮度回读 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
 | [云存档](docs/odin3-cloud-chat.zh-CN.md) | 更换 SD 卡后，即使新卡同名存档与云端一致，也会复核原待传版本。查看待传列表不会启动上传 | 用两个库的隔离样本检查冲突处理和取消 |
 | [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 群聊按可见消息确认已读。购物车刷新失败时保留未确认变更。新的[家庭副本选择页](apps/desktop/src/bigpicture/manage/family_copy.rs)先对比 DLC，玩家确认后才向 Steam 提交 | 用测试数据复核重连、网页跳转和通知 |
