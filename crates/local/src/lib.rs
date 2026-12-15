@@ -104,6 +104,8 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     };
     let mut libraries = library_folders(&root)?;
     for lib in extra_libraries() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !lib.join("steamapps").is_dir() { continue; }
         if !libraries.iter().any(|l| same_path(l, &lib)) {
             libraries.push(lib);
         }
@@ -126,13 +128,15 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     odin_storage::remember_libraries(&libraries);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut incomplete_scans: Vec<_> = install_locations(&root, None).into_iter()
-        .filter(|path| path != &root && !libraries.contains(path))
+    let (configured, config_ok) = checked_locations(&root, None);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut incomplete_scans: Vec<_> = configured.into_iter()
+        .filter(|path| !libraries.contains(path) || (!config_ok && path == &root))
         .collect();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut games: Vec<InstalledGame> = libraries.iter().flat_map(|lib| {
         let (rows, complete) = scan_rows(lib, false);
-        if !complete { incomplete_scans.push(lib.clone()); }
+        if !complete && !incomplete_scans.contains(lib) { incomplete_scans.push(lib.clone()); }
         rows
     }).collect();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -191,9 +195,25 @@ fn libraries_file() -> Option<PathBuf> {
 /// Never use these unfiltered paths for scanning, automatic selection or writes.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub fn install_locations(root: &Path, selected: Option<&Path>) -> Vec<PathBuf> {
-    let doc = root.is_absolute().then(|| read_vdf(&root.join("steamapps/libraryfolders.vdf")).ok()).flatten();
-    let extras = libraries_file().and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
-    odin_storage::configured_roots(root, doc.as_ref(), &extras, selected)
+    checked_locations(root, selected).0
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn checked_locations(root: &Path, selected: Option<&Path>) -> (Vec<PathBuf>, bool) {
+    let mut complete = true;
+    let doc = if root.is_absolute() {
+        match read_vdf(&root.join("steamapps/libraryfolders.vdf")) {
+            Ok(value) => Some(value),
+            Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => { complete = false; None }
+        }
+    } else { None };
+    let extras = match libraries_file().map(fs::read_to_string) {
+        Some(Ok(text)) => text,
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        _ => { complete = false; String::new() }
+    };
+    (odin_storage::configured_roots(root, doc.as_ref(), &extras, selected), complete)
 }
 
 /// Remember an explicitly confirmed, already existing extra library. Do not
@@ -481,11 +501,16 @@ fn scan_rows(lib: &Path, ownership: bool) -> (Vec<InstalledGame>, bool) {
             complete = false;
             continue;
         }
-        match parse_manifest(&entry.path(), lib, ownership) {
+        // Parse tools before filtering on ARM. A malformed game must not
+        // be counted as a valid, intentionally hidden tool.
+        let strict = ownership || cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        match parse_manifest(&entry.path(), lib, strict) {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Ok(Some(g)) if name != format!("appmanifest_{}.acf", g.app_id) => complete = false,
+            Ok(Some(g)) if g.app_id == 0 || name != format!("appmanifest_{}.acf", g.app_id) => complete = false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Ok(Some(g)) if !ownership && is_tool(g.app_id, &g.name) => {}
             Ok(Some(g)) => games.push(g),
-            Ok(None) if ownership => complete = false,
+            Ok(None) if strict => complete = false,
             Ok(None) => {}
             Err(err) => {
                 complete = false;

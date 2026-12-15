@@ -1191,7 +1191,11 @@ fn prepare_apps_targets(
 // removing an interrupted operation's files. Track exclusive creation and
 // forget each temporary name as soon as it has been published.
 #[derive(Default)]
-struct Created(Vec<PathBuf>);
+struct Created(
+    Vec<PathBuf>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Vec<(PathBuf, fs::File)>,
+);
 impl Created {
     fn create<T>(&mut self, path: &Path, result: std::io::Result<T>) -> std::io::Result<T> {
         let value = result?;
@@ -1199,9 +1203,31 @@ impl Created {
         Ok(value)
     }
     fn publish(&mut self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let pinned = fs::File::open(src)?;
         rename_new(src, dst)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.1.push((dst.to_owned(), pinned));
         self.0.retain(|p| p != src);
         Ok(())
+    }
+    fn rollback(&self, path: &Path, directory: bool) {
+        // A late manifest collision does not authorize removing a replacement
+        // at the previously published name. Keep the old inode pinned.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some((_, pin)) = self.1.iter().find(|(p, _)| p == path) else { return };
+            let (Ok(old), Ok(now)) = (pin.metadata(), fs::symlink_metadata(path)) else { return };
+            if old.dev() != now.dev() || old.ino() != now.ino() || now.is_dir() != directory {
+                return;
+            }
+        }
+        if directory {
+            let _ = remove_tree_safe(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
     }
     fn owns(&self, path: &Path) -> bool {
         self.0.iter().any(|p| p == path)
@@ -1276,7 +1302,7 @@ impl StagedInstall {
         if let (Some(sws), Some(dws)) = (&self.stage_ws, &targets.dst_ws_content)
             && let Err(e) = self.created.publish(sws, dws)
         {
-            let _ = remove_tree_safe(&targets.dst_dir);
+            self.created.rollback(&targets.dst_dir, true);
             self.cleanup();
             return Err(format!("could not finalize workshop {}: {e}", dws.display()));
         }
@@ -1284,20 +1310,20 @@ impl StagedInstall {
             && let Err(e) = self.created.publish(sws_acf, dws_acf)
         {
             if let Some(dws) = &targets.dst_ws_content {
-                let _ = remove_tree_safe(dws);
+                self.created.rollback(dws, true);
             }
-            let _ = remove_tree_safe(&targets.dst_dir);
+            self.created.rollback(&targets.dst_dir, true);
             self.cleanup();
             return Err(format!("could not finalize workshop manifest {}: {e}", dws_acf.display()));
         }
         if let Err(e) = self.created.publish(&self.stage_manifest, &targets.dst_manifest) {
             if let Some(dws_acf) = &targets.dst_ws_acf {
-                let _ = fs::remove_file(dws_acf);
+                self.created.rollback(dws_acf, false);
             }
             if let Some(dws) = &targets.dst_ws_content {
-                let _ = remove_tree_safe(dws);
+                self.created.rollback(dws, true);
             }
-            let _ = remove_tree_safe(&targets.dst_dir);
+            self.created.rollback(&targets.dst_dir, true);
             self.cleanup();
             return Err(format!("could not finalize manifest {}: {e}", targets.dst_manifest.display()));
         }
@@ -1974,7 +2000,7 @@ pub fn backup_selected(
     ensure_not_exists_or_symlink(&pinned, "backup folder")?;
     let stage = pinned.with_file_name(format!(".aurora-export-{}-{}", game.app_id, next_temp_tag()));
     fs::create_dir(&stage).map_err(|e| format!("could not create backup folder: {e}"))?;
-    let result = (|| {
+    let result: Result<BackupReport, String> = (|| {
         let mut report = backup_game(game, &stage, progress)?;
         check().map_err(|e| e.to_string())?;
         if progress.cancel.load(Ordering::Relaxed) {
@@ -1988,18 +2014,17 @@ pub fn backup_selected(
     if result.is_err() {
         let _ = remove_tree_safe(&stage);
     }
-    result
+    let report = result?;
+    parent.destination(dest).map_err(|e| e.to_string())?;
+    Ok(report)
 }
 
 fn publish_backup(artifacts: &[(PathBuf, PathBuf, bool)]) -> Result<(), String> {
+    let mut published = Created::default();
     for (index, (source, dest, _)) in artifacts.iter().enumerate() {
-        if let Err(e) = rename_new(source, dest) {
+        if let Err(e) = published.publish(source, dest) {
             for (_, moved, directory) in artifacts[..index].iter().rev() {
-                if *directory {
-                    let _ = remove_tree_safe(moved);
-                } else {
-                    let _ = fs::remove_file(moved);
-                }
+                published.rollback(moved, *directory);
             }
             return Err(format!("could not finalize {}: {e}", dest.display()));
         }
@@ -2169,6 +2194,11 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
             return Err(format!("refusing symlink at {}", steamapps_sub.display()));
         }
         if m.is_dir() {
+            // A nested Aurora export must be selected as an Aurora export.
+            // Never treat a visible (or unreadable) index as a legacy ACF set.
+            if backup_entry(&steamapps_sub.join("aurora-backup.json"))?.is_some() {
+                return Err("The backup changed. Select the backup folder again.".into());
+            }
             search_roots.push(steamapps_sub);
         }
     }
@@ -2183,6 +2213,9 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
                 continue;
             };
             let Ok(id) = id_str.parse::<AppId>() else { continue };
+            if id == 0 {
+                return Err("The backup changed. Select the backup folder again.".into());
+            }
             let acf_path = entry.path();
             let (parsed_id, game_name, install_dir, build_id, _, acf_bytes) = parse_and_validate_acf(&acf_path, Some(id))?;
             let common_candidate = root.join("common").join(&install_dir);
@@ -2205,10 +2238,8 @@ fn find_standard_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
             let ws_root = root.join("workshop");
             let mut ws_acf = None;
             let mut ws_content_dir = None;
-            if let Some(wm) = backup_entry(&ws_root)?
-                && !crate::is_symlink_or_reparse(&wm)
-                && wm.is_dir()
-            {
+            if backup_entry(&ws_root)?.is_some() {
+                ensure_real_dir(&ws_root, "backup workshop")?;
                 let wp = ws_root.join(format!("appworkshop_{parsed_id}.acf"));
                 if backup_entry(&wp)?.is_some() {
                     let _ = ensure_real_file(&wp, "workshop manifest")?;
@@ -2268,7 +2299,38 @@ fn inspect_backup_layout(backup_dir: &Path) -> Result<BackupLayout, String> {
 
 /// Inspect a backup folder quickly for UI confirmation before restoring.
 pub fn inspect_backup(backup_dir: &Path) -> Result<BackupInfo, String> {
-    Ok(backup_info(&inspect_backup_layout(backup_dir)?))
+    inspected_info(backup_dir, &inspect_backup_layout(backup_dir)?)
+}
+
+// Keep confirmation cheap. A legacy ACF does not identify which source
+// directories were selected, and may be identical on two removable volumes.
+fn inspected_info(_root: &Path, layout: &BackupLayout) -> Result<BackupInfo, String> {
+    let info = backup_info(layout);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let info = {
+        use std::os::unix::fs::MetadataExt;
+        let (game, workshop) = match layout {
+            BackupLayout::Aurora { game_dir, ws_content_dir, .. }
+            | BackupLayout::Standard { game_dir, ws_content_dir, .. } => (game_dir, ws_content_dir),
+        };
+        let mut hash = Sha256::new();
+        hash.update(info.metadata_digest);
+        for path in [Some(_root), Some(game.as_path()), workshop.as_deref()].into_iter().flatten() {
+            let dir = ensure_real_dir(path, "backup source")?;
+            let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+            if !meta.is_dir() {
+                return Err("The backup changed. Select the backup folder again.".into());
+            }
+            hash.update(dir.as_os_str().as_encoded_bytes());
+            hash.update([0]);
+            hash.update(meta.dev().to_le_bytes());
+            hash.update(meta.ino().to_le_bytes());
+            hash.update(meta.ctime().to_le_bytes());
+            hash.update(meta.ctime_nsec().to_le_bytes());
+        }
+        BackupInfo { metadata_digest: hash.finalize().into(), ..info }
+    };
+    Ok(info)
 }
 
 fn backup_info(layout: &BackupLayout) -> BackupInfo {
@@ -2313,18 +2375,28 @@ pub fn restore_selected(
     backup_dir: &Path, dst_library: &Path, progress: &Progress,
     info: &BackupInfo, target: &crate::odin_storage::LibraryId,
 ) -> Result<RestoreReport, String> {
-    use crate::odin_storage::{GameTarget, recheck};
+    use crate::odin_storage::{GameTarget, StorageError, recheck};
     use std::os::fd::AsRawFd;
     let pinned = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
     let apps = PathBuf::from(format!("/proc/self/fd/{}", pinned.steamapps().as_raw_fd()));
-    restore_game_checked(backup_dir, dst_library, progress, Some(info), Some(&apps), |peak| {
+    let report = restore_game_checked(backup_dir, dst_library, progress, Some(info), Some(&apps), |peak| {
+        // These are the checks before directory creation and before publication.
+        // A missing payload does not release another manifest's folder claim.
+        if peak.is_none() && crate::move_owners(dst_library)?.iter().any(|g| {
+            g.app_id == info.app_id || g.install_dir.file_name() == Some(std::ffi::OsStr::new(&info.install_dir))
+        }) {
+            return Err(StorageError::Occupied.to_string());
+        }
         let current = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
         current.check_game(&info.install_dir, GameTarget::Fresh).map_err(|e| e.to_string())?;
         if peak.is_some() {
             current.space().require_peak(peak).map_err(|e| e.to_string())?;
         }
         Ok(())
-    })
+    })?;
+    let current = recheck(dst_library, Some(target)).map_err(|e| e.to_string())?;
+    current.check_game(&info.install_dir, GameTarget::Existing).map_err(|e| e.to_string())?;
+    Ok(report)
 }
 
 /// The worker must validate the exact layout it will use. Check the selected
@@ -2335,7 +2407,7 @@ fn restore_game_checked(
 ) -> Result<RestoreReport, String> {
     let layout = inspect_backup_layout(backup_dir)?;
     if let Some(info) = expected {
-        if &backup_info(&layout) != info {
+        if &inspected_info(backup_dir, &layout)? != info {
             return Err("The backup changed. Select the backup folder again.".into());
         }
         check(Some(info.total_bytes))?;
@@ -2344,6 +2416,12 @@ fn restore_game_checked(
     let canon_backup = ensure_real_dir(backup_dir, "backup folder")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
 
+    let confirm_source = |()| -> Result<(), String> {
+        if let Some(info) = expected && &inspect_backup(backup_dir)? != info {
+            return Err("The backup changed. Select the backup folder again.".into());
+        }
+        Ok(())
+    };
     let prepare = |app_id: AppId, folder: &str, ws_acf: bool, ws_content: bool| {
         if let Some(apps) = anchor {
             prepare_apps_targets(apps.to_owned(), canon_dst_lib.join("steamapps"), app_id, folder, ws_acf, ws_content)
@@ -2455,6 +2533,7 @@ fn restore_game_checked(
                 Ok(())
             })();
 
+            let stage_res = stage_res.and_then(confirm_source);
             check(None)?;
             if let Err(e) = stage_res {
                 staged.cleanup();
@@ -2533,6 +2612,7 @@ fn restore_game_checked(
                 Ok(())
             })();
 
+            let stage_res = stage_res.and_then(confirm_source);
             check(None)?;
             if let Err(e) = stage_res {
                 staged.cleanup();
@@ -2903,6 +2983,31 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn restore_rollback_leaves_replaced_public_names_untouched() {
+        let root = temp_root("restore-replaced");
+        for directory in [false, true] {
+            let stage = root.join("stage");
+            let published = root.join("published");
+            let saved = root.join("saved");
+            let mut files = Created::default();
+            if directory { fs::create_dir(&stage).unwrap(); } else { fs::write(&stage, b"own").unwrap(); }
+            files.publish(&stage, &published).unwrap();
+            fs::rename(&published, &saved).unwrap();
+            if directory { fs::create_dir(&published).unwrap(); }
+            let other = if directory { published.join("late") } else { published.clone() };
+            fs::write(&other, b"another installation").unwrap();
+            files.rollback(&published, directory);
+            assert_eq!(fs::read(&other).unwrap(), b"another installation");
+            if !directory {
+                fs::remove_file(&published).unwrap();
+                fs::remove_file(&saved).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn backup_reservation_and_rollback_preserve_other_artifacts() {
         let root = temp_root("backup-reservation");
@@ -3046,6 +3151,57 @@ mod tests {
         assert_eq!(scanned[0].app_id, 1145360);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn restore_confirmation_follows_the_selected_legacy_tree() {
+        let root = temp_root("restore-reselect");
+        let source = root.join("source");
+        let backup = source.join("steamapps");
+        let game = make_test_game(&source, 42, "Demo", "Demo", false);
+        let expected = inspect_backup(&backup).unwrap();
+        fs::rename(&game.install_dir, backup.join("Demo")).unwrap();
+        let swapped = inspect_backup(&backup).unwrap();
+        assert_ne!(expected, swapped);
+        let result = restore_game_checked(&backup, &root, &Progress::default(), Some(&expected), None, |_| {
+            panic!("a changed source must fail before writing")
+        });
+        assert!(result.is_err());
+        let dest = root.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let result = restore_game_checked(&backup, &dest, &Progress::default(), Some(&swapped), None, |peak| {
+            if peak.is_some() && dest.join("steamapps/common").is_dir() {
+                fs::write(backup.join("aurora-backup.json"), b"invalid").unwrap();
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!dest.join("steamapps/common/Demo").exists());
+        assert!(!dest.join("steamapps/appmanifest_42.acf").exists());
+        assert_eq!(fs::read(backup.join("Demo/readme.txt")).unwrap(), b"hello aurora");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn restore_other_owner_and_unreadable_rows_are_not_free_space() {
+        let root = temp_root("restore-owners");
+        let source = root.join("source");
+        let dest = root.join("dest");
+        let backup = source.join("steamapps");
+        make_test_game(&source, 42, "Demo", "Demo", false);
+        let expected = inspect_backup(&backup).unwrap();
+        let other = make_test_game(&dest, 43, "Demo", "Other", false);
+        fs::remove_dir_all(&other.install_dir).unwrap();
+        let (id, _) = crate::odin_storage::preview(&dest, None).unwrap();
+        let r = restore_selected(&backup, &dest, &Progress::default(), &expected, &id);
+        assert_eq!(r.unwrap_err(), crate::odin_storage::StorageError::Occupied.to_string());
+        fs::write(dest.join("steamapps/appmanifest_43.acf"), b"\"AppState\" {}").unwrap();
+        assert!(!crate::scan_rows(&dest, false).1);
+        assert!(crate::move_owners(&dest).is_err());
+        assert!(!other.install_dir.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
