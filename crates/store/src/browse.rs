@@ -60,7 +60,7 @@ impl StoreClient {
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
             "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true }
         });
-        let req = self.http.get(format!("{API}/IStoreBrowseService/GetItems/v1/")).query(&[("input_json", input.to_string())]);
+        let req = self.http()?.get(format!("{API}/IStoreBrowseService/GetItems/v1/")).query(&[("input_json", input.to_string())]);
         let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
         Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
     }
@@ -85,7 +85,7 @@ impl StoreClient {
 
     async fn tag_list(&self, language: &str) -> Result<HashMap<u32, String>> {
         let resp: Envelope<RawTags> = self
-            .http
+            .http()?
             .get(format!("{API}/IStoreService/GetTagList/v1/"))
             .query(&[("language", language)])
             .send()
@@ -107,7 +107,7 @@ impl StoreClient {
             result: i32,
         }
         let resp: Envelope<Raw> = self
-            .http
+            .http()?
             .get(format!("{API}/ISteamUserStats/GetNumberOfCurrentPlayers/v1/"))
             .query(&[("appid", id.to_string())])
             .send()
@@ -121,7 +121,7 @@ impl StoreClient {
     /// Latest news and patch notes for a game.
     pub async fn news(&self, id: AppId, count: u32) -> Result<Vec<NewsItem>> {
         let resp: RawNewsEnvelope = self
-            .http
+            .http()?
             .get(format!("{API}/ISteamNews/GetNewsForApp/v2/"))
             .query(&[("appid", id.to_string()), ("count", count.to_string()), ("maxlength", "400".into())])
             .send()

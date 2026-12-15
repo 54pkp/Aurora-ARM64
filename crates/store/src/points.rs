@@ -99,7 +99,7 @@ impl StoreClient {
         if let Some(c) = cursor {
             q.push(("cursor".into(), c.to_string()));
         }
-        let raw: Raw = self.http.get(API).query(&q).send().await?.error_for_status()?.json().await?;
+        let raw: Raw = self.http()?.get(API).query(&q).send().await?.error_for_status()?.json().await?;
         Ok(page(raw.response))
     }
 }

@@ -69,8 +69,8 @@ class GuideTests(unittest.TestCase):
     def test_preview_commands_and_runtime_notes_match(self):
         self.generate()
         for name, lang, notes in (
-            (EN, "en", ("offline", "preferences", "request artwork", "falls back")),
-            (ZH, "zh-CN", ("离线", "读取设置", "请求封面", "没有有效选择")),
+            (EN, "en", ("offline", "temporary preferences", "block remote artwork", "falls back")),
+            (ZH, "zh-CN", ("离线", "临时设置", "停用在线封面", "没有有效选择")),
         ):
             text = (self.out / name).read_text("utf-8")
             self.assertEqual(re.findall(r"```sh\n(.*?)\n```", text, re.S), [

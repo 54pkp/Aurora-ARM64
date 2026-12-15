@@ -142,7 +142,7 @@ def test(ui, probe, info, server, client):
         env.update(AURORA_WAYLAND_SESSION="probe", AURORA_ISOLATED_PROBE="1", AURORA_MENU_PROBE="1",
                    AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1", AURORA_LAYER_TRACE="1", AURORA_MENU_TCG="1")
         info["stage"] = "wayland"
-        with start([str(app / "launch-aurora")], env, client) as aurora:
+        with start([str(app / "launch-aurora")], dict(env, TMPDIR=env["HOME"]), client) as aurora:
             wait(lambda: b"Aurora: native Wayland viewport confirmed" in ui["read"](client),
                  180, aurora, compositor)
             info["stage"] = "ready"

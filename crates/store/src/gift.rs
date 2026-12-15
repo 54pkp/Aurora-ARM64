@@ -38,21 +38,21 @@ pub struct GiftCheck {
 impl StoreClient {
     /// The two-letter country on someone's public profile (its flag), if set.
     pub async fn profile_country(&self, steam_id: u64) -> Result<Option<String>> {
-        let html = self.http.get(format!("https://steamcommunity.com/profiles/{steam_id}")).send().await?.error_for_status()?.text().await?;
+        let html = self.http()?.get(format!("https://steamcommunity.com/profiles/{steam_id}")).send().await?.error_for_status()?.text().await?;
         Ok(html.split("countryflags/").nth(1).and_then(|rest| rest.split('.').next()).filter(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic())).map(|c| c.to_lowercase()))
     }
 
     /// The game's price before discounts in a country: (cents, currency).
     pub async fn base_price(&self, app: AppId, country: &str) -> Result<Option<(u64, String)>> {
         let url = format!("https://store.steampowered.com/api/appdetails?appids={app}&cc={country}&filters=price_overview");
-        let v: serde_json::Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
+        let v: serde_json::Value = self.http()?.get(url).send().await?.error_for_status()?.json().await?;
         let p = &v[app.to_string()]["data"]["price_overview"];
         Ok(p["initial"].as_u64().zip(p["currency"].as_str().map(str::to_string)))
     }
 
     /// Units of each currency per US dollar (free public rates, no key).
     pub async fn usd_rates(&self) -> Result<HashMap<String, f64>> {
-        let v: serde_json::Value = self.http.get("https://open.er-api.com/v6/latest/USD").send().await?.error_for_status()?.json().await?;
+        let v: serde_json::Value = self.http()?.get("https://open.er-api.com/v6/latest/USD").send().await?.error_for_status()?.json().await?;
         Ok(v["rates"].as_object().map(|m| m.iter().filter_map(|(k, r)| r.as_f64().map(|r| (k.clone(), r))).collect()).unwrap_or_default())
     }
 

@@ -82,6 +82,9 @@ pub struct ImageCache {
 
 /// Where pictures are kept: `<cache dir>/images`.
 pub fn dir() -> PathBuf {
+    if let Some(root) = client::store::preview_root() {
+        return root.join("images");
+    }
     directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.cache_dir().join("images")).unwrap_or_else(|| PathBuf::from("cache/images"))
 }
 
@@ -98,8 +101,36 @@ pub fn clear(ctx: &egui::Context) {
     ctx.forget_all_images();
 }
 
+// A terminal error also stops lower-priority loaders from trying the network.
+// Leave embedded assets and in-memory image URIs to the regular loaders.
+struct PreviewImages;
+
+impl BytesLoader for PreviewImages {
+    fn id(&self) -> &str {
+        egui::generate_loader_id!(PreviewImages)
+    }
+
+    fn load(&self, _: &egui::Context, uri: &str) -> BytesLoadResult {
+        if uri.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+            return Err(LoadError::Loading("Remote images unavailable in offline preview".into()));
+        }
+        Err(LoadError::NotSupported)
+    }
+
+    fn forget(&self, _: &str) {}
+    fn forget_all(&self) {}
+    fn byte_size(&self) -> usize {
+        0
+    }
+}
+
 impl ImageCache {
     pub fn install(ctx: &egui::Context, rt: tokio::runtime::Handle) {
+        if client::store::preview_root().is_some() {
+            ctx.add_bytes_loader(Arc::new(PreviewImages));
+            crate::sized_images::SizedLoader::install(ctx);
+            return;
+        }
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(build_http_client);

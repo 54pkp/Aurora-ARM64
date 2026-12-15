@@ -270,7 +270,7 @@ def trial(size, info, server_log, log):
                    AURORA_ISOLATED_PROBE="1", AURORA_MENU_PROBE="1",
                    AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1")
         info["stage"] = "wayland"
-        with start([str(APP / "launch-aurora")], env, log) as app:
+        with start([str(APP / "launch-aurora")], dict(env, TMPDIR=env["HOME"]), log) as app:
             wait(lambda: b"Aurora: native Wayland viewport confirmed" in read(log), 25, app, compositor)
             info["native_wayland"] = True
             info["stage"] = "ready"

@@ -49,8 +49,10 @@ fails. The checksum detects corruption. Check the download source separately.
 {PREVIEW.format(lang="en")}
 
 Expect a window with sample games. This works offline without signing in.
-Aurora skips the local Steam library scan but can still read preferences,
-use its cache and request artwork. Some images may be missing offline.
+These three demo flags together use temporary preferences, skip saved accounts
+and the local Steam library scan, and block remote artwork and Store requests.
+Some images will be missing. This preview does not isolate the whole system
+from the network.
 
 For Simplified Chinese, replace `--lang=en` with `--lang=zh-CN`. If characters
 appear as boxes, check `fc-match 'sans:lang=zh-cn'`. Make sure the system has
@@ -94,7 +96,7 @@ Use `./launch-aurora --lang=en` for English just this time.
 
 {PREVIEW.format(lang="zh-CN")}
 
-应当会打开一个显示示例游戏的窗口。可以离线预览，无需登录。Aurora 会跳过本机 Steam 游戏库扫描，仍可能读取设置、使用缓存和请求封面图片。离线时部分封面可能不显示。
+应当会打开一个显示示例游戏的窗口。可以离线预览，无需登录。同时使用这三个演示参数时，Aurora 使用临时设置，跳过已保存账号与本机 Steam 游戏库扫描，停用在线封面和商店请求。部分封面会留空。其他系统服务仍可能联网。
 
 如果汉字显示为方框，可用 `fc-match 'sans:lang=zh-cn'` 查看系统匹配的字体。请确保系统有支持简体中文的字体，例如 Noto Sans CJK SC，然后重新打开 Aurora。若要预览英文，把 `--lang=zh-CN` 换成 `--lang=en`。
 

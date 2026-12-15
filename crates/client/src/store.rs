@@ -74,11 +74,67 @@ fn resolve_config_dir(primary: Option<PathBuf>) -> PathBuf {
     dir
 }
 
+// Only the explicit synthetic desktop preview uses a disposable profile.
+// Keep standard demo/screenshot runs and every other client unchanged.
+static PREVIEW_PROFILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn preview_requested(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> bool {
+    let (mut demo, mut no_local, mut no_auto_login) = (false, false, false);
+    for arg in args {
+        match arg.as_ref().to_str() {
+            Some("--demo") => demo = true,
+            Some("--no-local") => no_local = true,
+            Some("--no-auto-login") => no_auto_login = true,
+            _ => {}
+        }
+    }
+    demo && no_local && no_auto_login
+}
+
+/// Call once before opening logs, GUI storage or account files. The caller
+/// keeps the returned directory alive until the GUI and runtime have exited.
+/// If creation fails, abort preview instead of falling back to the real profile.
+pub fn begin_demo_preview(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> std::io::Result<Option<tempfile::TempDir>> {
+    if !preview_requested(args) {
+        return Ok(None);
+    }
+    let temp = tempfile::Builder::new().prefix("aurora-preview-").tempdir()?;
+    let root = temp.path();
+    if !root.is_absolute() {
+        return Err(std::io::Error::other("preview directory must be absolute"));
+    }
+    ensure_private_dir_at(root, None)?;
+    PREVIEW_PROFILE.set(root.to_path_buf()).map_err(|_| std::io::Error::other("preview already active"))?;
+    Ok(Some(temp))
+}
+
+pub fn preview_root() -> Option<&'static Path> {
+    PREVIEW_PROFILE.get().map(PathBuf::as_path)
+}
+
+#[cfg(test)]
+#[test]
+fn preview_requires_all_three_exact_flags() {
+    let flags = ["--demo", "--no-local", "--no-auto-login"];
+    for mask in 0..8 {
+        let args = flags.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, arg)| *arg);
+        assert_eq!(preview_requested(args), mask == 7);
+    }
+    assert!(preview_requested(["--lang=zh-CN", "--no-auto-login", "--no-local", "--demo", "--demo"]));
+    assert!(!preview_requested(["--no-auto-login=false", "--no-local", "--demo"]));
+}
+
 pub fn config_dir() -> PathBuf {
+    if let Some(root) = preview_root() {
+        return root.to_path_buf();
+    }
     resolve_config_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.config_dir().to_path_buf()))
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(root) = preview_root() {
+        return ensure_private_dir_at(dir, Some(root));
+    }
     let base = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(fallback_config_dir);
@@ -139,6 +195,9 @@ fn credentials_path(dir: &Path) -> PathBuf {
 
 /// The saved accounts, without credentials (see [`credentials`]).
 pub fn load() -> Vec<SavedAccount> {
+    if preview_root().is_some() {
+        return Vec::new();
+    }
     load_with(&config_dir(), &secrets::OsKeyring)
 }
 
@@ -168,6 +227,9 @@ fn load_with(dir: &Path, backend: &impl SecretBackend) -> Vec<SavedAccount> {
 /// available). The token is empty when neither has it: the account needs its
 /// password again.
 pub fn credentials(account: &str) -> Option<SavedAccount> {
+    if preview_root().is_some() {
+        return None;
+    }
     static MIGRATION: std::sync::Once = std::sync::Once::new();
     let dir = config_dir();
     MIGRATION.call_once(|| {
@@ -338,6 +400,9 @@ pub(crate) fn copy_private(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 pub fn find(account: &str) -> Option<SavedAccount> {
+    if preview_root().is_some() {
+        return None;
+    }
     find_with(&config_dir(), &secrets::OsKeyring, account)
 }
 
@@ -349,6 +414,9 @@ fn find_with(dir: &Path, backend: &impl SecretBackend, account: &str) -> Option<
 /// empty. Its credentials go to the OS credential store, falling back to a
 /// `0600` file if no credential store daemon is available.
 pub fn upsert(acc: SavedAccount) {
+    if preview_root().is_some() {
+        return;
+    }
     upsert_with(&config_dir(), &secrets::OsKeyring, acc);
 }
 
@@ -380,6 +448,9 @@ fn upsert_with(dir: &Path, backend: &impl SecretBackend, mut acc: SavedAccount) 
 }
 
 pub fn update(account: &str, f: impl FnOnce(&mut SavedAccount)) {
+    if preview_root().is_some() {
+        return;
+    }
     update_with(&config_dir(), &secrets::OsKeyring, account, f);
 }
 
@@ -393,6 +464,9 @@ fn update_with(dir: &Path, backend: &impl SecretBackend, account: &str, f: impl 
 
 /// Forget an account and its credentials.
 pub fn remove(account: &str) {
+    if preview_root().is_some() {
+        return;
+    }
     remove_with(&config_dir(), &secrets::OsKeyring, account);
 }
 

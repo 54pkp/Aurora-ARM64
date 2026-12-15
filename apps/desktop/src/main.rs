@@ -75,10 +75,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     tune_malloc();
+    // Hold the private directory through GUI shutdown, including eframe's own saves.
+    let preview = client::store::begin_demo_preview(std::env::args_os().skip(1))
+        .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+    if preview.is_some() {
+        store::disable_for_preview().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+    }
     // A `steam://` link (or a plain second launch) goes to the running copy.
-    let link = std::env::args().skip(1).find(|a| a.starts_with("steam://"));
+    let link = std::env::args().skip(1).find(|a| preview.is_none() && a.starts_with("steam://"));
     // `--separate` runs a second copy (for previews and testing).
-    let separate = std::env::args().any(|a| a == "--separate");
+    let separate = preview.is_some() || std::env::args().any(|a| a == "--separate");
     #[cfg(target_os = "linux")]
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
     #[cfg(not(target_os = "linux"))]
@@ -94,7 +100,7 @@ fn main() -> eframe::Result {
 
     init_logging();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let _uri_session = if client::odin_uri::enabled() {
+    let _uri_session = if preview.is_none() && client::odin_uri::enabled() {
         match links::begin_game_uri_session() {
             Ok(session) => Some(session),
             Err(_) => {
@@ -118,6 +124,7 @@ fn main() -> eframe::Result {
         // The app keeps the main window's geometry itself (app.rs): eframe's
         // copy would reopen the small sign-in window at the main size.
         persist_window: false,
+        persistence_path: preview.as_ref().map(|dir| dir.path().join("preview.ron")),
         ..Default::default()
     };
     // "SteamInRust" names the settings folder (and Wayland app id): kept so

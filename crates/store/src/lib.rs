@@ -21,6 +21,8 @@ const BASE: &str = "https://store.steampowered.com/api";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Store unavailable in offline preview")]
+    OfflinePreview,
     #[error("network error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("app {0} isn't available in the store")]
@@ -121,9 +123,17 @@ pub struct Screenshot {
     pub full: String,
 }
 
+// Choose once, before any store clients are created. A preview has no
+// transport, including when clients are cloned or switch locale.
+static HTTP: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+
+pub fn disable_for_preview() -> std::io::Result<()> {
+    HTTP.set(None).map_err(|_| std::io::Error::other("store already initialized"))
+}
+
 #[derive(Clone)]
 pub struct StoreClient {
-    pub(crate) http: reqwest::Client,
+    transport: Option<reqwest::Client>,
     pub country: String,
     pub language: String,
 }
@@ -136,27 +146,31 @@ impl Default for StoreClient {
 
 impl StoreClient {
     pub fn new(country: &str, language: &str) -> Self {
-        static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-            reqwest::Client::builder()
+        let transport = HTTP.get_or_init(|| {
+            Some(reqwest::Client::builder()
                 .user_agent(concat!("Aurora/", env!("CARGO_PKG_VERSION")))
                 .build()
-                .expect("http client")
+                .expect("http client"))
         });
-        Self { http: HTTP.clone(), country: country.into(), language: language.into() }
+        Self { transport: transport.clone(), country: country.into(), language: language.into() }
+    }
+
+    fn http(&self) -> Result<&reqwest::Client> {
+        self.transport.as_ref().ok_or(Error::OfflinePreview)
     }
 
     /// Price history from IsThereAnyDeal (needs the user's API key).
     pub async fn price_history(&self, key: &str, app: AppId) -> Result<itad::PriceHistory> {
-        itad::history(&self.http, key, app, &self.country).await
+        itad::history(self.http()?, key, app, &self.country).await
     }
 
     /// Same client with a different region/language (prices and text follow them).
     pub fn with_locale(&self, country: &str, language: &str) -> Self {
-        Self { http: self.http.clone(), country: country.to_lowercase(), language: language.into() }
+        Self { transport: self.transport.clone(), country: country.to_lowercase(), language: language.into() }
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T> {
-        Ok(self.http.get(url).send().await?.error_for_status()?.json().await?)
+        Ok(self.http()?.get(url).send().await?.error_for_status()?.json().await?)
     }
 
     /// JSON through the disk cache ([`disk`]): an answer saved less than
@@ -168,7 +182,7 @@ impl StoreClient {
         if let Some(v) = disk::read(&key, max_age).and_then(|b| serde_json::from_slice(&b).ok()) {
             return Ok(v);
         }
-        let fetched: Result<Vec<u8>> = async { Ok(self.http.execute(req).await?.error_for_status()?.bytes().await?.to_vec()) }.await;
+        let fetched: Result<Vec<u8>> = async { Ok(self.http()?.execute(req).await?.error_for_status()?.bytes().await?.to_vec()) }.await;
         match fetched {
             Ok(bytes) => {
                 let v = serde_json::from_slice(&bytes)?;
@@ -213,7 +227,7 @@ impl StoreClient {
         // Steam's search pages give 50 at a time; a few pages covers almost anyone.
         for page in 0..4u32 {
             let resp: serde_json::Value = self
-                .http
+                .http()?
                 .get("https://store.steampowered.com/search/results/")
                 .query(&[
                     (kind, name),
@@ -256,7 +270,7 @@ impl StoreClient {
 
     pub async fn search(&self, term: &str) -> Result<Vec<Item>> {
         let resp: RawSearch = self
-            .http
+            .http()?
             .get(format!("{BASE}/storesearch/"))
             .query(&[("term", term), ("cc", &self.country), ("l", &self.language)])
             .send()
@@ -298,7 +312,7 @@ impl StoreClient {
 
     async fn details_with_cache(&self, id: AppId, max_age: std::time::Duration) -> Result<Details> {
         let url = format!("{BASE}/appdetails?appids={id}&cc={}&l={}", self.country, self.language);
-        let mut raw: HashMap<String, RawEnvelope> = self.cached_json(self.http.get(&url), max_age).await?;
+        let mut raw: HashMap<String, RawEnvelope> = self.cached_json(self.http()?.get(&url), max_age).await?;
         let d = raw.remove(&id.to_string()).filter(|e| e.success).and_then(|e| e.data).ok_or(Error::NotFound(id))?;
         let (min, rec) = match d.pc_requirements {
             serde_json::Value::Object(m) => (

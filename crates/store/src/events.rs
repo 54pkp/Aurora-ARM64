@@ -117,7 +117,7 @@ impl StoreClient {
         let (index, lang) = event_locale(&self.language);
         // Saved for an hour: news doesn't change that often.
         let req = self
-            .http
+            .http()?
             .get("https://store.steampowered.com/events/ajaxgetadjacentpartnerevents/")
             .query(&[("appid", app.to_string()), ("count_before", "0".into()), ("count_after", count.to_string()), ("lang_list", lang.into())]);
         let resp: serde_json::Value = self.cached_json(req, std::time::Duration::from_secs(60 * 60)).await?;
@@ -138,7 +138,7 @@ impl StoreClient {
             form.push((format!("publishedfileids[{i}]"), id.to_string()));
         }
         let resp: RawFileEnvelope = self
-            .http
+            .http()?
             .post("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
             .form(&form)
             .send()

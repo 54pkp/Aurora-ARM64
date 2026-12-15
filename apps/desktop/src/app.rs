@@ -685,7 +685,11 @@ impl SteamApp {
             taskbar: crate::taskbar::Taskbar::new(cc),
             flags,
             friends_window: Default::default(),
-            links: crate::links::listen(cc.egui_ctx.clone()),
+            links: if client::store::preview_root().is_some() {
+                std::sync::mpsc::channel().1
+            } else {
+                crate::links::listen(cc.egui_ctx.clone())
+            },
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
             steam_handoffs: VecDeque::new(),
@@ -757,6 +761,9 @@ impl SteamApp {
     }
 
     fn reload_local_async(&self, ctx: &egui::Context) {
+        if client::store::preview_root().is_some() {
+            return;
+        }
         let root = self.local.steam_root.clone();
         let tx = self.local_tx.clone();
         let ctx = ctx.clone();
@@ -975,7 +982,7 @@ impl SteamApp {
                     self.overlay.set_controller_applied(*app_id, source.clone());
                 }
                 Event::MoveFinished { result: Ok(_), .. } | Event::RestoreFinished { result: Ok(_), .. } => {
-                    if let Ok(l) = local::load(Some(self.local.steam_root.clone())) {
+                    if client::store::preview_root().is_none() && let Ok(l) = local::load(Some(self.local.steam_root.clone())) {
                         self.local = l;
                     }
                 }
@@ -1085,7 +1092,7 @@ impl SteamApp {
                     self.navigate("community".into(), Some(arg));
                 }
                 Action::ReloadLocal => {
-                    if let Ok(l) = local::load(Some(self.local.steam_root.clone())) {
+                    if client::store::preview_root().is_none() && let Ok(l) = local::load(Some(self.local.steam_root.clone())) {
                         self.local = l;
                     }
                 }

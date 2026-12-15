@@ -166,7 +166,7 @@ impl StoreClient {
             "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
         });
         let resp: Envelope = self
-            .http
+            .http()?
             .get("https://api.steampowered.com/IStoreQueryService/Query/v1/")
             .query(&[("input_json", input.to_string())])
             .send()
@@ -190,7 +190,7 @@ impl StoreClient {
                 "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
             });
             let resp: GetItems = self
-                .http
+                .http()?
                 .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
                 .query(&[("input_json", input.to_string())])
                 .send()
@@ -212,7 +212,7 @@ impl StoreClient {
             "data_request": { "include_assets": true }
         });
         let resp: GetPackages = self
-            .http
+            .http()?
             .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
             .query(&[("input_json", input.to_string())])
             .send()
