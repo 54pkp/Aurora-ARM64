@@ -34,7 +34,7 @@ fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::ReorderDownloads(_)
-        | Command::RetryQueueSave)
+        | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. })
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -169,8 +169,17 @@ fn handle_storage_command(
     sink: &Sink,
 ) -> Option<Command> {
     match cmd {
-        Command::MoveGame { game, dest_library } => {
+        Command::MoveGame {
+            game, dest_library,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection,
+        } => {
             let app_id = game.app_id;
+            // A second press is not a terminal event for the first job.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if jobs.lock().unwrap().moving.contains_key(&app_id) {
+                return None;
+            }
             if is_running(app_id) {
                 sink(Event::MoveFinished { app_id, result: Err("Close the game before moving it.".into()) });
                 return None;
@@ -189,15 +198,31 @@ fn handle_storage_command(
             sink(Event::MoveProgress { app_id, done_bytes: 0, total_bytes: game.size_on_disk.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let terminal = std::sync::Arc::new(std::sync::Mutex::new(false));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let ticking = terminal.clone();
             spawn_storage_ticker(p_tick, d_tick, move |done_bytes, total_bytes| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let finished = ticking.lock().unwrap();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if *finished { return; }
                 s_tick(Event::MoveProgress { app_id, done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let result = crate::odin_storage::run(selection, &game, &dest_library, &progress);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let result = local::manage::move_game(&game, &dest_library, &progress);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { *terminal.lock().unwrap() = true; }
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 jobs2.lock().unwrap().moving.remove(&app_id);
                 sink2(Event::MoveFinished { app_id, result });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                jobs2.lock().unwrap().moving.remove(&app_id);
             });
             None
         }
@@ -303,11 +328,15 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
     let mut cmds = Cmds { rx, auto_downloads: true, cloud };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut storage_floor = 0;
     let storage: SharedStorageJobs = Default::default();
     loop {
         let cmd = match next.take() {
             Some(c) => c,
             None => match cmds.recv().await {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(c) if matches!(c.command, Command::MoveGame { .. }) && c.issued <= storage_floor => continue,
                 Some(c) => c.command,
                 None => return,
             },
@@ -351,7 +380,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             _ => None,
         };
         sink(Event::Connecting);
-        match session(login, &mut cmds, &sink, &mut next, &storage).await {
+        let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { storage_floor = crate::download::held::ticket(); }
+        match outcome {
             Ok(reason) => sink(Event::LoggedOut { reason }),
             Err(_) if next.is_some() => {} // replaced by a newer login
             Err(e) if saved.is_some() && is_network(&e) => {
@@ -1263,6 +1295,10 @@ async fn online(
                 }
                 Some(Command::VerifyGame { game, steam_root }) => {
                     let app_id = game.app_id;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if st.verifying.contains_key(&app_id) {
+                        continue;
+                    }
                     if st.running.contains_key(&app_id) {
                         sink(Event::VerifyFinished { app_id, result: Err("Close the game before verifying its files.".into()) });
                     } else if st.verifying.contains_key(&app_id)
@@ -2275,6 +2311,13 @@ async fn online(
                     });
                 }
                 Some(other) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Command::MoveGame { game, .. } = &other
+                        && st.held.has(game.app_id)
+                    {
+                        sink(Event::StoreError("Review the pending task in Downloads first.".into()));
+                        continue;
+                    }
                     if let Some(unhandled) = handle_storage_command(
                         other,
                         storage,
@@ -3022,6 +3065,8 @@ impl Online {
         let (p2, sink3) = (progress.clone(), sink.clone());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let session = done.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let final_dest = dest.clone();
         let _ticker = tokio::spawn(async move {
             // (time, bytes from the network, bytes on disk)
             let mut samples: std::collections::VecDeque<(std::time::Instant, u64, u64)> = Default::default();
@@ -3052,6 +3097,8 @@ impl Online {
                 status.disk_speed = disk_speed;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if session.is_closed() { break; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                crate::odin_install_finish::pending(&mut status);
                 sink3(Event::Download(status));
                 if p2.phase() == depot::Phase::Done || p2.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -3088,6 +3135,12 @@ impl Online {
             {
                 _ticker.abort();
                 let _ = _ticker.await;
+                if !done.is_closed() {
+                    let mut status = crate::download::status(app_id, &ended, 0);
+                    status.install_dir = Some(final_dest);
+                    let reused = result.as_ref().map_or(0, |r| r.reused_bytes);
+                    sink2(Event::Download(crate::odin_install_finish::last(status, reused)));
+                }
             }
             let msg = result.map(|r| {
                 format!(

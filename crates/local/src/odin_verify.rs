@@ -1,0 +1,139 @@
+//! Interpret the verifier's counters without treating a report as an install request.
+//! VerifyFinished carries an app ID, but no library, mount or account identity.
+use crate::manage::VerifyReport;
+use model::{AppId, InstallState, InstalledGame};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Cancelled,
+    Incomplete,
+    Passed,
+    NeedsReview(usize),
+}
+
+pub fn classify(report: &VerifyReport) -> Outcome {
+    if report.cancelled {
+        return Outcome::Cancelled;
+    }
+    let Some(failed) = report.missing.len().checked_add(report.corrupt.len()) else {
+        return Outcome::Incomplete;
+    };
+    if report.files == 0
+        || !report.unchecked_depots.is_empty()
+        || report.ok.checked_add(failed) != Some(report.files)
+    {
+        return Outcome::Incomplete;
+    }
+    if failed == 0 {
+        Outcome::Passed
+    } else {
+        Outcome::NeedsReview(failed)
+    }
+}
+
+/// A manual update is a new action on a specific, visible installation.
+/// queue_install resolves (app, library), so hide ambiguous pairs and rows
+/// whose directory cannot be displayed exactly. The writer rechecks storage.
+pub fn manual_targets(app: AppId, games: &[InstalledGame]) -> impl Iterator<Item = &InstalledGame> {
+    let mut counts = std::collections::HashMap::new();
+    for g in games.iter().filter(|g| g.app_id == app) {
+        *counts.entry(&g.library).or_insert(0usize) += 1;
+    }
+    games.iter().filter(move |g| {
+        g.app_id == app
+            && counts.get(&g.library) == Some(&1)
+            && matches!(g.state, InstallState::Installed | InstallState::UpdateRequired)
+            && g.library.is_absolute()
+            && g.install_dir.file_name().is_some()
+            && g.install_dir.parent().is_some_and(|p| p == g.library.join("steamapps/common"))
+            && g.install_dir.to_str().is_some_and(|s| !s.chars().any(char::is_control))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_work_or_missing_depots_never_pass() {
+        let mut report = VerifyReport::default();
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        report.unchecked_depots.push(9);
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        report.files = 2;
+        report.ok = 2;
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        report.ok = 1;
+        report.corrupt.push("entry".into());
+        assert_eq!(classify(&report), Outcome::Incomplete);
+    }
+
+    #[test]
+    fn cancellation_wins_even_after_an_error_or_the_last_file() {
+        let mut report = VerifyReport { files: 1, ok: 1, cancelled: true, ..Default::default() };
+        assert_eq!(classify(&report), Outcome::Cancelled);
+        report.ok = 0;
+        report.missing.push("entry".into());
+        assert_eq!(classify(&report), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn inconsistent_counts_do_not_wrap_or_pass() {
+        let mut report = VerifyReport { files: 2, ok: 1, ..Default::default() };
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        report.ok = 3;
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        report.ok = usize::MAX;
+        report.missing.push("entry".into());
+        assert_eq!(classify(&report), Outcome::Incomplete);
+    }
+
+    #[test]
+    fn only_fully_accounted_reports_have_results() {
+        let mut report = VerifyReport { files: 3, ok: 3, ..Default::default() };
+        assert_eq!(classify(&report), Outcome::Passed);
+        report.ok = 1;
+        report.missing.push("first".into());
+        report.corrupt.push("second".into());
+        assert_eq!(classify(&report), Outcome::NeedsReview(2));
+    }
+
+    fn game(app_id: AppId, volume: &str) -> InstalledGame {
+        let library = std::path::Path::new(if cfg!(windows) { "D:/" } else { "/" }).join(volume);
+        InstalledGame {
+            app_id,
+            name: String::new(),
+            install_dir: library.join("steamapps/common/item"),
+            library,
+            size_on_disk: 0,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn current_targets_exclude_unrelated_or_ambiguous_copies() {
+        let mut games = vec![game(1, "one"), game(1, "two"), game(2, "two")];
+        games[1].state = InstallState::UpdateRequired;
+        assert_eq!(manual_targets(1, &games).count(), 2);
+        games.push(game(1, "one"));
+        let only = manual_targets(1, &games).collect::<Vec<_>>();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].library, games[1].library);
+        games[1].state = InstallState::Downloading;
+        assert_eq!(manual_targets(1, &games).count(), 0);
+        games[1].state = InstallState::Unknown;
+        assert_eq!(manual_targets(1, &games).count(), 0);
+    }
+
+    #[test]
+    fn do_not_offer_mismatched_or_misleading_paths() {
+        let mut games = vec![game(1, "one"), game(1, "two\nthree")];
+        games[0].install_dir = games[1].install_dir.clone();
+        assert_eq!(manual_targets(1, &games).count(), 0);
+        assert_eq!(manual_targets(1, &[]).count(), 0);
+    }
+}

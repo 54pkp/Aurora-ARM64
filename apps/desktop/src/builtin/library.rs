@@ -518,6 +518,8 @@ impl Extension for Library {
             self.cloud_checked.clear();
             self.cloud_files_open.clear();
             self.cloud_delete = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.reports.clear();
         }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
@@ -538,7 +540,15 @@ impl Extension for Library {
                         ctx.toast(t!("{name} moved to {path}", name = name, path = rep.to_library.display()));
                         ctx.act(extensions::Action::ReloadLocal);
                     }
-                    Err(e) => ctx.toast(i18n::tr_dyn(e)),
+                    Err(e) => {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            ctx.toast(i18n::tr_dyn(&install_storage::failure(e)));
+                            ctx.act(extensions::Action::ReloadLocal);
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        ctx.toast(i18n::tr_dyn(e));
+                    }
                 }
             }
             client::Event::BackupFinished { app_id, result } => {
@@ -3551,11 +3561,44 @@ impl Library {
     }
 
     fn start_verify(&mut self, ctx: &mut Ctx, g: &InstalledGame) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.reports.remove(&g.app_id);
         ctx.send(Command::VerifyGame { game: g.clone(), steam_root: ctx.local.steam_root.clone() });
         ctx.navigate("downloads", None);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<VerifyReport, String>) {
+        use local::odin_verify::{Outcome, classify};
+
+        // This receipt does not identify the verified library. Never use it
+        // to pick a destination, even if just one copy remains after a rescan.
+        self.reports.remove(&id);
+        let report = match result {
+            Ok(r) => r,
+            Err(e) => {
+                ctx.toast(i18n::tr_dyn(e).to_string());
+                return;
+            }
+        };
+        let name = ctx.state.app_name(id).map(String::from)
+            .or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()))
+            .unwrap_or_else(|| id.to_string());
+        let outcome = classify(report);
+        let message = match outcome {
+            Outcome::Cancelled => t!("{name}: verification cancelled.", name = name),
+            Outcome::Incomplete => t!("Verification of {name} was incomplete. Check the storage device and file lists, then retry.", name = name),
+            Outcome::Passed => t!("{name}: all {n} files are OK.", name = name, n = report.ok),
+            Outcome::NeedsReview(n) => t!("Could not verify {n} files for {name}. Check the installation folder before updating.", n = n, name = name),
+        };
+        ctx.toast(message);
+        if matches!(outcome, Outcome::Passed | Outcome::NeedsReview(_)) {
+            self.reports.insert(id, report.clone());
+        }
+    }
+
     /// Like Steam: report the check, and download damaged or missing files again.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<local::manage::VerifyReport, String>) {
         let name = ctx.state.app_name(id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone())).unwrap_or_default();
         let report = match result {
@@ -6545,6 +6588,8 @@ impl Library {
     }
 
     pub(crate) fn verify_game_quiet(&mut self, ctx: &mut Ctx, g: &InstalledGame) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.reports.remove(&g.app_id);
         ctx.send(Command::VerifyGame {
             game: g.clone(),
             steam_root: ctx.local.steam_root.clone(),

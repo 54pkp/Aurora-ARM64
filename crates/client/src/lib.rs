@@ -9,6 +9,8 @@
 //! can render, so extensions see exactly the same data as built-in pages.
 
 pub mod download;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_install_finish;
 pub mod feed;
 pub mod workshop;
 pub mod hub;
@@ -20,6 +22,8 @@ pub use launch::STANDALONE_ARM;
 pub use launch::odin_display;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin_uri;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod odin_storage;
 #[cfg(target_os="linux")]
 pub mod odin_turnip;
 mod launch;
@@ -390,7 +394,11 @@ pub enum Command {
     VerifyGame { game: model::InstalledGame, steam_root: PathBuf },
     CancelVerify { app_id: AppId },
     /// Move an installed game (and its manifest / workshop content) to another library folder.
-    MoveGame { game: model::InstalledGame, dest_library: PathBuf },
+    MoveGame {
+        game: model::InstalledGame, dest_library: PathBuf,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        selection: Result<odin_storage::Selection, local::odin_storage::StorageError>,
+    },
     CancelMove { app_id: AppId },
     /// Back up an installed game's manifest and files into `dest_dir`.
     BackupGame { game: model::InstalledGame, dest_dir: PathBuf },
@@ -589,7 +597,7 @@ impl std::fmt::Debug for Command {
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::VerifyGame { game, steam_root } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
-            Command::MoveGame { game, dest_library } => f.debug_struct("MoveGame").field("app_id", &game.app_id).field("dest_library", dest_library).finish(),
+            Command::MoveGame { game, dest_library, .. } => f.debug_struct("MoveGame").field("app_id", &game.app_id).field("dest_library", dest_library).finish(),
             Command::CancelMove { app_id } => f.debug_struct("CancelMove").field("app_id", app_id).finish(),
             Command::BackupGame { game, dest_dir } => f.debug_struct("BackupGame").field("app_id", &game.app_id).field("dest_dir", dest_dir).finish(),
             Command::CancelBackup { app_id } => f.debug_struct("CancelBackup").field("app_id", app_id).finish(),

@@ -681,6 +681,22 @@ impl Library {
             ui.add_space(10.0);
             let (icon, color) = if r.healthy() { (icons::CHECK, t.play) } else { (icons::WARNING, t.away) };
             ui.label(w::text_semibold(format!("{icon}  {}", t!("Last check: {ok} of {total} files OK", ok = r.ok, total = r.files)), 14.0, color));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !r.healthy() && !self.is_app_busy(ctx, app) && !ctx.state.download_held(app) {
+                let mut selected = None;
+                for copy in local::odin_verify::manual_targets(app, &ctx.local.games) {
+                    ui.push_id(("odin-manual-update", ctx.state.steam_id, app, &copy.install_dir), |ui| {
+                        ui.label(w::text(copy.install_dir.display().to_string(), 12.5, t.text_dim).monospace());
+                        if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update this installation"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            selected = Some(copy.library.clone());
+                        }
+                    });
+                }
+                if let Some(library) = selected {
+                    self.queue_install(ctx, app, Some(library));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if !r.healthy() && w::button(ui, t, Some(icons::DOWNLOAD), t!("Repair now"), w::Kind::Primary, w::Size::Sm).clicked() {
                 self.queue_install(ctx, app, Some(g.library.clone()));
             }

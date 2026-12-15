@@ -180,7 +180,11 @@ impl Support {
             ui.label(w::text(t!("Most problems with a game are fixed by one of these."), 12.5, t.text_dim));
             ui.add_space(8.0);
             if installed.is_some() {
-                if option(ui, t, icons::CHECK, t!("Verify game files"), t!("Find and repair missing or damaged files"), false) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let verify_hint = t!("Check installed files without starting a download");
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let verify_hint = t!("Find and repair missing or damaged files");
+                if option(ui, t, icons::CHECK, t!("Verify game files"), verify_hint, false) {
                     ctx.navigate("library", Some(format!("verify:{app}")));
                 }
                 ui.add_space(4.0);

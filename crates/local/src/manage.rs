@@ -1066,6 +1066,19 @@ struct StagedInstall {
     stage_manifest: PathBuf,
 }
 
+// A concurrent install or another launcher can create a destination between
+// validation and publication. Never overwrite it, even during a rollback.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 impl StagedInstall {
     fn new(targets: &DstTargets, prefix: &str, app_id: AppId, has_ws_content: bool, has_ws_acf: bool) -> Self {
         let tag = next_temp_tag();
@@ -1089,19 +1102,19 @@ impl StagedInstall {
     }
 
     fn commit(self, targets: &DstTargets) -> Result<(), String> {
-        if let Err(e) = fs::rename(&self.stage_game, &targets.dst_dir) {
+        if let Err(e) = rename_new(&self.stage_game, &targets.dst_dir) {
             self.cleanup();
             return Err(format!("could not finalize {}: {e}", targets.dst_dir.display()));
         }
         if let (Some(sws), Some(dws)) = (&self.stage_ws, &targets.dst_ws_content)
-            && let Err(e) = fs::rename(sws, dws)
+            && let Err(e) = rename_new(sws, dws)
         {
             let _ = remove_tree_safe(&targets.dst_dir);
             self.cleanup();
             return Err(format!("could not finalize workshop {}: {e}", dws.display()));
         }
         if let (Some(sws_acf), Some(dws_acf)) = (&self.stage_ws_acf, &targets.dst_ws_acf)
-            && let Err(e) = fs::rename(sws_acf, dws_acf)
+            && let Err(e) = rename_new(sws_acf, dws_acf)
         {
             if let Some(dws) = &targets.dst_ws_content {
                 let _ = remove_tree_safe(dws);
@@ -1110,7 +1123,7 @@ impl StagedInstall {
             self.cleanup();
             return Err(format!("could not finalize workshop manifest {}: {e}", dws_acf.display()));
         }
-        if let Err(e) = fs::rename(&self.stage_manifest, &targets.dst_manifest) {
+        if let Err(e) = rename_new(&self.stage_manifest, &targets.dst_manifest) {
             if let Some(dws_acf) = &targets.dst_ws_acf {
                 let _ = fs::remove_file(dws_acf);
             }
@@ -1131,6 +1144,17 @@ pub fn move_game(game: &InstalledGame, dst_library: &Path, progress: &Progress) 
 }
 
 fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool) -> Result<MoveReport, String> {
+    move_game_checked(game, dst_library, progress, allow_rename, |_| Ok(()))
+}
+
+/// Run the caller's storage check at transitions that can publish or remove files.
+#[derive(Clone, Copy)]
+pub enum MoveStep { Prepare, Copy(u64), Renamed, Copied }
+
+pub fn move_game_checked(
+    game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool,
+    check: impl Fn(MoveStep) -> Result<(), String>,
+) -> Result<MoveReport, String> {
     let src = validate_game_source(game)?;
     ensure_safe_input_path(dst_library, "destination library")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
@@ -1141,6 +1165,7 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         return Err("Destination library overlaps with the game folder.".into());
     }
 
+    check(MoveStep::Prepare)?;
     let targets = prepare_dst_targets(
         dst_library,
         &canon_dst_lib,
@@ -1170,38 +1195,45 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
 
     // Fast path on the same filesystem: atomic rename after full source validation.
     if allow_rename && same_filesystem(&src.canon_common, &targets.canon_dst_common) && ws_same_fs {
-        match fs::rename(&game.install_dir, &targets.dst_dir) {
+        check(MoveStep::Prepare)?;
+        match rename_new(&game.install_dir, &targets.dst_dir) {
             Ok(()) => {
                 let res = (|| -> Result<(), String> {
                     if let (Some((src_ws_dir, _)), Some(dst_ws_dir)) = (&src.ws_content, &targets.dst_ws_content)
-                        && let Err(e) = fs::rename(src_ws_dir, dst_ws_dir)
+                        && let Err(e) = rename_new(src_ws_dir, dst_ws_dir)
                     {
-                        let _ = fs::rename(&targets.dst_dir, &game.install_dir);
+                        let _ = rename_new(&targets.dst_dir, &game.install_dir);
                         return Err(format!("could not move workshop content: {e}"));
                     }
-                    if let (Some((src_ws_acf, ws_bytes)), Some(dst_acf_p)) = (&src.ws_acf, &targets.dst_ws_acf) {
+                    if let (Some((_, ws_bytes)), Some(dst_acf_p)) = (&src.ws_acf, &targets.dst_ws_acf) {
                         let tmp = targets.dst_ws_root.as_ref().unwrap().join(format!(".aurora-move-wsacf-{}.tmp", next_temp_tag()));
-                        if let Err(e) = write_bytes_new_verified(&tmp, ws_bytes).and_then(|_| fs::rename(&tmp, dst_acf_p).map_err(|e| e.to_string())) {
+                        if let Err(e) = write_bytes_new_verified(&tmp, ws_bytes).and_then(|_| rename_new(&tmp, dst_acf_p).map_err(|e| e.to_string())) {
                             let _ = fs::remove_file(&tmp);
                             if let (Some((src_ws_dir, _)), Some(dst_ws_dir)) = (&src.ws_content, &targets.dst_ws_content) {
-                                let _ = fs::rename(dst_ws_dir, src_ws_dir);
+                                let _ = rename_new(dst_ws_dir, src_ws_dir);
                             }
-                            let _ = fs::rename(&targets.dst_dir, &game.install_dir);
+                            let _ = rename_new(&targets.dst_dir, &game.install_dir);
                             return Err(e);
                         }
-                        let _ = fs::remove_file(src_ws_acf);
                     }
                     let tmp_acf = targets.dst_steamapps.join(format!(".aurora-move-acf-{}.tmp", next_temp_tag()));
-                    if let Err(e) = write_bytes_new_verified(&tmp_acf, &src.manifest_bytes).and_then(|_| fs::rename(&tmp_acf, &targets.dst_manifest).map_err(|e| e.to_string())) {
+                    if let Err(e) = write_bytes_new_verified(&tmp_acf, &src.manifest_bytes).and_then(|_| rename_new(&tmp_acf, &targets.dst_manifest).map_err(|e| e.to_string())) {
                         let _ = fs::remove_file(&tmp_acf);
                         if let Some(dst_acf_p) = &targets.dst_ws_acf {
                             let _ = fs::remove_file(dst_acf_p);
                         }
                         if let (Some((src_ws_dir, _)), Some(dst_ws_dir)) = (&src.ws_content, &targets.dst_ws_content) {
-                            let _ = fs::rename(dst_ws_dir, src_ws_dir);
+                            let _ = rename_new(dst_ws_dir, src_ws_dir);
                         }
-                        let _ = fs::rename(&targets.dst_dir, &game.install_dir);
+                        let _ = rename_new(&targets.dst_dir, &game.install_dir);
                         return Err(e);
+                    }
+                    // Keep BOTH source manifests until the new main manifest is
+                    // durable and the originally selected volumes still match.
+                    check(MoveStep::Renamed)?;
+                    parse_and_validate_acf(&targets.dst_manifest, Some(game.app_id))?;
+                    if let Some((old, _)) = &src.ws_acf {
+                        fs::remove_file(old).map_err(|e| format!("moved game, but could not remove {}: {e}", old.display()))?;
                     }
                     fs::remove_file(&src.src_manifest).map_err(|e| format!("could not remove old manifest {}: {e}", src.src_manifest.display()))?;
                     Ok(())
@@ -1224,6 +1256,7 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         }
     }
 
+    check(MoveStep::Copy(total_bytes))?;
     // Cross-filesystem path: check free space, copy & SHA-256 verify in staging, swap, then remove source.
     if let Some(avail) = available_space(&targets.canon_dst_common)
         && avail < total_bytes
@@ -1253,6 +1286,7 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         Ok(())
     })();
 
+    check(MoveStep::Prepare)?;
     if let Err(e) = stage_res {
         staged.cleanup();
         return Err(e);
@@ -1265,6 +1299,7 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         return Err(format!("destination verification failed: {e}"));
     }
 
+    check(MoveStep::Copied)?;
     // Remove source only after destination succeeded and verified.
     fs::remove_file(&src.src_manifest).map_err(|e| format!("moved game, but could not remove {}: {e}", src.src_manifest.display()))?;
     if let Some((src_ws_acf, _)) = &src.ws_acf {
@@ -2170,6 +2205,63 @@ mod tests {
             playtime_minutes: None,
             state: InstallState::Installed,
             last_update_bytes: None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn move_game_never_clobbers_a_late_manifest_or_loses_workshop_on_rollback() {
+        for fast in [true, false] {
+            let root = temp_root("move-collision");
+            let src = root.join("source");
+            let dst = root.join("destination");
+            fs::create_dir_all(&dst).unwrap();
+            let game = make_test_game(&src, 620, "Synthetic", "Synthetic", true);
+            let acf = "steamapps/appmanifest_620.acf";
+            let workshop = "steamapps/workshop/appworkshop_620.acf";
+            let original = fs::read(src.join(workshop)).unwrap();
+            let prepared = std::cell::Cell::new(false);
+            let result = move_game_checked(&game, &dst, &Progress::default(), fast, |step| {
+                if matches!(step, MoveStep::Prepare) && prepared.replace(true) {
+                    // A different install took the name after destination validation.
+                    fs::write(dst.join(acf), b"other install").unwrap();
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(dst.join(acf)).unwrap(), b"other install");
+            assert!(src.join(acf).is_file());
+            assert_eq!(fs::read(src.join(workshop)).unwrap(), original);
+            assert_eq!(fs::read(src.join("steamapps/common/Synthetic/readme.txt")).unwrap(), b"hello aurora");
+            assert_eq!(fs::read(src.join("steamapps/workshop/content/620/9001/mod.pak")).unwrap(), b"workshop-payload");
+            assert!(!dst.join(workshop).exists());
+            assert!(!dst.join("steamapps/common/Synthetic").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn move_game_stops_before_cleaning_the_source_if_the_volume_changes() {
+        for fast in [true, false] {
+            let root = temp_root("move-swap");
+            let src = root.join("source");
+            let dst = root.join("destination");
+            fs::create_dir_all(&dst).unwrap();
+            let game = make_test_game(&src, 620, "Synthetic", "Synthetic", true);
+            let result = move_game_checked(&game, &dst, &Progress::default(), fast, |step| match step {
+                MoveStep::Renamed | MoveStep::Copied => Err("library changed".to_owned()),
+                _ => Ok(()),
+            });
+            assert_eq!(result.err().as_deref(), Some("library changed"));
+            for base in [&src, &dst] {
+                assert!(base.join("steamapps/appmanifest_620.acf").is_file());
+                assert!(base.join("steamapps/workshop/appworkshop_620.acf").is_file());
+            }
+            assert_eq!(fs::read(dst.join("steamapps/common/Synthetic/readme.txt")).unwrap(), b"hello aurora");
+            if !fast {
+                assert_eq!(fs::read(src.join("steamapps/common/Synthetic/readme.txt")).unwrap(), b"hello aurora");
+            }
+            fs::remove_dir_all(root).unwrap();
         }
     }
 

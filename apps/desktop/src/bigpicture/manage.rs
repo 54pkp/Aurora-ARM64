@@ -2,6 +2,9 @@
 //! Favorite, Hide, Verify files, Steam Cloud status & sync/conflicts, In-game overlay,
 //! Updates policy, Betas/Versions, DLC toggles, Move install folder, and confirmed Uninstall.
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod progress;
+
 use super::focus::Place;
 use super::paint::{self, Kind};
 use super::screens::{button, compact_row, heading, with_library};
@@ -14,11 +17,18 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use ui::{icons, widgets as w};
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod move_ui;
+
 /// Cached filesystem probes for the currently open Manage page (avoids per-frame I/O).
 #[derive(Default)]
 pub struct ManageState {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    review: Option<move_ui::Review>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    next_focus: Option<Id>,
     pub app_id: Option<AppId>,
-    cache_key: Option<(AppId, Option<PathBuf>, u64, Option<u64>, usize, bool)>,
+    cache_key: Option<(AppId, Option<PathBuf>, u64, Option<u64>, Vec<PathBuf>, bool)>,
     probed_at: Option<Instant>,
     pub installed_build: (u64, String),
     pub installed_language: Option<String>,
@@ -41,7 +51,7 @@ impl ManageState {
             installed.map(|g| g.install_dir.clone()),
             installed.map_or(0, |g| g.size_on_disk),
             installed.and_then(|g| g.last_updated),
-            libraries.len(),
+            libraries.to_vec(),
             busy,
         );
         let app_changed = self.app_id != Some(app_id);
@@ -50,6 +60,8 @@ impl ManageState {
             return;
         }
         if app_changed {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { self.review = None; self.next_focus = None; }
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
             self.cloud_checked = false;
@@ -63,7 +75,13 @@ impl ManageState {
             self.move_targets = libraries
                 .iter()
                 .filter(|lib| **lib != g.library)
-                .map(|lib| (lib.clone(), local::manage::available_space(lib)))
+                .map(|lib| {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let free = None;
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let free = local::manage::available_space(lib);
+                    (lib.clone(), free)
+                })
                 .collect();
         } else {
             self.installed_build = (0, "public".into());
@@ -73,6 +91,9 @@ impl ManageState {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod retry;
 
 fn auto_update_label(mode: u8) -> &'static str {
     match mode {
@@ -111,10 +132,17 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         (lib.game_manage_snapshot(id), lib.is_app_busy(cx, id))
     })
     .unwrap_or_default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let op_busy = op_busy || f.app.state.download_held(id)
+        || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
     let running = f.app.state.playing == Some(id);
     bp.manage.refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
 
     heading(ui, f, &mut y, &t!("Manage {game}", game = name));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if progress::show(bp, ui, f, id, &mut y, width) {
+        return y - top;
+    }
     if let Some(g) = &installed {
         let subtitle = format!(
             "{}  ·  {}",
@@ -127,6 +155,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
 
     let row_h = 58.0 * s;
     let row_step = 66.0 * s;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if retry::show(bp, ui, f, id, snap.verify_report.is_some_and(|(_, _, healthy)| !healthy), op_busy, &mut y, width) {
+        return y - top;
+    }
 
     // ---- General & Quick toggles ----
     heading(ui, f, &mut y, t!("General"));
@@ -614,6 +647,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         }
         y += row_step;
 
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        move_ui::show(bp, ui, f, &g, op_busy, &mut y, left, width);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         // Move between library folders when more than one library exists.
         // Same-filesystem moves are instant renames even with low free space, so
         // show free space as advisory and let `MoveGame` make the authoritative check.
@@ -750,6 +786,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             y += 90.0 * s;
         }
     } else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { bp.manage.review = None; bp.manage.next_focus = None; }
         // Not installed: keep a valid focusable back/install hint if needed.
         let _ = bp.focus.item(ui, Id::unique(("bp-manage-spacer", id)), Rect::NOTHING, Rect::NOTHING, Place::Page);
     }

@@ -135,7 +135,11 @@ impl MoveDialog {
         });
 
         if go && let Some(dest_library) = self.dest.clone() {
-            ctx.send(Command::MoveGame { game: self.game.clone(), dest_library });
+            ctx.send(Command::MoveGame {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                selection: client::odin_storage::Selection::capture(&self.game.library, &dest_library),
+                game: self.game.clone(), dest_library,
+            });
             return false;
         }
         !close

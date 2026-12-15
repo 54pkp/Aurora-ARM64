@@ -7,6 +7,8 @@ pub mod shortcuts;
 pub mod manage;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin_storage;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub mod odin_verify;
 pub mod servers;
 
 pub mod compat;
