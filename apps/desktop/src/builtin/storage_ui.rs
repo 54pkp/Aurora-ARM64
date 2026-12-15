@@ -94,8 +94,11 @@ mod volumes {
             *selected = probe.as_ref().map(|(id, _)| id.clone()).map_err(|e| *e);
         }
         for (root, probe) in rows.iter().filter(|(root, _)| libraries.contains(root)) {
-            let label = format!("{}   ·   {}", root.display(), install_storage::label(probe));
-            if ui.radio(dest.as_ref() == Some(root), label).clicked() {
+            let folder = install_storage::destination(root, &ctx.local.steam_root, probe);
+            let label = format!("{folder}   ·   {}", install_storage::label(probe));
+            let marked = dest.as_ref() == Some(root)
+                && probe.as_ref().is_ok_and(|(id, _)| selected.as_ref().ok() == Some(id));
+            if ui.radio(marked, label).clicked() {
                 *dest = Some(root.clone());
                 *selected = probe.as_ref().map(|(id, _)| id.clone()).map_err(|e| *e);
             }

@@ -3816,8 +3816,9 @@ impl Library {
                 if let Some(rows) = rows.get() {
                     egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         for (path, probe) in rows {
-                            let label = format!("{}   ·   {}", path.display(), install_storage::label(probe));
-                            if ui.radio(path == &dlg.library, label).clicked() {
+                            let folder = install_storage::destination(path, &ctx.local.steam_root, probe);
+                            let label = format!("{folder}   ·   {}", install_storage::label(probe));
+                            if ui.radio(dlg.picker.marks_selected(&dlg.library, path, probe), label).clicked() {
                                 dlg.picker.select(&mut dlg.library, path, probe);
                             }
                         }
@@ -4788,6 +4789,25 @@ pub(crate) mod install_storage {
     pub(crate) type Probe = Result<(LibraryId, Space), StorageError>;
     type Rows = Vec<(PathBuf, Probe)>;
 
+    // Use the actual mount name; /mnt and /media can also contain USB or
+    // internal disks. The main library is not necessarily the default copy.
+    pub(crate) fn location(
+        path: &std::path::Path, main: &std::path::Path, mount: Option<&std::path::Path>,
+    ) -> String {
+        let role = if path == main { t!("Main library") } else { t!("Additional library") };
+        match mount.and_then(|p| p.file_name()).and_then(|n| n.to_str())
+            .filter(|n| !n.chars().any(char::is_control))
+        {
+            Some(name) => format!("{role} · {name}"),
+            None => role.into(),
+        }
+    }
+
+    pub(crate) fn destination(path: &std::path::Path, main: &std::path::Path, probe: &Probe) -> String {
+        let mount = probe.as_ref().ok().map(|(id, _)| id.mount_point());
+        format!("{}   ·   {}", location(path, main, mount), path.display())
+    }
+
     pub(crate) fn label(probe: &Probe) -> String {
         match probe {
             Ok((_, space)) if space.available > 0 => t!("{free} free", free = ui::bytes(space.available)),
@@ -4848,6 +4868,11 @@ pub(crate) mod install_storage {
         pub(crate) fn select(&mut self, choice: &mut PathBuf, path: &std::path::Path, probe: &Probe) {
             *choice = path.to_owned();
             self.selected = probe.as_ref().ok().map(|(id, _)| id.clone());
+        }
+
+        // A retained path alone cannot put a checkmark on a replacement card.
+        pub(crate) fn marks_selected(&self, choice: &std::path::Path, path: &std::path::Path, probe: &Probe) -> bool {
+            choice == path && probe.as_ref().is_ok_and(|(id, _)| self.selected.as_ref() == Some(id))
         }
 
         pub(crate) fn checked(&self, path: &std::path::Path) -> Result<(&LibraryId, Space), &'static str> {

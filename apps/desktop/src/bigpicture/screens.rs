@@ -417,7 +417,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let last = recent.iter().find(|(id, _, _)| rows.contains_key(id));
             let row = last.and_then(|(id, _, _)| rows.get(id))
                 .or_else(|| rows.iter().find(|(id, _)| !hidden.contains(id)).map(|(_, row)| row))?;
-            let g = f.app.local.games.get(*row)?;
+            let g = folder_rows(f.app).get(*row)?;
             Some((g.app_id, g.name.clone(), Some(g), false))
         });
     let first = hero.as_ref().map(|h| h.0);
@@ -477,7 +477,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     bp.open(Page::StoreApp(id), f.now);
                 } else {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if matches!(action, MainAction::Play | MainAction::Update) && super::slot::multiple(f.app, id) {
+                    if matches!(action, MainAction::Play | MainAction::Update) && super::slot::needs_picker(ui.ctx(), f.app, id) {
                         bp.open(Page::Game(id), f.now);
                         return y - top + 482.0 * s;
                     }
@@ -739,12 +739,50 @@ fn complete_manifest(state: model::InstallState) -> bool {
     matches!(state, model::InstallState::Installed | model::InstallState::UpdateRequired)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn forget_folder_check(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
+}
+
+// Use the same index space for the probe, home hero and library grid.
+// A missing first installation must not hide another reachable copy.
+fn folder_rows(app: &SteamApp) -> &[model::InstalledGame] {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !app.demo && !app.local.installations.is_empty() {
+        return &app.local.installations;
+    }
+    &app.local.games
+}
+
+fn reachable_rows(
+    paths: Vec<(AppId, usize, std::path::PathBuf)>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> InstalledRows {
+    let mut rows = InstalledRows::new();
+    for (app, index, path) in paths {
+        if !rows.contains_key(&app) && path.is_absolute() && exists(&path) {
+            rows.insert(app, index);
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+#[test]
+fn reachable_rows_keep_first_live_copy_and_skip_missing_primary() {
+    let root = std::path::Path::new(if cfg!(windows) { r"C:\synthetic" } else { "/synthetic" });
+    let paths = vec![(42, 0, root.join("a")), (42, 1, root.join("b")), (17, 2, "relative".into())];
+    assert_eq!(reachable_rows(paths.clone(), |_| true), InstalledRows::from([(42, 0)]));
+    assert_eq!(reachable_rows(paths.clone(), |p| p.ends_with("b")), InstalledRows::from([(42, 1)]));
+    assert!(reachable_rows(paths, |_| false).is_empty());
+}
+
 fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.state.steam_id.hash(&mut h);
     app.demo.hash(&mut h);
-    for game in &app.local.games {
+    for game in folder_rows(app) {
         game.app_id.hash(&mut h);
         (game.state as u8).hash(&mut h);
         game.install_dir.hash(&mut h);
@@ -759,14 +797,14 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     }
     let check = FolderCheck { fingerprint, ready: Default::default() };
     let paths: Vec<_> =
-        app.local.games.iter().enumerate().filter(|(_, g)| complete_manifest(g.state)).map(|(index, g)| (g.app_id, index, g.install_dir.clone())).collect();
+        folder_rows(app).iter().enumerate().filter(|(_, g)| complete_manifest(g.state)).map(|(index, g)| (g.app_id, index, g.install_dir.clone())).collect();
     if paths.is_empty() || app.demo {
         let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
     } else {
         let ready = check.ready.clone();
         let ctx = ui.ctx().clone();
         let job = std::thread::Builder::new().name("library-folders".into()).spawn(move || {
-            let rows = paths.into_iter().filter(|(_, _, path)| path.is_absolute() && path.is_dir()).map(|(id, i, _)| (id, i)).collect();
+            let rows = reachable_rows(paths, |path| path.is_dir());
             // A new account or recheck uses a different cell. A late result
             // cannot overwrite it, even if the same app IDs are present.
             let _ = ready.set(rows);
@@ -912,7 +950,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
         .iter()
         .filter_map(|e| {
             let account = history.get(&e.app_id);
-            let valid = installed.and_then(|rows| rows.get(&e.app_id)).and_then(|&i| f.app.local.games.get(i));
+            let valid = installed.and_then(|rows| rows.get(&e.app_id)).and_then(|&i| folder_rows(f.app).get(i));
             let local = valid.or(e.installed);
             let played = crate::offline_ui::indexed_play_history(
                 &f.app.state, e.app_id, local.filter(|_| owns_history), account.copied(),
@@ -1457,7 +1495,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 .ready
                 .get()
                 .and_then(|rows| rows.get(&id))
-                .and_then(|&i| f.app.local.games.get(i))
+                .and_then(|&i| folder_rows(f.app).get(i))
                 .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id));
             let caption = match local.map(|g| g.state) {
                 Some(model::InstallState::Downloading) => t!("Downloading").to_string(),
@@ -2711,10 +2749,11 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             for (path, probe) in rows {
                 let key = Id::unique(("bp-install-lib", path));
                 first.get_or_insert(key);
-                let selected = path == &chosen;
+                let selected = plan.picker.marks_selected(&chosen, path, probe);
+                let folder = crate::builtin::library::install_storage::destination(path, &f.app.local.steam_root, probe);
                 let status = crate::builtin::library::install_storage::label(probe);
                 if compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, y), vec2(960.0 * s, 62.0 * s)),
-                    if selected { icons::CHECK } else { icons::DRIVES }, &path.display().to_string(), &status).activated
+                    if selected { icons::CHECK } else { icons::DRIVES }, &folder, &status).activated
                 {
                     if let Some(choice) = bp.install.as_mut() {
                         plan.picker.select(&mut choice.1, path, probe);

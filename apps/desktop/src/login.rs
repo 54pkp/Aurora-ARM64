@@ -90,18 +90,75 @@ pub struct LoginForm {
     pub(crate) osk: crate::bigpicture::login::OskState,
     pub(crate) show_password: bool,
     pub(crate) bp_osk_open: bool,
+    /// CancelLogin is serialized with the next command. Do not reuse its
+    /// untagged replies for a new selection until the engine acknowledges it.
+    pub(crate) cancelling: bool,
     pub(crate) offline_once: OfflineOnce,
-    pub(crate) offline_focus: Option<u64>,
+    // Owner of the pending saved request, then the focus to restore on failure.
+    pub(crate) saved_focus: Option<u64>,
+    offline_link: bool,
     pub(crate) bp_forget_confirm: Option<(String, f64)>,
 }
 
 impl LoginForm {
+    /// Called before any state, extension, preference or toast sees the event.
+    /// The engine sends LoginCancelled before authentication or LoggedOut
+    /// if login won the race. Neither path should open the previous account.
+    pub(crate) fn admit_event(&mut self, event: &client::Event) -> bool {
+        use client::Event;
+        if self.cancelling || matches!(self.offline_once, OfflineOnce::Picker | OfflineOnce::Starting) {
+            // Local file operations can finish independently of sign-in.
+            if matches!(event, Event::MoveProgress { .. } | Event::MoveFinished { .. }
+                | Event::VerifyFinished { .. } | Event::BackupProgress { .. }
+                | Event::BackupFinished { .. } | Event::RestoreProgress { .. }
+                | Event::RestoreFinished { .. })
+            {
+                return true;
+            }
+            if self.cancelling {
+                if matches!(event, Event::LoginCancelled | Event::LoggedOut { .. }) {
+                    self.cancelling = false;
+                    return true;
+                }
+                return false;
+            }
+            if self.offline_picker() {
+                // No login has been selected yet. A stale success here would
+                // otherwise be treated as a fresh sign-in with no saved target.
+                return false;
+            }
+            // StartOffline cannot send QR, Guard, an online connection error
+            // or another account's payload before the matching LoggedIn.
+            return match event {
+                Event::LoggedIn { steam_id, account } => {
+                    self.offline_link && self.saved_focus == Some(*steam_id) && self.awaiting_saved(account)
+                }
+                Event::Link(client::Link::Offline) => {
+                    self.offline_link = true;
+                    true
+                }
+                Event::Connecting | Event::LoginFailed(_) => true,
+                _ => false,
+            };
+        }
+        match event {
+            Event::LoginCancelled => false,
+            // Auto-login, Retry and remembered offline mode use the regular
+            // saved path. Check those results before State::apply too.
+            Event::LoggedIn { steam_id, account } if self.signing_in.is_some() => {
+                self.awaiting_saved(account) && self.saved_focus.is_none_or(|owner| owner == *steam_id)
+            }
+            Event::ConnectionError { account, .. } => self.awaiting_saved(account),
+            _ => true,
+        }
+    }
+
     pub(crate) fn offline_picker(&self) -> bool {
         self.offline_once == OfflineOnce::Picker
     }
 
     pub(crate) fn toggle_offline(&mut self) {
-        if self.signing_in.is_some() || self.offline_once.protected() {
+        if self.cancelling || self.signing_in.is_some() || self.offline_once.protected() {
             return;
         }
         self.bp_forget_confirm = None;
@@ -109,14 +166,15 @@ impl LoginForm {
     }
 
     pub(crate) fn begin_saved(&mut self, account: String, owner: u64, previous: Option<&str>, wants_offline: bool) -> Option<Command> {
-        if self.signing_in.is_some() || self.offline_once.protected() {
+        if self.cancelling || self.signing_in.is_some() || self.offline_once.protected() {
             return None;
         }
         self.bp_forget_confirm = None;
         self.signing_in = Some(account.clone());
         self.submitted = true;
+        self.saved_focus = Some(owner);
         if self.offline_picker() {
-            self.offline_focus = Some(owner);
+            self.offline_link = false;
             self.offline_once = OfflineOnce::Starting;
             Some(Command::StartOffline { account })
         } else {
@@ -133,7 +191,8 @@ impl LoginForm {
         *self = Self {
             account: std::mem::take(&mut self.account),
             adding: self.adding,
-            offline_focus: self.offline_focus,
+            cancelling: true,
+            saved_focus: self.saved_focus,
             offline_once: if self.offline_once.protected() { OfflineOnce::Cancelling } else { OfflineOnce::Normal },
             qr_failed: self.signing_in.is_none(),
             ..Default::default()
@@ -142,8 +201,11 @@ impl LoginForm {
     }
 
     pub(crate) fn back_to_saved(&mut self) -> Option<Command> {
+        if self.cancelling {
+            return None;
+        }
         let pending = self.qr_requested || self.submitted;
-        *self = Self::default();
+        *self = Self { cancelling: pending, ..Default::default() };
         pending.then_some(Command::CancelLogin)
     }
 
@@ -161,6 +223,17 @@ impl LoginForm {
         self.qr_requested = false;
         self.signing_in = None;
         self.show_password = false;
+    }
+
+    pub(crate) fn open_add_account(&mut self) {
+        // A failed saved sign-in must not leave a QR failure or password error
+        // on a newly opened form.
+        *self = Self {
+            adding: true,
+            osk_manual: self.osk_manual,
+            osk_field: Some(LoginField::Account),
+            ..Default::default()
+        };
     }
 
     pub(crate) fn submit_password(&mut self) -> Command {
@@ -186,12 +259,14 @@ pub(crate) fn saved_login(account: String, previous: Option<&str>, wants_offline
 
 /// Which window the sign-in needs: the small splash or the sign-in window.
 pub fn wants_splash(app: &SteamApp) -> bool {
-    matches!(app.login.offline_once, OfflineOnce::Starting | OfflineOnce::Cancelling)
+    app.login.cancelling
+        || (!matches!(app.state.phase, Phase::Guard(_)) && app.login.signing_in.is_some())
         || (app.state.phase == Phase::Connecting && !shows_form(app))
 }
 
 pub(crate) fn shows_form(app: &SteamApp) -> bool {
-    app.login.offline_once == OfflineOnce::Normal && (app.saved.is_empty() || app.login.adding)
+    !app.login.cancelling && app.login.signing_in.is_none()
+        && app.login.offline_once == OfflineOnce::Normal && (app.saved.is_empty() || app.login.adding)
 }
 
 pub(crate) fn desktop_osk_visible(app: &SteamApp) -> bool {
@@ -227,7 +302,18 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
     let t = app.prefs.theme.clone();
     let show_form = shows_form(app);
     let phase = app.state.phase.clone();
-    // Ask Steam for a QR code as soon as the form is visible.
+    // Resolve Back before starting a QR refresh, including on the first form frame.
+    if show_form && !app.saved.is_empty() && app.ask_language.is_none()
+        && !matches!(phase, Phase::Guard(_)) && app.login.connection_error.is_none()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        if let Some(cmd) = app.login.back_to_saved() {
+            app.client.send(cmd);
+        }
+        app.state.last_error = None;
+        ui.ctx().request_repaint();
+        return;
+    }
     if show_form && phase == Phase::LoggedOut && !app.login.qr_requested && !app.login.qr_failed {
         app.login.qr_requested = true;
         app.client.send(Command::LoginQr);
@@ -255,6 +341,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
         match phase {
             _ if app.ask_language.is_some() => language(app, &mut c, &t),
+            _ if app.login.cancelling => {
+                c.centered_and_justified(|ui| ui.label(w::text(t!("Cancelling sign-in…"), 15.0, t.text_dim)));
+            }
             Phase::Guard(guards) => guard(app, &mut c, &t, &guards),
             _ if app.login.connection_error.is_some() => {
                 if let Some(err) = app.login.connection_error.clone() {
@@ -362,7 +451,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         ui.ctx().request_repaint();
         return;
     }
-    let restore = app.login.offline_focus.take();
+    let restore = app.login.saved_focus.take();
     ui.add_space(8.0);
     if let Some(e) = &app.state.last_error {
         ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 13.0, t.danger)));
@@ -446,8 +535,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         app.saved = client::store::load();
     }
     if add {
-        app.login.adding = true;
-        app.login.password_error = None;
+        app.login.open_add_account();
         app.state.last_error = None;
     }
 }
@@ -556,10 +644,15 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                         if let Some(cmd) = app.login.back_to_saved() {
                             app.client.send(cmd);
                         }
+                        app.state.last_error = None;
+                        ui.ctx().request_repaint();
                     }
                 }
             });
         });
+        if !shows_form(app) {
+            return;
+        }
         // Right: QR code.
         ui.allocate_ui_with_layout(vec2(qr_w, 0.0), Layout::top_down(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = item_spacing;
@@ -587,7 +680,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
         });
     });
 
-    if osk_open {
+    if osk_open && shows_form(app) {
         ui.add_space(10.0);
         let active = app.login.osk_field.unwrap_or(LoginField::Account);
         let go_label = match active {
@@ -791,11 +884,102 @@ mod tests {
         assert!(form.back_to_saved().is_none());
         assert!(form.account.is_empty() && form.password.is_empty() && form.code.is_empty());
         assert!(form.qr_cache.is_none() && !form.adding && !form.qr_requested && !form.qr_failed);
+        assert!(form.admit_event(&client::Event::LoginCancelled));
         form.submitted = true;
         form.adding = true;
         form.code = "ABC".into();
         assert!(matches!(form.cancel_login(), Command::CancelLogin));
         assert!(form.adding && form.qr_failed && !form.submitted && form.code.is_empty());
+    }
+
+    #[test]
+    fn saved_login_checks_identity_before_state_apply_in_both_modes() {
+        use client::Event;
+        for offline in [false, true] {
+            let mut form = LoginForm::default();
+            form.begin_saved("second".into(), 22, Some("second"), offline).unwrap();
+            assert!(!form.admit_event(&Event::LoggedIn { steam_id: 11, account: "second".into() }));
+            assert!(!form.admit_event(&Event::LoggedIn { steam_id: 22, account: "first".into() }));
+            assert!(form.admit_event(&Event::LoggedIn { steam_id: 22, account: "SECOND".into() }));
+        }
+        let mut qr = LoginForm { qr_requested: true, ..Default::default() };
+        assert!(qr.admit_event(&Event::LoggedIn { steam_id: 11, account: "first".into() }));
+    }
+
+    #[test]
+    fn saved_login_failure_restores_owner_without_poisoning_add_account() {
+        let mut form = LoginForm { osk_manual: Some(false), ..Default::default() };
+        let _ = form.begin_saved("second".into(), 22, Some("first"), true);
+        form.on_failed("fixture");
+        assert_eq!(form.saved_focus, Some(22));
+        assert!(form.signing_in.is_none());
+        form.open_add_account();
+        assert!(form.adding && !form.qr_failed && !form.submitted && form.password_error.is_none());
+        assert_eq!(form.osk_manual, Some(false));
+        assert_eq!(form.saved_focus, None);
+    }
+
+    #[test]
+    fn offline_once_rejects_late_login_cancel_and_online_error_before_state_apply() {
+        use client::{Event, Link};
+        let mut form = LoginForm::default();
+        form.toggle_offline();
+        assert!(!form.admit_event(&Event::LoggedIn { steam_id: 11, account: "first".into() }));
+        assert!(!form.admit_event(&Event::Link(Link::Online)));
+        let _ = form.begin_saved("second".into(), 22, Some("first"), false);
+        assert!(!form.admit_event(&Event::LoginCancelled));
+        assert!(!form.admit_event(&Event::LoggedIn { steam_id: 22, account: "second".into() }));
+        assert!(!form.admit_event(&Event::Link(Link::Online)));
+        assert!(form.admit_event(&Event::Link(Link::Offline)));
+        for (id, name) in [(11, "first"), (22, "first"), (11, "second")] {
+            assert!(!form.admit_event(&Event::LoggedIn { steam_id: id, account: name.into() }));
+            assert!(!form.admit_event(&Event::ConnectionError {
+                account: name.into(), message: "fixture".into(), offline_ready: true,
+            }));
+        }
+        assert!(!form.admit_event(&Event::Apps(Vec::new())));
+        assert!(form.admit_event(&Event::LoggedIn { steam_id: 22, account: "SECOND".into() }));
+    }
+
+    #[test]
+    fn offline_once_qr_back_fences_cancel_before_another_saved_selection() {
+        use client::Event;
+        let mut form = LoginForm { qr_requested: true, adding: true, ..Default::default() };
+        assert!(matches!(form.back_to_saved(), Some(Command::CancelLogin)));
+        assert!(form.back_to_saved().is_none());
+        assert!(form.cancelling);
+        assert!(!form.admit_event(&Event::QrChallenge { url: "fixture".into() }));
+        assert!(!form.admit_event(&Event::LoginFailed("old".into())));
+        assert!(!form.admit_event(&Event::LoggedIn { steam_id: 11, account: "first".into() }));
+        assert!(form.begin_saved("second".into(), 22, None, false).is_none());
+        assert!(form.admit_event(&Event::LoggedOut { reason: "Logged out".into() }));
+        assert!(!form.cancelling);
+        form.toggle_offline();
+        assert!(matches!(form.begin_saved("second".into(), 22, None, false),
+            Some(Command::StartOffline { account }) if account == "second"));
+        assert!(!form.admit_event(&Event::LoginCancelled));
+    }
+
+    #[test]
+    fn offline_once_cancel_then_reselect_does_not_reuse_previous_link() {
+        use client::{Event, Link};
+        let mut form = LoginForm::default();
+        form.toggle_offline();
+        let _ = form.begin_saved("first".into(), 11, None, false);
+        assert!(form.admit_event(&Event::Link(Link::Offline)));
+        let _ = form.cancel_login();
+        assert!(!form.admit_event(&Event::LoginFailed("old".into())));
+        assert!(form.admit_event(&Event::LoginCancelled));
+        form.offline_once = form.offline_once.after(&Event::LoginCancelled);
+        assert!(form.offline_picker());
+        let _ = form.begin_saved("second".into(), 22, None, false);
+        assert!(!form.admit_event(&Event::LoggedIn { steam_id: 22, account: "second".into() }));
+        let reason = "No offline data for this account";
+        assert!(form.admit_event(&Event::LoginFailed(reason.into())));
+        form.on_failed(reason);
+        assert!(form.offline_picker());
+        assert_eq!(form.saved_focus, Some(22));
+        assert!(!form.qr_requested && !form.cancelling);
     }
 
     #[test]
@@ -808,7 +992,7 @@ mod tests {
         assert!(form.begin_saved("first".into(), 11, Some("first"), true).is_none());
         form.on_failed("No offline data for this account");
         assert!(form.offline_picker());
-        assert_eq!(form.offline_focus, Some(22));
+        assert_eq!(form.saved_focus, Some(22));
         assert!(!form.qr_failed && form.password_error.is_none());
         form.toggle_offline();
         assert!(matches!(form.begin_saved("second".into(), 22, Some("first"), true),

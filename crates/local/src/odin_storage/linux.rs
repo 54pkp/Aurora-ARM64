@@ -129,12 +129,14 @@ pub fn recheck(root: &Path, expected: Option<&LibraryId>) -> Result<CheckedLibra
 }
 
 fn identify(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
-    let (id, apps) = read_identity(root)?;
+    let (id, apps) = read_identity(root, mount::mount_point)?;
     apps.writable()?;
     Ok((id, apps))
 }
 
-fn read_identity(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
+fn read_identity(
+    root: &Path, lookup: fn(&[u8], u64) -> Result<Vec<u8>, StorageError>,
+) -> Result<(LibraryId, Directory), StorageError> {
     if !valid_root(root) {
         return Err(StorageError::UnsafeDirectory);
     }
@@ -142,7 +144,7 @@ fn read_identity(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
     let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
     let apps = base.read_child("steamapps", &canonical)?.ok_or(StorageError::Unavailable)?;
     let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
-    let mount_point = PathBuf::from(OsString::from_vec(mount::mount_point(&table, base.mount)?));
+    let mount_point = PathBuf::from(OsString::from_vec(lookup(&table, base.mount)?));
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| StorageError::IdentityUnknown)?;
     if boot.trim().is_empty() || !canonical.starts_with(&mount_point) {
         return Err(StorageError::IdentityUnknown);
@@ -171,7 +173,7 @@ fn read_identity(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
 #[cfg(target_arch = "aarch64")]
 impl LibraryId {
     pub fn for_launch(root: &Path) -> Result<Self, StorageError> {
-        let (id, _) = read_identity(root)?;
+        let (id, _) = read_identity(root, mount::read_mount_point)?;
         mount::check_location(&id.canonical, &id.mount_point, None)?;
         Ok(id)
     }
@@ -183,7 +185,7 @@ impl LibraryId {
         if install_dir != self.root.join("steamapps/common").join(folder) {
             return Err(StorageError::UnsafeDirectory);
         }
-        let (current, apps) = read_identity(&self.root)?;
+        let (current, apps) = read_identity(&self.root, mount::read_mount_point)?;
         self.check(&self.root, &current)?;
         mount::check_location(&current.canonical, &current.mount_point, Some(&self.mount_point))?;
         let parent = current.canonical.join("steamapps");

@@ -778,6 +778,9 @@ impl SteamApp {
         if let Some(page) = flag("page") {
             app.go(page, flag("arg"));
         }
+        app.login.saved_focus = auto_account.as_deref().and_then(|account| {
+            app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(account)).map(|a| a.steam_id)
+        });
         app.login.signing_in = auto_account;
         // `--overlay` opens the Shift+Tab overlay right away (for previews).
         // `--friends` opens the Friends & Chat window right away (for previews).
@@ -884,9 +887,8 @@ impl SteamApp {
         self.toasts.retain(|t| t.until > now);
         while let Ok(e) = self.events.try_recv() {
             if !content_reply_matches(&e, language) { continue; }
-            // A previous saved login can fail after Cancel or a newer
-            // selection. Drop it before offline_ui can reopen that account.
-            if matches!(&e, Event::ConnectionError { account, .. } if !self.login.awaiting_saved(account)) {
+            let cancelling = self.login.cancelling;
+            if !self.login.admit_event(&e) {
                 continue;
             }
             // Compare against the previous identity before applying the event.
@@ -948,7 +950,9 @@ impl SteamApp {
                 }
             }
             let once = self.login.offline_once;
-            crate::offline_ui::on_event(self, &e, now);
+            if !cancelling {
+                crate::offline_ui::on_event(self, &e, now);
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.bigpicture.before_decky_event(&e, &self.state);
             self.state.apply(&e);
@@ -964,6 +968,9 @@ impl SteamApp {
                         self.login = Default::default();
                     }
                 }
+                // A cancelled login crossed into the engine's session loop.
+                // Its account was never shown, so keep the picker and defaults.
+                Event::LoggedOut { .. } if cancelling => self.state.last_error = None,
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
                     self.cancel_steam_handoffs();

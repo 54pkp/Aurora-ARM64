@@ -23,6 +23,49 @@ use tokio::{
 const UNAVAILABLE: &str = "Cannot verify this game's private display or launch scope.";
 const BUSY: &str = "The previous launch is still closing. Try again in a moment.";
 
+// External waiters can outlive their login. Never give those callbacks
+// the desktop sink. The FIFO belongs to one login, and a weak reference
+// identifies the exact run even if the same title has already restarted.
+pub(super) struct Receipt {
+    run: std::sync::Weak<AtomicBool>,
+    event: Box<crate::Event>,
+}
+
+impl Receipt {
+    pub(super) fn route(app_id: AppId, run: &std::sync::Arc<AtomicBool>, tx: LaunchTx) -> crate::Sink {
+        let run = std::sync::Arc::downgrade(run);
+        std::sync::Arc::new(move |event| {
+            let receipt = Self { run: run.clone(), event: Box::new(event) };
+            let _ = tx.send((app_id, LaunchUpdate::Observed(receipt)));
+        })
+    }
+
+    pub(super) fn take_for(self, current: Option<&std::sync::Arc<AtomicBool>>) -> Option<crate::Event> {
+        self.run.ptr_eq(&std::sync::Arc::downgrade(current?)).then_some(*self.event)
+    }
+}
+
+// A failed observation ends preparation only. GameStopped would also
+// trigger post-play actions. A global Error alone can leave the spinner
+// up while another title is playing, or dismiss a newer preparation.
+pub(super) fn report_unverified(
+    app_id: AppId,
+    relaunch: bool,
+    superseded: bool,
+    failure: Option<&'static str>,
+    mut emit: impl FnMut(crate::Event),
+) {
+    emit(crate::Event::LaunchCancelled { app_id });
+    if superseded {
+        return;
+    }
+    if relaunch {
+        emit(crate::Event::RelaunchForSteamDrm { app_id });
+    } else {
+        emit(crate::Event::Error(failure.unwrap_or("Game launch could not be verified.").into()));
+    }
+}
+
 pub(super) struct Probe {
     app_id: AppId,
     unit: String,
@@ -32,6 +75,16 @@ pub(super) struct Probe {
     sway: i32,
     uid: u32,
     views: Views,
+}
+
+// A tree read can span a hand-off. Validate both positive edges against
+// the same pinned scope. An empty, stale reply cannot release a reservation.
+fn stable_scope(scope: Scope, windows: Windows, recheck: impl FnOnce() -> Scope) -> Scope {
+    if matches!((scope, windows), (Scope::Active, Windows::Game) | (Scope::Empty, Windows::Empty)) && recheck() != scope {
+        Scope::Unknown
+    } else {
+        scope
+    }
 }
 
 impl Probe {
@@ -211,6 +264,8 @@ impl Probe {
             if !state.started() && owned.is_none() && leader == Leader::Live && scope == Scope::Active {
                 owned = odin_stop::Scope::capture(&child, app_id, self.sway);
             }
+            // With no known views an empty scope skips IPC entirely.
+            let skipped_tree = scope == Scope::Empty && !self.views.known();
             let windows = match scope {
                 Scope::Unknown => Windows::Unknown,
                 // Once confirmed the kernel owns liveness. Do not query
@@ -218,13 +273,7 @@ impl Probe {
                 Scope::Active if state.started() && !just_exited => Windows::Other,
                 _ => self.windows(scope, &group).unwrap_or(Windows::Unknown),
             };
-            // Sway may respond after the launching scope has disappeared or
-            // been replaced. Never confirm a different incarnation.
-            let scope = if windows == Windows::Game && self.scope(None) != Scope::Active {
-                Scope::Unknown
-            } else {
-                scope
-            };
+            let scope = if skipped_tree { scope } else { stable_scope(scope, windows, || self.scope(None)) };
             let cancelled = stop.load(Ordering::Acquire);
             let unknown = leader == Leader::Unknown || scope == Scope::Unknown || windows == Windows::Unknown;
             if unknown && !warned {
@@ -271,6 +320,134 @@ impl Probe {
         if !matches!(leader, Leader::Exited(_)) {
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod receipts {
+    use super::report_unverified;
+    use crate::{Event, State};
+
+    #[test]
+    fn unverified_exit_ends_only_its_preparation() {
+        let mut state = State::default();
+        state.apply(&Event::GameStarted { app_id: 1 });
+        state.apply(&Event::GameLaunching { app_id: 2 });
+        report_unverified(2, false, false, Some("failed"), |event| state.apply(&event));
+        assert_eq!(state.launching, None);
+        assert_eq!(state.playing, Some(1));
+        assert_eq!(state.last_error.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn late_failure_does_not_cancel_the_next_title() {
+        let mut state = State::default();
+        state.apply(&Event::GameLaunching { app_id: 2 });
+        state.apply(&Event::GameLaunching { app_id: 3 });
+        report_unverified(2, false, true, Some("late"), |event| state.apply(&event));
+        assert_eq!(state.launching, Some(3));
+        assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn superseded_exit_cannot_prompt_a_stale_relaunch() {
+        let mut events = Vec::new();
+        report_unverified(2, true, true, None, |event| events.push(event));
+        assert!(matches!(events.as_slice(), [Event::LaunchCancelled { app_id: 2 }]));
+    }
+
+    #[test]
+    fn unverified_exit_clears_preparation_before_the_relaunch_prompt() {
+        let mut state = State::default();
+        state.apply(&Event::GameLaunching { app_id: 2 });
+        let mut prompts = 0;
+        report_unverified(2, true, false, None, |event| {
+            if matches!(event, Event::RelaunchForSteamDrm { app_id: 2 }) {
+                assert_eq!(state.launching, None);
+                prompts += 1;
+            }
+            state.apply(&event);
+        });
+        assert_eq!(prompts, 1);
+        assert!(state.last_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod scope_edges {
+    use super::*;
+
+    #[test]
+    fn stale_empty_tree_cannot_finish_a_handoff_or_cancel_a_replacement() {
+        let exited = Leader::Exited(Some(17));
+        for after in [Scope::Unknown, Scope::Active] {
+            let mut state = State::default();
+            let stale = stable_scope(Scope::Empty, Windows::Empty, || after);
+            assert_eq!(state.observe(Duration::ZERO, exited, stale, Windows::Empty, true), None);
+            assert_eq!(state.observe(Duration::ZERO, exited, Scope::Empty, Windows::Empty, true), Some(Change::Failed(Some(17))));
+        }
+    }
+
+    #[test]
+    fn exit_quiet_time_restarts_after_a_scope_change() {
+        let mut state = State::default();
+        let exited = Leader::Exited(None);
+        let game = stable_scope(Scope::Active, Windows::Game, || Scope::Unknown);
+        assert_eq!(state.observe(Duration::ZERO, Leader::Live, game, Windows::Game, false), None);
+        assert_eq!(state.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Game, false), Some(Change::Started));
+        for (ms, after, expected) in [
+            (0, Scope::Empty, None),
+            (300, Scope::Active, None),
+            (400, Scope::Empty, None),
+            (650, Scope::Empty, Some(Change::Stopped)),
+        ] {
+            let checked = stable_scope(Scope::Empty, Windows::Empty, || after);
+            assert_eq!(state.observe(Duration::from_millis(ms), exited, checked, Windows::Empty, false), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod waiter_receipts {
+    use super::{LaunchUpdate, Receipt};
+    use crate::Event;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn old_waiter_cannot_reopen_a_retired_game_or_overwrite_a_retry() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let old = Arc::new(AtomicBool::new(false));
+        let retry = Arc::new(AtomicBool::new(false));
+        let post = Receipt::route(7, &old, tx);
+        post(Event::GameStarted { app_id: 7 });
+        post(Event::Error("late".into()));
+        post(Event::GameStarted { app_id: 7 });
+        let mut next = || match rx.try_recv().unwrap() {
+            (7, LaunchUpdate::Observed(receipt)) => receipt,
+            _ => panic!("unexpected waiter message"),
+        };
+        assert!(matches!(next().take_for(Some(&old)), Some(Event::GameStarted { app_id: 7 })));
+        assert!(next().take_for(Some(&retry)).is_none());
+        assert!(next().take_for(None).is_none());
+    }
+
+    #[test]
+    fn closing_the_login_discards_even_a_queued_start() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = Arc::new(AtomicBool::new(false));
+        let post = Receipt::route(7, &run, tx);
+        post(Event::GameStarted { app_id: 7 });
+        drop(rx);
+        post(Event::Error("closed".into()));
+        drop(run);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let new_run = Arc::new(AtomicBool::new(false));
+        let current = Receipt::route(7, &new_run, tx);
+        post(Event::GameStarted { app_id: 7 });
+        assert!(rx.try_recv().is_err());
+        current(Event::GameStarted { app_id: 7 });
+        assert!(matches!(rx.try_recv(), Ok((7, LaunchUpdate::Observed(_)))));
     }
 }
 

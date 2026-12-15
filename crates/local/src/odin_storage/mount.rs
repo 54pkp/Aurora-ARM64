@@ -92,6 +92,36 @@ fn move_refuses_nested_mounts_without_rejecting_neighbours() {
 /// A disconnected mount can still have open handles. Require its entry to
 /// remain visible, and check both the mount and the superblock flags.
 pub(super) fn mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError> {
+    parse_mount(table, id, writable)
+}
+
+// This is for launch identity only. Never make a missing or ambiguous
+// access flag look like a connected volume, even for a read-only probe.
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(super) fn read_mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError> {
+    parse_mount(table, id, |options| {
+        let mut modes = options.split(|&c| c == b',').filter(|&s| s == b"ro" || s == b"rw");
+        if modes.next().is_some() && modes.next().is_none() { Ok(()) } else { Err(IdentityUnknown) }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn launch_mount_accepts_read_only_without_relaxing_writes() {
+    for (mount, backing) in [("ro", "rw"), ("rw", "ro"), ("ro", "ro")] {
+        let line = format!("7 1 8:1 / /mnt/card {mount},nodev - ext4 /dev/test {backing}");
+        assert_eq!(read_mount_point(line.as_bytes(), 7).unwrap(), b"/mnt/card");
+        assert_eq!(mount_point(line.as_bytes(), 7), Err(ReadOnly));
+    }
+    for flags in ["nodev", "rw,ro", "ro,ro"] {
+        let line = format!("7 1 8:1 / /mnt/card {flags} - ext4 /dev/test rw");
+        assert_eq!(read_mount_point(line.as_bytes(), 7), Err(IdentityUnknown));
+    }
+}
+
+fn parse_mount(
+    table: &[u8], id: u64, check_access: fn(&[u8]) -> Result<(), StorageError>,
+) -> Result<Vec<u8>, StorageError> {
     let mut result = None;
     for line in table.split(|&c| c == b'\n') {
         let mut fields = line.split(|&c| c == b' ');
@@ -110,7 +140,7 @@ pub(super) fn mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError
         }
         unescape(fields.next().ok_or(IdentityUnknown)?)?;
         result = Some(unescape(fields.next().ok_or(IdentityUnknown)?)?);
-        writable(fields.next().ok_or(IdentityUnknown)?)?;
+        check_access(fields.next().ok_or(IdentityUnknown)?)?;
         if !fields.any(|f| f == b"-") {
             return Err(IdentityUnknown);
         }
@@ -118,7 +148,7 @@ pub(super) fn mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError
         for _ in 0..2 {
             fields.next().filter(|f| !f.is_empty()).ok_or(IdentityUnknown)?;
         }
-        writable(fields.next().ok_or(IdentityUnknown)?)?;
+        check_access(fields.next().ok_or(IdentityUnknown)?)?;
     }
     result.ok_or(IdentityUnknown)
 }

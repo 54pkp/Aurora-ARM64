@@ -284,6 +284,8 @@ enum LaunchUpdate {
     Started(Option<StopScope>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     StopFailed(u64),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Observed(odin_observer::Receipt),
     Failed(&'static str),
     Exited(Option<std::path::PathBuf>),
 }
@@ -3171,6 +3173,13 @@ async fn online(
                         continue;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::Observed(receipt) => {
+                        if let Some(event) = receipt.take_for(st.stop_flags.get(&app_id)) {
+                            sink(event);
+                        }
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::StopFailed(serial) => {
                         if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
                             sink(Event::Error(odin_stop::FAILED.into()));
@@ -3215,6 +3224,8 @@ async fn online(
                 let cancelled = st.pending_play.contains(&app_id) && st.stop_flags.get(&app_id)
                     .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let superseded = preparations.turn(app_id).is_some_and(|turn| turn != st.cloud_turn);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.finish(app_id);
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
@@ -3241,6 +3252,9 @@ async fn online(
                         st.drm_relaunch.remove(&app_id);
                         continue;
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    odin_observer::report_unverified(app_id, st.drm_relaunch.remove(&app_id), superseded, failure, |event| sink(event));
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     if st.drm_relaunch.remove(&app_id) {
                         sink(Event::RelaunchForSteamDrm { app_id });
                     } else {
@@ -4831,7 +4845,7 @@ impl Online {
             match LaunchProbe::prepare(app_id) {
                 Ok(probe) => probe,
                 Err(reason) => {
-                    sink(Event::Error(reason.into()));
+                    odin_observer::report_unverified(app_id, false, false, Some(reason), |event| sink(event));
                     return Ok(());
                 }
             }
@@ -4862,6 +4876,8 @@ impl Online {
                 self.auto_cloud.started(app_id, automatic);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
                 self.stop_flags.insert(app_id, stop_flag);
                 self.official.insert(app_id, dir.to_path_buf());
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
@@ -4929,6 +4945,8 @@ impl Online {
                     false
                 };
                 sink(Event::ControllerLayoutRoute { app_id, enabled: false });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
                 let (tx, sink, args, dir2) = (exit_tx.clone(), sink.clone(), args.clone(), dir.to_path_buf());
                 tokio::task::spawn_blocking(move || {
                     let started = || sink(Event::GameStarted { app_id });

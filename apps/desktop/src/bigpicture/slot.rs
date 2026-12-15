@@ -128,6 +128,22 @@ pub(super) fn multiple(app: &SteamApp, id: AppId) -> bool {
             .is_some()
 }
 
+// A visit resets Slot, not the fact that this user saw multiple copies.
+// Store only an in-memory prompt flag, never a destination or mount ID.
+fn prompt_key(owner: SteamId, id: AppId) -> Id {
+    Id::unique(("bp-copy-reselect", owner, id))
+}
+
+pub(super) fn needs_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bool {
+    if multiple(app, id) {
+        return true;
+    }
+    let owner = app.state.steam_id;
+    !app.demo && owner != 0
+        && ctx.data(|d| d.get_temp::<bool>(prompt_key(owner, id)).unwrap_or(false))
+        && app.local.installations.iter().any(|game| game.app_id == id)
+}
+
 // A card can be replaced under the same path while the picker stays open.
 fn shown_copy<V: PartialEq>(previous: Option<(u64, V)>, frame: u64, volume: &V) -> bool {
     previous.is_some_and(|(seen, old)| seen.saturating_add(1) == frame && &old == volume)
@@ -145,7 +161,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         }
     };
     if !bp.slot.active(id) {
-        if !multiple(f.app, id) {
+        if !needs_picker(ui.ctx(), f.app, id) {
             return None;
         }
         bp.slot = Slot {
@@ -161,13 +177,28 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     bp.compat_cache = None;
     bp.odin_display_cache = None;
     let owner = f.app.state.steam_id;
+    let several = multiple(f.app, id);
+    if several && owner != 0 {
+        ui.ctx().data_mut(|d| d.insert_temp(prompt_key(owner, id), true));
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
     let mut y = top + 24.0 * s;
     screens::heading(ui, f, &mut y, t!("Choose an installed copy"));
+    let title = f.app.state.app_name(id).filter(|name| !name.trim().is_empty())
+        .or_else(|| f.app.local.games.iter().find(|game| game.app_id == id).map(|game| game.name.as_str()));
+    if let Some(name) = title.filter(|name| !name.trim().is_empty()) {
+        y = paint::wrapped(ui.painter(), pos2(left, y), name, w::font(24.0 * s),
+            f.t.text, width, 2).bottom() + 10.0 * s;
+    }
     y = paint::wrapped(ui.painter(), pos2(left, y), t!("This choice applies to this visit. Branch and DLC preferences are shared across copies."),
         w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+    if !several && f.app.local.installations.iter().any(|game| game.app_id == id) {
+        y = paint::wrapped(ui.painter(), pos2(left, y),
+            t!("Only one copy is listed. Select it or reconnect the other drive and recheck storage."),
+            w::font(19.0 * s), f.t.text, width, usize::MAX).bottom() + 16.0 * s;
+    }
     let back = Id::unique(("slot-back", owner, id));
     bp.preferred = Some(back);
     if screens::compact_row(
@@ -215,6 +246,12 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         ui.ctx().data_mut(|data| data.insert_temp(stamp, (frame, volume.clone())));
         let Some(volume) = volume else { continue };
         count += 1;
+        let location = crate::builtin::library::install_storage::location(
+            &game.library, &f.app.local.steam_root, Some(volume.mount_point()),
+        );
+        let primary = several && f.app.local.games.iter().any(|row| {
+            row.app_id == id && row.library == game.library && row.install_dir == game.install_dir
+        });
         y = paint::wrapped(
             ui.painter(),
             pos2(left, y),
@@ -231,6 +268,12 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         } else {
             t!("Installed")
         };
+        let label = if primary {
+            format!("{} · {label} · {location}", t!("Default copy"))
+        } else {
+            format!("{label} · {location}")
+        };
+        let label = label.as_str();
         let hit = screens::compact_row(
             bp,
             ui,
@@ -252,6 +295,9 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
                     dir: game.install_dir.clone(),
                     volume,
                 });
+                if !several {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(prompt_key(owner, id)));
+                }
             } else {
                 ui.ctx().data_mut(|data| data.remove::<Seen>(stamp));
                 f.actions.push(extensions::Action::Toast(
@@ -283,6 +329,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             // Keep this visit in the picker even if only one copy remains.
             bp.focus.pause_frame();
             bp.focus.current = None;
+            screens::forget_folder_check(ui.ctx());
             f.actions.push(extensions::Action::ReloadLocal);
             ui.ctx().request_repaint();
         }
