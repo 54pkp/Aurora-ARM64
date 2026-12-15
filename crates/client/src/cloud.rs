@@ -178,14 +178,16 @@ impl Target {
         let mut out = BTreeMap::new();
         let remote = self.remote_dir();
         for file in walk(&remote, true) {
-            if let Ok(rel) = file.strip_prefix(&remote) {
+            if let Ok(rel) = file.strip_prefix(&remote)
+                && !rel.to_string_lossy().starts_with('%')
+            {
                 out.insert(slashes(rel), file);
             }
         }
         for rule in self.config.iter().flat_map(|c| c.save_files.iter()) {
             let Some(base) = self.root_dir(&rule.root) else { continue };
             let sub = self.expand(&rule_dir(&rule.path));
-            let dir = join(&base, &sub);
+            let Some(dir) = scan_folder(&base, &sub) else { continue };
             for file in walk(&dir, rule.recursive) {
                 let Some(fname) = file.file_name().and_then(|n| n.to_str()) else { continue };
                 if !glob(&rule.pattern, fname) {
@@ -213,12 +215,20 @@ fn rule_dir(path: &str) -> String {
     path.replace('\\', "/").trim_matches('/').to_string()
 }
 
-fn join(base: &Path, rel: &str) -> PathBuf {
-    let mut p = base.to_path_buf();
-    for part in rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != "." && *s != "..") {
-        p.push(part);
+// Validate every rule component before walking. A regular leaf directory
+// can otherwise hide a redirected ancestor. Never rewrite ".." by omission.
+fn scan_folder(base: &Path, sub: &str) -> Option<PathBuf> {
+    let mut dir = base.to_path_buf();
+    if !sub.is_empty() {
+        for part in safe_rel_segments(sub)? {
+            let meta = std::fs::symlink_metadata(&dir).ok()?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return None;
+            }
+            dir.push(part);
+        }
     }
-    p
+    Some(dir) // walk checks the final directory itself.
 }
 
 fn slashes(p: &Path) -> String {
@@ -422,6 +432,11 @@ fn walk(dir: &Path, recursive: bool) -> Vec<PathBuf> {
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return out };
     for e in entries.flatten() {
+        // A failed download may leave a .sircloud file. Its bytes must
+        // never be treated as a save, even under a recursive "*" rule.
+        if !e.file_name().to_str().is_some_and(is_valid_cloud_segment) {
+            continue;
+        }
         let p = e.path();
         let Ok(em) = std::fs::symlink_metadata(&p) else { continue };
         if is_symlink_or_reparse(&em) {
@@ -865,6 +880,17 @@ async fn bounded_body(mut response: reqwest::Response, limit: u64) -> Result<Vec
     Ok(bytes)
 }
 
+async fn verify_destination(path: &Path, original: Option<&str>) -> Result<(), String> {
+    let input = path.to_owned();
+    let current = tokio::task::spawn_blocking(move || hash_local(&input)).await;
+    match current.map_err(std::io::Error::other).and_then(|v| v) {
+        Ok((sha, _)) if Some(sha.as_str()) == original => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && original.is_none() => {}
+        _ => return Err("save changed during sync".into()),
+    }
+    Ok(())
+}
+
 /// Fetch one file from the cloud into place (backing up what was there).
 async fn download(
     conn: &Connection,
@@ -913,29 +939,29 @@ async fn download(
     let (data, sha) = verify_cloud_download_bytes(&r, raw)?;
     // The plan is staged. Never replace a file changed while waiting for
     // a different file, a download or the user's settings.
-    let input = path.to_owned();
-    let current = tokio::task::spawn_blocking(move || hash_local(&input)).await;
-    match current.map_err(std::io::Error::other).and_then(|v| v) {
-        Ok((sha, _)) if Some(sha.as_str()) == original => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && original.is_none() => {}
-        _ => return Err("save changed during sync".into()),
-    }
+    verify_destination(path, original).await?;
     still_allowed(valid)?;
     backup(t, name, path, stamp)?;
     let verified = prepare_parent_under_root(&base, &segs)?;
     let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut tmp, &data).map_err(|e| e.to_string())?;
-    if let Ok(m) = std::fs::symlink_metadata(&verified)
-        && (is_symlink_or_reparse(&m) || m.is_dir())
-    {
-        return Err("refusing symlink cloud target".into());
-    }
+    // Backup and staging can take long enough for another local save.
+    // Recheck the mapping and version before replacing an existing file.
     still_allowed(valid)?;
-    tmp.persist(&verified).map_err(|e| e.to_string())?;
+    if resolve_under_root(&base, &segs).as_deref() != Some(path) {
+        return Err("save changed during sync".into());
+    }
+    let file = if original.is_some() {
+        verify_destination(&verified, original).await?;
+        still_allowed(valid)?;
+        tmp.persist(&verified)
+    } else {
+        // No original means no authority to overwrite a newly created slot.
+        still_allowed(valid)?;
+        tmp.persist_noclobber(&verified)
+    }.map_err(|e| e.to_string())?;
     if r.time_stamp() > 0 {
-        if let Ok(f) = std::fs::File::options().write(true).open(&verified) {
-            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(r.time_stamp()));
-        }
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(r.time_stamp()));
     }
     Ok(hex(&sha))
 }
@@ -1049,6 +1075,11 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
     let mut failed = Vec::new();
     for (name, path, expected) in files {
         if !valid() {
+            break;
+        }
+        // The upload batch may have waited behind other files or a user decision.
+        if t.local_path(&clean_name(name)).as_ref() != Some(path) {
+            failed.push("save changed during sync".into());
             break;
         }
         let (input, hash) = (path.clone(), expected.clone());
@@ -1488,6 +1519,58 @@ mod tests {
         assert_eq!(clean_name("%WinAppDataLocal%KnightsEnd/Saved/SaveGames//Save02.sav"), "%WinAppDataLocal%KnightsEnd/Saved/SaveGames/Save02.sav");
         assert_eq!(clean_name("profile.dat"), "profile.dat");
         assert_eq!(clean_name("a///b"), "a/b");
+    }
+
+    #[test]
+    fn cloud_scans_exclude_aborted_transfers_and_invalid_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let t = Target {
+            app_id: 10, steam_id: 1, cell_id: 0, prefix_user: None,
+            steam_root: Some(root.path().join("steam")),
+            install_dir: root.path().join("game"),
+            config: Some(CloudConfig {
+                quota: 1000, max_files: 10,
+                save_files: ["bad/../dir", "slots/{Steam3AccountID}"].map(|path| model::SaveRule {
+                    root: "GameInstall".into(), path: path.into(), pattern: "*".into(), recursive: true,
+                }).to_vec(),
+            }),
+        };
+        let api = t.remote_dir();
+        let slots = t.install_dir.join("slots/1");
+        let wrong = t.install_dir.join("bad/dir");
+        for dir in [&api, &slots, &wrong] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("ok.sav"), b"save").unwrap();
+            std::fs::write(dir.join(".aurora-leftover.sircloud"), b"partial").unwrap();
+        }
+        let files = t.scan_local();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files["ok.sav"], api.join("ok.sav"));
+        assert_eq!(files["%GameInstall%slots/{Steam3AccountID}/ok.sav"], slots.join("ok.sav"));
+        for (key, path) in files {
+            assert_eq!(t.local_path(&key).as_ref(), Some(&path));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cloud_scan_does_not_walk_through_a_link_to_a_nested_save_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("other/slots");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.sav"), b"unrelated").unwrap();
+        std::os::unix::fs::symlink(root.path().join("other"), root.path().join("linked")).unwrap();
+        let t = Target {
+            app_id: 10, steam_id: 1, cell_id: 0, prefix_user: None,
+            steam_root: Some(root.path().join("steam")), install_dir: root.path().to_owned(),
+            config: Some(CloudConfig {
+                quota: 1000, max_files: 10,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(), path: "linked/slots".into(), pattern: "*".into(), recursive: false,
+                }],
+            }),
+        };
+        assert!(t.scan_local().is_empty());
     }
 
     #[test]

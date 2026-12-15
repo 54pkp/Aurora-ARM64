@@ -20,7 +20,8 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 4;
+// Only Linux changed which platform rules it stores for single-platform games.
+const PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -476,6 +477,17 @@ fn art_paths(common: &vdf::Obj) -> Vec<String> {
 fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
     let ufs = info.obj("ufs")?;
     let quota = ufs.u64("quota").unwrap_or(0);
+    // SaveRule does not carry its platform into the cache. Switch only
+    // when every launch entry explicitly targets Linux; never mix the
+    // Windows and native GameInstall trees for a dual-build title.
+    let linux_only = cfg!(target_os = "linux") && info.path(&["config", "launch"]).is_some_and(|launch| {
+        launch.iter().next().is_some() && launch.iter().all(|(_, v)| {
+            let Some(entry) = v.as_obj() else { return false };
+            entry.str("executable").is_some_and(|exe| !exe.trim().is_empty())
+                && entry.obj("config").and_then(|o| o.str("oslist")).is_some_and(|s| s.trim() == "linux")
+        })
+    });
+    let platform = if linux_only { "linux" } else { "windows" };
     let save_files: Vec<model::SaveRule> = ufs
         .obj("savefiles")
         .map(|s| {
@@ -484,7 +496,7 @@ fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
                     let o = v.as_obj()?;
                     // Skip rules for other systems.
                     let platforms: Vec<String> = o.obj("platforms").map(|p| p.iter().filter_map(|(_, v)| v.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
-                    if !platforms.is_empty() && !platforms.iter().any(|p| p == "windows" || p == "all") {
+                    if !platforms.is_empty() && !platforms.iter().any(|p| p == platform || p == "all") {
                         return None;
                     }
                     Some(model::SaveRule {
@@ -498,6 +510,47 @@ fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
         })
         .unwrap_or_default();
     (quota > 0 || !save_files.is_empty()).then_some(model::CloudConfig { quota, max_files: ufs.u64("maxnumfiles").unwrap_or(0) as u32, save_files })
+}
+
+#[cfg(test)]
+mod cloud_platform_tests {
+    use super::parse_cloud;
+
+    fn roots(launch: &str) -> Vec<String> {
+        let data = r#""config" { "launch" { LAUNCH } }
+            "ufs" { "savefiles" {
+                "1" { "root" "LinuxHome" "platforms" { "1" "Linux" } }
+                "2" { "root" "GameInstall" "platforms" { "1" "windows" } }
+                "3" { "root" "SteamCloudDocuments" "platforms" { "1" "all" } }
+                "4" { "root" "LinuxXdgDataHome" }
+                "5" { "root" "MacHome" "platforms" { "1" "macos" } }
+            } }"#.replace("LAUNCH", launch);
+        parse_cloud(&vdf::parse(&data).unwrap()).unwrap().save_files.into_iter().map(|r| r.root).collect()
+    }
+
+    #[test]
+    fn native_only_linux_uses_native_rules() {
+        let rows = roots(r#""0" { "executable" "game" "config" { "oslist" "linux" } }"#);
+        if cfg!(target_os = "linux") {
+            assert_eq!(rows, ["LinuxHome", "SteamCloudDocuments", "LinuxXdgDataHome"]);
+        } else {
+            assert_eq!(rows, ["GameInstall", "SteamCloudDocuments", "LinuxXdgDataHome"]);
+        }
+    }
+
+    #[test]
+    fn unknown_and_dual_builds_do_not_merge_platforms() {
+        for launch in [
+            "",
+            r#""0" { "executable" "game" }"#,
+            r#""0" { "executable" "game.exe" "config" { "oslist" "windows" } }"#,
+            r#""0" { "executable" "game" "config" { "oslist" "linux,windows" } }"#,
+            r#""0" { "executable" "game" "config" { "oslist" "linux" } }
+               "1" { "executable" "game.exe" "config" { "oslist" "windows" } }"#,
+        ] {
+            assert_eq!(roots(launch), ["GameInstall", "SteamCloudDocuments", "LinuxXdgDataHome"]);
+        }
+    }
 }
 
 fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
