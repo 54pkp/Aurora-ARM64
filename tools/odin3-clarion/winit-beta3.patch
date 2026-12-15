@@ -1,7 +1,12 @@
 diff --git a/third_party/smithay/src/backend/winit/mod.rs b/third_party/smithay/src/backend/winit/mod.rs
 --- a/third_party/smithay/src/backend/winit/mod.rs
 +++ b/third_party/smithay/src/backend/winit/mod.rs
-@@ -562,6 +562,10 @@
+@@ -558,10 +558,14 @@
+                     }
+                     // TODO Handle tablet events
+                     PointerSource::TabletTool { .. } => {}
+-                    PointerSource::Unknown => {}
++                    _ => {}
                  }
              }
              WindowEvent::MouseWheel { delta, .. } => {
@@ -12,6 +17,15 @@ diff --git a/third_party/smithay/src/backend/winit/mod.rs b/third_party/smithay/
                  let event = InputEvent::PointerAxis {
                      event: WinitMouseWheelEvent {
                          time: self.timestamp(),
+@@ -630,7 +634,7 @@
+                     },
+                     // TODO Handle tablet events
+                     ButtonSource::TabletTool { .. } => {}
+-                    ButtonSource::Unknown(_) => {}
++                    _ => {}
+                 }
+             }
+             WindowEvent::PointerLeft {
 @@ -653,7 +657,7 @@
              | WindowEvent::KeyboardInput { .. }
              | WindowEvent::DragEntered { .. }

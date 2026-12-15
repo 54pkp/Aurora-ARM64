@@ -36,6 +36,8 @@ RUN --network=none cargo test --frozen -p clarion-core -p clarion-timing --lib -
 FROM dependencies AS test
 COPY --from=build /work/unpacked/target/debug/clarion /app/clarion
 COPY ./fixture.kdl /ci/fixture.kdl
-ENV HOME=/tmp/home
 WORKDIR /app
 RUN --network=none /app/clarion --version && /app/clarion validate -c /ci/fixture.kdl
+COPY ./Aurora-Linux-aarch64 /app/Aurora-Linux-aarch64
+COPY ./check.py ./fixture.py ./test_fixture.py /ci/
+ENV HOME=/tmp/home

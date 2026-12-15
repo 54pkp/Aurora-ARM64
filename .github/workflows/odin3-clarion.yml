@@ -2,8 +2,15 @@ name: Odin 3 Clarion ARM64
 
 on:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Completed Linux ARM64 push run on codex/linux-arm64
+        type: string
+        required: true
+        default: '49482064465'
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -27,9 +34,37 @@ jobs:
           cd "$box"
           curl -fLsS --retry 3 --max-time 120 "https://codeload.github.com/123llyrr/clarion/tar.gz/$CLARION_REV" -o source.tar.gz
           echo "$CLARION_SHA256  source.tar.gz" | sha256sum -c -
+      - name: Verify the selected release and isolate its test files
+        env:
+          BUILD: ${{ inputs.build }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD" =~ ^[1-9][0-9]{6,15}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD" >"$RUNNER_TEMP/build.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/linux-arm64.yml" and
+            .head_repository.full_name == $repo and .head_branch == "codex/linux-arm64" and
+            .event == "push" and .conclusion == "success"
+          ' "$RUNNER_TEMP/build.json"
+          jq -r '.head_sha' "$RUNNER_TEMP/build.json"
+          box="$RUNNER_TEMP/odin3-bundle-check-wayland"
+          mkdir -m700 "$box"
+          gh run download "$BUILD" -R "$GITHUB_REPOSITORY" -n Aurora-Linux-aarch64 -D "$box"
+          python3 -I -B tools/odin3-bundle-check/check.py --sandbox "$box"
+          root="$RUNNER_TEMP/clarion"
+          tar -xzf "$box/Aurora-Linux-aarch64.tar.gz" --no-same-owner -C "$root"
+          cp tools/odin3-clarion/{fixture.py,test_fixture.py} tools/odin3-wayland-ui/check.py "$root/"
       - name: Build the ARM64 compatibility variant and run offline core and timing tests
         run: |
           set -euo pipefail
           docker build --progress plain -t clarion-arm "$RUNNER_TEMP/clarion"
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 256 --memory=2g clarion-arm /app/clarion validate -c /ci/fixture.kdl
+      - name: Exercise the real Aurora demo in nested Clarion with software rendering
+        run: |
+          set -euo pipefail
+          flags=(--rm --network none --cap-drop ALL --security-opt no-new-privileges
+            --pids-limit 512 --memory=5g --shm-size=256m --entrypoint /usr/bin/python3)
+          docker run "${flags[@]}" clarion-arm -I -B /ci/test_fixture.py
+          timeout -k 8s 300s docker run "${flags[@]}" clarion-arm -I -B /ci/fixture.py
