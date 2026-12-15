@@ -80,6 +80,7 @@ jobs:
                 .ok == true and .stage == "complete" and .native_wayland == true and
                 .size == (if $size == "720" then [1280,720] else [1920,1080] end) and
                 .steps == 77 and .presented == 72 and .released == 5 and
+                .privacy.log_files == 2 and .privacy.matched_files == 0 and
                 (.screens | length == 11)
               ' "$out/result.json"
           )

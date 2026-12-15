@@ -1,4 +1,5 @@
 """Offline checks for fixture/key drift. No process or display is opened."""
+import json
 import re
 import runpy
 import io
@@ -45,6 +46,24 @@ class Test(unittest.TestCase):
                 self.assertFalse(confirmed(begin + end, label, 102))
                 self.assertFalse(confirmed(end + begin, label, 100))
                 self.assertFalse(confirmed(begin + end[:-1], label, 100))
+
+    def test_private_stream(self):
+        def scan(raw):
+            counts = {"bytes": 0, "matched_files": 0}
+            stream = io.BytesIO(raw)
+            stream.seek(0, 2)
+            ui["scan_private_stream"](stream, counts)
+            self.assertEqual(counts["bytes"], len(raw))
+            return counts["matched_files"]
+
+        self.assertEqual(scan(b""), 0)
+        self.assertEqual(scan(b"shi sh ime-word ime-phrase"), 0)
+        for word in ui["SAMPLES"]:
+            for value in (word, json.dumps(word, ensure_ascii=True)[1:-1]):
+                sample = value.encode().upper()
+                self.assertEqual(scan(b"x" * 65535 + sample), 1)
+                self.assertEqual(scan(sample + sample), 1)
+                self.assertEqual(scan(sample[:-1]), 0)
 
     def test_only_collects_fixed_stage_labels(self):
         with tempfile.TemporaryFile() as log:

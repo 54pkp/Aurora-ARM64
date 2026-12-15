@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import io
 import subprocess
 import sys
@@ -152,6 +153,77 @@ def hints(log):
     }.items() if term in raw]
 
 
+# The same synthetic markers as the scanout probe. Never report a marker,
+# file name, path or snippet. Count a matching file or log only once.
+SAMPLES = ("nihao", "youxiku", "你好游戏库", "你好实")
+PATTERNS = {s.encode() for word in SAMPLES
+            for s in (word, json.dumps(word, ensure_ascii=True)[1:-1])}
+OVERLAP = max(map(len, PATTERNS)) - 1
+
+
+def scan_private_stream(stream, counts):
+    stream.seek(0)
+    tail = b""
+    found = False
+    while block := stream.read(65536):
+        counts["bytes"] += len(block)
+        require(counts["bytes"] <= 512 * 1024**2, "privacy scan limit")
+        data = tail + block.lower()
+        found = found or any(marker in data for marker in PATTERNS)
+        tail = data[-OVERLAP:]
+    counts["matched_files"] += int(found)
+
+
+def scan_private_tree(root, counts, depth=0):
+    require(depth <= 32, "privacy scan limit")
+    with os.scandir(root) as entries:
+        for item in entries:
+            counts["entries"] += 1
+            require(counts["entries"] <= 16384, "privacy scan limit")
+            before = item.stat(follow_symlinks=False)
+            folder = stat.S_ISDIR(before.st_mode)
+            if not folder and not stat.S_ISREG(before.st_mode):
+                counts["skipped"] += 1
+                continue
+            require(before.st_dev == os.fstat(root).st_dev and (folder or before.st_nlink == 1),
+                    "privacy boundary")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if folder else os.O_NONBLOCK)
+            child = os.open(item.name, flags, dir_fd=root)
+            try:
+                require(os.path.samestat(before, os.fstat(child)), "privacy boundary")
+                if folder:
+                    scan_private_tree(child, counts, depth + 1)
+                else:
+                    with os.fdopen(child, "rb", closefd=False) as stream:
+                        scan_private_stream(stream, counts)
+                    counts["profile_files"] += 1
+            finally:
+                os.close(child)
+
+
+@contextlib.contextmanager
+def audit_private_home(info, *logs):
+    # Called after the Docker boundary check. Refuse a pre-existing HOME.
+    # Retain its descriptor until both child processes have stopped.
+    home = Path("/tmp/home")
+    home.mkdir(mode=0o700)
+    root = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield
+    finally:
+        try:
+            counts = info["privacy"] = dict(entries=0, profile_files=0, log_files=0,
+                                             bytes=0, matched_files=0, skipped=0)
+            for stream in logs:
+                scan_private_stream(stream, counts)
+                counts["log_files"] += 1
+            require(os.path.samestat(home.lstat(), os.fstat(root)), "privacy boundary")
+            scan_private_tree(root, counts)
+            require(counts["matched_files"] == 0, "keyboard privacy")
+        finally:
+            os.close(root)
+
+
 def trial(size, info, server_log, log):
     require(os.geteuid() == os.getuid() == 12121 and os.uname().machine == "aarch64"
             and Path("/.dockerenv").is_file() and Path.cwd() == Path("/app")
@@ -159,7 +231,6 @@ def trial(size, info, server_log, log):
             and not Path("/run/dbus/system_bus_socket").exists()
             and {p.name for p in Path("/sys/class/net").iterdir()} == {"lo"}, "fixture boundary")
     RUN.mkdir(mode=0o700)
-    Path("/tmp/home").mkdir(mode=0o700)
     SERVER.write_text("xwayland disable\nswaybg_command -\ndefault_border none\n"
                       f"output HEADLESS-1 mode {size[0]}x{size[1]}@60Hz scale 1\n")
     env = dict(PATH="/usr/bin:/bin", HOME="/tmp/home", XDG_RUNTIME_DIR=str(RUN),
@@ -167,7 +238,8 @@ def trial(size, info, server_log, log):
                WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="pixman",
                WLR_LIBINPUT_NO_DEVICES="1", XKB_DEFAULT_LAYOUT="us")
     info["stage"] = "sway"
-    with start(["/usr/bin/sway", "-c", str(SERVER)], env, server_log) as compositor:
+    with audit_private_home(info, server_log, log), start(
+            ["/usr/bin/sway", "-c", str(SERVER)], env, server_log) as compositor:
         def displays():
             return [p.name for p in RUN.glob("wayland-*") if p.is_socket()]
         wait(lambda: len(displays()) == 1, 15, compositor)
@@ -200,7 +272,8 @@ def trial(size, info, server_log, log):
                     print("Completed", route, len(steps), flush=True)
             require(app.poll() is None and compositor.poll() is None, "ended before completion")
             require(set(info["screens"]) == SHOTS, "incomplete screens")
-            info.update(stage="complete", ok=True)
+            info["stage"] = "privacy"
+    info.update(stage="complete", ok=True)
 
 
 def main():
