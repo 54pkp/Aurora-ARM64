@@ -39,6 +39,57 @@ mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 }
 
+// The standalone host check never writes the product's grant store. Persistent
+// permissions (K06/K07) are covered by the product tests; here the runtime sees
+// the same API with permanent grants unavailable, and owner is passed as None.
+mod grants {
+    use super::inventory::Plugin;
+    use serde_json::Value;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Scope;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Saved {
+        Added,
+        Existing,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RememberError {
+        Stale,
+        Failed,
+    }
+
+    pub(crate) fn scope(_owner: u64, _plugin: &Plugin, _code: &str) -> Option<Scope> {
+        None
+    }
+
+    impl Scope {
+        pub(crate) fn allowed(&self, _method: &str, _args: &[Value]) -> bool {
+            false
+        }
+        pub(crate) fn bindable(&self, _method: &str, _args: &[Value]) -> bool {
+            false
+        }
+        pub(crate) fn epoch(&self) -> Option<u64> {
+            None
+        }
+        pub(crate) fn remember(
+            &self,
+            _method: &str,
+            _args: &[Value],
+            _basis: u64,
+            _valid: impl Fn() -> bool,
+        ) -> Result<Saved, RememberError> {
+            Err(RememberError::Failed)
+        }
+        pub(crate) fn revoke_method(&self, _method: &str, _args: &[Value]) -> bool {
+            false
+        }
+    }
+}
+
 mod bundle {
     use super::{NAME, PROBE, inventory::Plugin};
     pub(super) struct Bundle {
@@ -51,6 +102,13 @@ mod bundle {
         Ok(Bundle {
             source: PROBE.into(),
         })
+    }
+    impl Bundle {
+        /// The isolated check passes owner=None, so no grant is created or
+        /// replayed here. Keep the production method available for compilation.
+        pub(super) fn grant_fingerprint(&self) -> Option<String> {
+            None
+        }
     }
 }
 mod services {
