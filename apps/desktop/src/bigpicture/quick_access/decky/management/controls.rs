@@ -102,12 +102,19 @@ pub(super) fn list(
         rows.note(text);
     }
     let version = catalog
-        .map(|c| t!("Decky Loader {version}", version = c.state.loader_version()))
+        .map(|c| {
+            let reported = c.state.loader_version();
+            let version = if displayable(reported) { reported } else { t!("Unknown") };
+            t!("Decky Loader {version}", version = version)
+        })
         .unwrap_or_default();
     if rows.button(qa_id("decky-manage-refresh"), icons::REFRESH, t!("Refresh"), &version, false) {
         return Some(Intent::Refresh);
     }
     let catalog = catalog?;
+    if let Some(record) = catalog.local.version.as_deref().filter(|v| displayable(v)) {
+        rows.note(&t!("Local Loader record {version}", version = record));
+    }
     rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
     let state = &catalog.state;
     if !loader_supported(state) {
@@ -214,6 +221,7 @@ impl Facts<'_> {
         let author = self.author.unwrap_or_else(|| t!("Unknown"));
         detail_text(rows, &t!("Installed version {version}", version = version));
         detail_text(rows, &t!("Manifest author · {author}", author = author));
+        rows.note(t!("Installation source unverified. Update availability unknown."));
         if let Some(problem) = self.problem {
             rows.note(problem);
         }
@@ -313,6 +321,15 @@ impl Catalog {
 
     pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
+        if rows.button(
+            qa_id("decky-manage-detail-refresh"),
+            icons::REFRESH,
+            t!("Refresh plugin list"),
+            "",
+            false,
+        ) {
+            return Some(Intent::Refresh);
+        }
         let index = match selected {
             Selection::Loader(index) => index,
             Selection::Local(index) => {
@@ -344,6 +361,7 @@ impl Catalog {
             ),
         );
         rows.note(&t!("Decky status: {status}", status = status(entry)));
+        rows.note(t!("Running state unknown."));
         let data = self.facts(entry);
         data.show(rows);
         if data.problem.is_some() {
@@ -461,7 +479,7 @@ impl Review {
                         "Starting the plugin can run its setup code, change system settings or access the network."
                     )),
                     Action::Disable => rows.note(t!("Stopping the plugin may interrupt its active tasks.")),
-                    Action::Hide | Action::Show => rows.note(t!("This changes list visibility only. The plugin keeps running.")),
+                    Action::Hide | Action::Show => rows.note(t!("This changes list visibility only.")),
                     Action::MoveUp | Action::MoveDown => {
                         let position = if action == Action::MoveUp { index } else { index + 2 };
                         rows.note(&t!(

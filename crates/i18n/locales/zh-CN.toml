@@ -3177,3 +3177,8 @@
 "Quit Aurora?" = "退出 Aurora？"
 "Quitting Aurora may also end this game mode session." = "退出 Aurora 也可能结束当前游戏模式会话。"
 "Could not load library" = "无法加载游戏库"
+"Local Loader record {version}" = "本机 Loader 版本记录 {version}"
+"Installation source unverified. Update availability unknown." = "安装来源未经核实。尚不清楚是否有更新。"
+"Refresh plugin list" = "刷新插件列表"
+"Running state unknown." = "无法确定插件是否正在运行。"
+"This changes list visibility only." = "只更改插件在列表中的显示状态。"

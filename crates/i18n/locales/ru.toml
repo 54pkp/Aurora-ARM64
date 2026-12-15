@@ -3316,3 +3316,8 @@
 "Quit Aurora?" = "Выйти из Aurora?"
 "Quitting Aurora may also end this game mode session." = "При выходе из Aurora может завершиться и текущий сеанс игрового режима."
 "Could not load library" = "Не удалось загрузить библиотеку"
+"Local Loader record {version}" = "Локальная запись версии Loader {version}"
+"Installation source unverified. Update availability unknown." = "Источник установки не проверен. Наличие обновлений неизвестно."
+"Refresh plugin list" = "Обновить список плагинов"
+"Running state unknown." = "Неизвестно, запущен ли плагин."
+"This changes list visibility only." = "Изменится только видимость в списке."

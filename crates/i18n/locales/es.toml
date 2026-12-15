@@ -3207,3 +3207,8 @@
 "Quit Aurora?" = "¿Salir de Aurora?"
 "Quitting Aurora may also end this game mode session." = "Salir de Aurora también podría cerrar esta sesión de modo de juego."
 "Could not load library" = "No se pudo cargar la biblioteca"
+"Local Loader record {version}" = "Versión local registrada de Loader {version}"
+"Installation source unverified. Update availability unknown." = "Origen de instalación sin verificar. Se desconoce si hay actualizaciones."
+"Refresh plugin list" = "Actualizar lista de complementos"
+"Running state unknown." = "Se desconoce si el complemento está en ejecución."
+"This changes list visibility only." = "Solo cambia la visibilidad en la lista."
