@@ -56,7 +56,12 @@ impl View {
 struct Review {
     account: SteamId,
     playing: Option<AppId>,
-    downloading: bool,
+    quit_download: Option<AppId>,
+}
+
+// Review exactly the item named in the warning, not progress or queue length.
+fn quit_download(state: &client::State) -> Option<AppId> {
+    active_downloads(state).map(|d| d.app_id).min().or_else(|| state.download_queue.first().copied())
 }
 
 pub struct Menu {
@@ -171,6 +176,20 @@ impl Menu {
         self.press |= accept;
     }
 
+    // A Back event may have already changed the view in this draw.
+    fn dismiss_outside(&mut self, now: f64) -> bool {
+        if self.cancelled || self.closing.is_some() {
+            return false;
+        }
+        self.cancelled = true;
+        if let Some(parent) = self.view.parent().filter(|_| self.view != View::Power) {
+            self.set_view(parent);
+        } else {
+            self.closing = Some(now);
+        }
+        true
+    }
+
     pub(super) fn ask_leave(&mut self) {
         self.set_view(View::ConfirmLeave { from_power: false });
     }
@@ -223,7 +242,8 @@ impl Menu {
                 }
                 Press::A => self.press = true,
                 Press::Scroll(delta) => self.stick += f32::from(*delta),
-                Press::Guide if self.view == View::Main && !self.cancelled => {
+                Press::Guide if self.view == View::Main && !self.cancelled
+                    && !presses.iter().any(|(key, _)| matches!(key, Press::B | Press::Start)) => {
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
@@ -273,13 +293,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !focused {
         menu.blur();
     }
-    if focused && outside && menu.closing.is_none() {
-        menu.cancelled = true;
-        if let Some(parent) = menu.view.parent().filter(|_| menu.view != View::Power) {
-            menu.set_view(parent);
-        } else {
-            menu.closing = Some(now);
-        }
+    if focused && outside && menu.dismiss_outside(now) {
         ui.ctx().request_repaint();
     }
     let pad = (28.0 * s).min(width * 0.12);
@@ -287,10 +301,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_height));
     ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, t.surface_hover));
 
+    let download = if menu.view == View::ConfirmQuit { quit_download(&f.app.state) } else { None };
     let ready = menu.review(Review {
         account: f.app.state.steam_id,
         playing: f.app.state.playing,
-        downloading: menu.view == View::ConfirmQuit && f.app.downloading(),
+        quit_download: download,
     }, bp.in_game());
     let cancelled = std::mem::take(&mut menu.cancelled);
     let active = !cancelled && focused && menu.closing.is_none();
@@ -320,7 +335,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut action = match menu.view {
         View::Main => main_rows(&mut rows, f),
         View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game()),
-        view => confirm_rows(&mut rows, f, view, ready && dir.is_none(), press.then_some(previous).flatten()),
+        view => confirm_rows(&mut rows, f, view, download, ready && dir.is_none(), press.then_some(previous).flatten()),
     };
     if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
         action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
@@ -522,31 +537,26 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Optio
 }
 
 fn confirm_rows(
-    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, ready: bool, pressed: Option<Id>,
+    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, download: Option<AppId>, ready: bool, pressed: Option<Id>,
 ) -> Option<MenuAction> {
     let (title, label, icon, action) = match view {
         View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
-        View::ConfirmQuit if !f.app.downloading() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
+        View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
         View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
         View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
         _ => unreachable!(),
     };
     rows.heading(title);
-    match view {
-        View::ConfirmQuit if f.app.downloading() => {
-            let game = active_downloads(&f.app.state)
-                .min_by_key(|d| d.app_id)
-                .map(|d| d.app_id)
-                .or_else(|| f.app.state.download_queue.first().copied())
-                .map(|id| game_name(&f.app.state, id))
-                .unwrap_or_default();
+    match (view, download) {
+        (View::ConfirmQuit, Some(id)) => {
+            let game = game_name(&f.app.state, id);
             rows.note(&t!(
                 "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
                 game = game
             ));
         }
-        View::ConfirmStop(id) => rows.note(&game_name(&f.app.state, id)),
+        (View::ConfirmStop(id), _) => rows.note(&game_name(&f.app.state, id)),
         _ => {}
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1012,7 +1022,7 @@ mod power_tests {
     use super::*;
     use std::time::Duration;
 
-    const STATE: Review = Review { account: 7, playing: Some(42), downloading: false };
+    const STATE: Review = Review { account: 7, playing: Some(42), quit_download: None };
 
     fn shown(view: View) -> Menu {
         let mut m = Menu::new(0.0);
@@ -1125,6 +1135,35 @@ mod power_tests {
     }
 
     #[test]
+    fn back_and_outside_click_only_cancel_one_layer() {
+        for view in [View::ConfirmQuit, View::ConfirmSignOut, View::ConfirmStop(42),
+                     View::ConfirmLeave { from_power: false }, View::ConfirmLeave { from_power: true }] {
+            let mut m = shown(view);
+            assert!(m.capture_pad(Press::A));
+            m.input(&[(Press::B, false)], 1.0);
+            assert!(!m.dismiss_outside(1.0));
+            assert_eq!(m.view, view.parent().unwrap());
+            assert_eq!(m.focus.current, Some(m.view.default_item()));
+            assert!(m.closing.is_none());
+            assert!(!m.release_pad(Some(Duration::from_millis(50))));
+            assert!(std::mem::take(&mut m.cancelled));
+            assert!(m.dismiss_outside(2.0));
+            assert_eq!(m.closing, Some(2.0));
+        }
+    }
+
+    #[test]
+    fn back_wins_over_guide_in_either_order() {
+        let mut presses = [(Press::Guide, false), (Press::B, true)];
+        for _ in 0..2 {
+            let mut m = Menu::new(0.0);
+            assert!(m.input(&presses, 1.0) == Outcome::None);
+            assert_eq!(m.closing, Some(1.0));
+            presses.reverse();
+        }
+    }
+
+    #[test]
     fn guide_release_from_launcher_only_opens_cancel_focused_question() {
         let mut menu = Menu::new(0.0);
         assert!(menu.input(&[(Press::Guide, false)], 1.0) == Outcome::LeaveBigPicture);
@@ -1137,9 +1176,49 @@ mod power_tests {
     }
 
     #[test]
+    fn changed_download_rejects_held_or_released_quit() {
+        for released in [false, true] {
+            let mut m = Menu::new(0.0);
+            m.set_view(View::ConfirmQuit);
+            let first = Review { quit_download: Some(7), ..STATE };
+            assert!(!m.review(first, false));
+            assert!(m.review(first, false));
+            m.focus.current = m.view.confirm_id();
+            assert!(m.capture_pad(Press::A));
+            if released {
+                assert!(m.release_pad(Some(Duration::from_millis(40))));
+                m.input(&[(Press::A, false)], 1.0);
+            }
+            assert!(!m.review(Review { quit_download: Some(8), ..STATE }, false));
+            assert!(m.cancelled && m.view == View::Power);
+            assert_eq!(m.focus.current, Some(menu_id("back")));
+            assert!(!m.release_pad(Some(Duration::from_millis(50))));
+            assert_eq!(m.take_navigation(true), (None, false));
+        }
+    }
+
+    #[test]
+    fn quit_warning_tracks_active_item_then_queue_head() {
+        let mut state = client::State::default();
+        assert_eq!(quit_download(&state), None);
+        state.download_queue = vec![9, 8];
+        assert_eq!(quit_download(&state), Some(9));
+        for app_id in [6, 4] {
+            state.downloads.insert(app_id, DownloadStatus { app_id, phase: DownloadPhase::Downloading, ..Default::default() });
+        }
+        assert_eq!(quit_download(&state), Some(4));
+        state.downloads.get_mut(&4).unwrap().downloaded += 1;
+        assert_eq!(quit_download(&state), Some(4));
+        state.downloads.get_mut(&4).unwrap().phase = DownloadPhase::Done;
+        assert_eq!(quit_download(&state), Some(6));
+        state.downloads.get_mut(&6).unwrap().phase = DownloadPhase::Failed;
+        assert_eq!(quit_download(&state), Some(9));
+    }
+
+    #[test]
     fn newly_started_download_and_layer_reject_old_quit() {
         let mut m = shown(View::ConfirmQuit);
-        assert!(!m.review(Review { downloading: true, ..STATE }, false));
+        assert!(!m.review(Review { quit_download: Some(9), ..STATE }, false));
         assert!(m.cancelled);
         let mut m = shown(View::ConfirmQuit);
         assert!(!m.review(STATE, true));

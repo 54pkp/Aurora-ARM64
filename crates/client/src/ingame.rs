@@ -199,6 +199,20 @@ pub fn take_new() -> Vec<Conn> {
     std::mem::take(&mut *NEW.lock().unwrap())
 }
 
+/// Take pending connections for one retiring game, preserving other handshakes.
+pub fn take_for(app_id: AppId) -> Vec<Conn> {
+    take_matching(&mut NEW.lock().unwrap(), app_id)
+}
+
+fn take_matching(queue: &mut Vec<Conn>, app_id: AppId) -> Vec<Conn> {
+    if !queue.iter().any(|c| c.app_id == app_id) {
+        return Vec::new();
+    }
+    let (retired, remaining) = std::mem::take(queue).into_iter().partition(|c| c.app_id == app_id);
+    *queue = remaining;
+    retired
+}
+
 /// A game connected and nobody picked it up yet.
 pub fn has_new() -> bool {
     !NEW.lock().unwrap().is_empty()
@@ -498,6 +512,20 @@ pub fn delete_screenshot(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_game_preserves_other_handshakes_in_order() {
+        let conn = |app_id, pid| Conn {
+            app_id, pid, size: (1, 1),
+            from_game: std::sync::mpsc::channel().1,
+            to_game: Outbound::new(),
+        };
+        let mut queue = vec![conn(2, 10), conn(1, 11), conn(3, 12), conn(1, 13)];
+        let ids = |items: &[Conn]| items.iter().map(|c| c.pid).collect::<Vec<_>>();
+        assert_eq!(ids(&take_matching(&mut queue, 1)), [11, 13]);
+        assert!(take_matching(&mut queue, 1).is_empty());
+        assert_eq!(ids(&queue), [10, 12]);
+    }
 
     #[test]
     fn caps_pre_hello_to_512_and_post_hello_to_64k() {

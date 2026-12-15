@@ -1,6 +1,8 @@
 //! Settings: account, appearance, plugins, extensions, overlay, library folders, about.
 
 use i18n::t;
+pub(super) mod account_web;
+use account_web::Site;
 use client::Command;
 use egui::{Align, Layout, Margin, Sense, Ui, vec2};
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
@@ -154,6 +156,7 @@ impl Extension for Settings {
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         use super::settings_account::AccountView;
+        self.acct.web.clear();
         match arg {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Some("about") => self.section = Section::About,
@@ -183,6 +186,11 @@ impl Extension for Settings {
             | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. })
         {
             self.restore = None;
+        }
+        use client::Event;
+        if client::STANDALONE_ARM && matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::ConnectionError { .. } | Event::LoginFailed(_) | Event::Link(_)) {
+            self.acct.reset_security();
         }
         self.controller.on_event(event);
     }
@@ -255,6 +263,7 @@ impl Extension for Settings {
                 ui.add_space(40.0);
             });
         });
+        self.acct.web.show(ui, &t, ctx);
     }
 }
 
@@ -290,10 +299,6 @@ fn tile(ui: &mut Ui, t: &Theme, icon: &str, title: &str, sub: &str, width: f32) 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-pub(super) fn web(url: &str) {
-    crate::links::open_http(url);
-}
-
 /// Like Steam's Account page.
 fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_account::AccountPages) {
     use super::settings_account::AccountView;
@@ -319,7 +324,7 @@ fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_ac
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if tile(ui, t, icons::COINS, t!("Add funds"), &t!("Current balance: {amount}", amount = balance), width) {
-            web("https://store.steampowered.com/steamaccount/addfunds");
+            pages.web.request(ui, ctx, Site::Funds);
         }
         if tile(ui, t, icons::EYE_SLASH, t!("Privacy settings"), t!("Profile, games, inventory and more"), width) {
             ctx.navigate("profile", Some("edit/privacy".into()));
@@ -341,7 +346,7 @@ fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_ac
     }
     let email = ctx.state.email.as_ref().map(|(e, ok)| if *ok { e.clone() } else { format!("{e} ({})", t!("not verified")) }).unwrap_or_else(|| "—".into());
     if info_row(ui, t, t!("Email address"), &email, Some(t!("Change email address"))) {
-        web("https://help.steampowered.com/wizard/HelpChangeEmail");
+        pages.web.request(ui, ctx, Site::Email);
     }
     let vac = match ctx.state.profiles.get(&ctx.state.steam_id) {
         Some(p) if p.vac_banned => t!("VAC bans on record").to_string(),
@@ -349,7 +354,7 @@ fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_ac
         None => "…".into(),
     };
     if info_row(ui, t, t!("VAC status"), &vac, Some(t!("Learn more"))) {
-        web("https://help.steampowered.com/faqs/view/647C-5CC1-7EA9-3C29");
+        pages.web.request(ui, ctx, Site::Faq);
     }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -381,6 +386,10 @@ fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
 fn security(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_account::AccountPages) {
     w::page_title(ui, t, t!("Security"), None);
     pages.ask_security(ctx);
+    if client::STANDALONE_ARM && ctx.state.online() && ctx.state.account_security.as_ref().is_some_and(Result::is_err)
+        && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
+        pages.reset_security();
+    }
     let (guard, password) = match &ctx.state.account_security {
         Some(Ok(s)) => (
             if s.authenticator {
@@ -388,7 +397,7 @@ fn security(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_a
             } else if s.steam_guard {
                 t!("Codes by email are on").to_string()
             } else {
-                t!("Off: your account isn't protected").to_string()
+                (if client::STANDALONE_ARM { t!("Unknown") } else { t!("Off: your account isn't protected") }).to_string()
             },
             match (s.password_changed, s.password_reset) {
                 (Some(c), _) => t!("Last changed: {date}", date = ui::date(c)).to_string(),
@@ -396,16 +405,17 @@ fn security(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_a
                 _ => String::new(),
             },
         ),
+        _ if client::STANDALONE_ARM => (t!("Unknown").to_string(), String::new()),
         _ => (t!("Protects your account with codes from the Steam Mobile app").to_string(), String::new()),
     };
     if info_row(ui, t, t!("Steam Guard"), &guard, Some(t!("Manage Steam Guard"))) {
-        web("https://store.steampowered.com/twofactor/manage");
+        pages.web.request(ui, ctx, Site::Guard);
     }
     if info_row(ui, t, t!("Authorized devices"), t!("See and remove devices signed in to your account"), Some(t!("Manage devices"))) {
-        web("https://store.steampowered.com/account/authorizeddevices");
+        pages.web.request(ui, ctx, Site::Devices);
     }
     if info_row(ui, t, t!("Password"), &password, Some(t!("Change password"))) {
-        web("https://help.steampowered.com/wizard/HelpChangePassword");
+        pages.web.request(ui, ctx, Site::Password);
     }
     if info_row(ui, t, t!("This PC"), t!("Saved sign-in for this account is stored on this PC"), Some(t!("Sign out"))) {
         ctx.send(Command::LogOut);
@@ -1098,6 +1108,11 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
     });
     *flags.lock().unwrap() = f;
     ui.add_space(12.0);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        ui.add(egui::Label::new(w::text(t!("Aurora does not change the system default for steam:// links."), 13.0, t.text_dim)).wrap());
+        ui.add_space(12.0);
+    }
     // System-wide steam:// registration is implemented only on Windows.
     if cfg!(windows) {
         let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);

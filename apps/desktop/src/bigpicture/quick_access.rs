@@ -1005,6 +1005,37 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
         shared.lock().unwrap().fps_high_contrast = !flags.fps_high_contrast;
         rows.ui.ctx().request_repaint();
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use crate::overlay::OverlayMenu;
+        let route = f.app.overlay.menu_route(flags.overlay_enabled);
+        let label = match route {
+            OverlayMenu::Preview => Some(t!("Preview overlay")),
+            OverlayMenu::Disabled => {
+                rows.note(t!("The overlay is off for this game."));
+                None
+            }
+            OverlayMenu::OtherSession => {
+                rows.note(t!("No matching overlay session is available."));
+                None
+            }
+            OverlayMenu::Window => {
+                rows.note(t!("No in-game overlay connection. A separate window may appear behind a fullscreen game."));
+                Some(if f.app.overlay.is_visible() { t!("Close overlay window") } else { t!("Try overlay window") })
+            }
+            OverlayMenu::Connected => Some(t!("Toggle connected overlay")),
+        };
+        if let Some(label) = label
+            && rows.button(qa_id("preview"), icons::EYE, label, "", false)
+        {
+            if route == OverlayMenu::Window {
+                f.app.overlay.toggle_window(rows.ui.ctx(), flags.overlay_enabled);
+                return true;
+            }
+            f.actions.push(Action::ToggleOverlay);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if rows.button(qa_id("preview"), icons::EYE, t!("Preview overlay"), "", false) {
         f.actions.push(Action::ToggleOverlay);
     }

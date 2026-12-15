@@ -76,6 +76,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::ProfileReviews(id) => super::profile::reviews_page(bp, ui, f, top, id),
         Page::ProfileGroups(id) => super::profile::groups_page(bp, ui, f, top, id),
         Page::ProfileEdit => super::profile::edit_page(bp, ui, f),
+        Page::Support(owner, app) => support::page(bp, ui, f, top, owner, app),
         Page::Group(id) => group_page(bp, ui, f, top, id),
         Page::Chat(id) => chat_page(bp, ui, f, top, id),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
@@ -213,6 +214,8 @@ pub(super) fn button(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, at: egui::
     }
     (r, hit)
 }
+
+mod support;
 
 /// Compact settings row with a clipped label and a separate status column.
 pub(super) fn compact_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, icon: &str, label: &str, value: &str) -> Hit {
@@ -1554,6 +1557,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         && place_btn(bp, ui, f, Id::unique(("bp-game-controller", id)), icons::CONTROLLER, t!("Controller"), Kind::Secondary, &mut x, &mut y)
     {
         bp.open(Page::Controller(id), f.now);
+    }
+    if !f.app.demo && id != 0 && f.app.state.steam_id != 0
+        && place_btn(bp, ui, f, Id::unique(("bp-game-support", id)), icons::INFO, t!("Support"), Kind::Secondary, &mut x, &mut y)
+    {
+        bp.open(Page::Support(f.app.state.steam_id, Some(id)), f.now);
     }
     #[cfg(target_os = "linux")]
     if !f.app.demo && id != 0 && f.app.state.steam_id as u32 != 0

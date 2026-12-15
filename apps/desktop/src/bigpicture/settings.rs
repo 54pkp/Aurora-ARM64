@@ -1153,6 +1153,19 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 ),
             ];
+            if !f.app.demo && f.app.state.steam_id != 0 {
+                out.push(Row::Button {
+                    key: "acct-support".into(),
+                    icon: icons::SHIELD,
+                    label: t!("Privacy and security").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, f, _| {
+                        bp.settings.confirm_until = 0.0;
+                        bp.open(Page::Support(f.app.state.steam_id, None), f.now);
+                    }),
+                });
+            }
             if !f.app.demo {
                 out.push(toggle(
                     "acct-offline",
@@ -1283,6 +1296,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 updates,
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 Row::Info { label: t!("Aurora version").into(), value: env!("CARGO_PKG_VERSION").into() },
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Row::Info { label: "steam://".into(), value: t!("Aurora does not change the system default for steam:// links.").into() },
                 Row::Info { label: t!("Mode").into(), value: mode.into() },
                 Row::Info { label: t!("Session").into(), value: bp.sys_status.session_label.clone() },
                 Row::Info {
@@ -1359,7 +1374,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 toggle(
                     "gen-start-bp",
                     t!("Start Aurora in Big Picture"),
-                    "",
+                    if client::STANDALONE_ARM { t!("The handheld launcher always starts in Big Picture.") } else { "" },
                     f.app.prefs.bigpicture_start || (bp.system.is_steam_deck() && !f.app.prefs.bigpicture_start_explicit),
                     act(|bp, f, _| {
                         let prefs = &mut f.app.prefs;

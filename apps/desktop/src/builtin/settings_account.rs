@@ -3,7 +3,7 @@
 //! account changes (password, email, phone, Steam Guard) stay on Steam's
 //! site; Steam Family management runs natively through `FamilyGroups`.
 
-use super::settings::{info_row, web};
+use super::settings::{account_web::{Handoff, Site}, info_row};
 use client::Command;
 use egui::{Color32, Margin, Rect, Sense, Ui, vec2};
 use extensions::Ctx;
@@ -31,6 +31,7 @@ enum FamilyConfirm {
 
 pub struct AccountPages {
     pub view: AccountView,
+    pub(super) web: Handoff,
     license_filter: String,
     shared_filter: String,
     /// Loads already asked for this visit: security, purchases, licenses, family.
@@ -55,6 +56,7 @@ impl Default for AccountPages {
     fn default() -> Self {
         Self {
             view: AccountView::Home,
+            web: Handoff::default(),
             license_filter: String::new(),
             shared_filter: String::new(),
             asked: [false; 4],
@@ -157,6 +159,7 @@ impl AccountPages {
     /// Back to the account overview, above each page.
     fn header(&mut self, ui: &mut Ui, t: &Theme, title: &str, subtitle: Option<&str>) {
         if w::button(ui, t, Some(icons::CARET_LEFT), t!("Account"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            self.web.clear();
             self.view = AccountView::Home;
         }
         ui.add_space(4.0);
@@ -165,6 +168,7 @@ impl AccountPages {
 
     /// Opening a page asks Steam again (the data can change any time).
     pub fn open(&mut self, view: AccountView) {
+        self.web.clear();
         self.view = view;
         self.asked = [false; 4];
     }
@@ -178,7 +182,15 @@ impl AccountPages {
         }
     }
 
+    pub(super) fn reset_security(&mut self) {
+        self.web.clear();
+        self.asked[0] = false;
+    }
+
     pub fn ask_security(&mut self, ctx: &mut Ctx) {
+        if client::STANDALONE_ARM && (!ctx.state.online() || ctx.state.account == "demo" || ctx.state.steam_id == 0) {
+            return;
+        }
         if !self.asked[0] {
             self.asked[0] = true;
             ctx.send(Command::LoadAccountSecurity);
@@ -193,22 +205,24 @@ impl AccountPages {
         section(ui, t, t!("Contact"));
         let email = ctx.state.email.as_ref().map(|(e, ok)| if *ok { format!("{e}  ·  {}", t!("verified")) } else { format!("{e}  ·  {}", t!("not verified")) }).unwrap_or_else(|| "—".into());
         if info_row(ui, t, t!("Email address"), &email, Some(t!("Change email address"))) {
-            web("https://help.steampowered.com/wizard/HelpChangeEmail");
+            self.web.request(ui, ctx, Site::Email);
         }
         let phone = match &security {
             Some(Ok(s)) if s.phone_verified => t!("A verified phone number is on your account").to_string(),
+            _ if client::STANDALONE_ARM => t!("Unknown").to_string(),
             Some(Ok(_)) => t!("No phone number").to_string(),
             _ => "…".into(),
         };
         if info_row(ui, t, t!("Phone number"), &phone, Some(t!("Manage phone number"))) {
-            web("https://store.steampowered.com/phone/manage");
+            self.web.request(ui, ctx, Site::Phone);
         }
         // The store country follows the wallet's currency, like Steam's page.
         let country = model::store_country(ctx.state.wallet.map(|(_, c)| c), &ctx.state.country).map(|c| c.to_uppercase()).unwrap_or_else(|| "—".into());
         info_row(ui, t, t!("Store country"), &country, None);
 
         section(ui, t, t!("Security"));
-        if not_ready(ui, t, security.as_ref()) {
+        if (!client::STANDALONE_ARM || (ctx.state.online() && ctx.state.account != "demo" && ctx.state.steam_id != 0))
+            && not_ready(ui, t, security.as_ref()) {
             self.asked[0] = false;
         }
         if let Some(Ok(s)) = &security {
@@ -217,10 +231,10 @@ impl AccountPages {
             } else if s.steam_guard {
                 t!("Codes by email, since {date}", date = date(s.steam_guard_since)).to_string()
             } else {
-                t!("Off: your account isn't protected").to_string()
+                (if client::STANDALONE_ARM { t!("Unknown") } else { t!("Off: your account isn't protected") }).to_string()
             };
             if info_row(ui, t, t!("Steam Guard"), &guard, Some(t!("Manage Steam Guard"))) {
-                web("https://store.steampowered.com/twofactor/manage");
+                self.web.request(ui, ctx, Site::Guard);
             }
             let password = match (s.password_changed, s.password_reset) {
                 (Some(c), _) => t!("Last changed: {date}", date = date(Some(c))).to_string(),
@@ -228,7 +242,7 @@ impl AccountPages {
                 _ => "—".to_string(),
             };
             if info_row(ui, t, t!("Password"), &password, Some(t!("Change password"))) {
-                web("https://help.steampowered.com/wizard/HelpChangePassword");
+                self.web.request(ui, ctx, Site::Password);
             }
             if s.email_changed.is_some() {
                 info_row(ui, t, t!("Email address last changed"), &date(s.email_changed), None);
@@ -240,6 +254,13 @@ impl AccountPages {
                     let value = [date(d.since), d.ip.clone()].into_iter().filter(|s| !s.is_empty() && s != "—").collect::<Vec<_>>().join("  ·  ");
                     info_row(ui, t, &name, &value, None);
                 }
+            }
+        } else if client::STANDALONE_ARM {
+            if info_row(ui, t, t!("Steam Guard"), t!("Unknown"), Some(t!("Manage Steam Guard"))) {
+                self.web.request(ui, ctx, Site::Guard);
+            }
+            if info_row(ui, t, t!("Password"), "—", Some(t!("Change password"))) {
+                self.web.request(ui, ctx, Site::Password);
             }
         }
 
@@ -790,7 +811,7 @@ impl AccountPages {
                     .on_hover_text(t!("Parental controls and purchase requests open on Steam's site"))
                     .clicked()
                 {
-                    web("https://store.steampowered.com/account/familymanagement");
+                    self.web.request(ui, ctx, Site::Family);
                 }
             });
             if editable && !self.family_busy { self.family_confirm_modal(ui, t, ctx); }
@@ -828,7 +849,7 @@ impl AccountPages {
                     .on_hover_text(t!("Parental controls and purchase requests open on Steam's site"))
                     .clicked()
                 {
-                    web("https://store.steampowered.com/account/familymanagement");
+                    self.web.request(ui, ctx, Site::Family);
                 }
                 ui.add_enabled_ui(editable && !self.family_busy, |ui| {
                     if is_adult && family.members.len() <= 1 {

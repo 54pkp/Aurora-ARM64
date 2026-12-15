@@ -82,6 +82,10 @@ impl Extension for Support {
                 ui.add_space(24.0);
                 ui.label(w::text_bold(t!("Steam Support"), 28.0, t.text));
                 ui.label(w::text(t!("Fix common problems right here, or get in touch with Steam Support."), 14.0, t.text_dim));
+                if client::STANDALONE_ARM {
+                    ui.add(egui::Label::new(w::text(format!("{}  {}", icons::EXTERNAL,
+                        t!("Marked links open in your browser. Check the Steam account there before replying or requesting a refund.")), 13.0, t.text_dim)).wrap());
+                }
                 ui.add_space(18.0);
                 if let Some(id) = self.open_ticket.clone() {
                     self.conversation(ui, &t, ctx, &id);
@@ -252,7 +256,7 @@ impl Support {
             ui.label(w::text(t!("Refunds, purchase problems and anything else about this game."), 12.5, t.text_dim));
             ui.add_space(8.0);
             if option(ui, t, icons::COINS, t!("Request a refund"), t!("Usually possible within 14 days of purchase and under 2 hours played"), true) {
-                crate::links::open_http(&format!("{HELP}HelpWithGame/?appid={app}"));
+                crate::links::open_support(ui.ctx(), &format!("{HELP}HelpWithGame/?appid={app}"));
             }
             ui.add_space(4.0);
             if option(ui, t, icons::INFO, t!("Other problems with this game"), t!("Steam Support's help for this game"), true) {

@@ -118,6 +118,7 @@ pub(crate) enum Page {
     /// A conversation with a friend.
     Group(GroupChatId),
     Chat(ChatTarget),
+    Support(SteamId, Option<AppId>),
     Embedded(String, Option<String>),
     /// A store trailer, playing over the page.
     Video(AppId, usize),
@@ -299,6 +300,7 @@ pub struct BigPicture {
     pub(crate) queued: Vec<Press>,
     handoff_tap: Option<std::time::Instant>,
     pointer_hint: Option<Press>,
+    support_pending: Option<((SteamId, Option<AppId>), u64)>,
     pub(crate) pads: usize,
     pub(crate) device: Device,
     /// The last hint pressed, for a little flash.
@@ -491,6 +493,7 @@ impl BigPicture {
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
+        self.support_pending = None;
         self.menu = None;
         self.system.refresh_now(Some(ctx));
         if let Some(qa) = &mut self.quick_access {
@@ -502,6 +505,7 @@ impl BigPicture {
     }
 
     pub fn open_menu(&mut self, now: f64) {
+        self.support_pending = None;
         self.quick_access = None;
         self.menu = Some(menu::Menu::new(now));
     }
@@ -541,6 +545,12 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.event(event);
         self.profile.on_event(event, client, my_id, actions);
+        if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
+            || matches!(event, client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)
+                | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. })
+        {
+            self.support_pending = None;
+        }
     }
 
 
@@ -592,6 +602,7 @@ impl BigPicture {
         // The stack may contain account-specific search, media or installation pages.
         // Leave video_on intact until the screen dispatcher stops the player.
         self.stack.clear();
+        self.support_pending = None;
         self.tab = Tab::Home;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.odin.close_for_account_change();
@@ -674,6 +685,7 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        self.support_pending = None;
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -878,6 +890,7 @@ impl BigPicture {
         shortcuts::close_picker(self);
         self.chat_keys = false;
         self.library_search_open = false;
+        self.support_pending = None;
         self.search_osk_open = matches!(self.page(), Page::Search);
         self.osk.reset_focus();
         self.focus.current = self.memory.get(&self.page().key()).copied();
@@ -924,6 +937,9 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(self.page(), Page::LocalCollections(..)) && self.local_groups.cancel() {
             self.library_search_open = false;
@@ -1027,6 +1043,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.modal_keys.clear();
         bp.pointer_hint = None;
         bp.queued.clear();
+        bp.support_pending = None;
     }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
@@ -1108,9 +1125,29 @@ fn scale(screen: Rect, pixels_per_point: f32, physical_ppi: Option<f32>, user: f
     (base * boost * user).clamp(0.55, 3.0)
 }
 
+// Avoid crossing a layout breakpoint on a round trip such as 1366 / 1.15 * 1.15.
+fn native_points(points: f32, zoom: f32) -> f32 {
+    let value = points * zoom;
+    let rounded = value.round();
+    if zoom != 1.0 && (value - rounded).abs() <= 2.0 * f32::EPSILON * value.abs() { rounded } else { value }
+}
+
+// Classify the viewport after removing desktop zoom. Apply the existing scale
+// limits in native logical points, then convert back for drawing.
+fn picture_scale(screen: Rect, ppp: f32, zoom: f32, ppi: Option<f32>, user: f32, deck: bool) -> f32 {
+    let size = vec2(native_points(screen.width(), zoom), native_points(screen.height(), zoom));
+    let native = Rect::from_min_size(egui::Pos2::ZERO, size);
+    scale(native, ppp / zoom, ppi, user, deck) / zoom
+}
+
+fn layout_zoom(ctx: &egui::Context) -> f32 {
+    let zoom = ctx.zoom_factor();
+    if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+}
+
 /// Horizontal page margin: narrower on handheld/Deck screens to keep cards and settings roomy.
-pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool) -> f32 {
-    let margin = if deck_mode || screen.width() <= 1366.0 { 48.0 } else { 80.0 };
+pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool, zoom: f32) -> f32 {
+    let margin = if deck_mode || native_points(screen.width(), zoom) <= 1366.0 { 48.0 } else { 80.0 };
     (margin * s).min(screen.width().max(0.0) * 0.1)
 }
 
@@ -1170,7 +1207,7 @@ impl BigPicture {
     }
 
     pub(crate) fn compute_scale(&self, ctx: &egui::Context, screen: Rect, user: f32) -> f32 {
-        scale(screen, ctx.pixels_per_point(), self.system.display_ppi(), user, self.deck_mode())
+        picture_scale(screen, ctx.pixels_per_point(), layout_zoom(ctx), self.system.display_ppi(), user, self.deck_mode())
     }
 
     pub(crate) fn effective_pad_mode(&self, pref: ButtonHintMode) -> bool {
@@ -1558,7 +1595,7 @@ impl BigPicture {
             pos2(screen.right(), page_view.bottom()),
         ));
         let visible_h = page_view.height();
-        let pad = side_pad(screen, s, self.deck_mode());
+        let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, stick_scroll };
 
         self.background(ui, &f);
@@ -1786,7 +1823,7 @@ impl BigPicture {
         let bar = Rect::from_min_size(pos2(screen.left(), screen.top() + y_off), vec2(screen.width(), h));
         let p = ui.painter().clone();
         w::gradient(&p, bar, t.bg.gamma_multiply(0.96), t.bg.gamma_multiply(0.0), false);
-        let pad = side_pad(screen, s, self.deck_mode());
+        let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
         // Place the right cluster first so the tab strip can use its measured left edge.
         // All interactive buttons are registered with `Focus` so the controller can navigate across them!
         let cluster_gap = 12.0 * s;
@@ -2051,7 +2088,7 @@ impl BigPicture {
             hints.push((Press::QuickAccess, t!("Quick Access").into()));
             hints.push((Press::Start, t!("Menu").into()));
         }
-        let pad = side_pad(screen, s, self.deck_mode());
+        let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
         self.draw_hint_bar_items(ui, t, s, screen, pad, pad_mode, f.now, &left, &hints);
     }
 
@@ -2515,6 +2552,28 @@ mod layout_tests {
         assert_eq!(scale(rect(3840.0, 2160.0), 1.0, Some(110.0), 1.0, true), 2.0);
         assert_eq!(scale(rect(1920.0, 1080.0), 2.0, Some(220.0), 1.0, false), 1.0);
         assert_eq!(scale(Rect::ZERO, 0.0, Some(f32::NAN), f32::NAN, false), 0.55);
+    }
+
+    #[test]
+    fn desktop_zoom_does_not_reclassify_big_picture() {
+        for (width, height, native, ppi, deck) in [
+            (1920.0, 1080.0, 1.0, Some(96.0), false),
+            (1366.0, 860.0, 1.0, None, false),
+            (1280.0, 800.0, 1.0, None, true),
+            (1920.0, 1080.0, 2.0, Some(300.0), false),
+            (960.0, 540.0, 1.0, None, false),
+        ] {
+            let screen = |zoom: f32| Rect::from_min_size(egui::Pos2::ZERO, vec2(width / zoom, height / zoom));
+            for user in [0.85, 1.0, 1.15, 1.3, 1.5] {
+                let original = scale(screen(1.0), native, ppi, user, deck);
+                let pad = side_pad(screen(1.0), original, deck, 1.0);
+                for zoom in [0.8, 1.0, 1.15, 1.4, 1.45, 1.6] {
+                    let s = picture_scale(screen(zoom), native * zoom, zoom, ppi, user, deck);
+                    assert!((s * zoom - original).abs() < 0.001);
+                    assert!((side_pad(screen(zoom), s, deck, zoom) * zoom - pad).abs() < 0.001);
+                }
+            }
+        }
     }
 
     #[test]

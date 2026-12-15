@@ -106,7 +106,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     bp.sys_status = bp.system.snapshot(false, Some(&ctx));
     let s = bp.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
     let deck_like = bp.system.is_steam_deck() || bp.is_deck_preview();
-    let pad = super::side_pad(screen, s, deck_like);
+    let pad = super::side_pad(screen, s, deck_like, super::layout_zoom(&ctx));
     let pad_mode = bp.effective_pad_mode(app.prefs.bigpicture_hints);
 
     let mut leave_bp = false;

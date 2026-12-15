@@ -92,6 +92,76 @@ impl HyprOverlayState {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayMenu {
+    Preview,
+    Disabled,
+    OtherSession,
+    Window,
+    Connected,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn menu_route(game: Option<AppId>, enabled: bool, session: Option<(AppId, bool)>) -> OverlayMenu {
+    match (game, session) {
+        (None, None) => OverlayMenu::Preview,
+        (Some(_), _) if !enabled => OverlayMenu::Disabled,
+        (Some(_), None) => OverlayMenu::Window,
+        (Some(id), Some((owner, true))) if id == owner => OverlayMenu::Connected,
+        // Do not redirect the user's command to a stale or different connection.
+        _ => OverlayMenu::OtherSession,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Overlay {
+    pub(crate) fn menu_route(&self, global: bool) -> OverlayMenu {
+        let game = self.game.map(|(id, _)| id);
+        let session = self.ingame.as_ref().map(|s| (s.conn.app_id, !s.conn.is_closed()));
+        menu_route(game, global && self.enabled, session)
+    }
+
+    pub(crate) fn toggle_window(&mut self, ctx: &egui::Context, global: bool) {
+        if self.menu_route(global) != OverlayMenu::Window {
+            return;
+        }
+        // A suspended viewport is hidden but still has open=true. Re-open it
+        // on the first press rather than closing a window the user cannot see.
+        self.open = self.is_visible();
+        self.toggle();
+        repaint_fallback(ctx);
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::{OverlayMenu::*, menu_route};
+
+    #[test]
+    fn no_game_keeps_preview_and_disabled_game_blocks_both_paths() {
+        assert_eq!(menu_route(None, false, None), Preview);
+        assert_eq!(menu_route(Some(1), false, None), Disabled);
+        assert_eq!(menu_route(Some(1), false, Some((1, true))), Disabled);
+    }
+
+    #[test]
+    fn matching_connection_and_disconnect_use_the_existing_route() {
+        let target = |session| menu_route(Some(1), true, session);
+        assert_eq!(target(None), Window);
+        assert_eq!(target(Some((1, true))), Connected);
+        assert_eq!(target(Some((1, false))), OtherSession);
+        assert_eq!(target(None), Window);
+    }
+
+    #[test]
+    fn another_games_session_cannot_receive_a_manual_toggle() {
+        assert_eq!(menu_route(Some(1), true, Some((2, true))), OtherSession);
+        assert_eq!(menu_route(None, true, Some((2, true))), OtherSession);
+    }
+}
+
 pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
@@ -156,6 +226,9 @@ pub struct Overlay {
     preview: Option<String>,
     /// The running game draws the overlay itself.
     pub ingame: Option<crate::ingame::Session>,
+    // One renderer can arrive while another game is still active. Do not
+    // configure its hotkeys or give it the current game's UI before start.
+    next_renderer: Option<client::ingame::Conn>,
     /// Actions from in-game overlay frames, for the main window to apply.
     pending: Vec<Action>,
     /// Live FPS reported by the in-game hook.
@@ -169,6 +242,8 @@ pub struct Overlay {
     take_shot_requested: bool,
     /// App ID whose notes are currently loaded, and debounce timestamp for saving.
     notes_app: Option<AppId>,
+    // TextEdit stores focus and undo state separately from its backing String.
+    notes_epoch: u64,
     notes_dirty: Option<Instant>,
     /// Whether Aurora's live controller layout bridge is active for the running game.
     controller_route_enabled: Option<bool>,
@@ -241,6 +316,7 @@ impl Overlay {
             achievement_window_visible: false,
             preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
             ingame: None,
+            next_renderer: None,
             pending: Vec::new(),
             fps: None,
             screenshots: Vec::new(),
@@ -248,6 +324,7 @@ impl Overlay {
             screenshot_saves: Vec::new(),
             take_shot_requested: false,
             notes_app: None,
+            notes_epoch: 0,
             notes_dirty: None,
             controller_route_enabled: None,
             controller_applied_source: None,
@@ -272,6 +349,17 @@ impl Overlay {
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
         self.flush_notes();
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
+        if self.game.is_some() && !same_app {
+            self.retire_game_tools();
+            // close() would focus the previous game. Retire that focus target
+            // without forwarding its hotkey or opening over the next game.
+            self.open = false;
+            self.suspended = false;
+            self.focused = false;
+            self.had_focus = false;
+            self.game_window = 0;
+            self.pressed.store(false, Ordering::Relaxed);
+        }
         self.game = Some((app_id, Instant::now()));
         self.achievement_notifications.start(app_id);
         self.asked = false;
@@ -385,7 +473,9 @@ impl Overlay {
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
+        self.retire_game_tools();
         self.notes_app = None;
+        self.notes.clear();
         self.controller_route_enabled = None;
         self.controller_applied_source = None;
         for w in &mut self.wins {
@@ -521,13 +611,39 @@ impl Overlay {
         state.pinned = false;
     }
 
+    fn retire_game_tools(&mut self) {
+        self.notes_epoch = self.notes_epoch.wrapping_add(1);
+        self.close_panel(Win::Notes);
+        self.close_panel(Win::Screenshots);
+        self.close_panel(Win::Community);
+        self.close_panel(Win::Pages);
+        self.community = Default::default();
+        self.pages.clear();
+        self.tab = None;
+        self.raise_pages = false;
+        self.steam_link.clear();
+        self.pending_steam_links.clear();
+        // Leave registry_page intact here: logic() restores desktop navigation.
+    }
+
     pub(crate) fn clear_account_ui(&mut self) {
+        self.next_renderer = None;
+        self.open = false;
+        self.suspended = false;
+        self.pressed.store(false, Ordering::Relaxed);
+        self.screenshot_saves.clear();
+        self.screenshots.clear();
+        self.screenshots_dirty = true;
+        self.take_shot_requested = false;
         // Preserve the running game, hotkeys, controller routing and notes.
         self.chat_with = None;
         self.group_ui = Default::default();
         self.input.clear();
         self.search.clear();
         self.pending.clear();
+        self.notes_epoch = self.notes_epoch.wrapping_add(1);
+        self.close_panel(Win::Notes);
+        self.close_panel(Win::Screenshots);
         self.pending_steam_links.clear();
         self.steam_link.clear();
         self.pages.clear();
@@ -820,6 +936,74 @@ mod linux_tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RendererRoute {
+    Active,
+    Launching,
+    Unrelated,
+}
+
+// A newly attached renderer may precede its own GameStarted event.
+pub(crate) fn accepts_stop(current: Option<AppId>, renderer: Option<AppId>, stopped: AppId) -> bool {
+    current.or(renderer).is_none_or(|id| id == stopped)
+}
+
+fn renderer_route(current: Option<AppId>, launching: Option<AppId>, incoming: AppId) -> RendererRoute {
+    // Preserve the existing early handshake and attached-game path when idle.
+    if current == Some(incoming) || (current.is_none() && launching.is_none_or(|id| id == incoming)) {
+        RendererRoute::Active
+    } else if launching == Some(incoming) {
+        RendererRoute::Launching
+    } else {
+        RendererRoute::Unrelated
+    }
+}
+
+#[cfg(test)]
+mod renderer_tests {
+    use super::{RendererRoute::*, accepts_stop, drain_captures, renderer_route};
+
+    #[test]
+    fn late_stop_keeps_the_current_or_early_renderer() {
+        assert!(!accepts_stop(Some(2), Some(1), 1));
+        assert!(!accepts_stop(None, Some(2), 1));
+        assert!(accepts_stop(Some(2), Some(1), 2));
+        assert!(accepts_stop(None, Some(1), 1));
+    }
+    use crate::ingame::PollResult;
+
+    #[test]
+    fn drain_stops_at_empty_or_eof_after_consecutive_captures() {
+        for alive in [false, true] {
+            let event = |shot: Option<(u32, u32, Vec<u8>)>, saved: Option<bool>| PollResult {
+                alive: shot.is_some() || saved.is_some() || alive,
+                opened: Some(true), fps: Some(45), screenshot_rgb: shot, screenshot_saved: saved,
+            };
+            let mut queued = [
+                event(Some((1, 1, vec![1; 3])), None),
+                event(None, Some(true)),
+                event(Some((1, 1, vec![2; 3])), None),
+                event(None, None),
+            ].into_iter();
+            let mut seen = Vec::new();
+            drain_captures(|| queued.next().unwrap(), |res| {
+                seen.push(res.screenshot_rgb.map(|(_, _, data)| data[0]));
+            });
+            assert_eq!(seen, [Some(1), None, Some(2)]);
+        }
+    }
+
+    #[test]
+    fn another_renderer_cannot_take_over_during_play() {
+        assert_eq!(renderer_route(Some(1), Some(2), 1), Active);
+        assert_eq!(renderer_route(Some(1), Some(2), 2), Launching);
+        assert_eq!(renderer_route(Some(2), None, 2), Active);
+        assert_eq!(renderer_route(Some(2), None, 1), Unrelated);
+        assert_eq!(renderer_route(None, Some(2), 2), Active);
+        assert_eq!(renderer_route(None, None, 1), Active);
+    }
+}
+
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Always drain completed background screenshot saves even if the game has
@@ -837,10 +1021,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     for (origin_app, saved) in completed_saves {
         match saved {
             Ok(_) => {
-                if app.overlay.game.is_some_and(|(id, _)| id == origin_app) {
-                    app.overlay.screenshots_dirty = true;
-                }
-                app.toast(now, t!("Screenshot saved"), "");
+                let current = app.overlay.game.is_some_and(|(id, _)| id == origin_app);
+                app.overlay.screenshots_dirty |= current;
+                let source = if current { String::new() } else {
+                    app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
+                };
+                app.toast(now, t!("Screenshot saved"), source);
             }
             Err(e) => {
                 tracing::warn!("saving streamed screenshot failed: {e}");
@@ -848,15 +1034,31 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             }
         }
     }
-    for conn in client::ingame::take_new() {
-        if app.overlay.game.is_some_and(|(id, _)| id != conn.app_id) {
-            tracing::info!("in-game overlay from app {} while {:?} runs; using it anyway", conn.app_id, app.overlay.game);
+    let current = app.overlay.game.map(|(id, _)| id);
+    if current.is_some_and(|id| app.overlay.ingame.as_ref().is_some_and(|s| s.conn.app_id != id)) {
+        // GameStarted already reset A's UI. A request for B may have opened it again.
+        retire_ingame(app, ctx);
+        app.overlay.checked = None;
+    }
+    let waiting = app.overlay.next_renderer.take().filter(|c| {
+        current == Some(c.app_id) || app.state.launching == Some(c.app_id)
+    });
+    for conn in waiting.into_iter().chain(client::ingame::take_new()) {
+        match renderer_route(current, app.state.launching, conn.app_id) {
+            RendererRoute::Active => {}
+            RendererRoute::Launching => {
+                app.overlay.next_renderer = Some(conn);
+                continue;
+            }
+            RendererRoute::Unrelated => continue,
         }
-        let session = {
-            let themes = app.themes.lock().unwrap();
-            let fonts = themes.manager.resolved.as_ref().and_then(|theme| theme.custom_fonts.as_ref());
-            crate::ingame::Session::new(conn, ctx, &app._rt, &app.prefs.theme, fonts)
-        };
+        let session = renderer_session(app, ctx, conn);
+        if session.conn.is_closed() {
+            // A disconnected renderer can still have complete captures in its queue.
+            drain_renderer(app, ctx, session);
+            continue;
+        }
+        retire_ingame(app, ctx);
         // Shift+Tab to toggle overlay, F12 to take a screenshot.
         session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
         app.overlay.ingame = Some(session);
@@ -876,6 +1078,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
+        app.overlay.take_shot_requested = false;
         app.overlay.ingame = None;
         app.overlay.open = false;
         app.overlay.fps = None;
@@ -896,7 +1099,56 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         }
         None => {}
     }
-    if let Some(ok) = res.screenshot_saved {
+    deliver_capture(app, ctx, origin_app, res);
+}
+
+// poll() returns immediately after each capture. Never wait for EOF, and
+// never forward the retiring renderer's Opened, FPS or input to the next UI.
+fn drain_captures(mut poll: impl FnMut() -> crate::ingame::PollResult, mut deliver: impl FnMut(crate::ingame::PollResult)) {
+    loop {
+        let res = poll();
+        if res.screenshot_saved.is_none() && res.screenshot_rgb.is_none() {
+            break;
+        }
+        deliver(res);
+    }
+}
+
+fn renderer_session(app: &SteamApp, ctx: &egui::Context, conn: client::ingame::Conn) -> crate::ingame::Session {
+    let themes = app.themes.lock().unwrap();
+    let fonts = themes.manager.resolved.as_ref().and_then(|theme| theme.custom_fonts.as_ref());
+    crate::ingame::Session::new(conn, ctx, &app._rt, &app.prefs.theme, fonts)
+}
+
+// Start and stop can both arrive before the next frame polls for new connections.
+pub(crate) fn retire_game(app: &mut SteamApp, ctx: &egui::Context, id: AppId) {
+    if app.overlay.ingame.as_ref().is_some_and(|s| s.conn.app_id == id) {
+        retire_ingame(app, ctx);
+    }
+    let staged = app.overlay.next_renderer.take_if(|c| c.app_id == id);
+    for conn in staged.into_iter().chain(client::ingame::take_for(id)) {
+        let session = renderer_session(app, ctx, conn);
+        drain_renderer(app, ctx, session);
+    }
+}
+
+fn drain_renderer(app: &mut SteamApp, ctx: &egui::Context, mut old: crate::ingame::Session) {
+    let origin = old.conn.app_id;
+    drain_captures(|| old.poll(), |res| deliver_capture(app, ctx, origin, res));
+    old.set_open(false);
+    old.run(ctx, false, |_| {});
+}
+
+pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    if let Some(old) = app.overlay.ingame.take() {
+        app.overlay.take_shot_requested = false;
+        drain_renderer(app, ctx, old);
+    }
+}
+
+fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
+    if let Some(ok) = res.screenshot_saved.filter(|_| app.overlay.game.is_some_and(|(id, _)| id == origin_app)) {
+        let now = ctx.input(|i| i.time);
         if ok {
             app.overlay.screenshots_dirty = true;
             app.toast(now, t!("Screenshot saved"), "");
@@ -953,7 +1205,9 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let has_toasts = !app.toasts.is_empty();
     let draw = active || app.overlay.any_pinned() || fps_visible || has_toasts || app.overlay.achievement_notifications.visible();
     let mut close = false;
-    s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active));
+    // The session is taken out of Overlay while drawing. Window content has no capture endpoint.
+    let capture = (!s.conn.is_closed()).then_some(s.conn.app_id);
+    s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active, capture));
     if !app.overlay.pending_steam_links.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -1031,6 +1285,10 @@ fn keep_ticking(app: &mut SteamApp, ctx: &egui::Context) {
 
 /// Drive the overlay from `App::logic`, including when the main window is hidden.
 pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
+    // A closed/suspended overlay may never draw another content frame.
+    if app.overlay.notes_dirty.is_some() && (!app.overlay.is_visible() || !app.overlay.win(Win::Notes).open) {
+        app.overlay.flush_notes();
+    }
     let links = std::mem::take(&mut app.overlay.pending_steam_links);
     if !links.is_empty() {
         let mut routed = Vec::new();
@@ -1271,7 +1529,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             }
             let t = app.prefs.theme.clone();
             let mut actions = std::mem::take(&mut app.overlay.pending);
-            if content(app, ui, &t, &mut actions, active) {
+            if content(app, ui, &t, &mut actions, active, None) {
                 app.overlay.close();
             }
             app.overlay.pending = actions;
@@ -1317,7 +1575,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             app.overlay.focused = true;
         }
-        if content(app, ui, &t, actions, active) {
+        if content(app, ui, &t, actions, active, None) {
             app.overlay.close();
         }
     });
@@ -1325,7 +1583,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
 
 /// The overlay itself: the dimmed game, the top bar and the windows. Shared
 /// by the window overlay and the in-game one. Returns true to close.
-fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool) -> bool {
+fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool, capture: Option<AppId>) -> bool {
     let first_action = actions.len();
     // Dim the game, like Steam does (nothing but pinned windows when closed).
     let fill = if active { Color32::from_black_alpha(150) } else { Color32::TRANSPARENT };
@@ -1346,7 +1604,7 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     friends_window(app, &ctx, t, actions);
     chat_window(app, &ctx, t, actions);
     notes_window(app, &ctx, t);
-    screenshots_window(app, &ctx, t);
+    screenshots_window(app, &ctx, t, capture);
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
@@ -1453,7 +1711,9 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         toggle(&mut m, Win::Achievements, icons::TROPHY, t!("Achievements"), 0);
     }
     toggle(&mut m, Win::Friends, icons::USERS, t!("Friends"), unread);
-    toggle(&mut m, Win::Notes, icons::NOTE, t!("Notes"), 0);
+    if game.is_some() {
+        toggle(&mut m, Win::Notes, icons::NOTE, t!("Notes"), 0);
+    }
     if game.is_some() {
         toggle(&mut m, Win::Screenshots, icons::CAMERA, t!("Screenshots"), 0);
         toggle(&mut m, Win::Controller, icons::SLIDERS, t!("Controller"), 0);
@@ -1462,7 +1722,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         use crate::builtin::hub::View;
         let now = if app.overlay.win(Win::Community).open { app.overlay.community.current().cloned() } else { None };
         let links = [
-            (icons::BOOKS, t!("Guides"), View::Guides(id), matches!(now, Some(View::Guides(_)))),
+            (icons::BOOKS, t!("Guides"), View::Guides(id), matches!(now, Some(View::Guides(open)) if open == id)),
             (icons::CHATS, t!("Discussions"), View::Forum { app: id, forum: String::new() }, matches!(now, Some(View::Forum { .. } | View::Thread(_)))),
         ];
         for (icon, label, view, on) in links {
@@ -2090,19 +2350,30 @@ fn notes_path(app_id: AppId) -> std::path::PathBuf {
 }
 
 fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
+    let Some((id, _)) = app.overlay.game else { return };
+    if app.overlay.notes_app != Some(id) {
+        return;
+    }
     let screen = ctx.content_rect();
     let pos = pos2(520.0, (screen.bottom() - 460.0).max(STRIP + 80.0));
     ov_window(app, ctx, t, Win::Notes, &t!("Notes"), pos, vec2(360.0, 420.0), |app, ui| {
         ui.label(w::text(t!("Jot things down while you play. Saved automatically for this game."), 12.0, t.text_dim));
         ui.add_space(6.0);
         let size = ui.available_size();
-        if ui.add_sized(size, egui::TextEdit::multiline(&mut app.overlay.notes).font(w::font(14.0))).with_edit_menu().changed() {
+        let active = app.overlay.is_visible();
+        let editor = egui::Id::unique(("overlay-notes", id, app.overlay.notes_epoch));
+        if !active {
+            ui.memory_mut(|m| m.surrender_focus(editor));
+        }
+        let edit = egui::TextEdit::multiline(&mut app.overlay.notes).id(editor).interactive(active).font(w::font(14.0));
+        let response = ui.add_sized(size, edit);
+        if active && response.with_edit_menu().changed() {
             app.overlay.notes_dirty = Some(Instant::now());
         }
     });
 }
 
-fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
+fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
     let Some((id, _)) = app.overlay.game else { return };
     if app.overlay.win(Win::Screenshots).open && app.overlay.screenshots_dirty {
         let account = (app.state.steam_id & 0xFFFF_FFFF) as u32;
@@ -2114,14 +2385,13 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     let mut delete_path: Option<std::path::PathBuf> = None;
     ov_window(app, ctx, t, Win::Screenshots, &t!("Screenshots"), pos, vec2(520.0, (screen.height() - STRIP - 140.0).clamp(320.0, 620.0)), |app, ui| {
         ui.horizontal_wrapped(|ui| {
-            if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
-                app.overlay.take_shot_requested = true;
-                // Close overlay so the screenshot captures the game itself.
-                if app.overlay.ingame.is_none() {
-                    app.overlay.close();
-                } else {
+            if capture == Some(id) {
+                if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
+                    app.overlay.take_shot_requested = true;
                     app.overlay.open = false;
                 }
+            } else {
+                ui.label(w::text(t!("Capture requires an in-game connection."), 13.0, t.text_dim));
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 let account = (app.state.steam_id & 0xFFFF_FFFF) as u32;
@@ -2135,7 +2405,8 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
         });
         ui.add_space(8.0);
         if app.overlay.screenshots.is_empty() {
-            ui.label(w::text(t!("No screenshots for this game yet. Press F12 while playing to capture one."), 13.0, t.text_faint));
+            let hint = if capture == Some(id) { t!("No screenshots for this game yet. Press F12 while playing to capture one.") } else { t!("No screenshots yet") };
+            ui.label(w::text(hint, 13.0, t.text_faint));
             return;
         }
         egui::ScrollArea::vertical().id_salt("ov-screenshots").auto_shrink([false, false]).show(ui, |ui| {

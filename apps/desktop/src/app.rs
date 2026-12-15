@@ -153,6 +153,40 @@ fn yes() -> bool {
     true
 }
 
+// A settings action can run after the frame's flag sync and just before
+// autosave or exit. Serialize the latest values without consuming the
+// cloud/download transitions the next update still needs to deliver.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl Prefs {
+    fn with_save_snapshot<R>(
+        &mut self,
+        mut flags: crate::builtin::settings::AppFlags,
+        mut precompile: bool,
+        write: impl FnOnce(&Self) -> R,
+    ) -> R {
+        let swap = |prefs: &mut Self, snapshot: &mut crate::builtin::settings::AppFlags| {
+            std::mem::swap(&mut prefs.close_to_tray, &mut snapshot.close_to_tray);
+            std::mem::swap(&mut prefs.ask_account, &mut snapshot.ask_account);
+            std::mem::swap(&mut prefs.auto_updates, &mut snapshot.auto_updates);
+            std::mem::swap(&mut prefs.cloud, &mut snapshot.cloud);
+            std::mem::swap(&mut prefs.scroll_speed, &mut snapshot.scroll_speed);
+            std::mem::swap(&mut prefs.smooth_scroll, &mut snapshot.smooth_scroll);
+            std::mem::swap(&mut prefs.cap_fps, &mut snapshot.cap_fps);
+            std::mem::swap(&mut prefs.drm_host_ack, &mut snapshot.drm_host_ack);
+            std::mem::swap(&mut prefs.overlay_enabled, &mut snapshot.overlay_enabled);
+            std::mem::swap(&mut prefs.fps_counter, &mut snapshot.fps_counter);
+            std::mem::swap(&mut prefs.fps_high_contrast, &mut snapshot.fps_high_contrast);
+            std::mem::swap(&mut prefs.show_whats_new, &mut snapshot.show_whats_new);
+        };
+        swap(self, &mut flags);
+        std::mem::swap(&mut self.precompile_shaders, &mut precompile);
+        let result = write(self);
+        std::mem::swap(&mut self.precompile_shaders, &mut precompile);
+        swap(self, &mut flags);
+        result
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -787,6 +821,12 @@ impl SteamApp {
         self.friends_window = Default::default();
         self.friend_filter.clear();
         self.friend_dialog = None;
+        // Retire before state.apply and before clearing feedback from the old account.
+        if let Some((id, _)) = self.overlay.game {
+            crate::overlay::retire_game(self, ctx, id);
+        }
+        crate::overlay::retire_ingame(self, ctx);
+        drop(client::ingame::take_new());
         self.toasts.clear();
         self.activate = None;
         self.launch_popup = None;
@@ -953,13 +993,21 @@ impl SteamApp {
                     }
                 }
                 Event::GameStarted { app_id } => {
+                    if let Some((previous, _)) = self.overlay.game.filter(|(id, _)| id != app_id) {
+                        crate::overlay::retire_game(self, ctx, previous);
+                    }
                     self.overlay.game_started(*app_id, client::app_overlay_enabled(*app_id));
                     if let Some(p) = self.launch_popup.as_mut().filter(|p| p.app_id == *app_id) {
                         p.stage = crate::launch_popup::Stage::Running(now);
                     }
                 }
-                Event::GameStopped { .. } => {
-                    self.overlay.game_stopped(ctx);
+                Event::GameStopped { app_id } => {
+                    let current = self.overlay.game.map(|(id, _)| id);
+                    let renderer = self.overlay.ingame.as_ref().map(|s| s.conn.app_id);
+                    crate::overlay::retire_game(self, ctx, *app_id);
+                    if crate::overlay::accepts_stop(current, renderer, *app_id) {
+                        self.overlay.game_stopped(ctx);
+                    }
                     self.reload_local_async(ctx);
                 }
                 Event::GameOverlay { app_id, dialog, target } => {
@@ -2318,6 +2366,14 @@ impl eframe::App for SteamApp {
         self.refresh_popups();
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let flags = *self.flags.lock().unwrap();
+            self.prefs.with_save_snapshot(flags, client::shaders::precompile(), |prefs| {
+                eframe::set_value(storage, "prefs", prefs);
+            });
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         eframe::set_value(storage, "prefs", &self.prefs);
         // eframe restores its own "window" entry even with persist_window
         // off; an old maximized one reopened sign-in full screen. Blank it.
@@ -2483,6 +2539,35 @@ mod tests {
         let pos = clamp_position_to_monitor([500.0, 400.0], size, deck);
         assert!(pos[0] + size[0] <= deck[0]);
         assert!(pos[1] + size[1] <= safe[1]);
+    }
+
+    #[test]
+    fn save_before_next_update_preserves_new_settings_and_runtime_edges() {
+        use crate::builtin::settings::AppFlags;
+        let mut prefs = Prefs {
+            language: Some("fr".into()), ask_account: false, auto_updates: true, cloud: true,
+            precompile_shaders: true, zoom: 1.45, bigpicture_scale: 1.3,
+            bigpicture_start: false, bigpicture_start_explicit: true, bigpicture_instant_menus: true,
+            scroll_speed: 1.0, smooth_scroll: true, cap_fps: false, fps_high_contrast: false, ..Prefs::default()
+        };
+        prefs.ext_data.insert("library".into(), "synthetic".into());
+        let flags = AppFlags {
+            ask_account: true, auto_updates: false, cloud: false, scroll_speed: 1.5, smooth_scroll: false,
+            cap_fps: true, fps_high_contrast: true, ..AppFlags::default()
+        };
+        let saved = prefs.with_save_snapshot(flags, false, |p| serde_json::to_vec(p).unwrap());
+        let restored: Prefs = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.ask_account && !restored.auto_updates && !restored.cloud && !restored.precompile_shaders);
+        assert_eq!(restored.language.as_deref(), Some("fr"));
+        assert_eq!(restored.ext_data.get("library").map(String::as_str), Some("synthetic"));
+        assert!(prefs.auto_updates && prefs.cloud && prefs.precompile_shaders);
+        assert_eq!((restored.zoom, restored.bigpicture_scale), (1.45, 1.3));
+        assert!(restored.bigpicture_start_explicit && !restored.bigpicture_start && restored.bigpicture_instant_menus);
+        assert_eq!(restored.scroll_speed, 1.5);
+        assert!(restored.cap_fps && restored.fps_high_contrast && !restored.smooth_scroll);
+        assert_eq!(prefs.scroll_speed, 1.0);
+        assert!(prefs.smooth_scroll && !prefs.cap_fps && !prefs.fps_high_contrast);
+        assert!(!prefs.ask_account);
     }
 
     #[test]
