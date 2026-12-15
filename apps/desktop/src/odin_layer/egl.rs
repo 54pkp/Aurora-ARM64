@@ -89,6 +89,12 @@ impl<'a> Renderer<'a> {
         })
     }
 
+    pub(super) fn update_textures_only(&mut self, mut frame: Frame) {
+        // The next layout may reference atlas entries created by this frame.
+        // Apply uploads and frees in order without clearing or swapping.
+        self.painter.paint_and_update_textures(self.size, frame.ppp, &[], &mut frame.textures);
+    }
+
     pub(super) fn paint(&mut self, mut frame: Frame, size: [u32; 2]) -> Result<()> {
         if self.size != size {
             let (w, h) = dimensions(size)?;

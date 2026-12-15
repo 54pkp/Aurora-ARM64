@@ -58,7 +58,7 @@ def test(ui, probe, info, server, client):
                 "missing protocol")
         status("mode", **mode)
         env.update(AURORA_WAYLAND_SESSION="probe", AURORA_ISOLATED_PROBE="1", AURORA_MENU_PROBE="1",
-                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1", WAYLAND_DEBUG="client")
+                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1", AURORA_LAYER_TRACE="1", WAYLAND_DEBUG="client")
         info["stage"] = "wayland"
         with start([str(app / "launch-aurora")], env, client) as aurora:
             wait(lambda: b"Aurora: native Wayland viewport confirmed" in ui["read"](client),
@@ -119,7 +119,7 @@ def main():
             }
             counts = {k: len(re.findall(rx, raw)) for k, rx in patterns.items()}
             for marker in ("configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
-                           "skip", "renderer", "paint", "swap", "ack", "first"):
+                           "skip", "renderer", "paint", "swap", "ack", "frame_done"):
                 counts[marker] = raw.count(b"aurora-layer-step: " + marker.encode("ascii") + b"\n")
             counts["bytes"] = len(raw)
             status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],

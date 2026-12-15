@@ -48,6 +48,7 @@ impl Wake {
 }
 
 pub(crate) struct Frame {
+    pub layout_size: [u32; 2],
     pub ppp: f32,
     pub primitives: std::sync::Arc<[egui::ClippedPrimitive]>,
     pub textures: egui::TexturesDelta,
@@ -56,6 +57,8 @@ pub(crate) struct Frame {
 
 pub(crate) enum Message {
     Configure([u32; 2]),
+    /// A queued layout was superseded before commit. No frame callback is due.
+    Redraw,
     Ready,
     Input(egui::Event),
     /// None restores virtual controller focus when there is no keyboard.
@@ -77,13 +80,14 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub fn open(repaint: egui::Context, keyboard: Option<Owner>) -> io::Result<Self> {
+    pub fn open(repaint: egui::Context, keyboard: Option<Owner>, trace: bool) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
         let (frames, receiver) = mpsc::sync_channel(1);
         let (wake, socket) = UnixStream::pair()?;
         // One byte per frame. The capacity-one queue prevents unbounded
         // buffering and preserves every textures_delta, including frees.
         let state = State {
+            trace,
             sender,
             repaint: Wake::new(&repaint),
             closed: false,
@@ -129,6 +133,8 @@ impl Drop for Host {
 }
 
 struct State {
+    // A signed-out, synthetic menu can report phase names, never input.
+    trace: bool,
     sender: Sender<Message>,
     repaint: Wake,
     closed: bool,
@@ -167,6 +173,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
             layer::Event::Closed => state.closed = true,
             layer::Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
+                if state.trace { eprintln!("aurora-layer-step: ack"); }
                 // The layer anchors to all edges. A zero dimension leaves
                 // that choice to the client. Prefer the previous size then.
                 let old = state.size.unwrap_or([1920, 1080]);
@@ -197,6 +204,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.trace { eprintln!("aurora-layer-step: frame_done"); }
         state.send(Message::Ready);
     }
 }
@@ -286,6 +294,7 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
             && let Some(size) = state.size
         {
             renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
+            if state.trace { eprintln!("aurora-layer-step: renderer"); }
         }
         queue.flush()?;
         let Some(guard) = queue.prepare_read() else { continue };
@@ -351,6 +360,15 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
             let size = state.size.ok_or("frame before configure")?;
             if renderer.is_none() {
                 renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
+                if state.trace { eprintln!("aurora-layer-step: renderer"); }
+            }
+            // A configure may arrive while the UI is tessellating the old layout.
+            // Return its slot without registering a callback or mapping a buffer.
+            if frame.layout_size != size {
+                renderer.as_mut().unwrap().update_textures_only(frame);
+                if state.trace { eprintln!("aurora-layer-step: skip"); }
+                state.send(Message::Redraw);
+                continue;
             }
             surface.frame(&q, ());
             // Only the isolated test drawer supplies a label. Normal sessions
@@ -362,7 +380,9 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
                     p.feedback(&surface, &q, label);
                 }
             }
+            if state.trace { eprintln!("aurora-layer-step: paint"); }
             renderer.as_mut().unwrap().paint(frame, size)?;
+            if state.trace { eprintln!("aurora-layer-step: swap"); }
             has_buffer = true;
         }
     }

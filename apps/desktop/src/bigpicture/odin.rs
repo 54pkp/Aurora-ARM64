@@ -169,6 +169,7 @@ struct Drawer {
     keyboard_owner: Option<(model::SteamId, bool)>,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
+    trace: bool,
     started: Instant,
     last_label: Option<&'static str>,
     damage: damage::Damage,
@@ -191,6 +192,7 @@ impl Drawer {
     }
 
     fn close(&mut self, submission: Option<String>) {
+        if self.trace { eprintln!("aurora-layer-step: close"); }
         self.revoke_input();
         self.editor = None;
         self.closing = true;
@@ -202,9 +204,10 @@ impl Drawer {
         self.host.close();
     }
 
-    fn open(main: &Context, app: &SteamApp, press: Press, keyboard: Option<Owner>) -> std::io::Result<Self> {
+    fn open(main: &Context, app: &SteamApp, press: Press, keyboard: Option<Owner>, probe: bool) -> std::io::Result<Self> {
         let started = Instant::now();
-        let host = Host::open(main.clone(), keyboard)?;
+        let trace = probe && std::env::var("AURORA_LAYER_TRACE").as_deref() == Ok("1");
+        let host = Host::open(main.clone(), keyboard, trace)?;
         let ctx = Context::default();
         let t = &app.prefs.theme;
         egui_extras::install_image_loaders(&ctx);
@@ -243,6 +246,7 @@ impl Drawer {
             keyboard_focus: None,
             keyboard_owner: keyboard.map(|_| (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn)),
             ime: Default::default(),
+            trace,
             started,
             last_label: None,
             damage: damage::Damage::default(),
@@ -255,11 +259,17 @@ impl Drawer {
                 Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Ok(Message::Configure(size)) => {
+                    if self.trace { eprintln!("aurora-layer-step: configure"); }
                     self.size = Some(size);
                     self.damage = damage::Damage::default();
                     self.dirty = true;
                 }
+                Ok(Message::Redraw) => {
+                    self.slot = true;
+                    self.dirty = true;
+                }
                 Ok(Message::Ready) => {
+                    if self.trace { eprintln!("aurora-layer-step: ready"); }
                     self.slot = true;
                     self.mapped |= self.submitted;
                 }
@@ -335,9 +345,11 @@ impl Drawer {
         }
         // A missed frame slot must not replay a burst of confirmations.
         // Keep the first-map allowance separate from normal interaction.
-        if self.keys.len() > 16 || self.pending_since.is_some_and(|at| at.elapsed() >= INPUT_LIMIT)
-            || (!was_mapped && self.started.elapsed() >= Duration::from_secs(4))
-        {
+        let expired = !was_mapped && self.started.elapsed() >= Duration::from_secs(4);
+        if self.keys.len() > 16 || self.pending_since.is_some_and(|at| at.elapsed() >= INPUT_LIMIT) || expired {
+            if self.trace {
+                eprintln!("aurora-layer-step: {}", if expired { "map_limit" } else { "key_limit" });
+            }
             self.close(None);
             return true;
         }
@@ -566,12 +578,15 @@ impl Drawer {
         self.slot = false;
         self.submitted = true;
         if !self.host.submit(odin_layer::Frame {
+            layout_size: [w, h],
             primitives,
             probe_label,
             ppp,
             textures: out.textures_delta,
         }) {
             self.close(None);
+        } else if self.trace {
+            eprintln!("aurora-layer-step: sent_frame");
         }
         true
     }
@@ -740,7 +755,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             } else {
                 None
             };
-            match Drawer::open(main, app, key, keyboard) {
+            match Drawer::open(main, app, key, keyboard, probe) {
                 Ok(drawer) => layer.drawer = Some(drawer),
                 Err(e) => {
                     eprintln!("aurora-layer: failed to start: {e}");

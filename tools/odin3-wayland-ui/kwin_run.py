@@ -54,7 +54,7 @@ class Results:
                 "callback", "ui", "present", "probe", "idle", "bytes",
                 "destroyed", "closed", "attached", "detached", "frames", "syncs", "missed",
                 "configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
-                "skip", "renderer", "paint", "swap", "ack", "first"
+                "skip", "renderer", "paint", "swap", "ack", "frame_done"
             ) if isinstance(seen, dict) and type(seen.get(k)) is int})
             print("Guest failure", [s for s in parts if isinstance(s, str)
                                       and re.fullmatch("[A-Za-z/-]{1,35}", s)][:32])
