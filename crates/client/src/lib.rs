@@ -49,6 +49,7 @@ pub mod game_inventory;
 pub mod game_servers;
 mod input_config;
 pub mod account;
+pub mod chat_delivery;
 pub mod chat_groups;
 mod chat_attachments;
 mod notify;
@@ -193,7 +194,7 @@ pub enum Command {
     SendChatAttachment { recipient: ChatRecipient, attachment: ChatAttachment },
     /// Invite a friend into the running game's lobby: lets them in (private
     /// lobbies) and sends a game invite that joins it.
-    InviteToLobby { app_id: AppId, lobby: u64, friend: SteamId },
+    InviteToLobby { owner: SteamId, app_id: AppId, lobby: u64, friend: SteamId },
     /// Send a friend request, or accept one you received.
     AddFriend { steam_id: SteamId },
     /// Remove a friend, or ignore a friend request.
@@ -226,7 +227,7 @@ pub enum Command {
     AckGroupMessage { group_id: GroupChatId, chat_id: ChatRoomId, timestamp: u32 },
     /// Create a new group chat with optional initial name and invited friends.
     CreateChatGroup { name: Option<String>, invitees: Vec<SteamId> },
-    InviteToChatGroup { group_id: GroupChatId, chat_id: Option<ChatRoomId>, friend: SteamId },
+    InviteToChatGroup { owner: SteamId, group_id: GroupChatId, chat_id: Option<ChatRoomId>, friend: SteamId },
     JoinChatGroup { group_id: Option<GroupChatId>, chat_id: Option<ChatRoomId>, invite_code: Option<String> },
     LeaveChatGroup { group_id: GroupChatId },
     SaveChatGroup { group_id: GroupChatId, name: String },
@@ -492,7 +493,7 @@ impl std::fmt::Debug for Command {
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
             Command::SendMessage { to, text } => f.debug_struct("SendMessage").field("to", to).field("text", text).finish(),
             Command::SendChatAttachment { recipient, .. } => f.debug_struct("SendChatAttachment").field("recipient", recipient).finish_non_exhaustive(),
-            Command::InviteToLobby { app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
+            Command::InviteToLobby { owner: _, app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
             Command::AddFriend { steam_id } => f.debug_struct("AddFriend").field("steam_id", steam_id).finish(),
             Command::RemoveFriend { steam_id } => f.debug_struct("RemoveFriend").field("steam_id", steam_id).finish(),
             Command::SetNickname { steam_id, nickname } => f.debug_struct("SetNickname").field("steam_id", steam_id).field("nickname", nickname).finish(),
@@ -510,7 +511,7 @@ impl std::fmt::Debug for Command {
             Command::SendGroupMessage { group_id, chat_id, text } => f.debug_struct("SendGroupMessage").field("group_id", group_id).field("chat_id", chat_id).field("text", text).finish(),
             Command::AckGroupMessage { group_id, chat_id, timestamp } => f.debug_struct("AckGroupMessage").field("group_id", group_id).field("chat_id", chat_id).field("timestamp", timestamp).finish(),
             Command::CreateChatGroup { name, invitees } => f.debug_struct("CreateChatGroup").field("name", name).field("invitees", invitees).finish(),
-            Command::InviteToChatGroup { group_id, chat_id, friend } => f.debug_struct("InviteToChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("friend", friend).finish(),
+            Command::InviteToChatGroup { owner: _, group_id, chat_id, friend } => f.debug_struct("InviteToChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("friend", friend).finish(),
             Command::JoinChatGroup { group_id, chat_id, invite_code } => f.debug_struct("JoinChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("invite_code", invite_code).finish(),
             Command::LeaveChatGroup { group_id } => f.debug_struct("LeaveChatGroup").field("group_id", group_id).finish(),
             Command::SaveChatGroup { group_id, name } => f.debug_struct("SaveChatGroup").field("group_id", group_id).field("name", name).finish(),
@@ -656,6 +657,7 @@ impl std::fmt::Debug for Command {
 #[derive(Debug, Clone)]
 pub enum Event {
     ChatAttachmentFailed(String),
+    ChatTextUnconfirmed,
     Connecting,
     /// Show this URL as a QR code (it may be replaced by a newer one).
     QrChallenge { url: String },
@@ -928,6 +930,17 @@ impl Client {
 
     pub fn send(&self, cmd: Command) {
         self.send_with_review(cmd, None);
+    }
+
+    /// None means deliver only to the current game. Never retry as a launch.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn join_friend(&self, owner: SteamId, friend: SteamId, app_id: AppId, connect: String, install_dir: Option<PathBuf>) -> bool {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return false };
+        let cmd = match install_dir {
+            Some(install_dir) => Command::Launch { app_id, install_dir, args: LaunchArgs::connect(connect) },
+            None => Command::JoinRunningGame { app_id, friend, connect },
+        };
+        tx.send(session::Queued::for_friend(cmd, inbox, owner, friend)).is_ok()
     }
 
     /// Answer the exact report the player saw, even if newer reports are queued.

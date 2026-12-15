@@ -1125,6 +1125,36 @@ pub fn status_color(t: &Theme, p: &Persona) -> egui::Color32 {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn join_friend(app: &SteamApp, friend: &Persona, id: model::AppId, args: String, actions: &mut Vec<Action>) {
+    let state = &app.state;
+    let failed = || Action::Toast(t!("Unable to join. Check your friend's game and try again.").into());
+    if app.demo || state.phase != client::state::Phase::LoggedIn || state.link != client::Link::Online
+        || state.steam_id == 0 || state.launching.is_some()
+        || state.playing.is_some_and(|active| active != id)
+        || app.overlay.game.is_some_and(|(active, _)| active != id || state.playing != Some(id))
+    {
+        actions.push(failed());
+        return;
+    }
+    let dir = if state.playing == Some(id) {
+        None
+    } else if let Some(g) = app.local.games.iter().find(|g| g.app_id == id) {
+        if !matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired) || !g.install_dir.is_dir() {
+            actions.push(failed());
+            return;
+        }
+        Some(g.install_dir.clone())
+    } else {
+        let name = state.app_name(id).unwrap_or_else(|| t!("the game"));
+        actions.push(Action::Toast(t!("Install {game} to join {name}.", game = name, name = friend.display_name())));
+        return;
+    };
+    if !app.client.join_friend(state.steam_id, friend.steam_id, id, args, dir) {
+        actions.push(failed());
+    }
+}
+
 /// What a friend can be invited to while you play, like Steam's friend menu.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Invite {
@@ -1138,6 +1168,7 @@ pub enum Invite {
 
 /// The invites that make sense right now, best first, with their labels.
 pub fn invite_options(state: &client::State) -> Vec<(Invite, String)> {
+    if !state.online() || state.steam_id == 0 { return Vec::new(); }
     let Some(app) = state.playing else { return Vec::new() };
     let mut out = Vec::new();
     if let Some(lobby) = state.game_lobby {
@@ -1159,22 +1190,34 @@ pub fn invite_options(state: &client::State) -> Vec<(Invite, String)> {
 /// client opens the link. Ours shows it as an invite card.
 pub fn send_invite(app: &mut SteamApp, to: &Persona, invite: Invite, actions: &mut Vec<Action>) {
     let friend = to.steam_id;
+    if app.demo || friend == 0 || friend == app.state.steam_id
+        || app.state.friends.get(&friend) != Some(&model::Relationship::Friend)
+        || !invite_options(&app.state).iter().any(|(current, _)| current == &invite)
+    {
+        actions.push(Action::Toast(t!("Invitation unavailable. Check your connection and game.").into()));
+        return;
+    }
     let game = |id| app.state.app_name(id).unwrap_or_default().to_string();
     match invite {
-        Invite::Lobby(app_id, lobby) => app.client.send(Command::InviteToLobby { app_id, lobby, friend }),
+        Invite::Lobby(app_id, lobby) => app.client.send(Command::InviteToLobby { owner: app.state.steam_id, app_id, lobby, friend }),
         Invite::Game(app_id, connect) => {
             let link = model::GameInvite { app_id, connect }.link();
             let text = t!("Join me in {game}! {link}", game = game(app_id), link = link).to_string();
-            app.client.send(Command::SendMessage { to: friend, text });
+            if !app.client.queue_chat_text(app.state.steam_id, Command::SendMessage { to: friend, text }) {
+                actions.push(Action::Toast(t!("Invitation unavailable. Check your connection and game.").into()));
+                return;
+            }
         }
         Invite::Play(app_id) => {
             let link = model::GameInvite { app_id, connect: String::new() }.link();
             let text = t!("Play {game} with me! {link}", game = game(app_id), link = link).to_string();
-            app.client.send(Command::SendMessage { to: friend, text });
+            if !app.client.queue_chat_text(app.state.steam_id, Command::SendMessage { to: friend, text }) {
+                actions.push(Action::Toast(t!("Invitation unavailable. Check your connection and game.").into()));
+                return;
+            }
         }
     }
-    let offline = to.state == PersonaState::Offline;
-    actions.push(Action::Toast(if offline { t!("Invite sent. {name} will see it when they come online.", name = to.name) } else { t!("Invite sent to {name}", name = to.name) }));
+    actions.push(Action::Toast(t!("Invitation requested for {name}", name = to.name)));
 }
 
 /// Where a game opens: your library if you own it, else its store page.
@@ -1344,10 +1387,14 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         }
         // In a game: join them, see their server, watch their broadcast, like Steam.
         if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let game_name = app.state.app_name(game).map(String::from).unwrap_or_else(|| t!("the game").to_string());
             ui.separator();
             if let Some(args) = persona.join_args() {
                 if ui.button(format!("{}  {}", icons::PLAY, t!("Join game"))).on_hover_text(&args).clicked() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    join_friend(app, persona, game, args, actions);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     match app.local.games.iter().find(|g| g.app_id == game) {
                         Some(g) => {
                             app.client.send(Command::Launch { app_id: game, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(args) });
@@ -1399,13 +1446,14 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
             .collect();
         ui.menu_button(format!("{}  {}", icons::USER_PLUS, t!("Invite to group chat")), |ui| {
             for (gid, gname, cid) in &invitable_groups {
-                if ui.button(gname).clicked() {
+                if ui.add_enabled(app.state.online() && !app.demo, egui::Button::new(gname.as_str())).clicked() {
                     app.client.send(Command::InviteToChatGroup {
+                        owner: app.state.steam_id,
                         group_id: *gid,
                         chat_id: *cid,
                         friend: persona.steam_id,
                     });
-                    actions.push(Action::Toast(t!("Invited {name} to {group}", name = persona.display_name(), group = gname.clone())));
+                    actions.push(Action::Toast(t!("Invitation requested for {name}", name = persona.display_name())));
                     ui.close();
                 }
             }

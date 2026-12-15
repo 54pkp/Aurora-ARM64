@@ -108,6 +108,11 @@ impl<T> Gate<T> {
         self.since == serial && self.live.lock().is_ok_and(|live| *live)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn accepts_join(&self, issued: u64) -> bool {
+        self.since != 0 && issued > self.since && !self.sent && self.current(self.since)
+    }
+
     pub(super) fn request(&mut self, id: u32, current: Option<u32>, issued: u64) -> Action<T>
     where
         T: Owned,

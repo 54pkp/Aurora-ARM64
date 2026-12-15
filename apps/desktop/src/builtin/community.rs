@@ -11,13 +11,72 @@ use model::{GroupChatId, PersonaState, SteamId, art};
 use std::collections::HashSet;
 use ui::{Theme, icons, widgets as w};
 
+// Park non-empty drafts in this window only. Never serialize input or index
+// the editor by row number (the list can change under the pointer).
+#[derive(Default)]
+pub(crate) struct ChatInputs<K> {
+    owner: SteamId,
+    active: Option<K>,
+    text: String,
+    saved: std::collections::HashMap<K, String>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> ChatInputs<K> {
+    pub(crate) fn select(&mut self, owner: SteamId, key: K) -> &mut String {
+        if self.owner != owner {
+            self.clear();
+            self.owner = owner;
+        }
+        if self.active != Some(key) {
+            let old = std::mem::take(&mut self.text);
+            if let Some(previous) = self.active && self.owner != 0 && !old.is_empty() {
+                self.saved.insert(previous, old);
+            }
+            self.active = Some(key);
+            self.text = self.saved.remove(&key).unwrap_or_default();
+        }
+        &mut self.text
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.owner = 0;
+        self.active = None;
+        self.text.clear();
+        self.saved.clear();
+    }
+}
+
+#[cfg(test)]
+mod chat_input_tests {
+    use super::ChatInputs;
+
+    #[test]
+    fn direct_and_room_drafts_do_not_follow_selection() {
+        let mut direct = ChatInputs::default();
+        direct.select(1, 7).push_str(" 你好 ");
+        assert!(direct.select(1, 9).is_empty());
+        direct.select(1, 9).push_str("乙");
+        assert_eq!(direct.select(1, 7).as_str(), " 你好 ");
+        assert!(direct.select(2, 7).is_empty());
+        assert!(direct.select(1, 9).is_empty());
+
+        let mut rooms = ChatInputs::default();
+        rooms.select(1, (3, 1)).push_str("@甲");
+        assert!(rooms.select(1, (4, 1)).is_empty());
+        assert!(rooms.select(1, (3, 2)).is_empty());
+        assert_eq!(rooms.select(1, (3, 1)).as_str(), "@甲");
+        rooms.clear();
+        assert!(rooms.select(1, (3, 1)).is_empty());
+    }
+}
+
 #[derive(Default)]
 pub struct Community {
     account: Option<SteamId>,
     selected: Option<ChatTarget>,
     filter: String,
-    input: String,
-    loaded: HashSet<SteamId>,
+    input: ChatInputs<SteamId>,
+    history: Option<(SteamId, std::time::Instant)>,
     group_ui: GroupUiState,
     /// Friends page: which section, its search, the "add a friend" box.
     tab: FriendsTab,
@@ -90,6 +149,7 @@ impl Extension for Community {
                 }
                 self.account = Some(*steam_id);
             }
+            Event::Link(_) => self.history = None,
             Event::GroupJoined(gid) => {
                 self.selected = Some(ChatTarget::Group(*gid));
                 self.group_ui.chat_id = None;
@@ -103,13 +163,8 @@ impl Extension for Community {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
-        if let Some(ChatTarget::Friend(id)) = self.selected {
-            if self.loaded.insert(id) {
-                ctx.send(Command::LoadHistory { friend: id });
-            }
-            if ctx.state.unread.contains_key(&id) {
-                ctx.act(Action::MarkRead(id));
-            }
+        if !matches!(self.selected, Some(ChatTarget::Friend(_))) {
+            self.history = None;
         }
 
         let mut actions = Vec::new();
@@ -200,6 +255,17 @@ impl Community {
     }
 
     fn conversation(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
+        // The list can change selection earlier in this same frame.
+        let online = ctx.state.online() && ctx.state.steam_id != 0;
+        if !online {
+            self.history = None;
+        } else if self.history.is_none_or(|(target, _)| target != id) {
+            ctx.send(Command::LoadHistory { friend: id });
+            self.history = Some((id, std::time::Instant::now()));
+        }
+        if ctx.state.unread.contains_key(&id) {
+            ctx.act(Action::MarkRead(id));
+        }
         let p = ctx.state.persona(id);
         egui::Frame::new().fill(t.chrome).inner_margin(Margin::symmetric(24, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -222,6 +288,14 @@ impl Community {
                     if w::icon_button(ui, t, icons::X, t!("Close conversation"), false, 0).clicked() {
                         self.selected = None;
                     }
+                    if let Some((_, sent)) = self.history {
+                        if let Some(delay) = std::time::Duration::from_secs(30).checked_sub(sent.elapsed()) {
+                            ui.ctx().request_repaint_after(delay);
+                        } else if w::icon_button(ui, t, icons::REFRESH, t!("Refresh chat history"), false, 0).clicked() {
+                            ctx.send(Command::LoadHistory { friend: id });
+                            self.history = Some((id, std::time::Instant::now()));
+                        }
+                    }
                     if w::icon_button(ui, t, icons::COPY, t!("Copy SteamID"), false, 0).clicked() {
                         ui.ctx().copy_text(id.to_string());
                         ctx.toast(t!("SteamID copied"));
@@ -233,7 +307,7 @@ impl Community {
         ui.painter().hline(rect.x_range(), ui.cursor().top(), Stroke::new(1.0, t.border));
         egui::Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
             let h = ui.available_height();
-            if let Some(a) = chat_body(ui, t, ctx.state, &client_of(ctx), id, &mut self.input, h, false) {
+            if let Some(a) = chat_body(ui, t, ctx.state, &client_of(ctx), id, self.input.select(ctx.state.steam_id, id), h, false) {
                 ctx.act(a);
             }
         });
@@ -250,13 +324,20 @@ pub struct CtxSender<'a, 'b>(&'a Ctx<'b>);
 
 pub trait Sender {
     fn send(&self, cmd: Command);
+    fn queue_text(&self, _owner: SteamId, _cmd: Command) -> bool { false }
 }
 impl Sender for CtxSender<'_, '_> {
+    fn queue_text(&self, owner: SteamId, cmd: Command) -> bool {
+        self.0.state.steam_id == owner && self.0.queue_chat_text(cmd)
+    }
     fn send(&self, cmd: Command) {
         self.0.send(cmd);
     }
 }
 impl Sender for Client {
+    fn queue_text(&self, owner: SteamId, cmd: Command) -> bool {
+        self.queue_chat_text(owner, cmd)
+    }
     fn send(&self, cmd: Command) {
         Client::send(self, cmd);
     }
@@ -386,19 +467,21 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                 let before = input.len();
                 let r = ui.add(
                     egui::TextEdit::singleline(input)
+                        .id_salt(("friend-input", state.steam_id, friend))
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - 80.0).max(0.0)),
                 ).with_edit_menu();
-                if input.len() > before && before == 0 {
+                if state.online() && input.len() > before && before == 0 {
                     client.send(Command::Typing { to: friend });
                 }
                 let send = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 chat_attachment_menu(ui, t, client, ChatRecipient::Friend(friend), in_overlay);
                 let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
-                if (send || clicked) && !input.trim().is_empty() {
-                    client.send(Command::SendMessage { to: friend, text: input.trim().to_string() });
+                if state.online() && (send || clicked) && !input.trim().is_empty()
+                    && client.queue_text(state.steam_id, Command::SendMessage { to: friend, text: input.trim().to_string() })
+                {
                     input.clear();
                     r.request_focus();
                 }

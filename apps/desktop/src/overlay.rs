@@ -110,7 +110,7 @@ pub struct Overlay {
     pub game: Option<(AppId, Instant)>,
     chat_with: Option<crate::builtin::group_chat::ChatTarget>,
     group_ui: crate::builtin::group_chat::GroupUiState,
-    input: String,
+    input: crate::builtin::community::ChatInputs<model::SteamId>,
     notes: String,
     search: String,
     show_offline: bool,
@@ -212,7 +212,7 @@ impl Overlay {
             game: None,
             chat_with: None,
             group_ui: Default::default(),
-            input: String::new(),
+            input: Default::default(),
             notes: String::new(),
             search: String::new(),
             show_offline: false,
@@ -2030,7 +2030,7 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
                 ui.add_space(6.0);
                 // Exactly the space the window has, so it never grows by itself.
                 let h = ui.available_height();
-                actions.extend(crate::builtin::community::chat_body(ui, t, &app.state, &app.client, id, &mut app.overlay.input, h, true));
+                actions.extend(crate::builtin::community::chat_body(ui, t, &app.state, &app.client, id, app.overlay.input.select(app.state.steam_id, id), h, true));
             });
         }
         crate::builtin::group_chat::ChatTarget::Group(gid) => {

@@ -39,11 +39,33 @@ impl History {
     }
 }
 
+fn request(target: super::ChatTarget) -> client::Command {
+    match target {
+        super::ChatTarget::Friend(friend) => client::Command::LoadHistory { friend },
+        super::ChatTarget::Group(group_id, chat_id) => client::Command::LoadGroupHistory { group_id, chat_id, before: None },
+    }
+}
+
+pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super::Frame, top: f32) -> f32 {
+    use super::{Id, compact_row, icons, pos2, vec2};
+    use i18n::t;
+    bp.chat_for = None;
+    bp.chat_keys = false;
+    bp.drafts.cancel_confirmation();
+    let s = f.s;
+    let rect = egui::Rect::from_min_size(pos2(f.view.left() + f.pad, top + 16.0 * s), vec2(f.view.width() - 2.0 * f.pad, 64.0 * s));
+    let id = Id::unique(("bp-chat-unavailable", f.app.state.steam_id));
+    if compact_row(bp, ui, f, id, rect, icons::CARET_LEFT, t!("Chat unavailable"), t!("Back")).activated {
+        bp.back(f.now);
+    }
+    96.0 * s
+}
+
 pub(super) fn header(
     bp: &mut super::BigPicture,
     ui: &super::Ui,
     f: &super::Frame,
-    friend: model::SteamId,
+    target: super::ChatTarget,
     opened: bool,
     center: egui::Pos2,
 ) -> (f32, &'static str) {
@@ -53,7 +75,10 @@ pub(super) fn header(
     let state = &f.app.state;
     let online =
         state.online() && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0;
-    let cached = state.chats.contains_key(&friend);
+    let cached = match target {
+        ChatTarget::Friend(id) => state.chats.contains_key(&id),
+        ChatTarget::Group(group, room) => state.group_messages.contains_key(&(group, room)),
+    };
     let key = Id::unique(("bp-chat-history-request", bp.in_game()));
     let now = Instant::now();
     // arrive() and bind_chat_account() clear chat_for. No owner, id or text
@@ -68,7 +93,7 @@ pub(super) fn header(
         let s = f.s;
         let label = if cached { t!("Refresh") } else { t!("Retry") };
         let width = paint::pill_width(ui, true, label, s);
-        let id = Id::unique(("bp-chat-refresh", friend));
+        let id = Id::unique(("bp-chat-refresh", state.steam_id, target));
         let at = pos2(right - width, center.y - 36.0 * s);
         let (_, hit) = button(
             bp,
@@ -88,7 +113,7 @@ pub(super) fn header(
             && !bp.focus.moved
             && !bp.chat_keys
             && !bp.osk.composing()
-            && bp.chat_visible(ChatTarget::Friend(friend), ui.ctx())
+            && bp.chat_visible(target, ui.ctx())
         {
             step = history.step(now, false, online, true);
             ui.ctx().request_repaint();
@@ -103,7 +128,7 @@ pub(super) fn header(
             if let Step::Wait(delay) = step {
                 ui.ctx().request_repaint_after(delay);
             } else {
-                f.app.client.send(client::Command::LoadHistory { friend });
+                f.app.client.send(request(target));
                 ui.ctx().request_repaint_after(RETRY_AFTER);
             }
             if cached {
@@ -122,6 +147,14 @@ pub(super) fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_retry_targets_only_the_current_channel() {
+        use super::super::ChatTarget;
+        assert!(matches!(request(ChatTarget::Group(8, 9)),
+            client::Command::LoadGroupHistory { group_id: 8, chat_id: 9, before: None }));
+        assert!(matches!(request(ChatTarget::Friend(7)), client::Command::LoadHistory { friend: 7 }));
+    }
 
     #[test]
     fn timeout_offers_manual_retry_without_a_poll_loop() {

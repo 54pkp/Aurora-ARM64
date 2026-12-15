@@ -90,6 +90,20 @@ impl Drafts {
         }
     }
 
+    pub(super) fn queue_send(
+        &mut self, owner: SteamId, target: ChatTarget, unblocked: bool, composing: bool, client: &client::Client,
+    ) -> bool {
+        let Some((_, original)) = self.pending.as_ref() else { return false };
+        let original = original.clone();
+        let Some(command) = self.take_send(owner, target, unblocked, composing) else { return false };
+        if client.queue_chat_text(owner, command) {
+            true
+        } else {
+            self.text = original;
+            false
+        }
+    }
+
     /// The only point where committed text can leave this UI state.
     pub(super) fn take_send(
         &mut self,
@@ -132,7 +146,7 @@ pub(super) fn caught_up(
     last_visible_time: Option<u64>,
     latest: u64,
 ) -> bool {
-    visible && distance_to_bottom <= 1.0 && last_visible_time.is_some_and(|time| time >= latest)
+    visible && distance_to_bottom.abs() <= 1.0 && last_visible_time.is_some_and(|time| time >= latest)
 }
 
 #[cfg(test)]
@@ -402,6 +416,7 @@ mod tests {
     fn read_requires_visible_tail_and_current_history() {
         assert!(caught_up(true, 0.5, Some(20), 20));
         assert!(!caught_up(true, 10.0, Some(20), 20));
+        assert!(!caught_up(true, -10.0, Some(20), 20));
         assert!(!caught_up(false, 0.0, Some(20), 20));
         assert!(!caught_up(true, 0.0, None, 0));
         assert!(!caught_up(true, 0.0, Some(19), 20));

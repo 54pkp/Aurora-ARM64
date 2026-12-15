@@ -1,0 +1,231 @@
+//! Local receipts for a single, explicit text send. No message data or retry queue.
+use crate::{Client, ClientTx, Command, Event, Sink, session};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU8, AtomicU64, Ordering},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Pending,
+    Accepted,
+    Unconfirmed,
+}
+
+pub struct Receipt(Arc<AtomicU8>);
+
+impl Receipt {
+    pub fn status(&self) -> Status {
+        match self.0.load(Ordering::Acquire) {
+            0 => Status::Pending,
+            1 => Status::Accepted,
+            _ => Status::Unconfirmed,
+        }
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.0.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+static ORDER: AtomicU64 = AtomicU64::new(1);
+fn order() -> u64 {
+    ORDER.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn may_invite(me: u64, owner: u64, friend: u64, relation: Option<model::Relationship>) -> bool {
+    owner != 0 && owner == me && friend != 0 && friend != owner && relation == Some(model::Relationship::Friend)
+}
+
+pub(crate) fn stamp(cmd: &Command) -> Option<u64> {
+    matches!(cmd, Command::SendMessage { .. } | Command::SendGroupMessage { .. }
+        | Command::SendChatAttachment { .. } | Command::InviteToChatGroup { .. }
+        | Command::InviteToLobby { .. }).then(order)
+}
+
+pub(crate) struct Attempt {
+    owner: u64,
+    issued: u64,
+    result: Arc<AtomicU8>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Attempt {
+    fn new(owner: u64, wake: impl Fn() + Send + Sync + 'static) -> (Self, Receipt) {
+        let result = Arc::new(AtomicU8::new(0));
+        (
+            Self {
+                owner,
+                issued: order(),
+                result: result.clone(),
+                wake: Box::new(wake),
+            },
+            Receipt(result),
+        )
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        // Closed channel, discarded command, cancelled task or no usable RPC reply.
+        let _ = self.result.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+        (self.wake)();
+    }
+}
+
+impl Client {
+    /// Keep the existing editable-after-submit behavior. A closed queue is
+    /// not a send. Successful enqueue is not a server acknowledgment.
+    pub fn queue_chat_text(&self, owner: u64, command: Command) -> bool {
+        if owner == 0 || !matches!(&command, Command::SendMessage { .. } | Command::SendGroupMessage { .. }) {
+            return false;
+        }
+        match &self.tx {
+            ClientTx::Custom(tx) => tx.send(command).is_ok(),
+            ClientTx::Engine(tx, inbox) => {
+                let (attempt, _) = Attempt::new(owner, || {});
+                let mut queued = session::Queued::new(command, inbox);
+                queued.chat = Some(attempt);
+                tx.send(queued).is_ok()
+            }
+        }
+    }
+
+    /// The only supported inputs are SendMessage and SendGroupMessage.
+    /// Acceptance means the sending RPC returned OK, never delivery or read.
+    pub fn send_chat_tracked(&self, owner: u64, command: Command, wake: impl Fn() + Send + Sync + 'static) -> Receipt {
+        let (attempt, receipt) = Attempt::new(owner, wake);
+        if owner != 0
+            && matches!(&command, Command::SendMessage { .. } | Command::SendGroupMessage { .. })
+            && let ClientTx::Engine(tx, inbox) = &self.tx
+        {
+            let mut queued = session::Queued::new(command, inbox);
+            queued.chat = Some(attempt);
+            let _ = tx.send(queued);
+        }
+        receipt
+    }
+}
+
+/// Installed before publishing an online login/reconnect. Queued sends made
+/// against a previous connection cannot migrate onto this one.
+pub(crate) struct Window {
+    floor: u64,
+    live: Arc<RwLock<Option<Vec<std::sync::Weak<AtomicU8>>>>>,
+}
+
+impl Window {
+    pub(crate) fn new() -> Self {
+        Self {
+            floor: order(),
+            live: Arc::new(RwLock::new(Some(Vec::new()))),
+        }
+    }
+
+    pub(crate) fn current(&self, issued: u64, online: bool) -> bool {
+        online && issued > self.floor
+    }
+
+    // Resolve outstanding sends before the link transition. A late callback
+    // cannot both acknowledge a message and trigger the disconnect warning.
+    pub(crate) fn disconnect(&self, output: &Sink) {
+        let pending = self.live.write().unwrap_or_else(|e| e.into_inner()).take();
+        let mut warn = false;
+        for result in pending.into_iter().flatten().filter_map(|weak| weak.upgrade()) {
+            warn |= result.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        }
+        if warn {
+            output(Event::ChatTextUnconfirmed);
+        }
+    }
+
+    pub(crate) fn sink(&self, attempt: Option<Attempt>, owner: u64, online: bool, output: &Sink) -> Option<Sink> {
+        let Some(attempt) = attempt else { return Some(output.clone()) };
+        if owner != attempt.owner || !self.current(attempt.issued, online) || attempt.result.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        {
+            let mut guard = self.live.write().ok()?;
+            let pending = guard.as_mut()?;
+            pending.retain(|weak| weak.upgrade().is_some_and(|r| r.load(Ordering::Acquire) == 0));
+            pending.push(Arc::downgrade(&attempt.result));
+        }
+        let live = self.live.clone();
+        let output = output.clone();
+        // Only this RPC has this closure. Incoming echoes, unrelated errors
+        // and other sends continue to use the regular login-scoped sink.
+        Some(Arc::new(move |event| {
+            let Ok(guard) = live.read() else { return };
+            if guard.is_none() {
+                return;
+            }
+            let accepted =
+                matches!(&event, Event::Message(m) if m.from == owner) || matches!(&event, Event::GroupMessage(m) if m.from == owner);
+            let status = if accepted { 1 } else { 2 };
+            if attempt
+                .result
+                .compare_exchange(0, status, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                output(if accepted { event } else { Event::ChatTextUnconfirmed });
+            }
+        }))
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.live.write().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_queue_and_other_owner_cannot_reach_rpc() {
+        let output: Sink = Arc::new(|_| panic!("unexpected dispatch"));
+        let (old, receipt) = Attempt::new(4, || {});
+        let window = Window::new();
+        assert!(window.sink(Some(old), 4, true, &output).is_none());
+        assert_eq!(receipt.status(), Status::Unconfirmed);
+        for (owner, online) in [(5, true), (4, false)] {
+            let (ticket, receipt) = Attempt::new(4, || {});
+            assert!(window.sink(Some(ticket), owner, online, &output).is_none());
+            assert_eq!(receipt.status(), Status::Unconfirmed);
+        }
+    }
+
+    #[test]
+    fn disconnect_reports_pending_once_and_separates_rpc_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |e| tx.send(e).unwrap());
+        let window = Window::new();
+        let (a, first) = Attempt::new(5, || {});
+        let (b, second) = Attempt::new(5, || {});
+        let send = window.sink(Some(a), 5, true, &output).unwrap();
+        let late = window.sink(Some(b), 5, true, &output).unwrap();
+        send(Event::Error("mock".into()));
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        window.disconnect(&output);
+        window.disconnect(&output);
+        late(Event::Error("late".into()));
+        assert_eq!(first.status(), Status::Unconfirmed);
+        assert_eq!(second.status(), Status::Unconfirmed);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn retired_connection_cannot_publish_an_old_error() {
+        let output: Sink = Arc::new(|_| panic!("old callback escaped"));
+        let window = Window::new();
+        let (ticket, receipt) = Attempt::new(4, || {});
+        let send = window.sink(Some(ticket), 4, true, &output).unwrap();
+        drop(window);
+        send(Event::Error("synthetic".into()));
+        drop(send);
+        assert_eq!(receipt.status(), Status::Unconfirmed);
+    }
+}

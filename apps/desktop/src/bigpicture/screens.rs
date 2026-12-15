@@ -3150,7 +3150,9 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 }
 
 fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: model::GroupChatId) -> f32 {
-    let Some(group) = f.app.state.chat_groups.get(&id) else { return 0.0 };
+    let Some(group) = f.app.state.chat_groups.get(&id) else {
+        return chat_history::unavailable(bp, ui, f, top);
+    };
     let name = f.app.state.group_display_name(group);
     let channels: Vec<_> = group.text_channels().map(|c| {
         let mut label = c.name.clone();
@@ -3166,6 +3168,9 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 16.0 * s;
+    if channels.is_empty() {
+        return chat_history::unavailable(bp, ui, f, top);
+    }
     heading(ui, f, &mut y, &name);
     for (room, label) in channels {
         let (_, hit) = button(bp, ui, f, Id::unique(("bp-group-room", id, room)), pos2(left, y), 560.0 * s, Some(icons::CHAT), &label, Kind::Secondary, None);
@@ -3221,10 +3226,15 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         }
     };
     let game = fr.game_app_id.filter(|_| fr.in_game());
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let game_name = game.map(|g| f.app.state.app_name(g).map(String::from).unwrap_or_else(|| t!("the game").to_string()));
     if let (Some(g), Some(args)) = (game, fr.join_args()) {
         if next(bp, ui, f, "join", icons::PLAY, t!("Join game"), Kind::Play) {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            crate::shell::join_friend(f.app, &fr, g, args, f.actions);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let name = game_name.clone().unwrap_or_default();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             match f.app.local.games.iter().find(|x| x.app_id == g) {
                 Some(installed) => {
                     f.actions.push(Action::JoinGame { app_id: installed.app_id, connect: args });
@@ -3254,6 +3264,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
 }
 
 mod chat_history;
+mod chat_invites;
 
 /// The chat's message history (scrolls with up/down while focused).
 pub fn chat_history_id() -> Id {
@@ -3269,7 +3280,7 @@ pub(super) fn chat_input_id() -> Id {
 /// filling the middle (it scrolls), the message box at the bottom. The
 /// on-screen keyboard slides up while the message box is selected, like
 /// Steam's; a real keyboard types any time (Enter sends from the focused input).
-fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target: ChatTarget) -> f32 {
+fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: ChatTarget) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
@@ -3281,11 +3292,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
             (friend.display_name(), status, art::avatar_full(friend.avatar_hash.as_deref()), crate::shell::status_color(&f.t, &friend))
         }
         ChatTarget::Group(group_id, chat_id) => {
-            let Some(group) = f.app.state.chat_groups.get(&group_id) else { return 0.0 };
-            let Some(channel) = group.channel(chat_id).filter(|c| !c.voice_allowed) else { return 0.0 };
-            if opened && !f.app.demo {
-                f.app.client.send(Command::LoadGroupHistory { group_id, chat_id, before: None });
-            }
+            let Some(group) = f.app.state.chat_groups.get(&group_id) else {
+                return chat_history::unavailable(bp, ui, f, top);
+            };
+            let Some(channel) = group.channel(chat_id).filter(|c| !c.voice_allowed) else {
+                return chat_history::unavailable(bp, ui, f, top);
+            };
             (channel.name.clone(), f.app.state.group_display_name(group), group.avatar_url.clone().unwrap_or_default(), f.t.accent)
         }
     };
@@ -3306,9 +3318,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     }
     p.circle_stroke(av.center(), 34.0 * s, egui::Stroke::new(3.0 * s, color));
     let tx = av.right() + 22.0 * s;
-    let (header_right, empty_history) = match target {
-        ChatTarget::Friend(id) if !f.app.demo => chat_history::header(bp, ui, f, id, opened, pos2(tx, av.center().y)),
-        _ => (right, t!("No messages yet")),
+    let (header_right, empty_history) = if f.app.demo {
+        (right, t!("No messages yet"))
+    } else {
+        chat_history::header(bp, ui, f, target, opened, pos2(tx, av.center().y))
     };
     paint::line(&p, pos2(tx, av.center().y - 2.0 * s), Align2::LEFT_BOTTOM, &name, w::font_bold(32.0 * s), f.t.text, header_right - tx);
     paint::line(&p, pos2(tx, av.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font_medium(20.0 * s), color, header_right - tx);
@@ -3373,19 +3386,23 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     bp.preferred = Some(input_id);
 
     // The history fills the rest and scrolls; newest at the bottom.
-    let area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, field.top() - 18.0 * s));
+    let mut area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, field.top() - 18.0 * s));
+    if chat_invites::shortcut(bp, ui, f, target, &mut area) {
+        return f.view.height();
+    }
     if area.height() < 40.0 * s {
         return f.view.height();
     }
     let me = f.app.state.steam_id;
     let messages: Vec<_> = match target {
         ChatTarget::Friend(id) => f.app.state.chats.get(&id).into_iter().flatten()
-            .map(|m| (m.from, m.time, m.text.clone())).collect(),
+            .map(|m| (m.from, m.time, chat_invites::body(&f.app.state, &m.text, m.invite.as_ref()), m.invite.is_some())).collect(),
         ChatTarget::Group(group, room) => f.app.state.group_messages.get(&(group, room)).into_iter().flatten()
-            .filter(|m| !m.deleted && !m.text.is_empty())
+            .filter(|m| chat_invites::visible(m))
             .map(|m| {
                 let name = f.app.state.persona(m.from).display_name();
-                (m.from, m.time, format!("{name}\n{}", m.text))
+                let text = chat_invites::body(&f.app.state, &m.text, m.invite.as_ref());
+                (m.from, m.time, format!("{name}\n{text}"), m.invite.is_some())
             }).collect(),
     };
     let hist = bp.focus.item(ui, chat_history_id(), area, ui.clip_rect(), Place::Page);
@@ -3401,7 +3418,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         messages.len().hash(&mut h);
-        for (from, time, text) in &messages {
+        for (from, time, text, _) in &messages {
             from.hash(&mut h);
             time.hash(&mut h);
             text.hash(&mut h);
@@ -3418,7 +3435,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
         let body = w::font(22.0 * s);
         let mut laid = Vec::with_capacity(messages.len());
         let mut total = pad;
-        for (from, time, text) in &messages {
+        for (from, time, text, _) in &messages {
             let job = egui::text::LayoutJob::simple(text.clone(), body.clone(), f.t.text, wrap);
             let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
             let size = g.size() + vec2(36.0 * s, 24.0 * s);
@@ -3468,7 +3485,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;
-    let tail = messages.last().map(|(_, time, _)| *time);
+    let tail = messages.last().map(|(_, time, _, _)| *time);
     match target {
         ChatTarget::Friend(id) => {
             if f.app.state.unread.get(&id).is_some_and(|n| *n > 0)
@@ -3481,7 +3498,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
             if let Some(channel) = f.app.state.chat_groups.get(&group_id).and_then(|g| g.channel(chat_id))
                 && channel.has_unread()
                 && let Some(last) = f.app.state.group_messages.get(&(group_id, chat_id)).and_then(|v| v.last())
-                && !last.deleted && !last.text.is_empty()
+                && chat_invites::visible(last)
                 && super::chat_drafts::caught_up(visible, max - pos, tail, last.time.max(u64::from(channel.time_last_message)))
             {
                 f.actions.push(Action::MarkGroupRead { group_id, chat_id });
@@ -3495,7 +3512,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();
     if let Some(cache) = cache {
-        for ((at, size, mine, g, time), (_, _, text)) in cache.laid.iter().zip(&messages) {
+        for ((at, size, mine, g, time), (_, _, text, invited)) in cache.laid.iter().zip(&messages) {
             let (at, size, mine, time) = (*at, *size, *mine, *time);
             let y = area.top() + at - pos;
             if y > area.bottom() || y + size.y + 30.0 * s < area.top() {
@@ -3503,9 +3520,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, _top: f32, target:
             }
             let bx = if mine { area.right() - pad - size.x } else { area.left() + pad };
             let bubble = Rect::from_min_size(pos2(bx, y), size);
-            let link = text.split_whitespace().find_map(|word| {
+            let link = if *invited { None } else { text.split_whitespace().find_map(|word| {
                 crate::builtin::hub::route(word.trim_matches(|ch| matches!(ch, '(' | ')' | '<' | '>' | ',' | '.')))
-            });
+            }) };
             let message_id = Id::unique(("bp-message", target, time, at.to_bits()));
             let response = if let Some(link) = link {
                 let hit = bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page);

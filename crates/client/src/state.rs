@@ -576,13 +576,18 @@ impl State {
             }
             Event::Message(m) => {
                 let chat = self.chats.get_or_default(m.friend);
-                // The server echoes our own messages; skip exact duplicates.
-                if !chat.iter().rev().take(5).any(|c| c.from == m.from && c.text == m.text && c.invite == m.invite && c.time.abs_diff(m.time) < 5) {
-                    chat.push(m.clone());
-                }
-                if m.from != self.steam_id {
-                    *self.unread.entry(m.friend).or_default() += 1;
-                    self.typing.remove(&m.friend);
+                // Keep the existing short echo heuristic. Late replays outside that
+                // window must match the full payload at the exact same second.
+                let echo = chat.iter().rev().take(5).any(|c| {
+                    c.time.abs_diff(m.time) < 5 && same_direct_payload(c, m)
+                });
+                let at = chat.partition_point(|c| c.time <= m.time);
+                if !echo && !chat[..at].iter().rev().take_while(|c| c.time == m.time).any(|c| same_direct_payload(c, m)) {
+                    chat.insert(at, m.clone());
+                    if m.from != self.steam_id {
+                        *self.unread.entry(m.friend).or_default() += 1;
+                        self.typing.remove(&m.friend);
+                    }
                 }
             }
             Event::Typing { from } => {
@@ -590,10 +595,24 @@ impl State {
             }
             Event::History { friend, messages } => {
                 let chat = self.chats.get_or_default(*friend);
-                let newest_loaded = messages.last().map(|m| m.time).unwrap_or(0);
                 let mut merged = messages.clone();
-                merged.extend(chat.iter().filter(|m| m.time > newest_loaded).cloned());
-                *chat = merged;
+                merged.sort_by_key(|m| m.time);
+                if let Some(newest) = merged.last().map(|m| m.time) {
+                    // Direct messages have no ordinal. Match one occurrence at a
+                    // time so a partial final second cannot swallow a live arrival.
+                    let mut boundary: Vec<_> = messages.iter().filter(|m| m.time == newest).collect();
+                    let tail = chat.partition_point(|m| m.time < newest);
+                    for live in &chat[tail..] {
+                        if live.time == newest
+                            && let Some(i) = boundary.iter().position(|m| same_direct_payload(m, live))
+                        {
+                            boundary.swap_remove(i);
+                            continue;
+                        }
+                        merged.push(live.clone());
+                    }
+                    *chat = merged;
+                }
             }
             Event::ChatGroups(list) => {
                 let mut next = BTreeMap::new();
@@ -671,16 +690,16 @@ impl State {
                 let mut merged = if *prepend {
                     let mut all = messages.clone();
                     for existing in chat.iter() {
-                        if !all.iter().any(|m| same_group_msg(m, existing)) {
+                        if !all.iter().any(|m| same_group_msg(m, existing, self.steam_id)) {
                             all.push(existing.clone());
                         }
                     }
                     all
                 } else {
-                    let newest_loaded = messages.last().map(|m| (m.time, m.ordinal)).unwrap_or((0, 0));
+                    let newest_loaded = messages.iter().map(|m| (m.time, m.ordinal)).max().unwrap_or((0, 0));
                     let mut all = messages.clone();
                     for existing in chat.iter() {
-                        if (existing.time, existing.ordinal) > newest_loaded && !all.iter().any(|m| same_group_msg(m, existing)) {
+                        if (existing.time, existing.ordinal) > newest_loaded && !all.iter().any(|m| same_group_msg(m, existing, self.steam_id)) {
                             all.push(existing.clone());
                         }
                     }
@@ -691,24 +710,40 @@ impl State {
             }
             Event::GroupMessage(m) => {
                 let chat = self.group_messages.get_or_default((m.group_id, m.chat_id));
-                let is_new = !chat.iter().rev().take(10).any(|c| same_group_msg(c, m));
-                if is_new {
-                    chat.push(m.clone());
-                    chat.sort_by_key(|x| (x.time, x.ordinal));
-                }
-                if let Some(g) = self.chat_groups.get_mut(&m.group_id) {
-                    let group_muted = g.unread_muted;
-                    if let Some(ch) = g.channel_mut(m.chat_id) {
-                        ch.time_last_message = ch.time_last_message.max(m.time as u32);
-                        ch.accountid_last_message = steam_id_to_account(m.from);
-                        if !m.text.is_empty() {
-                            ch.last_message = m.text.clone();
-                        }
-                        if m.from == self.steam_id {
-                            ch.time_last_ack = ch.time_last_ack.max(m.time as u32);
-                            ch.unread = 0;
-                        } else if is_new && m.server_msg.is_none() && !group_muted && !ch.unread_muted {
-                            ch.unread += 1;
+                // Both history merges and live inserts keep the room in server order.
+                let key = (m.time, m.ordinal);
+                let end = chat.partition_point(|x| (x.time, x.ordinal) <= key);
+                let radius = if m.from == self.steam_id { 4 } else { 0 };
+                let start = chat.partition_point(|x| x.time < m.time.saturating_sub(radius));
+                let duplicate = chat[start..].iter()
+                    .take_while(|x| x.time <= m.time.saturating_add(radius))
+                    .any(|x| same_group_msg(x, m, self.steam_id));
+                if !duplicate {
+                    let at_tail = end == chat.len();
+                    chat.insert(end, m.clone());
+                    if let Some(g) = self.chat_groups.get_mut(&m.group_id) {
+                        let group_muted = g.unread_muted;
+                        if let Some(ch) = g.channel_mut(m.chat_id) {
+                            let time = m.time as u32;
+                            let latest = at_tail && time >= ch.time_last_message;
+                            if latest {
+                                ch.time_last_message = time;
+                                ch.accountid_last_message = steam_id_to_account(m.from);
+                                if !m.text.is_empty() {
+                                    ch.last_message.clone_from(&m.text);
+                                }
+                            }
+                            if m.from == self.steam_id {
+                                if latest {
+                                    ch.time_last_ack = ch.time_last_ack.max(time);
+                                    ch.unread = 0;
+                                }
+                            } else if (time > ch.time_last_ack || (time == ch.time_last_ack && latest))
+                                && m.server_msg.is_none() && !group_muted && !ch.unread_muted
+                            {
+                                // A peer may have sent a later ordinal in the same second.
+                                ch.unread += 1;
+                            }
                         }
                     }
                 }
@@ -756,8 +791,7 @@ impl State {
             }
             Event::GroupAck { group_id, chat_id, timestamp } => {
                 if let Some(ch) = self.chat_groups.get_mut(group_id).and_then(|g| g.channel_mut(*chat_id)) {
-                    ch.time_last_ack = ch.time_last_ack.max(*timestamp);
-                    ch.unread = 0;
+                    advance_group_ack(ch, *timestamp);
                 }
             }
             Event::GroupMemberChanged { group_id, member, change } => {
@@ -773,7 +807,8 @@ impl State {
                                 g.active_member_count = g.active_member_count.saturating_sub(1);
                             }
                         }
-                    } else {
+                    } else if *change == 1 {
+                        // Joined. An invite (4), dismissal (8) or mute (9) is not a join.
                         if let Some(existing) = g.members.iter_mut().find(|m| m.steam_id == member.steam_id) {
                             *existing = member.clone();
                         } else {
@@ -783,6 +818,22 @@ impl State {
                         if member.steam_id == self.steam_id {
                             g.my_rank = member.rank;
                             g.my_role_ids = member.role_ids.clone();
+                        }
+                    } else if matches!(change, 7 | 12) {
+                        // A partial rank/role update must not revive a departed member.
+                        if let Some(existing) = g.members.iter_mut().find(|m| m.steam_id == member.steam_id) {
+                            if *change == 7 {
+                                existing.rank = member.rank;
+                            } else {
+                                existing.role_ids = member.role_ids.clone();
+                            }
+                        }
+                        if member.steam_id == self.steam_id {
+                            if *change == 7 {
+                                g.my_rank = member.rank;
+                            } else {
+                                g.my_role_ids = member.role_ids.clone();
+                            }
                         }
                     }
                 }
@@ -795,11 +846,10 @@ impl State {
                         .map(|r| {
                             let mut ch = r.clone();
                             if let Some(prev) = old.iter().find(|p| p.id == ch.id) {
-                                ch.time_last_ack = prev.time_last_ack;
+                                merge_room_activity(&mut ch, prev);
                                 ch.time_first_unread = prev.time_first_unread;
                                 ch.time_last_mention = prev.time_last_mention;
                                 ch.unread_muted = prev.unread_muted;
-                                ch.unread = prev.unread;
                             }
                             ch
                         })
@@ -869,7 +919,7 @@ impl State {
                 self.inventory_access = None;
                 *self = State { last_error: Some(reason.clone()), ..Default::default() };
             }
-            Event::ChatAttachmentFailed(_) => {}
+            Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => {
                 if self.playing.is_none() {
                     self.launching = None;
@@ -968,6 +1018,11 @@ impl State {
                 *self = State { last_error: Some(message.clone()), ..Default::default() };
             }
             Event::Link(l) => {
+                if self.online() && *l != crate::Link::Online {
+                    retire_presence(self.steam_id, self.personas.values_mut());
+                    self.typing.clear();
+                    self.group_member_search.clear();
+                }
                 self.link = *l;
                 if !self.online() {
                     self.inventory_access = None;
@@ -1240,6 +1295,15 @@ impl State {
     }
 }
 
+/// Invalidate remote presence while keeping names and conversation history.
+pub(crate) fn retire_presence<'a>(owner: SteamId, people: impl Iterator<Item = &'a mut Persona>) {
+    for p in people.filter(|p| p.steam_id != owner) {
+        p.state = model::PersonaState::Offline;
+        p.broadcasting = false;
+        hide_game(p);
+    }
+}
+
 /// Drop everything that says what a persona is playing.
 fn hide_game(p: &mut Persona) {
     p.game_app_id = None;
@@ -1250,12 +1314,38 @@ fn hide_game(p: &mut Persona) {
     p.connect = None;
 }
 
-fn same_group_msg(a: &GroupMessage, b: &GroupMessage) -> bool {
+fn same_group_msg(a: &GroupMessage, b: &GroupMessage, me: SteamId) -> bool {
     if a.ordinal != 0 && b.ordinal != 0 {
-        a.time == b.time && a.ordinal == b.ordinal
-    } else {
-        a.from == b.from && a.text == b.text && a.invite == b.invite && a.group_invite == b.group_invite && a.time.abs_diff(b.time) < 5
+        return a.time == b.time && a.ordinal == b.ordinal;
     }
+    // Our send response and its notification may disagree on a missing ordinal.
+    // A peer repeating the same text a second later is a separate message.
+    let same_echo = me != 0 && a.from == me && a.time.abs_diff(b.time) < 5;
+    (same_echo || (a.time == b.time && a.ordinal == b.ordinal))
+        && a.from == b.from && a.text == b.text && a.invite == b.invite
+        && a.group_invite == b.group_invite && a.media == b.media && a.server_msg == b.server_msg
+}
+
+fn advance_group_ack(ch: &mut model::ChatRoomChannel, timestamp: u32) {
+    if timestamp > ch.time_last_ack {
+        ch.time_last_ack = timestamp;
+        // The local count has no per-message read markers. A partial ack cannot clear it.
+        if timestamp >= ch.time_last_message {
+            ch.unread = 0;
+        }
+    }
+}
+
+fn merge_room_activity(ch: &mut model::ChatRoomChannel, old: &model::ChatRoomChannel) {
+    if ch.time_last_message < old.time_last_message {
+        ch.time_last_message = old.time_last_message;
+        ch.accountid_last_message = old.accountid_last_message;
+        ch.last_message.clone_from(&old.last_message);
+    }
+    let ack = ch.time_last_ack;
+    ch.time_last_ack = old.time_last_ack;
+    ch.unread = old.unread;
+    advance_group_ack(ch, ack);
 }
 
 fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
@@ -1326,10 +1416,7 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
                 if (ch.name.trim().is_empty() || ch.name == "General") && !old.name.trim().is_empty() {
                     ch.name = old.name.clone();
                 }
-                ch.unread = old.unread;
-                if ch.time_last_ack == 0 {
-                    ch.time_last_ack = old.time_last_ack;
-                }
+                merge_room_activity(ch, old);
                 if ch.time_first_unread == 0 {
                     ch.time_first_unread = old.time_first_unread;
                 }
@@ -1341,6 +1428,129 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
                 }
             }
         }
+    }
+}
+
+/// Each caller enforces its own time window before comparing the payload.
+fn same_direct_payload(a: &ChatMessage, b: &ChatMessage) -> bool {
+    a.from == b.from && a.friend == b.friend && a.text == b.text
+        && a.invite == b.invite && a.group_invite == b.group_invite && a.media == b.media
+}
+
+#[cfg(test)]
+mod direct_arrival_tests {
+    use super::*;
+
+    fn message(from: u64, time: u64, text: &str) -> ChatMessage {
+        ChatMessage { friend: 12, from, time, text: text.into(), invite: None, group_invite: None, media: vec![] }
+    }
+
+    #[test]
+    fn repeated_delivery_does_not_reopen_a_read_chat() {
+        let mut s = State::default();
+        s.steam_id = 11;
+        let incoming = Event::Message(message(12, 10, "甲"));
+        s.apply(&incoming);
+        s.apply(&incoming);
+        assert_eq!(s.unread.get(&12), Some(&1));
+        s.unread.remove(&12);
+        for time in 11..=16 {
+            s.apply(&Event::Message(message(11, time, &time.to_string())));
+        }
+        s.apply(&incoming);
+        assert_eq!(s.chats.get(&12).unwrap().len(), 7);
+        assert!(!s.unread.contains_key(&12));
+    }
+
+    #[test]
+    fn history_keeps_the_partial_second_and_sorted_live_tail() {
+        let mut s = State::default();
+        s.steam_id = 11;
+        for (time, text) in [(42, "末"), (40, "甲"), (40, "乙"), (41, "中")] {
+            s.apply(&Event::Message(message(12, time, text)));
+        }
+        let history = Event::History { friend: 12, messages: vec![message(12, 40, "甲"), message(11, 39, "前")] };
+        s.apply(&history);
+        s.apply(&history);
+        s.apply(&Event::History { friend: 12, messages: vec![] });
+        let texts: Vec<_> = s.chats.get(&12).unwrap().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["前", "甲", "乙", "中", "末"]);
+        assert_eq!(s.unread.get(&12), Some(&4));
+    }
+
+    #[test]
+    fn sorted_history_preserves_an_unseen_message_in_the_last_second() {
+        let mut s = State::default();
+        s.steam_id = 11;
+        s.apply(&Event::Message(message(12, 20, "live")));
+        let history = Event::History { friend: 12, messages: vec![message(11, 19, "before"), message(11, 20, "own")] };
+        s.apply(&history);
+        s.apply(&history);
+        let chat = s.chats.get(&12).unwrap();
+        assert_eq!(chat.len(), 3);
+        assert_eq!(chat[2].text, "live");
+        assert_eq!(s.unread.get(&12), Some(&1));
+    }
+
+    #[test]
+    fn history_matches_each_boundary_occurrence_only_once() {
+        let mut s = State::default();
+        let one = message(12, 0, "a");
+        let mut other = one.clone();
+        other.group_invite = Some(model::GroupInviteRef::Link { code: "sample".into() });
+        s.apply(&Event::History { friend: 12, messages: vec![one.clone(), one.clone(), other] });
+        s.apply(&Event::History { friend: 12, messages: vec![one] });
+        assert_eq!(s.chats.get(&12).unwrap().len(), 3);
+        assert!(s.unread.is_empty());
+    }
+
+    #[test]
+    fn recent_echo_compares_group_invites_even_without_text() {
+        let mut s = State::default();
+        let mut first = message(12, 10, "");
+        first.group_invite = Some(model::GroupInviteRef::Link { code: "one".into() });
+        let mut second = first.clone();
+        second.group_invite = Some(model::GroupInviteRef::Link { code: "two".into() });
+        let mut echo = second.clone();
+        echo.time += 4;
+        for m in [first, second.clone(), echo] {
+            s.apply(&Event::Message(m));
+        }
+        let chat = s.chats.get(&12).unwrap();
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[1].group_invite, second.group_invite);
+        assert_eq!(s.unread.get(&12), Some(&2));
+    }
+
+    #[test]
+    fn recent_echo_compares_media_even_without_text() {
+        let mut s = State::default();
+        let mut first = message(12, 10, "");
+        first.media.push(model::ChatMedia {
+            kind: model::ChatMediaKind::Image, url: "sample-a".into(), label: None, trusted: false,
+        });
+        let mut second = first.clone();
+        second.time += 1;
+        second.media[0].url = "sample-b".into();
+        let mut echo = second.clone();
+        echo.time += 1;
+        for m in [first, second.clone(), echo] {
+            s.apply(&Event::Message(m));
+        }
+        let chat = s.chats.get(&12).unwrap();
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[1].media, second.media);
+        assert_eq!(s.unread.get(&12), Some(&2));
+    }
+
+    #[test]
+    fn recent_echo_still_uses_the_original_five_second_cutoff() {
+        let mut s = State::default();
+        for time in [10, 14, 15] {
+            s.apply(&Event::Message(message(12, time, "same")));
+        }
+        assert_eq!(s.chats.get(&12).unwrap().len(), 2);
+        assert_eq!(s.unread.get(&12), Some(&2));
     }
 }
 
@@ -1649,6 +1859,28 @@ mod group_tests {
     }
 
     #[test]
+    fn invitations_and_partial_updates_do_not_create_members() {
+        let mut s = State::default();
+        s.chat_groups.insert(9, ChatGroup { id: 9, ..Default::default() });
+        let change = |change| Event::GroupMemberChanged {
+            group_id: 9,
+            member: model::ChatGroupMember { steam_id: 8, account_id: 8, rank: 20, state: 2, ..Default::default() },
+            change,
+        };
+        for kind in [0, 4, 8, 9, 7, 12] {
+            s.apply(&change(kind));
+        }
+        assert!(s.chat_groups[&9].members.is_empty());
+        s.apply(&change(1));
+        s.apply(&change(1));
+        assert_eq!(s.chat_groups[&9].members.len(), 1);
+        s.apply(&change(2));
+        s.apply(&change(7));
+        assert!(s.chat_groups[&9].members.is_empty());
+        assert_eq!(s.chat_groups[&9].active_member_count, 0);
+    }
+
+    #[test]
     fn reconnect_preserves_chat_but_changed_identity_evicts_it() {
         let mut s = State::default();
         let login = |id| Event::LoggedIn { steam_id: id, account: String::new() };
@@ -1743,6 +1975,76 @@ mod group_tests {
         // Delete marks message deleted.
         s.apply(&Event::GroupMessageDeleted { group_id: 100, chat_id: 1, messages: vec![(50, 1)] });
         assert!(s.group_messages.get(&(100, 1)).unwrap()[0].deleted);
+    }
+
+    #[test]
+    fn group_replays_and_late_receipts_do_not_displace_newer_activity() {
+        let mut s = State::default();
+        s.steam_id = 1;
+        let group = ChatGroup {
+            id: 100, rooms: vec![ChatRoomChannel { id: 1, ..Default::default() }],
+            ..Default::default()
+        };
+        s.apply(&Event::ChatGroups(vec![group.clone()]));
+        let message = |from, time, ordinal, text: &str| Event::GroupMessage(GroupMessage {
+            group_id: 100, chat_id: 1, from, time, ordinal, text: text.into(), invite: None,
+            group_invite: None, deleted: false, server_msg: None, reactions: Vec::new(),
+            mentioned_me: false, media: Vec::new(),
+        });
+        let ack = |timestamp| Event::GroupAck { group_id: 100, chat_id: 1, timestamp };
+        for time in 20..=31 {
+            s.apply(&message(2, time, 1, "new"));
+        }
+        s.apply(&message(2, 20, 1, "new"));
+        s.apply(&message(1, 19, 1, "late"));
+        s.apply(&message(1, 31, 0, "same second"));
+        s.apply(&ack(18));
+        s.apply(&ack(17));
+        s.apply(&message(3, 16, 1, "already read"));
+        s.apply(&Event::ChatGroups(vec![group]));
+        let ch = s.chat_groups[&100].channel(1).unwrap();
+        assert_eq!((ch.time_last_message, ch.last_message.as_str()), (31, "new"));
+        assert_eq!(ch.accountid_last_message, steam_id_to_account(2));
+        assert_eq!((ch.time_last_ack, ch.unread), (18, 12));
+        let rows = s.group_messages.get(&(100, 1)).unwrap();
+        assert_eq!(rows.len(), 15);
+        assert!(rows.windows(2).all(|w| (w[0].time, w[0].ordinal) < (w[1].time, w[1].ordinal)));
+        s.apply(&ack(31));
+        assert_eq!(s.total_unread(), 0);
+        s.apply(&message(2, 31, 2, "next"));
+        s.apply(&ack(31));
+        assert_eq!(s.total_unread(), 1);
+        s.apply(&message(1, 31, 3, "reply"));
+        assert_eq!(s.total_unread(), 0);
+    }
+
+    #[test]
+    fn zero_ordinal_repeats_keep_distinct_seconds_and_payloads() {
+        let mut s = State::default();
+        for (time, ordinal, text) in [(20, 0, "a"), (20, 0, "a"), (21, 0, "a"), (21, 0, "b"), (21, 1, "b")] {
+            s.apply(&Event::GroupMessage(GroupMessage {
+                group_id: 100, chat_id: 1, from: 2, time, ordinal, text: text.into(), invite: None,
+                group_invite: None, deleted: false, server_msg: None, reactions: Vec::new(),
+                mentioned_me: false, media: Vec::new(),
+            }));
+        }
+        assert_eq!(s.group_messages.get(&(100, 1)).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn own_zero_ordinal_echo_can_arrive_in_either_order() {
+        for order in [[(10, 0), (14, 3)], [(14, 3), (10, 0)]] {
+            let mut s = State::default();
+            s.steam_id = 1;
+            for (time, ordinal) in order.into_iter().chain([(19, 0)]) {
+                s.apply(&Event::GroupMessage(GroupMessage {
+                    group_id: 100, chat_id: 1, from: 1, time, ordinal, text: "echo".into(),
+                    invite: None, group_invite: None, deleted: false, server_msg: None,
+                    reactions: Vec::new(), mentioned_me: false, media: Vec::new(),
+                }));
+            }
+            assert_eq!(s.group_messages.get(&(100, 1)).unwrap().len(), 2);
+        }
     }
 
     #[test]

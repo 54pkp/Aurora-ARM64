@@ -38,10 +38,10 @@ pub enum GroupModal {
 
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
-    pub input: String,
+    input: super::community::ChatInputs<(GroupChatId, ChatRoomId)>,
     pub show_members: bool,
     pub member_filter: String,
-    pub loaded_groups: HashSet<GroupChatId>,
+    loaded_groups: HashMap<GroupChatId, std::time::Instant>,
     pub loaded_channels: HashMap<(GroupChatId, ChatRoomId), std::time::Instant>,
     pub modal: Option<GroupModal>,
     last_search: HashMap<GroupChatId, String>,
@@ -51,10 +51,10 @@ impl Default for GroupUiState {
     fn default() -> Self {
         Self {
             chat_id: None,
-            input: String::new(),
+            input: Default::default(),
             show_members: true,
             member_filter: String::new(),
-            loaded_groups: HashSet::new(),
+            loaded_groups: HashMap::new(),
             loaded_channels: HashMap::new(),
             modal: None,
             last_search: HashMap::new(),
@@ -271,7 +271,11 @@ pub fn group_view(
         w::empty(ui, t, icons::USERS_THREE, t!("Group chat closed"), t!("Pick a friend or group chat from the list."));
         return;
     };
-    if ui_state.loaded_groups.insert(group_id) || (!g.full_loaded && g.members.is_empty()) {
+    // Missing room data used to send OpenChatGroup every draw.
+    if state.online() && ui_state.loaded_groups.get(&group_id).is_none_or(|at| {
+        !g.full_loaded && g.members.is_empty() && at.elapsed() >= std::time::Duration::from_secs(15)
+    }) {
+        ui_state.loaded_groups.insert(group_id, std::time::Instant::now());
         client.send(Command::OpenChatGroup { group_id });
     }
     let active_chat_id = ui_state
@@ -282,7 +286,7 @@ pub fn group_view(
     ui_state.chat_id = Some(active_chat_id);
 
     let channel = (group_id, active_chat_id);
-    if active_chat_id != 0
+    if state.online() && active_chat_id != 0
         && (ui_state.loaded_channels.get(&channel).is_none_or(|at| {
             state.group_messages.get(&channel).is_none() && at.elapsed() > std::time::Duration::from_secs(15)
         }))
@@ -494,8 +498,9 @@ fn message_feed(
         .corner_radius(t.corner())
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            let input = ui_state.input.select(state.steam_id, (g.id, chat_id));
             // Inline @mention suggestions while typing "@..."
-            mention_suggestions(ui, t, state, g, perms.can_mention_all, &mut ui_state.input);
+            mention_suggestions(ui, t, state, g, perms.can_mention_all, input);
             let ch_name = g
                 .channel(chat_id)
                 .map(|c| c.name.trim())
@@ -510,7 +515,8 @@ fn message_feed(
                 ui.add_enabled_ui(perms.can_chat, |ui| {
                     let edit = ui
                         .add(
-                            egui::TextEdit::singleline(&mut ui_state.input)
+                            egui::TextEdit::singleline(input)
+                                .id_salt(("room-input", state.steam_id, g.id, chat_id))
                                 .hint_text(w::text(hint, 14.0, t.text_faint))
                                 .font(w::font(14.5))
                                 .frame(egui::Frame::NONE)
@@ -520,7 +526,10 @@ fn message_feed(
                     let send = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     chat_attachment_menu(ui, t, client, ChatRecipient::Group { group_id: g.id, chat_id }, in_overlay);
                     let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
-                    if (send || clicked) && !ui_state.input.trim().is_empty() {
+                    if state.online() && perms.can_chat && ui_state.chat_id == Some(chat_id)
+                        && g.channel(chat_id).is_some_and(|ch| !ch.voice_allowed)
+                        && (send || clicked) && !input.trim().is_empty()
+                    {
                         let member_names: Vec<(u32, String)> = g
                             .members
                             .iter()
@@ -530,10 +539,11 @@ fn message_feed(
                             })
                             .collect();
                         let refs: Vec<(u32, &str)> = member_names.iter().map(|(id, n)| (*id, n.as_str())).collect();
-                        let encoded = model::chat::encode_mentions(ui_state.input.trim(), &refs);
-                        client.send(Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded });
-                        ui_state.input.clear();
-                        edit.request_focus();
+                        let encoded = model::chat::encode_mentions(input.trim(), &refs);
+                        if client.queue_text(state.steam_id, Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded }) {
+                            input.clear();
+                            edit.request_focus();
+                        }
                     }
                 });
             });
@@ -1007,8 +1017,8 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                             w::avatar(ui, t, &art::avatar(f.avatar_hash.as_deref()), 26.0, None);
                             ui.label(w::text_medium(f.display_name(), 13.5, t.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::button(ui, t, None, t!("Invite"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    client.send(Command::InviteToChatGroup { group_id: *group_id, chat_id: *chat_id, friend: f.steam_id });
+                                if state.online() && w::button(ui, t, None, t!("Invite"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    client.send(Command::InviteToChatGroup { owner: state.steam_id, group_id: *group_id, chat_id: *chat_id, friend: f.steam_id });
                                 }
                             });
                         });

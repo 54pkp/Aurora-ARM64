@@ -430,7 +430,14 @@ impl Drawer {
             }
             if bp.surface == PictureSurface::Pages {
                 bp.queued.append(&mut self.keys);
+                // A drawer can vanish without a final frame. Keep the session's
+                // committed drafts on the launcher
+                // between draws. Never transfer a one-frame submit request.
+                root.drafts.cancel_confirmation();
+                std::mem::swap(&mut root.drafts, &mut bp.drafts);
                 bp.frame(app, ui, actions);
+                bp.drafts.cancel_confirmation();
+                std::mem::swap(&mut root.drafts, &mut bp.drafts);
                 return;
             }
             let mut presses: Vec<_> = input::keyboard(ui.ctx(), false).into_iter().map(|p| (p, true)).collect();

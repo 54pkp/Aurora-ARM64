@@ -930,6 +930,9 @@ impl SteamApp {
                         None => self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg)),
                     }
                 }
+                Event::ChatTextUnconfirmed => {
+                    self.toast(now, i18n::t!("Message unconfirmed"), i18n::t!("Check the conversation before sending again."));
+                }
                 Event::ChatAttachmentFailed(msg) => {
                     self.toast(now, i18n::t!("Attachment not sent"), i18n::tr_dyn(msg));
                 }

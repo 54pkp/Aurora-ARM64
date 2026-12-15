@@ -213,6 +213,9 @@ impl<'a> Ctx<'a> {
     pub fn send(&self, cmd: Command) {
         self.client.send(cmd);
     }
+    pub fn queue_chat_text(&self, cmd: Command) -> bool {
+        self.state.online() && self.client.queue_chat_text(self.state.steam_id, cmd)
+    }
     pub fn resolve_cloud(
         &self, report: &model::CloudReport, install_dir: std::path::PathBuf, keep_local: Vec<String>,
         keep_cloud: Vec<String>, then_launch: Option<client::LaunchArgs>,

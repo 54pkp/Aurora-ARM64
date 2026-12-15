@@ -94,6 +94,7 @@ fn account_event(event: &Event) -> bool {
             | AppFollowed { .. }
             | AppIgnored { .. }
             | FreeLicense { .. }
+            | KeyActivated(_)
             | PointsBalance(_)
             | MyReview { .. }
             | ReviewSaved { .. }
@@ -144,6 +145,7 @@ fn account_event(event: &Event) -> bool {
             | Typing { .. }
             | History { .. }
             | ChatAttachmentFailed(_)
+            | ChatTextUnconfirmed
             | ChatGroups(_)
             | ChatGroupUpdated(_)
             | ChatGroupRemoved(_)
@@ -172,6 +174,20 @@ fn account_event(event: &Event) -> bool {
             | CloudSyncing { .. }
             | CloudReport { .. }
     )
+}
+
+#[cfg(test)]
+#[test]
+fn a_retired_activation_result_cannot_complete_a_new_dialog() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+    let old = LoginEvents::new(&output).events.clone();
+    let live = LoginEvents::new(&output);
+    old(Event::KeyActivated(Ok(Vec::new())));
+    old(Event::KeyActivated(Err("old".into())));
+    assert!(rx.try_recv().is_err());
+    (live.events)(Event::KeyActivated(Ok(Vec::new())));
+    assert!(matches!(rx.try_recv(), Ok(Event::KeyActivated(Ok(_)))));
 }
 
 #[cfg(test)]

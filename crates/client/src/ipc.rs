@@ -175,6 +175,17 @@ impl Server {
         }
     }
 
+    /// Never broadcast a friend join to other copies or attached tools.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn try_join(&self, token: &str, app: AppId, event: GameEvent) -> bool {
+        let Ok(mut tokens) = self.tokens.lock() else { return false };
+        let Some(slot) = tokens.get_mut(token) else { return false };
+        if slot.app_id != app || slot.events.len() >= 4096 { return false; }
+        slot.events.push_back(event);
+        slot.notify.notify_one();
+        true
+    }
+
     /// Games running right now (for routing Steam's pushes).
     pub fn running_apps(&self) -> Vec<AppId> {
         let mut apps: Vec<AppId> = self.tokens.lock().unwrap().values().map(|s| s.app_id).collect();

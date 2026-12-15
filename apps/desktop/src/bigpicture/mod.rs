@@ -1662,8 +1662,7 @@ impl BigPicture {
                 && !was_composing && self.chat_visible(target, &ctx)
                 && f.app.state.phase == client::state::Phase::LoggedIn
                 && !ime_changed;
-            if let Some(command) = self.drafts.take_send(f.app.state.steam_id, target, unblocked, self.osk.composing()) {
-                f.app.client.send(command);
+            if self.drafts.queue_send(f.app.state.steam_id, target, unblocked && f.app.state.online(), self.osk.composing(), &f.app.client) {
                 self.chat_follow = true;
                 ctx.request_repaint();
             }
@@ -2620,6 +2619,24 @@ mod layout_tests {
             assert!(bp.profile.edit.draft.is_some());
             bp.bind_chat_account(next);
             assert!(bp.profile.edit.draft.is_none() && bp.profile.edit.filter.is_empty());
+        }
+    }
+
+    #[test]
+    fn profile_drafts_survive_reconnect_but_not_logout_or_account_replacement() {
+        for next in [0, 2] {
+            let mut bp = BigPicture::default();
+            bp.bind_chat_account(1);
+            bp.profile.comment_draft = "draft".into();
+            bp.profile.edit.draft = Some(model::ProfileEdit::default());
+            bp.bind_chat_account(1);
+            assert!(bp.profile.edit.draft.is_some());
+            assert_eq!(bp.profile.comment_draft, "draft");
+            bp.bind_chat_account(next);
+            assert!(bp.profile.edit.draft.is_none());
+            assert!(bp.profile.comment_draft.is_empty());
+            bp.bind_chat_account(1);
+            assert!(bp.profile.edit.draft.is_none());
         }
     }
 

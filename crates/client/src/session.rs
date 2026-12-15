@@ -21,6 +21,8 @@ mod login_events;
 mod cart_scope;
 mod inventory_scope;
 mod review_scope;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod friend_join;
 mod wishlist_sync;
 use wishlist_sync::Action as WishAction;
 
@@ -111,9 +113,13 @@ fn family_commands_are_stamped_before_the_connection_changes() {
 pub(super) struct Queued {
     command: Command,
     cloud_revision: u64,
+    pub(super) chat: Option<crate::chat_delivery::Attempt>,
+    social_order: Option<u64>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     issued: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    friend_join: Option<(SteamId, SteamId)>,
 }
 impl Queued {
     pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
@@ -129,12 +135,24 @@ impl Queued {
             crate::download::held::ticket()
         } else if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
         Self {
+            social_order: crate::chat_delivery::stamp(&command),
             command,
             cloud_revision,
+            chat: None,
             cloud_review: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             issued,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            friend_join: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn for_friend(command: Command, inbox: &CloudInbox, owner: SteamId, friend: SteamId) -> Self {
+        let mut item = Self::new(command, inbox);
+        item.issued = odin_stop::order();
+        item.friend_join = Some((owner, friend));
+        item
     }
 }
 struct Cmds {
@@ -1147,9 +1165,12 @@ async fn online(
     // exit, before run() announces the end of the login. Reconnects stay here.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let download_login = crate::download::held::ticket();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut join_login = odin_stop::order();
     let generation_events = login_events::LoginEvents::new(sink);
     let sink = &generation_events.events;
     let chat_sink = &generation_events.chat;
+    let mut chat_window = crate::chat_delivery::Window::new();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
     // Put Valve's steamclient back in the registry however this session ends.
@@ -1308,6 +1329,8 @@ async fn online(
     macro_rules! lost {
         ($why:expr) => {{
             tracing::warn!("lost the connection to Steam: {}", $why);
+            chat_window.disconnect(chat_sink);
+            chat_window = crate::chat_delivery::Window::new();
             let (tx, rx) = st.drop_connection(sink, false);
             events = rx;
             quiet_tx = Some(tx);
@@ -1525,7 +1548,11 @@ async fn online(
         let conn = st.conn.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut issued = 0;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut join_scope = None;
         let mut cloud_revision = 0;
+        let mut chat_attempt = None;
+        let mut social_order = None;
         let mut cloud_review = None;
         tokio::select! {
             result = st.cart.next() => st.cart.finish(result, sink),
@@ -1546,9 +1573,11 @@ async fn online(
             },
             cmd = cmds.recv() => match cmd.map(|item| {
                 cloud_revision = item.cloud_revision;
+                chat_attempt = item.chat;
+                social_order = item.social_order;
                 cloud_review = item.cloud_review;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { issued = item.issued; }
+                { issued = item.issued; join_scope = item.friend_join; }
                 item.command
             }) {
                 None => {
@@ -1560,6 +1589,9 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if workshop_change(cmd)
                     && (issued <= st.workshop_since || st.link != Link::Online || st.me == 0) => continue,
+                // Untagged text links, attachments and invitations also belong
+                // to the transport on which they were queued.
+                Some(_) if social_order.is_some_and(|order| !chat_window.current(order, st.link == Link::Online)) => continue,
                 // A success may already have crossed the login boundary
                 // when the picker sends Cancel or another explicit selection.
                 Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginSaved { .. }
@@ -1589,6 +1621,8 @@ async fn online(
                     retry_at = None;
                     if st.link == Link::Online {
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
+                        chat_window.disconnect(chat_sink);
+                        chat_window = crate::chat_delivery::Window::new();
                         let (tx, rx) = st.drop_connection(sink, true);
                         events = rx;
                         quiet_tx = Some(tx);
@@ -1596,6 +1630,9 @@ async fn online(
                         st.set_link(Link::Offline, sink);
                     }
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(ref cmd) if join_scope.is_some_and(|scope|
+                    !friend_join::allow_launch(&st, cmd, scope, join_login, issued, sink)) => continue,
                 Some(ref cmd) if st.inventory_writes.rejects(cmd, st.link, st.wallet_currency) => continue,
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
@@ -1905,15 +1942,27 @@ async fn online(
                     }
                 }
                 Some(Command::ForgetAccount { account }) => store::remove(&account),
-                Some(Command::SendMessage { to, text }) => st.send_message(to, text, chat_sink),
+                Some(Command::SendMessage { to, text }) => {
+                    if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.link == Link::Online, chat_sink) {
+                        st.send_message(to, text, &output);
+                    }
+                }
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, chat_sink.clone()),
-                Some(Command::SendGroupMessage { group_id, chat_id, text }) => crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, chat_sink.clone()),
+                Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
+                    if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.link == Link::Online, chat_sink) {
+                        crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, output);
+                    }
+                }
                 Some(Command::AckGroupMessage { group_id, chat_id, timestamp }) => crate::chat_groups::ack_message(&st.conn, group_id, chat_id, timestamp),
                 Some(Command::CreateChatGroup { name, invitees }) => crate::chat_groups::create_group(st.conn.clone(), st.me, st.active_groups.clone(), name, invitees, chat_sink.clone()),
-                Some(Command::InviteToChatGroup { group_id, chat_id, friend }) => crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, chat_sink.clone()),
+                Some(Command::InviteToChatGroup { owner, group_id, chat_id, friend }) => {
+                    if crate::chat_delivery::may_invite(st.me, owner, friend, st.friends.get(&friend).copied()) && group_id != 0 {
+                        crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, chat_sink.clone());
+                    }
+                }
                 Some(Command::JoinChatGroup { group_id, chat_id, invite_code }) => crate::chat_groups::join_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, invite_code, chat_sink.clone()),
                 Some(Command::LeaveChatGroup { group_id }) => crate::chat_groups::leave_group(st.conn.clone(), st.active_groups.clone(), group_id, chat_sink.clone()),
                 Some(Command::SaveChatGroup { group_id, name }) => crate::chat_groups::save_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
@@ -1937,7 +1986,12 @@ async fn online(
                     crate::chat_groups::set_preferences(st.conn.clone(), st.me, st.active_groups.clone(), group_id, unread_muted, desktop_level, chat_sink.clone());
                 }
                 Some(Command::SearchGroupMembers { group_id, query }) => crate::chat_groups::search_members(st.conn.clone(), group_id, query, chat_sink.clone()),
-                Some(Command::InviteToLobby { app_id, lobby, friend }) => {
+                Some(Command::InviteToLobby { owner, app_id, lobby, friend }) => {
+                    if lobby == 0 || st.playing != Some(app_id)
+                        || !crate::chat_delivery::may_invite(st.me, owner, friend, st.friends.get(&friend).copied())
+                    {
+                        continue;
+                    }
                     // Steam's own lobby invite: it lets them in (private and
                     // friends-only lobbies) and Steam writes the [lobbyinvite]
                     // chat message every client shows.
@@ -2903,6 +2957,9 @@ async fn online(
                         quiet_tx = None;
                         hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
                         hb.tick().await;
+                        chat_window = crate::chat_delivery::Window::new();
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { join_login = odin_stop::order(); }
                         st.reconnected(c, info, sink);
                         st.pump(sink, &dl_tx);
                     }
@@ -3098,8 +3155,9 @@ impl Online {
                     if rel == Relationship::None {
                         self.friends.remove(&id);
                     } else {
-                        // Unknown, or known without a name (e.g. from the offline cache).
-                        if self.personas.get(&id).is_none_or(|p| p.name.is_empty()) {
+                        // A cached name is not a current presence after reconnect.
+                        if self.personas.get(&id).is_none_or(|p| p.name.is_empty()
+                            || (!list.bincremental() && self.generation != 0 && p.state == PersonaState::Offline)) {
                             new_ids.push(id);
                         }
                         self.friends.insert(id, rel);
@@ -3153,6 +3211,13 @@ impl Online {
                     if let Some(s) = f.persona_state {
                         entry.state = PersonaState::from_u32(s);
                     }
+                    // A friend can switch games using only the 64-bit field.
+                    // Never pair the previous app with the new lobby or vice versa.
+                    let old_app = entry.game_app_id;
+                    let game64 = cfg!(all(target_os = "linux", target_arch = "aarch64")) && f.gameid.is_some();
+                    if game64 {
+                        entry.game_app_id = None;
+                    }
                     if let Some(g) = f.game_played_app_id {
                         entry.game_app_id = (g != 0).then_some(g);
                     }
@@ -3163,7 +3228,13 @@ impl Online {
                             entry.game_app_id = (app != 0 && (gid >> 56) == 0).then_some(app);
                         }
                     }
-                    if f.persona_state.is_some() || f.game_played_app_id.is_some() {
+                    let app_changed = cfg!(all(target_os = "linux", target_arch = "aarch64")) && old_app != entry.game_app_id;
+                    if app_changed {
+                        entry.game_name = None;
+                    }
+                    if f.persona_state.is_some() || f.game_played_app_id.is_some() || app_changed
+                        || (game64 && (f.game_lobby_id.is_some() || f.game_server_ip.is_some() || !f.rich_presence.is_empty()))
+                    {
                         let status = f.rich_presence.iter().find(|kv| kv.key() == "status").map(|kv| kv.value().trim().to_string());
                         entry.rich_status = status.filter(|s| !s.is_empty() && !s.starts_with('#'));
                         // How to join them: server, lobby, or the game's own "connect" line.
@@ -5263,6 +5334,7 @@ impl Online {
             self.downloads_restored = false;
             self.publish_held(sink);
         }
+        crate::state::retire_presence(self.me, self.personas.values_mut());
         self.conn = Connection::closed();
         self.generation += 1;
         self.probing = false;
@@ -5347,10 +5419,7 @@ impl Online {
         self.country = cache.country.clone();
         for mut p in cache.personas {
             // Nobody's status is known offline.
-            p.state = PersonaState::Offline;
-            p.game_app_id = None;
-            p.game_name = None;
-            p.rich_status = None;
+            crate::state::retire_presence(self.me, std::iter::once(&mut p));
             self.personas.insert(p.steam_id, p);
         }
         let saved = store::find(&self.account);
