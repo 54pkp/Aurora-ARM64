@@ -148,7 +148,7 @@ class Input extends Element {
   stepDown() { this.stepUp(-1); }
 }
 
-function setup(t, context = {}) {
+function createDOM() {
   const document = new Element("#document");
   document.nodeType = 9;
   document.createElement = name => name === "input" ? new Input(name, document) : new Element(name, document);
@@ -168,6 +168,11 @@ function setup(t, context = {}) {
   env.navigator = {userAgent: "UI fixture"};
   document.defaultView = env;
   document.oninput = null;
+  return {env, document, host};
+}
+
+function setup(t, context = {}) {
+  const {env, document, host} = createDOM();
   script.runInNewContext(env);
   const {components, createRoot, flushSync, h, move, back, setView, focusFirst} = env.fixture;
   const root = createRoot(host);
@@ -1001,4 +1006,201 @@ test("passive nested field labels never activate a parent action, and Up returns
     key("accept");
     assert.deepEqual(events.splice(0), ["edit"]);
   }
+});
+
+// Use the real host, including the router wrappers installed by services.js.
+// Lower import(url) to a require call so only the synthetic entry below can load.
+const hostScript = new Script(buildSync({
+  absWorkingDir: decky, entryPoints: ["host.jsx"], bundle: true, write: false,
+  platform: "browser", jsx: "automatic", loader: {".css": "text"}, target: "safari17",
+  supported: {"dynamic-import": false}, define: {"process.env.NODE_ENV": '"production"'},
+}).outputFiles[0].text, {filename: "host-fixture.js"});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+async function routePanel(t, factory) {
+  const {env, document, host} = createDOM();
+  const packets = [];
+  let notify;
+  document.head = document.createElement("head");
+  document.getElementById = id => id === "root" ? host : null;
+  Object.assign(env, {
+    AbortController, EventTarget, addEventListener() {},
+    Blob: class {}, URL: {createObjectURL: () => "fixture:entry", revokeObjectURL() {}},
+    require(id) {
+      assert.equal(id, "fixture:entry");
+      return () => factory(env.React.createElement, env.DFL, env.Router, env.DeckyPluginLoader.routerHook);
+    },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(node, options) { if (options.characterData) notify = this.callback; }
+      disconnect() {}
+      takeRecords() { return []; }
+    },
+    webkit: {messageHandlers: {aurora: {postMessage: value => packets.push(JSON.parse(value))}}},
+  });
+  hostScript.runInNewContext(env);
+  const bridge = env.AuroraDecky;
+  t.after(() => bridge.dispose());
+  await bridge.boot({name: "fixture", source: "", language: "schinese"});
+  await settle();
+  const sent = type => packets.filter(packet => packet.type === type);
+  assert.deepEqual(sent("error"), []);
+  assert.equal(sent("mounted").length, 1);
+  return {
+    bridge, document, sent, router: env.Router, routes: env.DeckyPluginLoader.routerHook,
+    active: () => document.querySelector("[data-decky-focus]"),
+    exits: () => packets.map(p => p.type).filter(type => type === "close" || type === "back"),
+    tap(node) { document.elementFromPoint = () => node; bridge.pointer({kind: "tap", x: 5, y: 5}); },
+    inserted: node => notify([{type: "childList", target: node.parentElement, addedNodes: [node]}]),
+  };
+}
+
+test("host routes: B dismisses the popup, retraces visits, then leaves the panel once", async t => {
+  const {router, bridge, active, exits} = await routePanel(t, (h, ui, nav, routes) => {
+    routes.addRoute("/settings", () => h(ui.DialogButton, null, "设置"));
+    routes.addRoute("/list", () => h(ui.DialogButton, {
+      onClick: () => ui.showModal(h(ui.ModalRoot, null, h(ui.DialogButton, null, "弹窗"))),
+    }, "详情"));
+    return {content: h(ui.DialogButton, null, "面板")};
+  });
+  router.CloseSideMenus();
+  router.Navigate("/settings");
+  router.Navigate("/list/2");
+  await settle();
+  const opener = active();
+  router.Navigate("/list/2");
+  assert.ok(active() === opener);
+  bridge.key("accept");
+  await settle();
+  assert.equal(active().textContent, "弹窗");
+  for (const [path, label] of [["/list/2", "详情"], ["/settings", "设置"], [null, "面板"]]) {
+    bridge.key("back");
+    await settle();
+    assert.equal(router.currentPath, path);
+    assert.equal(active().textContent, label);
+    assert.deepEqual(exits(), []);
+  }
+  bridge.key("back");
+  await settle();
+  assert.deepEqual(exits(), ["back"]);
+});
+
+test("host routes: removing a registration invalidates its descendants, even after re-registration", async t => {
+  const {router, routes, exits} = await routePanel(t, () => ({content: "面板"}));
+  for (const path of ["/a", "/a/items", "/b"]) routes.addRoute(path, () => path);
+  router.Navigate("/a");
+  router.Navigate("/a/items/2");
+  router.Navigate("/b/item");
+  routes.removeRoute("/a/items");
+  routes.addRoute("/a/items", () => "新页面");
+  routes.removeRoute("/b");
+  await settle();
+  assert.equal(router.currentPath, "/a");
+  router.GoBack();
+  assert.equal(router.currentPath, null);
+  assert.deepEqual(exits(), []);
+});
+
+test("host routes: a late native opener restores focus unless the user has tapped elsewhere", async t => {
+  const {router, bridge, document, active, tap, inserted} = await routePanel(t, (h, ui, nav, routes) => {
+    routes.addRoute("/parent", () => h(ui.PanelSection, null,
+      h(ui.DialogButton, null, "工具"), h(ui.DialogButton, null, "帮助")));
+    routes.addRoute("/child", () => "详情");
+    return {content: "面板"};
+  });
+  const insert = () => {
+    const button = document.createElement("button");
+    button.setAttribute("id", "opener");
+    document.querySelector(".plugin-content").appendChild(button);
+    inserted(button);
+    return button;
+  };
+  router.Navigate("/parent");
+  await settle();
+  tap(insert());
+  for (const intervene of [false, true]) {
+    router.Navigate("/child");
+    await settle();
+    bridge.key("back");
+    await settle();
+    assert.equal(router.currentPath, "/parent");
+    assert.equal(active().textContent, "工具");
+    const help = document.querySelectorAll("button")[1];
+    if (intervene) tap(help);
+    const opener = insert();
+    await settle();
+    assert.ok(active() === (intervene ? help : opener));
+    assert.ok(active().revealed);
+    assert.equal(document.querySelectorAll("[data-decky-focus]").length, 1);
+  }
+});
+
+test("host routes: a same-turn tap overrides queued quick-panel focus recovery", async t => {
+  const {bridge, tap, document, active} = await routePanel(t, (h, ui, nav, routes) => {
+    routes.addRoute("/page", () => "详情");
+    return {content: h(ui.PanelSection, null, h(ui.DialogButton, null, "首项"),
+      h(ui.DialogButton, {onClick: () => nav.Navigate("/page")}, "入口"))};
+  });
+  tap(document.querySelectorAll("button")[1]);
+  await settle();
+  bridge.key("back");
+  tap(document.querySelector("button"));
+  await settle();
+  assert.equal(active().textContent, "首项");
+});
+
+test("host routes: B revokes the keyboard request and its late reply cannot edit a new field", async t => {
+  const edits = [];
+  const {bridge, router, sent} = await routePanel(t, (h, ui, nav, routes) => {
+    routes.addRoute("/edit", () => h(ui.TextField, {
+      type: "text", defaultValue: "3", onChange: event => edits.push(event.target.value),
+      ref: el => { if (el) Object.assign(el, {selectionStart: 0, selectionEnd: 0, maxLength: 8, setSelectionRange() {}}); },
+    }));
+    return {content: "面板"};
+  });
+  const open = async () => {
+    router.Navigate("/edit");
+    await settle();
+    bridge.key("accept");
+    return sent("keyboard").at(-1).id;
+  };
+  const first = await open();
+  bridge.key("back");
+  assert.equal(sent("keyboard").length, 2);
+  assert.deepEqual(sent("keyboard")[1], {type: "keyboard", id: first, cancel: true});
+  const second = await open();
+  assert.notEqual(second, first);
+  bridge.input({id: first, value: "9", caret: 1});
+  bridge.input({id: second, value: "4", caret: 1});
+  assert.deepEqual(edits, ["4"]);
+});
+
+test("host routes: repeated menu close requests produce a single deferred close", async t => {
+  const {router, exits} = await routePanel(t, () => ({content: "面板"}));
+  router.CloseSideMenus();
+  router.CloseSideMenus();
+  assert.deepEqual(exits(), []);
+  await settle();
+  assert.deepEqual(exits(), ["close"]);
+});
+
+test("host routes: B cancels a queued side-menu close even if a popup consumes B", async t => {
+  const {router, bridge, exits, active} = await routePanel(t, (h, ui) => ({
+    content: h(ui.DialogButton, {
+      onClick: () => ui.showModal(h(ui.ModalRoot, null, h(ui.DialogButton, null, "详情"))),
+    }, "主面板"),
+  }));
+  bridge.key("accept");
+  await settle();
+  assert.equal(active().textContent, "详情");
+  router.CloseSideMenus();
+  bridge.key("back");
+  await settle();
+  assert.equal(active().textContent, "主面板");
+  assert.deepEqual(exits(), []);
+  router.CloseSideMenus();
+  router.GoBack();
+  await settle();
+  assert.deepEqual(exits(), ["back"]);
 });

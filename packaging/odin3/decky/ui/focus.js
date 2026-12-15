@@ -18,42 +18,68 @@ const selector = "button,input,textarea,select,[tabindex],a[href],[role=button]"
 const layers = [];
 let editing, press, marked, virtualFocus = false;
 const observed = new WeakSet();
-let panelTarget, returning = false, suspended;
+let panelTarget, returning = false, suspended, pendingTarget;
 const inRoute = () => globalThis.Router?.currentPath != null;
 const scope = () => layers.at(-1)?.node ?? document.querySelector(".plugin-content");
 const usable = node => !!node?.isConnected && !node.closest("[hidden],[inert],[aria-hidden=true],:disabled,[aria-disabled=true]")
   && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
 
-// The host remounts the quick panel after leaving a route. Keep only its
-// control ID or element path and kind, never a detached page or input value.
-function rememberPanelTarget(node) {
-  if (!node || node.tabIndex < 0 || layers.length || returning || inRoute()) return;
-  const root = scope();
+// Per-visit bookmarks never retain a detached page, text or field value.
+function describeTarget(node, root) {
+  if (!node || node.tabIndex < 0 || !root?.contains(node)) return;
   const path = [];
   for (let el = node; el !== root; el = el.parentElement) {
     if (!el.parentElement) return;
     path.push(Array.prototype.indexOf.call(el.parentElement.children, el));
   }
-  panelTarget = {path: path.reverse(), id: node.getAttribute("id"), tag: node.tagName, role: node.getAttribute("role")};
+  return {path: path.reverse(), id: node.getAttribute("id"), tag: node.tagName, role: node.getAttribute("role")};
+}
+function rememberPanelTarget(node) {
+  if (!node || node.tabIndex < 0 || layers.length || returning || inRoute()) return;
+  panelTarget = describeTarget(node, scope());
+}
+export function captureRouteFocus() {
+  if (!visible) return pendingTarget ?? suspended?.target;
+  const root = document.querySelector(".plugin-content");
+  return describeTarget(layers[0]?.opener ?? currentFocus(root), root);
+}
+export function prepareRouteFocus(target) {
+  suspended = null;
+  pendingTarget = target;
+  if (inRoute()) returning = true;
 }
 
 function restorePanelTarget(root) {
   if (layers.length) return false;
-  if (inRoute()) {
-    returning = true;
-    return false;
+  if (inRoute()) returning = true;
+  else if (returning) {
+    returning = false;
+    pendingTarget = panelTarget;
   }
-  if (!returning) return false;
-  // Wait for the first actionable render if the panel initially only shows
-  // loading text. A stable ID survives insertions ahead of the old opener.
-  const items = panelTarget && candidates(root);
-  if (items && !items.length) return false;
-  returning = false;
-  if (!panelTarget) return false;
-  const {path, id, tag, role} = panelTarget;
-  const node = id ? items.find(el => el.getAttribute("id") === id) :
+  if (!pendingTarget) return false;
+  const {path, id, tag, role} = pendingTarget;
+  const node = id ? Array.from(root.querySelectorAll("[id]")).find(el => el.getAttribute("id") === id) :
     path.reduce((parent, index) => parent?.children[index], root);
+  // A toolbar can mount before the form. Wait for a missing stable ID,
+  // but never steal focus after input or re-enter a known disabled target.
+  if (id && !node) return false;
+  const items = candidates(root);
+  if (!id && !items.length) return false;
+  pendingTarget = null;
   return items.includes(node) && node.tagName === tag && node.getAttribute("role") === role && focus(node);
+}
+
+function cancelRouteRecovery() {
+  if (layers.length) return;
+  pendingTarget = null;
+  // Touch can arrive after the route render but before its focus microtask.
+  if (!inRoute()) returning = false;
+}
+
+// Reuse the host observer for asynchronously inserted native controls too.
+export function recoverRouteFocus(records) {
+  if (!pendingTarget || !visible || layers.length) return;
+  if (records.some(r => r.type === "childList" || r.attributeName === "id")) scheduleFocus();
 }
 
 // An offscreen WebKit page can have a DOM focus target without painting
@@ -149,7 +175,7 @@ export function scheduleFocus() {
     recoveryPending = false;
     const root = scope();
     const active = currentFocus(root);
-    if (root && (active === root || !root.contains(active) || !usable(active) ||
+    if (root && ((!layers.length && pendingTarget) || active === root || !root.contains(active) || !usable(active) ||
       active.hasAttribute("data-decky-fallback") || active.hasAttribute("data-decky-group"))) focusFirst();
   });
 }
@@ -191,13 +217,21 @@ export function setView(value) {
   cancelPress();
   if (!visible) {
     const node = layers[0]?.opener ?? currentFocus();
-    suspended = node && new WeakRef(node);
+    // Offscreen roots may remount while hidden, losing native focus and
+    // invalidating the WeakRef before the host reopens the panel.
+    suspended = node && {
+      node: new WeakRef(node),
+      target: describeTarget(node, document.querySelector(".plugin-content")),
+    };
     mark(null);
     for (const layer of layers.slice().reverse()) layer.dismiss();
   } else {
-    const node = suspended?.deref();
+    const node = suspended?.node.deref();
+    if (!node?.isConnected) pendingTarget ??= suspended?.target;
     suspended = null;
-    queueMicrotask(() => { if (!focus(node)) focusFirst(); });
+    queueMicrotask(() => {
+      if (pendingTarget || node === scope() || !focus(node)) focusFirst();
+    });
   }
 }
 
@@ -296,6 +330,7 @@ function dispatch(node, key) {
 // Pad input takes ownership before the plugin handles the key. A form can
 // consume B without unmounting, so a later touch release must not commit it.
 function beginPadInput() {
+  cancelRouteRecovery();
   editing = null;
   if (!press) return true;
   const root = scope();
@@ -455,6 +490,7 @@ export function pointer({x, y, kind, delta}) {
   const root = scope();
   const hit = document.elementFromPoint(x, y);
   const inside = hit && root?.contains(hit);
+  if (inside && ["down", "tap", "click", "wheel", "scroll"].includes(kind)) cancelRouteRecovery();
   if (kind === "wheel" || kind === "scroll") {
     if (inside && Number.isFinite(delta)) scroll(hit, delta);
     return;

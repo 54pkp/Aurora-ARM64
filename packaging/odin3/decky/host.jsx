@@ -5,6 +5,7 @@ import * as jsx from "react/jsx-runtime";
 import * as ReactDOM from "react-dom";
 import {createRoot} from "react-dom/client";
 import {components, move, setView, change, focusFirst, pointer, back as closePopup} from "./ui.jsx";
+import {captureRouteFocus,prepareRouteFocus,recoverRouteFocus} from "./ui/focus.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import {installTransport} from "./transport.js";
 import {requests} from "./requests.js";
@@ -50,9 +51,19 @@ function toasts({title,body}={}){
   toasts.timer=setTimeout(()=>{el.hidden=true;el.textContent=""},3800);
   return {dismiss:()=>{el.hidden=true}};
 }
+// History describes visits, never mounted components or plugin data. A
+// removed registration cannot be revived by a new owner or a shorter prefix.
+const routeHistory=[];
+let routeVersion=0,openVersion,renderVersion=0;
 const routerHook={
-  addRoute(path,component,props){if(typeof path==="string")routes.set(path,{component,props});},
-  removeRoute(path){routes.delete(path);if(openRoute===path)navigate(null)},
+  addRoute(path,component,props){
+    if(alive && typeof path==="string")routes.set(path,{component,props,version:++routeVersion});
+  },
+  removeRoute(path){
+    if(!alive)return;
+    const current=openRoute!=null && matchRoute(openRoute)===path;
+    if(routes.delete(path) && current){closing++;returnToParent()}
+  },
 };
 function matchRoute(path){
   return typeof path==="string" && [...routes.keys()].filter(k=>path===k||path.startsWith(k+"/")).sort((a,b)=>b.length-a.length)[0];
@@ -61,14 +72,39 @@ function closeSoon(){
   const tag=++closing;
   queueMicrotask(()=>{if(alive && tag===closing)send({type:"close"})});
 }
+function showRoute(path,focus){
+  cancelWebKeyboard();
+  prepareRouteFocus(focus);
+  openRoute=path;
+  openVersion=routes.get(matchRoute(path))?.version;
+  // A module may navigate in its factory before it supplies panel content.
+  if(root && plugin)render();
+}
 function navigate(path){
   if(!alive)return;
   closing++;
-  if(path!=null&&!matchRoute(path)){
+  const destination=routes.get(matchRoute(path));
+  if(path!=null && !destination){
     toasts({title:"此页面需要更多 Steam 界面接口"});
     return;
   }
-  cancelWebKeyboard();openRoute=path;render();
+  if(path==null)routeHistory.length=0;
+  else if(path===openRoute && destination.version===openVersion)return;
+  else if(openRoute!=null && openRoute!==path){
+    routeHistory.push({path:openRoute,version:openVersion,focus:captureRouteFocus()});
+    if(routeHistory.length>32)routeHistory.shift();
+  }
+  showRoute(path??null);
+}
+function returnToParent(){
+  while(routeHistory.length){
+    const {path,version,focus}=routeHistory.pop();
+    if(routes.get(matchRoute(path))?.version===version){
+      showRoute(path,focus);
+      return;
+    }
+  }
+  showRoute(null);
 }
 function unavailable(){return Promise.reject(new Error("This host operation is not available"))}
 const toaster={toast:toasts};
@@ -103,16 +139,22 @@ class Boundary extends React.Component{
   render(){return this.state.error?<div role="alert">插件界面暂时无法显示</div>:this.props.children}
 }
 function render(){
+  const version=++renderVersion;
   const sub=routes.get(matchRoute(openRoute));
   const view=sub?React.createElement(sub.component,sub.props??{}):plugin.content;
   ReactDOM.flushSync(()=>root.render(<Boundary key={openRoute??"quick"}>
     <div className="plugin-content">{view}</div>
   </Boundary>));
-  queueMicrotask(()=>{focusFirst();changed()});
+  queueMicrotask(()=>{if(alive && version===renderVersion){focusFirst();changed()}});
 }
 function back(){
+  if(!alive)return;
+  // A local B handler or topmost popup owns this press first. Cancel any
+  // deferred menu close so the same press cannot also exit the host.
+  services?.cancelPendingClose?.();
+  closing++;
   if(closePopup())return;
-  if(openRoute){navigate(null);return}
+  if(openRoute!=null){returnToParent();return}
   send({type:"back"});
 }
 async function boot(data){
@@ -133,7 +175,7 @@ async function boot(data){
   if(!plugin || !("content" in plugin))throw new Error("No Decky panel");
   render();
   ready=true;
-  observer=new MutationObserver(changed);
+  observer=new MutationObserver(records=>{recoverRouteFocus(records);changed()});
   observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
   for(const evt of ["scroll","input","change","focusin","focusout"])document.addEventListener(evt,changed,true);
   send({type:"mounted",routeCount:routes.size,alwaysRender:!!plugin.alwaysRender});
@@ -151,7 +193,7 @@ function dispose(){
   cleanup(()=>root?.unmount());
   cleanup(()=>plugin?.onDismount?.());
   cleanup(()=>services?.dispose());
-  listeners.clear();routes.clear();
+  listeners.clear();routes.clear();routeHistory.length=0;prepareRouteFocus();
   if(url)URL.revokeObjectURL(url);
   send({type:"disposed"});
 }

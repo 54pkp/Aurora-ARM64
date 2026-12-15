@@ -122,6 +122,7 @@ export function installServices({context, router, send, on, off, toasts, changed
   update(context);
   return {
     update,
+    cancelPendingClose() { closePending = false; },
     dispose() {
       if (!bridge.live) return;
       bridge.dispose();
