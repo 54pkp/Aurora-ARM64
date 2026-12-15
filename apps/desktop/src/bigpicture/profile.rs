@@ -7,6 +7,7 @@ use super::paint::{self, Kind};
 use super::screens::{button, empty, heading};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::builtin::profile::{card_set_of, edit::community_badge_id, themes};
+use crate::builtin::profile::edit::{acknowledge, cancel_general, refresh_draft, restrict_children, save_kind};
 use client::{Command, Event};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -114,9 +115,10 @@ pub(crate) enum EditField {
 pub(crate) struct EditState {
     pub section: EditSection,
     pub draft: Option<ProfileEdit>,
+    base: Option<ProfileEdit>,
     asked: bool,
     reloading: bool,
-    pending: usize,
+    pending: Vec<ProfileSave>,
     after: Vec<Command>,
     asked_locations: HashSet<(Option<String>, Option<String>)>,
     pub active_field: Option<EditField>,
@@ -129,7 +131,7 @@ pub(crate) struct EditState {
 
 impl EditState {
     fn saving(&self) -> bool {
-        self.pending > 0
+        !self.pending.is_empty() || self.reloading
     }
 }
 
@@ -261,15 +263,15 @@ impl ProfileState {
                 self.comment_open = false;
             }
             Event::ProfileEdit(res) => {
-                if self.edit.reloading || self.edit.draft.is_none() {
+                if self.edit.asked {
                     self.edit.reloading = false;
                     if let Ok(e) = res {
-                        self.edit.draft = Some(e.clone());
+                        refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
                     }
                 }
             }
             Event::ProfileSaved { what, result } => {
-                if *what == ProfileSave::Privacy && self.edit.pending == 0 {
+                if *what == ProfileSave::Privacy {
                     // Privacy toast is handled by desktop Profile broadcast; reload draft on error.
                     if result.is_err() {
                         self.edit.reloading = true;
@@ -277,18 +279,17 @@ impl ProfileState {
                     }
                     return;
                 }
-                if self.edit.pending == 0 {
+                if !acknowledge(&mut self.edit.pending, *what) {
                     return;
                 }
-                self.edit.pending = self.edit.pending.saturating_sub(1);
                 match result {
                     Ok(()) => {
                         let after = std::mem::take(&mut self.edit.after);
-                        self.edit.pending += after.len();
+                        self.edit.pending.extend(after.iter().map(save_kind));
                         for c in after {
                             client.send(c);
                         }
-                        if self.edit.pending > 0 {
+                        if !self.edit.pending.is_empty() {
                             return;
                         }
                         actions.push(Action::Toast(
@@ -320,7 +321,7 @@ impl ProfileState {
     }
 
     fn send_saves(&mut self, client: &client::Client, now: Vec<Command>, after: Vec<Command>) {
-        self.edit.pending += now.len();
+        self.edit.pending.extend(now.iter().map(save_kind));
         for c in now {
             client.send(c);
         }
@@ -1847,20 +1848,17 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 // Native Big Picture Edit Profile (`Page::ProfileEdit`)
 // ============================================================================
 
-fn original_edit(state: &client::State) -> Option<ProfileEdit> {
-    state.profile_edit.as_ref().and_then(|r| r.as_ref().ok()).cloned()
-}
-
 pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let s = f.s;
     let me = f.app.state.steam_id;
+    if me == 0 { return f.view.height(); }
     if !bp.profile.edit.asked {
         bp.profile.edit.asked = true;
         f.app.client.send(Command::LoadProfileEdit { language: lang() });
     }
     if bp.profile.edit.draft.is_none() && !bp.profile.edit.reloading {
         if let Some(Ok(e)) = &f.app.state.profile_edit {
-            bp.profile.edit.draft = Some(e.clone());
+            refresh_draft(&mut bp.profile.edit.base, &mut bp.profile.edit.draft, e);
         }
     }
 
@@ -2168,7 +2166,7 @@ fn edit_save_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, left: f32, y: &mut
         cancel = true;
     }
     *y = sr.bottom().max(cr.bottom()) + 18.0 * s;
-    (save, cancel)
+    (save && !cancel, cancel)
 }
 
 fn cycle_location(list: &[(String, String)], current: &mut String, delta: i32) -> bool {
@@ -2268,16 +2266,20 @@ fn edit_general(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         d.hide_awards = !d.hide_awards;
     }
 
-    let orig = original_edit(&f.app.state);
+    let orig = bp.profile.edit.base.clone();
     let changed = orig.as_ref().is_some_and(|orig| {
         (&orig.persona_name, &orig.real_name, &orig.custom_url, &orig.country, &orig.state, &orig.city, &orig.summary, orig.hide_awards)
             != (&d.persona_name, &d.real_name, &d.custom_url, &d.country, &d.state, &d.city, &d.summary, d.hide_awards)
     });
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, !d.persona_name.trim().is_empty(), "general");
-    if save {
+    if cancel {
+        if let Some(base) = orig { cancel_general(&mut d, &base); }
+        bp.profile.edit.active_field = None;
+        bp.osk.reset_focus();
+    } else if save {
         bp.profile.send_saves(&f.app.client, vec![Command::SaveProfileInfo(Box::new(d.clone()))], vec![]);
     }
-    bp.profile.edit.draft = if cancel { orig } else { Some(d) };
+    bp.profile.edit.draft = Some(d);
     y
 }
 
@@ -2305,7 +2307,7 @@ fn edit_avatar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y
     let (up_r, up_hit) = button(bp, ui, f, Id::unique("bp-pedit-upload"), pos2(preview_r.right() + 24.0 * s, y + 6.0 * s), 0.0, Some(icons::IMAGE), t!("Upload your avatar"), Kind::Primary, None);
     if up_hit.activated && !saving {
         if let Some(path) = rfd::FileDialog::new().add_filter(t!("Images").to_string(), &["jpg", "jpeg", "png"]).pick_file() {
-            bp.profile.edit.pending += 1;
+            bp.profile.edit.pending.push(ProfileSave::Avatar);
             f.app.client.send(Command::UploadAvatar { path });
         }
     }
@@ -2345,7 +2347,7 @@ fn edit_avatar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y
     });
     bp.profile.edit.see_all[1] = see_frames;
 
-    let orig = original_edit(&f.app.state);
+    let orig = bp.profile.edit.base.clone();
     let o = orig.as_ref().map(|o| o.equipped).unwrap_or_default();
     let changed = o[2] != d.equipped[2] || o[3] != d.equipped[3];
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, true, "avatar");
@@ -2427,7 +2429,7 @@ fn edit_background(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, m
         }
     });
 
-    let orig = original_edit(&f.app.state);
+    let orig = bp.profile.edit.base.clone();
     let (o, o_full) = orig.as_ref().map(|o| (o.equipped[0], o.background_full)).unwrap_or_default();
     let changed = o != d.equipped[0] || (d.equipped[0] != 0 && o_full != d.background_full);
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, true, "bg");
@@ -2491,7 +2493,7 @@ fn edit_mini(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: 
         }
     });
 
-    let o = original_edit(&f.app.state).map(|o| o.equipped[1]).unwrap_or_default();
+    let o = bp.profile.edit.base.clone().map(|o| o.equipped[1]).unwrap_or_default();
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, o != d.equipped[1], saving, true, "mini");
     if cancel {
         d.equipped[1] = o;
@@ -2565,7 +2567,7 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
         }
     }
 
-    let o = original_edit(&f.app.state).map(|o| o.theme).unwrap_or_default();
+    let o = bp.profile.edit.base.clone().map(|o| o.theme).unwrap_or_default();
     let changed = o != d.theme && !(o.is_empty() && d.theme.eq_ignore_ascii_case("Default")) && !(d.theme.is_empty() && o.eq_ignore_ascii_case("Default"));
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, true, "theme");
     if cancel {
@@ -2660,7 +2662,7 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
         }
     }
 
-    let o = original_edit(&f.app.state).map(|o| o.favorite_badge).unwrap_or_default();
+    let o = bp.profile.edit.base.clone().map(|o| o.favorite_badge).unwrap_or_default();
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, o != d.favorite_badge, saving, true, "badge");
     if cancel {
         d.favorite_badge = o;
@@ -2696,6 +2698,7 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     };
     let step_vis = |val: &mut u8, max: u8, delta: i32| {
         let opts: Vec<u8> = [3u8, 2, 1].into_iter().filter(|v| *v <= max).collect();
+        if opts.is_empty() { return; }
         let idx = opts.iter().position(|v| *v == *val).unwrap_or(0);
         let next = super::settings::step_index(opts.len(), idx, delta, delta > 1);
         *val = opts[next];
@@ -2706,9 +2709,6 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         step_vis(&mut p.profile, 3, d1);
     }
     let top = p.profile;
-    p.games = p.games.min(top);
-    p.friends = p.friends.min(top);
-    p.inventory = p.inventory.min(top);
 
     let d2 = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(p.games));
     if d2 != 0 {
@@ -2721,9 +2721,6 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
             hide_time = !hide_time;
             p.playtime = if hide_time { 1 } else { p.games };
         }
-    }
-    if !hide_time {
-        p.playtime = p.games;
     }
 
     let d3 = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(p.friends));
@@ -2743,9 +2740,6 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
             p.gifts = if hide_gifts { 1 } else { p.inventory };
         }
     }
-    if !hide_gifts {
-        p.gifts = p.inventory;
-    }
 
     let comment_opts = [(1u8, t!("Public")), (0u8, t!("Friends only")), (2u8, t!("Private"))];
     let c_idx = comment_opts.iter().position(|(v, _)| *v == p.comments).unwrap_or(0);
@@ -2755,6 +2749,7 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         p.comments = comment_opts[next].0;
     }
 
+    restrict_children(before, &mut d.privacy);
     if d.privacy != before {
         f.app.client.send(Command::SaveProfilePrivacy(d.privacy));
     }

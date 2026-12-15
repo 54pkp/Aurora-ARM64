@@ -553,6 +553,8 @@ impl BigPicture {
         collections::reset(self);
         // The model is applied before on_event. Logout and failed login reset its id to zero.
         self.asked.clear();
+        // Profile drafts, picker state and deferred saves belong to the old login.
+        self.profile = Default::default();
         self.query.clear();
         self.query_changed = 0.0;
         self.manage.launch = None;
@@ -2605,6 +2607,20 @@ mod layout_tests {
         bp.bind_chat_account(5);
         bp.open(Page::Chat(b), 4.0);
         assert!(bp.drafts.text.is_empty() && !bp.drafts.has(a));
+    }
+
+    #[test]
+    fn profile_draft_survives_reconnect_but_not_logout_or_replacement() {
+        for next in [0, 2] {
+            let mut bp = BigPicture::default();
+            bp.bind_chat_account(1);
+            bp.profile.edit.draft = Some(model::ProfileEdit { summary: "fixture".into(), ..Default::default() });
+            bp.profile.edit.filter = "fixture".into();
+            bp.bind_chat_account(1);
+            assert!(bp.profile.edit.draft.is_some());
+            bp.bind_chat_account(next);
+            assert!(bp.profile.edit.draft.is_none() && bp.profile.edit.filter.is_empty());
+        }
     }
 
     #[test]

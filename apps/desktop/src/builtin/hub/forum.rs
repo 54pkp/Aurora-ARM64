@@ -1,16 +1,69 @@
 //! Discussions: a game's forums with their topics, and threads with pages.
 //! Reading only; replying and starting topics are left to Steam for now.
 
-use super::{HubView, Io, View, columns, error, pager, rich};
+use super::{HubTab, HubView, Io, View, columns, error, pager, rich};
 use client::hub::{self, Request};
 use egui::{Align, Align2, CornerRadius, Layout, Sense, Ui, vec2};
 use i18n::t;
 use model::AppId;
 use ui::{Theme, icons, widgets as w};
 
+pub(super) fn page_key(view: &View) -> Option<String> {
+    match view {
+        View::Hub { app, tab: HubTab::Discussions } => Some(format!("forum{app}/")),
+        View::Forum { app, forum } => Some(format!("forum{app}/{forum}")),
+        View::Thread(url) => Some(url.clone()),
+        _ => None,
+    }
+}
+
+fn page_count(total: u64, size: u32) -> u32 {
+    total.div_ceil(u64::from(size.max(1))).clamp(1, u32::MAX as u64) as u32
+}
+
+// Do not convert external, relative or query-bearing links into requests.
+fn parent(url: &str) -> Option<View> {
+    let path = url.strip_prefix("https://steamcommunity.com/app/")?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (app, tail) = path.split_once('/')?;
+    if !digits(app) {
+        return None;
+    }
+    let app = app.parse::<AppId>().ok().filter(|id| *id != 0)?;
+    let (kind, rest) = tail.split_once('/')?;
+    let valid_topic = |s: &str| digits(s) && s.bytes().any(|b| b != b'0');
+    let forum = match (kind, rest.split_once('/')) {
+        ("discussions" | "tradingforum" | "eventcomments", Some((n, topic))) if digits(n) && valid_topic(topic) => format!("{kind}/{n}/"),
+        ("tradingforum" | "eventcomments", None) if valid_topic(rest) => format!("{kind}/"),
+        _ => return None,
+    };
+    Some(View::Forum { app, forum })
+}
+
+fn return_view(hv: &HubView, url: &str) -> Option<View> {
+    let fallback = parent(url)?;
+    if let Some((clicked, origin)) = &hv.thread_origin
+        && clicked == url && origin.app() == fallback.app()
+    {
+        return Some(origin.clone());
+    }
+    Some(fallback)
+}
+
+// A removed last page can return either an error or an empty result.
+// Never request another page until the reader explicitly chooses it.
+fn previous(ui: &mut Ui, t: &Theme, page: u32, last: u32) -> Option<u32> {
+    if page > 1 && w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
+        Some((page - 1).min(last.max(1)))
+    } else {
+        None
+    }
+}
+
 pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, forum: &str) {
     let page_key = format!("forum{app}/{forum}");
-    let page = hv.pages.get(&page_key).copied().unwrap_or(1);
+    let page = hv.pages.get(&page_key).copied().unwrap_or(1).max(1);
     let key = hub::topics_key(app, forum, page);
     let lang = io.lang();
     let req = || Request::Topics { app_id: app, forum: forum.to_string(), page, language: lang.clone() };
@@ -21,6 +74,8 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
         Some(Err(e)) => {
             if error(ui, t, e) {
                 hv.retry(io, req());
+            } else if let Some(p) = previous(ui, t, page, page) {
+                hv.pages.insert(page_key, p);
             }
             return;
         }
@@ -37,25 +92,30 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                 ui.label(w::text_bold(if data.forum.is_empty() { t!("Discussions").to_string() } else { data.forum.clone() }, 20.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let from = (page as u64 - 1) * data.page_size as u64 + 1;
-                    let to = (from + data.topics.len() as u64).saturating_sub(1);
-                    if data.total > 0 {
+                    let to = from.saturating_add(data.topics.len().saturating_sub(1) as u64);
+                    if !data.topics.is_empty() && to <= data.total {
                         ui.label(w::text(t!("Showing {from}–{to} of {total} topics", from = from, to = to, total = data.total), 12.0, t.text_faint));
                     }
                 });
             });
             ui.add_space(6.0);
+            let pages = page_count(data.total, data.page_size);
             if data.topics.is_empty() {
-                w::empty(ui, t, icons::CHATS, t!("No discussions yet"), t!("Nobody has started a topic here."));
-                return;
+                if page == 1 && data.total == 0 {
+                    w::empty(ui, t, icons::CHATS, t!("No discussions yet"), t!("Nobody has started a topic here."));
+                } else {
+                    ui.label(w::text(t!("No results"), 13.0, t.text_dim));
+                }
             }
             for topic in &data.topics {
-                if topic_row(ui, t, topic) {
+                if topic_row(ui, t, topic) && parent(&topic.url).and_then(|v| v.app()) == Some(app) {
+                    hv.thread_origin = hv.current().cloned().map(|v| (topic.url.clone(), v));
                     io.go(View::Thread(topic.url.clone()));
                 }
             }
             ui.add_space(10.0);
-            let pages = (data.total.div_ceil(data.page_size.max(1) as u64) as u32).max(1);
-            if let Some(p) = pager(ui, t, page, pages) {
+            let next = if page > pages { previous(ui, t, page, pages) } else { pager(ui, t, page, pages) };
+            if let Some(p) = next {
                 hv.pages.insert(page_key.clone(), p);
             }
         },
@@ -120,10 +180,22 @@ fn topic_row(ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
 }
 
 pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url: &str) {
-    let page = hv.pages.get(url).copied().unwrap_or(1);
+    let page = hv.pages.get(url).copied().unwrap_or(1).max(1);
     let key = hub::thread_key(url, page);
     let lang = io.lang();
     let req = || Request::Thread { url: url.to_string(), page, language: lang.clone() };
+    let label = io.state.hub.threads.get(&key).and_then(|result| result.as_ref().ok())
+        .map(|data| data.forum.as_str()).filter(|name| !name.is_empty());
+    if let Some(back) = return_view(hv, url)
+        && ui.link(w::text(format!("{}  {}", icons::CARET_LEFT, label.unwrap_or_else(|| t!("Discussions"))), 13.0, t.accent)).clicked()
+    {
+        if io.overlay && hv.stack.iter().rev().nth(1) == Some(&back) {
+            hv.stack.pop();
+        } else {
+            io.go(back);
+        }
+        return;
+    }
     let have = io.state.hub.threads.contains_key(&key);
     hv.ask(io, key.clone(), have, req);
     let data = match io.state.hub.threads.get(&key) {
@@ -131,23 +203,14 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
         Some(Err(e)) => {
             if error(ui, t, e) {
                 hv.retry(io, req());
+            } else if let Some(p) = previous(ui, t, page, page) {
+                hv.pages.insert(url.to_string(), p);
             }
             return;
         }
         Some(Ok(d)) => d.clone(),
     };
-    // Breadcrumb back to the forum.
     ui.horizontal(|ui| {
-        if !data.forum.is_empty() && ui.link(w::text(format!("{}  {}", icons::CARET_LEFT, data.forum), 13.0, t.accent)).clicked() {
-            match super::route(&data.forum_url) {
-                Some(v) => io.go(v),
-                None => {
-                    if let Some(app) = url.split("/app/").nth(1).and_then(|s| s.split('/').next()).and_then(|s| s.parse().ok()) {
-                        io.go(View::Forum { app, forum: String::new() });
-                    }
-                }
-            }
-        }
         if data.locked {
             ui.label(w::text(format!("{}  {}", icons::LOCK_SIMPLE, t!("Locked")), 12.5, t.text_faint));
         }
@@ -159,22 +222,30 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
         post(hv, ui, t, io, &data.op, None, true);
         ui.add_space(14.0);
     }
-    let pages = data.total.div_ceil(data.page_size.max(1)).max(1);
+    let pages = page_count(u64::from(data.total), data.page_size);
+    if page > pages {
+        if data.posts.is_empty() {
+            ui.label(w::text(t!("No results"), 13.0, t.text_dim));
+        }
+        if let Some(p) = previous(ui, t, page, pages) {
+            hv.pages.insert(url.to_string(), p);
+        }
+    }
     ui.horizontal(|ui| {
         ui.label(w::text_bold(t!("{n} replies", n = data.total), 13.0, t.text_dim));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(p) = pager_compact(ui, t, page, pages) {
+            if page <= pages && let Some(p) = pager_compact(ui, t, page, pages) {
                 hv.pages.insert(url.to_string(), p);
             }
         });
     });
     ui.add_space(6.0);
-    let first = (page - 1) * data.page_size;
+    let first = u64::from(page - 1) * u64::from(data.page_size.max(1));
     for (i, p) in data.posts.iter().enumerate() {
-        post(hv, ui, t, io, p, Some(first + i as u32 + 1), false);
+        post(hv, ui, t, io, p, Some(first + i as u64 + 1), false);
         ui.add_space(8.0);
     }
-    if let Some(p) = pager(ui, t, page, pages) {
+    if page <= pages && let Some(p) = pager(ui, t, page, pages) {
         hv.pages.insert(url.to_string(), p);
     }
 }
@@ -199,7 +270,7 @@ fn pager_compact(ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
 }
 
 /// One post: author, time, number and the text.
-fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u32>, op: bool) {
+fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u64>, op: bool) {
     let fill = if op { t.surface } else { t.surface.gamma_multiply(0.6) };
     egui::Frame::new().fill(fill).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -225,4 +296,45 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
             hv.follow(io, click);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOPIC: &str = "https://steamcommunity.com/app/42/discussions/0/123/";
+
+    #[test]
+    fn discussion_entry_survives_desktop_reset() {
+        let mut hv = HubView::default();
+        let root = View::Hub { app: 42, tab: HubTab::Discussions };
+        hv.open(root.clone(), true);
+        hv.pages.insert(page_key(&root).unwrap(), 3);
+        hv.thread_origin = Some((TOPIC.into(), root.clone()));
+        hv.open(View::Thread(TOPIC.into()), true);
+        assert_eq!(return_view(&hv, TOPIC), Some(root.clone()));
+        hv.open(root, true);
+        assert!(hv.thread_origin.is_none());
+        assert_eq!(hv.pages["forum42/"], 3);
+        assert_eq!(page_key(&View::Achievements { app: 42, friend: None }), None);
+    }
+
+    #[test]
+    fn discussion_parent_never_repairs_external_or_decorated_urls() {
+        for url in ["/app/42/discussions/0/123/", "https://example.org/app/42/discussions/0/123/",
+            "https://steamcommunity.com/app/42/store/0/1/", &format!("{TOPIC}?q=1"), &format!("{TOPIC}#anchor")]
+        {
+            assert!(parent(url).is_none());
+        }
+        let mut hv = HubView::default();
+        hv.thread_origin = Some((TOPIC.into(), View::Forum { app: 7, forum: String::new() }));
+        assert_eq!(return_view(&hv, TOPIC), Some(View::Forum { app: 42, forum: "discussions/0/".into() }));
+    }
+
+    #[test]
+    fn discussion_counts_never_wrap() {
+        assert_eq!(page_count(0, 0), 1);
+        assert_eq!(page_count(16, 15), 2);
+        assert_eq!(page_count(u64::MAX, 1), u32::MAX);
+    }
 }

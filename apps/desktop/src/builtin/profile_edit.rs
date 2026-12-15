@@ -48,12 +48,13 @@ pub(super) struct EditState {
     pub section: Section,
     /// What's being edited (a copy of Steam's values until saved).
     draft: Option<ProfileEdit>,
+    base: Option<ProfileEdit>,
     /// Whether Steam's current values have been asked for.
     asked: bool,
     /// Waiting for a fresh `ProfileEdit` after saving so stale state isn't re-cloned.
     reloading: bool,
     /// Saves sent and not answered yet.
-    pending: usize,
+    pending: Vec<ProfileSave>,
     /// Sent once the saves before them went through (e.g. a background's
     /// "Full Screen" flag needs the background equipped first).
     after: Vec<Command>,
@@ -69,7 +70,7 @@ pub(super) struct EditState {
 
 impl EditState {
     fn saving(&self) -> bool {
-        self.pending > 0
+        !self.pending.is_empty() || self.reloading
     }
 }
 
@@ -77,20 +78,86 @@ fn lang() -> String {
     i18n::language().steam_name().to_string()
 }
 
-fn original(ctx: &Ctx) -> Option<ProfileEdit> {
-    ctx.state.profile_edit.as_ref().and_then(|r| r.as_ref().ok()).cloned()
+/// Only revert the fields sent by save_info. Other sections own their drafts.
+pub(crate) fn cancel_general(d: &mut ProfileEdit, base: &ProfileEdit) {
+    d.persona_name.clone_from(&base.persona_name);
+    d.real_name.clone_from(&base.real_name);
+    d.custom_url.clone_from(&base.custom_url);
+    d.country.clone_from(&base.country);
+    d.state.clone_from(&base.state);
+    d.city.clone_from(&base.city);
+    d.location_text.clone_from(&base.location_text);
+    d.summary.clone_from(&base.summary);
+    d.hide_awards = base.hide_awards;
+}
+
+/// Both editors receive the same snapshots. Carry over only locally edited
+/// fields, never another section's stale privacy or the old item catalog.
+pub(crate) fn refresh_draft(base: &mut Option<ProfileEdit>, draft: &mut Option<ProfileEdit>, fresh: &ProfileEdit) {
+    let mut next = fresh.clone();
+    if let (Some(old), Some(d)) = (base.as_ref(), draft.as_ref()) {
+        if d.persona_name != old.persona_name { next.persona_name.clone_from(&d.persona_name); }
+        if d.real_name != old.real_name { next.real_name.clone_from(&d.real_name); }
+        if d.custom_url != old.custom_url { next.custom_url.clone_from(&d.custom_url); }
+        if d.summary != old.summary { next.summary.clone_from(&d.summary); }
+        if d.hide_awards != old.hide_awards { next.hide_awards = d.hide_awards; }
+        if (&d.country, &d.state, &d.city) != (&old.country, &old.state, &old.city) {
+            next.country.clone_from(&d.country);
+            next.state.clone_from(&d.state);
+            next.city.clone_from(&d.city);
+            next.location_text.clone_from(&d.location_text);
+        }
+        for k in 0..4 {
+            if d.equipped[k] != old.equipped[k] { next.equipped[k] = d.equipped[k]; }
+        }
+        if d.background_full != old.background_full { next.background_full = d.background_full; }
+        if d.theme != old.theme { next.theme.clone_from(&d.theme); }
+        if d.favorite_badge != old.favorite_badge { next.favorite_badge = d.favorite_badge; }
+    }
+    *base = Some(fresh.clone());
+    *draft = Some(next);
+}
+
+/// Only an explicit restriction of a parent can narrow its children.
+/// Painting a row or editing comments must never widen playtime or gifts.
+pub(crate) fn restrict_children(before: ProfilePrivacy, p: &mut ProfilePrivacy) {
+    if p.profile < before.profile {
+        p.games = p.games.min(p.profile);
+        p.friends = p.friends.min(p.profile);
+        p.inventory = p.inventory.min(p.profile);
+    }
+    if p.games < before.games { p.playtime = p.playtime.min(p.games); }
+    if p.inventory < before.inventory { p.gifts = p.gifts.min(p.inventory); }
+}
+
+pub(crate) fn save_kind(command: &Command) -> ProfileSave {
+    match command {
+        Command::SaveProfileInfo(_) => ProfileSave::Info,
+        Command::EquipProfileItem { .. } => ProfileSave::Item,
+        Command::SetBackgroundFullScreen { .. } => ProfileSave::BackgroundFlags,
+        Command::SetProfileTheme(_) => ProfileSave::Theme,
+        Command::SetFavoriteBadge { .. } => ProfileSave::Badge,
+        _ => unreachable!("unexpected profile save-bar command"),
+    }
+}
+
+pub(crate) fn acknowledge(pending: &mut Vec<ProfileSave>, what: ProfileSave) -> bool {
+    let Some(i) = pending.iter().position(|kind| *kind == what) else { return false };
+    pending.swap_remove(i);
+    true
 }
 
 impl Profile {
     pub(super) fn edit_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let me = ctx.state.steam_id;
+        if me == 0 { return; }
         if !self.edit.asked {
             self.edit.asked = true;
             ctx.send(Command::LoadProfileEdit { language: lang() });
         }
         if self.edit.draft.is_none() && !self.edit.reloading {
             if let Some(Ok(e)) = &ctx.state.profile_edit {
-                self.edit.draft = Some(e.clone());
+                refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
             }
         }
         ui.horizontal(|ui| {
@@ -183,7 +250,7 @@ impl Profile {
     }
 
     fn send_saves(&mut self, ctx: &mut Ctx, now: Vec<Command>, after: Vec<Command>) {
-        self.edit.pending += now.len();
+        self.edit.pending.extend(now.iter().map(save_kind));
         for c in now {
             ctx.send(c);
         }
@@ -278,18 +345,18 @@ impl Profile {
         w::check(ui, t, &mut d.hide_awards, w::text(t!("Hide the awards you've been given on your profile"), 13.5, t.text));
         ui.add_space(14.0);
 
-        let orig = original(ctx);
+        let orig = self.edit.base.clone();
         let changed = orig.as_ref().is_some_and(|orig| {
             (&orig.persona_name, &orig.real_name, &orig.custom_url, &orig.country, &orig.state, &orig.city, &orig.summary, orig.hide_awards)
                 != (&d.persona_name, &d.real_name, &d.custom_url, &d.country, &d.state, &d.city, &d.summary, d.hide_awards)
         });
         let (save, cancel) = save_bar(ui, t, changed, saving, !d.persona_name.trim().is_empty());
-        if save {
+        if cancel {
+            if let Some(base) = orig { cancel_general(d, &base); }
+            self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        } else if save {
             let cmd = Command::SaveProfileInfo(Box::new(d.clone()));
             self.send_saves(ctx, vec![cmd], vec![]);
-        }
-        if cancel {
-            self.edit.draft = orig;
         }
     }
 
@@ -324,7 +391,7 @@ impl Profile {
             });
         });
         if let Some(path) = upload {
-            self.edit.pending += 1;
+            self.edit.pending.push(ProfileSave::Avatar);
             ctx.send(Command::UploadAvatar { path });
         }
 
@@ -377,7 +444,7 @@ impl Profile {
         }
 
         ui.add_space(14.0);
-        let orig = original(ctx);
+        let orig = self.edit.base.clone();
         let o = orig.as_ref().map(|o| o.equipped).unwrap_or_default();
         let changed = o[2] != d.equipped[2] || o[3] != d.equipped[3];
         let (save, cancel) = save_bar(ui, t, changed, saving, true);
@@ -441,7 +508,7 @@ impl Profile {
             d.equipped[0] = id;
         }
         ui.add_space(14.0);
-        let orig = original(ctx);
+        let orig = self.edit.base.clone();
         let (o, o_full) = orig.as_ref().map(|o| (o.equipped[0], o.background_full)).unwrap_or_default();
         let changed = o != d.equipped[0] || (d.equipped[0] != 0 && o_full != d.background_full);
         let (save, cancel) = save_bar(ui, t, changed, saving, true);
@@ -498,7 +565,7 @@ impl Profile {
             d.equipped[1] = id;
         }
         ui.add_space(14.0);
-        let o = original(ctx).map(|o| o.equipped[1]).unwrap_or_default();
+        let o = self.edit.base.clone().map(|o| o.equipped[1]).unwrap_or_default();
         let (save, cancel) = save_bar(ui, t, o != d.equipped[1], saving, true);
         if cancel {
             d.equipped[1] = o;
@@ -557,7 +624,7 @@ impl Profile {
             }
         }
         ui.add_space(14.0);
-        let o = original(ctx).map(|o| o.theme).unwrap_or_default();
+        let o = self.edit.base.clone().map(|o| o.theme).unwrap_or_default();
         let changed = o != d.theme && !(o.is_empty() && d.theme.eq_ignore_ascii_case("Default")) && !(d.theme.is_empty() && o.eq_ignore_ascii_case("Default"));
         let (save, cancel) = save_bar(ui, t, changed, saving, true);
         if cancel {
@@ -637,7 +704,7 @@ impl Profile {
             }
         }
         ui.add_space(14.0);
-        let o = original(ctx).map(|o| o.favorite_badge).unwrap_or_default();
+        let o = self.edit.base.clone().map(|o| o.favorite_badge).unwrap_or_default();
         let (save, cancel) = save_bar(ui, t, o != d.favorite_badge, saving, true);
         if cancel {
             d.favorite_badge = o;
@@ -653,6 +720,7 @@ impl Profile {
         section_title(ui, t, t!("Privacy settings"), t!("Choose who can see your profile and its parts. Changes are saved right away."));
         let before = d.privacy;
         privacy_rows(ui, t, &mut d.privacy);
+        restrict_children(before, &mut d.privacy);
         if d.privacy != before {
             ctx.send(Command::SaveProfilePrivacy(d.privacy));
         }
@@ -660,16 +728,16 @@ impl Profile {
 
     pub(super) fn edit_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         if let client::Event::ProfileEdit(res) = event {
-            if self.edit.reloading || self.edit.draft.is_none() {
+            if self.edit.asked {
                 self.edit.reloading = false;
                 if let Ok(e) = res {
-                    self.edit.draft = Some(e.clone());
+                    refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
                 }
             }
             return;
         }
         let client::Event::ProfileSaved { what, result } = event else { return };
-        if *what == ProfileSave::Privacy && self.edit.pending == 0 {
+        if *what == ProfileSave::Privacy {
             match result {
                 Ok(()) => ctx.toast(t!("Privacy settings saved")),
                 Err(e) => {
@@ -680,18 +748,17 @@ impl Profile {
             }
             return;
         }
-        if self.edit.pending == 0 {
+        if !acknowledge(&mut self.edit.pending, *what) {
             return;
         }
-        self.edit.pending = self.edit.pending.saturating_sub(1);
         match result {
             Ok(()) => {
                 let after = std::mem::take(&mut self.edit.after);
-                self.edit.pending += after.len();
+                self.edit.pending.extend(after.iter().map(save_kind));
                 for c in after {
                     ctx.send(c);
                 }
-                if self.edit.pending > 0 {
+                if !self.edit.pending.is_empty() {
                     return;
                 }
                 ctx.toast(match what {
@@ -726,7 +793,6 @@ fn privacy_rows(ui: &mut Ui, t: &Theme, p: &mut ProfilePrivacy) {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let list: Vec<(u8, &str)> = opts.iter().filter(|(v, _)| *v <= max).map(|(v, l)| (*v, &**l)).collect();
-                *value = (*value).min(max);
                 w::segmented(ui, t, value, &list);
             });
         });
@@ -739,18 +805,12 @@ fn privacy_rows(ui: &mut Ui, t: &Theme, p: &mut ProfilePrivacy) {
     if p.games > 1 && w::check(ui, t, &mut hide_time, w::text(t!("Always keep my total playtime private"), 13.5, t.text)).changed() {
         p.playtime = if hide_time { 1 } else { p.games };
     }
-    if !hide_time {
-        p.playtime = p.games;
-    }
     ui.add_space(6.0);
     row(ui, t!("Friends list"), t!("Who can see your friends."), &mut p.friends, top);
     row(ui, t!("Inventory"), t!("Your items, trading cards and gifts."), &mut p.inventory, top);
     let mut hide_gifts = p.gifts == 1;
     if p.inventory > 1 && w::check(ui, t, &mut hide_gifts, w::text(t!("Always keep Steam Gifts private"), 13.5, t.text)).changed() {
         p.gifts = if hide_gifts { 1 } else { p.inventory };
-    }
-    if !hide_gifts {
-        p.gifts = p.inventory;
     }
     ui.add_space(6.0);
     // Comments: 1 everyone, 0 friends, 2 nobody.
@@ -806,7 +866,7 @@ fn save_bar(ui: &mut Ui, t: &Theme, changed: bool, saving: bool, valid: bool) ->
             ui.label(w::text(t!("Preview: not saved yet"), 12.5, t.away));
         }
     });
-    (save, cancel)
+    (save && !cancel, cancel)
 }
 
 /// A dropdown of (code, name); true if the choice changed.
@@ -1101,6 +1161,57 @@ fn swatch(ui: &mut Ui, t: &Theme, name: &str, s: SteamTheme, on: bool, width: f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_only_restores_general_and_refresh_keeps_other_drafts() {
+        let old = ProfileEdit { summary: "old".into(), ..Default::default() };
+        let mut base = Some(old.clone());
+        let mut d = old.clone();
+        d.summary = "unsaved".into();
+        d.real_name = "fixture".into();
+        d.country = "AA".into();
+        d.theme = "draft".into();
+        d.equipped[1] = 42;
+        d.privacy.games = 1;
+        cancel_general(&mut d, &old);
+        assert_eq!(d.summary, "old");
+        assert!(d.country.is_empty() && d.real_name.is_empty());
+        assert_eq!(d.privacy.games, 1);
+        let mut draft = Some(d);
+        let fresh = ProfileEdit { summary: "fresh".into(), favorite_badge: 7, ..Default::default() };
+        refresh_draft(&mut base, &mut draft, &fresh);
+        let d = draft.unwrap();
+        assert_eq!(base.as_ref(), Some(&fresh));
+        assert_eq!((d.theme.as_str(), d.equipped[1]), ("draft", 42));
+        assert_eq!((d.summary.as_str(), d.favorite_badge), ("fresh", 7));
+    }
+
+    #[test]
+    fn privacy_render_and_unrelated_edits_do_not_widen_visibility() {
+        let before = ProfilePrivacy { profile: 3, games: 3, inventory: 3, gifts: 2, playtime: 2, friends: 3, comments: 1 };
+        let mut p = before;
+        restrict_children(before, &mut p);
+        assert_eq!(p, before);
+        p.comments = 2;
+        restrict_children(before, &mut p);
+        assert_eq!(p, ProfilePrivacy { comments: 2, ..before });
+        p.profile = 1;
+        restrict_children(before, &mut p);
+        assert_eq!((p.games, p.playtime, p.friends, p.inventory, p.gifts), (1, 1, 1, 1, 1));
+        let private = p;
+        p.profile = 3;
+        restrict_children(private, &mut p);
+        assert_eq!(p, ProfilePrivacy { profile: 3, ..private });
+    }
+
+    #[test]
+    fn unrelated_reply_cannot_release_a_background_followup() {
+        let mut pending = vec![ProfileSave::Item];
+        assert!(!acknowledge(&mut pending, ProfileSave::Privacy));
+        assert!(!acknowledge(&mut pending, ProfileSave::Theme));
+        assert!(acknowledge(&mut pending, ProfileSave::Item));
+        assert!(!acknowledge(&mut pending, ProfileSave::Item));
+    }
 
     #[test]
     fn maps_edit_sections_and_badge_ids() {

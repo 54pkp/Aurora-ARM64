@@ -411,19 +411,31 @@ pub fn parse_card_set(body: &str) -> model::CardSet {
 
 /// One page (1-based, 10 a page) of a profile's reviews.
 pub async fn reviews(web: Option<&Web>, steam_id: SteamId, page: u32) -> Result<model::UserReviews, String> {
-    let body = http(web)
+    let response = http(web)
         .get(format!("{COMMUNITY}/profiles/{steam_id}/recommended/"))
         .query(&[("p", page.max(1).to_string())])
         .send()
         .await
         .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|_| "Couldn't verify all your reviews.".to_string())?;
+    if !response.url().path().trim_end_matches('/').ends_with("/recommended") {
+        return Err("Couldn't verify all your reviews.".into());
+    }
+    let body = response
         .text()
         .await
         .map_err(|e| e.to_string())?;
     if !body.contains("review_box") && body.contains("profile_private_info") {
         return Err("private".into());
     }
-    Ok(parse_reviews(&body))
+    let list = parse_reviews(&body);
+    if web.is_some_and(|w| w.me == steam_id)
+        && (body.trim().is_empty() || body.matches("class=\"review_box\"").count() != list.items.len())
+    {
+        return Err("Couldn't verify all your reviews.".into());
+    }
+    Ok(list)
 }
 
 pub fn parse_reviews(body: &str) -> model::UserReviews {

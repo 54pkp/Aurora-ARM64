@@ -242,6 +242,7 @@ impl State {
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
                 self.retire_quotes();
+                self.my_reviews.clear();
                 self.wishlist_status = Default::default();
                 self.retire_cart();
                 if (self.account == "demo") != (account == "demo") {
@@ -384,10 +385,11 @@ impl State {
                     self.app_reviews.insert((*app_id, *filter), result.clone());
                 }
             },
-            Event::MyReview { app_id, result } => {
+            Event::MyReview { app_id, result, .. } => {
                 self.my_reviews.insert(*app_id, result.clone());
             }
             Event::ReviewSaved { app_id, result: Ok(()), .. } => {
+                self.my_reviews.remove(app_id);
                 self.app_reviews.retain(|(id, _), _| id != app_id);
             }
             Event::ReviewSaved { .. } => {}
@@ -970,6 +972,7 @@ impl State {
                 if !self.online() {
                     self.inventory_access = None;
                     self.retire_quotes();
+                    self.my_reviews.clear();
                     self.wishlist_status = Default::default();
                     self.retire_cart();
                 }

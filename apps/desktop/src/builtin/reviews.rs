@@ -4,6 +4,7 @@
 //! Filter controls adapted from upstream work by `madonchik123` (PR #74 `be8d333`).
 
 use client::Command;
+use std::sync::Arc;
 use egui::{Align, Layout, Margin, Ui, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -12,6 +13,13 @@ use ui::{Theme, icons, widgets as w};
 
 /// Steam's limits for a review's text.
 const MAX_LEN: usize = 8000;
+
+// Do not let egui undo history follow another draft or login.
+fn next_editor() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub struct ReviewWindow {
     pub app: AppId,
@@ -23,9 +31,14 @@ pub struct ReviewWindow {
     editing: bool,
     text: String,
     recommended: Option<bool>,
-    public: bool,
-    allow_comments: bool,
-    saving: bool,
+    public: Option<bool>,
+    allow_comments: Option<bool>,
+    owner: model::SteamId,
+    editor_id: u64,
+    seed: bool,
+    waiting: bool,
+    ticket: Option<Arc<()>>,
+    pending: Option<(Arc<()>, bool)>,
     confirm_delete: bool,
     /// Long reviews unfolded.
     expanded: std::collections::BTreeSet<String>,
@@ -48,9 +61,14 @@ impl ReviewWindow {
             editing: write,
             text: String::new(),
             recommended: None,
-            public: true,
-            allow_comments: true,
-            saving: false,
+            public: None,
+            allow_comments: None,
+            owner: 0,
+            editor_id: next_editor(),
+            seed: write && owned,
+            waiting: false,
+            ticket: None,
+            pending: None,
             confirm_delete: false,
             expanded: Default::default(),
             loaded: false,
@@ -65,7 +83,9 @@ impl ReviewWindow {
         if ctx.state.account != "demo" {
             ctx.send(Command::LoadAppReviews { app_id: self.app, language: self.language(), cursor: None, filter: self.filter });
         }
-        if self.owned {
+        if self.owned && ctx.state.online() && self.owner != 0 && ctx.state.account != "demo" {
+            self.waiting = true;
+            self.ticket = None;
             ctx.send(Command::LoadMyReview { app_id: self.app });
         }
         self.loaded = true;
@@ -87,25 +107,110 @@ impl ReviewWindow {
         }))
     }
 
-    /// Results of saving or deleting. Returns nothing; toasts say how it went.
+    fn discard(&mut self) {
+        self.editing = false;
+        self.text.clear();
+        self.recommended = None;
+        self.public = None;
+        self.allow_comments = None;
+        self.confirm_delete = false;
+        self.editor_id = next_editor();
+    }
+
+    // UserReview has neither setting. Even an apparently new post can
+    // replace an existing review, so never infer either value from the feed.
+    fn posting_options(&self) -> Option<(bool, bool, bool)> {
+        Some((self.recommended?, self.public?, self.allow_comments?))
+    }
+
+    fn begin(&mut self, delete: bool) -> Option<(Arc<()>, Arc<()>)> {
+        if self.pending.is_some() || !self.owned || self.owner == 0 || self.confirm_delete != delete {
+            return None;
+        }
+        if !delete && (!self.editing || self.posting_options().is_none() || self.text.trim().is_empty()
+            || self.text.chars().count() > MAX_LEN) {
+            return None;
+        }
+        let ticket = self.ticket.take()?;
+        let request = Arc::new(());
+        self.pending = Some((request.clone(), delete));
+        Some((ticket, request))
+    }
+
+    fn matches_request(&self, request: &Arc<()>, delete: bool) -> bool {
+        self.pending.as_ref().is_some_and(|(id, kind)| *kind == delete && Arc::ptr_eq(id, request))
+    }
+
+    fn disconnect(&mut self) {
+        self.public = None;
+        self.allow_comments = None;
+        self.loaded = false;
+        self.waiting = false;
+        self.ticket = None;
+        self.confirm_delete = false;
+        self.pending = None;
+    }
+
     pub fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
-        if let client::Event::ReviewSaved { app_id, deleted, result } = event {
-            if *app_id != self.app {
-                return;
+        use client::Event;
+        match event {
+            Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. } => {
+                *self = Self::new(0, "", false, false);
             }
-            self.saving = false;
-            match result {
-                Ok(()) => {
-                    self.editing = false;
-                    ctx.toast(if *deleted { t!("Review deleted") } else { t!("Review posted") });
+            Event::LoggedIn { steam_id, .. } if self.owner != *steam_id => {
+                *self = Self::new(0, "", false, false);
+            }
+            Event::LoggedIn { .. } => self.disconnect(),
+            Event::Link(link) if *link != client::Link::Online => {
+                if self.pending.is_some() {
+                    ctx.toast(t!("Review change not confirmed. Check again after reconnecting."));
                 }
-                Err(e) => ctx.toast(t!("Couldn't save the review: {error}", error = i18n::tr_dyn(e))),
+                self.disconnect();
             }
+            Event::MyReview { app_id, ticket, result } if *app_id == self.app
+                && self.owner == ctx.state.steam_id && self.owned && self.pending.is_none() => {
+                self.waiting = false;
+                self.confirm_delete = false;
+                self.public = None;
+                self.allow_comments = None;
+                self.ticket = result.is_ok().then(|| ticket.clone());
+                if self.seed {
+                    if let Ok(review) = result {
+                        if let Some(r) = review {
+                            self.text = r.text.clone();
+                            self.recommended = Some(r.recommended);
+                        }
+                        self.seed = false;
+                    }
+                }
+            }
+            Event::ReviewSaved { app_id, request, deleted, result } if *app_id == self.app
+                && self.owner == ctx.state.steam_id => {
+                if !self.matches_request(request, *deleted) {
+                    // A second view can share a read, never a completion.
+                    if self.pending.is_none() && (result.is_ok() || self.waiting) {
+                        self.disconnect();
+                    }
+                    return;
+                }
+                self.disconnect();
+                match result {
+                    Ok(()) => {
+                        self.discard();
+                        ctx.toast(if *deleted { t!("Review deletion requested. Check your review again.") } else { t!("Review posted") });
+                    }
+                    Err(e) if *deleted => ctx.toast(t!("Couldn't delete the review: {error}", error = i18n::tr_dyn(e))),
+                    Err(e) => ctx.toast(t!("Couldn't save the review: {error}", error = i18n::tr_dyn(e))),
+                }
+            }
+            _ => {}
         }
     }
 
     /// Draw the window; returns false once it's closed.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) -> bool {
+        if self.app == 0 || (self.owner != 0 && self.owner != ctx.state.steam_id) { return false; }
+        self.owner = ctx.state.steam_id;
         if !self.loaded {
             self.load(ctx);
         }
@@ -125,6 +230,7 @@ impl ReviewWindow {
                     }
                 });
             });
+            if !open { return; }
             ui.add_space(6.0);
             self.summary(ui, t, ctx);
             ui.add_space(10.0);
@@ -137,7 +243,7 @@ impl ReviewWindow {
         if !self.confirm_delete && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
-        self.delete_dialog(ui, t, ctx);
+        if open { self.delete_dialog(ui, t, ctx); }
         open
     }
 
@@ -179,7 +285,7 @@ impl ReviewWindow {
         if let Some(r) = reviews.filter(|r| r.total > 0) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let pct = r.positive * 100 / (r.positive + r.negative).max(1);
+                let pct = u64::from(r.positive) * 100 / (u64::from(r.positive) + u64::from(r.negative)).max(1);
                 let color = if pct >= 70 { t.play } else if pct >= 40 { t.away } else { t.danger };
                 ui.label(w::text_semibold(capitalized(&i18n::tr_dyn(&r.label)), 15.0, color));
                 ui.label(w::text(t!("{pct}% of {n} reviews are positive", pct = pct, n = r.total), 13.0, t.text_dim));
@@ -195,7 +301,15 @@ impl ReviewWindow {
             ui.label(w::text(t!("You can review games that are in your library."), 13.0, t.text_faint));
             return;
         }
-        let mine = ctx.state.my_reviews.get(&self.app).cloned();
+        if !ctx.state.online() || self.owner == 0 || ctx.state.account == "demo" {
+            ui.label(w::text(t!("Offline"), 13.0, t.text_faint));
+            return;
+        }
+        if let Some((_, delete)) = &self.pending {
+            w::loading(ui, t, if *delete { t!("Deleting…") } else { t!("Posting…") });
+            return;
+        }
+        let mine = if self.waiting { None } else { ctx.state.my_reviews.get(&self.app).cloned() };
         let existing = match &mine {
             None => {
                 ui.horizontal(|ui| {
@@ -206,7 +320,10 @@ impl ReviewWindow {
             }
             Some(Err(e)) => {
                 ui.label(w::text(t!("Couldn't check for your review: {error}", error = i18n::tr_dyn(e)), 12.5, t.danger));
-                None
+                if w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    self.loaded = false;
+                }
+                return;
             }
             Some(Ok(r)) => r.clone(),
         };
@@ -262,36 +379,45 @@ impl ReviewWindow {
             ui.add_space(8.0);
             ui.add(
                 egui::TextEdit::multiline(&mut self.text)
+                    .id(egui::Id::unique(("review-editor", self.editor_id)))
                     .hint_text(t!("What did you like or dislike? What should other players know?"))
                     .desired_rows(7)
                     .desired_width(f32::INFINITY)
                     .char_limit(MAX_LEN)
                     .margin(vec2(10.0, 8.0)),
             );
-            ui.horizontal(|ui| {
-                w::check(ui, t, &mut self.public, t!("Public"));
-                w::check(ui, t, &mut self.allow_comments, t!("Allow comments"));
+            if editing_existing {
+                ui.add(egui::Label::new(w::text(t!("Previous settings are unavailable. Choose whether to make this review public and allow comments."), 13.0, t.text_dim)).wrap());
+            }
+            let choices = [(Some(true), t!("Yes")), (Some(false), t!("No"))];
+            ui.horizontal_wrapped(|ui| {
+                ui.label(w::text(t!("Public"), 13.0, t.text));
+                w::segmented(ui, t, &mut self.public, &choices);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(w::text(t!("Allow comments"), 13.0, t.text));
+                w::segmented(ui, t, &mut self.allow_comments, &choices);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(w::text(format!("{} / {MAX_LEN}", self.text.chars().count()), 11.5, t.text_faint));
                 });
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let ready = self.recommended.is_some() && !self.text.trim().is_empty() && !self.saving;
-                let label = if self.saving { t!("Posting…") } else if editing_existing { t!("Update review") } else { t!("Post review") };
-                if ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SEND), label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
-                    self.saving = true;
+                let ready = !ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.posting_options().is_some() && !self.text.trim().is_empty() && self.ticket.is_some() && self.text.chars().count() <= MAX_LEN;
+                let label = if editing_existing { t!("Update review") } else { t!("Post review") };
+                let post = ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SEND), label, w::Kind::Primary, w::Size::Md)).inner.clicked();
+                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                    self.discard();
+                } else if ready && post {
+                    let Some((recommended, public, allow_comments)) = self.posting_options() else { return };
+                    let Some((ticket, request)) = self.begin(false) else { return };
                     ctx.send(Command::PostReview {
+                        ticket, request,
                         app_id: self.app,
                         text: self.text.trim().to_string(),
-                        recommended: self.recommended.unwrap_or(true),
-                        public: self.public,
-                        allow_comments: self.allow_comments,
+                        recommended, public, allow_comments,
                         language: i18n::language().steam_name().to_string(),
                     });
-                }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                    self.editing = false;
                 }
             });
         });
@@ -377,17 +503,17 @@ impl ReviewWindow {
             ui.add(egui::Label::new(w::text(t!("Its votes and comments are deleted with it."), 13.0, t.text_dim)).wrap());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if w::button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Danger, w::Size::Md).clicked() {
-                    self.saving = true;
-                    ctx.send(Command::DeleteReview { app_id: self.app });
-                    close = true;
+                let delete = w::button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Danger, w::Size::Md).clicked();
+                let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked();
+                if delete && !cancel && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if let Some((ticket, request)) = self.begin(true) {
+                        ctx.send(Command::DeleteReview { app_id: self.app, ticket, request });
+                    }
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    close = true;
-                }
+                close = delete || cancel;
             });
         });
-        if close {
+        if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.confirm_delete = false;
         }
     }
@@ -450,4 +576,67 @@ fn filter_demo_reviews(items: &[model::AppReview], filter: ReviewFilter) -> Vec<
         ReviewOrder::Funny => out.sort_by_key(|r| std::cmp::Reverse(r.funny)),
     }
     out
+}
+
+#[cfg(test)]
+mod review_editor_tests {
+    use super::*;
+
+    #[test]
+    fn review_needs_both_explicit_choices_before_using_the_ticket() {
+        for public in [None, Some(false), Some(true)] {
+            for comments in [None, Some(false), Some(true)] {
+                let mut w = ReviewWindow::new(17, "Fixture", true, true);
+                w.owner = 1;
+                w.ticket = Some(Arc::new(()));
+                w.text = "fixture".into();
+                w.recommended = Some(false);
+                assert_eq!((w.public, w.allow_comments), (None, None));
+                w.public = public;
+                w.allow_comments = comments;
+                let expected = public.zip(comments).map(|(p, c)| (false, p, c));
+                assert_eq!(w.posting_options(), expected);
+                assert_eq!(w.begin(false).is_some(), expected.is_some());
+                assert_eq!(w.ticket.is_some(), expected.is_none());
+                w.discard();
+                assert_eq!((w.public, w.allow_comments), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn review_cancel_reconnect_and_late_replies() {
+        let mut w = ReviewWindow::new(17, "Fixture", true, true);
+        w.owner = 1;
+        w.text = "draft".into();
+        w.recommended = Some(false);
+        assert!(w.begin(false).is_none());
+        w.ticket = Some(Arc::new(()));
+        assert!(w.begin(true).is_none());
+        w.public = Some(false);
+        w.allow_comments = Some(true);
+        let (_, old) = w.begin(false).unwrap();
+        assert!(w.begin(false).is_none());
+        assert!(!w.matches_request(&old, true));
+        w.disconnect();
+        assert_eq!(w.text, "draft");
+        assert!(w.begin(false).is_none());
+        w.ticket = Some(Arc::new(()));
+        assert!(w.begin(false).is_none());
+        w.public = Some(true);
+        w.allow_comments = Some(false);
+        let (_, new) = w.begin(false).unwrap();
+        assert!(!w.matches_request(&old, false));
+        assert!(w.matches_request(&new, false));
+        w.disconnect();
+        let id = w.editor_id;
+        w.discard();
+        assert_ne!(id, w.editor_id);
+        assert!(!w.editing && w.text.is_empty() && w.recommended.is_none());
+        w.ticket = Some(Arc::new(()));
+        assert!(w.begin(true).is_none());
+        w.confirm_delete = true;
+        assert!(w.begin(true).is_some());
+        assert!(w.begin(true).is_none());
+    }
 }

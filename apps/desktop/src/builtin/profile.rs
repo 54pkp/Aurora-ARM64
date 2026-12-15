@@ -160,6 +160,7 @@ impl Extension for Profile {
         if let Some(rest) = arg.and_then(|a| a.strip_prefix("edit")) {
             if rest.is_empty() || rest.starts_with('/') {
                 self.viewing = None;
+                self.vanity = None;
                 self.section = Section::Edit;
                 self.edit.section = edit::Section::from_arg(rest.trim_start_matches('/'));
                 return;
@@ -1151,7 +1152,10 @@ mod tests {
     #[test]
     fn navigates_to_edit_and_own_sections() {
         let mut p = super::Profile::default();
+        p.on_navigate("profile", Some("id:fixture/games"));
+        assert!(p.vanity.is_some());
         p.on_navigate("profile", Some("edit"));
+        assert!(p.vanity.is_none());
         assert!(p.viewing.is_none() && p.section == super::Section::Edit && p.edit.section == super::edit::Section::General);
         p.on_navigate("profile", Some("edit/privacy"));
         assert!(p.viewing.is_none() && p.section == super::Section::Edit && p.edit.section == super::edit::Section::Privacy);

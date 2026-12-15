@@ -697,7 +697,8 @@ impl Extension for Store {
             self.allowed.clear();
             self.wish = Default::default();
             self.free_pending = None;
-            self.reviews = None;
+            // The review window retires itself on an account change.
+            // Keep an unsent draft across a reconnect of the same account.
             self.points = Default::default();
             self.bar_query.clear();
             if matches!(self.view, View::Search(_) | View::Creator(_, _) | View::Discovery(_)) {

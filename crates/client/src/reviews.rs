@@ -129,11 +129,29 @@ pub async fn mine(web: &Web, app_id: AppId) -> Result<Option<UserReview>, String
         if let Some(r) = list.items.iter().find(|r| r.app_id == app_id) {
             return Ok(Some(r.clone()));
         }
-        if list.items.is_empty() || page * 10 >= list.total {
-            break;
-        }
+        if page_complete(page, list.items.len(), list.total)? { return Ok(None); }
     }
-    Ok(None)
+    Err("Couldn't verify all your reviews.".into())
+}
+
+// Do not mistake an incomplete listing for permission to replace a review.
+fn page_complete(page: u32, count: usize, total: u32) -> Result<bool, String> {
+    if total == 0 { return Ok(count < 10); }
+    let remaining = total.saturating_sub((page - 1) * 10);
+    if count < remaining.min(10) as usize {
+        return Err("Couldn't verify all your reviews.".into());
+    }
+    Ok(remaining <= 10)
+}
+
+#[test]
+fn review_listing_must_cover_reported_entries() {
+    assert_eq!(page_complete(1, 0, 0), Ok(true));
+    assert_eq!(page_complete(1, 10, 0), Ok(false));
+    assert!(page_complete(1, 0, 1).is_err());
+    assert!(page_complete(2, 2, 13).is_err());
+    assert_eq!(page_complete(2, 3, 13), Ok(true));
+    assert_eq!(page_complete(30, 10, 301), Ok(false));
 }
 
 /// What you're posting.
@@ -162,14 +180,18 @@ pub async fn post(web: &Web, app_id: AppId, d: &Draft) -> Result<(), String> {
         ("received_compensation", "0"),
         ("disable_comments", if d.allow_comments { "0" } else { "1" }),
     ];
-    let v: Value = web
+    let response = web
         .http
         .post(format!("{STORE}/friends/recommendgame"))
         .header("Referer", format!("{STORE}/app/{app_id}/"))
         .form(&form)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err("Review change not confirmed. Check again after reconnecting.".into());
+    }
+    let v: Value = response
         .json()
         .await
         .map_err(|e| format!("Steam didn't accept the review ({e})"))?;
@@ -194,7 +216,8 @@ fn check(v: &Value) -> Result<(), String> {
     if v["success"].as_bool() == Some(true) || v["success"].as_i64() == Some(1) {
         return Ok(());
     }
-    let why = v["strError"].as_str().or_else(|| v["error"].as_str()).unwrap_or("Steam didn't accept the review");
+    let why = ["strError", "error"].iter().find_map(|&k| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("Steam didn't accept the review");
     Err(why.to_string())
 }
 
@@ -237,6 +260,7 @@ mod tests {
 
     #[test]
     fn reads_post_results() {
+        assert_eq!(super::check(&serde_json::json!({"success": false, "strError": "  ", "error": "Rejected"})), Err("Rejected".into()));
         assert!(super::check(&serde_json::json!({"success": true})).is_ok());
         assert_eq!(super::check(&serde_json::json!({"success": false, "strError": "Too short"})), Err("Too short".to_string()));
     }

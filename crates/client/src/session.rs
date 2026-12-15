@@ -20,6 +20,7 @@ pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 mod cart_scope;
 mod inventory_scope;
+mod review_scope;
 mod wishlist_sync;
 use wishlist_sync::Action as WishAction;
 
@@ -1050,6 +1051,7 @@ struct Online {
     family_since: u64,
     cart: cart_scope::Scope,
     inventory_writes: inventory_scope::Scope,
+    review_scope: review_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
     ipc: crate::ipc::Server,
@@ -1222,6 +1224,7 @@ async fn online(
         family_since: download_login,
         cart: Default::default(),
         inventory_writes: Default::default(),
+        review_scope: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
         launch_tokens: HashMap::new(),
@@ -1527,6 +1530,7 @@ async fn online(
         tokio::select! {
             result = st.cart.next() => st.cart.finish(result, sink),
             () = st.inventory_writes.next() => st.inventory_writes.ready(st.me, sink),
+            result = st.review_scope.next() => st.review_scope.finish(result, sink),
             result = st.wishlist.next() => st.wishlist.finish(result, sink),
             p = events.recv() => match p {
                 Some(p) => {
@@ -2246,36 +2250,12 @@ async fn online(
                         sink(Event::AppReviews { app_id, filter, more, result });
                     });
                 }
-                Some(Command::LoadMyReview { app_id }) => st.with_web(sink, move |web, sink| async move {
-                    let result = match web {
-                        Ok(w) => crate::reviews::mine(&w, app_id).await,
-                        Err(e) => Err(e),
-                    };
-                    sink(Event::MyReview { app_id, result });
-                }),
-                Some(Command::PostReview { app_id, text, recommended, public, allow_comments, language }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::LoadMyReview { app_id }) => st.review(app_id, None, sink),
+                Some(Command::PostReview { app_id, ticket, request, text, recommended, public, allow_comments, language }) => {
                     let draft = crate::reviews::Draft { text, recommended, public, allow_comments, language };
-                    let result = match &web {
-                        Ok(w) => crate::reviews::post(w, app_id, &draft).await,
-                        Err(e) => Err(e.clone()),
-                    };
-                    let ok = result.is_ok();
-                    sink(Event::ReviewSaved { app_id, deleted: false, result });
-                    if let (true, Ok(w)) = (ok, web) {
-                        sink(Event::MyReview { app_id, result: crate::reviews::mine(&w, app_id).await });
-                    }
-                }),
-                Some(Command::DeleteReview { app_id }) => st.with_web(sink, move |web, sink| async move {
-                    let result = match &web {
-                        Ok(w) => crate::reviews::delete(w, app_id).await,
-                        Err(e) => Err(e.clone()),
-                    };
-                    let ok = result.is_ok();
-                    sink(Event::ReviewSaved { app_id, deleted: true, result });
-                    if ok {
-                        sink(Event::MyReview { app_id, result: Ok(None) });
-                    }
-                }),
+                    st.review(app_id, Some((ticket, request, Some(draft))), sink);
+                }
+                Some(Command::DeleteReview { app_id, ticket, request }) => st.review(app_id, Some((ticket, request, None)), sink),
                 Some(Command::LoadStoreRecommendations { language }) => {
                     let (conn, sink) = (conn.clone(), sink.clone());
                     tokio::spawn(async move {
@@ -5264,6 +5244,7 @@ impl Online {
         self.family_events = login_events::LoginEvents::new(sink);
         self.cart = Default::default();
         self.inventory_writes = Default::default();
+        self.review_scope = Default::default();
         self.wishlist = Default::default();
         self.auto_cloud.disconnect();
         self.cloud_reviews.clear();

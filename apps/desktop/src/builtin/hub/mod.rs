@@ -324,6 +324,8 @@ pub struct HubView {
     lists: HashMap<(AppId, HubTab), ListState>,
     /// Page shown per forum / thread.
     pages: HashMap<String, u32>,
+    // Only the last explicit topic click, scoped to this view and account.
+    thread_origin: Option<(String, View)>,
     /// Which picture of an item is large.
     media: HashMap<u64, usize>,
     /// Mature items the user chose to see.
@@ -349,6 +351,9 @@ impl HubView {
 
     /// Show a view (replacing the history when `reset`).
     pub fn open(&mut self, v: View, reset: bool) {
+        if !matches!((&v, &self.thread_origin), (View::Thread(url), Some((clicked, _))) if url == clicked) {
+            self.thread_origin = None;
+        }
         if reset {
             self.stack.clear();
         }
@@ -417,10 +422,17 @@ impl HubView {
             });
             ui.add_space(2.0);
         }
-        let salt = format!("hub-scroll-{view:?}");
+        let salt = match forum::page_key(&view) {
+            Some(key) => format!("hub-scroll-{view:?}-{}", self.pages.get(&key).copied().unwrap_or(1)),
+            None => format!("hub-scroll-{view:?}"),
+        };
         egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
             let pad = if io.overlay { 4.0 } else { 24.0 };
             match &view {
+                View::Hub { app, tab: HubTab::Discussions } => {
+                    self.hub_header(ui, t, io, *app, HubTab::Discussions);
+                    w::centered(ui, 1240.0, pad, |ui| forum::forum(self, ui, t, io, *app, ""));
+                }
                 View::Hub { app, tab } => {
                     self.hub_header(ui, t, io, *app, *tab);
                     w::centered(ui, 1240.0, pad, |ui| files::hub_tab(self, ui, t, io, *app, *tab));

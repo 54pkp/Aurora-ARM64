@@ -322,8 +322,8 @@ pub enum Command {
     /// Your own review of a game, if any.
     LoadMyReview { app_id: AppId },
     /// Write or replace your review of a game.
-    PostReview { app_id: AppId, text: String, recommended: bool, public: bool, allow_comments: bool, language: String },
-    DeleteReview { app_id: AppId },
+    PostReview { app_id: AppId, ticket: Arc<()>, request: Arc<()>, text: String, recommended: bool, public: bool, allow_comments: bool, language: String },
+    DeleteReview { app_id: AppId, ticket: Arc<()>, request: Arc<()> },
     /// The store's personal picks (discovery queues, friends, tags).
     LoadStoreRecommendations { language: String },
     /// The groups a profile belongs to.
@@ -567,8 +567,8 @@ impl std::fmt::Debug for Command {
             Command::IgnoreApp { app_id, ignore } => f.debug_struct("IgnoreApp").field("app_id", app_id).field("ignore", ignore).finish(),
             Command::FollowApp { app_id, follow } => f.debug_struct("FollowApp").field("app_id", app_id).field("follow", follow).finish(),
             Command::LoadMyReview { app_id } => f.debug_struct("LoadMyReview").field("app_id", app_id).finish(),
-            Command::PostReview { app_id, text, recommended, public, allow_comments, language } => f.debug_struct("PostReview").field("app_id", app_id).field("text", text).field("recommended", recommended).field("public", public).field("allow_comments", allow_comments).field("language", language).finish(),
-            Command::DeleteReview { app_id } => f.debug_struct("DeleteReview").field("app_id", app_id).finish(),
+            Command::PostReview { app_id, .. } => f.debug_struct("PostReview").field("app_id", app_id).finish_non_exhaustive(),
+            Command::DeleteReview { app_id, .. } => f.debug_struct("DeleteReview").field("app_id", app_id).finish(),
             Command::LoadStoreRecommendations { language } => f.debug_struct("LoadStoreRecommendations").field("language", language).finish(),
             Command::LoadGroups { steam_id } => f.debug_struct("LoadGroups").field("steam_id", steam_id).finish(),
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
@@ -801,9 +801,9 @@ pub enum Event {
     FollowedApps(Vec<AppId>),
     /// Follow/unfollow finished (`result` holds the new followed state on `Ok`).
     AppFollowed { app_id: AppId, result: Result<bool, String> },
-    MyReview { app_id: AppId, result: Result<Option<model::UserReview>, String> },
+    MyReview { app_id: AppId, ticket: Arc<()>, result: Result<Option<model::UserReview>, String> },
     /// A review was posted (`deleted`: removed) or failed.
-    ReviewSaved { app_id: AppId, deleted: bool, result: Result<(), String> },
+    ReviewSaved { app_id: AppId, request: Arc<()>, deleted: bool, result: Result<(), String> },
     StoreRecommendations(model::StoreRecommendations),
     TradeOfferSent { partner: SteamId, result: Result<model::TradeOfferSent, String> },
     Groups { steam_id: SteamId, result: Result<Vec<model::UserGroup>, String> },
