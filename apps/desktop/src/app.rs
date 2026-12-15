@@ -65,6 +65,8 @@ pub struct Prefs {
     /// A master mute. Older settings retain both original category choices.
     #[serde(default)]
     pub do_not_disturb: bool,
+    #[serde(default)]
+    pub hide_chat_previews: bool,
     /// Offline mode was on at exit: start offline again, like Steam.
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
@@ -175,6 +177,7 @@ impl Default for Prefs {
             toast_messages: true,
             toast_notifications: true,
             do_not_disturb: false,
+            hide_chat_previews: false,
             wants_offline: false,
             auto_offline: false,
             favorite_friends: Vec::new(),
@@ -254,9 +257,51 @@ pub struct Toast {
     pub until: f64,
 }
 
+impl Toast {
+    fn preview(kind: ToastKind, now: f64, private: bool, details: impl FnOnce() -> (String, String)) -> Self {
+        let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::Steam(13)) {
+            (i18n::tr_dyn("New chat messages"), String::new())
+        } else {
+            details()
+        };
+        Self { kind, title, body, until: now + 5.0 }
+    }
+
+    fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
+        policy.allows(self.kind)
+            && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13)))
+    }
+}
+
 #[cfg(test)]
 mod popup_policy_tests {
-    use super::{PopupPolicy, ToastKind};
+    use super::{PopupPolicy, Toast, ToastKind};
+
+    #[test]
+    fn hidden_popups_never_build_chat_details_and_keep_category_rules() {
+        for kind in [ToastKind::Chat, ToastKind::Steam(13)] {
+            let hidden = Toast::preview(kind, 1.0, true, || unreachable!("private preview"));
+            assert!(hidden.body.is_empty() && !hidden.title.is_empty());
+            assert!(hidden.keep(PopupPolicy::new(false, true, true), false));
+            assert!(!hidden.keep(PopupPolicy::new(false, false, true), false));
+            assert!(!hidden.keep(PopupPolicy::new(true, true, true), false));
+            assert_eq!(hidden.keep(PopupPolicy::new(false, true, false), false), matches!(kind, ToastKind::Chat));
+        }
+    }
+
+    #[test]
+    fn enabling_privacy_drops_existing_details_without_muting_other_categories() {
+        let policy = PopupPolicy::new(false, true, true);
+        let mut queue = [ToastKind::Chat, ToastKind::Steam(13), ToastKind::Steam(5), ToastKind::Feedback]
+            .map(|kind| Toast::preview(kind, 0.0, false, || ("test".into(), "sample".into())))
+            .into_iter().collect::<Vec<_>>();
+        assert!(queue.iter().all(|t| t.body == "sample" && t.keep(policy, false)));
+        queue.retain(|t| t.keep(policy, true));
+        assert_eq!(queue.len(), 2);
+        assert!(queue.iter().all(|t| matches!(t.kind, ToastKind::Steam(5) | ToastKind::Feedback)));
+        assert!(policy.steam);
+        assert!(!PopupPolicy::new(true, true, true).steam);
+    }
 
     #[test]
     fn do_not_disturb_keeps_feedback_and_does_not_override_categories() {
@@ -476,6 +521,7 @@ impl SteamApp {
             toast_messages: prefs.toast_messages,
             toast_notifications: prefs.toast_notifications,
             do_not_disturb: prefs.do_not_disturb,
+            hide_chat_previews: prefs.hide_chat_previews,
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
@@ -643,7 +689,10 @@ impl SteamApp {
         self.prefs.toast_messages = flags.toast_messages;
         self.prefs.toast_notifications = flags.toast_notifications;
         let policy = PopupPolicy::new(flags.do_not_disturb, flags.toast_messages, flags.toast_notifications);
-        self.toasts.retain(|t| policy.allows(t.kind));
+        // Remove already visible details before either renderer reads the queue.
+        let newly_private = flags.hide_chat_previews && !self.prefs.hide_chat_previews;
+        self.prefs.hide_chat_previews = flags.hide_chat_previews;
+        self.toasts.retain(|t| t.keep(policy, newly_private));
         self.overlay.set_achievement_quiet(!policy.steam);
         policy
     }
@@ -706,9 +755,11 @@ impl SteamApp {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
                     || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)));
                 if m.from != self.state.steam_id && !open && popups.chat {
-                    let name = self.state.persona(m.from).name;
-                    let body = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                    self.push_toast(ToastKind::Chat, now, name, body);
+                    let toast = Toast::preview(ToastKind::Chat, now, self.prefs.hide_chat_previews, || {
+                        let name = self.state.persona(m.from).name;
+                        (name, crate::builtin::chat_render::toast_preview(&m.text, &m.media))
+                    });
+                    self.toasts.push(toast);
                 }
             }
             if let Event::GroupMessage(m) = &e {
@@ -725,18 +776,24 @@ impl SteamApp {
                         let ch_muted = g.channel(m.chat_id).is_some_and(|c| c.unread_muted);
                         let should = !g.unread_muted && !ch_muted && (m.mentioned_me || !g.is_saved() || g.desktop_notification_level == 4);
                         if should {
-                            let group_name = self.state.group_display_name(g);
-                            let sender = self.state.persona(m.from).display_name();
-                            let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                            self.push_toast(ToastKind::Chat, now, group_name, format!("{sender}: {preview}"));
+                            let toast = Toast::preview(ToastKind::Chat, now, self.prefs.hide_chat_previews, || {
+                                let group_name = self.state.group_display_name(g);
+                                let sender = self.state.persona(m.from).display_name();
+                                let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
+                                (group_name, format!("{sender}: {preview}"))
+                            });
+                            self.toasts.push(toast);
                         }
                     }
                 }
             }
             if let (Event::NotificationsArrived(list), true) = (&e, popups.steam) {
                 for n in list.iter().filter(|n| !n.read && popups.allows(ToastKind::Steam(n.kind))).take(3) {
-                    let (_, text) = crate::shell::notification_text(&self.state, n);
-                    self.push_toast(ToastKind::Steam(n.kind), now, i18n::tr_dyn("Notification"), text);
+                    let toast = Toast::preview(ToastKind::Steam(n.kind), now, self.prefs.hide_chat_previews, || {
+                        let (_, text) = crate::shell::notification_text(&self.state, n);
+                        (i18n::tr_dyn("Notification"), text)
+                    });
+                    self.toasts.push(toast);
                 }
             }
             crate::offline_ui::on_event(self, &e, now);

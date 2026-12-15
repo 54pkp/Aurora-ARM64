@@ -3212,3 +3212,5 @@
 "Refresh plugin list" = "Actualiser la liste des extensions"
 "Running state unknown." = "On ignore si l’extension est en cours d’exécution."
 "This changes list visibility only." = "Seule la visibilité dans la liste change."
+"Hide chat previews" = "Masquer les aperçus du chat"
+"Hide names and messages in pop-ups. Notification history stays visible." = "Masque les noms et les messages dans les fenêtres de notification du chat. Les détails restent visibles dans l’historique des notifications."

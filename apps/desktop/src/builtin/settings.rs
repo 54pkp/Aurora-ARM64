@@ -89,6 +89,7 @@ pub struct AppFlags {
     pub toast_messages: bool,
     pub toast_notifications: bool,
     pub do_not_disturb: bool,
+    pub hide_chat_previews: bool,
     /// Multiple of egui's scroll distance per wheel notch / touchpad move.
     pub scroll_speed: f32,
     /// Glide each mouse-wheel notch over a few frames (off: jump at once).
@@ -425,6 +426,7 @@ fn notifications(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
     let mut f = *flags.lock().unwrap();
     switch(ui, t, t!("Do Not Disturb"), t!("Pause chat, Steam and achievement pop-ups without changing the settings below."), &mut f.do_not_disturb);
     switch(ui, t, t!("New chat messages"), t!("Show a pop-up when a friend messages you."), &mut f.toast_messages);
+    switch(ui, t, t!("Hide chat previews"), t!("Hide names and messages in pop-ups. Notification history stays visible."), &mut f.hide_chat_previews);
     switch(ui, t, t!("Steam notifications"), t!("Show a pop-up for gifts, items, friend requests, sales and more."), &mut f.toast_notifications);
     *flags.lock().unwrap() = f;
 }

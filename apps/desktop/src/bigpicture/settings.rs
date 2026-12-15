@@ -710,6 +710,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 flag(|x| &mut x.toast_messages),
             ),
             toggle(
+                "notif-hide-chat",
+                t!("Hide chat previews"),
+                t!("Hide names and messages in pop-ups. Notification history stays visible."),
+                flags.hide_chat_previews,
+                flag(|x| &mut x.hide_chat_previews),
+            ),
+            toggle(
                 "notif-steam",
                 t!("Steam notifications"),
                 t!("Show a pop-up for gifts, items, friend requests, sales and more."),

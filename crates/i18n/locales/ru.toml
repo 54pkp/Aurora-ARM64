@@ -3321,3 +3321,5 @@
 "Refresh plugin list" = "Обновить список плагинов"
 "Running state unknown." = "Неизвестно, запущен ли плагин."
 "This changes list visibility only." = "Изменится только видимость в списке."
+"Hide chat previews" = "Скрывать предпросмотр чата"
+"Hide names and messages in pop-ups. Notification history stays visible." = "Скрывать имена и текст сообщений во всплывающих уведомлениях чата. В истории уведомлений подробности остаются видны."

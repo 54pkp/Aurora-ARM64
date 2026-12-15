@@ -3182,3 +3182,5 @@
 "Refresh plugin list" = "刷新插件列表"
 "Running state unknown." = "无法确定插件是否正在运行。"
 "This changes list visibility only." = "只更改插件在列表中的显示状态。"
+"Hide chat previews" = "隐藏聊天预览"
+"Hide names and messages in pop-ups. Notification history stays visible." = "在聊天弹窗中隐藏名称和消息内容。通知历史仍会显示详情。"
