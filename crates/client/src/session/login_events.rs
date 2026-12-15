@@ -58,7 +58,7 @@ pub(super) fn same_login(owner: u64, reconnected: u64) -> bool {
 fn account_event(event: &Event) -> bool {
     use Event::*;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if matches!(event, Hub(crate::hub::Response::Item { .. }) | WorkshopSync { .. }
+    if matches!(event, WorkshopSync { .. }
         | WorkshopSubscribed { .. } | WorkshopUnsubscribed { .. }) {
         return true;
     }
@@ -94,6 +94,19 @@ fn account_event(event: &Event) -> bool {
             | Purchases { .. }
             | LicenseList(_)
             | AccountSecurity(_)
+            // Visibility, votes, feeds and mutation receipts belong to this viewer.
+            | Hub(_)
+            | Profile(_)
+            | Comments { .. }
+            | CommentPosted { .. }
+            | Showcases { .. }
+            | ProfilePage { .. }
+            | Aliases { .. }
+            | AliasesCleared(_)
+            | ProfileUrlResolved { .. }
+            | Badges { .. }
+            | Reviews { .. }
+            | CardSet { .. }
             | ProfileEdit(_)
             | ProfileSaved { .. }
             | SupportTickets(_)
@@ -267,6 +280,20 @@ mod tests {
         old(Event::DownloadFinished { app_id: 17, result: Ok(String::new()) });
         (next.events)(Event::DownloadQueue(vec![18]));
         assert!(matches!(rx.try_recv(), Ok(Event::DownloadQueue(q)) if q == vec![18]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn community_receipts_and_private_reads_end_with_the_login() {
+        let (out, rx) = recorder();
+        let old = LoginEvents::new(&out).events.clone();
+        let now = LoginEvents::new(&out);
+        old(Event::Hub(crate::hub::Response::Activity { start: 0, result: Ok(Default::default()) }));
+        old(Event::Hub(crate::hub::Response::StatusPosted { result: Ok(()) }));
+        old(Event::CommentPosted { steam_id: 7, result: Ok(()) });
+        old(Event::Comments { steam_id: 7, result: Err("old".into()) });
+        (now.events)(Event::Comments { steam_id: 7, result: Err("current".into()) });
+        assert!(matches!(rx.try_recv(), Ok(Event::Comments { result: Err(e), .. }) if e == "current"));
         assert!(rx.try_recv().is_err());
     }
 

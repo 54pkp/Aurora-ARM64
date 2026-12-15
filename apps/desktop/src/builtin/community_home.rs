@@ -141,6 +141,8 @@ enum View {
 
 #[derive(Default)]
 pub struct CommunityHome {
+    owner: Option<model::SteamId>,
+    edit_epoch: u64,
     view: View,
     part: Part,
     friend_filter: FriendFilter,
@@ -290,6 +292,16 @@ impl CommunityHome {
         }
     }
 
+    fn feed_error(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, msg: &str, key: String, request: Request) {
+        // Reuse the missing-page throttle. An actual response unlocks retry immediately.
+        if let Some(wait) = self.asked.get(&key).and_then(|at| std::time::Duration::from_secs(15).checked_sub(at.elapsed())) {
+            w::loading(ui, t, t!("Loading…"));
+            ui.ctx().request_repaint_after(wait);
+        } else if error(ui, t, msg) {
+            self.send(ctx, key, || Command::Hub(request));
+        }
+    }
+
     fn open(&mut self, ctx: &mut Ctx, click: post::Click) {
         match click {
             post::Click::Open(url) => {
@@ -312,6 +324,19 @@ impl CommunityHome {
             post::Click::Profile(id) => ctx.navigate("profile", Some(id.to_string())),
             post::Click::News(app) => ctx.navigate("hub", Some(format!("{app}/news"))),
         }
+    }
+}
+
+// A reconnect emits LoggedIn again. Preserve unsent input for that viewer,
+// but never let the next login inherit drafts, request locks or dialogs.
+pub(super) fn viewer_changed(owner: &mut Option<model::SteamId>, event: &Event) -> bool {
+    match event {
+        Event::LoggedIn { steam_id, .. } => owner.replace(*steam_id).is_some_and(|old| old != *steam_id),
+        Event::LoggedOut { .. } | Event::ConnectionError { .. } | Event::LoginFailed(_) => {
+            *owner = None;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -349,6 +374,16 @@ impl Extension for CommunityHome {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        if viewer_changed(&mut self.owner, event) {
+            // TextEdit keeps undo and focus by widget ID beyond the String lifetime.
+            *self = Self {
+                owner: self.owner,
+                edit_epoch: self.edit_epoch.wrapping_add(1),
+                rt: self.rt.take(),
+                egui: self.egui.take(),
+                ..Default::default()
+            };
+        }
         match event {
             // Signed in again (or as someone else): load the feeds afresh.
             Event::LoggedIn { .. } => self.asked.clear(),
@@ -357,9 +392,15 @@ impl Extension for CommunityHome {
                     ctx.toast(t!("Status posted"));
                 }
             }
-            Event::Hub(client::hub::Response::Activity { start: 0, result: Ok(_) }) if self.status.refreshing => {
-                self.status.refreshing = false;
-                self.status.posted.clear();
+            Event::Hub(client::hub::Response::Activity { start, result }) => {
+                self.asked.remove(&format!("activity:{start}"));
+                if *start == 0 && result.is_ok() && self.status.refreshing {
+                    self.status.refreshing = false;
+                    self.status.posted.clear();
+                }
+            }
+            Event::Hub(client::hub::Response::Explore { key, .. }) => {
+                self.asked.remove(&format!("explore:{key}"));
             }
             _ => {}
         }
@@ -848,27 +889,21 @@ impl CommunityHome {
             self.days += FIRST_DAYS;
             ui.ctx().request_repaint();
         }
-        if posts.is_empty() {
-            if let Some(e) = failed {
-                if error(ui, t, &e) {
-                    self.asked.retain(|k, _| !k.starts_with("activity:"));
-                }
-            } else if loading {
+        if posts.is_empty() && failed.is_none() {
+            if loading {
                 skeletons(ui, t);
             } else {
                 w::empty(ui, t, icons::USERS, t!("Nothing new from your friends"), t!("When your friends share screenshots, write reviews or unlock achievements, it shows here."));
             }
             return;
         }
-        if let Some(c) = post::masonry(ui, t, state, &posts, "friends", true) {
+        if !posts.is_empty() && let Some(c) = post::masonry(ui, t, state, &posts, "friends", true) {
             self.open(ctx, c);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));
         } else if let Some(e) = failed {
-            if error(ui, t, &e) {
-                self.asked.retain(|k, _| !k.starts_with("activity:"));
-            }
+            self.feed_error(ui, t, ctx, &e, format!("activity:{start}"), Request::Activity { start, language: lang });
         } else if more {
             ui.vertical_centered(|ui| {
                 if w::button(ui, t, Some(icons::CARET_DOWN), t!("Show older activity"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -896,7 +931,7 @@ impl CommunityHome {
                     w::avatar(ui, t, &art::avatar(me.avatar_hash.as_deref()), 40.0, None);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        let id = egui::Id::unique("community-status-text");
+                        let id = egui::Id::unique(("community-status-text", self.edit_epoch));
                         let focused = ui.memory(|m| m.has_focus(id));
                         if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
                             submit = true;
@@ -1071,7 +1106,7 @@ impl CommunityHome {
                     break;
                 }
                 Some(Err(e)) => {
-                    failed = Some(e.clone());
+                    failed = Some((e.clone(), q));
                     break;
                 }
                 Some(Ok(feed)) => {
@@ -1085,12 +1120,8 @@ impl CommunityHome {
                 }
             }
         }
-        if posts.is_empty() {
-            if let Some(e) = failed {
-                if error(ui, t, &e) {
-                    self.asked.retain(|k, _| !k.starts_with("explore:"));
-                }
-            } else if loading {
+        if posts.is_empty() && failed.is_none() {
+            if loading {
                 skeletons(ui, t);
             } else if self.explore_section == Section::Broadcasts {
                 w::empty(ui, t, icons::MONITOR, t!("No one is broadcasting right now"), t!("Check back later."));
@@ -1099,12 +1130,14 @@ impl CommunityHome {
             }
             return;
         }
-        if let Some(c) = post::masonry(ui, t, state, &posts, "explore", true) {
+        if !posts.is_empty() && let Some(c) = post::masonry(ui, t, state, &posts, "explore", true) {
             self.open(ctx, c);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));
-        } else if failed.is_none() && last_full && self.explore_pages < 10 {
+        } else if let Some((e, q)) = failed {
+            self.feed_error(ui, t, ctx, &e, format!("explore:{}", q.key()), Request::Explore(q));
+        } else if last_full && self.explore_pages < 10 {
             ui.vertical_centered(|ui| {
                 if w::button(ui, t, Some(icons::CARET_DOWN), t!("See more"), w::Kind::Secondary, w::Size::Md).clicked() {
                     self.explore_pages += 1;

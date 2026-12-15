@@ -610,6 +610,7 @@ fn author(ui: &mut Ui, t: &Theme, io: &mut Io, id: SteamId, fallback: &str, size
 /// The extension that owns the community pages in the main window.
 #[derive(Default)]
 pub struct Hub {
+    owner: Option<SteamId>,
     view: HubView,
 }
 
@@ -629,6 +630,9 @@ impl Extension for Hub {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        if super::community_home::viewer_changed(&mut self.owner, event) {
+            self.view = HubView::default();
+        }
         match event {
             Event::WorkshopSubscribed { file_id, result: Ok(()) } => set_subscribed(*file_id, true),
             Event::WorkshopUnsubscribed { file_id, result } => match result {

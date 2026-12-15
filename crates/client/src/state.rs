@@ -238,6 +238,17 @@ impl State {
                     self.persona_name.clear();
                     self.recent_players = None;
                     self.groups.clear();
+                    // These keys identify the subject or cursor, not the viewer.
+                    self.hub = Default::default();
+                    self.profiles.clear();
+                    self.profile_pages.clear();
+                    self.comments.clear();
+                    self.showcases.clear();
+                    self.aliases.clear();
+                    self.vanity_ids.clear();
+                    self.badges.clear();
+                    self.reviews.clear();
+                    self.card_sets.clear();
                     self.chats.clear();
                     self.unread.clear();
                     self.typing.clear();
@@ -1389,6 +1400,22 @@ mod group_tests {
         assert!(state.country.is_empty() && state.wishlist.is_none());
         assert!(state.cart.is_none() && state.apps.is_none());
         assert!(state.achievements.is_empty() && state.ignored_apps.is_empty() && state.followed_apps.is_empty());
+    }
+
+    #[test]
+    fn community_state_survives_reconnect_but_not_viewer_change() {
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        state.apply(&login(1));
+        state.apply(&Event::Hub(crate::hub::Response::Activity { start: 0, result: Ok(Default::default()) }));
+        state.apply(&Event::Hub(crate::hub::Response::Guide { file_id: 4, result: Err("private".into()) }));
+        state.apply(&Event::Comments { steam_id: 7, result: Err("private".into()) });
+        state.apply(&login(1));
+        assert!(state.hub.activity.contains_key(&0) && state.hub.guides.contains_key(&4));
+        assert!(state.comments.contains_key(&7));
+        state.apply(&login(2));
+        assert!(!state.hub.activity.contains_key(&0) && !state.hub.guides.contains_key(&4));
+        assert!(!state.comments.contains_key(&7));
     }
 
     #[test]

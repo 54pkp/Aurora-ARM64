@@ -68,6 +68,8 @@ enum GameSort {
 
 #[derive(Default)]
 pub struct Profile {
+    owner: Option<SteamId>,
+    edit_epoch: u64,
     flags: super::settings::SharedFlags,
     /// `None` = your own profile.
     viewing: Option<SteamId>,
@@ -121,6 +123,14 @@ impl Extension for Profile {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if super::community_home::viewer_changed(&mut self.owner, event) {
+            *self = Self {
+                owner: self.owner,
+                edit_epoch: self.edit_epoch.wrapping_add(1),
+                flags: self.flags.clone(),
+                ..Default::default()
+            };
+        }
         match event {
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
@@ -286,7 +296,7 @@ impl Extension for Profile {
                     }
                     Section::Edit => {
                         ui.add_space(40.0);
-                        return self.edit_page(ui, &t, ctx);
+                        return ui.push_id(("profile-edit", self.edit_epoch), |ui| self.edit_page(ui, &t, ctx)).inner;
                     }
                     other => {
                         ui.add_space(40.0);
@@ -662,7 +672,7 @@ impl Profile {
             };
             // Composer.
             let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
-            ui.add(egui::TextEdit::multiline(&mut self.comment_draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+            ui.add(egui::TextEdit::multiline(&mut self.comment_draft).id_salt(("profile-comment", self.edit_epoch)).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let text = self.comment_draft.trim().to_string();
