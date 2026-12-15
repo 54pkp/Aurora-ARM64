@@ -1,8 +1,12 @@
-//! Only the private compositor is eligible for launcher restoration. Do not
-//! subscribe to titles or inspect process environments. The IPC event socket
-//! blocks until a window transition, with a separate request/reply socket.
-use super::Result;
+//! Listen to window transitions from the private compositor only. Ignore
+//! titles. Never read command lines or process environments. Commands use a
+//! separate request/reply socket and only numeric selectors.
+use super::{
+    Result,
+    focus::{self, Process, Reason, View, Watch},
+};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -59,11 +63,18 @@ pub(super) struct Events {
 }
 
 impl Events {
+    #[cfg(test)]
+    pub(super) fn mock_connection(stream: UnixStream, commands: UnixStream) -> Self {
+        Self { stream, commands }
+    }
+
     pub(super) async fn connect(path: &str, pid: u32) -> Result<Self> {
         let mut stream = UnixStream::connect(path).await?;
         let commands = UnixStream::connect(path).await?;
         for fd in [&stream, &commands] {
-            if fd.peer_cred()?.pid() != Some(pid as i32) {
+            let cred = fd.peer_cred()?;
+            // SAFETY: geteuid has no preconditions.
+            if cred.pid() != Some(pid as i32) || cred.uid() != unsafe { libc::geteuid() } {
                 return Err("IPC peer changed".into());
             }
         }
@@ -74,37 +85,91 @@ impl Events {
     }
 
     pub(super) async fn follow(mut self, pid: u32) {
-        if let Err(e) = self.run(pid).await {
+        let enabled = std::env::var_os("AURORA_GAME_FOCUS").as_deref() != Some(std::ffi::OsStr::new("0"));
+        let watch = Watch::new(pid, move |p| if enabled { focus::process(p, pid) } else { None });
+        if let Err(e) = self.run(pid, watch).await {
             // An unavailable window manager interface must never kill games.
             eprintln!("aurora-sway: window events stopped: {e}");
         }
         std::future::pending::<()>().await
     }
 
-    async fn run(&mut self, pid: u32) -> Result<()> {
+    pub(super) async fn run<F: Fn(u32) -> Option<Process>>(&mut self, pid: u32, mut watch: Watch<F>) -> Result<()> {
+        let mut pending: Option<(tokio::time::Instant, Reason)> = None;
         loop {
-            let (kind, v) = recv(&mut self.stream).await?;
-            if kind != WINDOW || v["change"] != "close" {
+            // recv() uses read_exact. Keep the partially read frame across
+            // timer firings instead of losing bytes to select cancellation.
+            let packet = recv(&mut self.stream);
+            tokio::pin!(packet);
+            let (kind, event) = loop {
+                let Some((deadline, reason)) = pending else {
+                    break packet.await?;
+                };
+                tokio::select! {
+                    _=tokio::time::sleep_until(deadline)=>{
+                        pending=None;
+                        tokio::time::timeout(Duration::from_millis(600),correct(&mut self.commands,&mut watch,reason)).await??;
+                    }
+                    frame=&mut packet=>break frame?,
+                }
+            };
+            if kind != WINDOW {
                 continue;
             }
-            let tree = request(&mut self.commands, GET_TREE, "").await?;
-            let Some(id) = restore_target(&tree, pid) else { continue };
-            // Only unsigned numbers from the validated view enter this command.
-            // A stale container id cannot match an unrelated game.
-            let reply = request(
-                &mut self.commands,
-                RUN_COMMAND,
-                &format!("[con_id={id} pid={pid} tiling] fullscreen enable"),
-            )
-            .await?;
-            if reply[0]["success"] != true {
-                eprintln!("aurora-sway: launcher no longer eligible");
+            let close = event["change"] == "close";
+            if close || event["change"] == "new" {
+                pending = None;
+            }
+            if let Some(reason) = watch.event(&event, Instant::now()) {
+                // Sway emits new before evaluating floating rules and
+                // fullscreen requests. Coalesce the initial resize burst.
+                pending = Some((tokio::time::Instant::now() + Duration::from_millis(85), reason));
+            }
+            if close {
+                let tree = window_tree(&mut self.commands).await?;
+                if let Some(id) = restore_target(&tree, pid, watch.launcher_app_id())
+                    && !fullscreen(&mut self.commands, View { id, pid }).await?
+                {
+                    eprintln!("aurora-sway: launcher no longer eligible");
+                }
             }
         }
     }
 }
 
-fn restore_target(tree: &Value, pid: u32) -> Option<u64> {
+// Numeric selectors only. Sway's workspace fullscreen operation also focuses
+// the destination. Never issue a separate focus against an unverified view.
+async fn fullscreen(commands: &mut UnixStream, v: View) -> Result<bool> {
+    let reply = request(
+        commands,
+        RUN_COMMAND,
+        &format!("[con_id={} pid={} tiling] fullscreen enable", v.id, v.pid),
+    )
+    .await?;
+    Ok(reply[0]["success"] == true)
+}
+
+async fn correct<F: Fn(u32) -> Option<Process>>(commands: &mut UnixStream, watch: &mut Watch<F>, reason: Reason) -> Result<()> {
+    let tree = window_tree(commands).await?;
+    let Some(target) = watch.select(&tree, reason, Instant::now()) else {
+        return Ok(());
+    };
+    // Verify the scope, process identity, launcher, and scene again. In
+    // particular a modal mapping invalidates even a pending correction.
+    let fresh = window_tree(commands).await?;
+    if watch.select(&fresh, reason, Instant::now()) != Some(target) {
+        return Ok(());
+    }
+    watch.consume(reason);
+    #[cfg(test)]
+    eprintln!("focus probe correction");
+    if !fullscreen(commands, target).await? {
+        eprintln!("aurora-sway: game no longer eligible");
+    }
+    Ok(())
+}
+
+fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
     // A dialog or another game might still be present. Restrict restoration
     // to one focused native launcher on the active workspace.
     if tree["type"] == "workspace" {
@@ -124,15 +189,19 @@ fn restore_target(tree: &Value, pid: u32) -> Option<u64> {
             return None;
         };
         return (v["pid"] == pid
-            && v["app_id"] == "SteamInRust"
+            && v["app_id"] == launcher
             && v["type"] == "con"
             && v["shell"] == "xdg_shell"
             && v["focused"] == true
             && v["fullscreen_mode"] == 0)
             .then(|| v["id"].as_u64())
-            .flatten();
+            .flatten()
+            .filter(|&id| id > 0 && id <= i32::MAX as u64);
     }
-    tree["nodes"].as_array()?.iter().find_map(|child| restore_target(child, pid))
+    tree["nodes"]
+        .as_array()?
+        .iter()
+        .find_map(|child| restore_target(child, pid, launcher))
 }
 
 #[cfg(test)]
@@ -141,23 +210,25 @@ mod tests {
     use serde_json::json;
     #[test]
     fn only_restore_a_sole_focused_native_launcher() {
-        let view = json!({"pid":42,"id":301,"type":"con","shell":"xdg_shell","app_id":"SteamInRust","focused":true,"fullscreen_mode":0});
+        let view =
+            json!({"pid":42,"id":301,"type":"con","shell":"xdg_shell","app_id":"SteamInRust","focused":true,"fullscreen_mode":0});
         let mut tree = json!({"type":"workspace","nodes":[view]});
-        assert_eq!(restore_target(&tree, 42), Some(301));
-        assert_eq!(restore_target(&tree, 99), None);
+        assert_eq!(restore_target(&tree, 42, "SteamInRust"), Some(301));
+        assert_eq!(restore_target(&tree, 99, "SteamInRust"), None);
         for (key, val) in [
             ("focused", json!(false)),
             ("app_id", json!("Other")),
             ("fullscreen_mode", json!(1)),
             ("shell", json!("xwayland")),
             ("id", json!("301; exit")),
+            ("id", json!(0)),
         ] {
             let mut altered = tree.clone();
             altered["nodes"][0][key] = val;
-            assert_eq!(restore_target(&altered, 42), None);
+            assert_eq!(restore_target(&altered, 42, "SteamInRust"), None);
         }
         tree["floating_nodes"] = json!([{"pid":43}]);
-        assert_eq!(restore_target(&tree, 42), None);
+        assert_eq!(restore_target(&tree, 42, "SteamInRust"), None);
     }
     #[test]
     fn reject_garbage_and_unbounded_lengths_before_allocation() {

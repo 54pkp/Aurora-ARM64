@@ -15,6 +15,7 @@ use tokio::time::timeout;
 
 pub(crate) mod color;
 pub(crate) mod feedback;
+mod focus;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
 pub(crate) mod text_target;

@@ -4,6 +4,7 @@ No real game, account, inputs, writable host libraries, prefix, KMS or network.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -43,6 +44,9 @@ def outer(args):
         (root / "Aurora/libexec/sway", SWAY),
         (Path(__file__).resolve(), APP / "run.py"),
     ]
+    if args.focus_probe:
+        for name in ("odin3-present", "odin3-focus-probe"):
+            files.append((root / name, APP / name))
     if args.runtime != "fex":
         require(args.tool is not None, "pass an ARM64 Proton package")
         tool = args.tool.resolve(strict=True)
@@ -86,6 +90,12 @@ exec dbus-run-session -- /usr/bin/python3 /app/run.py /app --inside "$@"
         cmd += ["--vulkan"]
     if args.debug:
         cmd += ["--debug"]
+    if args.focus_probe:
+        cmd += ["--focus-probe"]
+        if args.no_correction:
+            cmd += ["--no-correction"]
+    elif args.focus_audit:
+        cmd += ["--focus-audit"]
     if args.no_xalia:
         cmd += ["--no-xalia"]
     if args.coexist:
@@ -103,7 +113,80 @@ def views(tree):
             yield from views(v)
 
 
-def inspect(sway, completed=None, extra=None):
+class FocusAudit:
+    """Capture only anonymous facts about the disposable sample's views."""
+
+    def __init__(self):
+        self.windows = {}
+        self.pids = {}
+        self.changes = []
+
+    @staticmethod
+    def category(s):
+        value = (s or "").lower()
+        if value in {
+            "conhost.exe",
+            "wineconsole.exe",
+            "consolewindowclass",
+            "wineconsole",
+            "explorer.exe",
+            "odin3-sample",
+            "odin3-sample.ex",
+            "odin3-sample.exe",
+            "wine",
+            "wine64",
+            "steam_proton",
+        }:
+            return value
+        return "other" if value else ""
+
+    def record(self, windows):
+        if len(self.changes) >= 32 or len(windows) > 16:
+            return
+        current = []
+        for v in windows:
+            pid = v["pid"]
+            props = v.get("window_properties") or {}
+            try:
+                comm = Path("/proc", str(int(pid)), "comm").read_text().strip()
+            except (OSError, ValueError):
+                comm = ""
+            natural = v.get("geometry", {})
+            rect = v.get("rect", {})
+            kind = props.get("window_type")
+            current.append(
+                {
+                    "n": self.windows.setdefault(v["id"], len(self.windows) + 1),
+                    "p": self.pids.setdefault(pid, len(self.pids) + 1),
+                    "process": self.category(comm),
+                    "ids": [
+                        self.category(s)
+                        for s in (
+                            v.get("app_id"),
+                            props.get("class"),
+                            props.get("instance"),
+                        )
+                    ],
+                    "type": kind if kind in ("normal", "dialog", None) else "other",
+                    "peer": bool(
+                        props.get("transient_for") or props.get("window_role")
+                    ),
+                    "floating": v["type"] == "floating_con",
+                    "natural": [natural.get("width"), natural.get("height")],
+                    "size": [rect.get("width"), rect.get("height")],
+                    "focused": v["focused"],
+                    "fullscreen": bool(v["fullscreen_mode"]),
+                    "visible": v.get("visible"),
+                    "sample": (v.get("name") or "").startswith(
+                        ("Odin D3D11", "Odin SDL", "d3d11 presented=")
+                    ),
+                }
+            )
+        if current and (not self.changes or current != self.changes[-1]):
+            self.changes.append(current)
+
+
+def inspect(sway, completed=None, extra=None, audit=None):
     require(sway.poll() is None, "compositor exited")
     p = subprocess.run(
         [SWAY / "swaymsg", "-r", "-t", "get_tree"],
@@ -112,6 +195,8 @@ def inspect(sway, completed=None, extra=None):
         check=True,
     )
     windows = list(views(json.loads(p.stdout)))
+    if audit is not None:
+        audit.record(windows)
     if completed is None:
         return windows
     for v in windows:
@@ -269,6 +354,57 @@ def read(log):
     return os.pread(log.fileno(), 1024 * 1024, 0).decode("utf8", "replace")
 
 
+def start_policy(resources, sway, log, args):
+    """Use one real game-sized Wayland launcher surface in both test arms."""
+
+    def spawn(command, **env):
+        child = subprocess.Popen(
+            command,
+            env=dict(os.environ, **env),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+        )
+        resources.callback(stop, child)
+        return child
+
+    def wait(child, ready):
+        until = time.monotonic() + 4
+        while child.poll() is None and time.monotonic() < until:
+            if ready():
+                return
+            time.sleep(0.04)
+        raise RuntimeError("private focus fixture did not start: " + read(log)[-440:])
+
+    launcher = spawn([APP / "odin3-present", "120", "8", "4"], AURORA_PROBE_HOLD="1")
+    wait(launcher, lambda: '"stationary":true' in read(log))
+    monitor = spawn(
+        [
+            APP / "odin3-focus-probe",
+            "--ignored",
+            "--exact",
+            "private_focus",
+            "--nocapture",
+        ],
+        TEST_SWAY_PID=str(sway.pid),
+        TEST_LAUNCHER_PID=str(launcher.pid),
+        TEST_CONTROL=str(int(args.no_correction)),
+    )
+    wait(monitor, lambda: (RUNTIME / "focus-listening").is_file())
+    return launcher, monitor
+
+
+def returned(windows, launcher):
+    return (
+        len(windows) == 1
+        and windows[0].get("pid") == launcher.pid
+        and windows[0].get("app_id") == "org.aurora.Odin3Present"
+        and windows[0].get("shell") == "xdg_shell"
+        and windows[0].get("focused")
+        and windows[0].get("fullscreen_mode") == 1
+    )
+
+
 def inside(args):
     require(
         os.geteuid() != 0
@@ -312,12 +448,19 @@ mv /tmp/run/ready.tmp /tmp/run/ready
         tempfile.TemporaryFile() as compositor,
         tempfile.TemporaryFile() as out,
         tempfile.TemporaryFile() as err,
+        tempfile.TemporaryFile() as policy_log,
+        contextlib.ExitStack() as resources,
     ):
         sway = subprocess.Popen(
             [SWAY / "sway", "-c", config], stdout=compositor, stderr=compositor, env=env
         )
         try:
             ready(sway, args)
+            if args.focus_probe:
+                launcher, monitor = start_policy(resources, sway, policy_log, args)
+                require(
+                    returned(inspect(sway), launcher), "no foreground fixture launcher"
+                )
             cmd, guest = environment(args)
             t0 = time.monotonic()
             child = subprocess.Popen(
@@ -325,19 +468,29 @@ mv /tmp/run/ready.tmp /tmp/run/ready
             )
             seen = set()
             completed = set()
+            audit = FocusAudit() if args.focus_audit else None
             extra = set()
             procs = set()
             count = 0
+            streak = 0
+            losses = 0
+            expected = "xdg_shell" if args.display == "wayland" else "xwayland"
             try:
                 while child.poll() is None and time.monotonic() - t0 < 32:
                     names = inventory()
                     procs.update(names)
-                    current = inspect(sway, completed, extra)
+                    current = inspect(sway, completed, None if audit else extra, audit)
                     if current:
                         info.setdefault(
                             "first_window_s", round(time.monotonic() - t0, 3)
                         )
                         seen.update(current)
+                        if current == [(expected, 1920, 1080, True, True)]:
+                            streak += 1
+                        else:
+                            if streak >= 3:
+                                losses += 1
+                            streak = 0
                         count += 1
                     time.sleep(0.12)
                 info.update(
@@ -345,12 +498,25 @@ mv /tmp/run/ready.tmp /tmp/run/ready
                     run_s=round(time.monotonic() - t0, 3),
                     windows=sorted(seen),
                     samples=count,
+                    focus_streak=streak,
+                    focus_losses=losses,
                 )
             finally:
                 stop(child)
             time.sleep(0.26)
+            if args.focus_probe:
+                require(monitor.poll() is None, "focus observer ended early")
+                info["returned"] = returned(inspect(sway), launcher)
+                info["corrections"] = read(policy_log).count("focus probe correction")
+                info["policy"] = "control" if args.no_correction else "test"
+                stop(monitor)
+                stop(launcher)
+                time.sleep(0.14)
             info["remaining"] = len(inspect(sway))
-            info["other_views"] = sorted(extra)[:10]
+            if audit:
+                info["focus_changes"] = audit.changes
+            else:
+                info["other_views"] = sorted(extra)[:10]
             info["subprocesses"] = sorted(
                 procs.intersection(
                     {
@@ -374,12 +540,14 @@ mv /tmp/run/ready.tmp /tmp/run/ready
                 )
                 if line.startswith(("sdl ", "d3d11 ", "error ", "missing "))
             ]
-            expected = "xdg_shell" if args.display == "wayland" else "xwayland"
             info["ok"] = bool(
                 info["code"] == 0
                 and info["remaining"] == 0
-                and any(
-                    v[0] == expected and v[1:] == (1920, 1080, True, True) for v in seen
+                and streak >= 3
+                and losses == 0
+                and (
+                    not args.focus_probe
+                    or (info["returned"] and info["corrections"] <= 1)
                 )
                 and any(
                     line.startswith(("d3d11 presented=180", "sdl submitted=180"))
@@ -428,11 +596,12 @@ mv /tmp/run/ready.tmp /tmp/run/ready
                         )
                     )
                 ][-11:]
-            if not info["ok"]:
+            if not info["ok"] and not audit:
                 info["diagnostic"] = [
                     s[:160] for s in (read(out) + "\n" + raw).splitlines() if s
                 ][-10:]
         finally:
+            resources.close()
             stop(sway)
             if "ok" not in info:
                 print(read(compositor)[-500:], file=sys.stderr)
@@ -449,7 +618,23 @@ def main():
     p.add_argument("--vulkan", action="store_true")
     p.add_argument("--fex-override", choices=("drm", "drm,GL", "drm,GL,Vulkan"))
     p.add_argument("--inside", action="store_true")
-    p.add_argument("--debug", action="store_true")
+    logging = p.add_mutually_exclusive_group()
+    logging.add_argument("--debug", action="store_true")
+    logging.add_argument(
+        "--focus-audit",
+        action="store_true",
+        help="summarize private sample views without recording titles, paths or IDs",
+    )
+    logging.add_argument(
+        "--focus-probe",
+        action="store_true",
+        help="check the test-only Rust focus observer and a synthetic fullscreen launcher",
+    )
+    p.add_argument(
+        "--no-correction",
+        action="store_true",
+        help="same launch and observer with automatic game correction disabled",
+    )
     p.add_argument("--no-xalia", action="store_true")
     p.add_argument(
         "--coexist",
@@ -457,6 +642,9 @@ def main():
         help="expose private X11 and Wayland sockets together, with the runtime input defaults",
     )
     args = p.parse_args()
+    if args.no_correction and not args.focus_probe:
+        p.error("--no-correction requires --focus-probe")
+    args.focus_audit |= args.focus_probe
     return inside(args) if args.inside else outer(args)
 
 

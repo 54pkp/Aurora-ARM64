@@ -1,0 +1,358 @@
+//! Sway applies its tiling fullscreen rule to the console too. Correct only
+//! an unambiguous split inside one Aurora launch. Never rank a title, class,
+//! arbitrary foreground process, or raw window count as the main game.
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+const MAX_WINDOWS: usize = 64;
+const STARTUP: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct View {
+    pub id: u64,
+    pub pid: u32,
+}
+impl View {
+    fn from(v: &Value) -> Option<Self> {
+        let id = v["id"].as_u64().filter(|&n| n > 0 && n <= i32::MAX as u64)?;
+        let pid = v["pid"].as_u64().filter(|&n| (2..=i32::MAX as u64).contains(&n))? as u32;
+        Some(Self { id, pid })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Process {
+    scope: String,
+    started: u64,
+    console: bool,
+}
+
+fn launch_scope(cgroup: &str, launcher: u32) -> Option<&str> {
+    if launcher < 2 || cgroup.len() > 4096 {
+        return None;
+    }
+    let mut entries = cgroup.lines().filter_map(|s| s.strip_prefix("0::/"));
+    let path = entries.next()?;
+    if entries.next().is_some() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    let (slice, leaf) = path.rsplit_once('/')?;
+    if slice.split('/').any(|p| p.ends_with(".scope")) {
+        return None;
+    }
+    // Match launch::odin_scoped_command exactly. A prefix, parent scope,
+    // arbitrary numeric suffix or another running Aurora isn't sufficient.
+    let (app, owner) = leaf
+        .strip_prefix("app-aurora-game")?
+        .strip_suffix(".scope")?
+        .split_once('-')?;
+    let id = app.parse::<u32>().ok()?;
+    (id != 0 && id.to_string() == app && owner == launcher.to_string()).then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn process(pid: u32, launcher: u32) -> Option<Process> {
+    identify(pid, launcher, |group, _| launch_scope(group, launcher).map(str::to_owned))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn identify(pid: u32, launcher: u32, scope: impl FnOnce(&str, &str) -> Option<String>) -> Option<Process> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    if pid <= 1 || pid == launcher {
+        return None;
+    }
+    let path = format!("/proc/{pid}");
+    // SAFETY: geteuid has no preconditions.
+    if fs::metadata(&path).ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let stamp = || {
+        let raw = fs::read_to_string(format!("{path}/stat")).ok()?;
+        // comm may contain spaces and parentheses. starttime is field 22.
+        let tail = raw.rsplit_once(") ")?.1;
+        if tail.starts_with("Z ") || tail.starts_with("X ") {
+            return None;
+        }
+        tail.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
+    };
+    let started = stamp()?;
+    let group = fs::read_to_string(format!("{path}/cgroup")).ok()?;
+    let comm = fs::read_to_string(format!("{path}/comm")).ok()?;
+    let scope = scope(&group, &comm)?;
+    let console = is_console(&comm);
+    (started == stamp()?).then_some(Process { scope, started, console })
+}
+
+fn is_console(comm: &str) -> bool {
+    ["conhost.exe", "wineconsole.exe"]
+        .iter()
+        .any(|n| comm.trim_end_matches('\n').eq_ignore_ascii_case(n))
+}
+
+#[derive(Debug)]
+struct Mapped {
+    view: View,
+    process: Process,
+    mapped: Instant,
+    fullscreen: bool,
+    // Only the companion which actually interrupted a fullscreen game may
+    // restore it. A game may deliberately switch to a window between maps.
+    covered: Option<View>,
+    corrected: bool,
+}
+
+fn recent(game: &Mapped, console: &Mapped, now: Instant) -> bool {
+    now.saturating_duration_since(game.mapped.max(console.mapped)) <= STARTUP
+        && (now.saturating_duration_since(game.mapped) <= STARTUP || console.covered == Some(game.view))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reason {
+    Console { game: View, console: View },
+    Return { game: View },
+}
+
+impl Reason {
+    fn game(self) -> View {
+        match self {
+            Self::Console { game, .. } | Self::Return { game } => game,
+        }
+    }
+}
+
+pub(super) struct Watch<F> {
+    launcher: u32,
+    identify: F,
+    mapped: HashMap<u64, Mapped>,
+    #[cfg(test)]
+    pub fixture_launcher: bool,
+}
+
+impl<F: Fn(u32) -> Option<Process>> Watch<F> {
+    pub(super) fn new(launcher: u32, identify: F) -> Self {
+        Self {
+            launcher,
+            identify,
+            mapped: HashMap::new(),
+            #[cfg(test)]
+            fixture_launcher: false,
+        }
+    }
+
+    /// Only a new mapping or a fullscreen transition during that mapping's
+    /// bounded startup may initiate a console correction. Focus changes are
+    /// deliberately ignored, including user choices after a repair.
+    pub(super) fn event(&mut self, event: &Value, now: Instant) -> Option<Reason> {
+        let window = &event["container"];
+        let view = View::from(window)?;
+        if view.pid == self.launcher {
+            return None;
+        }
+        match event["change"].as_str()? {
+            "new" => {
+                self.mapped.remove(&view.id);
+                if self.mapped.len() >= MAX_WINDOWS {
+                    return None;
+                }
+                let process = (self.identify)(view.pid)?;
+                let covered = self
+                    .mapped
+                    .values()
+                    .find(|w| w.fullscreen && !w.process.console && w.process.scope == process.scope)
+                    .map(|w| w.view);
+                self.mapped.insert(
+                    view.id,
+                    Mapped {
+                        view,
+                        process,
+                        mapped: now,
+                        fullscreen: false,
+                        covered,
+                        corrected: false,
+                    },
+                );
+            }
+            "fullscreen_mode" => {
+                let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
+                if window["fullscreen_mode"] == 1 {
+                    previous.fullscreen = true;
+                    return None;
+                }
+                previous.fullscreen = false;
+                if window["fullscreen_mode"] != 0 {
+                    return None;
+                }
+            }
+            "close" => {
+                let old = self.mapped.remove(&view.id).filter(|w| w.view == view)?;
+                let mut rest = self.mapped.values();
+                let game = rest.next()?;
+                if rest.next().is_some()
+                    || game.process.console
+                    || old.covered != Some(game.view)
+                    || game.process.scope != old.process.scope
+                {
+                    return None;
+                }
+                return Some(Reason::Return { game: game.view });
+            }
+            _ => return None,
+        }
+        let mut it = self.mapped.values();
+        let (a, b) = (it.next()?, it.next()?);
+        if it.next().is_some() {
+            return None;
+        }
+        let (game, console) = if a.process.console { (b, a) } else { (a, b) };
+        if game.process.console
+            || !console.process.console
+            || console.corrected
+            || game.view.pid == console.view.pid
+            || game.process.scope != console.process.scope
+            || !recent(game, console, now)
+        {
+            return None;
+        }
+        Some(Reason::Console {
+            game: game.view,
+            console: console.view,
+        })
+    }
+
+    fn still_owned(&self, view: View) -> Option<&Mapped> {
+        let w = self.mapped.get(&view.id)?;
+        (w.view == view && (self.identify)(view.pid)? == w.process).then_some(w)
+    }
+
+    /// Validate the scene after the compositor has committed initial
+    /// window sizing. Never promote a floating surface, transient, secondary
+    /// workspace or unknown window. The stock policy remains in those cases.
+    pub(super) fn select(&self, root: &Value, reason: Reason, now: Instant) -> Option<View> {
+        let game = reason.game();
+        let main = self.still_owned(game)?;
+        let console = match reason {
+            Reason::Console { console, .. } => {
+                let helper = self.still_owned(console)?;
+                if helper.corrected || !recent(main, helper, now) {
+                    return None;
+                }
+                Some(console)
+            }
+            Reason::Return { .. } => None,
+        };
+        let mut views = Vec::new();
+        scene(root, None, &mut views)?;
+        if views.len() != 2 + usize::from(console.is_some()) {
+            return None;
+        }
+        let (workspace, _) = *views.first()?;
+        let output = workspace["output"].as_str()?;
+        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
+            return None;
+        }
+        let mut launcher = false;
+        let mut target = None;
+        let mut helper = None;
+        let mut focused = None;
+        for (ws, view) in views {
+            if !std::ptr::eq(ws, workspace) || !eligible(view) {
+                return None;
+            }
+            let key = View::from(view)?;
+            if view["focused"].as_bool()? && (view["visible"] != true || focused.replace(key).is_some()) {
+                return None;
+            }
+            if key.pid == self.launcher && !launcher && view["shell"] == "xdg_shell" && view["app_id"] == self.launcher_app_id() {
+                if view["fullscreen_mode"] != 0 {
+                    return None;
+                }
+                launcher = true;
+            } else if key == game && target.is_none() {
+                target = Some(view);
+            } else if Some(key) == console && helper.is_none() {
+                helper = Some(view);
+            } else {
+                return None;
+            }
+        }
+        let target = target?;
+        if !launcher || target["fullscreen_mode"] != 0 || size(&target["geometry"])? != (1920, 1080) {
+            return None;
+        }
+        if let Some(aux) = helper {
+            let (w, h) = size(&aux["geometry"])?;
+            if w >= 1920 || h >= 1080 || (focused? != game && focused != console) {
+                return None;
+            }
+        } else if focused? != game || console.is_some() {
+            return None;
+        }
+        Some(game)
+    }
+
+    pub(super) fn launcher_app_id(&self) -> &'static str {
+        #[cfg(test)]
+        if self.fixture_launcher {
+            return "org.aurora.Odin3Present";
+        }
+        "SteamInRust"
+    }
+
+    pub(super) fn consume(&mut self, reason: Reason) {
+        if let Reason::Console { console, .. } = reason
+            && let Some(w) = self.mapped.get_mut(&console.id)
+        {
+            w.corrected = true;
+        }
+    }
+}
+
+fn size(value: &Value) -> Option<(u64, u64)> {
+    Some((
+        value["width"].as_u64().filter(|&n| n > 0)?,
+        value["height"].as_u64().filter(|&n| n > 0)?,
+    ))
+}
+
+fn eligible(v: &Value) -> bool {
+    if v["type"] != "con" || v["sticky"] == true || v["urgent"] == true || !matches!(v["fullscreen_mode"].as_u64(), Some(0 | 1)) {
+        return false;
+    }
+    match v["shell"].as_str() {
+        Some("xdg_shell") => true,
+        Some("xwayland") => {
+            let p = &v["window_properties"];
+            p.is_object()
+                && p.get("transient_for").is_some_and(Value::is_null)
+                && p["window_role"].is_null()
+                && (p["window_type"].is_null() || p["window_type"] == "normal")
+        }
+        _ => false,
+    }
+}
+
+fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'a Value, &'a Value)>) -> Option<()> {
+    if v["type"] == "workspace" {
+        workspace = Some(v)
+    }
+    if !v["floating_nodes"].as_array().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    if !v["pid"].is_null() || v["shell"].is_string() || v["window"].is_number() {
+        if found.len() >= 3 {
+            return None;
+        }
+        found.push((workspace?, v));
+    }
+    for child in v["nodes"].as_array().into_iter().flatten() {
+        scene(child, workspace, found)?
+    }
+    Some(())
+}
+
+#[cfg(test)]
+#[path = "focus/tests.rs"]
+mod tests;
