@@ -1,0 +1,102 @@
+{
+  "schema": "odin3-hdr-observations-v1",
+  "scope": "fixture",
+  "output": "DSI-1",
+  "hz": 120,
+  "source": "sdr-gamma22-native",
+  "path": "plane",
+  "buffer": [1920, 1080],
+  "wl_transform": 0,
+  "frames": [
+    {
+      "feedback": [10, 1000000000, 15],
+      "flip": [10, 1000000000, 257, 47, 301, 8],
+      "direct": true,
+      "planes": [
+        {
+          "t_ns": 1000001000,
+          "type": "primary",
+          "crtc": 257,
+          "panel_crtc": 257,
+          "plane": 47,
+          "fb": 301,
+          "stable": true,
+          "rotation_mask": 8,
+          "buffer": [1920, 1080],
+          "fourcc": "AR24",
+          "modifier": "0x0500000000000001",
+          "source_xywh": [0, 0, 1920, 1080],
+          "origin": [0, 0],
+          "destination": [1080, 1920]
+        }
+      ],
+      "color": {
+        "flip": [10, 1000000000, 257, 47, 301, 8],
+        "pipeline": 71,
+        "bypass": [false, false],
+        "lut_sha256": "165de87e0bfe806cd2ce57fd385245a9ac03c3f6bae380f0400d8fc8d3721b97",
+        "metadata": null
+      }
+    },
+    {
+      "feedback": [11, 1008333000, 15],
+      "flip": [11, 1008333000, 257, 47, 302, 8],
+      "direct": true,
+      "planes": [
+        {
+          "t_ns": 1008334000,
+          "type": "primary",
+          "crtc": 257,
+          "panel_crtc": 257,
+          "plane": 47,
+          "fb": 302,
+          "stable": true,
+          "rotation_mask": 8,
+          "buffer": [1920, 1080],
+          "fourcc": "AR24",
+          "modifier": "0x0500000000000001",
+          "source_xywh": [0, 0, 1920, 1080],
+          "origin": [0, 0],
+          "destination": [1080, 1920]
+        }
+      ],
+      "color": {
+        "flip": [11, 1008333000, 257, 47, 302, 8],
+        "pipeline": 71,
+        "bypass": [false, false],
+        "lut_sha256": "165de87e0bfe806cd2ce57fd385245a9ac03c3f6bae380f0400d8fc8d3721b97",
+        "metadata": null
+      }
+    },
+    {
+      "feedback": [12, 1016666000, 15],
+      "flip": [12, 1016666000, 257, 47, 301, 8],
+      "direct": true,
+      "planes": [
+        {
+          "t_ns": 1016667000,
+          "type": "primary",
+          "crtc": 257,
+          "panel_crtc": 257,
+          "plane": 47,
+          "fb": 301,
+          "stable": true,
+          "rotation_mask": 8,
+          "buffer": [1920, 1080],
+          "fourcc": "AR24",
+          "modifier": "0x0500000000000001",
+          "source_xywh": [0, 0, 1920, 1080],
+          "origin": [0, 0],
+          "destination": [1080, 1920]
+        }
+      ],
+      "color": {
+        "flip": [12, 1016666000, 257, 47, 301, 8],
+        "pipeline": 71,
+        "bypass": [false, false],
+        "lut_sha256": "165de87e0bfe806cd2ce57fd385245a9ac03c3f6bae380f0400d8fc8d3721b97",
+        "metadata": null
+      }
+    }
+  ]
+}
