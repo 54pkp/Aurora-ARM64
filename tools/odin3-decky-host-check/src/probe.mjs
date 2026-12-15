@@ -19,8 +19,12 @@ function Panel() {
     const replay = (id, type) => post({type, id, method: "apply_probe", args: ["伪造", 99]});
     // Capture only the real JS request watchdog for a synthetic expiry.
     // No production timeout or native permission is overridden.
-    let expire;
-    const expireProbe = () => expire?.();
+    let expire, expiring = false;
+    const expireProbe = () => {
+      if (!expire) return;
+      expiring = true;
+      expire();
+    };
     api.addEventListener("expire_probe",expireProbe);
     api.addEventListener("progress", onProgress);
     api.addEventListener("check_duplicate", replay);
@@ -38,7 +42,14 @@ function Panel() {
         first = apply("拒绝", 7);
       } finally {window.setTimeout=timer;}
       try { await first; }
-      catch (e) { refused = e.message === "Not approved"; }
+      catch (e) {
+        if (expiring) {
+          if (e.message !== "Decky request timed out. Check the result before retrying.") throw e;
+          if (!dismounted) setState("watchdog");
+          return;
+        }
+        refused = e.message === "Not approved";
+      }
       if (!refused) throw new Error("refusal");
       const [receipt, event] = await Promise.all([apply("确认", 7), progress]);
       if (receipt.text !== "确认回执" || event.label !== "事件" || event.seq !== 17) throw new Error("receipt");
@@ -55,7 +66,7 @@ function Panel() {
   const cells = success ? Array.from(state + state[0] + "\uFFFD") : [];
   return h("div", {style:{position:"fixed", inset:0, backgroundColor:"#101923", margin:0, padding:0}},
     h("div", {style:{position:"absolute", left:0, top:0, height:40, width:480,
-      backgroundColor:success ? "#1c9958" : state ? "#be2333" : "#245686"}}),
+      backgroundColor:success ? "#1c9958" : state === "watchdog" ? "#e7af3c" : state ? "#be2333" : "#245686"}}),
     cells.map((text,i) => h("span",{key:i, style:{
       position:"absolute",display:"block",textAlign:"center",left:28+52*i,top:72,width:52,height:64,
       lineHeight:"64px",fontFamily:"'Noto Sans CJK SC', 'Noto Sans CJK TC', sans-serif",

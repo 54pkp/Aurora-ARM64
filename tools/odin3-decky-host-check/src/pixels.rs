@@ -6,7 +6,13 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
-fn inspect(img: &ColorImage, png: bool) -> Result<Option<Value>> {
+#[derive(Clone, Copy)]
+pub enum Target {
+    Receipt { png: bool },
+    Cancel,
+}
+
+fn inspect(img: &ColorImage, target: Target) -> Result<Option<Value>> {
     if img.size != [W as usize, H as usize] {
         return Err("frame dimensions");
     }
@@ -14,6 +20,13 @@ fn inspect(img: &ColorImage, png: bool) -> Result<Option<Value>> {
     if band.r() > 140 && band.g() < 80 {
         return Err("synthetic rejection or event mismatch");
     }
+    let Target::Receipt { png } = target else {
+        // Only the explicit synthetic watchdog rejection paints this band.
+        let cancelled = band.r().abs_diff(0xe7) <= 8
+            && band.g().abs_diff(0xaf) <= 8
+            && band.b().abs_diff(0x3c) <= 8;
+        return Ok(cancelled.then(|| json!({"size":img.size,"cancelled":true})));
+    };
     if !(band.g() > 120 && band.r() < 80 && band.b() < 140) {
         return Ok(None);
     }
@@ -72,12 +85,12 @@ fn inspect(img: &ColorImage, png: bool) -> Result<Option<Value>> {
     Ok(Some(report))
 }
 
-pub async fn wait(slot: &Mutex<Option<ColorImage>>, png: bool) -> Result<Value> {
+pub async fn wait(slot: &Mutex<Option<ColorImage>>, target: Target) -> Result<Value> {
     let wait = async {
         loop {
             let frame = slot.lock().unwrap().take();
             if let Some(img) = frame
-                && let Some(report) = inspect(&img, png)?
+                && let Some(report) = inspect(&img, target)?
             {
                 return Ok(report);
             }

@@ -53,6 +53,20 @@ class PreflightTests(unittest.TestCase):
             result.stdout = out
             self.assertNotIn("private", str(driver["failed_case"](result)))
 
+    def test_cancel_timing_is_scoped_and_never_includes_raw_messages(self):
+        result = SimpleNamespace(
+            stdout=b'{"failure":"renderer or disposal"}', returncode=1,
+            stderr=(b"running-case=replayed_service\ncancel-frame-ms=999\n"
+                    b"running-case=watchdog_cancel\nfirst-review-ms=37742\n"
+                    b"cancel-ms=37800\ncancel-frame-ms=private\ncancel-back-ms=12345678\n"
+                    b"renderer status: Some(Err(Exited))\ncontroller-ms=39759\n"),
+        )
+        self.assertEqual(driver["failed_case"](result), {
+            "status": "failed", "stage": "watchdog_cancel", "failure": "renderer or disposal",
+            "code": 1, "renderer": "Some(Err(Exited))", "first-review-ms": 37742,
+            "cancel-ms": 37800, "controller-ms": 39759,
+        })
+
 
 class DriverTests(unittest.TestCase):
     def setUp(self):
@@ -267,7 +281,8 @@ class DriverTests(unittest.TestCase):
             good,
             idle("replayed_call", rejected_duplicate="call"),
             idle("replayed_service", rejected_duplicate="service"),
-            idle("watchdog_cancel", watchdog=True, back=True),
+            idle("watchdog_cancel", watchdog=True, back=True,
+                 cancel_frame={"size": [480, 256], "cancelled": True}),
         ]
         verify({"passed": True, "cases": cases})
         for broken in ([], [{}] * 5, cases[:4], cases[::-1]):
@@ -280,6 +295,9 @@ class DriverTests(unittest.TestCase):
             (cases[0]["wire"], {"calls": 1}),
             (cases[3], {"dismounted": False}),
             (cases[4], {"watchdog": False}),
+            (cases[4], {"cancel_frame": None}),
+            (cases[4]["cancel_frame"], {"size": [480, 255]}),
+            (cases[4]["cancel_frame"], {"cancelled": 1}),
             (cases[4]["wire"], {"calls": 1}),
             (good["frame"], {"label": "�"}),
         ]:

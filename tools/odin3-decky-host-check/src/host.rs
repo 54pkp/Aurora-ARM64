@@ -77,7 +77,7 @@ async fn drive(
             review(&mut events, 2, "确认").await?;
             send(&actions, Action::Decide(2, true))?;
             send(&actions, Action::Decide(2, true))?; // already consumed
-            let image = pixels::wait(&frames, png).await?;
+            let image = pixels::wait(&frames, pixels::Target::Receipt { png }).await?;
             send(
                 &actions,
                 Action::Page(json!({"action":"key","data":"back"})),
@@ -100,6 +100,16 @@ async fn drive(
                 return Err("JS cancellation not seen by controller");
             }
             send(&actions, Action::Decide(1, true))?;
+            if crate::tcg() {
+                eprintln!("cancel-ms={}", started.elapsed().as_millis());
+            }
+            // The JS timer posts cancel before its Promise rejects. Keep the
+            // stale decision immediate, then verify the rejection actually
+            // reached the real compositor before requesting Back.
+            let image = pixels::wait(&frames, pixels::Target::Cancel).await?;
+            if crate::tcg() {
+                eprintln!("cancel-frame-ms={}", started.elapsed().as_millis());
+            }
             send(
                 &actions,
                 Action::Page(json!({"action":"key","data":"back"})),
@@ -107,9 +117,12 @@ async fn drive(
             if !matches!(events.recv().await, Some(Notice::Back)) {
                 return Err("cannot go back after timeout");
             }
+            if crate::tcg() {
+                eprintln!("cancel-back-ms={}", started.elapsed().as_millis());
+            }
             actions.closed().await;
             Ok((
-                json!({"watchdog":true,"pending_revoked":true,"back":true}),
+                json!({"watchdog":true,"pending_revoked":true,"back":true,"cancel_frame":image}),
                 None,
             ))
         }

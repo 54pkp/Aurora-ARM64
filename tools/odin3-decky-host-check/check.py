@@ -404,12 +404,13 @@ def failed_case(result):
     ):
         message = data["failure"]
     report = {"status": "failed", "stage": stage, "failure": message, "code": result.returncode}
+    tail = result.stderr.rsplit(b"running-case=", 1)[-1].splitlines()
     if message == "renderer or disposal":
         states = ("None", "Some(Err(Unavailable))", "Some(Err(Command))", "Some(Err(Protocol))",
                   "Some(Err(Frame))", "Some(Err(Timeout))", "Some(Err(Exited))", "Some(Err(Cancelled))")
-        tail = result.stderr.rsplit(b"running-case=", 1)[-1].splitlines()
         report["renderer"] = next((s for s in states if b"renderer status: " + s.encode() in tail), "other")
-        for token in (b"controller-ms", b"first-review-ms"):
+    if message == "renderer or disposal" or stage == "watchdog_cancel":
+        for token in (b"controller-ms", b"first-review-ms", b"cancel-ms", b"cancel-frame-ms", b"cancel-back-ms"):
             for raw in tail:
                 name, _, val = raw.partition(b"=")
                 if name == token and val.isdigit() and 1 <= len(val) <= 7:
@@ -455,6 +456,7 @@ def verify_result(web):
             raise ValueError("authorization remained active")
     good = cases[1]
     frame = good.get("frame")
+    cancel_frame = cases[4].get("cancel_frame")
     if not (
         good.get("back") is True
         and good.get("reopened_id_isolated") is True
@@ -467,6 +469,9 @@ def verify_result(web):
         and cases[2].get("rejected_duplicate") == "call"
         and cases[3].get("rejected_duplicate") == "service"
         and cases[4].get("watchdog") is True
+        and isinstance(cancel_frame, dict)
+        and cancel_frame.get("size") == [480, 256]
+        and cancel_frame.get("cancelled") is True
         and cases[4].get("back") is True
     ):
         raise ValueError("missing user interaction or duplicate rejection")
