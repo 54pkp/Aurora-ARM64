@@ -207,6 +207,18 @@ def check_frame(data):
 MOUNT = {"type": "mounted", "routeCount": 1, "alwaysRender": False}
 
 
+def message_hint(item):
+    # Limit failure reports to protocol tags and the bridge's exception classes.
+    # A JS exception or notification can contain the entire input.
+    kind = item.get("type")
+    if kind == "error":
+        error = item.get("message")
+        if error in ("RuntimeError", "TypeError", "ImportError", "ValueError", "KeyError", "OSError"):
+            return "bridge-" + error
+        return "unclassified-error"
+    return kind if kind in ("mounted", "keyboard", "warning", "service", "call", "close", "back") else "other"
+
+
 async def drive(reader, writer, report):
     report.update(stage="mount", frames=0, commands=0, messages=0)
     counts = dict(opens=0, revoked=0, cancelled=0, chinese_commits=0, stale_ignored=0)
@@ -237,7 +249,9 @@ async def drive(reader, writer, report):
         item = await receive()
         need(item is not None, "early-exit")
         # JSON canonicalisation also distinguishes true from 1.
-        need(wire(item) == wire(expected), "unexpected-message")
+        if wire(item) != wire(expected):
+            report["message_hint"] = message_hint(item)
+            raise Failure("unexpected-message")
         if item["type"] == "keyboard":
             counts["revoked" if item.get("cancel") else "opens"] += 1
 
@@ -396,6 +410,10 @@ async def simulate(report):
          == ["bwrap-error", "mount", "path-lib", "read-only", "sandbox"], "mount-diagnostic-redaction")
     need(diagnostic_tags(b"bwrap: setting up uid map: Invalid argument")
          == ["bwrap-error", "invalid", "sandbox", "uid-map"], "namespace-diagnostic-redaction")
+    need(message_hint({"type": "error", "message": "RuntimeError"}) == "bridge-RuntimeError",
+         "exception-class")
+    need(message_hint({"type": "error", "message": "sensitive"}) == "unclassified-error"
+         and message_hint({"type": ["sensitive"]}) == "other", "message-redaction")
     steps = plan()
     # Independent digest of the ordered keyboard exchange, including the
     # extra old-ID reply before the valid Chinese commit.

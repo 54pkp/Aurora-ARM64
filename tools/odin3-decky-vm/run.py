@@ -58,8 +58,11 @@ def verify(root):
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("missing package digest")
     results = Results(digest)
+    kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    print("ARM64 guest acceleration", "KVM" if kvm else "TCG", flush=True)
     cmd = ["/usr/bin/qemu-system-aarch64", "-nodefaults", "-no-user-config", "-no-reboot",
-           "-machine", "virt,accel=tcg,gic-version=3", "-cpu", "max", "-smp", "3", "-m", "5120",
+           "-machine", "virt,gic-version=3", "-accel", "kvm" if kvm else "tcg,thread=multi,tb-size=256",
+           "-cpu", "host" if kvm else "cortex-a72", "-smp", "3", "-m", "5120",
            "-nic", "none", "-display", "none", "-monitor", "none", "-serial", "stdio",
            "-kernel", "Image", "-initrd", "root.cpio",
            "-append", "console=ttyAMA0 rdinit=/init panic=1 quiet"]

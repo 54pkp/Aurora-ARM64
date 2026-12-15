@@ -57,8 +57,8 @@ def main():
         return 2
     emit("package", {"ok": True, "digest": digest})
     py = ["/usr/bin/python3", "-I", "-B"]
-    basic = run("blank", [*py, "keyboard/diagnose.py", str(HOST)],
-                seconds=65, env=dict(ENV, GITHUB_ACTIONS="true"))
+    basic = run("blank", [*py, "keyboard/diagnose.py", str(HOST), "--tcg"],
+                seconds=200, env=dict(ENV, GITHUB_ACTIONS="true"))
     data = report("blank", basic, keyboard)
     if data is not None:
         emit("blank", {"ok": basic.returncode == 0 and data.get("ok") is True,
@@ -69,7 +69,7 @@ def main():
     data = report("keyboard", keys, keyboard)
     if data is not None:
         result = {k: data[k] for k in ("commands", "messages", "frames", "error", "stage",
-                  "runtime_hints", "renderer_status", "tcg", "protected_fields", "protected_requests") if k in data}
+                  "runtime_hints", "renderer_status", "message_hint", "tcg", "protected_fields", "protected_requests") if k in data}
         result["ok"] = (keys.returncode == 0 and data.get("ok") is True
                         and data.get("webkit") == "passed" and data.get("host_js_sha256") == digest
                         and data.get("protected_fields") == 13 and data.get("protected_requests") == 0)

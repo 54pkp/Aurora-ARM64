@@ -106,7 +106,7 @@ jobs:
   fedora-webkit:
     if: ${{ inputs.fedora_vm }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "3"
     steps:
@@ -176,4 +176,4 @@ jobs:
           sha256sum "$root/packaged/libexec/decky/host.js" | cut -d ' ' -f 1 > "$root/digest"
           (cd "$root/stage" && sha256sum -c SHA256SUMS)
           (cd "$work/payload" && find init opt -print0 | cpio --quiet --null -o --owner=0:0 -H newc) >> "$work/root.cpio"
-          timeout --kill-after=10s 13m python3 -u -I -B "$tool/run.py" "$work"
+          timeout --kill-after=10s 19m python3 -u -I -B "$tool/run.py" "$work"

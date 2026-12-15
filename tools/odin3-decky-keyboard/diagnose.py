@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-STAGES = ("private", "nested", "gi", "gtk", "bus", "window", "session", "view",
+STAGES = ("private", "nested", "gi-import", "gtk-version", "web-version", "gi", "gtk", "bus", "window", "session", "view",
           "present", "load", "finished", "closed")
 
 
@@ -27,6 +27,7 @@ def blank_view():
             or os.environ.get("XDG_RUNTIME_DIR") != "/tmp/run"
             or os.environ.get("GDK_BACKEND") != "broadway" or os.geteuid() == 0):
         return 2
+    simulated = sys.stdin.buffer.read(4) == b"tcg\n"
     marker("private")
     # WebKit launches subprocesses in a second namespace. Test the ability to
     # start one independently of Gtk. Never opt out of the WebKit sandbox.
@@ -41,8 +42,11 @@ def blank_view():
         return 3
     marker("nested")
     import gi
+    marker("gi-import")
     gi.require_version("Gtk", "4.0")
+    marker("gtk-version")
     gi.require_version("WebKit", "6.0")
+    marker("web-version")
     from gi.repository import Gio, GLib, Gtk, WebKit
     marker("gi")
     Gtk.init()
@@ -78,7 +82,7 @@ def blank_view():
     marker("present")
     web.load_html("<!doctype html><title>Aurora</title><p>Ready</p>", "https://aurora.invalid/")
     marker("load")
-    GLib.timeout_add_seconds(10, stop)
+    GLib.timeout_add_seconds(65 if simulated else 10, stop)
     if not complete:
         loop.run()
     window.destroy()
@@ -107,8 +111,9 @@ def diagnose():
         bad = result(0, b"private\nsecret\nclosed\n", b"bwrap: uid map secret", check)
         assert not bad["ok"] and bad["stages"] == ["private"] and "secret" not in json.dumps(bad)
         return 0
+    simulated = sys.argv[2:] == ["--tcg"]
     if (sys.platform != "linux" or os.getuid() != os.geteuid() or os.getuid() == 0
-            or len(sys.argv) != 2 or os.environ.get("GITHUB_ACTIONS") != "true"):
+            or len(sys.argv) != (3 if simulated else 2) or os.environ.get("GITHUB_ACTIONS") != "true"):
         return 2
     launcher, _ = check["package"](Path(sys.argv[1]).absolute(), None)
     with tempfile.TemporaryDirectory(prefix="blank-") as scratch:
@@ -119,7 +124,7 @@ def diagnose():
         (root / "host.js").write_bytes(b"")
         try:
             p = subprocess.run([str(root / "start-host")], cwd="/", capture_output=True,
-                               stdin=subprocess.DEVNULL, timeout=22, check=False,
+                               input=b"tcg\n" if simulated else b"", timeout=155 if simulated else 22, check=False,
                                env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"})
             report = result(p.returncode, p.stdout, p.stderr, check)
         except subprocess.TimeoutExpired as exc:
