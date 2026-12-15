@@ -246,14 +246,42 @@ fn configure(cmd: &mut Command, route: Choice, what: Support, profile: Option<&P
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplaySession {
+    OdinWayland,
+    GamescopeDisplay,
+    Other,
+}
+
+// Both dedicated launchers accept empty display names. Match that policy
+// only in an active Odin login, preserving other desktops and probes.
+fn classify_session(odin: bool, wayland: Option<&std::ffi::OsStr>, gamescope: Option<&std::ffi::OsStr>, probe: bool) -> DisplaySession {
+    let dedicated = odin && !probe && wayland.is_some_and(|name| !name.is_empty());
+    match gamescope {
+        Some(name) if !dedicated || !name.is_empty() => DisplaySession::GamescopeDisplay,
+        _ if dedicated => DisplaySession::OdinWayland,
+        _ => DisplaySession::Other,
+    }
+}
+
+fn current_session() -> DisplaySession {
+    classify_session(
+        env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1"),
+        env::var_os("WAYLAND_DISPLAY").as_deref(),
+        env::var_os("GAMESCOPE_WAYLAND_DISPLAY").as_deref(),
+        env::var_os("AURORA_WAYLAND_PROBE").is_some(),
+    )
+}
+
+pub fn gamescope_display_present() -> bool {
+    current_session() == DisplaySession::GamescopeDisplay
+}
+
 pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
     let route = choice(app.app_id);
     if app.app_id == 0
         || route == Choice::Unchanged
-        || env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
-        || env::var_os("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty())
-        || env::var_os("AURORA_WAYLAND_PROBE").is_some()
-        || env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || current_session() != DisplaySession::OdinWayland
         || (route == Choice::Xwayland && env::var_os("DISPLAY").is_none_or(|s| s.is_empty()))
     {
         return;
@@ -276,6 +304,29 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn empty_gamescope_marker_in_dedicated_wayland_login_keeps_display_policy() {
+        use std::ffi::OsStr;
+        use DisplaySession::*;
+        let none = None;
+        let empty = Some(OsStr::new(""));
+        let gs = Some(OsStr::new("gamescope-0"));
+        for name in ["wayland-1", "aurora-odin-0"] {
+            let wl = Some(OsStr::new(name));
+            assert_eq!(classify_session(true, wl, none, false), OdinWayland);
+            assert_eq!(classify_session(true, wl, empty, false), OdinWayland);
+            assert_eq!(classify_session(true, wl, gs, false), GamescopeDisplay);
+            assert_eq!(classify_session(false, wl, empty, false), GamescopeDisplay);
+            assert_eq!(classify_session(false, wl, none, false), Other);
+            assert_ne!(classify_session(true, wl, empty, true), OdinWayland);
+            assert_eq!(classify_session(true, wl, none, true), Other);
+        }
+        for missing in [none, empty] {
+            assert_ne!(classify_session(true, missing, empty, false), OdinWayland);
+            assert_eq!(classify_session(true, missing, none, false), Other);
+        }
+    }
 
     fn config(choice: Choice, support: Support, profile: Option<&Path>, reserved: &[&str]) -> BTreeMap<String, String> {
         let mut c = Command::new("/not-run");

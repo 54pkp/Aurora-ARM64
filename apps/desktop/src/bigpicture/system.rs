@@ -419,10 +419,7 @@ impl SystemMonitor {
 fn detect_session_label() -> String {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
-            || std::env::var("XDG_CURRENT_DESKTOP")
-                .is_ok_and(|v| v.to_ascii_lowercase().contains("gamescope"))
-        {
+        if gamescope_session() {
             return "Gamescope".into();
         }
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -530,7 +527,11 @@ fn deck_override() -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 fn gamescope_session() -> bool {
-    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+    #[cfg(target_arch = "aarch64")]
+    let marker = client::odin_display::gamescope_display_present();
+    #[cfg(not(target_arch = "aarch64"))]
+    let marker = std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some();
+    marker
         || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.to_ascii_lowercase().contains("gamescope"))
 }
 
