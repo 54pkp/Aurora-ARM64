@@ -477,14 +477,15 @@ impl Library {
                 client::set_app_overlay(app, s.overlay_on);
             }
         });
+        use crate::bigpicture::game_language::label;
         let langs = owned.map(client::game_language::choices).unwrap_or_default();
-        if !langs.is_empty() {
+        if !langs.is_empty() || !s.language.is_empty() {
             section(ui, t, t!("Language"), t!("Which language to download for this game."), |ui| {
-                let current = if s.language.is_empty() { t!("Keep game language").to_string() } else { s.language.clone() };
+                let current = if s.language.is_empty() { t!("Keep game language") } else { label(&s.language) };
                 egui::ComboBox::from_id_salt(("game-lang", app)).selected_text(current).width(240.0).show_ui(ui, |ui| {
                     ui.selectable_value(&mut s.language, String::new(), t!("Keep game language"));
                     for l in &langs {
-                        ui.selectable_value(&mut s.language, l.clone(), l);
+                        ui.selectable_value(&mut s.language, l.clone(), label(l));
                     }
                 });
             });

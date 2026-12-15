@@ -21,6 +21,7 @@ pub struct ManageState {
     cache_key: Option<(AppId, Option<PathBuf>, u64, Option<u64>, usize, bool)>,
     probed_at: Option<Instant>,
     pub installed_build: (u64, String),
+    pub installed_language: Option<String>,
     pub installed_depots: Vec<local::manage::InstalledDepot>,
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
@@ -57,6 +58,7 @@ impl ManageState {
         self.probed_at = Some(Instant::now());
         if let Some(g) = installed {
             self.installed_build = local::manage::installed_build(g);
+            self.installed_language = client::ipc::manifest_info(g.app_id, &g.install_dir).0;
             self.installed_depots = local::manage::installed_depots(g);
             self.move_targets = libraries
                 .iter()
@@ -65,6 +67,7 @@ impl ManageState {
                 .collect();
         } else {
             self.installed_build = (0, "public".into());
+            self.installed_language = None;
             self.installed_depots.clear();
             self.move_targets.clear();
         }
@@ -178,6 +181,21 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         with_library(f.app, f.actions, |lib, _| lib.set_game_overlay(id, !snap.overlay_on));
     }
     y += row_step;
+
+    if !snap.language.is_empty() || bp.manage.installed_language.is_some() || owned.as_ref().is_some_and(|app| {
+        !app.supported_languages.is_empty() || !client::game_language::choices(app).is_empty()
+    }) {
+        let target = if snap.language.is_empty() { bp.manage.installed_language.as_deref() } else { Some(snap.language.as_str()) };
+        let status = target.map(super::game_language::label).unwrap_or_else(|| t!("Keep game language")).to_owned();
+        if compact_row(
+            bp, ui, f, Id::unique(("bp-manage-language", id)),
+            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+            icons::GLOBE, t!("Game language"), &status,
+        ).activated {
+            bp.open(Page::GameLanguage(id), f.now);
+        }
+        y += row_step;
+    }
 
     if installed.is_some() && !f.app.demo {
         #[cfg(target_os = "linux")]

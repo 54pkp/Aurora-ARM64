@@ -84,6 +84,7 @@ class Trial(unittest.TestCase):
             "--screens",
             "--control",
             "--color",
+            "--language",
             "--virtual-hz=60",
         ):
             with (

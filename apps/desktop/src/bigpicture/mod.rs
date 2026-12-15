@@ -8,6 +8,7 @@
 //! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
 
 mod focus;
+pub(crate) mod game_language;
 mod input;
 pub mod login;
 mod manage;
@@ -75,6 +76,8 @@ pub(crate) enum Page {
     Tab(Tab),
     Game(AppId),
     GameManage(AppId),
+    GameLanguage(AppId),
+    LanguageUpdate(game_language::Update),
     Controller(AppId),
     Notifications,
     #[cfg(target_os = "linux")]
@@ -1367,7 +1370,7 @@ impl BigPicture {
             }
         }
 
-        if let Page::Game(id) | Page::GameManage(id) = self.page() {
+        if let Page::Game(id) | Page::GameManage(id) | Page::GameLanguage(id) = self.page() {
             let e = since(ui, self.page_since, 0.7);
             let rect = paint::grow(screen, 1.0 + (1.0 - e) * 0.04);
             let artwork = paint::faded(ui, screen, since(ui, self.page_since, 0.35));

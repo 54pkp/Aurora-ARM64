@@ -17,6 +17,15 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
             apps.push(app(id, name));
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use crate::bigpicture::odin::language_probe;
+        if language_probe::enabled() && local.games.is_empty() {
+            let mut title = app(language_probe::APP, "Aurora Demo");
+            title.supported_languages = language_probe::LANGUAGES.iter().map(|key| (*key).to_owned()).collect();
+            apps.push(title);
+        }
+    }
     // Windows and Linux builds, so the install dialog offers the choice
     // (`--page=library --arg=install:413150`).
     if let Some(a) = apps.iter_mut().find(|a| a.app_id == 413150) {

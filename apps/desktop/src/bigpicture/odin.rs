@@ -12,6 +12,7 @@ mod bridge;
 pub(crate) use bridge::guard;
 mod damage;
 mod gate;
+pub(crate) mod language_probe;
 mod plumber;
 
 #[derive(Default)]
@@ -37,11 +38,12 @@ enum ProbeEvent {
     Key(Press),
     LsfgFixture,
     PanelInfo,
+    Language(bool),
     Preview(&'static str),
 }
 
 // A small, one-way test port inside the disposable demo namespace only.
-// Only Home and allowlisted no-write preview controls can be activated.
+// Only Home, allowlisted previews and the ephemeral language fixture can be activated.
 // No general confirm, text, account access, network, or system bus.
 fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     use std::{env, os::unix::net::UnixDatagram, path::Path};
@@ -57,6 +59,7 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     {
         return None;
     }
+    let language = language_probe::enabled();
     let fixture = env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home");
     let panel = env::var("AURORA_COLOR_FIXTURE").as_deref() == Ok("1")
         && !Path::new("/dev/dri/card1").exists() && Path::new("/app/color.json").is_file();
@@ -76,6 +79,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
                         b"sysmem" => "sysmem",
                         _ => "review",
                     })
+                } else if language && matches!(&buf[..len],b"lang" | b"lang-up") {
+                    ProbeEvent::Language(&buf[..len] == b"lang-up")
                 } else if panel && &buf[..len] == b"panel" {
                     ProbeEvent::PanelInfo
                 } else if fixture && &buf[..len] == b"lsfg" {
@@ -336,6 +341,7 @@ impl Drawer {
                 Page::Tab(Tab::Downloads) => "downloads",
                 Page::Tab(Tab::Store) => "store",
                 Page::Settings => "settings",
+                Page::GameManage(language_probe::APP) | Page::GameLanguage(language_probe::APP) if probe => language_probe::label(bp,app,actions),
                 _ => "page",
             })
         } else {
@@ -465,6 +471,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         && drawer.sheet.quick_access.as_mut().is_some_and(|q| q.preview_action(action))
                     {
                         drawer.dirty = true;
+                    }
+                }
+                ProbeEvent::Language(up) => {
+                    if let Some(drawer) = &mut state.drawer {
+                        if up { language_probe::previous(drawer); } else { language_probe::advance(drawer); }
                     }
                 }
                 ProbeEvent::PanelInfo => {

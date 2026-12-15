@@ -4086,7 +4086,7 @@ impl Online {
         let install_dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
         let (language, beta, build_id) = crate::ipc::manifest_info(app_id, &install_dir);
         let ui_language = crate::ipc::steam_ui_language().unwrap_or_else(|| "english".into());
-        let languages = crate::game_language::resolve(self.apps.get(&app_id), "", language.as_deref(), Some(&ui_language));
+        let languages = crate::game_language::for_runtime(self.apps.get(&app_id), language.as_deref(), Some(&ui_language));
         let me = self.personas.get(&self.me);
         Session {
             app_id,

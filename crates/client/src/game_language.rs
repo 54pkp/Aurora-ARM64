@@ -47,18 +47,73 @@ pub(crate) fn declared(common: &vdf::Obj) -> Vec<String> {
     result
 }
 
+/// Language IDs accepted by the client API, distinct from store-only
+/// support flags. https://partner.steamgames.com/doc/store/localization/languages
+pub const PLATFORM: &[&str] = &[
+    "arabic",
+    "bulgarian",
+    "schinese",
+    "tchinese",
+    "czech",
+    "danish",
+    "dutch",
+    "english",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hungarian",
+    "indonesian",
+    "italian",
+    "japanese",
+    "koreana",
+    "malay",
+    "norwegian",
+    "polish",
+    "portuguese",
+    "brazilian",
+    "romanian",
+    "russian",
+    "spanish",
+    "latam",
+    "swedish",
+    "thai",
+    "turkish",
+    "ukrainian",
+    "vietnamese",
+];
+
+pub fn platform_key(language: &str) -> bool {
+    PLATFORM.contains(&language)
+}
+
+/// Languages declared for the game but not selectable through Steamworks.
+pub fn in_game_only(app: &OwnedApp) -> Vec<String> {
+    let mut result = Vec::new();
+    for raw in &app.supported_languages {
+        if let Some(id) = token(raw)
+            && !platform_key(&id)
+        {
+            insert(&mut result, &id);
+        }
+    }
+    result
+}
+
 /// Options for the game, including titles that share a single content depot.
 pub fn choices(app: &OwnedApp) -> Vec<String> {
     let mut list = Vec::new();
     for lang in &app.supported_languages {
         insert(&mut list, lang);
     }
+    list.retain(|id| platform_key(id));
     if list.is_empty() {
         for d in &app.depots {
             if d.dlc_app.is_none() && !d.shared_install && d.is_global_realm() && !d.low_violence && !d.manifests.is_empty() {
                 insert(&mut list, &d.language);
             }
         }
+        list.retain(|id| platform_key(id));
     }
     list
 }
@@ -94,6 +149,15 @@ pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, 
     });
     insert(&mut available, &current);
     Selection { current, available }
+}
+
+/// Existing installs may predate the current table or use custom content
+/// tags. Leave those download preferences intact without exposing a
+/// store-only tag as a Steamworks language. No metadata is written here.
+pub fn for_runtime(app: Option<&OwnedApp>, installed: Option<&str>, steam_ui: Option<&str>) -> Selection {
+    let game = installed.and_then(token).filter(|s| platform_key(s));
+    let ui = steam_ui.and_then(token).filter(|s| platform_key(s));
+    resolve(app, "", game.as_deref(), ui.as_deref())
 }
 
 #[cfg(test)]
@@ -151,6 +215,24 @@ mod tests {
         assert_eq!(declared(info.obj("common").unwrap()), ["japanese", "schinese"]);
         let legacy = vdf::parse(r#""common" { "languages" { "danish" "1" "dutch" "0" } }"#).unwrap();
         assert_eq!(declared(legacy.obj("common").unwrap()), ["danish"]);
+    }
+
+    #[test]
+    fn game_language_store_only_is_visible_but_never_sent_to_the_api() {
+        let app = title(&["welsh", "arabic", "irish", "schinese", "welsh", "bad,tag", "english"]);
+        assert_eq!(in_game_only(&app), ["welsh", "irish"]);
+        assert_eq!(choices(&app), ["arabic", "schinese", "english"]);
+        let runtime = for_runtime(Some(&app), Some("welsh"), Some("irish"));
+        assert_eq!(runtime.current, "english");
+        assert!(!runtime.available.iter().any(|id| id == "welsh"));
+        assert_eq!(resolve(Some(&app), "", Some("welsh"), None).current, "welsh");
+        assert_eq!(for_runtime(Some(&app), Some("ARABIC"), None).current, "arabic");
+        assert_eq!(for_runtime(None, Some("fr"), Some("zh-TW")).current, "english");
+        assert_eq!(PLATFORM.len(), 31);
+        assert_eq!(
+            PLATFORM.iter().collect::<std::collections::HashSet<_>>().len(),
+            PLATFORM.len()
+        );
     }
 
     #[test]

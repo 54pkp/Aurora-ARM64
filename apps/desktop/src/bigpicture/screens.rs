@@ -41,6 +41,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Tab(Tab::Friends) => friends(bp, ui, f, top),
         Page::Game(id) => game(bp, ui, f, top, id),
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
+        Page::GameLanguage(id) => super::game_language::page(bp, ui, f, top, id),
+        Page::LanguageUpdate(update) => super::game_language::confirm(bp, ui, f, top, update),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
         Page::Notifications => notifications(bp, ui, f, top),
         #[cfg(target_os = "linux")]

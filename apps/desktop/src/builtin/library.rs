@@ -49,10 +49,12 @@ struct GameSettings {
     cloud_off: bool,
 }
 
-fn game_download_language(explicit: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> String {
-    let previous = installed.and_then(|game| client::ipc::manifest_info(game.app_id, &game.install_dir).0);
-    let ui = if previous.is_none() && explicit.is_empty() { client::ipc::steam_ui_language() } else { None };
-    client::game_language::resolve(app, explicit, previous.as_deref(), ui.as_deref()).current
+fn game_download_preferences(language: &str, branch: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> (String, String) {
+    let (previous, beta, _) = installed.map(|g| client::ipc::manifest_info(g.app_id, &g.install_dir)).unwrap_or_default();
+    let ui = if previous.is_none() && language.is_empty() { client::ipc::steam_ui_language() } else { None };
+    let current = client::game_language::resolve(app, language, previous.as_deref(), ui.as_deref()).current;
+    let branch = if !branch.is_empty() { branch.to_owned() } else if !beta.is_empty() { beta } else { "public".into() };
+    (current, branch)
 }
 
 impl Default for GameSettings {
@@ -3170,15 +3172,16 @@ impl Library {
     /// the installed one, else Windows).
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) {
         let s = self.games.get(&id).cloned().unwrap_or_default();
-        let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
+        let installed = ctx.local.games.iter().find(|g| g.app_id == id && library.as_ref().is_none_or(|root| &g.library == root));
+        let library = library.or_else(|| installed.map(|g| g.library.clone())).or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
-        let language = game_download_language(&s.language, ctx.local.games.iter().find(|g| g.app_id == id), owned);
+        let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
         ctx.send(Command::Install(client::download::InstallRequest {
             app_id: id,
             library,
             steam_root,
-            branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
+            branch,
             language,
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
@@ -5487,6 +5490,30 @@ mod themed_library_tests {
     use super::*;
 
     #[test]
+    fn game_language_saved_preference_only_applies_to_the_selected_title() {
+        let mut library = Library::default();
+        library.set_game_language(42, "schinese");
+        let saved: Saved = serde_json::from_str(&library.save().unwrap()).unwrap();
+        assert_eq!(saved.games[&42].language, "schinese");
+        assert!(!saved.games.contains_key(&43));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("steamapps/common/game");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join("steamapps/appmanifest_42.acf");
+        let text = r#""AppState" { "UserConfig" { "language" "japanese" "BetaKey" "preview" } }"#;
+        std::fs::write(&file, text).unwrap();
+        let game = InstalledGame {
+            app_id: 42, name: "Game".into(), install_dir: dir, library: tmp.path().into(), size_on_disk: 1024,
+            last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let prefs = |lang: &str, version: &str| game_download_preferences(lang, version, Some(&game), None);
+        assert_eq!(prefs("", ""), ("japanese".into(), "preview".into()));
+        assert_eq!(prefs(&saved.games[&42].language, ""), ("schinese".into(), "preview".into()));
+        assert_eq!(prefs("", "public"), ("japanese".into(), "public".into()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
     fn importing_shortcuts_keeps_existing_entries_and_distinct_profiles() {
         let mut library = Library::default();
         let first = local::shortcuts::Shortcut {
@@ -5909,6 +5936,7 @@ impl Library {
             auto_update: s.map_or(0, |g| g.auto_update),
             background: s.map_or(0, |g| g.background),
             branch: s.map(|g| g.branch.clone()).unwrap_or_default(),
+            language: s.map(|g| g.language.clone()).unwrap_or_default(),
             disabled_dlc: s.map(|g| g.disabled_dlc.clone()).unwrap_or_default(),
             enabled_dlc: s.map(|g| g.enabled_dlc.clone()).unwrap_or_default(),
             uninstalling: self.uninstalling.contains_key(&id),
@@ -5987,6 +6015,13 @@ impl Library {
 
     pub(crate) fn set_game_background_downloads(&mut self, id: AppId, mode: u8) {
         self.games.entry(id).or_default().background = mode.min(2);
+    }
+
+    /// Only change Aurora's saved preference. Installing content is a separate action.
+    pub(crate) fn set_game_language(&mut self, id: AppId, language: &str) {
+        if language.is_empty() || client::game_language::platform_key(language) {
+            self.games.entry(id).or_default().language = language.to_owned();
+        }
     }
 
     pub(crate) fn set_game_branch(&mut self, id: AppId, branch: String) {
@@ -6089,6 +6124,7 @@ pub(crate) struct GameManageSnapshot {
     pub auto_update: u8,
     pub background: u8,
     pub branch: String,
+    pub language: String,
     pub disabled_dlc: BTreeSet<AppId>,
     pub enabled_dlc: BTreeSet<AppId>,
     pub uninstalling: bool,
