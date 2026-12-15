@@ -199,7 +199,7 @@ impl Extension for Profile {
                         ui.label(w::text_bold(t!("Couldn't open this profile"), 18.0, t.text));
                         ui.label(w::text(i18n::tr_dyn(&e), 13.5, t.text_dim));
                         if w::button(ui, &t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                            crate::links::open_http(&format!("https://steamcommunity.com/id/{vanity}/"));
+                            crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/id/{vanity}/"));
                         }
                     });
                     return;
@@ -563,7 +563,7 @@ impl Profile {
                         Link::Page(page, arg) => ctx.navigate(page, arg),
                         Link::Section(s) => ctx.navigate("profile", Some(format!("{id}/{}", s.slug()))),
                         Link::Web(url) => {
-                            crate::links::open_http(&url);
+                            crate::links::open_page(ui.ctx(), &url);
                         }
                     }
                 }

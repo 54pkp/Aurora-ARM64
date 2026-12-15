@@ -37,6 +37,14 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         });
     });
     ui.add_space(12.0);
+    if have && io.state.achievement_refresh_failed.contains(&app) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(w::text(t!("Couldn't refresh achievements. Showing previous results."), 13.0, t.text_dim));
+            if io.state.online() && w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
+            }
+        });
+    }
     let mine = match io.state.achievement_list.get(&app) {
         None => return w::loading(ui, t, &t!("Loading achievements…")),
         Some(Err(e)) => {

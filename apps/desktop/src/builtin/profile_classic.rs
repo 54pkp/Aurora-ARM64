@@ -116,7 +116,7 @@ impl Profile {
                                             ctx.navigate("profile", Some("edit".into()));
                                         }
                                     } else if w::button(ui, t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        crate::links::open_http(&format!("https://steamcommunity.com/profiles/{id}"));
+                                        crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/profiles/{id}"));
                                     }
                                     if w::button(ui, t, Some(icons::COPY), t!("Copy SteamID"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                         ui.ctx().copy_text(id.to_string());

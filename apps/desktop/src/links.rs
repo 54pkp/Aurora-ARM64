@@ -48,6 +48,70 @@ pub fn open_http(url: &str) -> bool {
     open::that_detached(parsed.as_str()).is_ok()
 }
 
+/// Explicit website buttons only. Keep the user's page open on handoff failure.
+pub fn open_page(ctx: &egui::Context, url: &str) {
+    handoff(ctx, url, false);
+}
+
+pub fn open_support(ctx: &egui::Context, url: &str) {
+    handoff(ctx, url, true);
+}
+
+fn page_url(raw: &str, support: bool) -> Option<reqwest::Url> {
+    let parsed = validate_http_url(raw)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || raw.contains('\\') || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if support && (parsed.scheme() != "https" || parsed.host_str() != Some("help.steampowered.com") || parsed.port().is_some()) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn handoff(ctx: &egui::Context, raw: &str, support: bool) {
+    let Some(url) = page_url(raw, support) else {
+        return page_error(ctx, i18n::t!("This web link is invalid or not allowed."));
+    };
+    // A detached launch can succeed even if the desktop opener subsequently exits
+    // with an error. Wait off the UI thread, with bounded outstanding launches.
+    static BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            BUSY.fetch_sub(1, Relaxed);
+        }
+    }
+    if BUSY.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err() {
+        return page_error(ctx, i18n::t!("The browser is still opening. Try again later."));
+    }
+    let permit = Permit;
+    let notify = ctx.clone();
+    let worker = std::thread::Builder::new().name("web-handoff".into()).spawn(move || {
+        let _permit = permit;
+        if open::that(url.as_str()).is_err() {
+            page_error(&notify, i18n::t!("Couldn't open the browser. Check your default browser and try again."));
+        }
+    });
+    if worker.is_err() {
+        page_error(ctx, i18n::t!("Couldn't open the browser. Check your default browser and try again."));
+    }
+}
+
+fn page_error_id() -> egui::Id {
+    egui::Id::unique("web-handoff-error")
+}
+
+fn page_error(ctx: &egui::Context, message: &'static str) {
+    // Keep no URL, browser output, account data or automatic retry in UI state.
+    ctx.data_mut(|d| d.insert_temp(page_error_id(), message));
+    ctx.request_repaint();
+}
+
+pub fn take_page_error(ctx: &egui::Context) -> Option<&'static str> {
+    ctx.data_mut(|d| d.remove_temp(page_error_id()))
+}
+
 /// The page in Aurora a Steam web link stands for, if Aurora has one:
 /// profiles (`/profiles/<id>` and custom `/id/<name>` URLs), store pages,
 /// and the community pages the hub shows (workshop, guides, discussions…).
@@ -1060,6 +1124,18 @@ mod tests {
         assert_eq!(in_app("steam://openurl/https://steamcommunity.com/profiles/76561197999984396"), expected);
         assert!(!is_aurora_link("steam://url/SteamIDPage/not-an-id"));
         assert!(!is_aurora_link("steam://openurl/https://example.org/"));
+    }
+
+    #[test]
+    fn browser_handoff_rejects_invalid_or_misdirected_support_links() {
+        assert!(page_url("https://help.steampowered.com/en/wizard/HelpRequests", true).is_some());
+        assert!(page_url("https://example.invalid/docs", false).is_some());
+        for raw in ["https://help.steampowered.com.invalid/", "http://help.steampowered.com/", "https://help.steampowered.com:8443/"] {
+            assert!(page_url(raw, true).is_none());
+        }
+        for raw in ["file:///tmp/a", "steam://openurl/https://example.invalid/", "https://name@example.invalid/", "https://example.invalid/a\\b"] {
+            assert!(page_url(raw, false).is_none());
+        }
     }
 
     #[test]

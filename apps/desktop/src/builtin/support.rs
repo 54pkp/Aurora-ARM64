@@ -14,11 +14,27 @@ const HELP: &str = "https://help.steampowered.com/en/wizard/";
 
 #[derive(Default)]
 pub struct Support {
+    owner: Option<model::SteamId>,
     game: Option<AppId>,
     search: String,
     open_ticket: Option<String>,
     requested: bool,
+    listing: bool,
     asked: std::collections::HashSet<String>,
+}
+
+fn can_read(ctx: &Ctx) -> bool {
+    ctx.state.steam_id != 0 && ctx.state.account != "demo" && ctx.state.online()
+}
+
+impl Support {
+    fn request_list(&mut self, ctx: &mut Ctx) {
+        if can_read(ctx) && !self.listing {
+            self.requested = true;
+            self.listing = true;
+            ctx.send(Command::LoadSupportTickets);
+        }
+    }
 }
 
 impl Extension for Support {
@@ -35,14 +51,31 @@ impl Extension for Support {
         self.game = arg.and_then(|a| a.strip_prefix("game:")).and_then(|a| a.parse().ok());
         // "ticket:HTGDW5X4C6B4HT" (from a notification) opens that request.
         self.open_ticket = arg.and_then(|a| a.strip_prefix("ticket:")).map(String::from);
-        self.requested = false;
+        self.requested = self.listing;
+    }
+
+    fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
+        if super::community_home::viewer_changed(&mut self.owner, event) {
+            *self = Self { owner: self.owner, ..Self::default() };
+        }
+        match event {
+            client::Event::SupportTickets(_) => self.listing = false,
+            client::Event::SupportTicket { id, .. } => {
+                self.asked.remove(id);
+            }
+            client::Event::Link(link) if *link != client::Link::Online => {
+                self.listing = false;
+                self.requested = false;
+                self.asked.clear();
+            }
+            _ => {}
+        }
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
-        if !self.requested && ctx.state.steam_id != 0 {
-            self.requested = true;
-            ctx.send(Command::LoadSupportTickets);
+        if !self.requested {
+            self.request_list(ctx);
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             w::centered(ui, 1100.0, 28.0, |ui| {
@@ -143,7 +176,7 @@ impl Support {
             ];
             for (icon, title, sub, path) in topics {
                 if option(ui, t, icon, title, sub, true) {
-                    crate::links::open_http(&format!("{HELP}{path}"));
+                    crate::links::open_support(ui.ctx(), &format!("{HELP}{path}"));
                 }
                 ui.add_space(4.0);
             }
@@ -223,7 +256,7 @@ impl Support {
             }
             ui.add_space(4.0);
             if option(ui, t, icons::INFO, t!("Other problems with this game"), t!("Steam Support's help for this game"), true) {
-                crate::links::open_http(&format!("{HELP}HelpWithGame/?appid={app}"));
+                crate::links::open_support(ui.ctx(), &format!("{HELP}HelpWithGame/?appid={app}"));
             }
         });
     }
@@ -234,12 +267,15 @@ impl Support {
                 ui.label(w::text_bold(t!("Your support requests"), 17.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0).clicked() {
-                        ctx.send(Command::LoadSupportTickets);
+                        self.request_list(ctx);
                     }
                 });
             });
             ui.add_space(6.0);
             match &ctx.state.support_tickets {
+                None if !can_read(ctx) => {
+                    ui.label(w::text(t!("You're offline"), 13.0, t.text_dim));
+                }
                 None => {
                     for _ in 0..3 {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -274,9 +310,6 @@ impl Support {
                         let color = if tk.open { t.online } else { t.text_faint };
                         p.text(pos2(r.right() - 8.0, r.top() + 18.0), Align2::RIGHT_CENTER, &tk.status, w::font_semibold(11.5), color);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&tk.title).clicked() {
-                            if !ctx.state.support_messages.contains_key(&tk.id) {
-                                ctx.send(Command::LoadSupportTicket { id: tk.id.clone(), url: tk.url.clone() });
-                            }
                             self.open_ticket = Some(tk.id.clone());
                         }
                     }
@@ -284,7 +317,7 @@ impl Support {
             }
             ui.add_space(6.0);
             if ui.link(w::text(format!("{}  {}", icons::EXTERNAL, t!("All requests on Steam Support")), 12.5, t.accent)).clicked() {
-                crate::links::open_http(&format!("{HELP}HelpRequests"));
+                crate::links::open_support(ui.ctx(), &format!("{HELP}HelpRequests"));
             }
         });
     }
@@ -292,14 +325,9 @@ impl Support {
     fn conversation(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: &str) {
         // Notifications give the code without dashes; the list has them.
         let plain = |s: &str| s.replace('-', "");
-        let ticket = ctx.state.support_tickets.as_ref().and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|x| plain(&x.id) == plain(id))).cloned();
-        let id = ticket.as_ref().map(|tk| tk.id.clone()).unwrap_or_else(|| id.to_string());
-        let id = id.as_str();
-        if let Some(tk) = &ticket {
-            if !ctx.state.support_messages.contains_key(&tk.id) && self.asked.insert(tk.id.clone()) {
-                ctx.send(Command::LoadSupportTicket { id: tk.id.clone(), url: tk.url.clone() });
-            }
-        }
+        let code = plain(id);
+        let ticket = ctx.state.support_tickets.as_ref().and_then(|r| r.as_ref().ok())
+            .and_then(|l| l.iter().find(|x| !code.is_empty() && plain(&x.id) == code)).cloned();
         ui.horizontal(|ui| {
             if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Back"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 self.open_ticket = None;
@@ -308,26 +336,57 @@ impl Support {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if tk.open { t!("Reply on Steam Support") } else { t!("Open on Steam Support") };
                     if w::button(ui, t, Some(icons::EXTERNAL), label, w::Kind::Secondary, w::Size::Sm).clicked() {
-                        crate::links::open_http(&tk.url);
+                        crate::links::open_support(ui.ctx(), &tk.url);
                     }
                 });
             }
         });
         ui.add_space(8.0);
-        if let Some(tk) = &ticket {
-            ui.label(w::text_bold(&tk.title, 22.0, t.text));
-            ui.label(w::text(format!("{} · {} · {}", tk.area, tk.status, tk.id), 13.0, t.text_dim));
-            ui.add_space(12.0);
+        if self.open_ticket.is_none() {
+            return;
         }
-        match ctx.state.support_messages.get(id) {
-            None => {
-                for _ in 0..2 {
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
-                    w::skeleton(ui, t, r.shrink2(vec2(0.0, 6.0)), t.corner());
+        let Some(tk) = ticket else {
+            if !can_read(ctx) {
+                ui.label(w::text(t!("You're offline"), 13.0, t.text_dim));
+            } else if self.listing {
+                ui.spinner();
+            } else {
+                ui.label(w::text(t!("This support request is unavailable."), 14.0, t.text_dim));
+                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    self.request_list(ctx);
                 }
+            }
+            return;
+        };
+        ui.label(w::text_bold(&tk.title, 22.0, t.text));
+        ui.label(w::text(format!("{} · {} · {}", tk.area, tk.status, tk.id), 13.0, t.text_dim));
+        ui.add_space(12.0);
+        let online = can_read(ctx);
+        let messages = ctx.state.support_messages.get(&tk.id);
+        let pending = self.asked.contains(&tk.id);
+        let retryable = matches!(messages, Some(Err(_))) || matches!(messages, Some(Ok(m)) if m.is_empty());
+        let retry = retryable && online && !pending
+            && w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked();
+        if online && (messages.is_none() || retry) && self.asked.insert(tk.id.clone()) {
+            ctx.send(Command::LoadSupportTicket { id: tk.id, url: tk.url });
+            ui.spinner();
+            return;
+        }
+        match messages {
+            None if !online => {
+                ui.label(w::text(t!("You're offline"), 13.0, t.text_dim));
+            }
+            None => {
+                ui.spinner();
+            }
+            Some(_) if pending => {
+                ui.spinner();
             }
             Some(Err(e)) => {
                 ui.label(w::text(i18n::tr_dyn(e), 13.0, t.text_faint));
+            }
+            Some(Ok(messages)) if messages.is_empty() => {
+                ui.label(w::text(t!("No readable messages. Open the request on Steam Support."), 14.0, t.text_dim));
             }
             Some(Ok(messages)) => {
                 let width = ui.available_width();
@@ -343,7 +402,12 @@ impl Support {
                             let who = if m.from_steam { format!("{}  {}", icons::SHIELD, m.header) } else { m.header.clone() };
                             ui.label(w::text_semibold(who, 12.5, if m.from_steam { t.accent } else { t.text_dim }));
                             ui.add_space(6.0);
-                            crate::builtin::store::blocks(ui, t, &store::html::parse(&m.html), width - 40.0);
+                            let blocks = store::html::parse(&m.html);
+                            if blocks.is_empty() {
+                                ui.label(w::text(t!("No readable messages. Open the request on Steam Support."), 14.0, t.text_dim));
+                            } else {
+                                crate::builtin::store::blocks(ui, t, &blocks, width - 40.0);
+                            }
                         });
                     ui.add_space(10.0);
                 }

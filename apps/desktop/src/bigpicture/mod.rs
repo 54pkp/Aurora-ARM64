@@ -345,7 +345,7 @@ pub struct BigPicture {
     /// The game whose art the background should show this frame.
     bg_want: Option<AppId>,
     game_backdrop: Option<String>,
-    /// Achievement lists asked for this session.
+    /// Outstanding achievement requests, released on reply so evicted lists can reload.
     asked: HashSet<AppId>,
     /// Sliding highlight under the selected tab.
     tab_pill: Option<Rect>,
@@ -532,6 +532,9 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account(my_id);
+        if let client::Event::Achievements { app_id, .. } = event {
+            self.asked.remove(app_id);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.event(event);
         self.profile.on_event(event, client, my_id, actions);

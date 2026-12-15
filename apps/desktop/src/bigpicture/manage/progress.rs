@@ -157,6 +157,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn library_manage_failure_returns_to_selected_game() {
+        use crate::bigpicture::{BigPicture, Page, Tab, focus::Place};
+        use client::{Event, State};
+        use egui::{Id, Rect, pos2, vec2};
+
+        // Model a visible control on two frames: acquire focus, then press A.
+        let ctx = egui::Context::default();
+        let activate = |bp: &mut BigPicture, key: Id| {
+            let rect = Rect::from_min_size(pos2(12.0, 12.0), vec2(120.0, 48.0));
+            for press in [false, true] {
+                let _ = ctx.run_ui(Default::default(), |ui| {
+                    bp.focus.begin(ui, None, press);
+                    let other = rect.translate(vec2(0.0, 64.0));
+                    assert!(!bp.focus.item(ui, key.with("other"), other, ui.clip_rect(), Place::Page).activated);
+                    let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page);
+                    assert_eq!(hit.activated, press);
+                    bp.focus.end(&[key], key);
+                });
+            }
+        };
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let mut state = State::default();
+        let id = 71u32;
+        let tile = Id::unique(("bp-lib", id));
+        let manage = Id::unique(("bp-game-manage", id));
+        assert!(bp.navigate(&ctx, "library", None));
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        activate(&mut bp, tile);
+        bp.open(Page::Game(id), 1.0);
+        assert_eq!(bp.page(), Page::Game(id));
+        activate(&mut bp, manage);
+        bp.open(Page::GameManage(id), 2.0);
+        let Page::GameManage(selected) = bp.page() else { panic!("expected Manage") };
+        bp.manage.refresh_if_needed(selected, None, &[], false);
+        assert_eq!(bp.manage.app_id, Some(id));
+
+        // No move or held request. A failure belongs only to its own game.
+        let summary = |s: &State| {
+            let index = s.download_queue.iter().position(|app| *app == selected);
+            Summary::read(None, s.downloads.get(&selected), None, index)
+        };
+        let failed = |app_id| Event::Download(DownloadStatus {
+            app_id,
+            phase: DownloadPhase::Failed,
+            ..Default::default()
+        });
+        state.apply(&failed(72));
+        assert_eq!(summary(&state), None);
+        state.apply(&Event::DownloadQueue(vec![72, id]));
+        assert_eq!(summary(&state), Some(Summary::Queued(2)));
+        state.apply(&Event::DownloadQueue(vec![72]));
+        state.apply(&failed(id));
+        assert_eq!(summary(&state), Some(Summary::Incomplete));
+        assert!(summary(&state).unwrap().opens_downloads());
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Game(id));
+        assert_eq!(bp.focus.current, Some(manage));
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert_eq!(bp.focus.current, Some(tile));
+    }
+
+    #[test]
     fn move_precedes_old_results_and_never_offers_download_actions() {
         let old = DownloadStatus {
             phase: DownloadPhase::Failed,

@@ -629,7 +629,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         }
         let (r, hit) = button(bp, ui, f, Id::unique(("bp-prof-web", id)), pos2(bx, y), 0.0, Some(icons::EXTERNAL), t!("View on Steam"), Kind::Secondary, None);
         if hit.activated {
-            crate::links::open_http(&format!("https://steamcommunity.com/profiles/{id}"));
+            crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/profiles/{id}"));
         }
         bx = r.right() + 14.0 * s;
         row_bottom = row_bottom.max(r.bottom());
@@ -800,7 +800,7 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
                     Target::Page(p) => bp.open(p.clone(), f.now),
                     Target::Tab(tab) => bp.switch_tab(*tab, f.now, true),
                     Target::Web(url) => {
-                        crate::links::open_http(url);
+                        crate::links::open_page(ui.ctx(), url);
                     }
                 }
             }
@@ -1836,7 +1836,7 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             bp.focus.ring_around(rect, 12.0 * s);
         }
         if hit.activated && !g.url.is_empty() {
-            crate::links::open_http(&g.url);
+            crate::links::open_page(ui.ctx(), &g.url);
         }
         y += 96.0 * s;
     }

@@ -1598,13 +1598,33 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
     y += 100.0 * s;
 
-    // Achievements, when Steam already sent them.
-    let list = match f.app.state.achievement_list.get(&id) {
+    let cached = f.app.state.achievement_list.get(&id);
+    let list = match cached {
         Some(Ok(list)) => list.clone(),
         _ => Vec::new(),
     };
-    if f.app.state.achievement_list.get(&id).is_none() && !f.app.demo && f.app.state.online() && bp.asked.insert(id) {
+    let can_load = id != 0 && f.app.state.steam_id != 0 && !f.app.demo && f.app.state.online();
+    let failed = matches!(cached, Some(Err(_))) || (cached.is_some() && f.app.state.achievement_refresh_failed.contains(&id));
+    if cached.is_none() && can_load && bp.asked.insert(id) {
         f.app.client.send(Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
+    }
+    let message = match cached {
+        _ if can_load && bp.asked.contains(&id) => Some(t!("Loading achievements…")),
+        Some(Err(_)) => Some(t!("Couldn't load your achievements.")),
+        Some(Ok(_)) if failed => Some(t!("Couldn't refresh achievements. Showing previous results.")),
+        Some(Ok(rows)) if rows.is_empty() => Some(t!("This game has no achievements.")),
+        _ => None,
+    };
+    if let Some(message) = message {
+        paint::line(&p, pos2(left, y), Align2::LEFT_TOP, message, w::font(20.0 * s), f.t.text_dim, right - left);
+        y += 36.0 * s;
+        if failed && can_load && !bp.asked.contains(&id) {
+            let (_, hit) = button(bp, ui, f, Id::unique(("bp-ach-retry", id)), pos2(left, y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
+            if hit.activated && bp.asked.insert(id) {
+                f.app.client.send(Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
+            }
+            y += 90.0 * s;
+        }
     }
     if !list.is_empty() {
         y += 10.0 * s;
@@ -1640,9 +1660,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         if let Some(a) = focused {
             let hidden = a.hidden && !a.unlocked;
             let desc = if hidden { t!("Hidden until you unlock it").to_string() } else { a.description.clone() };
-            let when = if a.unlocked && a.unlock_time > 0 { t!("Unlocked {date}", date = ui::date(a.unlock_time)) } else { t!("{pct}% of players have this", pct = format!("{:.1}", a.global_percent)) };
-            p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, &a.name, w::font_bold(24.0 * s), f.t.text);
-            paint::line(&p, pos2(f.view.left() + f.pad, y + 34.0 * s), Align2::LEFT_TOP, &format!("{desc}   ·   {when}"), w::font(19.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+            let rarity = t!("{pct}% of players have this", pct = format!("{:.1}", a.global_percent));
+            let when = if a.unlocked && a.unlock_time > 0 { format!("{}   ·   {rarity}", t!("Unlocked {date}", date = ui::date(a.unlock_time))) } else { rarity };
+            let title = if hidden { t!("Hidden achievement") } else { a.name.as_str() };
+            p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, title, w::font_bold(24.0 * s), f.t.text);
+            paint::line(&p, pos2(f.view.left() + f.pad, y + 34.0 * s), Align2::LEFT_TOP, &format!("{when}   ·   {desc}"), w::font(19.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
         } else {
             let unlocked = list.iter().filter(|a| a.unlocked).count();
             p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, t!("{n} of {total} unlocked", n = unlocked, total = list.len()), w::font(19.0 * s), f.t.text_dim);

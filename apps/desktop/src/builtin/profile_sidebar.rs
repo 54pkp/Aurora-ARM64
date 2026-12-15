@@ -160,7 +160,7 @@ impl Profile {
                     ctx.act(extensions::Action::OpenChat(id));
                 }
                 if w::button(ui, t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    crate::links::open_http(&format!("https://steamcommunity.com/profiles/{id}"));
+                    crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/profiles/{id}"));
                 }
             }
             if w::button(ui, t, Some(icons::COPY), t!("Copy SteamID"), w::Kind::Ghost, w::Size::Sm).clicked() {
@@ -250,7 +250,7 @@ impl Profile {
                         .response
                         .interact(Sense::click());
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !g.url.is_empty() {
-                        crate::links::open_http(&g.url);
+                        crate::links::open_page(ui.ctx(), &g.url);
                     }
                 }
             }
@@ -530,7 +530,7 @@ fn count_header(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, 
             Link::Page(page, arg) => ctx.navigate(page, arg),
             Link::Section(s) => ctx.navigate("profile", Some(format!("{id}/{}", s.slug()))),
             Link::Web(url) => {
-                crate::links::open_http(&url);
+                crate::links::open_page(ui.ctx(), &url);
             }
         }
     }

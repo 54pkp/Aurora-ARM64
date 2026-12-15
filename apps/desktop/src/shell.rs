@@ -1467,6 +1467,9 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
 
 pub fn toasts(app: &mut SteamApp, ctx: &egui::Context, keyboard_inset: f32) {
     let now = ctx.input(|i| i.time);
+    if let Some(message) = crate::links::take_page_error(ctx) {
+        app.toast(now, message, "");
+    }
     app.toasts.retain(|t| t.until > now);
     if app.toasts.is_empty() {
         return;

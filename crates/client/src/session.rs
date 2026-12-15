@@ -14,6 +14,7 @@ const OS_TYPE_WIN11: u32 = 20;
 /// Status | PlayerName | Presence | LastSeen | GameExtraInfo | RichPresence
 const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
+mod achievement_reads;
 mod cloud_policy;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
@@ -1037,6 +1038,7 @@ async fn online(
     let family_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let me = info.steam_id;
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
+    let mut achievement_reads = achievement_reads::Reads::default();
     let mut st = Online {
         conn: conn.clone(),
         me,
@@ -2275,10 +2277,14 @@ async fn online(
                 Some(Command::CancelBuyOrder { order_id }) => st.cancel_buy_order(order_id, sink),
                 Some(Command::LoadPlayerGames { steam_id, language }) => st.load_player_games(steam_id, language, sink),
                 Some(Command::LoadAchievementProgress { app_ids }) => st.load_achievement_progress(app_ids, sink),
-                Some(Command::LoadAchievements { app_id, language }) => st.load_achievements(app_id, language, None, sink),
+                Some(Command::LoadAchievements { app_id, language }) => {
+                    let reply = achievement_reads.begin(app_id, &language, false, sink);
+                    st.load_achievements(app_id, language, None, &reply);
+                }
                 Some(Command::CheckAchievementUnlocks { app_id, language, since, seen }) => {
                     if st.link == Link::Online && st.running.contains_key(&app_id) {
-                        st.load_achievements(app_id, language, Some((since, seen)), sink);
+                        let reply = achievement_reads.begin(app_id, &language, true, sink);
+                        st.load_achievements(app_id, language, Some((since, seen)), &reply);
                     }
                 }
                 Some(Command::ActivateKey { key }) => st.activate_key(key, sink),
@@ -2717,6 +2723,12 @@ async fn online(
                     let _ = games_played(&conn, None);
                 }
                 sink(Event::GameStopped { app_id });
+                // The final unlock can land between the last overlay poll and exit.
+                // Refresh only games observed in this login, in their last requested language.
+                if st.link == Link::Online && st.me != 0 && let Some(language) = achievement_reads.language(app_id) {
+                    let reply = achievement_reads.begin(app_id, &language, false, sink);
+                    st.load_achievements(app_id, language, None, &reply);
+                }
                 if st.drm_relaunch.remove(&app_id) {
                     sink(Event::RelaunchForSteamDrm { app_id });
                 }
@@ -3972,24 +3984,24 @@ impl Online {
                 conn.call::<_, CPlayerGetUserAchievementsResponse>("Player.GetUserAchievements#1", &user_request)
                     .await
                     .map(|m| m.achievements.iter().filter(|a| a.unlocked()).map(|a| (a.internal_key(), a.unlock_time() as u64)).collect::<HashMap<_, _>>())
-                    .unwrap_or_default()
             };
             let is_new = |key: u32, time: u64| {
                 watch.as_ref().is_some_and(|(since, seen)| time != 0 && time >= *since && !seen.contains(&key))
             };
             let (schema, unlocked) = if watch.is_some() {
-                let unlocked = get_unlocks.await;
+                let Ok(unlocked) = get_unlocks.await else { return };
                 if !unlocked.iter().any(|(&key, &time)| is_new(key, time)) {
                     return;
                 }
-                (get_schema.await, unlocked)
+                (get_schema.await, Ok(unlocked))
             } else {
                 tokio::join!(get_schema, get_unlocks)
             };
-            let result = match schema {
-                Err(_) if watch.is_some() => return,
-                Err(e) => Err(e.to_string()),
-                Ok(schema) => {
+            let result = match (schema, unlocked) {
+                (Err(_), _) if watch.is_some() => return,
+                (Ok(schema), _) if schema.achievements.iter().all(|a| a.archived()) => Ok(Vec::new()),
+                (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+                (Ok(schema), Ok(unlocked)) => {
                     let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}") };
                     let mut achievements = Vec::new();
                     let list = schema

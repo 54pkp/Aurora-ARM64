@@ -106,6 +106,8 @@ pub struct State {
     pub session_coplay: Vec<(SteamId, AppId, u64)>,
     /// A game's achievement list, once loaded.
     pub achievement_list: crate::read_cache::ReadCache<AppId, Result<Vec<model::Achievement>, String>, 64>,
+    /// A failed refresh must not replace a valid personal snapshot with all locked rows.
+    pub achievement_refresh_failed: std::collections::HashSet<AppId>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -493,6 +495,11 @@ impl State {
                 self.player_games.insert(*steam_id, result.clone());
             }
             Event::Achievements { app_id, result } => {
+                if result.is_err() && matches!(self.achievement_list.get(app_id), Some(Ok(_))) {
+                    self.achievement_refresh_failed.insert(*app_id);
+                    return;
+                }
+                self.achievement_refresh_failed.remove(app_id);
                 if let Ok(list) = result {
                     let unlocked = list.iter().filter(|a| a.unlocked).count() as u32;
                     self.achievements.insert(*app_id, (unlocked, list.len() as u32));
@@ -502,7 +509,9 @@ impl State {
             Event::AchievementUnlocks { .. } | Event::GameAchievementsUnlocked { .. } => {}
             Event::AchievementProgress(list) => {
                 for (app, unlocked, total) in list {
-                    self.achievements.insert(*app, (*unlocked, *total));
+                    if unlocked <= total && !matches!(self.achievement_list.get(app), Some(Ok(_))) {
+                        self.achievements.insert(*app, (*unlocked, *total));
+                    }
                 }
             }
             Event::Licenses { count } => self.license_count = *count,
@@ -1047,6 +1056,7 @@ impl State {
         self.apps = None;
         self.achievements.clear();
         self.achievement_list.clear();
+        self.achievement_refresh_failed.clear();
         self.player_games.clear();
         self.account_security = None;
         self.support_tickets = None;
@@ -1379,6 +1389,30 @@ mod group_tests {
         assert_eq!(state.offline_playtime.get(&17), Some(&(42, 15)));
         state.apply(&login(9));
         assert!(state.offline_playtime.is_empty());
+    }
+
+    #[test]
+    fn achievement_snapshots_survive_read_errors_but_not_identity_changes() {
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        state.apply(&login(1));
+        let row = model::Achievement { unlocked: true, global_percent: 12.5, ..Default::default() };
+        state.apply(&Event::Achievements { app_id: 7, result: Ok(vec![row]) });
+        state.apply(&Event::AchievementProgress(vec![(7, 0, 1), (8, 1, 3), (9, 4, 2)]));
+        state.apply(&Event::Achievements { app_id: 7, result: Err("fixture".into()) });
+        assert!(state.achievement_refresh_failed.contains(&7));
+        assert_eq!(state.achievements[&7], (1, 1));
+        assert_eq!(state.achievements[&8], (1, 3));
+        assert!(!state.achievements.contains_key(&9));
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows[0].global_percent == 12.5));
+        state.apply(&Event::Achievements { app_id: 7, result: Ok(Vec::new()) });
+        assert_eq!(state.achievements[&7], (0, 0));
+        assert!(state.achievement_refresh_failed.is_empty());
+        state.apply(&Event::Achievements { app_id: 7, result: Err("fixture".into()) });
+        state.apply(&login(2));
+        assert!(state.achievement_refresh_failed.is_empty());
+        assert!(!state.achievement_list.contains_key(&7));
+        assert!(state.achievements.is_empty());
     }
 
     #[test]

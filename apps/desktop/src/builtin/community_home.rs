@@ -302,7 +302,7 @@ impl CommunityHome {
         }
     }
 
-    fn open(&mut self, ctx: &mut Ctx, click: post::Click) {
+    fn open(&mut self, ui: &Ui, ctx: &mut Ctx, click: post::Click) {
         match click {
             post::Click::Open(url) => {
                 if let Some(id) = broadcast_steam_id(&url) {
@@ -315,7 +315,7 @@ impl CommunityHome {
                         ctx.navigate(&page, arg);
                     }
                     None => {
-                        crate::links::open_http(&url);
+                        crate::links::open_page(ui.ctx(), &url);
                     }
                 }
             }
@@ -507,7 +507,7 @@ impl CommunityHome {
                                 close = true;
                             }
                             if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                crate::links::open_http(&modal.page_url);
+                                crate::links::open_page(ui.ctx(), &modal.page_url);
                             }
                         });
                     });
@@ -623,7 +623,7 @@ impl CommunityHome {
                                     w::empty(ui, t, icons::WARNING, t!("Couldn't play broadcast"), err);
                                     ui.add_space(10.0);
                                     if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Primary, w::Size::Md).clicked() {
-                                        crate::links::open_http(&modal.page_url);
+                                        crate::links::open_page(ui.ctx(), &modal.page_url);
                                     }
                                 });
                             });
@@ -898,7 +898,7 @@ impl CommunityHome {
             return;
         }
         if !posts.is_empty() && let Some(c) = post::masonry(ui, t, state, &posts, "friends", true) {
-            self.open(ctx, c);
+            self.open(ui, ctx, c);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));
@@ -1131,7 +1131,7 @@ impl CommunityHome {
             return;
         }
         if !posts.is_empty() && let Some(c) = post::masonry(ui, t, state, &posts, "explore", true) {
-            self.open(ctx, c);
+            self.open(ui, ctx, c);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));
@@ -1209,7 +1209,7 @@ impl CommunityHome {
         }
         let refs: Vec<&Post> = news.iter().take(40).collect();
         if let Some(c) = post::masonry(ui, t, state, &refs, "developers", true) {
-            self.open(ctx, c);
+            self.open(ui, ctx, c);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));

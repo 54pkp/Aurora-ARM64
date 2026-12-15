@@ -1696,7 +1696,7 @@ impl Store {
                         if let Some(site) = &d.website {
                             ui.add_space(8.0);
                             if ui.link(w::text(format!("{}  {}", icons::GLOBE, t!("Official website")), 13.0, t.accent)).clicked() {
-                                crate::links::open_http(site);
+                                crate::links::open_page(ui.ctx(), site);
                             }
                         }
                     });
