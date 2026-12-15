@@ -52,10 +52,17 @@ impl Directory {
     }
 
     fn child(&self, name: &str, canonical: &Path) -> Result<Option<Self>, StorageError> {
+        let child = self.read_child(name, canonical)?;
+        if let Some(dir) = &child {
+            dir.writable()?;
+        }
+        Ok(child)
+    }
+
+    fn read_child(&self, name: &str, canonical: &Path) -> Result<Option<Self>, StorageError> {
         let child = Self::open(&fd_path(&self.file).join(name), &canonical.join(name))?;
         if let Some(child) = &child {
             mount::check_child((self.mount, self.device), (child.mount, child.device))?;
-            child.writable()?;
         }
         Ok(child)
     }
@@ -122,12 +129,18 @@ pub fn recheck(root: &Path, expected: Option<&LibraryId>) -> Result<CheckedLibra
 }
 
 fn identify(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
+    let (id, apps) = read_identity(root)?;
+    apps.writable()?;
+    Ok((id, apps))
+}
+
+fn read_identity(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
     if !valid_root(root) {
         return Err(StorageError::UnsafeDirectory);
     }
     let canonical = fs::canonicalize(root).map_err(io_error)?;
     let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
-    let apps = base.child("steamapps", &canonical)?.ok_or(StorageError::Unavailable)?;
+    let apps = base.read_child("steamapps", &canonical)?.ok_or(StorageError::Unavailable)?;
     let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
     let mount_point = PathBuf::from(OsString::from_vec(mount::mount_point(&table, base.mount)?));
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| StorageError::IdentityUnknown)?;
@@ -151,6 +164,34 @@ fn identify(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
         apps_inode: apps.inode,
     };
     Ok((id, apps))
+}
+
+// Play only needs existing directories. Keep writable discovery, installer
+// probes and all checks for mutation separate from this path.
+#[cfg(target_arch = "aarch64")]
+impl LibraryId {
+    pub fn for_launch(root: &Path) -> Result<Self, StorageError> {
+        let (id, _) = read_identity(root)?;
+        mount::check_location(&id.canonical, &id.mount_point, None)?;
+        Ok(id)
+    }
+
+    pub fn check_launch(&self, install_dir: &Path) -> Result<(), StorageError> {
+        let folder = install_dir.file_name().and_then(|s| s.to_str())
+            .filter(|s| crate::is_valid_folder_name(s))
+            .ok_or(StorageError::UnsafeDirectory)?;
+        if install_dir != self.root.join("steamapps/common").join(folder) {
+            return Err(StorageError::UnsafeDirectory);
+        }
+        let (current, apps) = read_identity(&self.root)?;
+        self.check(&self.root, &current)?;
+        mount::check_location(&current.canonical, &current.mount_point, Some(&self.mount_point))?;
+        let parent = current.canonical.join("steamapps");
+        let common = apps.read_child("common", &parent)?.ok_or(StorageError::GameMissing)?;
+        let _game = common.read_child(folder, &parent.join("common"))?.ok_or(StorageError::GameMissing)?;
+        // A mount can change during the directory walk.
+        self.check(&self.root, &Self::for_launch(&self.root)?)
+    }
 }
 
 fn inspect(id: &LibraryId, apps: &Directory) -> Result<(Space, Option<Directory>), StorageError> {

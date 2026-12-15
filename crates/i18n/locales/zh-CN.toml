@@ -3492,3 +3492,6 @@
 "Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout." = "预估价格 · {name} 所在地区 {theirs}，你所在地区 {yours}（{diff}）。Steam 会在结账时检查能否赠送。"
 "Start offline once" = "本次离线启动"
 "Choose an account for this offline session." = "选择本次要离线使用的账号。"
+"Cancel launch" = "取消启动"
+"Launch cancelled. Close any open game window before trying again." = "已取消启动。如果游戏窗口已打开，请先关闭再重试。"
+"This launch is still finishing. Try again when it closes." = "上一次启动仍在收尾，请在结束后重试。"

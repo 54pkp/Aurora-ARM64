@@ -1615,7 +1615,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. });
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shared_job = false;
-    let (label, icon, kind, progress) = if shared_job {
+    let cancel_launch = client::STANDALONE_ARM && action == MainAction::Preparing
+        && f.app.state.launching == Some(id) && target == GameButton::Normal && !f.app.demo;
+    let (label, icon, kind, progress) = if cancel_launch {
+        (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
+    } else if shared_job {
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
     } else { main_button(action, target) };
     let main_id = Id::unique(("bp-game-main", id));
@@ -1626,7 +1630,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.switch_tab(Tab::Downloads, f.now, true);
             return y - top + 100.0 * s;
         }
-        if target == GameButton::Resume {
+        if cancel_launch {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            f.app.client.send(Command::CancelLaunch { app_id: id });
+        } else if target == GameButton::Resume {
             bp.leave(ui.ctx());
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
@@ -1638,13 +1645,19 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.open(Page::Install(id), f.now);
         } else {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if matches!(action, MainAction::Play | MainAction::Update) && !bp.slot.valid_now(f.app, id) {
+            let Ok(volume) = bp.slot.volume_for_action(f.app, id, action) else {
                 bp.slot.retire();
-                f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
+                f.actions.push(extensions::Action::Toast(t!("Storage changed. Select the library again.").into()));
                 ui.ctx().request_repaint();
                 return y - top + 100.0 * s;
-            }
-            with_library(f.app, f.actions, |lib, cx| lib.run_copy_action(cx, id, installed.clone()));
+            };
+            with_library(f.app, f.actions, |lib, cx| {
+                lib.run_copy_action_on(
+                    cx, id, installed.clone(),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    volume,
+                )
+            });
         }
     }
     let mut x = b.right() + 18.0 * s;

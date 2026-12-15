@@ -3522,3 +3522,6 @@
 "Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout." = "Precios estimados para {name}: {theirs} en su región y {yours} en la tuya ({diff}). Steam comprobará si se puede enviar el regalo al finalizar la compra."
 "Start offline once" = "Iniciar sin conexión esta vez"
 "Choose an account for this offline session." = "Elige una cuenta para esta sesión sin conexión."
+"Cancel launch" = "Cancelar inicio"
+"Launch cancelled. Close any open game window before trying again." = "Inicio cancelado. Cierra las ventanas del juego antes de volver a intentarlo."
+"This launch is still finishing. Try again when it closes." = "El inicio anterior aún no ha terminado. Inténtalo de nuevo cuando termine."

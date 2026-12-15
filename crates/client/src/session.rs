@@ -141,7 +141,10 @@ impl Queued {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let issued = if download_action(&command) || workshop_change(&command) || family_request(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
             crate::download::held::ticket()
-        } else if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
+        } else if matches!(command,
+            Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
+            | Command::CancelLaunch { .. } | Command::StopGame { .. }
+        ) { odin_stop::order() } else { 0 };
         Self {
             social_order: crate::chat_delivery::stamp(&command),
             command,
@@ -1385,12 +1388,16 @@ async fn online(
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<(u64, pics::Catalog)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut preparations = odin_stop::Preparations::default();
     // Launches that waited for a prefix or install script.
-    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs, Option<String>)>();
     // Launches that waited for Workshop downloads (Steam Cloud comes next).
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<(u64, AppId, std::path::PathBuf, crate::LaunchArgs, Sink)>();
     // Launches that waited for their shaders to compile.
-    let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
+    let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<(
+        u64, AppId, std::path::PathBuf, crate::LaunchArgs, std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>();
     // Verifications that ended.
     let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, local::manage::VerifyReport)>();
     // Reconnect attempts, and checks of a connection that went quiet.
@@ -1453,9 +1460,18 @@ async fn online(
             if st.prefix_setups.running(app_id) {
                 continue;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let turn = preparations.turn(app_id).unwrap_or(0);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let turn = 0_u64;
             // Preserve the local-only decision through delayed setup and shader jobs.
             let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
             if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Err(e) = args.check_selected_copy(app_id, &install_dir) {
+                    sink(Event::Error(e));
+                    continue;
+                }
                 let Ok(_guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
                     sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                     continue;
@@ -1511,6 +1527,8 @@ async fn online(
                 }
                 let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.wait_for_files(app_id, turn);
                 let (sink, tx) = (sink.clone(), launch_tx.clone());
                 tokio::task::spawn_blocking(move || {
                     let started = std::time::Instant::now();
@@ -1523,14 +1541,14 @@ async fn online(
                                 // after a failed initialization on this path.
                                 drop(ticket);
                                 sink(Event::InstallScript { app_id, step: None });
-                                sink(Event::Error(e.message().into()));
+                                let _ = tx.send((turn, app_id, install_dir, args, Some(e.message().into())));
                                 return;
                             }
                         }
                     }
                     ticket.completed();
                     sink(Event::InstallScript { app_id, step: None });
-                    let _ = tx.send((app_id, install_dir, args));
+                    let _ = tx.send((turn, app_id, install_dir, args, None));
                 });
             } else if let Some(p) = script {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1546,6 +1564,8 @@ async fn online(
                     None
                 };
                 sink(Event::InstallScript { app_id, step: Some(String::new()) });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.wait_for_files(app_id, turn);
                 let (sink, tx) = (sink.clone(), launch_tx.clone());
                 tokio::task::spawn_blocking(move || {
                     let progress = |s: &str| sink(Event::InstallScript { app_id, step: Some(s.to_string()) });
@@ -1553,7 +1573,7 @@ async fn online(
                     if let Some(ticket) = ticket {
                         if let Err(reason) = ticket.run(p, progress) {
                             sink(Event::InstallScript { app_id, step: None });
-                            sink(Event::Error(reason.into()));
+                            let _ = tx.send((turn, app_id, install_dir, args, Some(reason.into())));
                             return;
                         }
                     } else {
@@ -1563,7 +1583,7 @@ async fn online(
                     crate::installscript::run(p, progress);
                     sink(Event::InstallScript { app_id, step: None });
                     // Back through launch_now: shaders, then the game.
-                    let _ = tx.send((app_id, install_dir, args));
+                    let _ = tx.send((turn, app_id, install_dir, args, None));
                 });
             } else {
             #[cfg(not(windows))]
@@ -1590,7 +1610,7 @@ async fn online(
                                 tracing::warn!("shaders for {app_id}: {e}");
                             }
                             sink(Event::ShaderCompileDone { app_id });
-                            let _ = tx.send((app_id, install_dir, args));
+                            let _ = tx.send((turn, app_id, install_dir, args, cancel));
                         });
                     }
                     None => {
@@ -1760,6 +1780,15 @@ async fn online(
                 Some(Command::CloudSync { .. } | Command::CloudDelete { .. }) if st.link != Link::Online => {
                     sink(Event::StoreError("Steam is offline".into()));
                 }
+                // A cancelled child keeps its reservation until a verified exit.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. }
+                    | Command::CloudSync { app_id, then_launch: Some(_), .. })
+                    if st.pending_play.contains(&app_id) || st.shader_jobs.contains_key(&app_id) || preparations.busy(app_id) => {
+                        if preparations.turn(app_id).is_none() {
+                            sink(Event::StoreError("This launch is still finishing. Try again when it closes.".into()));
+                        }
+                    }
                 // A second Play during Proton setup must not start another
                 // sync or fall through to the game in the same prefix.
                 Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. })
@@ -1858,6 +1887,8 @@ async fn online(
                             false
                         };
                         if !st.running.contains_key(&app_id) {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            preparations.begin(app_id, st.cloud_turn, issued);
                             sink(Event::GameLaunching { app_id });
                         }
                         let library = crate::workshop::library_of(&install_dir).filter(|_| sync && st.link == Link::Online && !st.running.contains_key(&app_id));
@@ -1872,6 +1903,8 @@ async fn online(
                                     st.download_cell.unwrap_or(st.cell_id),
                                     st.workshop_options(),
                                 );
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                preparations.wait_for_files(app_id, turn);
                                 tokio::spawn(async move {
                                     let result = crate::workshop::sync(&conn, me, app_id, &library, cell, Vec::new(), opts).await;
                                     if !matches!(&result, Ok(r) if r.downloaded.is_empty() && r.failed.is_empty()) {
@@ -1946,6 +1979,8 @@ async fn online(
                         continue;
                     }
                     if !st.running.contains_key(&app_id) {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        preparations.begin(app_id, st.cloud_turn, issued);
                         sink(Event::GameLaunching { app_id });
                     }
                     launch_now!(app_id, install_dir, args);
@@ -1978,6 +2013,13 @@ async fn online(
                     }
                 }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
+                    // The conflict dialog can stay open across a card swap.
+                    // Recheck before touching the chosen copy's saves.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(args) = &then_launch && let Err(e) = args.check_selected_copy(app_id, &install_dir) {
+                        sink(Event::Error(e));
+                        continue;
+                    }
                     let permit = if then_launch.is_some() {
                         st.cloud_turn += 1;
                         let Some(permit) = st.auto_cloud.preflight(app_id).filter(|_| st.auto_cloud.current(cloud_revision, app_id)) else {
@@ -1995,6 +2037,11 @@ async fn online(
                             sink(Event::Error("Steam Cloud is already syncing this game.".into()));
                             continue;
                         };
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if then_launch.is_some() && !st.running.contains_key(&app_id) {
+                            preparations.begin(app_id, st.cloud_turn, issued);
+                            sink(Event::GameLaunching { app_id });
+                        }
                         st.start_cloud(target, permit, guard, CloudWork::Sync(mode, keep_local, keep_cloud, cloud_review), then_launch, sink);
                     } else if cloud_review.is_some() || !keep_local.is_empty() || !keep_cloud.is_empty() {
                         st.cloud_reviews.remove(&app_id);
@@ -2012,6 +2059,34 @@ async fn online(
                         st.start_cloud(target, st.auto_cloud.manual(), guard, CloudWork::Delete(names), None, sink);
                     }
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::CancelLaunch { app_id } | Command::StopGame { app_id })
+                    if !st.stop_routes.contains_key(&app_id) =>
+                {
+                    let Some(turn) = preparations.cancel(app_id, issued) else { continue };
+                    // Revoke only this launch tail. Background installs and sync
+                    // must settle normally. Skipping shaders alone still plays.
+                    if let Some(cancel) = st.shader_jobs.get(&app_id) {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let pending = st.pending_play.contains(&app_id);
+                    if pending && let Some(flag) = st.stop_flags.get(&app_id) {
+                        // Observation only: never signal an unconfirmed child.
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    sink(Event::LaunchCancelled { app_id });
+                    if st.cloud_turn == turn {
+                        st.cloud_turn += 1; // invalidate Workshop and held Cloud launch
+                        let message = if pending {
+                            "Launch cancelled. Close any open game window before trying again."
+                        } else {
+                            "Game launch cancelled."
+                        };
+                        sink(Event::Error(message.into()));
+                    }
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::CancelLaunch { .. }) => {} // a late Cancel is never Stop
                 Some(Command::StopGame { app_id }) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
@@ -2911,12 +2986,37 @@ async fn online(
                 st.pump(sink, &dl_tx);
                 st.save_downloads(sink);
             }
-            Some((app_id, dir, args)) = launch_rx.recv() => launch_now!(app_id, dir, args),
-            Some((app_id, dir, args)) = sh_rx.recv() => {
+            Some((_turn, app_id, dir, args, error)) = launch_rx.recv() => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !preparations.files_done(app_id, _turn) {
+                    continue;
+                }
+                if let Some(reason) = error {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    preparations.finish(app_id);
+                    sink(Event::Error(reason));
+                } else {
+                    launch_now!(app_id, dir, args);
+                }
+            }
+            Some((_turn, app_id, dir, args, _job)) = sh_rx.recv() => {
+                // A late receipt must not release another worker's reservation.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !st.shader_jobs.get(&app_id).is_some_and(|job| std::sync::Arc::ptr_eq(job, &_job)) {
+                    continue;
+                }
                 st.shader_jobs.remove(&app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if preparations.turn(app_id) != Some(_turn) {
+                    continue;
+                }
                 let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None).await;
             }
             Some((turn, app_id, dir, args, source)) = ws_rx.recv() => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !preparations.files_done(app_id, turn) {
+                    continue;
+                }
                 if turn == st.cloud_turn {
                     if std::sync::Arc::ptr_eq(&source, &st.workshop_events.events) {
                         launch_cloud!(app_id, dir, args);
@@ -2953,9 +3053,19 @@ async fn online(
                         continue;
                     }
                     LaunchUpdate::Started(target) => {
+                        // The observer can have queued Started just before cancellation.
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if st.pending_play.contains(&app_id) && st.stop_flags.get(&app_id)
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            continue;
+                        }
                         if st.pending_play.remove(&app_id) && st.running.contains_key(&app_id) {
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                            st.stop_routes.insert(app_id, odin_stop::Gate::game(target));
+                            {
+                                preparations.finish(app_id);
+                                st.stop_routes.insert(app_id, odin_stop::Gate::game(target));
+                            }
                             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             let _ = target;
                             st.confirm_play(app_id, sink);
@@ -2976,6 +3086,11 @@ async fn online(
                 if !upload_allowed && offline::hold_cloud_pending(st.me, app_id).is_err() {
                     sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let cancelled = st.pending_play.contains(&app_id) && st.stop_flags.get(&app_id)
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.finish(app_id);
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
                 st.official.remove(&app_id);
@@ -2996,6 +3111,11 @@ async fn online(
                     st.launched_dirs.remove(&app_id);
                     st.unconnected_play.remove(&app_id);
                     sink(Event::ControllerLayoutRoute { app_id, enabled: false });
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if cancelled {
+                        st.drm_relaunch.remove(&app_id);
+                        continue;
+                    }
                     if st.drm_relaunch.remove(&app_id) {
                         sink(Event::RelaunchForSteamDrm { app_id });
                     } else {
@@ -4512,6 +4632,8 @@ impl Online {
     fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, args: &crate::LaunchArgs) -> Result<crate::LaunchMode, String> {
         // Re-check at every boundary. A removable library or selected
         // compatibility tool can disappear while another async job runs.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        args.check_selected_copy(app.app_id, dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::installscript::odin_install::check(app.app_id)?;
         let mode = launch::checked_mode_for_launch(app, dir, args.controller, self.link == Link::Online)?;

@@ -526,6 +526,33 @@ pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
     candidates.into_iter().find(|p| pe_is_64bit(p) == Some(is64))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq, Eq)]
+struct SelectedCopy<V> {
+    app: AppId,
+    dir: PathBuf,
+    volume: V,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl<V> std::fmt::Debug for SelectedCopy<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectedCopy").field("app", &self.app).finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn check_copy<V>(
+    selected: Option<&SelectedCopy<V>>, app: AppId, dir: &Path,
+    present: impl FnOnce(&V, &Path) -> bool,
+) -> Result<(), String> {
+    let Some(copy) = selected else { return Ok(()) };
+    if copy.app != app || copy.dir != dir || !present(&copy.volume, dir) {
+        return Err("Storage changed. Select the library again.".into());
+    }
+    Ok(())
+}
+
 /// Arguments for starting an installed game: `user` comes from the player's
 /// local Launch Options (eligible for `VAR=val` and `%command%` wrappers),
 /// while `connect` comes from an untrusted remote invite, link, or Rich
@@ -541,9 +568,31 @@ pub struct LaunchArgs {
     /// from disk, links, or saved launch arguments.
     #[serde(skip)]
     pub(crate) skip_cloud_upload: bool,
+    // One UI choice, retained across asynchronous preparation, never persisted.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(skip)]
+    selected_copy: Option<Box<SelectedCopy<local::odin_storage::LibraryId>>>,
 }
 
 impl LaunchArgs {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn with_selected_copy(mut self, game: &model::InstalledGame, volume: local::odin_storage::LibraryId) -> Self {
+        self.selected_copy = Some(Box::new(SelectedCopy {
+            app: game.app_id, dir: game.install_dir.clone(), volume,
+        }));
+        self
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn selected_install_dir(&self) -> Option<&Path> {
+        self.selected_copy.as_ref().map(|copy| copy.dir.as_path())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn check_selected_copy(&self, app: AppId, dir: &Path) -> Result<(), String> {
+        check_copy(self.selected_copy.as_deref(), app, dir, |volume, path| volume.check_launch(path).is_ok())
+    }
+
     pub fn without_automatic_cloud(mut self) -> Self {
         self.skip_cloud_upload = true;
         self
@@ -563,6 +612,33 @@ impl LaunchArgs {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod selected_copy_tests {
+    use super::*;
+
+    #[test]
+    fn card_replaced_between_preflight_and_spawn() {
+        let dir = Path::new("/sd/steamapps/common/Demo");
+        let picked = SelectedCopy { app: 42, dir: dir.into(), volume: 7u64 };
+        let check = |live| check_copy(Some(&picked), 42, dir, |id, _| Some(*id) == live);
+        assert!(check(Some(7)).is_ok());
+        assert!(check(Some(8)).is_err());
+        assert!(check(None).is_err());
+        assert!(check_copy(Some(&picked), 9, dir, |_, _| true).is_err());
+        assert!(check_copy(Some(&picked), 42, Path::new("/internal"), |_, _| true).is_err());
+        assert!(check_copy::<u64>(None, 42, dir, |_, _| panic!("no selection")).is_ok());
+    }
+
+    #[test]
+    fn saved_launch_options_cannot_supply_a_volume() {
+        let mut value = serde_json::to_value(LaunchArgs::user("-nointro")).unwrap();
+        assert!(value.get("selected_copy").is_none());
+        value["selected_copy"] = serde_json::json!({"app": 7});
+        let parsed: LaunchArgs = serde_json::from_value(value).unwrap();
+        assert!(parsed.selected_copy.is_none());
+    }
+}
+
 /// Validate untrusted remote `connect` arguments fail-closed before launching.
 pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
     model::safe_connect_tokens(connect).map_err(|why| format!("refusing launch: {why}"))
@@ -574,6 +650,8 @@ pub fn spawn(
 ) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::for_game(&args.user)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    args.check_selected_copy(app.app_id, install_dir)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -608,6 +686,8 @@ pub fn spawn(
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    args.check_selected_copy(app.app_id, install_dir)?;
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
@@ -674,6 +754,8 @@ fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool)
 pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str, pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::for_game(&args.user)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    args.check_selected_copy(app.app_id, install_dir)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
     let id = app.app_id.to_string();
     let overlay_on = app_overlay_enabled(app.app_id);
@@ -721,6 +803,8 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     apply_vk_overlay_env(&mut cmd, overlay, overlay_on);
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    args.check_selected_copy(app.app_id, install_dir)?;
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
 }
 

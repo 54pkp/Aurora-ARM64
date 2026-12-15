@@ -899,6 +899,12 @@ impl State {
             Event::GameLaunching { app_id } => {
                 self.launching = Some(*app_id);
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::LaunchCancelled { app_id } => {
+                if self.launching == Some(*app_id) {
+                    self.launching = None;
+                }
+            }
             Event::GameStarted { app_id } => {
                 if self.launching == Some(*app_id) {
                     self.launching = None;
@@ -2163,6 +2169,21 @@ mod group_tests {
         // Going invisible mid-game hides it again.
         s.apply(&Event::Personas(vec![Persona { steam_id: 7, state: Invisible, game_app_id: Some(730), ..Default::default() }]));
         assert!(!s.me().unwrap().in_game());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn launch_cancellation_never_stops_another_game_or_clears_a_new_title() {
+        let mut state = State::default();
+        state.apply(&Event::GameStarted { app_id: 1 });
+        state.apply(&Event::GameLaunching { app_id: 2 });
+        state.apply(&Event::LaunchCancelled { app_id: 2 });
+        assert_eq!(state.playing, Some(1));
+        assert_eq!(state.launching, None);
+        state.apply(&Event::GameLaunching { app_id: 3 });
+        state.apply(&Event::LaunchCancelled { app_id: 2 });
+        assert_eq!(state.launching, Some(3));
+        assert!(matches!(crate::Command::cancel_launch(2), crate::Command::CancelLaunch { app_id: 2 }));
     }
 
     #[test]

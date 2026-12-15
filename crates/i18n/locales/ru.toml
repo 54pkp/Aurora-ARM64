@@ -3631,3 +3631,6 @@
 "Estimated prices for {name}: {theirs} there vs {yours} for you ({diff}). Steam checks eligibility at checkout." = "Ориентировочные цены для {name} — {theirs} в регионе получателя и {yours} у вас ({diff}). Steam проверит возможность отправки подарка при оформлении заказа."
 "Start offline once" = "Запустить офлайн на этот раз"
 "Choose an account for this offline session." = "Выберите аккаунт для этого автономного сеанса."
+"Cancel launch" = "Отменить запуск"
+"Launch cancelled. Close any open game window before trying again." = "Запуск отменён. Закройте открытые окна игры и повторите попытку."
+"This launch is still finishing. Try again when it closes." = "Предыдущий запуск ещё завершается. Повторите попытку после его завершения."

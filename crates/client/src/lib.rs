@@ -179,6 +179,9 @@ pub enum Command {
     /// Delete files from a game's Steam Cloud (`CloudFile::raw` names),
     /// then report the cloud again.
     CloudDelete { app_id: AppId, install_dir: PathBuf, names: Vec<String> },
+    /// Cancel this preparation only. Never turn a late click into a game stop.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    CancelLaunch { app_id: AppId },
     /// Close a running game (and the processes it started).
     StopGame { app_id: AppId },
     /// For developers: let a game started by hand (a debugger, a test probe)
@@ -467,6 +470,16 @@ pub enum Command {
     LogOut,
 }
 
+impl Command {
+    /// A click made while preparing is never consent to stop a newly running game.
+    pub fn cancel_launch(app_id: AppId) -> Self {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { Self::CancelLaunch { app_id } }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { Self::StopGame { app_id } }
+    }
+}
+
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -488,6 +501,8 @@ impl std::fmt::Debug for Command {
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::CancelLaunch { app_id } => f.debug_struct("CancelLaunch").field("app_id", app_id).finish(),
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
@@ -694,6 +709,9 @@ pub enum Event {
     AppNames(Vec<(AppId, String)>),
     /// A game has been asked to launch and is preparing (workshop/cloud/host startup).
     GameLaunching { app_id: AppId },
+    /// Only a pending launch was cancelled. No assertion about process exit.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LaunchCancelled { app_id: AppId },
     GameStarted { app_id: AppId },
     /// The `STEAMINRUST_IPC` value for a game started by hand ([`Command::AttachGame`]).
     GameAttached { app_id: AppId, env: String },

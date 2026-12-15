@@ -30,6 +30,56 @@ pub(super) fn order() -> u64 {
     0
 }
 
+// A preparation is session-local and grants no authority over processes.
+// The Cloud turn labels asynchronous continuations. The queue stamp also
+// rejects a cancellation queued before the next Play for the same title.
+#[derive(Default)]
+pub(super) struct Preparations {
+    active: std::collections::BTreeMap<u32, (u64, u64)>,
+    files: std::collections::BTreeMap<u32, u64>,
+}
+
+impl Preparations {
+    pub(super) fn begin(&mut self, app: u32, turn: u64, issued: u64) {
+        self.active.insert(app, (turn, issued));
+    }
+
+    pub(super) fn turn(&self, app: u32) -> Option<u64> {
+        self.active.get(&app).map(|&(turn, _)| turn)
+    }
+
+    // Cancellation revokes the launch, not an in-flight filesystem writer.
+    // A retry may start only after that worker's own receipt.
+    pub(super) fn wait_for_files(&mut self, app: u32, turn: u64) {
+        self.files.insert(app, turn);
+    }
+
+    pub(super) fn busy(&self, app: u32) -> bool {
+        self.files.contains_key(&app)
+    }
+
+    pub(super) fn files_done(&mut self, app: u32, turn: u64) -> bool {
+        if self.files.get(&app) != Some(&turn) {
+            return false;
+        }
+        self.files.remove(&app);
+        self.turn(app) == Some(turn)
+    }
+
+    pub(super) fn cancel(&mut self, app: u32, issued: u64) -> Option<u64> {
+        let &(turn, start) = self.active.get(&app)?;
+        if start == 0 || issued <= start {
+            return None;
+        }
+        self.finish(app);
+        Some(turn)
+    }
+
+    pub(super) fn finish(&mut self, app: u32) {
+        self.active.remove(&app);
+    }
+}
+
 fn members(stat: &str, procs: &str) -> Result<BTreeSet<u32>, ()> {
     // No delegated subgroups or recursive tree traversal. The kernel may
     // repeat a PID during a read, so collapse duplicates in one snapshot.
@@ -196,6 +246,37 @@ impl<T: Owned> Request<T> {
 mod tests {
     use super::*;
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    #[test]
+    fn preparation_cancel_is_local_and_does_not_authorize_a_later_stop() {
+        let mut active = Preparations::default();
+        let before = order();
+        active.begin(7, 10, order());
+        active.wait_for_files(7, 10);
+        assert!(active.busy(7));
+        active.begin(8, 11, order());
+        let cancel = order();
+        assert_eq!(active.cancel(7, before), None);
+        assert_eq!(active.cancel(7, 0), None);
+        assert_eq!(active.cancel(7, cancel), Some(10));
+        assert_eq!(active.turn(7), None);
+        assert_eq!(active.turn(8), Some(11));
+        assert!(active.busy(7));
+        assert!(!active.files_done(7, 9));
+        assert!(active.busy(7));
+        assert!(!active.files_done(7, 10));
+        assert!(!active.busy(7));
+        active.begin(7, 12, order());
+        active.wait_for_files(7, 12);
+        assert!(!active.files_done(7, 10));
+        assert!(active.busy(7));
+        assert!(active.files_done(7, 12));
+        assert_eq!(active.cancel(7, cancel), None);
+        assert_ne!(active.turn(7), Some(10));
+        assert_eq!(active.turn(7), Some(12));
+        active.finish(7);
+        assert_eq!(active.cancel(7, order()), None);
+    }
 
     // Simulation only. No procfs, signals, executables or live cgroups.
     #[derive(Clone, Copy, Default, PartialEq, Eq)]

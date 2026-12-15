@@ -102,7 +102,11 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                         if w::button(ui, &t, None, t!("Close"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             close = true;
                         }
-                        let launching = matches!(app.launch_popup.as_ref().map(|p| &p.stage), Some(Stage::Launching | Stage::Running(_)));
+                        let launching = match app.launch_popup.as_ref().map(|p| &p.stage) {
+                            Some(Stage::Launching) => true,
+                            Some(Stage::Running(_)) => !client::STANDALONE_ARM,
+                            _ => false,
+                        };
                         if launching && w::button(ui, &t, Some(icons::STOP), t!("Cancel"), w::Kind::Danger, w::Size::Sm).clicked() {
                             stop = true;
                             close = true;
@@ -114,7 +118,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     });
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
     if stop {
-        app.client.send(Command::StopGame { app_id });
+        app.client.send(Command::cancel_launch(app_id));
     }
     if close {
         app.launch_popup = None;

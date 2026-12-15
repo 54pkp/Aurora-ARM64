@@ -1,8 +1,9 @@
 //! An explicit installation is scoped to this visit, never a global preference.
 use super::{BigPicture, Frame, Page, SteamApp, paint, screens};
+use crate::builtin::library::MainAction;
 use egui::{Id, Rect, Ui, pos2, vec2};
 use i18n::t;
-use local::odin_storage::{self, GameTarget, LibraryId};
+use local::odin_storage::{self, GameTarget, LibraryId, StorageError};
 use model::{AppId, InstalledGame, SteamId};
 use std::path::PathBuf;
 use ui::{icons, widgets as w};
@@ -63,11 +64,38 @@ impl<V: PartialEq> Slot<V> {
     }
 }
 
+// Install discovery also checks write access and space. Only those failures
+// permit a separate read-only identity. Missing/replaced drives stay missing.
+fn play_identity<V>(scan: Result<V, StorageError>, read: impl FnOnce() -> Option<V>) -> Option<V> {
+    match scan {
+        Ok(volume) => Some(volume),
+        Err(StorageError::ReadOnly | StorageError::PermissionDenied | StorageError::SpaceUnknown) => read(),
+        Err(_) => None,
+    }
+}
+
 impl Slot {
     pub(super) fn selected<'a>(&self, app: &'a SteamApp, id: AppId) -> Option<&'a InstalledGame> {
         self.resolve(id, app.state.steam_id, &app.local.installations, |root| {
-            odin_storage::scanned_library(root).ok()
+            play_identity(odin_storage::scanned_library(root), || {
+                self.picked.as_ref().map(|pick| pick.volume.clone())
+            })
         })
+    }
+
+    pub(super) fn volume_for_action(
+        &self, app: &SteamApp, id: AppId, action: MainAction,
+    ) -> Result<Option<LibraryId>, ()> {
+        if !self.active(id) || !matches!(action, MainAction::Play | MainAction::Update) {
+            return Ok(None);
+        }
+        if action == MainAction::Update {
+            return self.valid_now(app, id).then_some(None).ok_or(());
+        }
+        let game = self.selected(app, id).ok_or(())?;
+        let volume = &self.picked.as_ref().ok_or(())?.volume;
+        volume.check_launch(&game.install_dir).map_err(|_| ())?;
+        Ok(Some(volume.clone()))
     }
 
     pub(super) fn valid_now(&self, app: &SteamApp, id: AppId) -> bool {
@@ -160,12 +188,24 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     y += 76.0 * s;
     let mut count = 0;
     for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
-        let Ok(volume) = odin_storage::scanned_library(&game.library) else {
-            continue;
-        };
         if owner == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
             continue;
         }
+        let key = Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
+        let stamp = key.with("shown-copy");
+        let frame = ui.ctx().cumulative_frame_nr();
+        type Seen = (u64, Option<LibraryId>);
+        let last = ui.ctx().data(|data| data.get_temp::<Seen>(stamp));
+        // Probe at most once per uninterrupted appearance, including failures.
+        let volume = play_identity(odin_storage::scanned_library(&game.library), || {
+            match &last {
+                Some((old, value)) if old.saturating_add(1) >= frame => value.clone(),
+                _ => LibraryId::for_launch(&game.library).ok(),
+            }
+        });
+        let shown = shown_copy(last, frame, &volume);
+        ui.ctx().data_mut(|data| data.insert_temp(stamp, (frame, volume.clone())));
+        let Some(volume) = volume else { continue };
         count += 1;
         y = paint::wrapped(
             ui.painter(),
@@ -178,14 +218,6 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         )
         .bottom()
             + 6.0 * s;
-        let key = Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
-        let frame = ui.ctx().cumulative_frame_nr();
-        let shown = ui.ctx().data_mut(|data| {
-            let stamp = key.with("shown-copy");
-            let last = data.get_temp::<(u64, LibraryId)>(stamp);
-            data.insert_temp(stamp, (frame, volume.clone()));
-            shown_copy(last, frame, &volume)
-        });
         let label = if game.state == model::InstallState::UpdateRequired {
             t!("Update required")
         } else {
@@ -211,7 +243,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         {
             bp.focus.pause_frame();
             bp.focus.current = None;
-            if shown && present(game, &volume) {
+            if shown && volume.check_launch(&game.install_dir).is_ok() {
                 bp.slot.picked = Some(Pick {
                     owner,
                     root: game.library.clone(),
@@ -219,6 +251,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
                     volume,
                 });
             } else {
+                ui.ctx().data_mut(|data| data.remove::<Seen>(stamp));
                 f.actions.push(extensions::Action::Toast(
                     t!("Install folder unavailable").into(),
                 ));
@@ -320,4 +353,15 @@ fn settings_does_not_reuse_a_finished_visit() {
     slot.leave_visit(&[Page::Settings]);
     assert!(slot.picked.is_none());
     assert!(slot.active(42));
+}
+
+#[cfg(test)]
+#[test]
+fn only_write_or_space_failures_allow_a_read_only_probe() {
+    assert_eq!(play_identity(Err(StorageError::ReadOnly), || Some(7)), Some(7));
+    assert_eq!(play_identity(Err(StorageError::PermissionDenied), || Some(8)), Some(8));
+    assert_eq!(play_identity(Ok(4), || panic!("already known")), Some(4));
+    for error in [StorageError::Unavailable, StorageError::LibraryChanged, StorageError::UnsafeDirectory] {
+        assert_eq!(play_identity::<u64>(Err(error), || panic!("do not replace")), None);
+    }
 }

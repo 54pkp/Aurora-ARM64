@@ -1241,6 +1241,9 @@ impl Library {
         let app = hold.app;
         let name = ctx.state.app_name(app).unwrap_or_default().to_string();
         let dir = ctx.local.games.iter().find(|g| g.app_id == app).map(|g| g.install_dir.clone());
+        // The deduplicated library row may point at a different installed copy.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let dir = hold.args.selected_install_dir().map(|path| path.to_owned()).or(dir);
         let names: Vec<String> = hold.report.conflicts.iter().map(|c| c.name.clone()).collect();
         let mut choice = ui.input(|i| i.key_pressed(egui::Key::Escape)).then_some(0);
         ui::widgets::modal(ui.ctx(), egui::Id::unique(("cloud-conflict", app))).show(ui.ctx(), |ui| {
@@ -3286,7 +3289,7 @@ impl Library {
                             }
                             Some(_) if ctx.state.launching == Some(id) => {
                                 if w::button(ui, t, Some(icons::X), t!("Launching…"), w::Kind::Danger, w::Size::Lg).on_hover_text(t!("Cancel")).clicked() {
-                                    ctx.send(Command::StopGame { app_id: id });
+                                    ctx.send(Command::cancel_launch(id));
                                 }
                                 ui.add(egui::Spinner::new().color(t.accent));
                             }
@@ -4390,9 +4393,29 @@ impl Library {
     }
 
     pub(crate) fn run_copy_action(&mut self, ctx: &mut Ctx, id: AppId, installed: Option<InstalledGame>) {
+        self.run_copy_action_on(
+            ctx, id, installed,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            None,
+        );
+    }
+
+    pub(crate) fn run_copy_action_on(
+        &mut self, ctx: &mut Ctx, id: AppId, installed: Option<InstalledGame>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        volume: Option<local::odin_storage::LibraryId>,
+    ) {
         if installed.as_ref().is_some_and(|g| g.app_id != id) { return; }
         match (self.action_for_copy(ctx, id, installed.as_ref()), installed) {
-            (MainAction::Play, Some(g)) => self.launch_or_notice(ctx, id, g.install_dir, self.launch_args_for(id)),
+            (MainAction::Play, Some(g)) => {
+                let args = self.launch_args_for(id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let args = match volume {
+                    Some(volume) => args.with_selected_copy(&g, volume),
+                    None => args,
+                };
+                self.launch_or_notice(ctx, id, g.install_dir, args);
+            }
             (MainAction::Running, _) => ctx.send(Command::StopGame { app_id: id }),
             (MainAction::Update, Some(g)) => self.queue_install(ctx, id, Some(g.library.clone())),
             (MainAction::Busy { paused: true, .. }, _) => ctx.send(Command::ResumeDownload { app_id: id }),
@@ -6124,7 +6147,7 @@ impl crate::theme_renderer::LibraryHost for Library {
         let avail = ui.available_width();
         let radius = CornerRadius::same(card_radius);
         let mut launch: Option<(AppId, PathBuf)> = None;
-        let mut stop: Option<AppId> = None;
+        let mut stop: Option<(AppId, bool)> = None;
         let mut install: Option<AppId> = None;
 
         themed_shelf_scroll(ui, "recent-games-themed", scroll_delta).show(ui, |ui| {
@@ -6179,7 +6202,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                 }
                 if btn_resp.on_hover_text(btn_tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if fplaying || flaunching {
-                        stop = Some(*fid);
+                        stop = Some((*fid, flaunching));
                     } else if let Some(g) = &finstalled {
                         launch = Some((*fid, g.install_dir.clone()));
                     } else {
@@ -6220,8 +6243,8 @@ impl crate::theme_renderer::LibraryHost for Library {
         if let Some((id, dir)) = launch {
             let args = client::LaunchArgs::user(self.games.get(&id).map(|s| s.args.clone()).unwrap_or_default());
             self.launch_or_notice(ctx, id, dir, args);
-        } else if let Some(id) = stop {
-            ctx.send(Command::StopGame { app_id: id });
+        } else if let Some((id, preparing)) = stop {
+            ctx.send(if preparing { Command::cancel_launch(id) } else { Command::StopGame { app_id: id } });
         } else if let Some(id) = install {
             self.install_dialog = Some(InstallDialog::new(id, ctx));
         }
