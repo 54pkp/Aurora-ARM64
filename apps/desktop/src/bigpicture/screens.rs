@@ -3084,11 +3084,25 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     y = av.bottom() + 56.0 * s;
 
     // What you can do, best first; the first is where focus starts.
+    let right = f.view.right() - f.pad;
+    let available = (right - left).max(1.0);
     let mut x = left;
     let mut next = |bp: &mut BigPicture, ui: &mut Ui, f: &Frame, key: &str, icon: &str, label: &str, kind: Kind| {
-        let (r, hit) = button(bp, ui, f, Id::unique(("bp-friend-act", key)), pos2(x, y), 240.0 * s, Some(icon), label, kind, None);
-        x = r.right() + 20.0 * s;
-        hit.activated
+        let id = Id::unique(("bp-friend-act", key));
+        let width = paint::pill_width(ui, true, label, s).max(240.0 * s);
+        if x > left && x + width > right {
+            x = left;
+            y += 92.0 * s;
+        }
+        let at = pos2(x, y);
+        x += width.min(available) + 20.0 * s;
+        if width > available {
+            // An invite may contain an arbitrary game title. Elide it in a bounded row.
+            let rect = Rect::from_min_size(at, vec2(available, 72.0 * s));
+            compact_row(bp, ui, f, id, rect, icon, label, "").activated
+        } else {
+            button(bp, ui, f, id, at, width, Some(icon), label, kind, None).1.activated
+        }
     };
     let game = fr.game_app_id.filter(|_| fr.in_game());
     let game_name = game.map(|g| f.app.state.app_name(g).map(String::from).unwrap_or_else(|| t!("the game").to_string()));

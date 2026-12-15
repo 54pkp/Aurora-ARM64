@@ -368,11 +368,25 @@ impl HeldDirections {
     fn suppress_held(&mut self, sample: &mut client::LauncherPadSample) {
         self.last_raw = *sample;
         let blocked = &mut self.blocked;
-        if blocked.buttons & BTN_GUIDE != 0 {
-            // Never turn an invalidated Guide chord into a bare A or X.
-            // The face button must be released even if Guide lifts first.
+        // Hotplug can expose the same held shortcut first as Misc and
+        // then as Guide+South (or vice versa). Carry the block across
+        // overlapping reports on this pad only, before clearing old bits.
+        if blocked.misc || blocked.buttons & BTN_GUIDE != 0 {
             let confirm = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
-            blocked.buttons |= sample.buttons & (BTN_A | confirm | BTN_X);
+            let quick = BTN_A | confirm;
+            if blocked.misc && sample.buttons & BTN_GUIDE != 0 && sample.buttons & quick != 0 {
+                blocked.buttons |= BTN_GUIDE;
+                // Guide may have arrived a frame before its chord partner.
+                self.guide_down = false;
+            }
+            if blocked.buttons & BTN_GUIDE != 0 {
+                // Never turn an invalidated Guide chord into a bare A or X.
+                // The face button must be released even if Guide lifts first.
+                blocked.buttons |= sample.buttons & (quick | BTN_X);
+                if blocked.buttons & quick != 0 {
+                    blocked.misc |= sample.misc;
+                }
+            }
         }
         blocked.buttons &= sample.buttons;
         sample.buttons &= !blocked.buttons;
@@ -931,6 +945,55 @@ mod tests {
             assert_eq!(tap, (bit == BTN_B).then_some(now));
         }
     }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn reattached_pad_blocks_both_reports_of_held_quick_access() {
+        let sample = |buttons, misc| client::LauncherPadSample { id: 7, buttons, misc, ..Default::default() };
+        let chord = sample(BTN_GUIDE | BTN_A, false);
+        let misc = sample(0, true);
+        let both = sample(chord.buttons, true);
+        for (first, second) in [(chord, both), (misc, both), (misc, chord), (chord, misc)] {
+            let mut pad = HeldDirections::baseline(first);
+            let mut out = Vec::new();
+            for mut raw in [first, second, both, sample(BTN_A, false), sample(0, false)] {
+                pad.suppress_held(&mut raw);
+                pad.update_sample(&raw, &mut out);
+                assert!(out.is_empty(), "{first:?} then {second:?}: {out:?}");
+            }
+            let mut fresh = both;
+            pad.suppress_held(&mut fresh);
+            pad.update_sample(&fresh, &mut out);
+            assert_eq!(out, [Press::QuickAccess]);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn replacement_shortcut_cannot_wake_or_silence_another_pad() {
+        let (send, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let pad = |id, buttons, misc| client::LauncherPadSample { id, buttons, misc, ..Default::default() };
+        let idle = pad(1, 0, false);
+        for pads in [
+            [idle, pad(2, 0, false)],
+            [idle, pad(3, 0, true)],
+            [idle, pad(3, BTN_GUIDE, true)],
+            [pad(1, 0, true), pad(3, BTN_GUIDE | BTN_A | BTN_Y, true)],
+            [idle, pad(3, 0, false)],
+            [idle, pad(3, BTN_GUIDE | BTN_X, false)],
+        ] {
+            send.send((InputStamp::default(), LauncherPadFrame { connected: 2, pads: pads.to_vec() })).unwrap();
+        }
+        drop(send);
+        read_pads(frames, tx, egui::Context::default());
+        let presses: Vec<_> = rx.try_iter().filter_map(|e| match e {
+            PadEvent::Press(p) => Some(p),
+            _ => None,
+        }).collect();
+        assert_eq!(presses, [Press::QuickAccess, Press::Y, Press::ToggleOsk]);
+    }
+
 
     #[test]
     fn duplicate_shortcut_reports_are_local_to_one_pad() {
