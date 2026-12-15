@@ -3275,3 +3275,5 @@
 "Package {id}" = "Paquete {id}"
 "Open the Steam cart in your browser? Check the signed-in account before continuing." = "¿Abrir el carro de Steam en el navegador? Comprueba qué cuenta está activa antes de continuar."
 "Save recipient in cart" = "Guardar destinatario en el carro"
+"Stream stopped" = "Transmisión detenida"
+"No broadcast frames could be decoded." = "No se pudo decodificar ningún fotograma de la transmisión."

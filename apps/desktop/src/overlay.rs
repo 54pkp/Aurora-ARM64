@@ -868,7 +868,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
     let Some(s) = app.overlay.ingame.as_mut() else { return };
+    let origin_app = s.conn.app_id;
     let res = s.poll();
+    // A screenshot ends this poll early. Drain any queued input or EOF next frame.
+    if res.screenshot_saved.is_some() || res.screenshot_rgb.is_some() {
+        ctx.request_repaint();
+    }
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
         app.overlay.ingame = None;
@@ -900,7 +905,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         }
     }
     if let Some((w, h, rgb)) = res.screenshot_rgb {
-        let app_id = app.overlay.game.map(|(id, _)| id).or_else(|| app.overlay.ingame.as_ref().map(|s| s.conn.app_id)).unwrap_or(0);
+        let app_id = origin_app;
         let account_id = (app.state.steam_id & 0xFFFF_FFFF) as u32;
         let steam_root = app.local.steam_root.clone();
         let ctx_clone = ctx.clone();

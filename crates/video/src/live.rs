@@ -195,6 +195,28 @@ pub struct LivePlayer {
     procs: Arc<Mutex<Vec<std::process::Child>>>,
 }
 
+#[cfg(not(windows))]
+fn reap_players(procs: &Mutex<Vec<std::process::Child>>) {
+    // Drop can run during unwinding. Still reap the owned processes after a worker panic.
+    let children = std::mem::take(&mut *procs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    for mut child in children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(not(windows))]
+fn finish_video(stop: &AtomicBool, has_frame: &AtomicBool, error: &Mutex<Option<String>>) -> bool {
+    if stop.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    // Preserve the DVR on EOF. Never expose FFmpeg diagnostics containing signed URLs.
+    if !has_frame.load(Ordering::Acquire) {
+        *error.lock().unwrap() = Some(i18n::t!("No broadcast frames could be decoded.").to_string());
+    }
+    true
+}
+
 impl LivePlayer {
     pub fn start(ctx: &egui::Context, url: String) -> Self {
         Self::start_with_auth(ctx, url, String::new())
@@ -221,7 +243,7 @@ impl LivePlayer {
 
         #[cfg(not(windows))]
         if let Some(url) = validated_url {
-            use std::io::{BufRead, Read};
+            use std::io::Read;
             use std::os::fd::OwnedFd;
             use std::os::unix::net::UnixStream;
             use std::process::{Command, Stdio};
@@ -244,7 +266,7 @@ impl LivePlayer {
             let bin = std::env::var("STEAMINRUST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
 
             // FFmpeg writes PCM to its full-duplex stdin socket. -nostdin
-            // disables interactive reads, leaving stderr for diagnostics.
+            // disables interactive reads, and diagnostics may contain signed URLs.
             if let Ok((mut audio_input, audio_output)) = UnixStream::pair() {
                 let bin_v = bin.clone();
                 let url_v = url.clone();
@@ -254,7 +276,7 @@ impl LivePlayer {
                 let has_v = has_frame.clone();
                 let procs_v = procs.clone();
                 let ctx_v = ctx.clone();
-                let _ = std::thread::Builder::new().name("live-video".into()).spawn(move || {
+                let video = std::thread::Builder::new().name("live-video".into()).spawn(move || {
                     let frame_bytes = LIVE_W * LIVE_H * 3;
                     let vf = format!(
                         "scale={LIVE_W}:{LIVE_H}:force_original_aspect_ratio=decrease,pad={LIVE_W}:{LIVE_H}:(ow-iw)/2:(oh-ih)/2"
@@ -305,11 +327,12 @@ impl LivePlayer {
                         ])
                         .stdin(Stdio::from(OwnedFd::from(audio_output)))
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
+                        .stderr(Stdio::null())
                         .spawn();
                     let mut child = match child {
                         Ok(c) => c,
                         Err(e) => {
+                            stop_v.store(true, Ordering::Release);
                             *err_v.lock().unwrap() = Some(format!("couldn't start ffmpeg: {e}"));
                             ctx_v.request_repaint();
                             return;
@@ -318,20 +341,11 @@ impl LivePlayer {
                     let Some(mut stdout) = child.stdout.take() else {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if finish_video(&stop_v, &has_v, &err_v) {
+                            ctx_v.request_repaint();
+                        }
                         return;
                     };
-                    let diagnostic = Arc::new(Mutex::new(None));
-                    if let Some(stderr) = child.stderr.take() {
-                        let diagnostic = diagnostic.clone();
-                        std::thread::spawn(move || {
-                            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
-                                let mut first = diagnostic.lock().unwrap();
-                                if first.is_none() {
-                                    *first = Some(line);
-                                }
-                            }
-                        });
-                    }
                     {
                         let mut children = procs_v.lock().unwrap();
                         if stop_v.load(Ordering::Acquire) {
@@ -348,14 +362,7 @@ impl LivePlayer {
                     let frame_period = std::time::Duration::from_nanos(1_000_000_000 / 30);
                     let mut next_frame_at: Option<std::time::Instant> = None;
                     while !stop_v.load(Ordering::Relaxed) {
-                        let mut got = 0;
-                        while got < frame_bytes && !stop_v.load(Ordering::Relaxed) {
-                            match stdout.read(&mut buf[got..]) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => got += n,
-                            }
-                        }
-                        if got < frame_bytes {
+                        if stdout.read_exact(&mut buf).is_err() || stop_v.load(Ordering::Acquire) {
                             break;
                         }
                         // Pace delivery at 30 fps so HLS segment bursts play
@@ -388,13 +395,15 @@ impl LivePlayer {
                         has_v.store(true, Ordering::Release);
                         ctx_v.request_repaint();
                     }
-                    if !stop_v.load(Ordering::Relaxed) && !has_v.load(Ordering::Acquire) {
-                        let msg = diagnostic.lock().unwrap().take()
-                            .unwrap_or_else(|| "Stream ended or could not be decoded.".into());
-                        *err_v.lock().unwrap() = Some(msg);
+                    if finish_video(&stop_v, &has_v, &err_v) {
                         ctx_v.request_repaint();
+                        reap_players(&procs_v);
                     }
                 });
+                if let Err(e) = video {
+                    stop.store(true, Ordering::Release);
+                    *error.lock().unwrap() = Some(e.to_string());
+                }
 
                 let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Option<Vec<f32>>>(16);
                 let dvr_a = dvr.clone();
@@ -474,6 +483,7 @@ impl LivePlayer {
                     }
                 });
             } else {
+                stop.store(true, Ordering::Release);
                 *error.lock().unwrap() = Some("Could not open broadcast audio pipe.".into());
             }
         }
@@ -536,7 +546,14 @@ impl LivePlayer {
         self.dvr.lock().unwrap().buffered_secs()
     }
 
+    pub fn ended(&self) -> bool {
+        self.stop.load(Ordering::Acquire) && self.has_frame()
+    }
+
     pub fn is_live(&self) -> bool {
+        if self.stop.load(Ordering::Acquire) || !self.has_frame() {
+            return false;
+        }
         let st = self.dvr.lock().unwrap();
         !st.paused && st.is_live()
     }
@@ -601,18 +618,27 @@ impl Drop for LivePlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         #[cfg(not(windows))]
-        if let Ok(mut list) = self.procs.lock() {
-            for mut child in list.drain(..) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        reap_players(&self.procs);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn broadcast_eof_distinguishes_failure_replay_and_close() {
+        for (closed, seen) in [(false, false), (false, true), (true, false), (true, true)] {
+            let stop = AtomicBool::new(closed);
+            let frame = AtomicBool::new(seen);
+            let error = Mutex::new(None);
+            assert_eq!(finish_video(&stop, &frame, &error), !closed);
+            assert!(stop.load(Ordering::Acquire));
+            assert_eq!(error.lock().unwrap().is_some(), !closed && !seen);
+            assert!(!finish_video(&stop, &frame, &error));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

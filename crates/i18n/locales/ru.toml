@@ -3384,3 +3384,5 @@
 "Package {id}" = "Набор {id}"
 "Open the Steam cart in your browser? Check the signed-in account before continuing." = "Открыть корзину Steam в браузере? Прежде чем продолжить, проверьте, в какой аккаунт вы вошли."
 "Save recipient in cart" = "Сохранить получателя в корзине"
+"Stream stopped" = "Трансляция остановлена"
+"No broadcast frames could be decoded." = "Не удалось декодировать ни одного кадра трансляции."

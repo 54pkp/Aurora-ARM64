@@ -436,11 +436,16 @@ impl CommunityHome {
                     ui.horizontal(|ui| {
                         let is_live = match &modal.state {
                             BroadcastState::Playing { player, .. } => player.is_live(),
-                            _ => true,
+                            _ => false,
                         };
                         let pill_bg = if is_live { t.danger } else { t.surface };
                         let pill_fg = if is_live { Color32::WHITE } else { t.text_dim };
                         let pill_label = match &modal.state {
+                            BroadcastState::Failed(_) => t!("Offline").to_string(),
+                            BroadcastState::Loading(_) => t!("Connecting…").to_string(),
+                            BroadcastState::Playing { player, .. } if player.error().is_some() => t!("Offline").to_string(),
+                            BroadcastState::Playing { player, .. } if player.ended() => t!("Stream stopped").to_string(),
+                            BroadcastState::Playing { player, .. } if !player.has_frame() => t!("Connecting…").to_string(),
                             BroadcastState::Playing { player, .. } if player.is_paused() => t!("Paused").to_string(),
                             BroadcastState::Playing { player, .. } if !player.is_live() => format!("-{}s", player.behind_secs().round() as u32),
                             _ => t!("LIVE").to_string(),
@@ -505,6 +510,9 @@ impl CommunityHome {
                                 });
                             }
                             ui.add_space(8.0);
+                            if !player.has_frame() {
+                                return;
+                            }
                             // Bottom transport bar: play/pause, -10s/+10s rewind, DVR scrubber, LIVE, mute & volume.
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -561,7 +569,7 @@ impl CommunityHome {
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let kind = if player.is_live() { w::Kind::Ghost } else { w::Kind::Primary };
-                                    if w::button(ui, t, None, t!("Back to live"), kind, w::Size::Sm).clicked() {
+                                    if !player.ended() && w::button(ui, t, None, t!("Back to live"), kind, w::Size::Sm).clicked() {
                                         player.jump_to_live();
                                     }
                                 });

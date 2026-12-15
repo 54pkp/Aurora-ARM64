@@ -3275,3 +3275,5 @@
 "Package {id}" = "Package {id}"
 "Open the Steam cart in your browser? Check the signed-in account before continuing." = "Ouvrir le panier Steam dans votre navigateur ? Vérifiez le compte connecté avant de continuer."
 "Save recipient in cart" = "Enregistrer le destinataire dans le panier"
+"Stream stopped" = "Flux arrêté"
+"No broadcast frames could be decoded." = "Impossible de décoder les images de la diffusion."

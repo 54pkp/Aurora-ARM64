@@ -3245,3 +3245,5 @@
 "Package {id}" = "软件包 {id}"
 "Open the Steam cart in your browser? Check the signed-in account before continuing." = "要在浏览器中打开 Steam 购物车吗？继续前请核对浏览器中登录的账号。"
 "Save recipient in cart" = "将收礼人保存到购物车"
+"Stream stopped" = "直播流已停止"
+"No broadcast frames could be decoded." = "未能解码任何直播画面。"

@@ -116,6 +116,7 @@ impl Session {
                 Ok(FromGame::Screenshot(ok)) => {
                     res.screenshot_saved = Some(ok);
                     self.wake_now();
+                    return res;
                 }
                 Ok(FromGame::ScreenshotStart { width, height }) => {
                     let expected = (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(3));
@@ -138,6 +139,8 @@ impl Session {
                     if let Some((w, h, rgb)) = self.shot_buf.take() {
                         res.screenshot_rgb = Some((w, h, rgb));
                         self.wake_now();
+                        // Deliver before another screenshot or disconnect can replace this result.
+                        return res;
                     }
                 }
                 Ok(FromGame::Hello { .. }) => {}
