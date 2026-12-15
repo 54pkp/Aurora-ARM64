@@ -2,7 +2,6 @@
 """Accept only the dedicated VM's ordered synthetic KWin observations."""
 import json
 from pathlib import Path
-import re
 import runpy
 import sys
 
@@ -14,6 +13,36 @@ EXPECTED = (
     ("focus", dict(initial=False, mapped=True, menu=False, returned=True, presented=2)),
     ("result", None), ("complete", None),
 )
+
+# Never echo arbitrary guest strings, even if they look like a short word.
+FAILURE_TAGS = frozenset((
+    "guest boundary kwin mode wayland ready privacy complete RuntimeError OSError ValueError "
+    "TimeoutError CalledProcessError TimeoutExpired FileNotFoundError PermissionError "
+    "no-device egl-init context swapchain no-match bind udmabuf unsupported library load "
+    "compositing failed dbus missing aborted renderer wlroots permission timeout panic egl "
+    "vulkan libraries socket config font protocol layer-problem invalid-ime missing-path"
+).split())
+ROUTES = {"quick", "menu", "tabs", "pinyin", "languages", "focus"}
+LABELS = frozenset((
+    "guide system decky closed home library performance boundary globals initial premap mapped "
+    "first active inactive returned stable retired"
+).split()) | {"ime-" + s for s in (
+    "open word commit first next prev return choice erase edit short cancel phrase enter hide "
+    "reopen switching english cyrillic chinese done"
+).split()} | {"lang-" + s for s in (
+    "fav hidden overlay open default en ja zh selected tw ko fr ru es de nl sp pl tr br it pt "
+    "ar uk info saved clear"
+).split()}
+
+
+def failure_tags(value):
+    stage = value.get("stage")
+    parts = stage.split("/") if isinstance(stage, str) else []
+    known = (len(parts) == 1 and stage in FAILURE_TAGS
+             or len(parts) == 2 and parts[0] in ROUTES and parts[1] in LABELS)
+    hints = value.get("hints")
+    terms = [value.get("error"), *(hints if isinstance(hints, list) else [])]
+    return [stage if known else "unknown"] + [s for s in terms if isinstance(s, str) and s in FAILURE_TAGS][:31]
 
 
 def strict(actual, expected):
@@ -64,17 +93,17 @@ class Results:
         name, expected = EXPECTED[self.index]
         value = json.loads(payload) if payload else None
         if step == b"failed" and isinstance(value, dict):
-            parts = (value.get("stage"), value.get("error"), *value.get("hints", []))
             seen = value.get("diagnostics", {})
             print("Guest counters", {k: seen[k] for k in (
                 "mapped", "layer", "configured", "commits", "feedback", "sent", "discarded",
                 "callback", "ui", "present", "probe", "idle", "bytes",
                 "destroyed", "closed", "attached", "detached", "frames", "syncs", "missed",
                 "configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
-                "skip", "renderer", "paint", "swap", "ack", "frame_done", "mapped_ms", "key_ms"
-            ) if isinstance(seen, dict) and type(seen.get(k)) is int})
-            print("Guest failure", [s for s in parts if isinstance(s, str)
-                                      and re.fullmatch("[A-Za-z/-]{1,35}", s)][:32])
+                "skip", "renderer", "paint", "swap", "ack", "frame_done", "mapped_ms", "key_ms",
+                "step_ms", "quiet_ms", "limit_ms", "move_ui", "move_present", "target_ui",
+                "target_present", "other_ui", "step_paint", "step_swap", "step_frame"
+            ) if isinstance(seen, dict) and type(seen.get(k)) is int and 0 <= seen[k] <= 2**31 - 1})
+            print("Guest failure", failure_tags(value))
         if step != name.encode("ascii") or not (validate(value) if name == "result"
                                                  else strict(value, expected)):
             raise ValueError(f"VM did not confirm {name}")

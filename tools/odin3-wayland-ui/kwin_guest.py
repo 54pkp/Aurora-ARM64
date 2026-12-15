@@ -12,6 +12,13 @@ import time
 
 ROOT = Path("/opt/aurora")
 DISPLAY = "wayland-kwin-test"
+SECOND = 1_000_000_000
+STEP_SECONDS = 80
+MOVE_SECONDS = 480
+# Only the multi-frame controller paths in pinyin_probe::Trial. A button,
+# another route or a repaint with no new presentation keeps the normal limit.
+NAVIGATION = frozenset(("ime-word", "ime-first", "ime-choice", "ime-edit", "ime-phrase",
+                        "ime-switching", "ime-english", "ime-cyrillic", "ime-chinese"))
 
 
 def status(step, **values):
@@ -29,6 +36,81 @@ def check_boundary():
             and set(s for _, s in socket.if_nameindex()) == {"lo"}
             and "rdinit=/init" in Path("/proc/cmdline").read_text().split()
             and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:"))
+
+
+def step_evidence(events, raw, target, since, now, navigation):
+    """Only an ordered, fresh ime-moving presentation can renew the idle window."""
+    last = since
+    moving = None
+    wanted = target.encode("ascii")
+    counts = dict(move_ui=0, move_present=0, target_ui=0, target_present=0, other_ui=0)
+    for kind, label, stamp in events.findall(raw):
+        at = int(stamp)
+        if not since <= at <= now:
+            continue
+        if kind == b"ui":
+            if label == b"ime-moving":
+                counts["move_ui"] += 1
+                if counts["move_ui"] == 1 and not counts["target_ui"] and not counts["other_ui"]:
+                    moving = at
+            else:
+                moving = None
+                counts["target_ui" if label == wanted else "other_ui"] += 1
+        elif kind == b"present":
+            if label == wanted:
+                counts["target_present"] += 1
+            elif (navigation and label == b"ime-moving" and moving is not None
+                  and moving <= at and last < at <= last + STEP_SECONDS * SECOND
+                  and counts["move_present"] < 100):
+                # The Rust trial can issue up to 100 real focus moves/presses.
+                # A duplicate, stale or late event must not revive a timed-out step.
+                last = at
+                counts["move_present"] += 1
+    cap = MOVE_SECONDS if navigation else STEP_SECONDS
+    deadline = min(since + cap * SECOND, last + STEP_SECONDS * SECOND)
+    counts.update(step_ms=(now-since)//1_000_000, quiet_ms=(now-last)//1_000_000,
+                  limit_ms=(deadline-since)//1_000_000,
+                  step_paint=raw.count(b"aurora-layer-step: paint\n"),
+                  step_swap=raw.count(b"aurora-layer-step: swap\n"),
+                  step_frame=raw.count(b"aurora-layer-step: frame_done\n"))
+    return deadline, counts
+
+
+def exercise_tcg(ui, env, info, log, app, compositor):
+    """Replay the exact shared demo. Slow CPU emulation may span many frames per command."""
+    require = ui["require"]
+    require(check_boundary() and env.get("WAYLAND_DISPLAY") == DISPLAY
+            and env.get("AURORA_WAYLAND_SESSION") == "probe"
+            and env.get("AURORA_MENU_TCG") == env.get("AURORA_ISOLATED_PROBE") == "1",
+            "missing private guest")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as pad:
+        pad.settimeout(3)
+        pad.connect(str(ui["PORT"]))
+        for route, steps in ui["ROUTES"].items():
+            for key, target in steps:
+                info["stage"] = route + "/" + target
+                navigation = route == "pinyin" and key == "ime" and target in NAVIGATION
+                cursor = os.fstat(log.fileno()).st_size
+                since = time.monotonic_ns()
+                pad.send(key.encode("ascii"))
+
+                def ready():
+                    raw = os.pread(log.fileno(), 2**18, cursor)
+                    now = time.monotonic_ns()
+                    deadline, info["_step"] = step_evidence(ui["EVENT"], raw, target, since,
+                                                            now, navigation)
+                    require(now < deadline, "guest transition timed out")
+                    # A moving frame is never a pass. Require exactly the same ordered
+                    # UI + presentation (or unmap + destroy) as every other display.
+                    return ui["confirmed"](raw, target, since)
+
+                ui["wait"](ready, MOVE_SECONDS if navigation else STEP_SECONDS, app, compositor)
+                info.pop("_step")
+                info["steps"] += 1
+                info["released" if target == "closed" else "presented"] += 1
+                time.sleep(0.36 if target == "closed" else 0.12)
+            status(route, steps=len(steps))
+    require(app.poll() is None and compositor.poll() is None, "ended before completion")
 
 
 def test(ui, probe, info, server, client):
@@ -70,8 +152,7 @@ def test(ui, probe, info, server, client):
             time.sleep(12)
             # No wlroots screencopy on KWin. Verify each actual presentation,
             # without treating the virtual display as a hardware timing sample.
-            ui["exercise"](info, client, aurora, compositor, lambda label: None, timeout=80,
-                           progress=lambda route, n: status(route, steps=n))
+            exercise_tcg(ui, env, info, client, aurora, compositor)
             raw = ui["read"](client)
             timings = {}
             for field in ("mapped", "key"):
@@ -135,6 +216,7 @@ def main():
                 "probe": b"aurora-layer-probe:", "idle": b"aurora-layer-idle:",
             }
             counts = {k: len(re.findall(rx, raw)) for k, rx in patterns.items()}
+            counts.update(info.get("_step", {}))
             for marker in ("configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
                            "skip", "renderer", "paint", "swap", "ack", "frame_done"):
                 counts[marker] = raw.count(b"aurora-layer-step: " + marker.encode("ascii") + b"\n")
