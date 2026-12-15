@@ -100,6 +100,8 @@ fn account_event(event: &Event) -> bool {
             | Purchases { .. }
             | LicenseList(_)
             | AccountSecurity(_)
+            | Family { .. }
+            | FamilyAction(_)
             // Visibility, votes, feeds and mutation receipts belong to this viewer.
             | Hub(_)
             | Profile(_)
@@ -368,4 +370,20 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::History { .. })));
         assert!(matches!(rx.try_recv(), Ok(Event::GroupHistory { .. })));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn detached_family_workers_cannot_publish_after_reconnect() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |e| { tx.send(e).unwrap(); });
+    let old = LoginEvents::new(&output);
+    let worker = old.events.clone();
+    drop(old);
+    let live = LoginEvents::new(&output);
+    worker(Event::FamilyAction(Ok(model::FamilyActionDone::Left)));
+    worker(Event::Family { steam_id: 7, result: Ok(Default::default()) });
+    (live.events)(Event::FamilyAction(Ok(model::FamilyActionDone::Created)));
+    assert!(matches!(rx.try_recv(), Ok(Event::FamilyAction(Ok(model::FamilyActionDone::Created)))));
+    assert!(rx.try_recv().is_err());
 }

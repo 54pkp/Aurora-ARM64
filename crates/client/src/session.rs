@@ -28,6 +28,13 @@ type StopScope = odin_stop::Scope;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 type StopScope = ();
 
+fn family_request(command: &Command) -> bool {
+    matches!(command, Command::LoadFamily { .. } | Command::CreateFamily { .. }
+        | Command::RenameFamily { .. } | Command::InviteToFamily { .. }
+        | Command::CancelFamilyInvite { .. } | Command::ResendFamilyInvite { .. }
+        | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. })
+}
+
 // Untagged queue actions can wait behind a saved login. A command issued
 // by the preceding session must not operate on the new user's queue.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -50,6 +57,17 @@ fn download_commands_are_bound_to_their_original_login() {
     assert!(!download_action(&Command::SetAutoDownloads(true)));
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn family_commands_are_stamped_before_the_connection_changes() {
+    let inbox = CloudInbox::default();
+    let old = Queued::new(Command::JoinFamily { family_id: 7, language: String::new() }, &inbox);
+    let reconnect = crate::download::held::ticket();
+    let new = Queued::new(Command::LoadFamily { language: String::new() }, &inbox);
+    assert!(family_request(&old.command) && old.issued < reconnect);
+    assert!(family_request(&new.command) && new.issued > reconnect);
+}
+
 // Stamp before enqueueing. A StopGame already waiting in the channel
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
@@ -69,7 +87,7 @@ impl Queued {
             _ => 0,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let issued = if download_action(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
+        let issued = if download_action(&command) || family_request(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
             crate::download::held::ticket()
         } else if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
         Self {
@@ -893,6 +911,10 @@ struct Online {
     web: crate::market::WebCache,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_epoch: Option<(u64, login_events::LoginEvents)>,
+    // Revoke even same-account family replies at the connection boundary.
+    family_events: login_events::LoginEvents,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    family_since: u64,
     cart: cart_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
@@ -1055,6 +1077,9 @@ async fn online(
         web: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
+        family_events: login_events::LoginEvents::new(sink),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        family_since: download_login,
         cart: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
@@ -2121,12 +2146,15 @@ async fn online(
                     let (conn, sink) = (st.conn.clone(), sink.clone());
                     tokio::spawn(async move { sink(Event::AccountSecurity(crate::account::security(&conn).await)) });
                 }
+                Some(ref cmd) if family_request(cmd) && st.link != Link::Online => continue,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(ref cmd) if family_request(cmd) && issued <= st.family_since => continue,
                 Some(Command::LoadFamily { language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move { reload_family(&family_gate, &conn, &sink, me, &language).await });
                 }
                 Some(Command::CreateFamily { name, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::create_family(&conn, me, &name).await {
                             Ok(_) => {
@@ -2138,7 +2166,7 @@ async fn online(
                     });
                 }
                 Some(Command::RenameFamily { family_id, name, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::rename_family(&conn, family_id, &name).await {
                             Ok(()) => {
@@ -2150,7 +2178,7 @@ async fn online(
                     });
                 }
                 Some(Command::InviteToFamily { family_id, steam_id, role, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::invite_to_family(&conn, family_id, steam_id, role).await {
                             Ok(needs_2fa) => {
@@ -2162,7 +2190,7 @@ async fn online(
                     });
                 }
                 Some(Command::CancelFamilyInvite { family_id, steam_id, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::cancel_family_invite(&conn, family_id, steam_id).await {
                             Ok(()) => {
@@ -2174,7 +2202,7 @@ async fn online(
                     });
                 }
                 Some(Command::ResendFamilyInvite { family_id, steam_id }) => {
-                    let (conn, sink) = (st.conn.clone(), sink.clone());
+                    let (conn, sink) = (st.conn.clone(), st.family_events.events.clone());
                     tokio::spawn(async move {
                         match crate::account::resend_family_invite(&conn, family_id, steam_id).await {
                             Ok(()) => sink(Event::FamilyAction(Ok(model::FamilyActionDone::InviteResent))),
@@ -2183,7 +2211,7 @@ async fn online(
                     });
                 }
                 Some(Command::JoinFamily { family_id, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::join_family(&conn, family_id).await {
                             Ok(needs_2fa) => {
@@ -2195,7 +2223,7 @@ async fn online(
                     });
                 }
                 Some(Command::RemoveFromFamily { family_id, steam_id, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::remove_from_family(&conn, family_id, steam_id).await {
                             Ok(()) => {
@@ -2208,7 +2236,7 @@ async fn online(
                     });
                 }
                 Some(Command::DeleteFamily { family_id, language }) => {
-                    let (conn, sink, me, family_gate) = (st.conn.clone(), sink.clone(), st.me, family_gate.clone());
+                    let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move {
                         match crate::account::delete_family(&conn, family_id).await {
                             Ok(()) => {
@@ -5011,6 +5039,7 @@ impl Online {
     fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
+        self.family_events = login_events::LoginEvents::new(sink);
         self.cart = Default::default();
         self.wishlist = Default::default();
         self.auto_cloud.disconnect();
@@ -5065,6 +5094,8 @@ impl Online {
         self.record_active_unconnected_play();
         self.auto_cloud.reconnect();
         self.cloud_reviews.clear();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.family_since = crate::download::held::ticket(); }
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }

@@ -177,6 +177,7 @@ impl Extension for Settings {
     }
 
     fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
+        self.acct.family_event(event, _ctx.state);
         self.controller.on_event(event);
     }
 

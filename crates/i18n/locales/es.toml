@@ -3315,3 +3315,8 @@
 "Run #{run} (attempt {attempt})" = "Ejecución #{run} (intento {attempt})"
 "Base client archive" = "Archivo del cliente base"
 "Check successful runs manually. Compare the commit and confirm the archive is still available. Aurora does not check online or install updates." = "Consulta manualmente las ejecuciones correctas. Compara el commit y comprueba que el archivo siga disponible. Aurora no busca actualizaciones en línea ni las instala."
+"Sign in to view your Steam Family." = "Inicia sesión para ver tu familia de Steam."
+"Connect to Steam to manage your family." = "Conéctate a Steam para gestionar tu familia."
+"Could not verify your Steam Family." = "No se pudo verificar tu familia de Steam."
+"Could not load the family library." = "No se pudo cargar la biblioteca familiar."
+"Steam could not complete this family action." = "Steam no pudo completar esta acción familiar."

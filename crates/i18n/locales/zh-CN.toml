@@ -3285,3 +3285,8 @@
 "Run #{run} (attempt {attempt})" = "第 {run} 次运行（第 {attempt} 次尝试）"
 "Base client archive" = "基础客户端压缩包"
 "Check successful runs manually. Compare the commit and confirm the archive is still available. Aurora does not check online or install updates." = "请手动查看成功的构建，核对提交并确认压缩包仍可下载。Aurora 不会联网检查或安装更新。"
+"Sign in to view your Steam Family." = "登录后即可查看你的 Steam 家庭。"
+"Connect to Steam to manage your family." = "连接到 Steam 后即可管理家庭。"
+"Could not verify your Steam Family." = "暂时无法核实你的 Steam 家庭信息。"
+"Could not load the family library." = "暂时无法加载家庭游戏库。"
+"Steam could not complete this family action." = "Steam 未能完成这项家庭操作。"
