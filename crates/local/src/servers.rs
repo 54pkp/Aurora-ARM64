@@ -116,36 +116,42 @@ pub fn write_vdf(lists: &ServerBrowserLists, existing_text: Option<&str>) -> Str
     vdf::write(&root)
 }
 
-fn no_symlink(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(m) => !m.file_type().is_symlink(),
-        Err(_) => true,
+fn read_history(path: &Path) -> std::io::Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular or symlinked serverbrowser_hist.vdf",
+        ));
     }
+    fs::read_to_string(path).map(Some)
+}
+
+fn parse_history(text: &str) -> std::io::Result<ServerBrowserLists> {
+    parse_vdf(text).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid server history"))
+}
+
+fn load_lists_strict(steam_root: &Path, account_id: u32) -> std::io::Result<ServerBrowserLists> {
+    let text = read_history(&history_path(steam_root, account_id))?;
+    parse_history(text.as_deref().unwrap_or_default())
 }
 
 /// Load `serverbrowser_hist.vdf` if present and non-symlinked.
 pub fn load_lists(steam_root: &Path, account_id: u32) -> ServerBrowserLists {
-    let path = history_path(steam_root, account_id);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return ServerBrowserLists::default();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return ServerBrowserLists::default();
-    }
-    let Ok(text) = fs::read_to_string(&path) else {
-        return ServerBrowserLists::default();
-    };
-    parse_vdf(&text).unwrap_or_default()
+    load_lists_strict(steam_root, account_id).unwrap_or_default()
 }
 
 /// Persist `serverbrowser_hist.vdf` atomically, refusing symlink targets.
 pub fn save_lists(steam_root: &Path, account_id: u32, lists: &ServerBrowserLists) -> std::io::Result<()> {
     let path = history_path(steam_root, account_id);
-    if !no_symlink(&path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing symlinked serverbrowser_hist.vdf",
-        ));
+    // A read-only view can fall back to an empty list. Edits must leave a damaged file intact.
+    let existing = read_history(&path)?;
+    if let Some(text) = existing.as_deref() {
+        parse_history(text)?;
     }
     let Some(dir) = path.parent() else {
         return Err(std::io::Error::new(
@@ -154,7 +160,6 @@ pub fn save_lists(steam_root: &Path, account_id: u32, lists: &ServerBrowserLists
         ));
     };
     fs::create_dir_all(dir)?;
-    let existing = fs::read_to_string(&path).ok();
     let content = write_vdf(lists, existing.as_deref());
 
     let nanos = std::time::SystemTime::now()
@@ -191,7 +196,7 @@ pub fn save_lists(steam_root: &Path, account_id: u32, lists: &ServerBrowserLists
 
 /// Insert or update a server in Favorites, avoiding duplicate addresses.
 pub fn add_favorite(steam_root: &Path, account_id: u32, server: SavedServer) -> std::io::Result<ServerBrowserLists> {
-    let mut lists = load_lists(steam_root, account_id);
+    let mut lists = load_lists_strict(steam_root, account_id)?;
     if let Some(existing) = lists.favorites.iter_mut().find(|s| s.addr == server.addr) {
         if !server.name.is_empty() {
             existing.name = server.name;
@@ -214,7 +219,7 @@ pub fn add_favorite(steam_root: &Path, account_id: u32, server: SavedServer) -> 
 
 /// Remove a favorite matching `addr`.
 pub fn remove_favorite(steam_root: &Path, account_id: u32, addr: &str) -> std::io::Result<ServerBrowserLists> {
-    let mut lists = load_lists(steam_root, account_id);
+    let mut lists = load_lists_strict(steam_root, account_id)?;
     lists.favorites.retain(|s| s.addr != addr);
     save_lists(steam_root, account_id, &lists)?;
     Ok(lists)
@@ -222,7 +227,7 @@ pub fn remove_favorite(steam_root: &Path, account_id: u32, addr: &str) -> std::i
 
 /// Prepend or update a server in History (capped at 200 newest-first).
 pub fn record_history(steam_root: &Path, account_id: u32, mut server: SavedServer) -> std::io::Result<ServerBrowserLists> {
-    let mut lists = load_lists(steam_root, account_id);
+    let mut lists = load_lists_strict(steam_root, account_id)?;
     if let Some(prev) = lists.history.iter().find(|s| s.addr == server.addr).cloned() {
         if server.name.is_empty() {
             server.name = prev.name;
@@ -292,6 +297,25 @@ mod tests {
         assert!(serialized.contains("\"CustomKey\"\t\t\"keep-me\""));
         let reparsed = parse_vdf(&serialized).unwrap();
         assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn server_updates_preserve_incomplete_or_unreadable_history() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sir-server-errors-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = history_path(&dir, 7);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for invalid in [br#""Filters" { "Favorites" { "0" { "address""#.as_slice(), &[0xff, 0xfe]] {
+            fs::write(&path, invalid).unwrap();
+            let server = SavedServer { addr: "203.0.113.9:27015".into(), ..Default::default() };
+            assert!(add_favorite(&dir, 7, server.clone()).is_err());
+            assert!(remove_favorite(&dir, 7, &server.addr).is_err());
+            assert!(record_history(&dir, 7, server).is_err());
+            assert!(save_lists(&dir, 7, &ServerBrowserLists::default()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
