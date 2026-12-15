@@ -2,10 +2,11 @@ import { build } from 'esbuild';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-process.chdir(fileURLToPath(new URL('.',import.meta.url)));
+const root = fileURLToPath(new URL('.',import.meta.url));
+process.chdir(root);
 await mkdir('dist',{recursive:true});
 await build({
-  entryPoints:['host.jsx'], bundle:true, format:'iife', platform:'browser', jsx:'automatic',
+  absWorkingDir:root, entryPoints:['host.jsx'], bundle:true, format:'iife', platform:'browser', jsx:'automatic',
   loader:{'.css':'text'}, target:'safari17', legalComments:'none',
   define:{'process.env.NODE_ENV':'"production"'}, minify:true, outfile:'dist/host.js'
 });

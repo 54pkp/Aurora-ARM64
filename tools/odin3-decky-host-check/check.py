@@ -73,7 +73,8 @@ def frontend(repo, work):
             "invalid frontend directory",
         )
         for file in directory.iterdir():
-            if file.name in ("build.mjs", "package.json") or file.suffix in (
+            locale_data = file == source / "ui" / "translations.json"
+            if locale_data or file.name in ("build.mjs", "package.json") or file.suffix in (
                 ".js",
                 ".jsx",
                 ".css",

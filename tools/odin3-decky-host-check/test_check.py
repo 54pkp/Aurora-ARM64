@@ -118,6 +118,10 @@ class DriverTests(unittest.TestCase):
         for directory in ("ui", "services"):
             (self.source / directory).mkdir()
         (self.source / "ui/focus.js").write_bytes(b"fresh source")
+        locale = b'{"zh-CN":{"Back":"return"}}'
+        (self.source / "ui/translations.json").write_bytes(locale)
+        (self.source / "ui/local-settings.json").write_bytes(b"{}")
+        (self.source / "services/translations.json").write_bytes(b"{}")
         (self.source / "build.mjs").write_bytes(b"synthetic frontend builder")
         lock = {}
         for name in (
@@ -142,6 +146,9 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(dest, self.out / "dist")
             self.assertFalse(dest.exists())
             self.assertEqual((self.out / "ui/focus.js").read_bytes(), b"fresh source")
+            self.assertEqual((self.out / "ui/translations.json").read_bytes(), locale)
+            self.assertFalse((self.out / "ui/local-settings.json").exists())
+            self.assertFalse((self.out / "services/translations.json").exists())
             self.assertEqual(
                 (self.source / "dist/host.js").read_bytes(), self.payload["host.js"]
             )
