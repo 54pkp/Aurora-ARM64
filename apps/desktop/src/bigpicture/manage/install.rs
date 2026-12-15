@@ -75,13 +75,17 @@ struct Targets {
     first: Option<Id>,
     usable: Option<Id>,
     chosen: Option<Id>,
+    selected: Option<Id>,
 }
 
 impl Targets {
     fn add(&mut self, key: Id, usable: bool, chosen: bool) {
         self.first.get_or_insert(key);
         if usable { self.usable.get_or_insert(key); }
-        if chosen { self.chosen = Some(key); }
+        if chosen {
+            self.chosen = Some(key);
+            if usable { self.selected = Some(key); }
+        }
     }
 
     fn preferred(&self, had_choice: bool, refresh: Id) -> Id {
@@ -94,10 +98,20 @@ impl Targets {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Location {
-    Stable,
+    Stable(Id),
     Review,
     Settings,
+}
+
+// A pointer-down on a disabled button, another drive, an older probe or
+// a different set of options must not authorize this installation.
+fn confirmation(selected: Option<Id>, ready: bool, shortcut: bool, platform: &str) -> Location {
+    match selected {
+        Some(key) if ready => Location::Stable(key.with(("bp-install-go", shortcut, platform))),
+        _ => Location::Review,
+    }
 }
 
 pub(crate) fn locations(
@@ -108,7 +122,6 @@ pub(crate) fn locations(
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(960.0 * s);
     let refresh = Id::unique(("bp-install-refresh", id));
-    let go = Id::unique(("bp-install-go", id));
     let owner = f.app.state.steam_id;
     let active = owner != 0 && !f.app.demo && !f.app.exiting
         && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.online() && accepts(bp, ui);
@@ -139,8 +152,10 @@ pub(crate) fn locations(
             let key = Id::unique(("bp-install-lib", owner, id, first, path));
             let incomplete = f.app.local.incomplete_scans.contains(path);
             let usable = !incomplete && probe.as_ref().is_ok_and(|(_, space)| space.require_peak(Some(0)).is_ok());
-            targets.add(key, usable, path == chosen);
-            let selected = usable && picker.marks_selected(chosen, path, probe);
+            let matches = picker.marks_selected(chosen, path, probe);
+            // A replacement at the same path must not inherit preferred focus.
+            targets.add(key, usable, matches || (path == chosen && !usable));
+            let selected = usable && matches;
             let folder = install_storage::destination(path, &f.app.local.steam_root, probe);
             let title = format!("{} · {folder}", index + 1);
             let status = if incomplete { t!("Scan incomplete").to_string() } else { install_storage::label(probe) };
@@ -149,7 +164,7 @@ pub(crate) fn locations(
             if hit.focused || (selected && detail.is_none()) {
                 detail = Some(title);
             }
-            if shown && hit.activated && let Some(choice) = bp.install.as_mut() {
+            if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
                 if !incomplete {
                     picker.select(&mut choice.1, path, probe);
                 }
@@ -167,32 +182,31 @@ pub(crate) fn locations(
             *y = paint::wrapped(ui.painter(), pos2(left, *y), &title, w::font(18.0 * s),
                 f.t.text_dim, width, usize::MAX).bottom() + 14.0 * s;
         }
-        if targets.usable.is_none() && active && super::progress::storage_row(bp, ui, f, id, y, width) {
+        if targets.usable.is_none() && active && shown && !changed
+            && super::progress::storage_row(bp, ui, f, id, y, width)
+        {
             bp.install_plan_cache = None;
             return Location::Settings;
         }
     }
     let recheck = button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
         t!("Recheck storage"), Kind::Secondary, None).1;
-    if shown && recheck.activated && let Some(choice) = bp.install.as_mut() {
+    if shown && !changed && !bp.focus.moved && recheck.activated && let Some(choice) = bp.install.as_mut() {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
         changed = true;
     }
     *y += 84.0 * s;
     bp.preferred = Some(targets.preferred(!chosen.as_os_str().is_empty(), refresh));
     if active && !shown && !bp.focus.moved && !bp.focus.by_pointer
-        && (bp.focus.current == Some(refresh) || bp.focus.current == Some(go))
+        && bp.focus.current == Some(refresh)
     {
         bp.focus.current = None;
     }
     if changed || (!shown && active && ready.is_some()) {
         ui.ctx().request_repaint();
     }
-    if shown && !changed && !f.app.local.incomplete_scans.iter().any(|root| root == chosen) {
-        Location::Stable
-    } else {
-        Location::Review
-    }
+    let Some((app, path, shortcut, platform)) = &bp.install else { return Location::Review };
+    confirmation(targets.selected, active && shown && !changed && *app == id && path == chosen, *shortcut, platform)
 }
 
 #[cfg(test)]
@@ -213,6 +227,28 @@ mod tests {
         assert_eq!(targets.preferred(true, retry), retry);
         targets.add(card, false, true);
         assert_eq!(targets.preferred(true, retry), card);
+    }
+
+    #[test]
+    fn install_target_confirmation_is_bound_to_one_ready_selection() {
+        let mut targets = Targets::default();
+        let retry = Id::unique("retry");
+        let card = Id::unique(("lib", 12, "card"));
+        let replacement = Id::unique(("lib", 13, "card"));
+        targets.add(card, false, true);
+        targets.add(replacement, true, false);
+        assert_eq!(confirmation(targets.selected, true, false, "linux"), Location::Review);
+        let mut swapped = Targets::default();
+        swapped.add(replacement, true, false);
+        assert_eq!(swapped.preferred(true, retry), retry);
+        assert_eq!(confirmation(swapped.selected, true, false, "linux"), Location::Review);
+        targets.add(card, true, true);
+        let ready = confirmation(targets.selected, true, false, "linux");
+        assert!(matches!(ready, Location::Stable(_)));
+        assert_eq!(confirmation(targets.selected, false, false, "linux"), Location::Review);
+        assert_ne!(ready, confirmation(Some(replacement), true, false, "linux"));
+        assert_ne!(ready, confirmation(Some(card), true, true, "linux"));
+        assert_ne!(ready, confirmation(Some(card), true, false, "windows"));
     }
 
     #[test]

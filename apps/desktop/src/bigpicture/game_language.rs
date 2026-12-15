@@ -78,7 +78,6 @@ impl Update {
             || state.installed_depots.is_empty()
             || !matches!(game.state, InstallState::Installed | InstallState::UpdateRequired)
             || chosen.is_empty()
-            || !choices(app).iter().any(|name| name == chosen)
             || state
                 .installed_language
                 .as_deref()
@@ -91,6 +90,9 @@ impl Update {
         {
             return None;
         }
+        let canonical = choices(app)
+            .into_iter()
+            .find(|name| name.eq_ignore_ascii_case(chosen))?;
         let target = app
             .branches
             .iter()
@@ -113,7 +115,7 @@ impl Update {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             owner: 0,
             id: game.app_id,
-            language: chosen.to_owned(),
+            language: canonical,
             library: game.library.clone(),
             branch: branch.clone(),
             installed_build: *build,
@@ -157,7 +159,7 @@ fn paragraph(ui: &Ui, f: &Frame, y: &mut f32, width: f32, text: &str) {
 }
 
 fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, busy: bool) -> Option<Update> {
-    if busy || f.app.demo || !f.app.state.online() || language.is_empty() {
+    if busy || f.app.demo || !f.app.state.online() || super::identity::viewer(&f.app.state).is_none() || language.is_empty() {
         return None;
     }
     let game = bp.installation(f.app, id)?;
@@ -169,6 +171,49 @@ fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, bu
         update
     });
     plan
+}
+
+// Retain one presentation stamp, never the labels or another game's rows.
+#[derive(Clone, Copy)]
+struct Shown {
+    frame: u64,
+    visit: Id,
+    rows: Id,
+    empty: bool,
+}
+
+impl Shown {
+    fn follows(self, previous: Option<Self>) -> (bool, bool) {
+        let Some(old) = previous.filter(|old| {
+            old.visit == self.visit && self.frame.checked_sub(old.frame) == Some(1)
+        }) else { return (false, false) };
+        (old.rows == self.rows, old.empty && !self.empty)
+    }
+}
+
+fn readiness(bp: &BigPicture, ui: &Ui, visit: Id, rows: Id, empty: bool) -> (bool, bool) {
+    let key = Id::unique("game-language-shown");
+    if !ui.is_enabled() || !super::handoff::focused(ui.ctx()) || bp.menu.is_some()
+        || bp.quick_access.is_some() || bp.launch_dialog
+    {
+        ui.ctx().data_mut(|d| d.remove::<Shown>(key));
+        return (false, false);
+    }
+    let shown = Shown { frame: ui.ctx().cumulative_frame_nr(), visit, rows, empty };
+    let previous = ui.ctx().data_mut(|d| {
+        let old = d.get_temp::<Shown>(key);
+        d.insert_temp(key, shown);
+        old
+    });
+    let result = shown.follows(previous);
+    if !result.0 {
+        ui.ctx().request_repaint();
+    }
+    result
+}
+
+fn deliberate_activate(ready: bool, activated: bool, moved: bool, already_focused: bool, clicked: bool) -> bool {
+    ready && activated && !moved && (already_focused || clicked)
 }
 
 fn missing_language_notice(saved: &str) -> String {
@@ -194,8 +239,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     bp.manage.refresh_if_needed(id, installed, &f.app.local.libraries, busy);
     bp.bg_want = Some(id);
     let owned = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
+    let has_owned = owned.is_some();
     let options = owned.map(choices).unwrap_or_default();
     let extras = owned.map(in_game_only).unwrap_or_default();
+    let current_in_options = !current.is_empty() && options.iter().any(|c| c.eq_ignore_ascii_case(&current));
+    let update = next_update(bp, f, id, &current, busy);
+    let visit = Id::unique(("language-list", f.app.state.steam_id, id, bp.page_since.to_bits()));
+    let target = update.as_ref().map(|u| (&u.language, &u.library, &u.branch, u.installed_build, u.target_build));
+    let rows = visit.with((&options, &current, has_owned, target));
+    let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
+    if initial_load
+        && current_in_options
+        && bp.focus.current == Some(Id::unique(("game-language", id, "")))
+    {
+        bp.focus.current = None;
+        bp.focus.moved = true;
+    }
     heading(ui, f, &mut y, t!("Game language"));
     paragraph(
         ui,
@@ -204,7 +263,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         width,
         t!("This preference applies to the next installation or update. It does not change the menu language."),
     );
-    if !current.is_empty() && !options.contains(&current) {
+    if has_owned && !current.is_empty() && !current_in_options {
         paragraph(
             ui,
             f,
@@ -213,20 +272,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             &missing_language_notice(&current),
         );
     }
-    if let Some(update) = next_update(bp, f, id, &current, busy) {
+    if let Some(update) = update {
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 54.0 * s));
-        if compact_row(
+        let update_id = Id::unique(("language-update", id, &update.language, update.target_build));
+        let already_focused = bp.focus.current == Some(update_id);
+        let hit = compact_row(
             bp,
             ui,
             f,
-            Id::unique(("language-update", id)),
+            update_id,
             rect,
             icons::DOWNLOAD,
-            &t!("Update to use {language}", language = label(&current)),
+            &t!("Update to use {language}", language = label(&update.language)),
             "",
-        )
-        .activated
-        {
+        );
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let update = {
                 let mut selected = update;
@@ -242,13 +303,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
                 selected
             };
             bp.open(Page::LanguageUpdate(update), f.now);
+            return y - top + 64.0 * s;
         }
         y += 64.0 * s;
     }
     let installed = bp.manage.installed_language.clone();
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
         let row = Id::unique(("game-language", id, code));
-        let selected = current == code;
+        let selected = current.eq_ignore_ascii_case(code);
         if code.is_empty() || selected {
             bp.preferred = Some(row);
         }
@@ -268,7 +330,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 54.0 * s));
         let icon = if selected { icons::CHECK } else { icons::GLOBE };
-        if compact_row(bp, ui, f, row, rect, icon, title, status).activated && !selected {
+        let already_focused = bp.focus.current == Some(row);
+        let hit = compact_row(bp, ui, f, row, rect, icon, title, status);
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) && !selected {
             with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code));
         }
         y += 62.0 * s;
@@ -342,23 +407,32 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     );
     paragraph(ui, f, &mut y, width, &new);
     paragraph(ui, f, &mut y, width, &update.library.display().to_string());
+    let visit = Id::unique(("language-review", f.app.state.steam_id, id, bp.page_since.to_bits()));
+    let rows = visit.with((&update.language, &update.library, &update.branch, update.installed_build, update.target_build));
+    let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
     let rect = Rect::from_min_size(pos2(left, y), vec2(width, 56.0 * s));
-    if compact_row(bp, ui, f, cancel, rect, icons::GLOBE, t!("Cancel"), "").activated {
-        bp.back(f.now);
-    } else if compact_row(
+    let cancel_hit = compact_row(bp, ui, f, cancel, rect, icons::GLOBE, t!("Cancel"), "");
+    let accept = Id::unique(("language-accept", id, &update.language, update.target_build));
+    let already_focused = bp.focus.current == Some(accept);
+    let accept_hit = compact_row(
         bp,
         ui,
         f,
-        Id::unique(("language-accept", id)),
+        accept,
         rect.translate(vec2(0.0, 66.0 * s)),
         icons::DOWNLOAD,
         t!("Download update"),
         "",
-    )
-    .activated
-    {
+    );
+    let accept_clicked = accept_hit
+        .response
+        .as_ref()
+        .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    if cancel_hit.activated && !bp.focus.moved && can_act {
+        bp.back(f.now);
+    } else if deliberate_activate(can_act, accept_hit.activated, bp.focus.moved, already_focused, accept_clicked) {
         // Re-read the installation on the actual affirmative action, even when
         // the page was rendered recently. A removed SD card must cancel it.
         let (choice, busy) = with_library(f.app, f.actions, |lib, cx| {
@@ -483,7 +557,8 @@ mod tests {
             "linux"
         );
         assert_eq!(req.language, "schinese");
-        for unsupported in ["", "japanese", "welsh", "english"] {
+        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state).as_ref(), Some(&plan));
+        for unsupported in ["", "japanese", "JAPANESE", "welsh", "english"] {
             assert!(Update::plan(&app, &game, unsupported, &state).is_none());
         }
         app.branches[0].password = true;
@@ -501,5 +576,23 @@ mod tests {
         fs::rename(&card, tmp.path().join("ejected")).unwrap();
         assert!(Update::plan(&app, &game, "schinese", &read(&game)).is_none());
         assert!(!card.exists() && !root.exists());
+    }
+
+    #[test]
+    fn game_language_requires_a_stable_visit_before_applying() {
+        let first = Shown { frame: 10, visit: Id::unique(1), rows: Id::unique("none"), empty: true };
+        let list = Shown { frame: 11, rows: Id::unique("schinese"), empty: false, ..first };
+        let steady = Shown { frame: 12, ..list };
+        assert_eq!(first.follows(None), (false, false));
+        assert_eq!(list.follows(Some(first)), (false, true));
+        assert_eq!(steady.follows(Some(list)), (true, false));
+        assert_eq!((Shown { visit: Id::unique(2), ..steady }).follows(Some(list)), (false, false));
+        assert_eq!((Shown { rows: Id::unique("other"), ..steady }).follows(Some(list)), (false, false));
+        assert_eq!((Shown { frame: 14, ..steady }).follows(Some(list)), (false, false));
+        assert!(!deliberate_activate(false, true, false, true, true));
+        assert!(!deliberate_activate(true, true, true, true, false));
+        assert!(!deliberate_activate(true, true, false, false, false));
+        assert!(deliberate_activate(true, true, false, true, false));
+        assert!(deliberate_activate(true, true, false, false, true));
     }
 }

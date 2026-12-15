@@ -276,7 +276,7 @@ jobs:
             zero_ordinal_repeats own_zero_ordinal_echo notification_read_cannot notification_tests:: \
             shaders::tests:: ambiguous_inherited_identity crc_alias_keeps profile_batch_ wishlist::tests:: \
             automatic_screenshot_sources_need retiring_game_preserves_other \
-            launch::odin_launch::tests:: setup_start_errors_do_not_report_a_failed_run_or_leak_paths \
+            launch::odin_launch::tests:: launch::steam_watch::tests:: steam_request_ setup_start_errors_do_not_report_a_failed_run_or_leak_paths \
             upload_cannot_outgrow colliding_destinations_stop later_invalid_slot_blocks ordinary_upload_updates \
             interrupted_upload_requires partial_local_scan_cannot equal_cloud_and_replacement_card \
             changed_uncontested_slot same_path_on_replaced_volume feed:: server_updates_preserve \
@@ -299,7 +299,7 @@ jobs:
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
           checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_ ifaces::html_tests::
-          checked aurora -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
+          checked aurora -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::cloud_browser:: builtin::library::download_builds:: builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
             login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
             cloud_ownership layout_requests_and_editor_do_not_cross_login local_reset_only_invalidates \
             builtin::library::archive::tests:: builtin::library::themed_library_tests::sidebar_collection_dropdown \

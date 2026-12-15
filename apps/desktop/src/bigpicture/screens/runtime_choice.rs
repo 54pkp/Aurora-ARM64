@@ -46,6 +46,17 @@ fn problem(mode: std::io::Result<Option<u32>>, runtime: bool) -> Option<&'static
     }
 }
 
+// The container entry point can be on a different volume from its Proton
+// script. Check the script too, without imposing the direct launcher mode.
+fn container_script_issue(script: std::io::Result<bool>, missing: &'static str) -> Option<&'static str> {
+    use std::io::ErrorKind::{NotFound, NotADirectory};
+    match script {
+        Ok(true) => None,
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Some(ACCESS),
+        _ => Some(missing),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Check {
     choice: Option<String>,
@@ -92,6 +103,9 @@ impl Check {
                         Some(path) => problem(path.metadata().map(|m| m.is_file().then(|| m.permissions().mode())), runtime.is_some()),
                         None => Some(RUNTIME),
                     };
+                    if runtime.is_some() && result.issue.is_none() {
+                        result.issue = container_script_issue(tool.script().metadata().map(|m| m.is_file()), missing);
+                    }
                     result.tool = Some(tool);
                 } else {
                     result.issue = Some(missing);
@@ -178,13 +192,20 @@ struct Source {
     native: Option<(bool, bool)>,
 }
 
+fn pending_operation(state: &client::State, id: AppId) -> bool {
+    state.moving.contains_key(&id)
+        || state.restoring.as_ref().is_some_and(|r| r.app_id == id)
+        || state
+            .downloads
+            .get(&id)
+            .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+}
+
 // Probe only when opening, refreshing or explicitly selecting/applying.
 // A missing Linux build alone cannot establish that Windows files exist.
 fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, &'static str> {
     let state = &f.app.state;
-    if state.moving.contains_key(&id) || state.restoring.as_ref().is_some_and(|r| r.app_id == id)
-        || state.downloads.get(&id).is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-    {
+    if pending_operation(state, id) {
         return Err(STORAGE);
     }
     let app = state.apps.as_ref().and_then(|apps| apps.get(&id))
@@ -220,11 +241,21 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         || f.app.state.account == "demo" || f.app.state.launching == Some(id)
     {
         bp.compat_cache = None;
+        bp.odin_display_cache = None;
+        ui.ctx().data_mut(|d| d.remove::<Picker>(key));
         note(ui, f, y, t!("The saved compatibility choice is unavailable for this installation."));
         return false;
     }
     let has_app = f.app.state.apps.as_ref().is_some_and(|apps| apps.get(&id).is_some_and(|app| app.app_id == id && !app.is_dlc()));
-    let visit = key.with((f.app.state.steam_id, id, dir, has_app, client::proton_override()));
+    let pending = pending_operation(&f.app.state, id);
+    let install_ready = bp.installation(f.app, id).is_some_and(|g| {
+        g.app_id == id
+            && g.install_dir == dir
+            && matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
+    });
+    let visit = key.with((
+        f.app.state.steam_id, id, dir, has_app, pending, install_ready, client::proton_override(), bp.page_since.to_bits(),
+    ));
     let current = client::app_proton(id);
     let mut picker = ui
         .ctx()
@@ -237,7 +268,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             let saved = Check::read(id, checked.clone(), current);
             let default = if native.is_some_and(|(_, win)| win) {
                 // The generic menu cache may still describe a removed tool.
-                Check::read(id, checked.clone(), Some(client::DEFAULT_PROTON.into())).tool.map(|t| clean(&t.display))
+                let default = Check::read(id, checked.clone(), Some(client::DEFAULT_PROTON.into()));
+                default.tool.as_ref().filter(|_| default.issue.is_none()).map(|t| clean(&t.display))
             } else {
                 None
             };
@@ -267,7 +299,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             note(ui, f, y, t!("The launch options changed. Review them again before applying."));
         }
         note(ui, f, y, &description(draft));
-        note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
+        if draft.can_apply() {
+            note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
+        }
         let cancel = visit.with("cancel");
         bp.preferred = Some(cancel);
         if row(bp, ui, f, y, cancel, icons::X, t!("Cancel"), "") {
@@ -317,7 +351,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             if choice.is_none() || selected {
                 bp.preferred = Some(item);
             }
-            let icon = if selected { icons::CHECK } else { icons::GEAR };
+            let icon = match (selected, picker.saved.issue.is_some()) {
+                (true, true) => icons::WARNING,
+                (true, false) => icons::CHECK,
+                _ => icons::GEAR,
+            };
             if row(bp, ui, f, y, item, icon, &label, if selected { t!("Selected") } else { "" }) && !selected {
                 let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
                 picker.changed = fresh.source != picker.saved.source;
@@ -396,5 +434,28 @@ mod tests {
         assert!(!newer.can_apply()); // Missing source must block even an automatic reset.
         let absent = Check::read(7, Err(STORAGE), None);
         assert!(!absent.can_apply());
+    }
+
+    #[test]
+    fn container_checks_script_separately_from_runtime_entry() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        assert_eq!(container_script_issue(Ok(true), MISSING), None);
+        assert_eq!(container_script_issue(Ok(false), MISSING), Some(MISSING));
+        assert_eq!(container_script_issue(Err(NotFound.into()), GLOBAL), Some(GLOBAL));
+        assert_eq!(container_script_issue(Err(PermissionDenied.into()), MISSING), Some(ACCESS));
+    }
+
+    #[test]
+    fn runtime_picker_tracks_only_active_operations_for_this_game() {
+        let mut state = client::State::default();
+        state.downloads.insert(42, model::DownloadStatus {
+            app_id: 42, phase: model::DownloadPhase::Verifying, ..Default::default()
+        });
+        assert!(pending_operation(&state, 42));
+        assert!(!pending_operation(&state, 43));
+        for phase in [model::DownloadPhase::Done, model::DownloadPhase::Failed] {
+            state.downloads.get_mut(&42).unwrap().phase = phase;
+            assert!(!pending_operation(&state, 42));
+        }
     }
 }

@@ -2835,14 +2835,17 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     }
     heading(ui, f, &mut y, t!("Install location"));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let enough = {
+    let (enough, go_id) = {
         use super::manage::install::{locations, Location};
         let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen);
         if matches!(result, Location::Settings) {
             return y - top;
         }
         bp.install_plan_cache = Some((id, platform, plan.clone()));
-        enough && matches!(result, Location::Stable)
+        match result {
+            Location::Stable(go) if enough => (true, go),
+            _ => (false, Id::unique(("bp-install-muted", id))),
+        }
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     for (k, (lib, free)) in plan.libraries.iter().enumerate() {
@@ -2865,6 +2868,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         }
     }
     y += 72.0 * s + 40.0 * s;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let go_id = Id::unique(("bp-install-go", id));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if enough {
@@ -3327,9 +3331,26 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if !updates.is_empty() {
         y += 18.0 * s;
         heading(ui, f, &mut y, &t!("Updates available ({n})", n = updates.len()));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (view, armed) = crate::builtin::library::Library::update_controls(
+            ui.ctx(), &f.app.state,
+            ui.is_enabled() && !f.app.demo && !f.app.exiting && !bp.launch_dialog
+                && bp.menu.is_none() && bp.quick_access.is_none() && super::handoff::focused(ui.ctx()),
+            &updates,
+        );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut may_send = armed && !bp.focus.moved;
         if updates.len() > 1 {
-            let (_, all_hit) = button(bp, ui, f, Id::unique("bp-dl-update-all"), pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
-            if all_hit.activated {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let all_id = view.with("all");
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let all_id = Id::unique("bp-dl-update-all");
+            let (_, all_hit) = button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let may_send = true;
+            if all_hit.activated && may_send {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { may_send = false; }
                 for (uid, _, _, lib_path, _) in &updates {
                     let lib_path = lib_path.clone();
                     with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
@@ -3355,8 +3376,14 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.away);
             let upd_label = t!("Update");
             let upd_w = paint::pill_width(ui, true, upd_label, s);
-            let (_, hit) = button(bp, ui, f, Id::unique(("bp-upd-go", *uid, lib_path)), pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
-            if hit.activated {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let row_id = view.with((*uid, lib_path));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let (row_id, may_send) = (Id::unique(("bp-upd-go", *uid, lib_path)), true);
+            let (_, hit) = button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
+            if hit.activated && may_send {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { may_send = false; }
                 let lib_path = lib_path.clone();
                 with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
             }

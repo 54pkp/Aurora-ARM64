@@ -63,8 +63,13 @@ impl Picker {
         if owner == 0 || self.owner != owner {
             return None;
         }
+        let mut used = vec![false; fresh.len()];
         self.selected().map(|pick| {
-            fresh.iter().find(|(now, new)| *new && pick.same_import(now)).map(|(now, _)| now.clone())
+            let index = fresh.iter().zip(&used).position(|((now, new), taken)| {
+                !*taken && *new && pick.same_import(now)
+            })?;
+            used[index] = true;
+            Some(fresh[index].0.clone())
         }).collect()
     }
 
@@ -74,12 +79,16 @@ impl Picker {
         let mut filtered = false;
         let mut next = Self::new(self.owner, fresh, std::mem::take(&mut self.previous_query));
         next.revision = self.revision.wrapping_add(1);
+        let mut used = vec![false; self.entries.len()];
         for (index, entry) in next.entries.iter_mut().enumerate() {
             if entry.added {
                 continue;
             }
-            if let Some(old) = self.entries.iter().find(|old| !old.added && old.shortcut.same_import(&entry.shortcut)) {
-                entry.selected = old.selected;
+            if let Some(old_index) = self.entries.iter().zip(&used).position(|(old, taken)| {
+                !*taken && !old.added && old.shortcut.same_import(&entry.shortcut)
+            }) {
+                used[old_index] = true;
+                entry.selected = self.entries[old_index].selected;
             } else if !entry.matches(query) {
                 filtered = true;
             } else if next.reveal.is_none() {
@@ -99,6 +108,13 @@ impl Picker {
             Some(t!("Clear the filter to see newly available shortcuts."))
         } else {
             None
+        }
+    }
+
+    fn review_again(&mut self, fresh: Vec<(Shortcut, bool)>, query: &Query) {
+        let _ = self.refresh(fresh, query);
+        for entry in &mut self.entries {
+            entry.selected = false;
         }
     }
 
@@ -140,7 +156,7 @@ pub(super) fn import_id() -> Id {
 }
 
 pub(super) fn open_picker(bp: &mut BigPicture, f: &mut Frame) {
-    if f.app.demo || f.app.state.steam_id == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+    if f.app.demo || super::identity::viewer(&f.app.state).is_none() {
         f.actions.push(Action::Toast(t!("Sign in to import your Steam shortcuts.").into()));
         return;
     }
@@ -164,16 +180,18 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
 
 pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut picker = bp.shortcut_picker.take().expect("picker is open");
-    if f.app.demo || f.app.state.steam_id != picker.owner || f.app.state.phase != client::state::Phase::LoggedIn {
+    if f.app.demo || super::identity::viewer(&f.app.state) != Some(picker.owner) {
         // Never restore another account's filter.
         bp.library_query.clear();
         bp.library_search_open = false;
+        bp.scroll.remove(&format!("{}/page", Page::Tab(Tab::Library).key()));
         bp.focus.pause_frame();
         bp.focus.current = None;
         ui.ctx().request_repaint();
         return 0.0;
     }
-    if f.x && !bp.library_search_open {
+    let open_search = f.x && accepts_input(bp, ui);
+    if open_search {
         bp.focus.pause_frame();
     }
     let s = f.s;
@@ -210,7 +228,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     let search = control(bp, "search", icons::SEARCH, t!("Filter"), Kind::Secondary);
     let refresh = control(bp, "refresh", icons::REFRESH, t!("Refresh"), Kind::Secondary);
     let cancel = control(bp, "cancel", icons::BACK, t!("Cancel"), Kind::Secondary);
-    if search || f.x {
+    if search || open_search {
         bp.library_search_open = true;
         bp.osk.reset_focus();
         *bp.scroller("page") = Default::default();
@@ -223,8 +241,9 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         return 0.0;
     }
     if refresh && !selection_changed && !bp.library_search_open {
-        let fresh = with_library(f.app, f.actions, |lib, ctx| lib.steam_shortcuts(ctx)).unwrap_or_default();
-        if let Some(hint) = picker.refresh(fresh, &query) {
+        if let Some(fresh) = with_library(f.app, f.actions, |lib, ctx| lib.steam_shortcuts(ctx))
+            && let Some(hint) = picker.refresh(fresh, &query)
+        {
             f.actions.push(Action::Toast(hint.into()));
         }
         bp.shortcut_picker = Some(picker);
@@ -258,7 +277,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 66.0 * s));
         let label = if entry.label.is_empty() { &entry.name } else { &entry.label };
-        if shortcut_hit(bp, ui, f, id, rect, icon, label, status) && reveal.is_none() {
+        if shortcut_hit(bp, ui, f, id, rect, icon, label, status) && reveal.is_none() && !cleared {
             selection_changed = true;
             if entry.added {
                 f.actions.push(Action::Toast(t!("Already imported. Edit the program and launch options in Aurora’s desktop library.").into()));
@@ -278,9 +297,12 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
     if confirm && count > 0 {
         let imported = with_library(f.app, f.actions, |lib, ctx| {
+            if super::identity::viewer(ctx.state) != Some(picker.owner) {
+                return None;
+            }
             let fresh = lib.steam_shortcuts(ctx);
             let Some(picks) = picker.confirm(ctx.state.steam_id, &fresh) else {
-                let _ = picker.refresh(fresh, &query);
+                picker.review_again(fresh, &query);
                 ctx.toast(t!("The shortcut list changed. Review it and select again."));
                 return None;
             };
@@ -288,10 +310,12 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
             // sorting; names can collide and a previous filter may hide it.
             let first_new = lib.shortcut_count();
             let n = lib.import_shortcuts(picks);
-            ctx.toast(t!("Imported {n} non-Steam games from Steam", n = n));
             if n == 0 {
+                picker.review_again(fresh, &query);
+                ctx.toast(t!("The shortcut list changed. Review it and select again."));
                 return None;
             }
+            ctx.toast(t!("Imported {n} non-Steam games from Steam", n = n));
             lib.shortcut_rows(ctx).get(first_new).map(|row| Imported {
                 owner: picker.owner, frame: ui.ctx().cumulative_frame_nr(), key: row.key,
             })
@@ -301,9 +325,9 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         bp.shortcut_picker = Some(picker);
         if let Some(result) = imported {
             close_picker(bp);
+            bp.library_query.clear();
             ui.ctx().data_mut(|d| d.insert_temp(result_id(), result));
         }
-        bp.library_query.clear();
         *bp.scroller("page") = Default::default();
         ui.ctx().request_repaint();
         return 0.0;
@@ -569,5 +593,41 @@ mod tests {
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
         assert!(bp.shortcut_picker.is_none());
         assert_eq!(bp.library_query, "old");
+    }
+
+    #[test]
+    fn duplicate_shortcuts_preserve_and_confirm_one_to_one() {
+        let make = |name: &str| Shortcut {
+            app_id: 9, name: name.into(), exe: "/dup".into(), ..Default::default()
+        };
+        let a = make("Dup");
+        let b = make("Other");
+
+        // Unchanged duplicates keep the exact selected row without a false reset.
+        let mut picker = Picker::new(7, vec![(a.clone(), true), (a.clone(), true)], String::new());
+        picker.entries[1].selected = true;
+        assert!(picker.refresh(vec![(a.clone(), true), (a.clone(), true)], &Query::new("")).is_none());
+        assert!(!picker.entries[0].selected && picker.entries[1].selected);
+
+        // Removing another selected shortcut must not implicitly select an unselected duplicate.
+        let mut picker = Picker::new(7, vec![(a.clone(), true), (a.clone(), true), (b, true)], String::new());
+        picker.entries[0].selected = true;
+        picker.entries[2].selected = true;
+        assert!(picker.refresh(vec![(a.clone(), true), (a.clone(), true)], &Query::new("")).is_some());
+        assert_eq!(picker.selected().count(), 0);
+
+        // Adding a duplicate reveals it without selecting it, and confirm matches 1-to-1.
+        let mut picker = Picker::new(7, vec![(a.clone(), true)], String::new());
+        picker.entries[0].selected = true;
+        assert!(picker.refresh(vec![(a.clone(), true), (a.clone(), true)], &Query::new("")).is_none());
+        assert_eq!(picker.selected().count(), 1);
+        assert_eq!(picker.reveal, Some(1));
+        assert!(picker.entries[0].selected && !picker.entries[1].selected);
+
+        picker.entries[1].selected = true;
+        assert!(picker.confirm(7, &[(a.clone(), true)]).is_none());
+        assert_eq!(picker.confirm(7, &[(a.clone(), true), (a.clone(), true)]).unwrap().len(), 2);
+        picker.review_again(vec![(a.clone(), true), (a, true)], &Query::new(""));
+        assert_eq!(picker.selected().count(), 0);
     }
 }

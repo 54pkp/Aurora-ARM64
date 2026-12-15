@@ -311,6 +311,10 @@ impl Library {
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
         let auto = self.cloud_enabled(app) && report.is_none() && !self.cloud_checked.contains(&app);
         let Some(props) = self.props.as_mut() else { return };
+        if app == 0 || props.app != app {
+            props.browser = Default::default();
+            return;
+        }
         let browser = &mut props.browser;
         if !live {
             *browser = Default::default();

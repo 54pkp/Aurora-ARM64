@@ -144,9 +144,12 @@ pub(super) fn needs_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bo
         && app.local.installations.iter().any(|game| game.app_id == id)
 }
 
-// A card can be replaced under the same path while the picker stays open.
-fn shown_copy<V: PartialEq>(previous: Option<(u64, V)>, frame: u64, volume: &V) -> bool {
-    previous.is_some_and(|(seen, old)| seen.saturating_add(1) == frame && &old == volume)
+// A release can arrive several frames after a card was replaced at the
+// same path. Keep a widget ID only for one uninterrupted volume identity.
+fn copy_epoch<V: PartialEq>(previous: Option<&(u64, u64, V)>, frame: u64, volume: &V) -> u64 {
+    previous.filter(|(seen, _, old)| {
+        (*seen..=seen.saturating_add(1)).contains(&frame) && old == volume
+    }).map_or(frame, |(_, first, _)| *first)
 }
 
 pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> Option<f32> {
@@ -181,6 +184,41 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     if several && owner != 0 {
         ui.ctx().data_mut(|d| d.insert_temp(prompt_key(owner, id), true));
     }
+    type Seen = (u64, u64, Option<LibraryId>);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let key_for = |game: &InstalledGame| Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
+    let mut visible = Vec::new();
+    for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
+        if owner == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+            continue;
+        }
+        let key = key_for(game);
+        let stamp = key.with("shown-copy");
+        let last = ui.ctx().data(|data| data.get_temp::<Seen>(stamp));
+        // Probe at most once per uninterrupted appearance, including failures.
+        let volume = play_identity(odin_storage::scanned_library(&game.library), || {
+            match &last {
+                Some((old, _, value)) if old.saturating_add(1) >= frame => value.clone(),
+                _ => LibraryId::for_launch(&game.library).ok(),
+            }
+        });
+        let first = copy_epoch(last.as_ref(), frame, &volume);
+        ui.ctx().data_mut(|data| data.insert_temp(stamp, (frame, first, volume.clone())));
+        let Some(volume) = volume else { continue };
+        visible.push((game, key.with(first), stamp, volume, frame > first));
+    }
+    visible.sort_by(|a, b| a.0.library.cmp(&b.0.library));
+    let keys: Vec<_> = visible.iter().map(|row| row.1).collect();
+    let stable = ui.ctx().data_mut(|data| {
+        let stamp = Id::unique(("bp-copy-list", owner, id));
+        let old = data.get_temp::<(u64, u64, Vec<Id>)>(stamp);
+        let first = copy_epoch(old.as_ref(), frame, &keys);
+        data.insert_temp(stamp, (frame, first, keys));
+        frame > first
+    });
+    if !stable {
+        ui.ctx().request_repaint();
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
@@ -194,7 +232,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     }
     y = paint::wrapped(ui.painter(), pos2(left, y), t!("This choice applies to this visit. Branch and DLC preferences are shared across copies."),
         w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
-    if !several && f.app.local.installations.iter().any(|game| game.app_id == id) {
+    if visible.len() == 1 {
         y = paint::wrapped(ui.painter(), pos2(left, y),
             t!("Only one copy is listed. Select it or reconnect the other drive and recheck storage."),
             w::font(19.0 * s), f.t.text, width, usize::MAX).bottom() + 16.0 * s;
@@ -217,39 +255,41 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         return Some(y - top + 80.0 * s);
     }
     y += 76.0 * s;
-    // A rescan must retire every previously shown identity, even when the
-    // replacement card uses the same path and is itself read-only.
-    type Seen = (u64, Option<LibraryId>);
-    let key_for = |game: &InstalledGame| Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
-    let can_activate = ui.is_enabled()
+    let mut can_activate = stable && ui.is_enabled() && !bp.focus.moved && !f.app.exiting
         && super::handoff::focused(ui.ctx())
         && !bp.launch_dialog
         && bp.menu.is_none()
         && bp.quick_access.is_none();
-    let mut count = 0;
-    for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
-        if owner == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
-            continue;
+    if owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
+        && f.app.local.steam_root.is_absolute() && client::store::preview_root().is_none()
+    {
+        let refresh_id = Id::unique(("slot-refresh", owner, id));
+        let refresh = screens::compact_row(
+            bp, ui, f, refresh_id,
+            Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+            icons::DRIVES, t!("Recheck storage"), "",
+        );
+        y += 76.0 * s;
+        if refresh.activated && can_activate {
+            can_activate = false;
+            ui.ctx().data_mut(|data| {
+                for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
+                    data.remove::<Seen>(key_for(game).with("shown-copy"));
+                }
+            });
+            // Keep this visit in the picker even if only one copy remains.
+            bp.focus.current = Some(refresh_id);
+            screens::forget_folder_check(ui.ctx());
+            f.actions.push(extensions::Action::ReloadLocal);
+            ui.ctx().request_repaint();
         }
-        let key = key_for(game);
-        let stamp = key.with("shown-copy");
-        let frame = ui.ctx().cumulative_frame_nr();
-        let last = ui.ctx().data(|data| data.get_temp::<Seen>(stamp));
-        // Probe at most once per uninterrupted appearance, including failures.
-        let volume = play_identity(odin_storage::scanned_library(&game.library), || {
-            match &last {
-                Some((old, value)) if old.saturating_add(1) >= frame => value.clone(),
-                _ => LibraryId::for_launch(&game.library).ok(),
-            }
-        });
-        let shown = shown_copy(last, frame, &volume);
-        ui.ctx().data_mut(|data| data.insert_temp(stamp, (frame, volume.clone())));
-        let Some(volume) = volume else { continue };
-        count += 1;
+    }
+    let count = visible.len();
+    for (game, key, stamp, volume, shown) in visible {
         let location = crate::builtin::library::install_storage::location(
             &game.library, &f.app.local.steam_root, Some(volume.mount_point()),
         );
-        let primary = several && f.app.local.games.iter().any(|row| {
+        let primary = count > 1 && f.app.local.games.iter().any(|row| {
             row.app_id == id && row.library == game.library && row.install_dir == game.install_dir
         });
         y = paint::wrapped(
@@ -273,7 +313,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         } else {
             format!("{label} · {location}")
         };
-        let label = label.as_str();
+        let size = if game.size_on_disk == 0 { String::new() } else { ui::bytes(game.size_on_disk) };
         let hit = screens::compact_row(
             bp,
             ui,
@@ -281,14 +321,14 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             key,
             Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
             icons::DRIVES,
-            label,
-            &ui::bytes(game.size_on_disk),
+            &label,
+            &size,
         );
         y += 80.0 * s;
-        if hit.activated && can_activate {
+        if hit.activated && can_activate && shown {
             bp.focus.pause_frame();
             bp.focus.current = None;
-            if shown && volume.check_launch(&game.install_dir).is_ok() {
+            if volume.check_launch(&game.install_dir).is_ok() {
                 bp.slot.picked = Some(Pick {
                     owner,
                     root: game.library.clone(),
@@ -310,29 +350,6 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     }
     if count == 0 {
         screens::heading(ui, f, &mut y, t!("Install folder unavailable"));
-    }
-    if owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
-        && f.app.local.steam_root.is_absolute() && client::store::preview_root().is_none()
-    {
-        let refresh = screens::compact_row(
-            bp, ui, f, Id::unique(("slot-refresh", owner, id)),
-            Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
-            icons::DRIVES, t!("Recheck storage"), "",
-        );
-        y += 76.0 * s;
-        if refresh.activated && can_activate {
-            ui.ctx().data_mut(|data| {
-                for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
-                    data.remove::<Seen>(key_for(game).with("shown-copy"));
-                }
-            });
-            // Keep this visit in the picker even if only one copy remains.
-            bp.focus.pause_frame();
-            bp.focus.current = None;
-            screens::forget_folder_check(ui.ctx());
-            f.actions.push(extensions::Action::ReloadLocal);
-            ui.ctx().request_repaint();
-        }
     }
     Some(y - top + 32.0 * s)
 }
@@ -408,8 +425,27 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn picker_rejects_same_path_replacement() {
-    assert!(!shown_copy(Some((8, 12)), 9, &13));
-    assert!(shown_copy(Some((9, 13)), 10, &13));
+    let row = Id::unique("same-path");
+    let old = copy_epoch(Some(&(8, 3, 12)), 9, &12);
+    let swapped = copy_epoch(Some(&(9, old, 12)), 10, &13);
+    let release = copy_epoch(Some(&(10, swapped, 13)), 11, &13);
+    assert_eq!(old, 3);
+    assert_eq!(swapped, 10);
+    assert_eq!(swapped, release);
+    assert_ne!(row.with(old), row.with(release));
+    assert_eq!(copy_epoch(Some(&(11, release, 13)), 13, &13), 13);
+}
+
+#[cfg(test)]
+#[test]
+fn picker_requires_an_unchanged_row_layout_before_accepting_input() {
+    let both = (20, 16, vec![1, 2]);
+    let only = vec![2];
+    assert_eq!(copy_epoch(Some(&both), 21, &only), 21);
+    let reflow = (21, 21, only.clone());
+    assert_eq!(copy_epoch(Some(&reflow), 21, &only), 21);
+    assert_eq!(copy_epoch(Some(&reflow), 22, &only), 21);
+    assert_eq!(copy_epoch(Some(&reflow), 22, &both.2), 22);
 }
 
 #[cfg(test)]

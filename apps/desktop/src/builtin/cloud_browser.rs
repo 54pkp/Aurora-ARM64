@@ -87,10 +87,14 @@ pub(crate) struct Selection {
 
 impl Browser {
     pub fn bind(&mut self, owner: u64, app: u32, dir: &Path, frame: u64, focused: bool) {
+        if owner == 0 || app == 0 {
+            *self = Self::default();
+            return;
+        }
         if !self.scope.as_ref().is_some_and(|(o, a, d)| (*o, *a, d.as_os_str()) == (owner, app, dir.as_os_str())) {
             *self = Self { scope: Some((owner, app, dir.into())), ..Default::default() };
         }
-        if !focused || self.frame.is_none_or(|last| frame < last || frame - last > 1) {
+        if !focused || !self.open || self.frame.is_none_or(|last| frame < last || frame - last > 1) {
             self.selection = None;
         }
         self.focused = focused;
@@ -101,7 +105,11 @@ impl Browser {
         self.selection = None;
         self.open = false;
         self.submitted = false;
-        self.phase = Phase::Sent(now + Duration::from_secs(12));
+        self.phase = if self.scope.is_some() {
+            Phase::Sent(now + Duration::from_secs(12))
+        } else {
+            Phase::Idle
+        };
     }
 
     // The command can be rejected before CloudSyncing, without a report.
@@ -125,9 +133,11 @@ impl Browser {
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
         self.selection = None;
-        // Delete is followed by a Check. Surface a failed or conflicting result through
-        // the normal retry UI instead of masking it with the submission hint.
-        if self.submitted && (!report.errors.is_empty() || !report.conflicts.is_empty()) {
+        // Delete is followed by a Check. Surface a failed, conflicting, or changed
+        // result through the normal retry UI instead of masking it with the submission hint.
+        if self.submitted
+            && (!report.errors.is_empty() || !report.conflicts.is_empty() || report.review_changed)
+        {
             self.submitted = false;
             self.phase = Phase::Failed;
             return;
@@ -155,7 +165,8 @@ impl Browser {
 
     pub fn confirm(&mut self, report: &model::CloudReport, frame: u64) -> Option<Vec<String>> {
         let pick = self.selection.take()?;
-        if !self.open || !self.focused || !self.listed(report) || frame <= pick.frame
+        let contiguous = self.frame.is_some_and(|last| frame >= last && frame - last <= 1);
+        if !self.open || !self.focused || !contiguous || !self.listed(report) || frame <= pick.frame
             || !report.conflicts.is_empty() || !report.errors.is_empty() || pick.names.is_empty()
         {
             return None;
@@ -238,7 +249,8 @@ mod tests {
         ] {
             let mut b = selected();
             b.bind(owner, app, Path::new(dir), frame, focus);
-            assert!(b.confirm(&sample(), 8).is_none());
+            assert!(b.selection.is_none());
+            assert!(b.confirm(&sample(), frame).is_none());
         }
         let mut b = selected();
         b.finished(&sample()); // Even an identical timestamp is another event.
@@ -331,5 +343,38 @@ mod tests {
         b.started(10, Instant::now());
         b.finished(&conflict);
         assert!(b.failed() && !b.submitted && !b.listed(&conflict));
+    }
+
+    #[test]
+    fn closing_panel_logged_out_scope_frame_gap_and_review_change_retire_stale_state() {
+        // Closing the file list retires any pending selection on the next bind even if reopened.
+        let mut b = selected();
+        b.open = false;
+        b.bind(1, 10, Path::new("/a"), 5, true);
+        assert!(b.selection.is_none());
+        b.open = true;
+        assert!(b.confirm(&sample(), 6).is_none());
+
+        // Signed-out owner (0) or invalid app (0) resets all state and does not arm a Sent wait.
+        for (owner, app) in [(0, 10), (1, 0)] {
+            let mut b = selected();
+            b.bind(owner, app, Path::new("/a"), 5, true);
+            assert!(!b.open && !b.submitted && b.selection.is_none() && !b.listed(&sample()));
+            b.request(Instant::now());
+            assert!(b.waiting(Instant::now()).is_none() && !b.failed());
+        }
+
+        // Frame gap without bind cannot confirm a stale selection.
+        let mut b = selected();
+        assert!(b.confirm(&sample(), 8).is_none());
+
+        // Post-delete Check reporting review_changed retires submitted into retryable Failed.
+        let mut b = selected();
+        assert!(b.confirm(&sample(), 5).is_some());
+        let mut changed = sample();
+        changed.review_changed = true;
+        b.started(10, Instant::now());
+        b.finished(&changed);
+        assert!(b.failed() && !b.submitted && !b.listed(&changed));
     }
 }

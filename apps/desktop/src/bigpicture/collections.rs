@@ -125,7 +125,7 @@ fn message(error: Error) -> &'static str {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
-    if owner == 0 || owner != f.app.state.steam_id || app == 0 || f.app.demo {
+    if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
         return 0.0;
     }
@@ -192,6 +192,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
     } else {
         if row(bp, 1, 0, icons::TAG, if draft.is_empty() { t!("Collection name") } else { &draft }, t!("Keyboard")) {
+            bp.osk.caret = draft.chars().count();
             bp.library_search_open = true;
             bp.osk.reset_focus();
             ui.ctx().request_repaint();
@@ -220,6 +221,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     bp.local_groups.draft = name.clone();
                     bp.osk.caret = name.chars().count();
                     bp.focus.current = Some(item(1, 0));
+                    bp.focus.by_pointer = false;
                     bp.library_search_open = true;
                     bp.osk.reset_focus();
                     ui.ctx().request_repaint();
@@ -227,6 +229,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 if row(bp, 6, key, icons::X, t!("Delete local collection"), &name) {
                     bp.local_groups.mode = Mode::Delete(key);
                     bp.focus.current = Some(item(0, 0));
+                    bp.focus.by_pointer = false;
                     ui.ctx().request_repaint();
                 }
             }
@@ -246,7 +249,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         };
                         bp.local_groups.discard_editor();
                         bp.local_groups.reveal_group = target;
-                        bp.focus.current = Some(item(1, 0));
+                        bp.focus.current = Some(if matches!(mode, Mode::Delete(_)) { item(0, 0) } else { item(1, 0) });
+                        bp.focus.by_pointer = false;
                     }
                     bp.library_cache = None;
                 }
@@ -254,6 +258,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
                         bp.local_groups.discard_editor();
                         bp.focus.current = Some(item(0, 0));
+                        bp.focus.by_pointer = false;
                         bp.library_cache = None;
                     }
                     f.actions.push(Action::Toast(message(e).into()));
@@ -274,13 +279,19 @@ fn device_position(expected: Option<Id>, rows: impl Iterator<Item = Id>) -> Opti
     matches.next().is_none().then_some(index)
 }
 
+fn open_device_group(bp: &mut BigPicture, owner: SteamId, index: usize, row: Id, now: f64) {
+    bp.open(Page::DeviceCollections(owner, Some(index)), now);
+    // Record the activated row even if the pointer and the focus ring disagree.
+    bp.memory.insert(Page::DeviceCollections(owner, None).key(), row);
+}
+
 fn numbered_title(index: usize, title: &str) -> String {
     format!("{} · {title}", index + 1)
 }
 
 /// Historical device collections have no edit, upload or game launch actions.
 pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, group: Option<usize>) -> f32 {
-    if owner == 0 || owner != f.app.state.steam_id || f.app.demo {
+    if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
         return 0.0;
     }
@@ -344,8 +355,9 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
     } else {
         for (i, row) in groups.iter().enumerate() {
-            if compact_row(bp, ui, f, Id::unique(("device-row", owner, row.ui_scope_id())), rect(y), icons::TAG, &numbered_title(i, &row.title()), &row.games.len().to_string()).activated {
-                bp.open(Page::DeviceCollections(owner, Some(i)), f.now);
+            let id = Id::unique(("device-row", owner, row.ui_scope_id()));
+            if compact_row(bp, ui, f, id, rect(y), icons::TAG, &numbered_title(i, &row.title()), &row.games.len().to_string()).activated {
+                open_device_group(bp, owner, i, id, f.now);
                 return y - top + 80.0 * s;
             }
             y += 80.0 * s;
@@ -369,6 +381,23 @@ mod tests {
         assert_eq!(device_position(Some(a), [a, b, a].into_iter()), None);
         assert_eq!(device_position(Some(a), [key(42, "周末")].into_iter()), None);
         assert_eq!(device_position(None, [a].into_iter()), None);
+    }
+
+    #[test]
+    fn device_group_anchors_the_activated_row_even_if_focus_lags() {
+        let mut bp = BigPicture::default();
+        let list = Page::DeviceCollections(41, None);
+        let a = Id::unique("first");
+        let b = Id::unique("second");
+        bp.open(list.clone(), 1.0);
+        bp.focus.current = Some(a);
+        open_device_group(&mut bp, 41, 1, b, 2.0);
+        let saved = bp.memory.get(&list.key()).copied();
+        assert_eq!(device_position(saved, [b].into_iter()), Some(0));
+        assert_eq!(device_position(saved, [a].into_iter()), None);
+        bp.back(3.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(b));
     }
 
     #[test]

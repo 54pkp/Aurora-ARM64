@@ -66,6 +66,8 @@ pub(in crate::bigpicture) struct Picker {
     epoch: u64,
     displayed: Option<u64>,
     pending: Option<Receiver<Reply>>,
+    verifying: bool,
+    pads: Option<usize>,
     document: Option<Preview>,
     notice: Option<Notice>,
     return_choice: Option<BindingChoice>,
@@ -87,9 +89,33 @@ impl Picker {
 
     fn switch(&mut self, view: View) {
         self.pending = None;
+        self.verifying = false;
         self.displayed_request = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.view = view;
+    }
+
+    // Invalidate approvals before poll(), including a verification that has
+    // already replied. A steady zero count must still allow touch controls.
+    fn sync_devices(&mut self, pads: usize) -> bool {
+        let Some(previous) = self.pads.replace(pads) else { return false };
+        if previous == pads {
+            return false;
+        }
+        self.displayed = None;
+        self.displayed_request = None;
+        if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified)
+            || (self.view == View::Loading && self.verifying)
+        {
+            self.back();
+        }
+        true
+    }
+
+    fn review_keep(&mut self, pending: Option<client::LayoutRequest>) {
+        if let View::Keep(request) = self.view && pending != Some(request) {
+            self.back();
+        }
     }
 
     // Preserve the visit's undo only. A drawer or loss of focus cancels
@@ -156,7 +182,7 @@ impl Picker {
                 self.document = Some(doc);
                 self.switch(View::Preview);
             }
-            Ok(Reply::Checked(matched)) => self.switch(if matched { View::Verified } else { View::Failed }),
+            Ok(Reply::Checked(matched)) => self.switch(if self.verifying && matched { View::Verified } else { View::Failed }),
             Ok(Reply::Document(None)) | Err(TryRecvError::Disconnected) => self.switch(View::Failed),
             Err(TryRecvError::Empty) => {}
         }
@@ -188,6 +214,7 @@ impl Picker {
                     }).map(Preview::new))
                 }
             });
+            self.verifying = verifying && self.view == View::Loading;
         }
     }
 }
@@ -259,6 +286,7 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, rect: Re
         picker.root = root.clone();
         picker.seen = ui.ctx().cumulative_frame_nr();
         picker.wake = wake;
+        picker.pads = Some(bp.pads);
         picker.selection.bind(scope, &client::app_binding(id));
         picker.selection.items.clear();
         picker.load(ui.ctx(), move || Reply::Items(game_input::catalog(
@@ -307,6 +335,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         return Some(0.0);
     }
     let before = picker.epoch;
+    let devices_changed = picker.sync_devices(bp.pads);
+    if matches!(picker.view, View::Keep(_)) {
+        let pending = with_settings(f, scope, |settings| settings.pending_auto_apply(scope.owner, id)).flatten();
+        picker.review_keep(pending);
+    }
     let s = f.s;
     let mut y = top + 12.0 * s;
     let step = 58.0 * s;
@@ -448,7 +481,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         picker.document = None;
         picker.switch(if ok { View::Browse } else { View::Failed });
     }
-    if before != picker.epoch {
+    if before != picker.epoch || devices_changed {
         ui.ctx().request_repaint();
     }
     bp.settings.layout = picker;
@@ -549,5 +582,113 @@ mod tests {
         assert!(picker.selection.select(0));
         assert_eq!(picker.selection.preview.as_ref().unwrap().choice, BindingChoice::Auto);
         assert!(picker.back() && picker.selection.preview.is_none());
+    }
+
+    #[test]
+    fn steady_zero_gamepads_keeps_fallback_confirmation_available() {
+        let mut picker = Picker {
+            view: View::Confirm,
+            displayed: Some(0),
+            pads: Some(0),
+            ..Default::default()
+        };
+        assert!(!picker.sync_devices(0));
+        assert!(picker.view == View::Confirm);
+        assert_eq!(picker.displayed, Some(0));
+        assert_eq!(picker.pads, Some(0));
+    }
+
+    #[test]
+    fn disconnecting_last_gamepad_disarms_confirm_but_keeps_preview_fallback() {
+        let mut picker = Picker {
+            view: View::Confirm,
+            displayed: Some(0),
+            document: Some(Preview::new(LayoutDocument::automatic())),
+            pads: Some(1),
+            ..Default::default()
+        };
+        picker.selection.items = game_input::catalog(Vec::new());
+        picker.selection.undo = Some(BindingChoice::Auto);
+        assert!(picker.selection.select(0));
+        assert!(picker.sync_devices(0));
+        assert!(picker.view == View::Preview);
+        assert!(picker.displayed.is_none());
+        assert!(picker.document.is_some());
+        assert_eq!(picker.selection.undo, Some(BindingChoice::Auto));
+        assert_eq!(picker.pads, Some(0));
+    }
+
+    #[test]
+    fn connecting_a_gamepad_cancels_in_flight_verification_before_poll() {
+        let (tx, rx) = mpsc::channel();
+        let mut picker = Picker {
+            view: View::Loading,
+            pending: Some(rx),
+            verifying: true,
+            pads: Some(0),
+            ..Default::default()
+        };
+        picker.selection.items = game_input::catalog(Vec::new());
+        picker.selection.undo = Some(BindingChoice::Auto);
+        assert!(picker.selection.select(0));
+        tx.send(Reply::Checked(true)).unwrap();
+        assert!(picker.sync_devices(1));
+        picker.poll();
+        assert!(picker.view == View::Browse);
+        assert!(picker.pending.is_none() && !picker.verifying);
+        assert_eq!(picker.return_choice, Some(BindingChoice::Auto));
+        assert_eq!(picker.selection.undo, Some(BindingChoice::Auto));
+        assert!(tx.send(Reply::Checked(true)).is_err());
+    }
+
+    #[test]
+    fn disconnecting_gamepad_during_catalog_load_preserves_browse_and_blocks_unchecked_verify() {
+        let (tx, rx) = mpsc::channel();
+        let mut picker = Picker {
+            view: View::Loading,
+            pending: Some(rx),
+            displayed: Some(0),
+            pads: Some(1),
+            ..Default::default()
+        };
+        assert!(picker.sync_devices(0));
+        assert!(picker.view == View::Loading && picker.displayed.is_none());
+        tx.send(Reply::Items(vec![Item {
+            choice: BindingChoice::Auto, title: String::new(), kind: String::new(),
+        }])).unwrap();
+        picker.poll();
+        assert!(picker.view == View::Browse && picker.selection.items.len() == 1);
+
+        let (tx2, rx2) = mpsc::channel();
+        picker.view = View::Loading;
+        picker.pending = Some(rx2);
+        tx2.send(Reply::Checked(true)).unwrap();
+        picker.poll();
+        assert!(picker.view == View::Failed);
+    }
+
+    #[test]
+    fn same_pad_count_accepts_only_a_requested_verification() {
+        let (tx, rx) = mpsc::channel();
+        let mut picker = Picker {
+            view: View::Loading, pending: Some(rx), verifying: true, pads: Some(1), ..Default::default()
+        };
+        tx.send(Reply::Checked(true)).unwrap();
+        assert!(!picker.sync_devices(1));
+        picker.poll();
+        assert!(picker.view == View::Verified && !picker.verifying);
+    }
+
+    #[test]
+    fn a_replaced_layout_request_retires_the_old_keep_prompt() {
+        let request = client::LayoutRequest { account: 7, app_id: 42, request_id: 1 };
+        let mut picker = Picker { view: View::Keep(request), displayed: Some(0), ..Default::default() };
+        picker.selection.items = game_input::catalog(Vec::new());
+        picker.selection.undo = Some(BindingChoice::Auto);
+        picker.review_keep(Some(request));
+        assert!(picker.view == View::Keep(request));
+        picker.review_keep(Some(client::LayoutRequest { request_id: 2, ..request }));
+        assert!(picker.view == View::Browse && picker.displayed != Some(picker.epoch));
+        assert_eq!(picker.selection.undo, Some(BindingChoice::Auto));
     }
 }

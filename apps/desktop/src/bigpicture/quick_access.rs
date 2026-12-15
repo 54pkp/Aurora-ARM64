@@ -189,8 +189,9 @@ impl QuickAccess {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn system_focus(&mut self, focused: bool) {
         self.controls.focus(focused);
-        if !focused && self.section == Section::System {
-            self.pending = PendingInput::default();
+        if !focused {
+            self.pending = PendingInput { block_activate: true, ..Default::default() };
+            self.stop.0 = None;
         }
     }
 
@@ -286,11 +287,20 @@ impl QuickAccess {
         let count = self.tabs.len() as i32;
         let next = if wrap { index.rem_euclid(count) } else { index.clamp(0, count - 1) };
         self.select(self.tabs[next as usize]);
+        self.block_navigation_activation();
         if self.section != previous && current.is_some_and(is_qa_tab) {
             let focus = &mut self.sections[self.section.index()].focus;
             focus.current = Some(qa_tab_id(self.section));
             focus.by_pointer = false;
         }
+    }
+
+    // The layer may call input once per key before the next paint. An A
+    // accompanying navigation must not reach a row that was not yet shown.
+    fn block_navigation_activation(&mut self) {
+        self.pending.press = false;
+        self.pending.block_activate = true;
+        self.stop.0 = None;
     }
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
@@ -319,8 +329,7 @@ impl QuickAccess {
                 Press::Move(d) if self.section == Section::System => {
                     // Vertical navigation must settle before a following
                     // horizontal step or confirm can modify a device.
-                    self.pending.press = false;
-                    self.pending.block_activate = true;
+                    self.block_navigation_activation();
                     if !matches!(self.pending.dir, Some(Dir::Up | Dir::Down)) {
                         self.pending.dir = Some(*d);
                     }
@@ -332,7 +341,10 @@ impl QuickAccess {
                     self.pending = PendingInput { cancelled_output: true, block_activate: true, ..Default::default() };
                     return;
                 }
-                Press::Move(d) => self.pending.dir = Some(*d),
+                Press::Move(d) => {
+                    self.block_navigation_activation();
+                    self.pending.dir = Some(*d);
+                }
                 Press::A => self.pending.press = !self.pending.block_activate,
                 Press::Scroll(delta) => self.pending.stick += f32::from(*delta),
                 Press::Lb => self.step_section(-1, true),
@@ -341,6 +353,8 @@ impl QuickAccess {
                 Press::B if self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
                     // The game drawer dispatches each button independently.
                     self.pending = PendingInput { block_activate: true, ..Default::default() };
+                    self.stop.0 = None;
+                    self.protect_decky = true;
                     return;
                 }
                 Press::B | Press::QuickAccess => {
@@ -389,15 +403,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let editing=drawer.decky.editing();
     #[cfg(not(target_os="linux"))]
     let editing=false;
-    if outside && !drawer.protect_decky && !editing && drawer.closing.is_none() {
+    // A game layer's RawInput is synthetic. Use its actual seat focus
+    // as well. A seat without a keyboard still accepts controller input.
+    let focused = !bp.chat_input_blocked && super::handoff::focused(ui.ctx());
+    if !focused {
+        drawer.pending = PendingInput::default();
+        drawer.stop.0 = None;
+    }
+    if focused && outside && !drawer.protect_decky && !editing && drawer.closing.is_none() {
         drawer.close(now);
         ui.ctx().request_repaint();
     }
-    let active = !std::mem::take(&mut drawer.protect_decky) && !editing && drawer.closing.is_none();
+    let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing && drawer.closing.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if drawer.section == Section::System {
-        let focused = ui.input(|i| i.viewport().focused != Some(false)
-            && !i.events.iter().any(|e| matches!(e,egui::Event::WindowFocused(false))));
         if !bp.in_game() { drawer.system_focus(focused); }
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
@@ -1261,6 +1280,27 @@ fn count_badge(p: &egui::Painter, theme: &Theme, pos: egui::Pos2, align: Align2,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_disarms_stop_without_suppressing_keyboard_or_pad() {
+        for keyboard in [false, true] {
+            let mut drawer = QuickAccess::new(0.0, Section::Performance);
+            drawer.input(&[(Press::A, keyboard)], 1.0);
+            assert!(drawer.pending.press);
+            assert!(!drawer.stop.select(42, 1.0));
+            drawer.input(&[(Press::Move(Dir::Down), keyboard)], 1.1);
+            drawer.input(&[(Press::A, keyboard)], 1.1);
+            assert!(!drawer.pending.press && !drawer.stop.armed(42, 1.1));
+            let _ = std::mem::take(&mut drawer.pending);
+            drawer.input(&[(Press::Rb, keyboard), (Press::A, keyboard)], 1.2);
+            assert!(!drawer.pending.press);
+            let _ = std::mem::take(&mut drawer.pending);
+            drawer.input(&[(Press::A, keyboard)], 1.3);
+            assert!(drawer.pending.press);
+            drawer.input(&[(Press::B, keyboard)], 1.4);
+            assert!(drawer.closing.is_some());
+        }
+    }
 
     #[test]
     fn bumpers_cycle_in_both_directions_and_wrap() {

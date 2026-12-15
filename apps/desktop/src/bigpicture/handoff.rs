@@ -64,9 +64,15 @@ impl Input {
                         Key::Enter | Key::Space if repeat || modifiers.any() => self.ambiguous = true,
                         Key::Enter | Key::Space if pressed => self.press(Button::Key(key)),
                         Key::Enter | Key::Space => self.release(Button::Key(key)),
-                        Key::Tab if pressed => self.next = Some(!selected),
-                        Key::ArrowUp | Key::ArrowLeft if pressed => self.next = Some(false),
-                        Key::ArrowDown | Key::ArrowRight if pressed => self.next = Some(true),
+                        Key::Tab if pressed && !repeat && !modifiers.alt && !modifiers.ctrl
+                            && !modifiers.command && !modifiers.mac_cmd => {
+                            self.next = Some(!self.next.unwrap_or(selected));
+                        }
+                        Key::ArrowUp | Key::ArrowLeft if pressed && !repeat && !modifiers.any() => self.next = Some(false),
+                        Key::ArrowDown | Key::ArrowRight if pressed && !repeat && !modifiers.any() => self.next = Some(true),
+                        Key::Tab | Key::ArrowUp | Key::ArrowLeft | Key::ArrowDown | Key::ArrowRight if pressed => {
+                            self.ambiguous = true;
+                        }
                         _ => {}
                     },
                     Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
@@ -91,6 +97,7 @@ impl Input {
 #[derive(Default)]
 pub(crate) struct Consent {
     shown: Option<u64>,
+    last_frame: Option<u64>,
     selected: Option<Instant>,
     held: Option<(Button, f64)>,
 }
@@ -111,6 +118,13 @@ impl Consent {
     ) -> Option<bool> {
         let (cancel, open) = &modal.inner;
         let ctx = &open.ctx;
+        let frame = ctx.cumulative_frame_nr();
+        let first_pass = ctx.current_pass_index() == 0;
+        // A missed modal frame invalidates both the choice and the press
+        // that preceded it. Back remains available even on the first frame.
+        if first_pass && self.last_frame.is_some_and(|last| frame > last.saturating_add(1)) {
+            *self = Self::default();
+        }
         input.keys(open, self.selected.is_some());
         let close = modal.should_close();
         if input.back || close || cancel.clicked_by(PointerButton::Primary) {
@@ -120,9 +134,10 @@ impl Consent {
             *self = Self::default();
             return None;
         }
-        let frame = ctx.cumulative_frame_nr();
+        if first_pass {
+            self.last_frame = Some(frame);
+        }
         let ready = *self.shown.get_or_insert(frame) < frame;
-        let first_pass = ctx.current_pass_index() == 0;
         let lost = self.selected.is_some() && !open.has_focus() && input.next.is_none();
         if lost {
             self.selected = None;
@@ -219,6 +234,33 @@ mod tests {
             assert_ne!(frame(&ctx, &mut gate, Input::default(), egui::RawInput { events, ..Default::default() }), Some(true));
             assert!(gate.held.is_none());
         }
+    }
+
+    #[test]
+    fn modified_navigation_and_a_hidden_frame_cannot_authorize_steam() {
+        for (key, repeat, modifiers) in [
+            (Key::Tab, false, egui::Modifiers::ALT),
+            (Key::Tab, true, egui::Modifiers::NONE),
+            (Key::ArrowRight, true, egui::Modifiers::NONE),
+        ] {
+            let (ctx, mut gate) = shown();
+            let event = Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers };
+            // Feed the normalized repeat bit at the consumer boundary.
+            let _ = ctx.run_ui(Default::default(), |_| {
+                ctx.input_mut(|i| i.events.push(event.clone()));
+                let modal = egui::Modal::new(egui::Id::unique("switch")).show(&ctx, |ui| (ui.button("cancel"), ui.button("open")));
+                let _ = gate.decide(Input::default(), &modal, Color32::WHITE);
+            });
+            assert!(gate.selected.is_none());
+        }
+        let (ctx, mut gate) = shown();
+        let _ = frame(&ctx, &mut gate, Input { next: Some(true), ..Default::default() }, Default::default());
+        let tap = Instant::now();
+        let _ = frame(&ctx, &mut gate, Input { down: Some(Button::Pad), ..Default::default() }, Default::default());
+        assert!(gate.selected.is_some() && gate.held.is_some());
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        assert_eq!(frame(&ctx, &mut gate, Input { tap: Some(tap), ..Default::default() }, Default::default()), None);
+        assert!(gate.selected.is_none() && gate.held.is_none());
     }
 
     #[test]
