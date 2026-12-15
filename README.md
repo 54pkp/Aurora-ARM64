@@ -10,9 +10,9 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 15 Dec 2026, 14:37 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 15 Dec 2026, 15:37 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
-**TUNIC and VVVVVV both reached their menus on the handheld.** The player confirmed controller input in both games. The official Steam interface stayed closed. Keep your existing launcher available while we work on SD card discovery, fullscreen behavior and Steamworks compatibility.
+**VVVVVV and TUNIC reached their menus on Odin 3.** The player confirmed gamepad input in both games. Toukiden 2 stalled before its title screen after an approved handoff to Steam. Keep your current launcher available.
 
 <a name="整体进度"></a>
 
@@ -22,13 +22,13 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 **Handheld game mode.** The [first physical test](docs/odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测) used [build `2a5005a`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49537374552) with the Gamescope WSI layer disabled and Simplified Chinese selected.
 
-[Build `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) passed 1,469 ARM64 tests with 3 ignored. The Pinyin selection test now passes. Aurora watches for late SD mounts, keeps launch progress in the main window and checks the selected target before confirming an installation, changing a language or acting on a cloud save. On a fresh boot, this build reached fullscreen on the 120 Hz built-in panel. The one-time session entry removed itself. Automatic game discovery on the SD card still needs a separate check.
+[Build `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) passed 1,469 ARM64 tests with 3 ignored. On the 120 Hz internal screen, saved sign-in failed before the network was ready. After one manual retry, Aurora found 109 games on the SD card and 13 on internal storage without a storage refresh.
 
-**On the built-in screen**, the display ran at 120 Hz under Sway after a reboot. This run did not measure game frame rates or direct scanout. VVVVVV required manual storage refresh and window placement. TUNIC loaded the existing Valve client library, but Steam API initialization failed. Achievements, online play and cloud sync remain unverified.
+**Current limitations.** VVVVVV reached its title screen through FEX but shared half the screen with Aurora. Restoring the launcher after exit also required manual intervention. TUNIC previously reported a Steam API initialization failure. Direct scanout during gameplay, achievements, online play and cloud saves remain unverified. [Read the on-device findings](docs/odin3-game-mode.zh-CN.md#新版实机广测).
 
 <!-- odin3-progress:begin -->
 
-**12/118 acceptance checks passed (10.2%).** 80 in development, 4 untested and 22 with known gaps.
+**12/118 acceptance checks passed (10.2%).** 81 in development, 3 untested and 22 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -36,13 +36,13 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 | Wayland, direct scanout and HDR | 23 | 8 | 14 | 0 | 1 |
 | Accounts, offline mode and Chinese support | 11 | 0 | 11 | 0 | 0 |
 | Home, library and installation | 11 | 0 | 11 | 0 | 0 |
-| Game launch, overlay and cloud saves | 17 | 0 | 12 | 2 | 3 |
+| Game launch, overlay and cloud saves | 17 | 0 | 13 | 1 | 3 |
 | Controllers and in-game keyboard | 5 | 0 | 5 | 0 | 0 |
 | System controls, performance and suspend | 9 | 0 | 8 | 1 | 0 |
 | Store, social features and community | 8 | 0 | 8 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 2 | 3 | 0 | 1 |
 | Plugin features and interoperability | 21 | 0 | 5 | 0 | 16 |
-| **Total** | 118 | 12 | 80 | 4 | 22 |
+| **Total** | 118 | 12 | 81 | 3 | 22 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
@@ -57,17 +57,17 @@ The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-
 | [Builds and sessions](docs/odin3-wayland.zh-CN.md) | Cold boot entered Chinese Aurora on the 120 Hz internal panel using stock Sway. A previous session change caused a black screen and display timeouts. | Recheck session switching, rollback and logout |
 | [Direct scanout](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | In a Sway Vulkan hardware rotation test, the panel scanned out 149/149 frames directly before the menu opened, 0/105 while open and 213/213 after closing. | Repeat on KWin and compare game frame times and power on the physical display |
 | [Auto HDR and frame generation](docs/odin3-hdr.zh-CN.md) | Both Sway Vulkan and KWin advertised PQ input on virtual outputs. The plugin menu returned focus with LSFG and SGSR enabled together. | Verify panel color, generated frames and direct scanout in the same run |
-| [Accounts and language](docs/odin3-keyboard-research.zh-CN.md) | QR sign-in worked on an earlier build. The new [offline picker](apps/desktop/src/bigpicture/login.rs) preserves the default account. Offline Pinyin supports phrases and paging with history off by default. Each game keeps its own language. | Reconnect offline accounts and test game naming fields |
-| [Library and storage](docs/odin3-library.zh-CN.md) | Press Y at Home to manage a game. [Choose a copy](apps/desktop/src/bigpicture/slot.rs) when both drives have it. Legacy collections stay local. Manual shortcut import preserves launch options and never writes back to Steam. Refreshing storage found 109 games on the SD card after a late mount. The [startup fix](apps/desktop/src/app/odin_boot_media.rs) watches for missing configured cards for up to 90 seconds. | Retest discovery on cold boot and after card removal |
-| [Launching games](docs/odin3-launch-check.zh-CN.md) | VVVVVV ran through FEX and TUNIC through Proton 11 ARM64. Both accepted controller input and exited. VVVVVV needed window adjustments. TUNIC reported a Steam API initialization failure. | Automatic fullscreen, menu handoff and Steamworks integration |
-| [Official Steam handoff](crates/client/src/launch/steam_watch.rs) | After approval for Toukiden 2, Aurora mistook a prerequisite installer exiting for the end of the game and asked Steam to shut down. The new watcher distinguishes setup from gameplay and reaps completed requests. | Verify approval, the title screen and cleanup on the handheld |
+| [Accounts and language](docs/odin3-keyboard-research.zh-CN.md) | QR sign-in worked on an earlier build. In library search, offline Pinyin returned 你好 for `nihao`, paged in both directions and cancelled an unfinished syllable without losing committed text. | Test saved sign-in after a delayed network connection and text entry in games |
+| [Library and storage](docs/odin3-library.zh-CN.md) | [Late mount detection](apps/desktop/src/app/odin_boot_media.rs) found the SD library after sign-in retry. The Chinese storage page cuts off available space on both drives. Legacy collections stay local and importing shortcuts does not write back to Steam. | Boot without manual retry and verify available space, removal and duplicate copies |
+| [Launching games](docs/odin3-launch-check.zh-CN.md) | VVVVVV ran through FEX and TUNIC through Proton 11 ARM64. Both accepted controller input. On the latest VVVVVV run, the game left fullscreen within 40 ms. | Verify automatic fullscreen, focus on return and Steamworks support |
+| [Official Steam handoff](crates/client/src/launch/steam_watch.rs) | Aurora waited for Toukiden 2 after prerequisites finished. A tiny window took over the screen and the game stopped responding. Cancelling a fresh request kept Steam closed. | Investigate the hang and protect cloud sync when Steam exits |
 | [Windows game components](crates/steamclient/src/lib.rs) | Aurora’s 32-bit and 64-bit Windows components each passed 33 offline tests on a previous revision. The ARM64 release omits both DLLs. An [offline verifier](tools/odin3-guest-pair.py) now checks paired files against build records. | Check host compatibility and per-game selection before testing under Proton |
 | [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | Aurora opened the temporary InputPlumber controller after reboot. The player confirmed directional input in TUNIC and A in VVVVVV. | Test hotplug, remapping, touch, vibration and focus return |
 | [System controls and suspend](docs/odin3-resume.zh-CN.md) | Aurora listens to logind. Synthetic tests cover wake input, keyboard cancellation, audio and brightness readback. | Verify the controller, focus, audio and screen after suspend and under load |
 | [Cloud saves](docs/odin3-cloud-chat.zh-CN.md) | A remounted SD card with matching filenames cannot clear another card’s pending save just by matching the cloud copy. Viewing pending saves never starts an upload. | Test conflicts and cancellation with isolated saves on both drives |
 | [Store and community](docs/odin3-core-coverage.zh-CN.md) | Group chat tracks visible messages. An unresolved cart edit stays pending after a failed refresh. The new [family copy picker](apps/desktop/src/bigpicture/manage/family_copy.rs) compares DLC before asking for explicit confirmation to update Steam. | Check reconnect, browser handoff and notifications using test data |
-| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Aurora loads each plugin’s original `dist/index.js`. The host follows the UI language and ignores Back when hidden. A synthetic plugin passed [30 confirmation and cancellation checks](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭) on the device. | Live Loader state, events, installation, updates and rollback |
-| [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | All nine original frontends loaded with synthetic data, drew their first frame in 384–449 ms and closed. NPU Power stays read-only. | Confirm live plugin actions and backend effects, then retest Wine Cellar and Vela |
+| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Loader 3.3.1 reported eight visible plugins and one hidden plugin. Denying a polling request could trigger repeated prompts. | Verify refusal, explicit persistent permissions and revocation for original plugin interfaces |
+| [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | The original NPU Power panel showed live temperature and power in read-only mode. Vela rendered after a denial. Wine Cellar rendered its menu but could not use its separate connection. | Check real status in Wine Cellar and authorized calls in other plugins |
 
 Run `python tools/odin3-progress.py` after editing the [checklist](docs/odin3-game-mode.zh-CN.md). Add `--check` to verify both README tables without modifying them.
 
