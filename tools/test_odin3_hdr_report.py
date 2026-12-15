@@ -44,6 +44,27 @@ def cli(payload, *args):
 
 
 class Inventory(unittest.TestCase):
+    def test_disconnected_outputs_do_not_reuse_a_stale_hdr_description(self):
+        row = {"name": "DSI-1", "active": True, "features": {"hdr": True}, "hdr": True}
+        for value in (None, False, True):
+            result = REPORT["sway"]([dict(row, power=value)])[0]
+            self.assertTrue(result["features"]["hdr"])
+            self.assertIs(result["hdr"], True if value is True else None)
+        self.assertIsNone(REPORT["sway"]([dict(row, active=False, power=True)])[0]["hdr"])
+        old = REPORT["sway"]([dict(row, features=None)])[0]
+        self.assertIsNone(old["features"]["hdr"])
+        self.assertIs(old["hdr"], True)
+        for key, value in (("power", "off"), ("active", 1), ("features", [])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                REPORT["sway"]([{**row, key: value}])
+
+    def test_blob_type_is_unambiguous_even_with_atomic_and_immutable_flags(self):
+        key = "HDR_OUTPUT_METADATA"
+        for bits in range(256):
+            for atomic in (0, 1 << 31):
+                props = [{"name": key, "flags": bits | atomic}]
+                self.assertIs(REPORT["blob_property"](props, key), bits in (16, 20))
+
     def test_sway_missing_applied_disabled_and_filtered(self):
         result = REPORT["sway"]([
             {"name": "DSI-1", "active": True, "features": {"hdr": True}, "hdr": False,

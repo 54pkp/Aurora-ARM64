@@ -52,6 +52,8 @@ pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
 }
 
 const MAX_BYTES: usize = 256 * 1024;
+const ATOMIC: u32 = 1 << 31;
+const OBJECT: u32 = 64;
 const IMMUTABLE: u32 = 4;
 const BLOB: u32 = 16;
 const ENUM: u32 = 8;
@@ -75,8 +77,13 @@ fn prop<'a>(props: &'a [Prop], name: &str) -> Option<&'a Prop> {
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
-fn constant(props: &[Prop], name: &str) -> Option<u64> {
-    prop(props, name).filter(|p| p.flags & IMMUTABLE != 0)?.constant
+// Existence of a blob property does not imply a bound blob or writable state.
+fn blob_property(props: &[Prop], name: &str) -> bool {
+    prop(props, name).is_some_and(|p| p.flags & !(ATOMIC | IMMUTABLE) == BLOB)
+}
+
+fn constant(props: &[Prop], name: &str, kind: u32) -> Option<u64> {
+    prop(props, name).filter(|p| p.flags & !ATOMIC == (kind | IMMUTABLE))?.constant
 }
 
 #[derive(Deserialize)]
@@ -88,13 +95,15 @@ struct Op {
 impl Op {
     fn compatible(&self, kind: u64, size: u64, interpolation: &str) -> bool {
         self.id > 0
-            && constant(&self.props, "TYPE") == Some(kind)
-            && constant(&self.props, "SIZE") == Some(size)
-            && prop(&self.props, "NEXT").is_some_and(|p| p.flags & IMMUTABLE != 0)
-            && prop(&self.props, "DATA").is_some_and(|p| p.flags & (IMMUTABLE | BLOB) == BLOB)
-            && prop(&self.props, "BYPASS").is_some_and(|p| p.flags & (IMMUTABLE | RANGE) == RANGE && p.bounds == Some([0, 1]))
+            && constant(&self.props, "TYPE", ENUM) == Some(kind)
+            && constant(&self.props, "SIZE", RANGE) == Some(size)
+            && prop(&self.props, "NEXT").is_some_and(|p| {
+                p.flags & !ATOMIC == (OBJECT | IMMUTABLE) && p.constant.is_none_or(|v| v == u64::from(self.next))
+            })
+            && prop(&self.props, "DATA").is_some_and(|p| p.flags & !ATOMIC == BLOB)
+            && prop(&self.props, "BYPASS").is_some_and(|p| p.flags & !ATOMIC == RANGE && p.bounds == Some([0, 1]))
             && prop(&self.props, interpolation)
-                .is_some_and(|p| p.flags & ENUM != 0 && p.options.len() == 1 && p.options[0].0 == 0)
+                .is_some_and(|p| p.flags & !(IMMUTABLE | ATOMIC) == ENUM && p.options.len() == 1 && p.options[0].0 == 0)
     }
 }
 
@@ -107,7 +116,7 @@ struct Plane {
 }
 impl Plane {
     fn pair(&self) -> bool {
-        let Some(heads) = prop(&self.props, "COLOR_PIPELINE").filter(|p| p.flags & (ENUM | IMMUTABLE) == ENUM) else {
+        let Some(heads) = prop(&self.props, "COLOR_PIPELINE").filter(|p| p.flags & !ATOMIC == ENUM) else {
             return false;
         };
         heads.options.iter().any(|(v, _)| *v == 0)
@@ -159,15 +168,15 @@ fn inspect(data: &[u8]) -> Option<Report> {
         rotated_argb: 0,
         rotated_xrgb: 0,
         plane_color_api: i.plane_color_api,
-        hdr_metadata_property: prop(&i.connector_props, "HDR_OUTPUT_METADATA").is_some(),
-        crtc_lut: prop(&i.crtc_props, "DPU_3D_LUT").is_some(),
+        hdr_metadata_property: blob_property(&i.connector_props, "HDR_OUTPUT_METADATA"),
+        crtc_lut: blob_property(&i.crtc_props, "DPU_3D_LUT"),
     };
     let mut seen = HashSet::new();
     for plane in i.planes {
         if plane.id == 0 || !seen.insert(plane.id) {
             return None;
         }
-        let kind = constant(&plane.props, "type")?;
+        let kind = constant(&plane.props, "type", ENUM)?;
         if !i.plane_color_api || !plane.pair() {
             continue;
         }
@@ -175,7 +184,7 @@ fn inspect(data: &[u8]) -> Option<Report> {
             1 => {
                 summary.primary += 1;
                 if prop(&plane.props, "rotation")
-                    .is_some_and(|p| p.flags & (BITMASK | IMMUTABLE) == BITMASK && p.options.iter().any(|(v, _)| *v == 3))
+                    .is_some_and(|p| p.flags & !ATOMIC == BITMASK && p.options.iter().any(|(v, _)| *v == 3))
                 {
                     summary.rotated_argb += usize::from(plane.formats.contains(&AR24));
                     summary.rotated_xrgb += usize::from(plane.formats.contains(&XR24));
@@ -274,9 +283,29 @@ mod tests {
         assert_eq!((r.primary, r.rotated_argb), (1, 0));
     }
     #[test]
+    fn property_names_alone_never_indicate_hdr_or_crtc_lut_support() {
+        for (flags, expected) in [
+            (16u32, true), (20, true), (ATOMIC | BLOB, true), (ATOMIC | BLOB | IMMUTABLE, true),
+            (0, false), (ENUM, false), (ENUM | BLOB, false), (OBJECT | BLOB, false),
+        ] {
+            let mut fixture = data();
+            fixture["connector_props"] = json!([{"name":"HDR_OUTPUT_METADATA","flags":flags}]);
+            fixture["crtc_props"][0]["flags"] = json!(flags);
+            let r = report(&fixture).unwrap();
+            assert_eq!((r.hdr_metadata_property, r.crtc_lut), (expected, expected));
+            assert_eq!((r.primary, r.overlay), (1, 1));
+        }
+    }
+
+    #[test]
     fn reject_incomplete_unlinked_or_incompatible_tables() {
         for (key, value) in [
             ("/props/2/options/1/0", json!(88)),
+            ("/props/2/flags", json!(ENUM | RANGE)),
+            ("/pipelines/0/0/props/0/flags", json!(IMMUTABLE | RANGE)),
+            ("/pipelines/0/0/props/1/flags", json!(IMMUTABLE | ENUM)),
+            ("/pipelines/0/1/props/3/flags", json!(BLOB | ENUM)),
+            ("/pipelines/0/1/props/4/flags", json!(IMMUTABLE | ENUM)),
             ("/pipelines/0/0/next", json!(99)),
             ("/pipelines/0/1/next", json!(11)),
             ("/pipelines/0/0/props/1/constant", json!(256)),
@@ -293,6 +322,14 @@ mod tests {
             assert_eq!((r.primary, r.overlay), (0, 1), "{key}");
         }
     }
+    #[test]
+    fn conflicting_successor_cannot_qualify_the_primary() {
+        let mut fixture = data();
+        fixture["planes"][0]["pipelines"][0][0]["props"][4]["constant"] = json!(999);
+        let r = report(&fixture).unwrap();
+        assert_eq!((r.primary, r.overlay), (0, 1));
+    }
+
     #[test]
     fn cannot_report_partial_or_duplicate_inventory() {
         let mut fixture = data();

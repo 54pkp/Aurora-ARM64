@@ -93,13 +93,18 @@ def sway(data):
     for row in array(data):
         name = output_name(row["name"], names)
         active = row.get("active")
-        supported = row.get("features", {}).get("hdr")
+        # Older Sway omits power. Explicit off/null cannot attest a live output.
+        power = row.get("power", True)
+        features = row.get("features")
+        require(features is None or isinstance(features, dict))
+        supported = features.get("hdr") if features is not None else None
         applied = row.get("hdr")
-        for flag in (active, supported, applied):
+        for flag in (active, power, supported, applied):
             require(flag is None or type(flag) is bool)
         outputs.append({
             "name": name, "active": active,
-            "features": {"hdr": supported}, "hdr": applied,
+            # A disconnected output can still carry its previous description.
+            "features": {"hdr": supported}, "hdr": applied if active is True and power is True else None,
         })
     return outputs
 
@@ -194,7 +199,9 @@ def blob_property(props, name):
         key = prop["name"]
         require(isinstance(key, str) and key not in by_name)
         by_name[key] = uint(prop["flags"])
-    return bool(by_name.get(name, 0) & 16)  # DRM_MODE_PROP_BLOB
+    # Inventory only. IMMUTABLE and ATOMIC qualify the BLOB type, but
+    # another type bit must not make an invalid attribute look like HDR.
+    return by_name.get(name, 0) & ~(4 | (1 << 31)) == 16  # DRM_MODE_PROP_BLOB
 
 
 def caps(data):

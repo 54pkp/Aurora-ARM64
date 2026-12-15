@@ -29,9 +29,11 @@ pub(crate) enum View {
 
 fn parse(data: &Value, virtual_output: bool) -> Option<View> {
     let name = if virtual_output { "HEADLESS-1" } else { "DSI-1" };
-    let mut matches = data.as_array()?.iter().filter(|x| x["name"] == name && x["active"] == true);
+    // Check identity before filtering lifecycle flags. A stale duplicate
+    // or an unknown power state cannot confirm either presentation path.
+    let mut matches = data.as_array()?.iter().filter(|x| x["name"] == name);
     let single = matches.next()?;
-    if matches.next().is_some() || single["power"] == false {
+    if matches.next().is_some() || single["active"] != true || single["power"] != true {
         return None;
     }
     let r: Record = serde_json::from_value(single.get("aurora_before_menu")?.clone()).ok()?;
@@ -112,6 +114,30 @@ impl Request {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn require_one_explicitly_powered_output() {
+        let panel = json!({"name":"DSI-1","active":true,"power":true,"aurora_before_menu":{
+            "version":1,"frames":6,"hardware":6,"direct":6,"zero_copy":6
+        }});
+        let other = json!({"name":"DP-1","active":true,"power":true});
+        assert_eq!(
+            parse(&json!([other, panel]), false),
+            Some(View::Output { frames: 6, confirmed: 6 })
+        );
+        let stale = json!({"name":"DSI-1","active":false,"power":false});
+        assert_eq!(parse(&json!([panel, stale]), false), None);
+        assert_eq!(parse(&json!([stale, panel]), false), None);
+        for key in ["active", "power"] {
+            let mut bad = panel.clone();
+            assert!(bad.as_object_mut().unwrap().remove(key).is_some());
+            assert_eq!(parse(&json!([bad]), false), None);
+            for value in [json!(null), json!(false), json!(0), json!("true")] {
+                bad[key] = value;
+                assert_eq!(parse(&json!([bad]), false), None);
+            }
+        }
+    }
+
     #[test]
     fn require_direct_scene_and_presentation_for_the_same_output() {
         let mut d = json!([{"name":"DSI-1","active":true,"power":true,"aurora_before_menu":{
