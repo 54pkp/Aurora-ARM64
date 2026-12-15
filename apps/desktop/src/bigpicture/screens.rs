@@ -1,6 +1,8 @@
 //! Big Picture's pages. Each lays itself out in screen coordinates from the
 //! top of its scrolled content and returns how tall it is.
 
+pub(super) mod library_search;
+
 use super::focus::{Hit, Place, since};
 use super::paint::{self, Kind};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
@@ -72,8 +74,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
 /// What X does on this page, for the hints.
 pub fn x_hint(bp: &BigPicture) -> Option<String> {
     match bp.page() {
-        Page::Tab(Tab::Library) if bp.shortcut_picker.is_some() => Some(t!("Filter").into()),
-        Page::Tab(Tab::Library) => Some(t!("Change filter").into()),
+        Page::Tab(Tab::Library) => Some(t!("Search games").into()),
         Page::Game(_) => Some(t!("Favorite").into()),
         Page::Install(_) => Some(t!("Desktop shortcut").into()),
         Page::Search | Page::Chat(_) => Some(t!("Keyboard").into()),
@@ -306,7 +307,7 @@ fn main_button(a: MainAction, target: GameButton) -> (String, &'static str, Kind
 }
 
 /// Recently played games merged across account history and local installs, newest first.
-fn recent_games(app: &SteamApp) -> Vec<(AppId, String, u64)> {
+fn recent_games(app: &SteamApp, hidden: &std::collections::BTreeSet<AppId>) -> Vec<(AppId, String, u64)> {
     let mut by_id: std::collections::HashMap<AppId, (String, u64)> = std::collections::HashMap::new();
     if let Some(Ok(list)) = app.state.player_games.get(&app.state.steam_id) {
         for g in list {
@@ -330,8 +331,10 @@ fn recent_games(app: &SteamApp) -> Vec<(AppId, String, u64)> {
                 .or_insert_with(|| (g.name.clone(), when));
         }
     }
-    let mut list: Vec<(AppId, String, u64)> = by_id.into_iter().map(|(id, (n, w))| (id, n, w)).collect();
-    list.sort_by_key(|g| std::cmp::Reverse(g.2));
+    let mut list: Vec<(AppId, String, u64)> = by_id.into_iter()
+        .filter(|(id, (_, when))| *when > 0 && !hidden.contains(id))
+        .map(|(id, (n, w))| (id, n, w)).collect();
+    list.sort_by_key(|g| (std::cmp::Reverse(g.2), g.0));
     list
 }
 
@@ -340,7 +343,10 @@ fn recent_games(app: &SteamApp) -> Vec<(AppId, String, u64)> {
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
-    let recent = recent_games(f.app);
+    let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
+    let folders = check_folders(ui, f.app);
+    let installed = folders.ready.get();
+    let recent = recent_games(f.app, &hidden);
     // Prioritize a currently running game as hero, then most recently played installed game.
     let playing = f.app.state.playing;
     let hero = playing
@@ -356,12 +362,12 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             Some((pid, name, inst.and_then(|g| g.playtime_minutes), inst.and_then(|g| g.last_played), true))
         })
         .or_else(|| {
-            f.app
-                .local
-                .games
-                .iter()
-                .max_by_key(|g| g.last_played.unwrap_or(0))
-                .map(|g| (g.app_id, g.name.clone(), g.playtime_minutes, g.last_played, false))
+            let rows = installed?;
+            let last = recent.iter().find(|(id, _, _)| rows.contains_key(id));
+            let row = last.and_then(|(id, _, _)| rows.get(id))
+                .or_else(|| rows.iter().find(|(id, _)| !hidden.contains(id)).map(|(_, row)| row))?;
+            let g = f.app.local.games.get(*row)?;
+            Some((g.app_id, g.name.clone(), g.playtime_minutes, last.map(|entry| entry.2), false))
         });
     match hero.clone() {
         Some((id, name, minutes, last, is_running)) => {
@@ -380,15 +386,19 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             w::fade_down_rounded(&c, rect, Color32::from_black_alpha(170), 0.45, radius);
             let inner = rect.shrink(40.0 * s);
             let p = c.painter().clone();
-            let kicker = if is_running { t!("NOW PLAYING") } else { t!("CONTINUE PLAYING") };
+            let kicker = if is_running { t!("NOW PLAYING") } else if last.is_some() { t!("CONTINUE PLAYING") } else { t!("Installed") };
             let kicker_col = if is_running { f.t.play } else { f.t.accent };
             p.text(inner.left_top(), Align2::LEFT_TOP, kicker, w::font_bold(18.0 * s), kicker_col);
             let logo = Rect::from_min_max(inner.left_top() + vec2(0.0, 40.0 * s), pos2(inner.left() + 560.0 * s, inner.bottom() - 150.0 * s));
             if !w::paint_contain(&c, logo, &art::logo(id), Align2::LEFT_BOTTOM) {
                 paint::wrapped(&p, pos2(logo.left(), logo.bottom() - 120.0 * s), &name, w::font_bold(50.0 * s), Color32::WHITE, 740.0 * s, 2);
             }
+            let account_minutes = f.app.state.player_games.get(&f.app.state.steam_id)
+                .and_then(|games| games.as_ref().ok())
+                .and_then(|games| games.iter().find(|g| g.app_id == id))
+                .map(|g| g.playtime_minutes);
             let mut facts = Vec::new();
-            if let Some(m) = minutes.filter(|m| *m > 0) {
+            if let Some(m) = minutes.max(account_minutes).filter(|m| *m > 0) {
                 facts.push(t!("{time} played", time = ui::playtime(m)));
             }
             if let Some(l) = last {
@@ -418,6 +428,10 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             y += 430.0 * s + 52.0 * s;
         }
+        None if installed.is_none() => {
+            empty(bp, ui, f, y, icons::BOOKS, t!("Checking install folders…"), "", None);
+            y += 480.0 * s;
+        }
         None => {
             if let Some(go) = empty(bp, ui, f, y, icons::BOOKS, t!("Nothing installed yet"), t!("Install a game from your library to see it here."), Some((icons::BOOKS, t!("Go to your library")))) {
                 if go {
@@ -437,7 +451,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let tiles = shelf(bp, ui, f, &mut y, "recent", shelf_games.len(), tile, |i| Id::unique(("bp-recent", shelf_games[i].0)));
         for (i, r, hit) in tiles {
             let (id, name, when) = &shelf_games[i];
-            let dim = !f.app.local.games.iter().any(|g| g.app_id == *id);
+            let dim = installed.is_none_or(|rows| !rows.contains_key(id));
             capsule(bp, ui, f, r, &hit, i + 1, *id, name, &ui::ago(*when), dim);
             if hit.activated {
                 open_game(bp, f, *id);
@@ -569,142 +583,244 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
 fn runs_here(app: &model::OwnedApp) -> bool {
     let mut launch = app.launch.iter().filter(|option| !option.executable.is_empty()).peekable();
     if launch.peek().is_some() {
-        return launch.any(|option| {
-            option.runs_on_this_os()
-                || cfg!(target_os = "linux") && option.os_list.split(',').any(|os| os.trim() == "windows")
-        });
+        return launch.any(|option| option.runs_on_this_os() || cfg!(target_os = "linux") && option.os_list.split(',').any(|os| os.trim() == "windows"));
     }
-    let depots = app.depots.iter().filter(|depot| depot.dlc_app.is_none() && !depot.manifests.is_empty());
-    let mut depots = depots.peekable();
-    depots.peek().is_none() || depots.any(|depot| {
-        depot.os.is_empty() || depot.os.split(',').any(|os| {
-            let os = os.trim();
-            os == std::env::consts::OS || cfg!(target_os = "linux") && os == "windows"
-        })
+    app.depots.iter().filter(|depot| depot.dlc_app.is_none() && !depot.manifests.is_empty()).any(|depot| {
+        depot.os.is_empty()
+            || depot.os.split(',').any(|os| {
+                let os = os.trim();
+                os == std::env::consts::OS || cfg!(target_os = "linux") && os == "windows"
+            })
     })
 }
 
-fn library_fingerprint(bp: &BigPicture, f: &mut Frame) -> u64 {
+// Only a completed manifest and a reachable install directory count. A slow
+// or removed card must never stall the UI. No timer, watcher or per-frame I/O.
+type InstalledRows = std::collections::BTreeMap<AppId, usize>;
+
+#[derive(Clone)]
+struct FolderCheck {
+    fingerprint: u64,
+    ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
+}
+
+fn complete_manifest(state: model::InstallState) -> bool {
+    matches!(state, model::InstallState::Installed | model::InstallState::UpdateRequired)
+}
+
+fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.state.steam_id.hash(&mut h);
+    app.demo.hash(&mut h);
+    for game in &app.local.games {
+        game.app_id.hash(&mut h);
+        (game.state as u8).hash(&mut h);
+        game.install_dir.hash(&mut h);
+        game.last_updated.hash(&mut h);
+    }
+    let fingerprint = h.finish();
+    let key = Id::unique("bp-lib-folders");
+    if let Some(check) = ui.ctx().data(|data| data.get_temp::<FolderCheck>(key))
+        && check.fingerprint == fingerprint
+    {
+        return check;
+    }
+    let check = FolderCheck { fingerprint, ready: Default::default() };
+    let paths: Vec<_> =
+        app.local.games.iter().enumerate().filter(|(_, g)| complete_manifest(g.state)).map(|(index, g)| (g.app_id, index, g.install_dir.clone())).collect();
+    if paths.is_empty() || app.demo {
+        let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
+    } else {
+        let ready = check.ready.clone();
+        let ctx = ui.ctx().clone();
+        let job = std::thread::Builder::new().name("library-folders".into()).spawn(move || {
+            let rows = paths.into_iter().filter(|(_, _, path)| path.is_absolute() && path.is_dir()).map(|(id, i, _)| (id, i)).collect();
+            // A new account or recheck uses a different cell. A late result
+            // cannot overwrite it, even if the same app IDs are present.
+            let _ = ready.set(rows);
+            ctx.request_repaint();
+        });
+        if job.is_err() {
+            let _ = check.ready.set(InstalledRows::new());
+        }
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(key, check.clone()));
+    check
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct LibraryFilters {
+    kind: Option<&'static str>,
+    deck: Option<u8>,
+    controller: bool,
+    played: Option<bool>,
+    large: bool,
+    hidden: bool,
+}
+
+fn played_status(minutes: Option<u64>, last_played: u64) -> Option<bool> {
+    if last_played > 0 { Some(true) } else { minutes.map(|m| m > 0) }
+}
+
+impl LibraryFilters {
+    fn matches(self, app: Option<&model::OwnedApp>, played: Option<bool>, size: u64, hidden: bool) -> bool {
+        self.hidden == hidden
+            && (self.played.is_none() || self.played == played)
+            && (!self.large || size >= 10 * 1024 * 1024 * 1024)
+            && self.kind.is_none_or(|kind| app.is_some_and(|o| o.kind.eq_ignore_ascii_case(kind)))
+            && self.deck.is_none_or(|rating| app.map_or(0, |o| o.deck) == rating)
+            && (!self.controller || app.is_some_and(|o| o.categories.contains(&28)))
+    }
+}
+
+#[derive(Clone, Default)]
+struct LibraryView {
+    owner: u64,
+    expanded: bool,
+    collection_page: usize,
+    filters: LibraryFilters,
+    // Restore the pre-search tile when the query is cleared in the same source.
+    before_search: Option<(super::LibraryFilter, Id)>,
+    editing: bool,
+    waiting: Option<Id>,
+    grid: Option<std::sync::Arc<LibraryGrid>>,
+}
+
+fn library_fingerprint(
+    bp: &BigPicture,
+    f: &Frame,
+    filters: LibraryFilters,
+    folders: &FolderCheck,
+    favorites: &std::collections::BTreeSet<AppId>,
+    hidden: &std::collections::BTreeSet<AppId>,
+    collections: &[(String, std::collections::BTreeSet<AppId>)],
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bp.library_cache_rev.hash(&mut h);
     (bp.library_sort as u8).hash(&mut h);
+    bp.library_query.trim().hash(&mut h);
+    filters.hash(&mut h);
+    (i18n::language() == i18n::Lang::SimplifiedChinese).hash(&mut h);
+    folders.fingerprint.hash(&mut h);
+    folders.ready.get().hash(&mut h);
     if let Some(apps) = &f.app.state.apps {
         apps.len().hash(&mut h);
-        let mut id_sum = 0u64;
-        for id in apps.keys() {
-            id_sum = id_sum.wrapping_add(u64::from(*id));
+        for (id, app) in apps {
+            id.hash(&mut h);
+            app.name.hash(&mut h);
+            app.kind.hash(&mut h);
+            if filters.deck.is_some() {
+                app.deck.hash(&mut h);
+            }
+            if filters.controller {
+                app.categories.hash(&mut h);
+            }
+            runs_here(app).hash(&mut h);
         }
-        id_sum.hash(&mut h);
-    } else {
-        0usize.hash(&mut h);
     }
-    f.app.local.games.len().hash(&mut h);
     for g in &f.app.local.games {
-        g.app_id.hash(&mut h);
+        g.name.hash(&mut h);
         g.size_on_disk.hash(&mut h);
         g.last_played.hash(&mut h);
         g.playtime_minutes.hash(&mut h);
     }
     if let Some(Ok(pg)) = f.app.state.player_games.get(&f.app.state.steam_id) {
-        pg.len().hash(&mut h);
-        let (mut play_sum, mut last_sum) = (0u64, 0u64);
         for g in pg {
-            play_sum = play_sum.wrapping_add(g.playtime_minutes);
-            last_sum = last_sum.wrapping_add(g.last_played.unwrap_or(0));
+            g.app_id.hash(&mut h);
+            g.name.hash(&mut h);
+            g.playtime_minutes.hash(&mut h);
+            g.last_played.hash(&mut h);
         }
-        play_sum.hash(&mut h);
-        last_sum.hash(&mut h);
     }
-    let (fav_hash, hid_hash, col_hash) = with_library(f.app, f.actions, |lib, _| {
-        let mut fh = std::collections::hash_map::DefaultHasher::new();
-        for id in lib.favorites_set() {
-            id.hash(&mut fh);
-        }
-        let mut hh = std::collections::hash_map::DefaultHasher::new();
-        for id in lib.hidden_set() {
-            id.hash(&mut hh);
-        }
-        let mut ch = std::collections::hash_map::DefaultHasher::new();
-        for (name, set) in lib.collections_summary() {
-            name.hash(&mut ch);
-            set.len().hash(&mut ch);
-            for id in set {
-                id.hash(&mut ch);
-            }
-        }
-        (fh.finish(), hh.finish(), ch.finish())
-    })
-    .unwrap_or_default();
-    fav_hash.hash(&mut h);
-    hid_hash.hash(&mut h);
-    col_hash.hash(&mut h);
+    favorites.hash(&mut h);
+    hidden.hash(&mut h);
+    collections.hash(&mut h);
     h.finish()
 }
 
-fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
-    let fingerprint = library_fingerprint(bp, f);
+// The three sources can have different languages. Prefer a title that
+// explains a match, then the existing Han-script title in the Chinese UI.
+// Never translate or synthesize a game name from a dictionary.
+fn library_title<'a>(names: &[&'a str], query: &library_search::Query, prefer_han: bool) -> Option<&'a str> {
+    let titles = names.iter().copied().filter(|n| !n.trim().is_empty());
+    let preferred =
+        titles.clone().min_by_key(|n| (n.eq_ignore_ascii_case("unknown"), prefer_han && !n.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}'))))?;
+    if query.is_empty() || query.matches(preferred) {
+        return Some(preferred);
+    }
+    Some(titles.filter(|&n| n != preferred).find(|n| query.matches(n)).unwrap_or(preferred))
+}
+
+fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilters, folders: &FolderCheck) {
+    let (favorites, hidden, mut collections) =
+        with_library(f.app, f.actions, |lib, _| (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())).unwrap_or_default();
+    let fingerprint = library_fingerprint(bp, f, filters, folders, &favorites, &hidden, &collections);
     if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
         return;
     }
-    let (favorites, hidden, collections) = with_library(f.app, f.actions, |lib, _| {
-        (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())
-    })
-    .unwrap_or_default();
+    let query = library_search::Query::new(&bp.library_query);
+    let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
     let entries = crate::builtin::entries(&f.app.state, &f.app.local);
-    let playtime_map: std::collections::HashMap<AppId, (u64, u64)> = match f.app.state.player_games.get(&f.app.state.steam_id) {
-        Some(Ok(list)) => list.iter().map(|g| (g.app_id, (g.playtime_minutes, g.last_played.unwrap_or(0)))).collect(),
-        _ => std::collections::HashMap::new(),
+    let history: std::collections::HashMap<_, _> = match f.app.state.player_games.get(&f.app.state.steam_id) {
+        Some(Ok(list)) => list.iter().map(|g| (g.app_id, g)).collect(),
+        _ => Default::default(),
     };
+    let installed = folders.ready.get();
     let mut all_games: Vec<super::LibraryEntry> = entries
         .iter()
-        .filter(|e| !hidden.contains(&e.app_id))
-        .map(|e| {
-            let runs = e.installed.is_some() || e.owned.is_none_or(|o| runs_here(o));
-            let (acct_min, acct_last) = playtime_map.get(&e.app_id).copied().unwrap_or((0, 0));
-            let inst_min = e.installed.and_then(|g| g.playtime_minutes).unwrap_or(0);
-            let inst_last = e.installed.and_then(|g| g.last_played).unwrap_or(0);
-            super::LibraryEntry {
-                id: e.app_id,
-                name: e.name.to_string(),
-                installed: e.installed.is_some(),
-                runs,
-                favorite: favorites.contains(&e.app_id),
-                last_played: inst_last.max(acct_last),
-                playtime_minutes: inst_min.max(acct_min),
-                size_on_disk: e.installed.map_or(0, |g| g.size_on_disk),
+        .filter_map(|e| {
+            let account = history.get(&e.app_id);
+            let valid = installed.and_then(|rows| rows.get(&e.app_id)).and_then(|&i| f.app.local.games.get(i));
+            let local = valid.or(e.installed);
+            let minutes = local.and_then(|g| g.playtime_minutes).max(account.map(|g| g.playtime_minutes));
+            let last_played = local.and_then(|g| g.last_played).unwrap_or(0).max(account.and_then(|g| g.last_played).unwrap_or(0));
+            let size = valid.map_or(0, |g| g.size_on_disk);
+            if !filters.matches(e.owned, played_status(minutes, last_played), size, hidden.contains(&e.app_id)) {
+                return None;
             }
+            let local_name = local.map_or("", |g| g.name.as_str());
+            let history_name = account.map_or("", |g| g.name.as_str());
+            let names = [e.name, local_name, history_name];
+            if !query.is_empty() && !query.matches_any(&names) {
+                return None;
+            }
+            let name = library_title(&names, &query, prefer_han).map(str::to_owned).unwrap_or_else(|| e.app_id.to_string());
+            Some(super::LibraryEntry {
+                id: e.app_id,
+                name,
+                installed: valid.is_some(),
+                runs: e.owned.is_some_and(runs_here),
+                favorite: favorites.contains(&e.app_id),
+                last_played,
+                playtime_minutes: minutes.unwrap_or(0),
+                size_on_disk: size,
+            })
         })
         .collect();
-    match bp.library_sort {
-        super::LibrarySort::Title => all_games.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name)),
-        super::LibrarySort::Recent => all_games.sort_by(|a, b| {
-            b.last_played
-                .cmp(&a.last_played)
-                .then_with(|| model::cmp_ignore_case(&a.name, &b.name))
-        }),
-        super::LibrarySort::Playtime => all_games.sort_by(|a, b| {
-            b.playtime_minutes
-                .cmp(&a.playtime_minutes)
-                .then_with(|| model::cmp_ignore_case(&a.name, &b.name))
-        }),
-        super::LibrarySort::Size => all_games.sort_by(|a, b| {
-            b.size_on_disk
-                .cmp(&a.size_on_disk)
-                .then_with(|| model::cmp_ignore_case(&a.name, &b.name))
-        }),
+
+    // Navigation is based on AppId. Even equal names keep a stable order.
+    all_games.sort_by(|a, b| {
+        let order = match bp.library_sort {
+            super::LibrarySort::Title => std::cmp::Ordering::Equal,
+            super::LibrarySort::Recent => b.last_played.cmp(&a.last_played),
+            super::LibrarySort::Playtime => b.playtime_minutes.cmp(&a.playtime_minutes),
+            super::LibrarySort::Size => b.size_on_disk.cmp(&a.size_on_disk),
+        };
+        order.then_with(|| model::cmp_ignore_case(&a.name, &b.name)).then_with(|| a.id.cmp(&b.id))
+    });
+    if !collections.is_empty() {
+        let visible: std::collections::HashSet<_> = all_games.iter().map(|g| g.id).collect();
+        for (_, members) in &mut collections {
+            members.retain(|id| visible.contains(id));
+        }
     }
+
     let n_installed = all_games.iter().filter(|g| g.installed).count();
     let n_favorites = all_games.iter().filter(|g| g.favorite).count();
     let n_runs = all_games.iter().filter(|g| g.runs).count();
-    bp.library_cache = Some(super::LibraryCache {
-        fingerprint,
-        all_games,
-        collections,
-        n_installed,
-        n_favorites,
-        n_runs,
-    });
+    bp.library_cache = Some(super::LibraryCache { fingerprint, all_games, collections, n_installed, n_favorites, n_runs });
 }
 
 pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y: f32) -> f32 {
@@ -713,7 +829,9 @@ pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y:
     let right = f.view.right() - f.pad;
     // Inline local library filter box (typing uses the bottom overlay OSK).
     if bp.library_search_open || !bp.library_query.is_empty() {
-        let field_w = (right - left).min(960.0 * s);
+        let can_clear = !bp.library_search_open && !bp.library_query.is_empty();
+        let clear_space = if can_clear { paint::pill_width(ui, true, t!("Clear"), s) + 16.0 * s } else { 0.0 };
+        let field_w = (right - left - clear_space).clamp(1.0, 960.0 * s);
         let field = Rect::from_min_size(pos2(left, y), vec2(field_w, 72.0 * s));
         if bp.library_search_open {
             bp.osk.field_rect = Some(field);
@@ -721,7 +839,12 @@ pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y:
         let hit = bp.focus.item(ui, Id::unique("bp-lib-filter-box"), field, ui.clip_rect(), Place::Page);
         let p = ui.painter().clone();
         p.rect_filled(field, paint::radius(36.0 * s), Color32::from_black_alpha(125));
-        p.rect_stroke(field, paint::radius(36.0 * s), egui::Stroke::new(2.0 * s, f.t.accent.gamma_multiply(if bp.library_search_open { 0.85 } else { 0.45 })), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            field,
+            paint::radius(36.0 * s),
+            egui::Stroke::new(2.0 * s, f.t.accent.gamma_multiply(if bp.library_search_open { 0.85 } else { 0.45 })),
+            egui::StrokeKind::Inside,
+        );
         p.text(pos2(field.left() + 30.0 * s, field.center().y), Align2::LEFT_CENTER, icons::SEARCH, w::font(26.0 * s), f.t.text_dim);
         let inner = Rect::from_min_max(pos2(field.left() + 72.0 * s, field.top() + 10.0 * s), pos2(field.right() - 28.0 * s, field.bottom() - 10.0 * s));
         super::osk::paint_single_line_field(
@@ -739,31 +862,147 @@ pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y:
         if hit.focused {
             bp.focus.ring_around(field, 36.0 * s);
         }
-        if hit.activated || (hit.focused && f.x) {
+        if hit.activated {
             bp.library_search_open = true;
             bp.osk.reset_focus();
+            ui.ctx().request_repaint();
         }
+        if can_clear
+            && button(bp, ui, f, Id::unique("bp-lib-clear"), pos2(field.right() + 16.0 * s, y), 0.0, Some(icons::X), t!("Clear"), Kind::Secondary, None)
+                .1
+                .activated
+        {
+            bp.library_query.clear();
+            bp.osk.reset_focus();
+            ui.ctx().request_repaint();
+        }
+
         y += 88.0 * s;
     }
 
-    // LT / RT fast-jump through large libraries.
-    if !bp.library_search_open {
-        let jump = f.view.height() * 0.85;
-        if f.lt {
-            bp.scroller("page").target -= jump;
-        }
-        if f.rt {
-            bp.scroller("page").target += jump;
-        }
-    }
     y
 }
 
+// A trigger pages the selection, keeping its column when possible.
+// The normal focus reveal then scrolls to the selected item.
+fn page_index(index: Option<usize>, count: usize, cols: usize, rows: usize, forward: bool) -> Option<usize> {
+    if count == 0 || cols == 0 {
+        return None;
+    }
+    let Some(index) = index else { return forward.then_some(0) };
+    let row = index / cols;
+    let next = if forward { row.saturating_add(rows).min((count - 1) / cols) } else { row.saturating_sub(rows) };
+    Some((next * cols + index % cols).min(count - 1))
+}
+
+pub(super) fn page_target(bp: &BigPicture, f: &Frame, cols: usize, stride: f32, mut ids: impl ExactSizeIterator<Item = Id> + Clone) -> Option<Id> {
+    if bp.library_search_open || f.lt == f.rt {
+        return None;
+    }
+    let rows = ((f.view.height() / stride).floor() as usize).max(1);
+    let index = ids.clone().position(|id| Some(id) == bp.focus.current);
+    let next = page_index(index, ids.len(), cols, rows, f.rt)?;
+    ids.nth(next)
+}
+
+pub(super) fn apply_page_target(bp: &mut BigPicture, target: Option<Id>) {
+    // Change focus after processing A so a simultaneous press cannot launch
+    // a shortcut or select a candidate that the user hasn't seen.
+    if let Some(id) = target
+        && bp.page() == Page::Tab(Tab::Library)
+        && bp.focus.exists(id)
+    {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+    }
+}
+
+struct LibraryGrid {
+    fingerprint: u64,
+    source: super::LibraryFilter,
+    tiles: Vec<(usize, Id)>,
+}
+
+impl LibraryGrid {
+    fn new(cache: &super::LibraryCache, source: super::LibraryFilter) -> Self {
+        use super::LibraryFilter;
+        let members = match &source {
+            LibraryFilter::Collection(name) => cache.collections.iter().find(|(n, _)| n == name).map(|(_, s)| s),
+            _ => None,
+        };
+        let tiles = cache
+            .all_games
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                let include = match &source {
+                    LibraryFilter::Installed => g.installed,
+                    LibraryFilter::Favorites => g.favorite,
+                    LibraryFilter::RunsHere => g.runs,
+                    LibraryFilter::All => true,
+                    LibraryFilter::NonSteam => false,
+                    LibraryFilter::Collection(_) => members.is_some_and(|s| s.contains(&g.id)),
+                };
+                include.then(|| (i, Id::unique(("bp-lib", g.id))))
+            })
+            .collect();
+        Self { fingerprint: cache.fingerprint, source, tiles }
+    }
+}
+
 fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
-    use super::LibraryFilter;
     if bp.shortcut_picker.is_some() {
         return super::shortcuts::picker(bp, ui, f, top);
     }
+    let key = Id::unique(("bp-library-view", bp.in_game()));
+    let owner = f.app.state.steam_id;
+    let mut view = ui.ctx().data(|d| d.get_temp::<LibraryView>(key)).unwrap_or(LibraryView { owner, ..Default::default() });
+    if view.owner != owner {
+        view = LibraryView { owner, ..Default::default() };
+        bp.library_query.clear();
+        bp.library_search_open = false;
+        bp.library_filter = None;
+    }
+    let previous = bp.focus.current;
+    let had_query = !bp.library_query.trim().is_empty();
+    if f.x && !bp.library_search_open {
+        // The opening press belongs to the keyboard, even if A is down too.
+        bp.focus.pause_frame();
+        bp.library_search_open = true;
+        bp.osk.reset_focus();
+        ui.ctx().request_repaint();
+    }
+    let height = library_contents(bp, ui, f, top, &mut view);
+    if bp.shortcut_picker.is_none() {
+        if bp.library_search_open {
+            if !view.editing && !had_query {
+                view.before_search = bp.library_filter.clone().zip(previous);
+            }
+            // Focus::end will reveal the preferred result after the OSK closes.
+            bp.focus.current = None;
+        } else if view.editing || (had_query && bp.library_query.trim().is_empty()) {
+            if bp.library_query.trim().is_empty() {
+                bp.library_query.clear();
+                if let Some((source, id)) = view.before_search.take()
+                    && Some(source) == bp.library_filter
+                    && bp.focus.exists(id)
+                {
+                    bp.preferred = Some(id);
+                }
+            }
+            bp.focus.current = None;
+            ui.ctx().request_repaint();
+        }
+        view.editing = bp.library_search_open;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(key, view));
+    height
+}
+
+fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, view: &mut LibraryView) -> f32 {
+    use super::LibraryFilter;
+
     let s = f.s;
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
@@ -781,66 +1020,60 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         });
     }
 
-    ensure_library_cache(bp, f);
-    let cache = bp.library_cache.as_ref().unwrap();
-    let total_games = cache.all_games.len();
-    let n_installed = cache.n_installed;
-    let n_favorites = cache.n_favorites;
-    let n_runs = cache.n_runs;
-    let collection_chips: Vec<(String, usize)> = cache
-        .collections
-        .iter()
-        .take(5)
-        .map(|(name, set)| (name.clone(), set.len()))
-        .collect();
-
-    // Build available filter chips.
-    let mut chips: Vec<(LibraryFilter, Option<&'static str>, String)> = vec![(
-        LibraryFilter::Installed,
-        None,
-        t!("Installed ({n})", n = n_installed),
-    )];
-    if n_favorites > 0 {
-        chips.push((LibraryFilter::Favorites, Some(icons::STAR), t!("Favorites ({n})", n = n_favorites)));
-    }
-    if n_runs < total_games {
-        let os_icon = if cfg!(target_os = "macos") {
-            icons::APPLE
-        } else if cfg!(windows) {
-            icons::WINDOWS
-        } else {
-            icons::LINUX
-        };
-        chips.push((LibraryFilter::RunsHere, Some(os_icon), t!("Runs here ({n})", n = n_runs)));
-    }
-    chips.push((LibraryFilter::All, None, t!("All ({n})", n = total_games)));
-    let non_steam = with_library(f.app, f.actions, |lib, _| lib.shortcut_count()).unwrap_or_default();
-    chips.push((LibraryFilter::NonSteam, Some(icons::CONTROLLER), t!("Non-Steam ({n})", n = non_steam)));
-    for (cname, count) in &collection_chips {
-        chips.push((LibraryFilter::Collection(cname.clone()), Some(icons::TAG), format!("{cname} ({count})")));
-    }
-
     let current = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
+    if !bp.library_search_open && f.y && current != LibraryFilter::NonSteam {
+        bp.library_sort = bp.library_sort.next();
+        ui.ctx().request_repaint();
+    }
+    let folders = check_folders(ui, f.app);
+    ensure_library_cache(bp, f, view.filters, &folders);
+    let cache = bp.library_cache.as_ref().unwrap();
+    let mut chips: Vec<(LibraryFilter, Option<&'static str>, String)> = vec![(LibraryFilter::Installed, None, t!("Installed ({n})", n = cache.n_installed))];
+    if cache.n_favorites > 0 || current == LibraryFilter::Favorites {
+        chips.push((LibraryFilter::Favorites, Some(icons::STAR), t!("Favorites ({n})", n = cache.n_favorites)));
+    }
+    let os_icon = if cfg!(target_os = "macos") {
+        icons::APPLE
+    } else if cfg!(windows) {
+        icons::WINDOWS
+    } else {
+        icons::LINUX
+    };
+    chips.push((LibraryFilter::RunsHere, Some(os_icon), t!("OS match ({n})", n = cache.n_runs)));
+    chips.push((LibraryFilter::All, None, t!("All ({n})", n = cache.all_games.len())));
+    let mut shortcuts = None;
+    let non_steam_label = if current == LibraryFilter::NonSteam {
+        let rows = super::shortcuts::matching_rows(bp, f);
+        let label = t!("Non-Steam ({n})", n = rows.0.len());
+        shortcuts = Some(rows);
+        label
+    } else if bp.library_query.trim().is_empty() {
+        let n = with_library(f.app, f.actions, |lib, _| lib.shortcut_count()).unwrap_or_default();
+        t!("Non-Steam ({n})", n = n)
+    } else {
+        // Avoid loading shortcut metadata just to paint an inactive chip.
+        t!("Non-Steam").to_string()
+    };
+    chips.push((LibraryFilter::NonSteam, Some(icons::CONTROLLER), non_steam_label));
+    const PAGE: usize = 5;
+    let pages = cache.collections.len().div_ceil(PAGE);
+    view.collection_page = view.collection_page.min(pages.saturating_sub(1));
+    for (i, (name, set)) in cache.collections.iter().enumerate() {
+        // Keep an active collection visible when paging through other groups.
+        if i / PAGE != view.collection_page && !matches!(&current, LibraryFilter::Collection(active) if active == name) {
+            continue;
+        }
+        let short: String = name.chars().take(24).collect();
+        let suffix = if short.len() != name.len() { "…" } else { "" };
+        chips.push((LibraryFilter::Collection(name.clone()), Some(icons::TAG), format!("{short}{suffix} ({})", set.len())));
+    }
     let current = if chips.iter().any(|c| c.0 == current) {
         current
     } else {
-        bp.library_filter = Some(LibraryFilter::Installed);
-        LibraryFilter::Installed
+        bp.library_filter = Some(LibraryFilter::All);
+        LibraryFilter::All
     };
-
-    if !bp.library_search_open {
-        if f.x {
-            let idx = chips.iter().position(|c| c.0 == current).unwrap_or(0);
-            let next = chips[(idx + 1) % chips.len()].0.clone();
-            bp.library_filter = Some(next);
-        }
-        if f.y && current != LibraryFilter::NonSteam {
-            bp.library_sort = bp.library_sort.next();
-        }
-    }
-
-    // Top controls row: filter chips + Search + Sort (wrapping gracefully on 1280×800).
-    let current = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
+    // Wrap buttons on small screens. Keep the query itself in the clipped field.
     let mut x = left;
     let chip_gap = 14.0 * s;
     let place_chip = |bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, icon: Option<&str>, label: &str, kind: Kind, x: &mut f32, y: &mut f32| -> bool {
@@ -868,6 +1101,14 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             bp.library_filter = Some(value.clone());
         }
     }
+    if pages > 1 {
+        let label = format!("{} · {}/{}", t!("Collections"), view.collection_page + 1, pages);
+        if place_chip(bp, ui, f, Id::unique("bp-lib-collections-next"), Some(icons::CARET_RIGHT), &label, Kind::Secondary, &mut x, &mut y) {
+            view.collection_page = (view.collection_page + 1) % pages;
+            ui.ctx().request_repaint();
+        }
+    }
+    let previous_sort = bp.library_sort;
     let sort_label = bp.library_sort.label();
     if current == LibraryFilter::NonSteam {
         let hit = place_chip(bp, ui, f, super::shortcuts::import_id(), Some(icons::DOWNLOAD), t!("Import from Steam"), Kind::Primary, &mut x, &mut y);
@@ -878,104 +1119,318 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         }
     } else if place_chip(bp, ui, f, Id::unique("bp-lib-sort"), Some(icons::SORT), sort_label, Kind::Secondary, &mut x, &mut y) {
         bp.library_sort = bp.library_sort.next();
+        ui.ctx().request_repaint();
     }
-    let search_label = if bp.library_query.trim().is_empty() {
-        t!("Filter").to_string()
-    } else {
-        format!("“{}”", bp.library_query.trim())
-    };
     if place_chip(
         bp,
         ui,
         f,
         Id::unique("bp-lib-search-btn"),
         Some(icons::SEARCH),
-        &search_label,
+        t!("Search games"),
         if bp.library_search_open || !bp.library_query.is_empty() { Kind::Primary } else { Kind::Secondary },
         &mut x,
         &mut y,
-    ) || (f.x && bp.focus.current == Some(Id::unique("bp-lib-search-btn"))) {
-        bp.library_search_open = !bp.library_search_open;
-        if bp.library_search_open {
-            bp.osk.reset_focus();
+    ) {
+        bp.library_search_open = true;
+        bp.osk.reset_focus();
+        ui.ctx().request_repaint();
+    }
+    let old = view.filters;
+    if current != LibraryFilter::NonSteam {
+        let active = old != LibraryFilters::default();
+        let label = if old.hidden { t!("Hidden Games") } else { t!("Filters") };
+        if place_chip(
+            bp,
+            ui,
+            f,
+            Id::unique("bp-lib-filters"),
+            Some(icons::FUNNEL),
+            label,
+            if active || view.expanded { Kind::Primary } else { Kind::Secondary },
+            &mut x,
+            &mut y,
+        ) {
+            view.expanded = !view.expanded;
+            ui.ctx().request_repaint();
+        }
+        if active && place_chip(bp, ui, f, Id::unique("bp-lib-reset"), Some(icons::X), t!("Clear filters"), Kind::Secondary, &mut x, &mut y) {
+            view.filters = LibraryFilters::default();
+        }
+        if view.expanded {
+            x = left;
+            y += 82.0 * s;
+            let filters = &mut view.filters;
+            let mut control = |id: &str, label: &str, on: bool| {
+                place_chip(bp, ui, f, Id::unique(("bp-lib-option", id)), None, label, if on { Kind::Primary } else { Kind::Secondary }, &mut x, &mut y)
+            };
+            let (kind, next) = match filters.kind {
+                None => (t!("Type"), Some("game")),
+                Some("game") => (t!("Games"), Some("demo")),
+                Some("demo") => (t!("Demos"), Some("application")),
+                Some("application") => (t!("Software"), Some("tool")),
+                Some("tool") => (t!("Tools"), Some("music")),
+                _ => (t!("Soundtracks"), None),
+            };
+            if control("type", kind, filters.kind.is_some()) {
+                filters.kind = next;
+            }
+            let (rating, next) = match filters.deck {
+                None => (t!("All"), Some(3)),
+                Some(3) => (t!("Verified"), Some(2)),
+                Some(2) => (t!("Playable"), Some(1)),
+                Some(1) => (t!("Unsupported"), Some(0)),
+                _ => (t!("Unknown"), None),
+            };
+            if control("deck", &format!("{} · {rating}", t!("Steam Deck")), filters.deck.is_some()) {
+                filters.deck = next;
+            }
+            if control("controller", t!("Full controller support"), filters.controller) {
+                filters.controller = !filters.controller;
+            }
+            let (played, next) = match filters.played {
+                None => (t!("Hours played"), Some(true)),
+                Some(true) => (t!("Played"), Some(false)),
+                Some(false) => (t!("Never played"), None),
+            };
+            if control("played", played, filters.played.is_some()) {
+                filters.played = next;
+            }
+            if control("size", &format!("{} ≥ 10 GiB", t!("Size on disk")), filters.large) {
+                filters.large = !filters.large;
+            }
+            if control("hidden", t!("Hidden Games"), filters.hidden) {
+                filters.hidden = !filters.hidden;
+            }
+            if control("refresh", t!("Recheck install folders"), false) && folders.ready.get().is_some() {
+                ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
+                ui.ctx().request_repaint();
+            }
         }
     }
-    y += 72.0 * s + 24.0 * s;
-
+    y += 96.0 * s;
+    let had_query = !bp.library_query.trim().is_empty();
     y = library_search_box(bp, ui, f, y);
-
-    let q_lower = bp.library_query.trim().to_lowercase();
+    let searching = !bp.library_query.trim().is_empty();
     let active_filter = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
-    if active_filter == LibraryFilter::NonSteam {
-        return super::shortcuts::games(bp, ui, f, top, y, &q_lower);
+    let changed = old != view.filters || had_query != searching || active_filter != current || previous_sort != bp.library_sort;
+    if changed {
+        ui.ctx().request_repaint();
     }
-    let filtered: Vec<(AppId, String, bool, bool, bool, u64, u64)> = {
-        let cache = bp.library_cache.as_ref().unwrap();
-        let col_set = match &active_filter {
-            LibraryFilter::Collection(name) => cache.collections.iter().find(|(n, _)| n == name).map(|(_, s)| s),
-            _ => None,
-        };
-        cache
-            .all_games
-            .iter()
-            .filter(|g| match &active_filter {
-                LibraryFilter::Installed => g.installed,
-                LibraryFilter::Favorites => g.favorite,
-                LibraryFilter::RunsHere => g.runs,
-                LibraryFilter::All => true,
-                LibraryFilter::NonSteam => false,
-                LibraryFilter::Collection(_) => col_set.is_some_and(|s| s.contains(&g.id)),
-            })
-            .filter(|g| q_lower.is_empty() || g.name.to_lowercase().contains(&q_lower))
-            .map(|g| (g.id, g.name.clone(), g.installed, g.runs, g.favorite, g.playtime_minutes, g.size_on_disk))
-            .collect()
-    };
-
+    if active_filter == LibraryFilter::NonSteam {
+        let (rows, no_games) = shortcuts.filter(|_| !changed).unwrap_or_else(|| super::shortcuts::matching_rows(bp, f));
+        return super::shortcuts::games(bp, ui, f, top, y, rows, no_games);
+    }
+    if changed {
+        ensure_library_cache(bp, f, view.filters, &folders);
+    }
+    if active_filter == LibraryFilter::RunsHere || view.filters.deck.is_some() {
+        paint::line(
+            ui.painter(),
+            pos2(left, y),
+            Align2::LEFT_TOP,
+            t!("OS and Steam Deck ratings do not confirm compatibility on this device."),
+            w::font_medium(19.0 * s),
+            f.t.text_dim,
+            right - left,
+        );
+        y += 40.0 * s;
+    }
+    let cache = bp.library_cache.as_ref().unwrap();
+    let rebuilt = view.grid.as_ref().is_none_or(|grid| grid.fingerprint != cache.fingerprint || grid.source != active_filter);
+    if rebuilt {
+        view.grid = Some(std::sync::Arc::new(LibraryGrid::new(cache, active_filter.clone())));
+    }
+    let filtered = &view.grid.as_ref().unwrap().tiles;
+    let waiting = view.waiting.take();
     if filtered.is_empty() {
-        let loading = f.app.state.apps.is_none();
-        let (title, body) = if loading {
-            (t!("Loading your library…"), "")
-        } else if !q_lower.is_empty() {
+        let checking = active_filter == LibraryFilter::Installed && folders.ready.get().is_none();
+        let (title, body) = if checking {
+            (t!("Checking install folders…"), "")
+        } else if searching {
             (t!("No matching games"), t!("Try clearing the search filter."))
+        } else if view.filters != LibraryFilters::default() {
+            (t!("No matching games"), t!("Clear filters"))
+        } else if f.app.state.apps.is_none() && active_filter != LibraryFilter::Installed {
+            (t!("Loading your library…"), "")
         } else {
             (t!("No games here"), t!("Switch to All games to see everything you own."))
         };
+        bp.preferred = Some(Id::unique(if searching { "bp-lib-clear" } else { "bp-lib-search-btn" }));
+        if checking && (bp.focus.current.is_none() || bp.focus.current == waiting) {
+            view.waiting = bp.preferred;
+        }
         empty(bp, ui, f, y - 40.0 * s, icons::BOOKS, title, body, None);
         return y - top + 380.0 * s;
     }
 
+    if active_filter == LibraryFilter::Installed
+        && waiting.is_some()
+        && waiting == bp.focus.current
+        && !bp.library_search_open
+        && !bp.focus.by_pointer
+        && !bp.focus.moved
+    {
+        bp.focus.current = None;
+    }
     let tile = vec2(190.0 * s, 285.0 * s);
     let gap = 26.0 * s;
     let row_h = tile.y + 76.0 * s;
     let width = right - left;
     let cols = (((width + gap) / (tile.x + gap)).floor() as usize).max(1);
     let clip = ui.clip_rect();
-    for (k, (id, name, installed, runs, fav, mins, size)) in filtered.iter().enumerate() {
+    let jump = page_target(bp, f, cols, row_h, filtered.iter().map(|&(_, id)| id));
+    let focused_row = filtered.iter().position(|&(_, id)| Some(id) == bp.focus.current).map(|k| k / cols);
+    let restore = view.before_search.as_ref().map(|&(_, id)| id);
+    bp.preferred = Some(filtered[0].1);
+    // Register the viewport and one neighboring row for D-pad navigation.
+    // Keep jump, return and focus targets alive while the scroll catches up.
+    for (k, &(index, focus_id)) in filtered.iter().enumerate() {
         let (row, col) = (k / cols, k % cols);
-        let r = Rect::from_min_size(pos2(left + col as f32 * (tile.x + gap), y + row as f32 * row_h), tile);
-        let hit = bp.focus.item(ui, Id::unique(("bp-lib", *id)), r, clip, Place::Page);
-        if r.bottom() + row_h > clip.top() && r.top() - row_h < clip.bottom() {
-            let caption = match bp.library_sort {
-                super::LibrarySort::Playtime if *mins > 0 => ui::playtime(*mins),
-                super::LibrarySort::Size if *size > 0 => ui::bytes(*size),
-                _ if *installed => String::new(),
-                _ if !runs => t!("Doesn't run on this computer").to_string(),
+        let top = y + row as f32 * row_h;
+        let near = top + tile.y + row_h > clip.top() && top - row_h < clip.bottom();
+        if !near && row != 0 && Some(focus_id) != jump && Some(focus_id) != restore && focused_row.is_none_or(|focused| row.abs_diff(focused) > 1) {
+            continue;
+        }
+        let r = Rect::from_min_size(pos2(left + col as f32 * (tile.x + gap), top), tile);
+        let game = &bp.library_cache.as_ref().unwrap().all_games[index];
+        let id = game.id;
+        let hit = bp.focus.item(ui, focus_id, r, clip, Place::Page);
+        if rebuilt && hit.focused && !bp.focus.by_pointer {
+            bp.focus.moved = true;
+        }
+        if near {
+            let installed = game.installed;
+            let favorite = game.favorite;
+            let local = folders
+                .ready
+                .get()
+                .and_then(|rows| rows.get(&id))
+                .and_then(|&i| f.app.local.games.get(i))
+                .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id));
+            let caption = match local.map(|g| g.state) {
+                Some(model::InstallState::Downloading) => t!("Downloading").to_string(),
+                Some(model::InstallState::Unknown) => t!("Unknown install state").to_string(),
+                Some(_) if !installed && folders.ready.get().is_none() => t!("Checking install folders…").to_string(),
+                Some(_) if !installed => t!("Install folder unavailable").to_string(),
+                Some(model::InstallState::UpdateRequired) => t!("Update required").to_string(),
+                _ if bp.library_sort == super::LibrarySort::Playtime && game.playtime_minutes > 0 => ui::playtime(game.playtime_minutes),
+                _ if bp.library_sort == super::LibrarySort::Size && game.size_on_disk > 0 => ui::bytes(game.size_on_disk),
+                _ if installed => t!("Installed").to_string(),
                 _ => t!("Not installed").to_string(),
             };
-            capsule(bp, ui, f, r, &hit, k.min(10), *id, name, &caption, !installed);
-            if *fav {
+            let name = game.name.clone();
+            capsule(bp, ui, f, r, &hit, k.min(10), id, &name, &caption, !installed);
+            if favorite {
                 let star_c = pos2(r.right() - 18.0 * s, r.top() + 18.0 * s);
                 ui.painter().circle_filled(star_c, 14.0 * s, Color32::from_black_alpha(165));
                 ui.painter().text(star_c, Align2::CENTER_CENTER, icons::STAR, w::font(16.0 * s), f.t.away);
             }
         }
         if hit.activated {
-            bp.open(Page::Game(*id), f.now);
+            bp.open(Page::Game(id), f.now);
         }
     }
+    apply_page_target(bp, jump);
     let rows = filtered.len().div_ceil(cols);
     y += rows as f32 * row_h;
     y - top + 30.0 * s
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::super::{LibraryCache, LibraryEntry, LibraryFilter};
+    use super::*;
+
+    #[test]
+    fn search_can_explain_a_hit_with_a_different_existing_title() {
+        use library_search::Query;
+        let names = ["Sky Train", "星河列车", "Train Sample"];
+        assert_eq!(library_title(&names, &Query::new(""), true), Some("星河列车"));
+        assert_eq!(library_title(&names, &Query::new(""), false), Some("Sky Train"));
+        assert_eq!(library_title(&names, &Query::new("xhlc"), false), Some("星河列车"));
+        assert_eq!(library_title(&names, &Query::new("Sample"), true), Some("Train Sample"));
+        assert_eq!(library_title(&["Unknown", "Local"], &Query::new(""), false), Some("Local"));
+        assert_eq!(library_title(&["", " "], &Query::new(""), true), None);
+    }
+
+    #[test]
+    fn a_manifest_alone_is_not_install_evidence() {
+        use model::InstallState::*;
+        assert!(complete_manifest(Installed) && complete_manifest(UpdateRequired));
+        assert!(!complete_manifest(Downloading) && !complete_manifest(Unknown));
+        assert!(!runs_here(&model::OwnedApp::default()));
+    }
+
+    #[test]
+    fn missing_history_does_not_mean_never_played() {
+        assert_eq!(played_status(None, 0), None);
+        assert_eq!(played_status(None, 42), Some(true));
+        assert_eq!(played_status(Some(0), 42), Some(true));
+        assert_eq!(played_status(Some(0), 0), Some(false));
+        assert_eq!(played_status(Some(1), 0), Some(true));
+        let filter = LibraryFilters { played: Some(false), ..Default::default() };
+        assert!(!filter.matches(None, None, 0, false));
+        assert!(filter.matches(None, Some(false), 0, false));
+    }
+
+    #[test]
+    fn filters_require_explicit_metadata_and_keep_hidden_separate() {
+        let mut app = model::OwnedApp { kind: "game".into(), deck: 3, categories: vec![28], ..Default::default() };
+        let filter = LibraryFilters { kind: Some("game"), deck: Some(3), controller: true, played: Some(true), large: true, hidden: false };
+        let min = 10 * 1024 * 1024 * 1024;
+        assert!(filter.matches(Some(&app), Some(true), min, false));
+        assert!(!filter.matches(None, Some(true), min, false));
+        assert!(!filter.matches(Some(&app), Some(false), min, false));
+        assert!(!filter.matches(Some(&app), Some(true), min - 1, false));
+        assert!(!filter.matches(Some(&app), Some(true), min, true));
+        assert!(LibraryFilters { hidden: true, ..filter }.matches(Some(&app), Some(true), min, true));
+        app.deck = 2;
+        assert!(!filter.matches(Some(&app), Some(true), min, false));
+        app.deck = 3;
+        app.categories.clear();
+        assert!(!filter.matches(Some(&app), Some(true), min, false));
+        assert!(LibraryFilters { deck: Some(0), ..Default::default() }.matches(None, None, 0, false));
+    }
+
+    #[test]
+    fn source_membership_keeps_stable_ids_even_with_duplicate_titles() {
+        let game = |id, installed| LibraryEntry {
+            id,
+            name: "Sample".into(),
+            installed,
+            runs: false,
+            favorite: !installed,
+            last_played: 0,
+            playtime_minutes: 0,
+            size_on_disk: 0,
+        };
+        let cache = LibraryCache {
+            all_games: vec![game(7, false), game(8, true)],
+            collections: vec![("Test".into(), [8].into_iter().collect())],
+            ..Default::default()
+        };
+        let ids = |source| LibraryGrid::new(&cache, source).tiles.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+        let one = Id::unique(("bp-lib", 7u32));
+        let two = Id::unique(("bp-lib", 8u32));
+        assert_eq!(ids(LibraryFilter::All), [one, two]);
+        assert_eq!(ids(LibraryFilter::Installed), [two]);
+        assert_eq!(ids(LibraryFilter::Favorites), [one]);
+        assert_eq!(ids(LibraryFilter::Collection("Test".into())), [two]);
+        assert!(ids(LibraryFilter::NonSteam).is_empty());
+        assert!(ids(LibraryFilter::RunsHere).is_empty());
+    }
+
+    #[test]
+    fn trigger_paging_clamps_to_real_items() {
+        assert_eq!(page_index(None, 0, 5, 2, true), None);
+        assert_eq!(page_index(None, 12, 5, 2, true), Some(0));
+        assert_eq!(page_index(None, 12, 5, 2, false), None);
+        assert_eq!(page_index(Some(3), 12, 5, 2, true), Some(11));
+        assert_eq!(page_index(Some(11), 12, 5, 2, false), Some(1));
+        assert_eq!(page_index(Some(3), 12, 5, 2, false), Some(3));
+        assert_eq!(page_index(Some(3), 12, 1, 5, true), Some(8));
+    }
 }
 
 // ---------- Game page ----------

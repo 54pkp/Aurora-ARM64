@@ -2,7 +2,8 @@
 //! read only when the user asks to see it and no entries are preselected.
 
 use super::paint::{self, Kind};
-use super::screens::{button, compact_row, empty, heading, library_search_box, with_library};
+use super::screens::library_search::Query;
+use super::screens::{apply_page_target, button, compact_row, empty, heading, library_search_box, page_target, with_library};
 use super::{BigPicture, Frame, Page, Tab};
 use egui::{Id, Rect, Ui, pos2, vec2};
 use extensions::Action;
@@ -39,7 +40,7 @@ impl Picker {
         self.entries.iter().filter(|e| e.selected && !e.added).map(|e| &e.shortcut)
     }
 
-    fn select_visible(&mut self, query: &str, selected: bool) {
+    fn select_visible(&mut self, query: &Query, selected: bool) {
         for entry in &mut self.entries {
             if !entry.added && entry.matches(query) {
                 entry.selected = selected;
@@ -49,8 +50,8 @@ impl Picker {
 }
 
 impl Candidate {
-    fn matches(&self, query: &str) -> bool {
-        query.is_empty() || self.name.to_lowercase().contains(query)
+    fn matches(&self, query: &Query) -> bool {
+        query.matches(&self.name)
     }
 }
 
@@ -88,6 +89,9 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         close_picker(bp);
         return 0.0;
     }
+    if f.x && !bp.library_search_open {
+        bp.focus.pause_frame();
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
@@ -96,7 +100,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
 
     let count = picker.selected().count();
     let confirm = t!("Import {n}", n = count);
-    let query = bp.library_query.trim().to_lowercase();
+    let query = Query::new(&bp.library_query);
     let mut x = left;
     let mut control = |bp: &mut BigPicture, key: &str, icon: &str, label: &str, kind: Kind| {
         if x > left && x + paint::pill_width(ui, true, label, s) > left + width {
@@ -122,8 +126,8 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     if search || f.x {
         bp.library_search_open = true;
         bp.osk.reset_focus();
-        bp.focus.current = Some(Id::unique("bp-lib-filter-box"));
         *bp.scroller("page") = Default::default();
+        ui.ctx().request_repaint();
     }
     if cancel || ((go || f.y) && count > 0 && !bp.library_search_open) {
         if !cancel {
@@ -140,13 +144,14 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
 
     y = library_search_box(bp, ui, f, y + 94.0 * s);
-    let mut visible = 0;
+    let cleared = bp.library_query.is_empty() && !query.is_empty();
+    let mut visible = Vec::new();
     for (index, entry) in picker.entries.iter_mut().enumerate() {
-        if !entry.matches(&query) {
+        if !cleared && !entry.matches(&query) {
             continue;
         }
         let id = Id::unique(("bp-shortcut-pick", index));
-        if visible == 0 {
+        if visible.is_empty() {
             bp.preferred = Some(id);
         }
         let (icon, status) = if entry.added {
@@ -159,14 +164,20 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
             (icons::CIRCLE, t!("Select"))
         };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 66.0 * s));
-        if compact_row(bp, ui, f, id, rect, icon, &entry.name, status).activated && !entry.added {
+        if shortcut_hit(bp, ui, f, id, rect, icon, &entry.name, status) && !entry.added {
             entry.selected = !entry.selected;
             ui.ctx().request_repaint();
         }
         y += 76.0 * s;
-        visible += 1;
+        visible.push(id);
     }
-    if visible == 0 {
+    let jump = page_target(bp, f, 1, 76.0 * s, visible.iter().copied());
+    apply_page_target(bp, jump);
+    if bp.library_search_open {
+        bp.focus.current = None;
+    }
+    if visible.is_empty() {
+        bp.preferred = Some(if bp.library_query.is_empty() { Id::unique(("bp-pick", "search")) } else { Id::unique("bp-lib-clear") });
         let title = if picker.entries.is_empty() { t!("Steam has no non-Steam games for this account.") } else { t!("No matching games") };
         empty(bp, ui, f, y, icons::CONTROLLER, title, "", None);
         y += 340.0 * s;
@@ -175,14 +186,38 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     y - top + 30.0 * s
 }
 
-pub(super) fn games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32, query: &str) -> f32 {
+// Keep offscreen rows reachable without laying out their text.
+fn shortcut_hit(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, icon: &str, name: &str, status: &str) -> bool {
+    if !ui.clip_rect().intersects(rect) {
+        bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        return false;
+    }
+    compact_row(bp, ui, f, id, rect, icon, name, status).activated
+}
+
+pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::builtin::library::ShortcutRow>, bool) {
+    let mut rows = with_library(f.app, f.actions, |lib, ctx| lib.shortcut_rows(ctx)).unwrap_or_default();
+    let no_games = rows.is_empty();
+    let query = Query::new(&bp.library_query);
+    rows.retain(|g| query.matches(&g.name));
+    rows.sort_by_cached_key(|g| g.name.to_lowercase());
+    (rows, no_games)
+}
+
+pub(super) fn games(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    top: f32,
+    mut y: f32,
+    rows: Vec<crate::builtin::library::ShortcutRow>,
+    no_games: bool,
+) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
-    let mut rows = with_library(f.app, f.actions, |lib, ctx| lib.shortcut_rows(ctx)).unwrap_or_default();
-    let no_games = rows.is_empty();
-    rows.retain(|g| query.is_empty() || g.name.to_lowercase().contains(query));
-    rows.sort_by_cached_key(|g| g.name.to_lowercase());
+    bp.preferred = Some(rows.first().map(|row| row.key).unwrap_or_else(|| if bp.library_query.is_empty() { import_id() } else { Id::unique("bp-lib-clear") }));
+
     if rows.is_empty() {
         let (title, body) = if no_games {
             (t!("No non-Steam games yet"), t!("Choose which shortcuts to import from Steam."))
@@ -192,6 +227,7 @@ pub(super) fn games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         empty(bp, ui, f, y, icons::CONTROLLER, title, body, None);
         return y - top + 350.0 * s;
     }
+    let jump = page_target(bp, f, 1, 86.0 * s, rows.iter().map(|row| row.key));
     for row in rows {
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
         let (icon, status) = match (bp.in_game(), row.running) {
@@ -200,7 +236,7 @@ pub(super) fn games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
             (false, true) => (icons::CONTROLLER, t!("Running")),
             (false, false) => (icons::PLAY, t!("Play")),
         };
-        let clicked = compact_row(bp, ui, f, row.key, rect, icon, &row.name, status).activated;
+        let clicked = shortcut_hit(bp, ui, f, row.key, rect, icon, &row.name, status);
         if clicked && bp.in_game() {
             if row.running {
                 bp.leave(ui.ctx());
@@ -216,6 +252,7 @@ pub(super) fn games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         }
         y += 86.0 * s;
     }
+    apply_page_target(bp, jump);
     y - top + 30.0 * s
 }
 
@@ -224,17 +261,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_search_selects_only_visible_new_shortcuts() {
+        let sample = |name: &str, args: &str| Shortcut { name: name.into(), exe: "/sample".into(), launch_options: args.into(), ..Default::default() };
+        let mut picker = Picker::new(
+            1,
+            vec![
+                (sample("星河 Test", "one"), true),
+                (sample("星河 Test", "two"), true),
+                (sample("星河 Test", "existing"), false),
+                (sample("星河", "other"), true),
+            ],
+            String::new(),
+        );
+        let query = Query::new("xh TEST");
+        assert_eq!(picker.selected().count(), 0);
+        picker.select_visible(&query, true);
+        assert_eq!(picker.selected().map(|s| s.launch_options.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        picker.select_visible(&query, false);
+        assert_eq!(picker.selected().count(), 0);
+    }
+
+    #[test]
     fn shortcuts_require_explicit_selection_and_exclude_existing_games() {
         let shortcut = |name: &str| Shortcut { name: name.into(), exe: "/test".into(), ..Default::default() };
         let mut picker = Picker::new(10, vec![(shortcut("Added"), false), (shortcut("New"), true)], "old".into());
         assert_eq!(picker.selected().count(), 0);
-        picker.select_visible("added", true);
+        picker.select_visible(&Query::new("added"), true);
         assert_eq!(picker.selected().count(), 0);
-        picker.select_visible("new", true);
+        picker.select_visible(&Query::new("new"), true);
         assert_eq!(picker.selected().count(), 1);
-        picker.select_visible("", false);
+        picker.select_visible(&Query::new(""), false);
         assert_eq!(picker.selected().count(), 0);
-        picker.select_visible("", true);
+        picker.select_visible(&Query::new(""), true);
         assert_eq!(picker.selected().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["New"]);
         let mut bp = BigPicture::default();
         bp.tab = Tab::Library;
