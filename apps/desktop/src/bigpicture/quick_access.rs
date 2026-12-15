@@ -1072,8 +1072,8 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     rows.heading(&t!("{n} unread", n = unread));
     rows.gap(4.0);
-    if unread > 0 && !f.app.demo && rows.button(qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false) {
-        f.app.client.send(Command::MarkNotificationsRead { ids: vec![] });
+    if unread > 0 && !f.app.demo && f.app.state.notification_live() && rows.button(qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false) {
+        if let Some(cmd) = f.app.state.notification_read(None) { f.app.client.send(cmd); }
     }
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap();
@@ -1165,7 +1165,7 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
             }
             if hit.activated && !navigated {
                 if !n.read && !f.app.demo {
-                    f.app.client.send(Command::MarkNotificationsRead { ids: vec![n.id] });
+                    if let Some(cmd) = f.app.state.notification_read(Some(n.id)) { f.app.client.send(cmd); }
                 }
                 let queued = f.actions.len();
                 crate::shell::open_notification(&f.app.state, n, f.actions);

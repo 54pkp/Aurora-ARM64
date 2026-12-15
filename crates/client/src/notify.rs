@@ -5,7 +5,6 @@ use serde_json::Value;
 
 pub fn convert(n: &proto::webui::SteamNotificationData) -> model::Notification {
     let data = n.body_data().to_string();
-    tracing::debug!("notification type {} data {}", n.notification_type(), data);
     let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
     model::Notification {
         id: n.notification_id(),

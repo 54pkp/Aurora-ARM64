@@ -639,9 +639,22 @@ fn notification_target(state: &client::State, n: &model::Notification) -> Notifi
     }
 }
 
+// Demo rows may demonstrate native navigation, never open an external account.
+fn active_notification_target(state: &client::State, n: &model::Notification) -> NotificationTarget {
+    if state.notification_live() {
+        return notification_target(state, n);
+    }
+    if state.account == "demo" && state.phase == client::state::Phase::LoggedIn && state.notifications.is_some()
+        && let target @ NotificationTarget::Action(_) = notification_target(state, n)
+    {
+        return target;
+    }
+    NotificationTarget::None
+}
+
 /// Where clicking a notification takes you.
 pub(crate) fn open_notification(state: &client::State, n: &model::Notification, actions: &mut Vec<Action>) {
-    match notification_target(state, n) {
+    match active_notification_target(state, n) {
         NotificationTarget::Action(a) => actions.push(a),
         NotificationTarget::Web(url) => {
             crate::links::open_http(&url);
@@ -703,8 +716,8 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Notifications"), 16.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if data.unread > 0 && ui.link(w::text(t!("Mark all as read"), 12.5, t.accent)).clicked() {
-                        app.client.send(Command::MarkNotificationsRead { ids: vec![] });
+                    if data.unread > 0 && app.state.notification_live() && ui.link(w::text(t!("Mark all as read"), 12.5, t.accent)).clicked() {
+                        if let Some(cmd) = app.state.notification_read(None) { app.client.send(cmd); }
                     }
                 });
             });
@@ -754,7 +767,7 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
                     }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&text).clicked() {
                         if !n.read {
-                            app.client.send(Command::MarkNotificationsRead { ids: vec![n.id] });
+                            if let Some(cmd) = app.state.notification_read(Some(n.id)) { app.client.send(cmd); }
                         }
                         open_notification(&app.state, n, actions);
                         egui::Popup::close_all(ui.ctx());
@@ -1701,9 +1714,35 @@ mod tests {
         }
     }
 
+    fn live_inbox() -> (client::State, std::sync::Arc<()>) {
+        let mut state = client::State::default();
+        let ticket = std::sync::Arc::new(());
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::Notifications(Default::default()));
+        state.apply(&client::Event::NotificationAccess { owner: 7, ticket: std::sync::Arc::downgrade(&ticket) });
+        (state, ticket)
+    }
+
+    #[test]
+    fn stale_notifications_cannot_open_external_or_native_targets() {
+        let (mut state, live) = live_inbox();
+        let web = model::Notification { kind: 9, ..Default::default() };
+        let local = model::Notification { kind: 15, ..Default::default() };
+        assert!(matches!(active_notification_target(&state, &web), NotificationTarget::Web(_)));
+        drop(live);
+        for n in [&web, &local] {
+            assert!(matches!(active_notification_target(&state, n), NotificationTarget::None));
+        }
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "demo".into() });
+        assert!(state.notifications.is_none());
+        state.apply(&client::Event::Notifications(Default::default()));
+        assert!(matches!(active_notification_target(&state, &web), NotificationTarget::None));
+        assert_nav(active_notification_target(&state, &local), "settings", Some("family"));
+    }
+
     #[test]
     fn family_notifications_route_natively_to_settings_family() {
-        let state = test_state(76561197960265729);
+        let (state, _live) = live_inbox();
         for kind in 15..=21 {
             let n = model::Notification { kind, ..Default::default() };
             assert_nav(notification_target(&state, &n), "settings", Some("family"));

@@ -1001,6 +1001,97 @@ enum CloudUpdate {
     },
 }
 
+// The session owns the refresh, including its post-mark delay. Dropping
+// the connection also drops the old job and the right to mark its items.
+#[derive(Default)]
+struct Inbox {
+    // Only this inbox owns a strong reference. Queued events and commands
+    // cannot extend access after replacement, disconnect or signing out.
+    ticket: Option<std::sync::Arc<()>>,
+    pending: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<model::Notifications>> + Send>>>,
+    not_before: Option<tokio::time::Instant>,
+}
+
+impl Inbox {
+    fn accepts(&self, ticket: &std::sync::Weak<()>) -> bool {
+        self.ticket.as_ref().is_some_and(|current| std::sync::Weak::ptr_eq(&std::sync::Arc::downgrade(current), ticket))
+    }
+
+    async fn next(&mut self) -> Option<model::Notifications> {
+        match &mut self.pending {
+            Some(job) => job.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn finish(&mut self, result: Option<model::Notifications>, owner: SteamId, sink: &Sink) {
+        self.pending = None;
+        self.not_before = None;
+        if let Some(data) = result {
+            let ticket = std::sync::Arc::new(());
+            let access = Event::NotificationAccess { owner, ticket: std::sync::Arc::downgrade(&ticket) };
+            self.ticket = Some(ticket);
+            sink(Event::Notifications(data));
+            sink(access);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn notification_read_cannot_follow_an_old_inbox() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out: Sink = std::sync::Arc::new(move |e| tx.send(e).unwrap());
+    let mut state = crate::State::default();
+    let mut inbox = Inbox::default();
+    let snapshot = || model::Notifications {
+        unread: 1,
+        items: vec![model::Notification { id: 7, ..Default::default() }],
+        ..Default::default()
+    };
+    let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+    state.apply(&login(1));
+    inbox.finish(Some(snapshot()), 1, &out);
+    for e in rx.try_iter() { state.apply(&e); }
+    let Some(Command::MarkNotificationsRead { ticket, ids }) = state.notification_read(None) else { panic!() };
+    assert!(ids.is_empty() && inbox.accepts(&ticket));
+    assert!(state.notification_read(Some(0)).is_none() && state.notification_read(Some(8)).is_none());
+    let Some(Command::MarkNotificationsRead { ids, .. }) = state.notification_read(Some(7)) else { panic!() };
+    assert_eq!(ids, [7]);
+    inbox.finish(Some(snapshot()), 1, &out);
+    assert!(!inbox.accepts(&ticket));
+    assert!(!state.notification_live()); // The UI hasn't consumed the replacement yet.
+    for e in rx.try_iter() { state.apply(&e); }
+    let Some(Command::MarkNotificationsRead { ticket: last, .. }) = state.notification_read(Some(7)) else { panic!() };
+    drop(inbox);
+    assert!(!state.notification_live() && last.strong_count() == 0);
+    state.apply(&Event::Link(Link::Offline));
+    assert!(state.notifications.is_some() && state.notification_read(None).is_none());
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&login(1));
+    assert!(state.notification_read(None).is_none());
+    state.apply(&login(2));
+    assert!(state.notifications.is_none());
+    let mut other = Inbox::default();
+    other.finish(Some(snapshot()), 2, &out);
+    assert!(!other.accepts(&ticket) && !other.accepts(&last));
+    let data = rx.try_recv().unwrap();
+    let access = rx.try_recv().unwrap();
+    state.apply(&data);
+    state.apply(&access);
+    assert!(state.notification_live());
+    state.apply(&Event::LoginCancelled);
+    assert!(state.notification_read(None).is_none());
+    state.apply(&login(1));
+    state.apply(&data);
+    state.apply(&access); // Same ID in another account is insufficient.
+    assert!(!state.notification_live());
+    state.apply(&Event::LoggedIn { steam_id: 2, account: "demo".into() });
+    state.apply(&data);
+    state.apply(&access);
+    assert!(!state.notification_live());
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
     handoffs: Handoffs,
@@ -1067,6 +1158,7 @@ struct Online {
     family_events: login_events::LoginEvents,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_since: u64,
+    inbox: Inbox,
     cart: cart_scope::Scope,
     inventory_writes: inventory_scope::Scope,
     review_scope: review_scope::Scope,
@@ -1243,6 +1335,7 @@ async fn online(
         family_events: login_events::LoginEvents::new(sink),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
+        inbox: Inbox::default(),
         cart: Default::default(),
         inventory_writes: Default::default(),
         review_scope: Default::default(),
@@ -1555,6 +1648,7 @@ async fn online(
         let mut social_order = None;
         let mut cloud_review = None;
         tokio::select! {
+            result = st.inbox.next() => st.inbox.finish(result, st.me, sink),
             result = st.cart.next() => st.cart.finish(result, sink),
             () = st.inventory_writes.next() => st.inventory_writes.ready(st.me, sink),
             result = st.review_scope.next() => st.review_scope.finish(result, sink),
@@ -2327,8 +2421,12 @@ async fn online(
                     let result = crate::social::card_set(web.as_deref().ok(), steam_id, app_id, foil).await;
                     sink(Event::CardSet { steam_id, app_id, foil, result });
                 }),
-                Some(Command::LoadNotifications) => st.load_notifications(sink),
-                Some(Command::MarkNotificationsRead { ids }) => st.mark_read(ids, sink),
+                Some(Command::LoadNotifications) => st.load_notifications(),
+                Some(Command::MarkNotificationsRead { ticket, ids }) => {
+                    if st.link == Link::Online && st.inbox.accepts(&ticket) {
+                        st.mark_read(ids);
+                    }
+                }
                 Some(Command::LoadSupportTickets) => st.support_tickets(sink),
                 Some(Command::LoadAccountSecurity) => {
                     let (conn, sink) = (st.conn.clone(), sink.clone());
@@ -3333,7 +3431,7 @@ impl Online {
                     if !items.is_empty() {
                         sink(Event::NotificationsArrived(items));
                     }
-                    self.load_notifications(sink);
+                    self.load_notifications();
                 } else if name.starts_with("FriendMessagesClient.IncomingMessage") {
                     let n: CFriendMessagesIncomingMessageNotification = p.body()?;
                     match n.chat_entry_type() {
@@ -4135,29 +4233,40 @@ impl Online {
         });
     }
 
-    fn load_notifications(&self, sink: &Sink) {
-        tokio::spawn(Online::fetch_notifications(self.conn.clone(), sink.clone()));
+    fn load_notifications(&mut self) {
+        if self.link != Link::Online { return; }
+        let conn = self.conn.clone();
+        let after = self.inbox.not_before;
+        // A new refresh supersedes its predecessor, but a push cannot
+        // bypass the server's post-mark settling interval.
+        self.inbox.pending = Some(Box::pin(async move {
+            if let Some(at) = after { tokio::time::sleep_until(at).await; }
+            Online::fetch_notifications(conn).await
+        }));
     }
 
-    async fn fetch_notifications(conn: Connection, sink: Sink) {
+    async fn fetch_notifications(conn: Connection) -> Option<model::Notifications> {
         let req = proto::webui::CSteamNotificationGetSteamNotificationsRequest { include_hidden: Some(false), include_read: Some(true), ..Default::default() };
         match conn.call::<_, proto::webui::CSteamNotificationGetSteamNotificationsResponse>("SteamNotification.GetSteamNotifications#1", &req).await {
             Ok(r) => {
                 let mut items: Vec<model::Notification> = r.notifications.iter().map(crate::notify::convert).collect();
                 items.sort_by_key(|n| std::cmp::Reverse(n.time));
-                sink(Event::Notifications(model::Notifications {
+                Some(model::Notifications {
                     unread: r.unread_count.unwrap_or_else(|| items.iter().filter(|n| !n.read).count() as u32),
                     items,
                     pending_gifts: r.pending_gift_count(),
                     pending_friends: r.pending_friend_count(),
                     confirmations: r.confirmation_count().max(0) as u32,
-                }));
+                })
             }
-            Err(e) => tracing::warn!("notifications: {e}"),
+            Err(e) => {
+                tracing::warn!("notifications: {e}");
+                None
+            }
         }
     }
 
-    fn mark_read(&self, ids: Vec<u64>, sink: &Sink) {
+    fn mark_read(&mut self, ids: Vec<u64>) {
         let req = proto::webui::CSteamNotificationMarkNotificationsReadNotification {
             mark_all_read: Some(ids.is_empty()),
             notification_ids: ids,
@@ -4167,11 +4276,8 @@ impl Online {
             tracing::warn!("mark read: {e}");
         }
         // Reload once Steam has applied it, so the counts are right.
-        let (st, sink) = (self.conn.clone(), sink.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            Online::fetch_notifications(st, sink).await;
-        });
+        self.inbox.not_before = Some(tokio::time::Instant::now() + Duration::from_millis(800));
+        self.load_notifications();
     }
 
     fn support_tickets(&self, sink: &Sink) {
@@ -5314,6 +5420,7 @@ impl Online {
         { self.collection_epoch = None; }
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.family_events = login_events::LoginEvents::new(sink);
+        self.inbox = Inbox::default();
         self.cart = Default::default();
         self.inventory_writes = Default::default();
         self.review_scope = Default::default();
@@ -5408,7 +5515,7 @@ impl Online {
                 sink2(Event::Level(r.player_level()));
             }
         });
-        self.load_notifications(sink);
+        self.load_notifications();
         crate::chat_groups::load_my_groups(self.conn.clone(), self.me, self.active_groups.clone(), sink.clone());
     }
 

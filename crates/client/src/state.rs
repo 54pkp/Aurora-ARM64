@@ -79,6 +79,7 @@ pub struct State {
     /// Card collections by (profile, game, foil).
     pub card_sets: HashMap<(SteamId, AppId, bool), Result<model::CardSet, String>>,
     pub notifications: Option<model::Notifications>,
+    pub notification_access: Option<std::sync::Weak<()>>,
     pub support_tickets: Option<Result<Vec<model::SupportTicket>, String>>,
     pub account_security: Option<Result<model::AccountSecurity, String>>,
     /// Purchase history loaded so far (pages appended).
@@ -229,6 +230,7 @@ impl State {
             }
             Event::GuardCodeRejected(msg) => self.guard_error = Some(msg.clone()),
             Event::LoginCancelled => {
+                self.notification_access = None;
                 self.inventory_access = None;
                 self.retire_wallet();
                 self.phase = Phase::LoggedOut;
@@ -239,6 +241,7 @@ impl State {
                 *self = State { last_error: Some(msg.clone()), ..Default::default() };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.notification_access = None;
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
                 self.retire_quotes();
@@ -246,6 +249,7 @@ impl State {
                 self.wishlist_status = Default::default();
                 self.retire_cart();
                 if (self.account == "demo") != (account == "demo") {
+                    self.notifications = None;
                     self.cart = None;
                 }
                 if self.steam_id != *steam_id {
@@ -462,7 +466,13 @@ impl State {
                 }
                 self.cloud.insert(report.app_id, report.clone());
             }
+            Event::NotificationAccess { owner, ticket } => {
+                if self.steam_id == *owner && self.signed_in_for_notifications() && ticket.strong_count() != 0 {
+                    self.notification_access = Some(ticket.clone());
+                }
+            }
             Event::Notifications(n) => {
+                self.notification_access = None;
                 let mut notifications = n.clone();
                 notifications.items.sort_by_key(|n| std::cmp::Reverse(n.time));
                 self.notifications = Some(notifications);
@@ -1025,6 +1035,7 @@ impl State {
                 }
                 self.link = *l;
                 if !self.online() {
+                    self.notification_access = None;
                     self.inventory_access = None;
                     self.retire_quotes();
                     self.my_reviews.clear();
@@ -1123,6 +1134,28 @@ impl State {
             crate::WishlistStatus::Ready(ticket) if self.live_wishlist() && self.wishlist.is_some() => Some(ticket.clone()),
             _ => None,
         }
+    }
+
+    fn signed_in_for_notifications(&self) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0 && self.account != "demo" && self.notifications.is_some()
+    }
+
+    /// A cached inbox can still be displayed. Only its live connection can authorize actions.
+    pub fn notification_live(&self) -> bool {
+        self.signed_in_for_notifications() && self.notification_access.as_ref().is_some_and(|ticket| ticket.strong_count() != 0)
+    }
+
+    /// Only an explicit "mark all" may produce an empty ID list.
+    pub fn notification_read(&self, id: Option<u64>) -> Option<crate::Command> {
+        if !self.notification_live() { return None; }
+        let ticket = self.notification_access.clone()?;
+        let data = self.notifications.as_ref()?;
+        let ids = match id {
+            Some(id) if id != 0 && data.items.iter().any(|n| n.id == id && !n.read) => vec![id],
+            None if data.unread > 0 => Vec::new(),
+            _ => return None,
+        };
+        Some(crate::Command::MarkNotificationsRead { ticket, ids })
     }
 
     // A disconnected view may still display this account's package and price.

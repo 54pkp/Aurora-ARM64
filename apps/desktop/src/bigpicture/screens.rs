@@ -1892,11 +1892,11 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         bp.open(Page::Settings, f.now);
     }
     let data = f.app.state.notifications.as_ref();
-    if data.is_some_and(|data| data.unread > 0) && !f.app.demo {
+    if data.is_some_and(|data| data.unread > 0) && !f.app.demo && f.app.state.notification_live() {
         let (_, read) = button(bp, ui, f, Id::unique("bp-notifications-mark-all"), pos2(r.right() + 20.0 * s, y), 0.0,
             Some(icons::CHECK), t!("Mark all as read"), Kind::Secondary, None);
         if read.activated {
-            f.app.client.send(Command::MarkNotificationsRead { ids: vec![] });
+            if let Some(cmd) = f.app.state.notification_read(None) { f.app.client.send(cmd); }
         }
     }
     y += 96.0 * s;
@@ -1956,7 +1956,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             }
             if hit.activated {
                 if !n.read && !f.app.demo {
-                    f.app.client.send(Command::MarkNotificationsRead { ids: vec![n.id] });
+                    if let Some(cmd) = f.app.state.notification_read(Some(n.id)) { f.app.client.send(cmd); }
                 }
                 crate::shell::open_notification(&f.app.state, n, f.actions);
             }

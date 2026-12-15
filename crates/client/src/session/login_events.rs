@@ -165,6 +165,7 @@ fn account_event(event: &Event) -> bool {
             | GroupBanList { .. }
             | GroupMemberSearch { .. }
             | Notifications(_)
+            | NotificationAccess { .. }
             | NotificationsArrived(_)
             | AchievementUnlocks { .. }
             | GameAchievementsUnlocked { .. }
@@ -290,6 +291,8 @@ mod tests {
                 more: false,
                 messages: vec![],
             });
+            old(Event::Notifications(Default::default()));
+            old(Event::NotificationAccess { owner, ticket: std::sync::Weak::new() });
             old(Event::NotificationsArrived(vec![]));
             old(Event::CloudSkipped { app_id: 4 });
             old(Event::GroupAck {

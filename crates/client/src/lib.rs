@@ -333,7 +333,7 @@ pub enum Command {
     LoadCardSet { steam_id: SteamId, app_id: AppId, foil: bool },
     LoadNotifications,
     /// Mark notifications as read (empty = all).
-    MarkNotificationsRead { ids: Vec<u64> },
+    MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64> },
     /// Your Steam Support requests.
     LoadSupportTickets,
     /// The messages in one support request.
@@ -574,7 +574,7 @@ impl std::fmt::Debug for Command {
             Command::LoadGroups { steam_id } => f.debug_struct("LoadGroups").field("steam_id", steam_id).finish(),
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
-            Command::MarkNotificationsRead { ids } => f.debug_struct("MarkNotificationsRead").field("ids", ids).finish(),
+            Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
             Command::LoadAccountSecurity => f.write_str("LoadAccountSecurity"),
@@ -812,6 +812,8 @@ pub enum Event {
     CardSet { steam_id: SteamId, app_id: AppId, foil: bool, result: Result<model::CardSet, String> },
     /// The full notification list (replaces the old one).
     Notifications(model::Notifications),
+    /// Follows a fresh online inbox. Old snapshots are view-only.
+    NotificationAccess { owner: SteamId, ticket: std::sync::Weak<()> },
     /// New notifications just arrived (for a toast).
     NotificationsArrived(Vec<model::Notification>),
     SupportTickets(Result<Vec<model::SupportTicket>, String>),

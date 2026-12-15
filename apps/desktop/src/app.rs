@@ -259,7 +259,7 @@ pub struct Activate {
 enum ToastKind {
     Feedback,
     Chat,
-    Steam(i32),
+    Steam(i32, u64), // notification type and stable inbox ID, or zero
 }
 
 #[derive(Clone, Copy)]
@@ -278,8 +278,8 @@ impl PopupPolicy {
             ToastKind::Feedback => true,
             ToastKind::Chat => self.chat,
             // The Steam inbox can also announce the sender of a new message.
-            ToastKind::Steam(13) => self.steam && self.chat,
-            ToastKind::Steam(_) => self.steam,
+            ToastKind::Steam(13, _) => self.steam && self.chat,
+            ToastKind::Steam(..) => self.steam,
         }
     }
 }
@@ -293,7 +293,7 @@ pub struct Toast {
 
 impl Toast {
     fn preview(kind: ToastKind, now: f64, private: bool, details: impl FnOnce() -> (String, String)) -> Self {
-        let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::Steam(13)) {
+        let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::Steam(13, _)) {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
             details()
@@ -303,8 +303,24 @@ impl Toast {
 
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
         policy.allows(self.kind)
-            && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13)))
+            && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13, _)))
     }
+}
+
+// Deduplicate before spending the three available preview slots. Retain
+// no inbox history after expiry, a privacy change or logout.
+fn notification_previews<'a>(
+    list: &'a [model::Notification], policy: PopupPolicy, active: &[Toast], now: f64,
+) -> impl Iterator<Item = &'a model::Notification> + use<'a> {
+    let mut seen = std::collections::HashSet::new();
+    for toast in active {
+        if let ToastKind::Steam(_, id) = toast.kind && id != 0 && toast.until > now {
+            seen.insert(id);
+        }
+    }
+    list.iter().filter(move |n| {
+        !n.read && policy.allows(ToastKind::Steam(n.kind, n.id)) && (n.id == 0 || seen.insert(n.id))
+    }).take(3)
 }
 
 #[cfg(test)]
@@ -312,8 +328,20 @@ mod popup_policy_tests {
     use super::{PopupPolicy, Toast, ToastKind};
 
     #[test]
+    fn live_notifications_do_not_repeat_or_consume_slots() {
+        let policy = PopupPolicy::new(false, true, true);
+        let row = |id| model::Notification { id, kind: 5, ..Default::default() };
+        let list = [row(7), row(7), row(8), row(8), row(9), row(10)];
+        let live = [Toast::preview(ToastKind::Steam(5, 7), 0.0, false, Default::default)];
+        let pick = |time| super::notification_previews(&list, policy, &live, time).map(|n| n.id).collect::<Vec<_>>();
+        assert_eq!(pick(4.99), [8, 9, 10]);
+        assert_eq!(pick(5.0), [7, 8, 9]);
+        assert_eq!(super::notification_previews(&[row(0), row(0)], policy, &[], 1.0).count(), 2);
+    }
+
+    #[test]
     fn hidden_popups_never_build_chat_details_and_keep_category_rules() {
-        for kind in [ToastKind::Chat, ToastKind::Steam(13)] {
+        for kind in [ToastKind::Chat, ToastKind::Steam(13, 1)] {
             let hidden = Toast::preview(kind, 1.0, true, || unreachable!("private preview"));
             assert!(hidden.body.is_empty() && !hidden.title.is_empty());
             assert!(hidden.keep(PopupPolicy::new(false, true, true), false));
@@ -326,13 +354,13 @@ mod popup_policy_tests {
     #[test]
     fn enabling_privacy_drops_existing_details_without_muting_other_categories() {
         let policy = PopupPolicy::new(false, true, true);
-        let mut queue = [ToastKind::Chat, ToastKind::Steam(13), ToastKind::Steam(5), ToastKind::Feedback]
+        let mut queue = [ToastKind::Chat, ToastKind::Steam(13, 1), ToastKind::Steam(5, 2), ToastKind::Feedback]
             .map(|kind| Toast::preview(kind, 0.0, false, || ("test".into(), "sample".into())))
             .into_iter().collect::<Vec<_>>();
         assert!(queue.iter().all(|t| t.body == "sample" && t.keep(policy, false)));
         queue.retain(|t| t.keep(policy, true));
         assert_eq!(queue.len(), 2);
-        assert!(queue.iter().all(|t| matches!(t.kind, ToastKind::Steam(5) | ToastKind::Feedback)));
+        assert!(queue.iter().all(|t| matches!(t.kind, ToastKind::Steam(5, 2) | ToastKind::Feedback)));
         assert!(policy.steam);
         assert!(!PopupPolicy::new(true, true, true).steam);
     }
@@ -345,8 +373,8 @@ mod popup_policy_tests {
                     let policy = PopupPolicy::new(quiet, chat, steam);
                     assert!(policy.allows(ToastKind::Feedback));
                     assert_eq!(policy.allows(ToastKind::Chat), !quiet && chat);
-                    assert_eq!(policy.allows(ToastKind::Steam(13)), !quiet && chat && steam);
-                    assert_eq!(policy.allows(ToastKind::Steam(5)), !quiet && steam);
+                    assert_eq!(policy.allows(ToastKind::Steam(13, 1)), !quiet && chat && steam);
+                    assert_eq!(policy.allows(ToastKind::Steam(5, 2)), !quiet && steam);
                 }
             }
         }
@@ -867,6 +895,12 @@ impl SteamApp {
             if switched || matches!(&e, Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. }) {
                 self.reset_account_ui(ctx, actions);
             }
+            // Even a same-account reconnect retires previews from the previous inbox.
+            if matches!(&e, Event::Link(link) if *link != client::Link::Online)
+                || matches!(&e, Event::LoggedIn { .. } | Event::LoginCancelled)
+            {
+                self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..)));
+            }
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
@@ -905,8 +939,8 @@ impl SteamApp {
                 }
             }
             if let (Event::NotificationsArrived(list), true) = (&e, popups.steam) {
-                for n in list.iter().filter(|n| !n.read && popups.allows(ToastKind::Steam(n.kind))).take(3) {
-                    let toast = Toast::preview(ToastKind::Steam(n.kind), now, self.prefs.hide_chat_previews, || {
+                for n in notification_previews(list, popups, &self.toasts, now) {
+                    let toast = Toast::preview(ToastKind::Steam(n.kind, n.id), now, self.prefs.hide_chat_previews, || {
                         let (_, text) = crate::shell::notification_text(&self.state, n);
                         (i18n::tr_dyn("Notification"), text)
                     });
