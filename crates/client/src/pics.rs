@@ -20,7 +20,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 3;
+const PARSE_VERSION: u32 = 4;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -437,6 +437,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         install_dir: info.path(&["config"]).and_then(|c| c.str("installdir")).unwrap_or_default().to_string(),
         install_script: info.path(&["extended"]).and_then(|e| e.str("installscript")).filter(|s| !s.is_empty()).map(String::from),
         depots: parse_depots(info),
+        supported_languages: crate::game_language::declared(common),
         branches: parse_branches(info),
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
@@ -557,6 +558,58 @@ fn parse_branches(info: &vdf::Obj) -> Vec<model::Branch> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn game_language_shared_content_uses_pics_and_old_cache_can_load() {
+        let text = r#""appinfo" { "common" {
+            "name" "Shared content"
+            "languages" { "english" "1" "stale" "1" }
+            "supported_languages" { "schinese" { "supported" "true" } "japanese" { "supported" "true" } }
+        } "depots" { "43" { "manifests" { "public" "1234" } } } }"#;
+        let app = super::parse_app(42, text).unwrap();
+        assert_eq!(app.depots.len(), 1);
+        assert!(app.depots[0].language.is_empty());
+        assert_eq!(app.supported_languages, ["schinese", "japanese"]);
+        let selected = crate::game_language::resolve(Some(&app), "", None, Some("english"));
+        assert_eq!(selected.current, "schinese");
+        assert_eq!(selected.available, app.supported_languages);
+        let mut old = serde_json::to_value(&app).unwrap();
+        old.as_object_mut().unwrap().remove("supported_languages");
+        let old: model::OwnedApp = serde_json::from_value(old).unwrap();
+        assert!(old.supported_languages.is_empty());
+        assert_eq!(crate::game_language::resolve(Some(&old), "", Some("japanese"), None).current, "japanese");
+    }
+
+    #[test]
+    fn game_language_update_keeps_installed_language_depots_without_rewriting() {
+        use crate::download::{InstallRequest, pick_depots};
+        use std::collections::HashSet;
+        let app = super::parse_app(42, r#""appinfo" {
+            "common" { "languages" { "english" "1" "schinese" "1" "japanese" "1" } }
+            "depots" {
+                "43" { "config" { "oslist" "linux" } "manifests" { "public" "22" } }
+                "44" { "config" { "language" "japanese" } "manifests" { "public" "23" } }
+                "45" { "config" { "language" "schinese" } "manifests" { "public" "24" } }
+                "46" { "config" { "language" "english" } "manifests" { "public" "25" } }
+            } }"#).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("steamapps/common/game");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join("steamapps/appmanifest_42.acf");
+        let original = r#""AppState" { "UserConfig" { "language" "japanese" } "MountedConfig" { "language" "german" } }"#;
+        std::fs::write(&file, original).unwrap();
+        let (installed, _, _) = crate::ipc::manifest_info(42, &dir);
+        let current = crate::game_language::resolve(Some(&app), "", installed.as_deref(), Some("schinese")).current;
+        let mut req = InstallRequest {
+            app_id: 42, library: tmp.path().into(), steam_root: tmp.path().into(), branch: "public".into(),
+            language: current, skip_dlc: vec![], add_dlc: vec![], platform: "linux".into(),
+        };
+        let ids = |req: &InstallRequest, existing| pick_depots(&app, &HashSet::new(), req, &existing).iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(ids(&req, HashSet::from([43, 44])), [43, 44]);
+        req.language = crate::game_language::resolve(Some(&app), "schinese", None, Some("english")).current;
+        assert_eq!(ids(&req, HashSet::new()), [43, 45]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
     #[test]
     fn finds_new_style_art() {
         // Like Rust's Warhammer Pack: art only under hashed folders.

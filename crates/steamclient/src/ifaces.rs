@@ -72,7 +72,8 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
 
         // ISteamApps
         ("ISteamApps", "BIsSubscribed") => f!(has_session),
-        ("ISteamApps", "GetCurrentGameLanguage" | "GetAvailableGameLanguages") => f!(a_game_language),
+        ("ISteamApps", "GetCurrentGameLanguage") => f!(a_game_language),
+        ("ISteamApps", "GetAvailableGameLanguages") => f!(a_available_languages),
         ("ISteamApps", "BIsSubscribedApp") => f!(a_owns),
         ("ISteamApps", "BIsDlcInstalled") => f!(a_has_dlc),
         ("ISteamApps", "GetDLCCount") => f!(a_dlc_count),
@@ -693,6 +694,19 @@ extern "C" fn a_game_language(_t: This) -> *const c_char {
     let l = g.session.as_ref().map(|s| s.game_language.clone()).unwrap_or_else(|| "english".into());
     g.intern(&l)
 }
+fn available_languages(session: &Session) -> String {
+    if session.available_game_languages.is_empty() {
+        return session.game_language.clone();
+    }
+    session.available_game_languages.join(",")
+}
+
+extern "C" fn a_available_languages(_t: This) -> *const c_char {
+    let mut g = lock();
+    let value = g.session.as_ref().map(available_languages).unwrap_or_else(|| "english".into());
+    g.intern(&value)
+}
+
 extern "C" fn a_owns(_t: This, app: u32) -> bool {
     with_session(|s| s.app_id == app || s.owned.contains(&app)).unwrap_or(false)
 }
@@ -1467,6 +1481,19 @@ extern "C" fn nu_timestamp(_t: This) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_language_list_and_selection_are_distinct() {
+        let session = Session {
+            game_language: "japanese".into(),
+            available_game_languages: vec!["english".into(), "japanese".into(), "schinese".into()],
+            ..Default::default()
+        };
+        assert_eq!(available_languages(&session), "english,japanese,schinese");
+        let mut old = serde_json::to_value(&session).unwrap();
+        old.as_object_mut().unwrap().remove("available_game_languages");
+        assert_eq!(available_languages(&serde_json::from_value(old).unwrap()), "japanese");
+    }
 
     #[test]
     fn friend_flags() {

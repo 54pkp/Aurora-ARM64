@@ -477,12 +477,7 @@ impl Library {
                 client::set_app_overlay(app, s.overlay_on);
             }
         });
-        let langs: Vec<String> = {
-            let mut v: Vec<String> = owned.map(|o| o.depots.iter().map(|d| d.language.clone()).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
-            v.sort();
-            v.dedup();
-            v
-        };
+        let langs = owned.map(client::game_language::choices).unwrap_or_default();
         if !langs.is_empty() {
             section(ui, t, t!("Language"), t!("Which language to download for this game."), |ui| {
                 let current = if s.language.is_empty() { t!("Keep game language").to_string() } else { s.language.clone() };

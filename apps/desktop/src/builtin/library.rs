@@ -49,13 +49,10 @@ struct GameSettings {
     cloud_off: bool,
 }
 
-fn game_download_language(explicit: &str, installed: Option<&InstalledGame>) -> String {
-    if !explicit.is_empty() {
-        return explicit.to_owned();
-    }
-    installed.and_then(|game| client::ipc::manifest_info(game.app_id, &game.install_dir).0)
-        .or_else(client::ipc::steam_ui_language)
-        .unwrap_or_else(|| "english".to_owned())
+fn game_download_language(explicit: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> String {
+    let previous = installed.and_then(|game| client::ipc::manifest_info(game.app_id, &game.install_dir).0);
+    let ui = if previous.is_none() && explicit.is_empty() { client::ipc::steam_ui_language() } else { None };
+    client::game_language::resolve(app, explicit, previous.as_deref(), ui.as_deref()).current
 }
 
 impl Default for GameSettings {
@@ -3175,7 +3172,8 @@ impl Library {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
-        let language = game_download_language(&s.language, ctx.local.games.iter().find(|g| g.app_id == id));
+        let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
+        let language = game_download_language(&s.language, ctx.local.games.iter().find(|g| g.app_id == id), owned);
         ctx.send(Command::Install(client::download::InstallRequest {
             app_id: id,
             library,

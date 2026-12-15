@@ -45,7 +45,7 @@
 | Weston GL | 8.333 | 8.333 | 720/720 | 0 |
 | Weston Vulkan | 8.333 | 8.333 | 720/720 | 0 |
 
-八组均无超时、丢弃、跳过提交时隙或超过 12.5 ms 的间隔。预旋转组实际缓冲区为 1080×1920，协议方向值为 1，普通组为 1920×1080、方向值 0。该对照没有改变任何游戏。该轮 KWin 使用默认 60 Hz，未参与 120 Hz 对照。后续采用独立虚拟模式实测了 120 Hz，见[双时钟复测](#双时钟复测)。所有虚拟屏测试的 ZERO_COPY 计数都是 0，不能据此认定真实屏幕无法直出。
+八组均无超时、丢弃、跳过提交时隙或超过 12.5 ms 的间隔。预旋转组实际缓冲区为 1080×1920，协议方向值为 1，普通组为 1920×1080、方向值 0。该对照没有改变任何游戏。该轮 KWin 使用默认 60 Hz，未参与 120 Hz 对照。后续采用独立虚拟模式实测了 120 Hz，见[双时钟复测](#双时钟复测)。该轮虚拟屏测试的 ZERO_COPY 计数都是 0，不能据此认定真实屏幕无法直出。
 
 ## 功能差异与候选范围
 
@@ -58,7 +58,8 @@
 | Wayfire 0.10.1 | 使用发行版配套的独立 wlroots 0.19.3，能以精简插件配置显示全屏窗口，有 layer-shell | 60 Hz 长间隔规律重复，未确认实际屏幕是否重现 |
 | Niri 26.04、COSMIC Comp 1.12.0 | 发行版直接启动时均要求获取会话，改用隔离 Weston 作为宿主。两个嵌套窗口均提交全尺寸 DMA-BUF。复测分别取得 45、28 次全尺寸回调，COSMIC 另有 4 条 EGL_BAD_SURFACE | 嵌套数据只作功能记录，不与独立模式排序。[Niri 的正式入口](https://github.com/niri-wm/niri/blob/87b894424e1e190517690de099542679a0eddb97/src/main.rs#L202-L210)及 [COSMIC 后端选择](https://github.com/pop-os/cosmic-comp/blob/e98f65924e5f03aae96977748e83a3fc5834a4e0/src/backend/mod.rs#L25-L45) |
 | [Denial 0.7.1](odin3-denial.zh-CN.md) | 官方 Fedora ARM 包含需要 KMS 的主程序。单独编译的嵌套程序只画显示拓扑，无法接入 Aurora | 当前外壳依赖 Flutter，未实测 |
-| [Jay](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/gfx_api.rs#L1558-L1568)、[Hyprland](https://github.com/hyprwm/Hyprland/blob/main/src/output/Monitor.cpp#L2002-L2031) | 所查版本均对变换不匹配的客户端限制直出。Fedora 44 当前官方 ARM 软件源没有这两个主包 | [Jay 无头路径](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/backends/headless.rs#L137-L182)依赖可枚举的 card 信息，[Aquamarine 无头后端](https://github.com/hyprwm/aquamarine/blob/9d7b551719e11646bc3238f33e701c347ff3db6c/src/backend/Headless.cpp#L133-L139)缺少独立 DRM fd。未实测，不能判为性能落后 |
+| [Jay 1.15.0](#jay-的虚拟输出) | [普通横向缓冲的方向限制](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/gfx_api.rs#L1558-L1568)。原版遇到分配器限制，独立 GBM 实验版完成 24 轮，预旋转时验证虚拟零拷贝退出和恢复 | 继续保留为诊断对照，未验证实体显示 |
+| [Hyprland](https://github.com/hyprwm/Hyprland/blob/main/src/output/Monitor.cpp#L2002-L2031) | 所查版本对变换不匹配的客户端限制直出。Fedora 44 官方 ARM 源中未找到主包 | [Aquamarine 无头后端](https://github.com/hyprwm/aquamarine/blob/9d7b551719e11646bc3238f33e701c347ff3db6c/src/backend/Headless.cpp#L133-L139)缺少独立 DRM fd。未实测，不能判为性能落后 |
 | [gamecomp](https://github.com/Ericky14/gamecomp/blob/8ab9d57477b26b8d7ef9a84a36b52fc84a102fe2/README.md#L62-L80)、[Ferriscope](https://github.com/hgaiser/ferriscope/blob/v0.5.1/README.md#L7-L48)、[Mir](https://github.com/canonical/mir/blob/v2.32.0/src/platforms/atomic-kms/server/kms/display_buffer.cpp#L121-L208) | 上游资料分别涉及专用 DRM 游戏窗口、无头串流及嵌入式合成 | 叠加和触摸、实体输出、硬件旋转各有缺口，尚无同机性能数据 |
 
 协议有无只指本轮后端、配置与版本。没有发现协议时，仍可另行开发进程内界面或专用窗口策略。没有测到的功能不记为通过，也不把缺少测试的项目打零分。
@@ -210,3 +211,26 @@ KWin 6.8.4 的[虚拟输出](https://github.com/KDE/kwin/blob/0fc378024a1bc85c61
 72 轮没有超时或跳过时隙。Sway Vulkan 合计 10,800/10,800，Sway GLES 10,783/10,800，KWin 10,689/10,800。Sway Vulkan 在此组丢弃率、长帧和内存上占优。60 Hz 预旋转时 Sway 两条路径在菜单阶段 P99 都高于横屏，需要保留这项回归。KWin 虚拟同步时钟按整周期推进，少数丢帧不一定反映在 P99。wlroots 无头模式在提交后安排呈现回调，不能由它的回调时差推断实体按键延迟，所有测试的物理直出字段都为空。
 
 KWin 虚拟全屏另用 420 帧的 vkcube 运行掌机 LSFG 与 SGSR 图层，缩放宽度 1280 → 1920。图层状态在 120 Hz 时为 59.76 → 119.52 帧，在 60 Hz 时为 30.00 → 60.00 帧。打开插件菜单前和关闭后，KWin 都确认测试窗口全屏且持有焦点。隔离图层关闭后又记录到 502 和 657 次缓冲挂接。状态来自图层，不能推算实际游戏帧率。
+
+### 动画和独立会话复核
+
+[65f386d](https://github.com/54pkp/Aurora-ARM64/actions/runs/49419334395) 的启动器在 KWin 60/120 Hz 下各测横向和旋转虚拟屏，四次退出均已清理。带菜单的 60 Hz 横向和 120 Hz 旋转组分别呈现 420/420 和 840/840 帧，单独游戏窗口的另外两组为 119/120、240/240。预旋转测试客户端在 KWin 和 Sway 的旋转输出上均报告方向 3。
+
+另做 24 组 RGBA8888 动画对照，横屏和预旋转、60 和 120 Hz，每格一轮，分别开关菜单和不发菜单键。Sway Vulkan 开动画 1,799/1,800 帧，无菜单 1,800/1,800，GLES 为 1,797 和 1,800，KWin 为 1,790 和 1,793。KWin 两组各有 6 个长间隔，不能全部归因于菜单。各组没有超时或跳过提交时隙。旧版从发送返回到确认主菜单绘制线程消失为 290.8～304.3 ms，其中包含 280 ms 滑动和检测间隔。
+
+### Jay 的虚拟输出
+
+[Jay 1.15.0 原版](https://github.com/54pkp/Aurora-ARM64/actions/runs/49419334071) 在 [headless 后端](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/backends/headless.rs#L161-L182)能用只读 sysfs 元数据找到 GPU，只打开 renderD128。虚拟屏和嵌套在 Sway 中的 Wayland 后端均在同一处失败。[锁定的分配器](https://docs.rs/crate/dmabuf-allocator-impl/1.0.0/source/src/allocator.rs#263-264)遇到 msm 选择 dumb buffer。渲染节点拒绝 DRM_IOCTL_MODE_CREATE_DUMB。没有授予主节点权限。仅在私有沙箱实测 Mesa GBM，6 种像素格式 × 3 种尺寸都能创建、导出单平面线性缓冲。
+
+[976a556 实验构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49421455866)保留原二进制和独立的 `jay-virtual`。后者只在测试标记、渲染节点身份及设备隔离条件同时成立时走 [GBM 适配](../packaging/odin3/experiments/jay/odin3_gbm.rs)。禁止分配扫描输出用途、跨设备共享、非线性和多平面缓冲，不改 Jay 的直出判断。运行 `odin3-scanout-test.py <测试目录> jay-virtual --rehearse --jay-sha256 <已核对的 SHA-256> --hz 120 --instant --pre-rotate --rgba8`。实测二进制摘要 `620a1e79fe23d02b469456937810433cfb4eef0210c5b7d82e71e727f7479dfa`，Aurora 为 65f386d，脚本来自 [979a7f9](https://github.com/54pkp/Aurora-ARM64/tree/979a7f9/tools)。校验 Wayland 套接字的 UID、直接父子进程、二进制和参数。将启动器匹配到单独的 home 工作区，防止与测试游戏争夺全屏。正式会话的焦点返回尚未验证。
+
+Jay 的[虚拟呈现流程](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/virtual_output.rs#L521-L552)可以保留客户端缓冲或执行渲染。[反馈标记](https://github.com/mahkoh/jay/blob/26cca1079b73e7a626d2428d83624eef6a00bb6d/src/virtual_output.rs#L758-L776)能在无 KMS 的情况下报告零拷贝、硬件时钟和硬件完成。工具始终输出 `physical: null`。下面按上述两种颜色格式、两种方向、两个刷新率各三轮合计。零拷贝列只统计稳定窗口中已呈现的帧，恢复时间从检测到绘制线程退出算起，要求连续约四分之一秒的零拷贝序列。
+
+| Hz | 缓冲 | 呈现/提交 | 错过提交时隙 | 全屏、菜单、恢复的零拷贝帧 | 持续恢复起点（ms） |
+| ---: | --- | ---: | ---: | --- | --- |
+| 60 | 横屏 | 1692/1800 | 0 | 0 / 0 / 0 | 无 |
+| 60 | 预旋转 | 1643/1800 | 0 | 410/410、0/240、730/730 | 18.6～39.5 |
+| 120 | 横屏 | 3440/3600 | 39 | 0 / 0 / 0 | 无 |
+| 120 | 预旋转 | 3200/3600 | 36 | 683/683、0/535、1468/1468 | 18.5～29.5 |
+
+合计 9,975/10,800 帧，丢弃 825，另错过 75 个提交时隙，无反馈超时。四组不显示菜单的 RGBA8888 对照为 1,712/1,800。预旋转的两个无菜单对照里，模拟菜单期的 98 和 53 帧仍全部标记为零拷贝。导航另测 12 个步骤，经过首页、库、系统、性能、逐层返回和关闭，两轮结束均为 34 个文件描述符。Jay 作为判断直出前提和菜单回退的补充对照，实验版的虚拟屏丢帧不能作为官方版本的真实面板成绩。

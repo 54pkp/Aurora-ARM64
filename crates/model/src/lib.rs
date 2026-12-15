@@ -108,6 +108,9 @@ pub struct OwnedApp {
     pub install_dir: String,
     #[serde(default)]
     pub depots: Vec<DepotInfo>,
+    /// Game language keys from PICS, including titles with no language-specific depots.
+    #[serde(default)]
+    pub supported_languages: Vec<String>,
     #[serde(default)]
     pub branches: Vec<Branch>,
     /// Steam Cloud settings, when the game uses it.

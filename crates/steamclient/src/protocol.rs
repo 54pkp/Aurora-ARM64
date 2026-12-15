@@ -432,6 +432,9 @@ pub struct Session {
     /// Steam's language names ("english", "russian").
     pub ui_language: String,
     pub game_language: String,
+    /// A legacy session has only the selected language.
+    #[serde(default)]
+    pub available_game_languages: Vec<String>,
     pub level: u32,
     /// Every app and DLC the account owns.
     pub owned: Vec<u32>,

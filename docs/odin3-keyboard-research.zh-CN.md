@@ -48,12 +48,18 @@ Valve 将[客户端语言](https://partner.steamgames.com/doc/api/ISteamUtils#Ge
 | 位置 | 当前选择 | 需要验证或修补 |
 | --- | --- | --- |
 | [i18n](../crates/i18n/src/lib.rs) 的 `Lang::from_code`、[app.rs](../apps/desktop/src/app.rs) 的 `--lang` 和 `Action::SetLanguage` | Aurora 自己的简中词表和布局开关。 | 切换界面不得改游戏设置、已安装语言、游戏目录或 Steam 配置。 |
-| [library.rs](../apps/desktop/src/builtin/library.rs) 的 `queue_install_as`、`game_download_language` | 显式单游戏选择 → 已安装清单 → 本地 Steam 语言设置 → 英语。 | [ipc.rs](../crates/client/src/ipc.rs) 的 `manifest_info` 优先读 `UserConfig.language` 再读 `MountedConfig.language`。`steam_ui_language` 在 Linux 经 [launch.rs](../crates/client/src/launch.rs) 的 `registry_value` 读 `registry.vdf`，不需启动 Steam。核对未手动选入的设置不会被当作已授权导入。 |
+| [library.rs](../apps/desktop/src/builtin/library.rs) 的 `queue_install_as`、`game_download_language` | 显式单游戏选择 → 已安装清单 → 有支持记录的 Steam 设置、相关地区变体、英语或首个支持项。 | [ipc.rs](../crates/client/src/ipc.rs) 的 `manifest_info` 优先读 `UserConfig.language` 再读 `MountedConfig.language`。`steam_ui_language` 在 Linux 经 [launch.rs](../crates/client/src/launch.rs) 的 `registry_value` 读 `registry.vdf`，不需启动 Steam。核对未手动选入的设置不会被当作已授权导入。 |
 | [download.rs](../crates/client/src/download.rs) 的 `pick_depots` | 更新考虑已有资源包。所选内容均无语言标记时尝试补英语资源，清单写入使用 `req.language`。 | 用模拟清单比对计划，确保已有日语等不会因简中 UI 被替换。语言资源包列表也不一定等于游戏支持列表。 |
-| [session.rs](../crates/client/src/session.rs) 的 `ipc_session` 和 [ifaces.rs](../crates/steamclient/src/ifaces.rs) 的 `ut_ui_language`、`a_game_language` | 会话 UI 语言取本地 Steam 设置，游戏语言取清单，缺失分别退英语。当前游戏语言和可用语言两个方法共用 `a_game_language`。 | 多语言游戏可能只收到一个支持项。需从应用支持信息构建完整列表，分别处理用户选择、已安装值和初次回退。界面显示语言、服务登录请求中的语言和游戏 API 返回值要独立验证。 |
+| [session.rs](../crates/client/src/session.rs) 的 `ipc_session` 和 [ifaces.rs](../crates/steamclient/src/ifaces.rs) | 已安装游戏读取清单，`a_game_language` 返回当前值，`a_available_languages` 返回逗号分隔的列表。旧会话没有新字段时只提供当前值。 | 先验收 Rust 会话序列化及接口函数。正式游戏是否使用该路径及显示何种语言需要独立验证。 |
 | [session.rs](../crates/client/src/session.rs) 的 `client_language`、`Command::LoadAppReviews`、`Command::LoadStoreRecommendations` | 服务登录的语言字段固定为英语，评论、推荐等请求分别携带自身语言参数。 | 核对每个内容请求与缺失翻译时的实际结果。仅凭登录字段不能断定商店、游戏或 UI 语言。 |
 
-**待用户判断**　已设置的游戏维持各自选择。若全新安装没有任何语言记录，且 Aurora 简中、现有 Steam 设置、官方回退顺序的结果不一致，应先确认默认来源。是否开放跨界面语言的独立键盘布局也需确认。本页不改变现有策略。
+### 游戏支持列表与默认值
+
+[选择逻辑](../crates/client/src/game_language.rs)优先读取 `common.supported_languages` 中标明支持的项目，其次才用 `common.languages`，二者均缺失时参考可安装的本体语言包。仅有字幕、DLC、共享安装和其他地区专用内容不能单独决定游戏语言。新旧语言表不取并集。[缓存解析](../crates/client/src/pics.rs)更新到第 4 版，旧缓存仍可读取。已安装或显式语言缺少在线声明时保留选择，防止版本差异重置玩家偏好。
+
+新装无记录时沿用本机 Steam 的语言偏好。西班牙语与拉美西语、葡萄牙语与巴西葡语、简体与繁体是 Aurora 目前尝试的变体配对。Valve 公开了回退顺序，没有公布完整配对表。切换 Aurora 界面不写入游戏语言。
+
+抽查公开的 [VVVVVV](https://api.steamcmd.net/v1/info/70300) 和 [TUNIC](https://api.steamcmd.net/v1/info/553420) 元数据，旧表分别有 16 和 29 项，新表分别有 22 和 27 项，都含简繁中文，均没有按语言拆分的内容包。第三方快照只用来校验元数据结构，Aurora 运行时不依赖该站点，也不能据此认定实机已选择中文。临时清单和解析测试涵盖日语存量安装、仅有已挂载语言、非英语游戏和旧会话，不调用官方组件或修改真实游戏。
 
 ## Rust 复现方案，尚未实施
 
@@ -75,5 +81,5 @@ Valve 将[客户端语言](https://partner.steamgames.com/doc/api/ISteamUtils#Ge
 | K03 游戏对话框 | 样例分别提交与取消含初值的单行、多行、密码框。测试空串、中文、混合 emoji、长度边界、错误容量及回调外读取。 | 一个请求只完成一次，取消保留原值，成功的长度、终止零与复制结果符合所测版本。没有截断 UTF-8、重复按键、越界或过期结果。 |
 | K04 浮动键盘 | 用窗口四角与下沿输入框测试不同缩放、黑边及四种模式。分别输入按键和汉字，再关闭。 | 输入框可见。单行回车关闭，多行可换行，邮件和数字布局正确。目标只收到一次上屏结果，只有浮动关闭回调，未承诺回滚已发按键。 |
 | K05 归属与恢复 | 启动同 AppId 的两份样例，模拟并发请求、切焦点、断连、队列满、关闭窗口和重开。 | 文字不能串到其他实例，旧结果失效，异常有界结束。手柄、菜单与游戏焦点恢复，空闲 CPU 无持续升高。 |
-| K06 语言隔离 | 用临时清单分别指定日语、只有已挂载语言、无选择及仅支持非英语。切换 UI、拼音和安装计划。 | 游戏已选语言及资源保持，支持列表完整，当前值属于列表。未改官方来源文件。默认冲突单列等待确认。 |
+| K06 语言隔离 | 用临时清单分别指定日语、只有已挂载语言、无选择及仅支持非英语。切换 UI、拼音和安装计划。 | 游戏已选语言及资源保持，支持列表完整，当前值属于列表。未改官方来源文件。记录默认值来源。 |
 | K07 掌机验证 | 获准后按[游戏模式清单](odin3-game-mode.zh-CN.md)分别测试 SD 卡 Linux 游戏和机身 Windows 游戏，只到标题。需进入游戏流程的命名、聊天改用测试程序或另行确认。 | 标题、焦点、手柄和返回单独记录。未触发真实游戏输入时 G11 保持未验证，不进入存档、不触发云冲突处理。 |

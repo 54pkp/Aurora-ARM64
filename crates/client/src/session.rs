@@ -4086,6 +4086,7 @@ impl Online {
         let install_dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
         let (language, beta, build_id) = crate::ipc::manifest_info(app_id, &install_dir);
         let ui_language = crate::ipc::steam_ui_language().unwrap_or_else(|| "english".into());
+        let languages = crate::game_language::resolve(self.apps.get(&app_id), "", language.as_deref(), Some(&ui_language));
         let me = self.personas.get(&self.me);
         Session {
             app_id,
@@ -4097,7 +4098,8 @@ impl Online {
                 .or_else(|| store::find(&self.account).map(|a| a.persona_name).filter(|n| !n.is_empty()))
                 .unwrap_or_else(|| self.account.clone()),
             country: self.country.clone(),
-            game_language: language.unwrap_or_else(|| "english".into()),
+            game_language: languages.current,
+            available_game_languages: languages.available,
             ui_language,
             level: 0,
             owned: self.apps.keys().copied().collect(),

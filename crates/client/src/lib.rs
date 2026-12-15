@@ -37,6 +37,7 @@ pub mod wishlist;
 pub mod collections;
 pub mod regions;
 pub mod a2s;
+pub mod game_language;
 pub mod game_ugc;
 pub mod game_inventory;
 pub mod game_servers;
