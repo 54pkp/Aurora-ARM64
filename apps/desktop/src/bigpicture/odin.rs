@@ -170,6 +170,7 @@ struct Drawer {
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
     trace: bool,
+    tcg: bool,
     started: Instant,
     last_label: Option<&'static str>,
     damage: damage::Damage,
@@ -207,6 +208,16 @@ impl Drawer {
     fn open(main: &Context, app: &SteamApp, press: Press, keyboard: Option<Owner>, probe: bool) -> std::io::Result<Self> {
         let started = Instant::now();
         let trace = probe && std::env::var("AURORA_LAYER_TRACE").as_deref() == Ok("1");
+        // Only the isolated CPU-emulated test guest gets a longer allowance.
+        // The launcher probe already requires --demo, --no-local, no
+        // auto-login, the private socket and no system bus or input devices.
+        let tcg = trace
+            && std::env::var("AURORA_MENU_TCG").as_deref() == Ok("1")
+            && std::env::var("WAYLAND_DISPLAY").as_deref() == Ok("wayland-kwin-test")
+            && std::env::var("HOME").as_deref() == Ok("/tmp/home")
+            && !std::path::Path::new("/dev/dri").exists()
+            && std::fs::read_to_string("/proc/cmdline")
+                .is_ok_and(|s| s.split_ascii_whitespace().any(|arg| arg == "rdinit=/init"));
         let host = Host::open(main.clone(), keyboard, trace)?;
         let ctx = Context::default();
         let t = &app.prefs.theme;
@@ -247,6 +258,7 @@ impl Drawer {
             keyboard_owner: keyboard.map(|_| (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn)),
             ime: Default::default(),
             trace,
+            tcg,
             started,
             last_label: None,
             damage: damage::Damage::default(),
@@ -349,8 +361,13 @@ impl Drawer {
         }
         // A missed frame slot must not replay a burst of confirmations.
         // Keep the first-map allowance separate from normal interaction.
-        let expired = !was_mapped && self.started.elapsed() >= Duration::from_secs(4);
-        if self.keys.len() > 16 || self.pending_since.is_some_and(|at| at.elapsed() >= INPUT_LIMIT) || expired {
+        let age = self.started.elapsed();
+        if self.tcg && !was_mapped && self.mapped {
+            eprintln!("aurora-layer-tcg: mapped {}", age.as_millis());
+        }
+        let expired = !was_mapped && age >= if self.tcg { TCG_LIMIT } else { Duration::from_secs(4) };
+        let input_limit = if self.tcg { TCG_LIMIT } else { INPUT_LIMIT };
+        if self.keys.len() > 16 || self.pending_since.is_some_and(|at| at.elapsed() >= input_limit) || expired {
             if self.trace {
                 eprintln!("aurora-layer-step: {}", if expired { "map_limit" } else { "key_limit" });
             }
@@ -374,6 +391,9 @@ impl Drawer {
             *next = None;
         }
         self.dirty = false;
+        if self.tcg && let Some(at) = self.pending_since {
+            eprintln!("aurora-layer-tcg: key {}", at.elapsed().as_millis());
+        }
         self.pending_since = None;
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
         let now = self.started.elapsed().as_secs_f64();
@@ -597,6 +617,7 @@ impl Drawer {
 }
 
 const INPUT_LIMIT: Duration = Duration::from_secs(1);
+const TCG_LIMIT: Duration = Duration::from_secs(60);
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let playing = app.bigpicture.playback;
@@ -737,7 +758,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             if !drawer.closing && drawer.keys.len() <= 16 {
                 if drawer.mapped && drawer.pending_since.is_none() {
                     drawer.pending_since = Some(Instant::now());
-                    main.request_repaint_after_for(INPUT_LIMIT, ViewportId::ROOT);
+                    main.request_repaint_after_for(if drawer.tcg { TCG_LIMIT } else { INPUT_LIMIT }, ViewportId::ROOT);
                 }
                 drawer.keys.push(key);
                 drawer.dirty = true;

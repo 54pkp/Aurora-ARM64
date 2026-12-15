@@ -29,10 +29,26 @@ def validate(result):
         "bytes", "entries", "profile_files", "log_files", "matched_files", "skipped"
     } or not all(type(n) is int and n >= 0 for n in privacy.values()):
         return False
+    # A functional pass is not evidence of meeting the native 4 s/1 s
+    # first-map and input limits. Carry overruns into the output explicitly.
+    timing = result.get("tcg")
+    if not isinstance(timing, dict) or timing.keys() != {
+        "map_ms", "key_count", "over_map", "over_key", "peak_key_ms"
+    }:
+        return False
+    maps = timing["map_ms"]
+    if (not isinstance(maps, list) or len(maps) != 5
+            or not all(type(n) is int and 0 <= n < 60000 for n in maps)
+            or not all(type(n) is int and 0 <= n <= 60000 for k, n in timing.items() if k != "map_ms")
+            or timing["over_map"] != sum(n >= 4000 for n in maps)
+            or not 1 <= timing["key_count"] <= 77
+            or timing["over_key"] > timing["key_count"]
+            or (timing["peak_key_ms"] >= 1000) != (timing["over_key"] > 0)):
+        return False
     return (privacy["bytes"] > 0 and 0 < privacy["profile_files"] <= privacy["entries"]
             and privacy["log_files"] == 2 and privacy["matched_files"] == 0
             and privacy["skipped"] == 0 and strict(result, dict(
-                stage="complete", steps=77, presented=72, released=5, privacy=privacy)))
+                stage="complete", steps=77, presented=72, released=5, privacy=privacy, tcg=timing)))
 
 
 class Results:
@@ -54,7 +70,7 @@ class Results:
                 "callback", "ui", "present", "probe", "idle", "bytes",
                 "destroyed", "closed", "attached", "detached", "frames", "syncs", "missed",
                 "configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
-                "skip", "renderer", "paint", "swap", "ack", "frame_done"
+                "skip", "renderer", "paint", "swap", "ack", "frame_done", "mapped_ms", "key_ms"
             ) if isinstance(seen, dict) and type(seen.get(k)) is int})
             print("Guest failure", [s for s in parts if isinstance(s, str)
                                       and re.fullmatch("[A-Za-z/-]{1,35}", s)][:32])

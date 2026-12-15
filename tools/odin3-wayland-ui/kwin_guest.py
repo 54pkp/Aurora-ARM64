@@ -58,7 +58,7 @@ def test(ui, probe, info, server, client):
                 "missing protocol")
         status("mode", **mode)
         env.update(AURORA_WAYLAND_SESSION="probe", AURORA_ISOLATED_PROBE="1", AURORA_MENU_PROBE="1",
-                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1", AURORA_LAYER_TRACE="1", WAYLAND_DEBUG="client")
+                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1", AURORA_LAYER_TRACE="1", AURORA_MENU_TCG="1")
         info["stage"] = "wayland"
         with start([str(app / "launch-aurora")], env, client) as aurora:
             wait(lambda: b"Aurora: native Wayland viewport confirmed" in ui["read"](client),
@@ -72,6 +72,15 @@ def test(ui, probe, info, server, client):
             # without treating the virtual display as a hardware timing sample.
             ui["exercise"](info, client, aurora, compositor, lambda label: None, timeout=80,
                            progress=lambda route, n: status(route, steps=n))
+            raw = ui["read"](client)
+            timings = {}
+            for field in ("mapped", "key"):
+                times = re.findall(rb"^aurora-layer-tcg: " + field.encode("ascii") + rb" ([0-9]{1,5})$", raw, re.M)
+                timings[field] = [int(t) for t in times]
+            info["tcg"] = dict(map_ms=timings["mapped"], key_count=len(timings["key"]),
+                               over_map=sum(ms >= 4000 for ms in timings["mapped"]),
+                               over_key=sum(ms >= 1000 for ms in timings["key"]),
+                               peak_key_ms=max(timings["key"], default=0))
             info["stage"] = "privacy"
 
 
@@ -121,6 +130,9 @@ def main():
             for marker in ("configure", "ready", "close", "map_limit", "key_limit", "sent_frame",
                            "skip", "renderer", "paint", "swap", "ack", "frame_done"):
                 counts[marker] = raw.count(b"aurora-layer-step: " + marker.encode("ascii") + b"\n")
+            for field in ("mapped", "key"):
+                ages = re.findall(rb"^aurora-layer-tcg: " + field.encode("ascii") + rb" ([0-9]{1,5})$", raw, re.M)
+                counts[field + "_ms"] = max((int(n) for n in ages), default=0)
             counts["bytes"] = len(raw)
             status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],
                    diagnostics=counts,
