@@ -43,11 +43,11 @@
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [登录与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建完成手机扫码登录。简中界面、离线整词拼音、候选翻页和不记录输入的默认设置已接入 | 独立会话重新登录、切换账号、离线恢复和游戏命名框 |
 | [首页、库与安装](docs/odin3-library.zh-CN.md) | 中文、拼音及英文检索，按来源筛选和复核安装目录。非 Steam 快捷方式由用户勾选导入，不写回 Steam | SD 卡重挂载、双库下载续传、更新、移动和校验 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 已完成启动路径预检、FEX 与 Proton 图形样例、[多窗口焦点修复](docs/odin3-window-focus.zh-CN.md)和[前缀初始化清理](docs/odin3-prefix-helper.zh-CN.md) | 先测 SD 卡上的《VVVVVV》和机身的《TUNIC》，验证标题画面、手柄、快捷菜单、退出 |
+| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 已完成启动路径与旧启动命令检查、FEX 与 Proton 图形样例、[多窗口焦点修复](docs/odin3-window-focus.zh-CN.md)和[前缀初始化清理](docs/odin3-prefix-helper.zh-CN.md) | 先测 SD 卡上的《VVVVVV》和机身的《TUNIC》，验证标题画面、手柄、快捷菜单、退出 |
 | [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | SDL3 控制器测试页、组合键、[文本框输入](docs/odin3-web-input.zh-CN.md)和受保护字段拦截已有测试 | 实体按键、触控、震动、重连和游戏间输入交接 |
-| [系统与休眠](docs/odin3-game-mode.zh-CN.md) | 快捷菜单有性能与显示诊断，休眠恢复和旧按键清理在开发中 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
+| [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind 休眠通知。模拟总线与手柄回放覆盖唤醒后首击、旧按键、手柄截取释放和键盘取消 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
 | [商店、社区与在线服务](docs/odin3-game-mode.zh-CN.md) | 已梳理商店、好友、成就、云存档及社区验收场景 | 用独立会话逐项验证登录态、网络恢复及云冲突处理 |
-| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 已安装插件沿用自己的 `dist/index.js`。新测试插件在 4 套虚拟显示配置下完成 20 轮打开、操作和退出 | 验证真实 Loader 事件、插件管理、异常恢复和授权撤销 |
+| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 原装 `dist/index.js` 界面，通用管理页已接入排序、显隐、启停和重载。掌机上合成插件的 30 次[授权和撤销测试](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭)通过 | 真实 Loader 管理与事件回读、安装升级和失败回滚 |
 | [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 9/9 个原装前端用合成回复显示内容，包括 LSFG、Armada Control 和 Vela。NPU Power 保持只读 | 逐项核对真实设置读回、跨插件联动、Wine Cellar 的独立连接和 Vela 的分辨率数据 |
 
 进度表由 [`tools/odin3-progress.py`](tools/odin3-progress.py) 从验收清单生成。更新用例后运行 `python tools/odin3-progress.py`，用 `--check` 检查首页与清单是否一致。

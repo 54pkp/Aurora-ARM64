@@ -32,6 +32,7 @@ jobs:
           python3 tools/test_odin3_scanout.py
           python3 tools/test_odin3_panel_report.py
           python3 -B tools/test_odin3_decky_audit.py
+          python3 -B tools/test_odin3_decky_preview.py
           python3 -B tools/test_odin3_compositor_compare.py
           python3 -B tools/test_odin3_layer.py
       - uses: actions/setup-node@v7
@@ -43,7 +44,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
-          node --test services/services.test.mjs ui/ui.test.mjs keyboard.test.mjs transport.test.mjs
+          node --test services/services.test.mjs ui/ui.test.mjs keyboard.test.mjs transport.test.mjs requests.test.mjs
           for file in start-host bridge.py dist/host.js dist/NOTICE; do
             test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
           done
@@ -103,6 +104,26 @@ jobs:
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
           if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.(so|dll))$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Check the Decky bridge against an in-memory Loader and build the ARM64 test
+        env:
+          CARGO_BUILD_JOBS: "3"
+        run: |
+          tool=tools/odin3-decky-host-check
+          sh -n "$tool/start-host"
+          node --check "$tool/src/probe.mjs"
+          python3 -I -B "$tool/test_check.py"
+          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch --locked --manifest-path "$tool/Cargo.toml" --target aarch64-unknown-linux-gnu
+          python3 -I -B "$tool/check.py" \
+            --host dist/Aurora-Linux-aarch64/libexec/decky \
+            --out "$RUNNER_TEMP/odin3-decky-check"
+      - name: Upload the independent Decky test for handheld validation
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Decky-Host-Check
+          path: |
+            ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz
+            ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz.sha256
+          if-no-files-found: error
       - name: Verify the demo window without a Steam account
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -160,13 +181,15 @@ jobs:
           EOF
       - name: Verify offline Odin color tables without DRM or a session
         run: python3 -I -B tools/odin3-color-test.py dist/Aurora-Linux-aarch64/aurora
+      - name: Exercise suspend and resume with a private D-Bus peer
+        run: python3 -B tools/test_odin3_resume.py
       - name: Run platform-neutral tests
         run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         run: |
           cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder
           cargo test --release --locked -p steamclient --lib -- input::tests::action_set_ game_language_
-          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: builtin::library::themed_library_tests::plugin_metadata_ shortcut game_language_ links::arm_desktop::tests odin_controller:: odin_sway:: odin_layer::
+          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: builtin::library::themed_library_tests::plugin_metadata_ shortcut game_language_ links::arm_desktop::tests odin_controller:: odin_resume:: odin_sway:: odin_layer::
       - uses: actions/upload-artifact@v7
         with:
           name: Aurora-Linux-aarch64
