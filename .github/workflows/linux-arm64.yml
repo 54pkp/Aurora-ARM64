@@ -26,6 +26,9 @@ jobs:
           persist-credentials: false
       - name: Check isolated presentation accounting and packaging guards
         run: |
+          python3 -B tools/test_odin3_progress.py
+          python3 tools/odin3-progress.py --check
+          python3 -B tools/test_odin3_hdr_report.py
           python3 tools/test_odin3_scanout.py
           python3 tools/test_odin3_panel_report.py
           python3 -B tools/test_odin3_decky_audit.py
