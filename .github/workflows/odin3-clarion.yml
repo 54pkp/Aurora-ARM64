@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       panel_lab:
-        description: Include reversible orientation and touch experiments, with a passive scanout diagnostic
+        description: Build orientation and touch experiments and test the optional scanout and page-flip diagnostics
         type: boolean
         default: false
       build:
@@ -28,13 +28,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Check the panel lab gates with synthetic data
+        if: inputs.panel_lab
+        run: python3 -I -B tools/odin3-clarion/test_present_audit.py
       - name: Fetch the reviewed source archive without credentials
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
           box="$RUNNER_TEMP/clarion"
           mkdir -m700 "$box"
-          cp tools/odin3-clarion/{Dockerfile,fixture.kdl,abi.patch,winit-beta3.patch,panel-edges.patch,panel-orientation.patch,scanout-audit.patch} "$box/"
+          cp tools/odin3-clarion/{Dockerfile,fixture.kdl,abi.patch,winit-beta3.patch,panel-orientation.patch,panel-edges.patch,scanout-audit.patch,present-audit.patch} "$box/"
           cd "$box"
           curl -fLsS --retry 3 --max-time 120 "https://codeload.github.com/123llyrr/clarion/tar.gz/$CLARION_REV" -o source.tar.gz
           echo "$CLARION_SHA256  source.tar.gz" | sha256sum -c -

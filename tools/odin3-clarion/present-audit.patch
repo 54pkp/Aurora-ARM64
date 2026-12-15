@@ -1,0 +1,578 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -144,6 +144,8 @@
+ pkg-config = "0.3.33"
+ 
+ [features]
++# Diagnostic only. No default feature, dependencies or timing changes.
++odin-present-audit = ["smithay/odin-present-audit"]
+ default = ["dbus", "systemd", "xdp-gnome-screencast"]
+ # Enables D-Bus support (serve various freedesktop and GNOME interfaces, accessibility tree, power button handling).
+ dbus = ["dep:zbus", "dep:async-io", "dep:accesskit", "dep:accesskit_unix"]
+diff --git a/src/backend/tty.rs b/src/backend/tty.rs
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -68,6 +68,8 @@
+ 
+ pub(crate) mod gles_fallback;
+ pub(crate) mod hdr;
++#[cfg(feature = "odin-present-audit")]
++pub(crate) mod odin_present;
+ pub(crate) mod recovery;
+ pub(crate) mod renderer_init;
+ 
+@@ -325,10 +327,15 @@
+     })
+ }
+ 
++#[cfg(not(feature = "odin-present-audit"))]
++type Feedback = (OutputPresentationFeedback, Duration);
++#[cfg(feature = "odin-present-audit")]
++type Feedback = (OutputPresentationFeedback, Duration, Option<odin_present::Receipt>);
++
+ pub(crate) type GbmDrmCompositor = DrmCompositor<
+     GbmAllocator<DrmDeviceFd>,
+     GbmFramebufferExporter<DrmDeviceFd>,
+-    (OutputPresentationFeedback, Duration),
++    Feedback,
+     DrmDeviceFd,
+ >;
+ 
+@@ -647,6 +654,8 @@
+ pub(crate) struct ScanoutAudit {
+     remaining: u8,
+     last: Option<PrimaryPlan>,
++    #[cfg(feature = "odin-present-audit")]
++    pub(crate) tracker: odin_present::Tracker,
+ }
+ 
+ impl Default for ScanoutAudit {
+@@ -656,6 +665,8 @@
+         Self {
+             remaining: if enabled { 16 } else { 0 },
+             last: None,
++            #[cfg(feature = "odin-present-audit")]
++            tracker: odin_present::Tracker::new(enabled),
+         }
+     }
+ }
+@@ -735,6 +746,8 @@
+ }
+ 
+ pub(crate) struct PendingKmsFrame {
++    #[cfg(feature = "odin-present-audit")]
++    ticket: Option<odin_present::Ticket>,
+     _primary: PrimarySwapchainElement<GbmBuffer, GbmFramebuffer>,
+     states: RenderElementStates,
+     is_empty: bool,
+@@ -751,6 +764,7 @@
+     is_empty: bool,
+     target: Duration,
+     feedback: Option<OutputPresentationFeedback>,
++    #[cfg(feature = "odin-present-audit")] ticket: Option<odin_present::Ticket>,
+ ) -> RenderResult {
+     port.update_scanout(&states);
+     if let Some(feedback) = surface.dmabuf_feedback.as_ref() {
+@@ -762,10 +776,23 @@
+         return RenderResult::NoDamage;
+     }
+     let feedback = feedback.unwrap_or_else(|| port.take_presentation_feedback(&states));
++    #[cfg(feature = "odin-present-audit")]
++    let receipt = ticket.and_then(|ticket| {
++        let primary = surface.compositor.odin_primary_snapshot(true)?;
++        Some(odin_present::Receipt {
++            ticket,
++            queue_redraw: port.request().audit_redraw,
++            primary,
++        })
++    });
+     let result = {
+         let _latency =
+             crate::utils::latency::Span::new(crate::utils::latency::Operation::KmsSubmit);
+-        surface.compositor.queue_frame((feedback, target))
++        #[cfg(not(feature = "odin-present-audit"))]
++        let payload = (feedback, target);
++        #[cfg(feature = "odin-present-audit")]
++        let payload = (feedback, target, receipt);
++        surface.compositor.queue_frame(payload)
+     };
+     match result {
+         Ok(()) => {
+@@ -1280,6 +1307,8 @@
+                     pending.is_empty,
+                     target_presentation_time,
+                     pending.feedback,
++                    #[cfg(feature = "odin-present-audit")]
++                    pending.ticket,
+                 );
+                 // New commits/animation endpoints coalesced while A waited.
+                 // Presenting A must not consume their request for the next frame.
+@@ -1456,6 +1485,8 @@
+ 
+         // Read only the final permission bits and successful nonempty plans.
+         // Do not re-import buffers, inspect pixels, or change feedback ownership.
++        #[cfg(feature = "odin-present-audit")]
++        let mut odin_ticket = None;
+         macro_rules! audit_primary_plan {
+             ($result:ident, $elements:ident) => {
+                 if surface.scanout_audit.remaining != 0 && !$result.is_empty {
+@@ -1482,8 +1513,17 @@
+                         overlays: !$result.overlay_elements.is_empty(),
+                         cursor: $result.cursor_element.is_some(),
+                     };
+-                    if surface.scanout_audit.changed(plan) {
++                    let changed = surface.scanout_audit.changed(plan);
++                    #[cfg(not(feature = "odin-present-audit"))]
++                    if changed {
+                         debug!("odin-scanout-plan crtc={:?} {plan:?}", tty_state.crtc);
++                    }
++                    #[cfg(feature = "odin-present-audit")]
++                    {
++                        odin_ticket = surface.scanout_audit.tracker.capture(
++                            plan, changed, tty_state.crtc, surface.frame_epoch,
++                            port.request().audit_redraw,
++                        );
+                     }
+                 }
+             };
+@@ -1548,6 +1588,8 @@
+                                 surface.pending_kms = Some(DeferredFrame::new(
+                                     element.sync.clone(),
+                                     PendingKmsFrame {
++                                        #[cfg(feature = "odin-present-audit")]
++                                        ticket: odin_ticket,
+                                         _primary: element,
+                                         states: res.states,
+                                         is_empty: res.is_empty,
+@@ -1573,6 +1615,8 @@
+                         res.is_empty,
+                         target_presentation_time,
+                         None,
++                        #[cfg(feature = "odin-present-audit")]
++                        odin_ticket,
+                     );
+                 }
+                 Err(err) => {
+@@ -1745,6 +1789,8 @@
+                                 surface.pending_kms = Some(DeferredFrame::new(
+                                     element.sync.clone(),
+                                     PendingKmsFrame {
++                                        #[cfg(feature = "odin-present-audit")]
++                                        ticket: odin_ticket,
+                                         _primary: element,
+                                         states: res.states,
+                                         is_empty: res.is_empty,
+@@ -1770,6 +1816,8 @@
+                         res.is_empty,
+                         target_presentation_time,
+                         None,
++                        #[cfg(feature = "odin-present-audit")]
++                        odin_ticket,
+                     );
+                 }
+                 Err(err) => {
+diff --git a/src/backend/tty/odin_present.rs b/src/backend/tty/odin_present.rs
+new file mode 100644
+--- /dev/null
++++ b/src/backend/tty/odin_present.rs
+@@ -0,0 +1,236 @@
++//! Opt-in diagnostics. Never touch the device or read a clock in this module.
++//! Receipt travels as queue_frame user_data, never as mutable "last plan" state.
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Duration;
++
++use smithay::backend::drm::compositor::OdinPrimarySnapshot;
++use smithay::reexports::drm::control::crtc;
++use smithay::utils::Transform;
++
++use super::PrimaryPlan;
++
++static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
++const ATTEMPTS: u8 = 3;
++
++pub(crate) struct Tracker {
++    stream: u64,
++    plan: u8,
++    attempt: u8,
++    epoch: u64,
++    last: Option<Flip>,
++}
++
++pub(crate) struct Ticket {
++    stream: u64,
++    plan: u8,
++    attempt: u8,
++    epoch: u64,
++    origin: Duration,
++    element: bool,
++}
++
++pub(crate) struct Receipt {
++    pub(super) ticket: Ticket,
++    pub(super) queue_redraw: Duration,
++    pub(super) primary: OdinPrimarySnapshot,
++}
++
++#[derive(Clone, Copy)]
++struct Flip {
++    epoch: u64,
++    drm: u32,
++    time: Duration,
++}
++
++impl Flip {
++    fn follows(self, earlier: Self) -> bool {
++        if self.time <= earlier.time {
++            return false;
++        }
++        self.epoch != earlier.epoch
++            || matches!(self.drm.wrapping_sub(earlier.drm), 1..=0x7fff_ffff)
++    }
++}
++
++fn reject(
++    ticket: &Ticket,
++    stream: u64,
++    queue_redraw: Duration,
++    event: Flip,
++    now: Duration,
++    last: Option<Flip>,
++) -> Option<&'static str> {
++    if stream == 0 || ticket.stream != stream || ticket.epoch != event.epoch {
++        return Some("generation");
++    }
++    // Realtime, emulated and throttle-generated callbacks have ZERO here.
++    // Neither the display prediction nor delayed callback time is a hardware timestamp.
++    if event.time.is_zero() || ticket.origin.is_zero() || queue_redraw < ticket.origin
++        || event.time <= queue_redraw || event.time > now
++    {
++        return Some("clock");
++    }
++    if last.is_some_and(|earlier| !event.follows(earlier)) {
++        return Some("sequence");
++    }
++    None
++}
++
++fn shape(
++    src: [f64; 4],
++    dst: [i32; 4],
++    transform: Transform,
++    alpha: f32,
++) -> &'static str {
++    if dst != [0, 0, 1080, 1920] || alpha != 1.0 {
++        return "other";
++    }
++    if src == [0.0, 0.0, 1920.0, 1080.0] && transform == Transform::_270 {
++        "landscape270"
++    } else if src == [0.0, 0.0, 1080.0, 1920.0] && transform == Transform::Normal {
++        "panel0"
++    } else {
++        "other"
++    }
++}
++
++impl Tracker {
++    pub(super) fn new(enabled: bool) -> Self {
++        let stream = if enabled {
++            NEXT_STREAM.fetch_add(1, Ordering::Relaxed)
++        } else {
++            0
++        };
++        Self { stream, plan: 0, attempt: 0, epoch: 0, last: None }
++    }
++
++    pub(super) fn capture(
++        &mut self,
++        plan: PrimaryPlan,
++        changed: bool,
++        crtc: crtc::Handle,
++        epoch: u64,
++        origin: Duration,
++    ) -> Option<Ticket> {
++        if self.stream == 0 {
++            return None;
++        }
++        if changed {
++            // The parent already caps the stream at sixteen changed plans.
++            self.plan = self.plan.saturating_add(1);
++            self.attempt = 0;
++            self.epoch = epoch;
++            debug!(
++                "odin-scanout-plan crtc={crtc:?} {plan:?} stream={} plan={} epoch={epoch}",
++                self.stream, self.plan,
++            );
++        }
++        if self.plan == 0 || self.epoch != epoch || self.attempt >= ATTEMPTS {
++            return None;
++        }
++        self.attempt += 1;
++        Some(Ticket {
++            stream: self.stream,
++            plan: self.plan,
++            attempt: self.attempt,
++            epoch,
++            origin,
++            element: plan.primary_element,
++        })
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn observe(
++        &mut self,
++        receipt: Receipt,
++        current: Option<OdinPrimarySnapshot>,
++        epoch: u64,
++        drm: u32,
++        wp: u64,
++        time: Duration,
++        now: Duration,
++    ) {
++        let Receipt { ticket, queue_redraw, primary } = receipt;
++        let event = Flip { epoch, drm, time };
++        let denied = reject(&ticket, self.stream, queue_redraw, event, now, self.last)
++            .or_else(|| {
++                if current != Some(primary) || ticket.element != primary.wayland {
++                    Some("state")
++                } else if primary.skipped {
++                    // An overlay or cursor may have changed while the primary was retained.
++                    Some("retained")
++                } else {
++                    None
++                }
++            });
++        if let Some(reason) = denied {
++            debug!(
++                "odin-scanout-unverified stream={} plan={} attempt={} reason={reason}",
++                ticket.stream, ticket.plan, ticket.attempt,
++            );
++            return;
++        }
++        self.last = Some(event);
++        let src = primary.src;
++        let dst = primary.dst;
++        let geometry = shape(
++            [src.loc.x, src.loc.y, src.size.w, src.size.h],
++            [dst.loc.x, dst.loc.y, dst.size.w, dst.size.h],
++            primary.transform,
++            primary.alpha,
++        );
++        // These are two redraw start times, never ioctl or client submit times.
++        debug!(
++            "odin-scanout-flip stream={} plan={} attempt={} epoch={epoch} drm={drm} wp={wp} wayland={} geometry={geometry} origin_redraw_ns={} queue_redraw_ns={} flip_ns={}",
++            ticket.stream, ticket.plan, ticket.attempt, primary.wayland,
++            ticket.origin.as_nanos(), queue_redraw.as_nanos(), time.as_nanos(),
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tick(n: u64) -> Duration {
++        Duration::from_nanos(n)
++    }
++
++    fn ticket() -> Ticket {
++        Ticket { stream: 3, plan: 7, attempt: 2, epoch: 1, origin: tick(4), element: true }
++    }
++
++    #[test]
++    fn clock_and_generation_are_mandatory() {
++        let frame = ticket();
++        let event = Flip { epoch: 1, drm: 4, time: tick(9) };
++        let check = |s, q, f| reject(&frame, s, tick(q), f, tick(10), None);
++        assert_eq!(check(3, 7, event), None);
++        assert_eq!(check(4, 7, event), Some("generation"));
++        assert_eq!(check(3, 7, Flip { epoch: 2, ..event }), Some("generation"));
++        for timestamp in [0, 5, 7, 11] {
++            assert_eq!(check(3, 7, Flip { time: tick(timestamp), ..event }), Some("clock"));
++        }
++        assert_eq!(check(3, 3, event), Some("clock"));
++    }
++
++    #[test]
++    fn rejects_duplicates_and_reordering_but_allows_drm_wrap() {
++        let old = Flip { epoch: 1, drm: u32::MAX, time: tick(9) };
++        let new = Flip { drm: 0, time: tick(10), ..old };
++        assert!(new.follows(old));
++        assert!(!Flip { drm: u32::MAX, ..new }.follows(old));
++        assert!(!Flip { drm: u32::MAX - 1, ..new }.follows(old));
++        assert!(!Flip { time: old.time, ..new }.follows(old));
++    }
++
++    #[test]
++    fn geometry_is_not_a_buffer_owner() {
++        let landscape = [0.0, 0.0, 1920.0, 1080.0];
++        let panel = [0, 0, 1080, 1920];
++        assert_eq!(shape(landscape, panel, Transform::_270, 1.0), "landscape270");
++        assert_eq!(shape(landscape, panel, Transform::_90, 1.0), "other");
++        assert_eq!(shape(landscape, panel, Transform::_270, 0.9), "other");
++        assert_eq!(shape([0.0, 0.0, 1080.0, 1920.0], panel, Transform::Normal, 1.0), "panel0");
++    }
++}
+diff --git a/src/compositor.rs b/src/compositor.rs
+--- a/src/compositor.rs
++++ b/src/compositor.rs
+@@ -5186,6 +5186,8 @@
+ 
+             // Render.
+             let mut coordinator = crate::frame_pipeline::FrameCoordinator::new(self, output);
++            #[cfg(feature = "odin-present-audit")]
++            coordinator.mark_audit_redraw(now);
+             res = backend.render(&mut coordinator, output, target_presentation_time);
+         }
+         drop(presentation_projection);
+diff --git a/src/frame_pipeline.rs b/src/frame_pipeline.rs
+--- a/src/frame_pipeline.rs
++++ b/src/frame_pipeline.rs
+@@ -42,6 +42,8 @@
+ #[derive(Debug, Clone)]
+ pub(crate) struct FrameRequest {
+     pub locked: bool,
++    #[cfg(feature = "odin-present-audit")]
++    pub audit_redraw: Duration,
+     pub variable_refresh: bool,
+     pub refresh_interval: Duration,
+     pub gpu_timing_tag: Option<crate::render_helpers::vulkan::timing::GpuTimingTag>,
+@@ -96,10 +98,17 @@
+ }
+ 
+ impl<'a> FrameCoordinator<'a> {
++    #[cfg(feature = "odin-present-audit")]
++    pub(crate) fn mark_audit_redraw(&mut self, now: Duration) {
++        self.request.audit_redraw = now;
++    }
++
+     pub fn new(clarion: &'a mut Clarion, output: &Output) -> Self {
+         let clock = clarion.output_state[output].schedule.clock();
+         let request = FrameRequest {
+             locked: clarion.is_locked(),
++            #[cfg(feature = "odin-present-audit")]
++            audit_redraw: Duration::ZERO,
+             variable_refresh: clock.vrr(),
+             refresh_interval: clock.refresh_interval().unwrap_or(HEADLESS_FRAME_INTERVAL),
+             gpu_timing_tag: clarion.output_state[output].schedule.gpu_timing_tag(),
+diff --git a/src/platform/device_bridge/tty.rs b/src/platform/device_bridge/tty.rs
+--- a/src/platform/device_bridge/tty.rs
++++ b/src/platform/device_bridge/tty.rs
+@@ -1443,8 +1443,14 @@
+ 
+         // Mark the last frame as submitted.
+         let mut submitted_target = None;
++        #[cfg(feature = "odin-present-audit")]
++        let mut observed = None;
+         match surface.compositor.frame_submitted() {
+-            Ok(Some((mut feedback, target_presentation_time))) => {
++            Ok(Some(payload)) => {
++                #[cfg(not(feature = "odin-present-audit"))]
++                let (mut feedback, target_presentation_time) = payload;
++                #[cfg(feature = "odin-present-audit")]
++                let (mut feedback, target_presentation_time, receipt) = payload;
+                 submitted_target = Some(target_presentation_time);
+                 output_state
+                     .schedule
+@@ -1473,6 +1479,10 @@
+                 }
+ 
+                 feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, seq, flags);
++                #[cfg(feature = "odin-present-audit")]
++                if let Some(receipt) = receipt {
++                    observed = Some((receipt, seq));
++                }
+ 
+                 if !presentation_time.is_zero() {
+                     let misprediction_s =
+@@ -1511,6 +1521,14 @@
+         surface
+             .hdr
+             .refresh_active(surface.compositor.surface(), surface.connector);
++        #[cfg(feature = "odin-present-audit")]
++        if let Some((receipt, wp_seq)) = observed {
++            let current = surface.compositor.odin_primary_snapshot(false);
++            surface.scanout_audit.tracker.observe(
++                receipt, current, surface.frame_epoch, meta.sequence, wp_seq,
++                presentation_time, now,
++            );
++        }
+         if mem::take(&mut surface.hdr.ipc_dirty) {
+             self.platform_refresh_ipc_outputs(clarion);
+         }
+diff --git a/third_party/smithay/Cargo.toml b/third_party/smithay/Cargo.toml
+--- a/third_party/smithay/Cargo.toml
++++ b/third_party/smithay/Cargo.toml
+@@ -89,6 +89,7 @@
+ cc = { version = "1.0.79", optional = true }
+ 
+ [features]
++odin-present-audit = []
+ default = ["backend_drm", "backend_gbm", "backend_libinput", "backend_udev", "backend_session_libseat", "backend_x11", "backend_winit", "desktop", "renderer_gl", "renderer_pixman", "renderer_multi", "xwayland", "wayland_frontend", "backend_vulkan", "backend_libei"]
+ backend_winit = ["winit", "backend_egl", "wayland-client", "wayland-cursor", "wayland-egl", "renderer_gl"]
+ backend_x11 = ["x11rb", "x11rb/dri3", "x11rb/xfixes", "x11rb/xinput", "x11rb/present", "x11rb_event_source", "backend_gbm", "backend_drm", "backend_egl"]
+diff --git a/third_party/smithay/src/backend/drm/compositor/mod.rs b/third_party/smithay/src/backend/drm/compositor/mod.rs
+--- a/third_party/smithay/src/backend/drm/compositor/mod.rs
++++ b/third_party/smithay/src/backend/drm/compositor/mod.rs
+@@ -461,6 +461,23 @@
+     pub format: DrmFormat,
+ }
+ 
++/// Immutable audit snapshot. Equality includes plane, framebuffer, format,
++/// all programmed geometry, transform, alpha, and primary reuse state.
++#[cfg(feature = "odin-present-audit")]
++#[doc(hidden)]
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct OdinPrimarySnapshot {
++    plane: plane::Handle,
++    fb: framebuffer::Handle,
++    format: DrmFormat,
++    pub wayland: bool,
++    pub skipped: bool,
++    pub src: Rectangle<f64, BufferCoords>,
++    pub dst: Rectangle<i32, Physical>,
++    pub transform: Transform,
++    pub alpha: f32,
++}
++
+ impl PlaneProperties {
+     #[inline]
+     fn is_compatible(&self, other: &PlaneProperties) -> bool {
+@@ -2614,6 +2631,37 @@
+         flip.map_err(FrameError::DrmError)
+     }
+ 
++    /// Inspect only Smithay-owned state. Never read the device or clone a buffer.
++    /// Use prepared=true before queue_frame, false after frame_submitted returned Some.
++    #[cfg(feature = "odin-present-audit")]
++    #[doc(hidden)]
++    pub fn odin_primary_snapshot(&self, prepared: bool) -> Option<OdinPrimarySnapshot> {
++        let frame = if prepared {
++            &self.next_frame.as_ref()?.frame
++        } else {
++            &self.current_frame
++        };
++        let plane = self.surface.plane();
++        let state = frame.plane_state(plane)?;
++        let config = state.config.as_ref()?;
++        let wayland = match &config.buffer.buffer {
++            ScanoutBuffer::Wayland(_) => true,
++            ScanoutBuffer::Swapchain(_) => false,
++            ScanoutBuffer::Cursor(_) => return None,
++        };
++        Some(OdinPrimarySnapshot {
++            plane,
++            fb: *config.buffer.as_ref(),
++            format: config.properties.format,
++            wayland,
++            skipped: state.skip,
++            src: config.properties.src,
++            dst: config.properties.dst,
++            transform: config.properties.transform,
++            alpha: config.properties.alpha,
++        })
++    }
++
+     /// Whether a frame can still be submitted using the existing output state.
+     ///
+     /// Drain these frames before staging connector color properties so that an
