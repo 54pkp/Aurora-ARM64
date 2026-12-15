@@ -257,24 +257,25 @@ impl Library {
                 local::open_folder(&backups);
             }
             if let Some(r) = &report {
-                let text = if !r.conflicts.is_empty() {
-                    t!("{n} files changed both here and in the cloud", n = r.conflicts.len())
+                let text = if let Some(summary) = crate::offline_ui::cloud_review_summary(r) {
+                    summary
                 } else if r.uploaded + r.downloaded > 0 {
                     t!("Synced {when}: {up} up, {down} down", when = ui::ago(r.finished), up = r.uploaded, down = r.downloaded)
                 } else {
                     t!("{n} files in the cloud · checked {when}", n = r.cloud_files, when = ui::ago(r.finished))
                 };
-                ui.label(w::text(text, 12.5, if r.conflicts.is_empty() { t.text_faint } else { t.away }));
+                ui.label(w::text(text, 12.5, if r.conflicts.is_empty() && !r.review_changed { t.text_faint } else { t.away }));
             }
         });
         if let (Some(r), Some(g)) = (&report, installed) {
             if !r.conflicts.is_empty() {
                 ui.horizontal(|ui| {
                     let names: Vec<String> = r.conflicts.iter().map(|c| c.name.clone()).collect();
-                    if w::button(ui, t, Some(icons::DOWNLOAD), t!("Use the cloud's saves"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    if crate::offline_ui::can_restore_cloud(r)
+                        && w::button(ui, t, Some(icons::DOWNLOAD), t!("Use the cloud's saves"), w::Kind::Secondary, w::Size::Sm).clicked() {
                         ctx.resolve_cloud(r, g.install_dir.clone(), vec![], names.clone(), None);
                     }
-                    if w::button(ui, t, Some(icons::DESKTOP), t!("Keep this PC's saves"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    if w::button(ui, t, Some(icons::DESKTOP), t!("Upload local saves"), w::Kind::Secondary, w::Size::Sm).clicked() {
                         ctx.resolve_cloud(r, g.install_dir.clone(), names, vec![], None);
                     }
                 });

@@ -62,7 +62,7 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         }
         Event::CloudSkipped { app_id } => {
             let name = app.state.app_name(*app_id).unwrap_or_default().to_string();
-            app.toast(now, name, t!("Offline: Steam Cloud wasn't checked. Your saves upload when you're back online."));
+            app.toast(now, name, t!("Offline. Aurora will verify saves before uploading."));
         }
         _ => {}
     }
@@ -273,6 +273,41 @@ pub fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_id: mode
     }
 }
 
+// The remote list, not a zero size or an epoch timestamp, tells us
+// whether a whole-set cloud choice is meaningful.
+pub(crate) fn can_restore_cloud(report: &model::CloudReport) -> bool {
+    report.errors.is_empty() && !report.conflicts.is_empty()
+        && report.conflicts.iter().all(|c| report.files.iter().any(|file| file.name == c.name))
+}
+
+pub(crate) fn cloud_review_summary(report: &model::CloudReport) -> Option<String> {
+    if let Some((_, reason)) = report.errors.first().filter(|_| report.review_changed) {
+        return Some(i18n::tr_dyn(reason));
+    }
+    if report.conflicts.is_empty() { return None; }
+    Some(if can_restore_cloud(report) {
+        t!("Review {n} saves before syncing.", n = report.conflicts.len())
+    } else {
+        t!("Some saves exist only on this device. Verify the account before uploading.").to_string()
+    })
+}
+
+#[test]
+fn cloud_ownership_offers_restore_only_for_a_complete_remote_set() {
+    use model::{CloudConflict, CloudFile, CloudReport};
+    let mut r = CloudReport::default();
+    assert!(!can_restore_cloud(&r));
+    for name in ["a", "b"] {
+        r.conflicts.push(CloudConflict { name: name.into(), ..Default::default() });
+    }
+    r.files.push(CloudFile { name: "a".into(), ..Default::default() });
+    assert!(!can_restore_cloud(&r));
+    r.files.push(CloudFile { name: "b".into(), ..Default::default() });
+    assert!(can_restore_cloud(&r));
+    r.errors.push((String::new(), String::new()));
+    assert!(!can_restore_cloud(&r));
+}
+
 /// Draw a small "cloud upload waiting" mark on a game page's play bar.
 pub fn cloud_pending(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId) {
     if !state.cloud_pending.contains(&app_id) {
@@ -280,5 +315,5 @@ pub fn cloud_pending(ui: &mut Ui, t: &Theme, state: &client::State, app_id: mode
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::CLOUD_CHECK, w::font(16.0), t.away);
-    resp.on_hover_text(t!("Saves changed offline. They upload to Steam Cloud when you're back online."));
+    resp.on_hover_text(t!("Saves pending. Reconnect to verify them or review them in Steam Cloud settings."));
 }

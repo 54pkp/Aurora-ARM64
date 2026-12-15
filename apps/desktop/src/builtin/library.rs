@@ -1161,7 +1161,7 @@ impl Library {
                 });
             });
             ui.add_space(6.0);
-            ui.add(egui::Label::new(w::text(t!("Your saves on this PC and in Steam Cloud both changed since the last sync. Pick which to keep. The other copy is backed up, not lost."), 13.5, t.text_dim)).wrap());
+            ui.add(egui::Label::new(w::text(t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud."), 13.5, t.text_dim)).wrap());
             ui.add_space(10.0);
             for c in hold.report.conflicts.iter().take(6) {
                 w::panel(t).show(ui, |ui| {
@@ -1172,7 +1172,11 @@ impl Library {
                         cols[0].label(w::caption_text(&t, t!("ON THIS PC")));
                         cols[0].label(w::text(format!("{} · {}", ui::date(c.local_time), ui::bytes(c.local_size)), 12.5, t.text));
                         cols[1].label(w::caption_text(&t, t!("IN STEAM CLOUD")));
-                        cols[1].label(w::text(format!("{} · {}", ui::date(c.cloud_time), ui::bytes(c.cloud_size)), 12.5, t.text));
+                        if hold.report.files.iter().any(|file| file.name == c.name) {
+                            cols[1].label(w::text(format!("{} · {}", ui::date(c.cloud_time), ui::bytes(c.cloud_size)), 12.5, t.text));
+                        } else {
+                            cols[1].label(w::text(t!("No cloud copy"), 12.5, t.away));
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -1183,10 +1187,11 @@ impl Library {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if w::button(ui, t, Some(icons::DOWNLOAD), t!("Use the cloud's saves"), w::Kind::Primary, w::Size::Md).clicked() {
+                if crate::offline_ui::can_restore_cloud(&hold.report)
+                    && w::button(ui, t, Some(icons::DOWNLOAD), t!("Use the cloud's saves"), w::Kind::Primary, w::Size::Md).clicked() {
                     choice = Some(1);
                 }
-                if w::button(ui, t, Some(icons::DESKTOP), t!("Keep this PC's saves"), w::Kind::Secondary, w::Size::Md).clicked() {
+                if w::button(ui, t, Some(icons::DESKTOP), t!("Upload local saves"), w::Kind::Secondary, w::Size::Md).clicked() {
                     choice = Some(2);
                 }
                 if w::button(ui, t, Some(icons::PLAY), t!("Play without syncing"), w::Kind::Ghost, w::Size::Md).clicked() {

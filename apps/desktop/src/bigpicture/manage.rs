@@ -338,8 +338,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let summary = if !global_on {
             t!("Automatic Steam Cloud sync is off in Settings.").to_string()
         } else if let Some(r) = &report {
-            if !r.conflicts.is_empty() {
-                t!("{n} files changed both here and in the cloud", n = r.conflicts.len())
+            if let Some(reason) = crate::offline_ui::cloud_review_summary(r) {
+                reason
             } else {
                 format!("{used} / {} · {}", ui::bytes(quota), t!("{n} files in the cloud", n = r.cloud_files))
             }
@@ -352,7 +352,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             Align2::LEFT_TOP,
             &summary,
             w::font(18.0 * s),
-            if report.as_ref().is_some_and(|r| !r.conflicts.is_empty()) { f.t.away } else { f.t.text_dim },
+            if report.as_ref().is_some_and(|r| !r.conflicts.is_empty() || r.review_changed) { f.t.away } else { f.t.text_dim },
             width,
         );
         y += 34.0 * s;
@@ -391,22 +391,24 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             let mut bx = r.right() + 16.0 * s;
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty()) {
                 let names: Vec<String> = rep.conflicts.iter().map(|c| c.name.clone()).collect();
-                let (r2, use_cloud) = button(
-                    bp,
-                    ui,
-                    f,
-                    Id::unique(("bp-manage-cloud-use-cloud", id)),
-                    pos2(bx, y),
-                    0.0,
-                    Some(icons::DOWNLOAD),
-                    t!("Use the cloud's saves"),
-                    if cloud_locked { Kind::Muted } else { Kind::Primary },
-                    None,
-                );
-                if use_cloud.activated && !cloud_locked {
-                    f.app.client.resolve_cloud(rep, g.install_dir.clone(), vec![], names.clone(), None);
+                if crate::offline_ui::can_restore_cloud(rep) {
+                    let (r2, use_cloud) = button(
+                        bp,
+                        ui,
+                        f,
+                        Id::unique(("bp-manage-cloud-use-cloud", id)),
+                        pos2(bx, y),
+                        0.0,
+                        Some(icons::DOWNLOAD),
+                        t!("Use the cloud's saves"),
+                        if cloud_locked { Kind::Muted } else { Kind::Primary },
+                        None,
+                    );
+                    if use_cloud.activated && !cloud_locked {
+                        f.app.client.resolve_cloud(rep, g.install_dir.clone(), vec![], names.clone(), None);
+                    }
+                    bx = r2.right() + 16.0 * s;
                 }
-                bx = r2.right() + 16.0 * s;
                 let (_, keep_local) = button(
                     bp,
                     ui,
@@ -415,7 +417,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     pos2(bx, y),
                     0.0,
                     Some(icons::DESKTOP),
-                    t!("Keep this PC's saves"),
+                    t!("Upload local saves"),
                     if cloud_locked { Kind::Muted } else { Kind::Secondary },
                     None,
                 );
