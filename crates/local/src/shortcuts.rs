@@ -49,9 +49,12 @@ pub fn parse(data: &[u8]) -> Vec<Shortcut> {
             launch_options: o.str("LaunchOptions").unwrap_or_default().trim().to_string(),
             icon: unquote(o.str("icon").unwrap_or_default()),
             hidden: o.str("IsHidden").is_some_and(|h| h != "0"),
-            app_id: o.str("appid").and_then(|a| a.parse::<i64>().ok()).map(|a| a as u32).unwrap_or(0),
+            // Binary KeyValues encodes signed i32. Some writers emit u32 text.
+            // Never truncate a corrupt wider value to another game's ID.
+            app_id: o.str("appid").and_then(|a| a.parse::<u32>().ok()
+                .or_else(|| a.parse::<i32>().ok().map(|id| id as u32))).unwrap_or(0),
         })
-        .filter(|s| !s.exe.is_empty())
+        .filter(|s| !s.exe.trim().is_empty())
         .collect()
 }
 
@@ -181,6 +184,16 @@ mod tests {
         assert_eq!(s("Heroic Game", "/g/x").display_name(), "Heroic Game");
         assert_eq!(s("", "/g/Run.sh").display_name(), "Run");
         assert_eq!(s("v1.2", "/g/x").display_name(), "v1.2");
+    }
+
+    #[test]
+    fn malformed_ids_do_not_alias_another_profile() {
+        for (id, expected) in [("-1", u32::MAX), ("4294967295", u32::MAX), ("4294967338", 0), ("-4294967254", 0)] {
+            let mut data = b"\x00shortcuts\x00\x000\x00\x01Exe\x00/game\x00\x01appid\x00".to_vec();
+            data.extend_from_slice(id.as_bytes());
+            data.extend([0, 8, 8, 8]);
+            assert_eq!(super::parse(&data)[0].app_id, expected);
+        }
     }
 
     #[test]

@@ -3346,3 +3346,7 @@
 "io: {detail}" = "Erreur d’entrée-sortie : {detail}"
 "bad message: {detail}" = "Message non valide : {detail}"
 "could not encrypt password: {detail}" = "Impossible de chiffrer le mot de passe : {detail}"
+"Edit shortcut" = "Modifier le raccourci"
+"Working directory" = "Dossier de travail"
+"Defaults to the program folder" = "Par défaut, le dossier du programme"
+"Choose a program and enter a name." = "Choisissez un programme et saisissez un nom."

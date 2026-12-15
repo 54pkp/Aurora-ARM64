@@ -725,8 +725,8 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// which gives no process to wait for (`None`).
 pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str) -> Result<Option<Child>, String> {
     let exe = PathBuf::from(exe.trim().trim_matches('"'));
-    if !exe.exists() {
-        return Err(format!("{} doesn't exist", exe.display()));
+    if !exe.is_file() {
+        return Err(format!("program file unavailable: {}", exe.display()));
     }
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let opts = UserOptions::parse(args);
@@ -3148,13 +3148,20 @@ mod linux {
         std::fs::File::open(exe).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && &head == b"MZ"
     }
 
-    /// Pick the compatdata ID and folder for a non-Steam Windows game:
-    /// if imported from Steam (`steam_app_id`), prefer Steam's prefix
-    /// (`<steam_root>/steamapps/compatdata/<steam_app_id>`) unless Aurora
-    /// already created its own legacy FNV-1a prefix and Steam's does not exist.
+    /// Standalone ARM keeps imported Windows shortcuts in Aurora's own folder.
+    /// On other hosts prefer Steam's prefix unless only the legacy Aurora
+    /// prefix exists. Manual entries without an ID keep their path-based prefix.
     pub fn resolve_non_steam_compat(exe: &Path, steam_root: &Path, aurora_data_dir: &Path, steam_app_id: Option<u32>) -> (u32, PathBuf) {
         let fnv_id = exe.to_string_lossy().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) | 0x8000_0000;
         let aurora_dir = aurora_data_dir.join("compatdata").join(fnv_id.to_string());
+        // Keep the ARM shortcut's game ID, but do not create or update a
+        // Steam-owned prefix. Keep manual entries on their existing FNV path.
+        if super::STANDALONE_ARM {
+            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                return (id, aurora_data_dir.join("compatdata").join("shortcuts").join(id.to_string()));
+            }
+            return (fnv_id, aurora_dir);
+        }
         if let Some(sid) = steam_app_id.filter(|&id| id != 0) {
             let steam_dir = steam_root.join("steamapps").join("compatdata").join(sid.to_string());
             if steam_dir.is_dir() || !aurora_dir.is_dir() {
@@ -3170,7 +3177,11 @@ mod linux {
         let mut cmd = if is_windows_program(exe) {
             let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
             let aurora_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
-            let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
+            // A path can belong to several games or accounts. On the handheld
+            // only an explicit import can associate it with a Steam shortcut ID.
+            let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| {
+                if super::STANDALONE_ARM { None } else { local::shortcuts::app_id_for_exe(&root, None, exe) }
+            });
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
             let global = super::proton_override();
             let tool = if super::STANDALONE_ARM {
@@ -4266,7 +4277,20 @@ mod tests {
         assert_eq!(upper.args, words(&["-novid"]));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn arm_shortcut_prefixes_are_local_and_separate() {
+        let exe = Path::new("/sd/花生 2/game.exe");
+        let steam = Path::new("/fixture/steam");
+        let aurora = Path::new("/fixture/aurora");
+        let choose = |id| linux::resolve_non_steam_compat(exe, steam, aurora, id);
+        assert_eq!(choose(None), choose(Some(0)));
+        assert!(choose(None).1.starts_with(aurora));
+        assert_eq!(choose(Some(42)), (42, aurora.join("compatdata/shortcuts/42")));
+        assert_ne!(choose(Some(42)).1, choose(Some(43)).1);
+    }
+
+    #[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "aarch64"))))]
     #[test]
     fn non_steam_compat_prefers_steam_prefix() {
         let base = std::env::temp_dir().join(format!("sir-nonsteam-compat-{}", std::process::id()));

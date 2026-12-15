@@ -20,6 +20,31 @@ use ui::{icons, widgets as w};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod move_ui;
 
+pub(super) struct LaunchEdit {
+    pub(super) app: AppId,
+    owner: model::SteamId,
+    pub(super) text: String,
+}
+
+impl LaunchEdit {
+    pub(super) fn submitted(self, owner: model::SteamId, app: AppId) -> Option<String> {
+        (self.owner == owner && self.app == app).then_some(self.text)
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::LaunchEdit;
+
+    #[test]
+    fn launch_draft_is_bound_to_owner_and_title() {
+        let draft = || LaunchEdit { app: 100, owner: 7, text: "-novid".into() };
+        assert_eq!(draft().submitted(7, 100).as_deref(), Some("-novid"));
+        assert_eq!(draft().submitted(7, 200), None);
+        assert_eq!(draft().submitted(8, 100), None);
+    }
+}
+
 /// Cached filesystem probes for the currently open Manage page (avoids per-frame I/O).
 #[derive(Default)]
 pub struct ManageState {
@@ -27,6 +52,7 @@ pub struct ManageState {
     review: Option<move_ui::Review>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     next_focus: Option<Id>,
+    pub(super) launch: Option<LaunchEdit>,
     pub app_id: Option<AppId>,
     cache_key: Option<(AppId, Option<PathBuf>, u64, Option<u64>, Vec<PathBuf>, bool)>,
     probed_at: Option<Instant>,
@@ -94,6 +120,15 @@ impl ManageState {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod retry;
+
+fn dlc_rows<'a>(apps: impl Iterator<Item = &'a model::OwnedApp>, id: AppId) -> Vec<(AppId, String)> {
+    let mut rows: Vec<_> = apps
+        .filter(|d| d.is_dlc() && d.parent == Some(id))
+        .map(|d| (d.app_id, d.name.clone()))
+        .collect();
+    rows.sort_by(|a, b| model::cmp_ignore_case(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
+    rows
+}
 
 fn auto_update_label(mode: u8) -> &'static str {
     match mode {
@@ -212,6 +247,28 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     .activated
     {
         with_library(f.app, f.actions, |lib, _| lib.set_game_overlay(id, !snap.overlay_on));
+    }
+    y += row_step;
+
+    let edit_id = Id::unique(("bp-launch-options", id));
+    let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    let editing = bp.manage.launch.is_some();
+    let hit = compact_row(bp, ui, f, edit_id, rect, icons::TAG,
+        if editing { "" } else { t!("Launch options") },
+        if editing { "" } else { t!("Keyboard") });
+    if let Some(draft) = &bp.manage.launch {
+        bp.osk.field_rect = Some(rect);
+        let inner = Rect::from_min_max(pos2(left + 52.0 * s, y + 8.0 * s),
+            pos2(rect.right() - 18.0 * s, rect.bottom() - 8.0 * s));
+        super::osk::paint_single_line_field(ui.painter(), inner, &draft.text, t!("Launch options"),
+            w::font_semibold(21.0 * s), &f.t, f.now, true, bp.osk.caret, bp.osk.selected_all);
+    } else if hit.activated
+        && let Some(text) = with_library(f.app, f.actions, |lib, _| lib.game_launch_options(id).to_owned())
+    {
+        bp.osk.reset_focus();
+        bp.osk.sync_target(edit_id, &text);
+        bp.manage.launch = Some(LaunchEdit { app: id, owner: f.app.state.steam_id, text });
+        ui.ctx().request_repaint();
     }
     y += row_step;
 
@@ -540,31 +597,32 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     }
 
     // ---- DLC ----
-    let mut dlcs: Vec<model::OwnedApp> = f
-        .app
-        .state
-        .apps
-        .as_ref()
-        .map(|a| a.values().filter(|d| d.is_dlc() && d.parent == Some(id)).cloned().collect())
-        .unwrap_or_default();
-    dlcs.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
+    let dlcs = f.app.state.apps.as_ref().map(|apps| dlc_rows(apps.values(), id)).unwrap_or_default();
     if !dlcs.is_empty() {
         y += 14.0 * s;
         heading(ui, f, &mut y, &t!("DLC ({n})", n = dlcs.len()));
-        for dlc in dlcs.iter().take(24) {
-            let has_content = owned.as_ref().is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc.app_id)));
-            let is_installed = bp.manage.installed_depots.iter().any(|x| x.dlc_app == Some(dlc.app_id));
+        for (dlc_id, name) in dlcs {
+            let target = Id::unique(("bp-manage-dlc", id, dlc_id));
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            // Keep controller navigation across the entire collection without probing offscreen depots.
+            if !ui.clip_rect().intersects(rect) {
+                bp.focus.item(ui, target, rect, ui.clip_rect(), Place::Page);
+                y += row_step;
+                continue;
+            }
+            let has_content = owned.as_ref().is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc_id)));
+            let is_installed = bp.manage.installed_depots.iter().any(|x| x.dlc_app == Some(dlc_id));
             let on = if installed.is_some() && has_content {
-                (is_installed && !snap.disabled_dlc.contains(&dlc.app_id)) || snap.enabled_dlc.contains(&dlc.app_id)
+                (is_installed && !snap.disabled_dlc.contains(&dlc_id)) || snap.enabled_dlc.contains(&dlc_id)
             } else {
-                !snap.disabled_dlc.contains(&dlc.app_id)
+                !snap.disabled_dlc.contains(&dlc_id)
             };
             let size: u64 = owned
                 .as_ref()
                 .map(|o| {
                     o.depots
                         .iter()
-                        .filter(|x| x.dlc_app == Some(dlc.app_id))
+                        .filter(|x| x.dlc_app == Some(dlc_id))
                         .filter_map(|x| x.manifest("public").map(|m| m.1))
                         .sum()
                 })
@@ -580,15 +638,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-manage-dlc", id, dlc.app_id)),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                target,
+                rect,
                 if on { icons::CHECK } else { icons::PACKAGE },
-                &dlc.name,
+                &name,
                 &status,
             )
             .activated
             {
-                with_library(f.app, f.actions, |lib, _| lib.toggle_game_dlc(id, dlc.app_id, !on));
+                with_library(f.app, f.actions, |lib, _| lib.toggle_game_dlc(id, dlc_id, !on));
             }
             y += row_step;
         }
@@ -795,4 +853,23 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     }
 
     y - top + 40.0 * s
+}
+
+#[cfg(test)]
+mod dlc_tests {
+    #[test]
+    fn all_owned_dlc_are_reachable_and_ties_use_app_id() {
+        let mut apps: Vec<_> = (1..=64).rev().map(|app_id| model::OwnedApp {
+            app_id,
+            kind: "dlc".into(),
+            name: "附加内容".into(),
+            parent: Some(100),
+            ..Default::default()
+        }).collect();
+        apps[0].parent = Some(200);
+        apps[1].kind = "game".into();
+        let rows = super::dlc_rows(apps.iter(), 100);
+        assert_eq!(rows.into_iter().map(|r| r.0).collect::<Vec<_>>(), (1..=62).collect::<Vec<_>>());
+        assert_eq!(super::dlc_rows(apps.iter(), 200), [(64, "附加内容".into())]);
+    }
 }

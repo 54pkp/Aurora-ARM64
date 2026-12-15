@@ -997,10 +997,10 @@ impl SteamApp {
         for a in actions {
             match a {
                 Action::Navigate { page, arg } => {
-                    if self.prefs.small_mode && !self.bigpicture.active {
-                        self.prefs.small_mode = false;
-                    }
                     if !self.bigpicture.navigate(ctx, &page, arg.as_deref()) {
+                        // navigate can leave Big Picture. The compact library
+                        // cannot display the requested desktop destination.
+                        self.prefs.small_mode = false;
                         self.navigate(page, arg);
                     }
                 }

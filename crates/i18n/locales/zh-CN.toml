@@ -3316,3 +3316,7 @@
 "io: {detail}" = "读写出错：{detail}"
 "bad message: {detail}" = "消息解析失败：{detail}"
 "could not encrypt password: {detail}" = "密码加密失败：{detail}"
+"Edit shortcut" = "编辑快捷方式"
+"Working directory" = "工作目录"
+"Defaults to the program folder" = "留空使用程序所在目录"
+"Choose a program and enter a name." = "请选择程序并输入名称。"

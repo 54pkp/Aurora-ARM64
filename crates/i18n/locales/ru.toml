@@ -3455,3 +3455,7 @@
 "io: {detail}" = "Ошибка ввода-вывода: {detail}"
 "bad message: {detail}" = "Некорректное сообщение: {detail}"
 "could not encrypt password: {detail}" = "Не удалось зашифровать пароль: {detail}"
+"Edit shortcut" = "Изменить ярлык"
+"Working directory" = "Рабочая папка"
+"Defaults to the program folder" = "По умолчанию используется папка программы"
+"Choose a program and enter a name." = "Выберите программу и введите название."

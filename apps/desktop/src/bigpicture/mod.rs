@@ -27,6 +27,7 @@ mod pinyin;
 mod profile;
 pub(crate) mod quick_access;
 mod screens;
+pub(crate) use screens::library_search::Query as LibraryQuery;
 mod settings;
 mod shortcuts;
 pub(crate) mod system;
@@ -472,6 +473,8 @@ impl BigPicture {
             return;
         }
         self.active = true;
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
         self.fullscreen_asked = f64::NEG_INFINITY;
         self.fullscreen_sent = false;
         self.entered_at = ctx.input(|i| i.time);
@@ -552,6 +555,7 @@ impl BigPicture {
         self.asked.clear();
         self.query.clear();
         self.query_changed = 0.0;
+        self.manage.launch = None;
         self.submitted.clear();
         self.search_osk_open = false;
         self.library_query.clear();
@@ -566,6 +570,8 @@ impl BigPicture {
         self.chat_edges = (false, false);
         self.chat_keys = false;
         self.osk.reset_focus();
+        self.osk.cancel_confirm();
+        self.handoff_tap = None;
         self.queued.clear();
         self.modal_keys.clear();
         self.pointer_hint = None;
@@ -601,6 +607,9 @@ impl BigPicture {
             ("store", Some("cart")) => self.open(Page::Cart, now),
             ("store", _) if let Some(id) = id_after("app:") => self.open(Page::StoreApp(id), now),
             ("library", _) if let Some(id) = id_after("install:") => self.open(Page::Install(id), now),
+            // Notifications and the shared shell use a plain decimal app ID.
+            ("library", Some(value)) if value.bytes().all(|c| c.is_ascii_digit())
+                && let Ok(id @ 1..) = value.parse::<AppId>() => self.open(Page::Game(id), now),
             #[cfg(target_os = "linux")]
             ("screenshots", Some(value)) if let Ok(id @ 1..) = value.parse::<AppId>() => self.open(Page::Media(id), now),
             ("downloads", None) => self.switch_tab(Tab::Downloads, now, true),
@@ -616,6 +625,9 @@ impl BigPicture {
             }
             ("community" | "workshop" | "hub" | "inventory" | "workshop_item" | "guides" | "discussions" | "thread" | "achievements" | "user_files", _) => self.open(Page::Embedded(page.into(), arg.map(str::to_owned)), now),
             _ => {
+                // This handoff runs after show(). The desktop will navigate
+                // the registry itself, invalidating the last embedded route.
+                self.embedded = None;
                 self.leave(ctx);
                 return false;
             }
@@ -659,6 +671,7 @@ impl BigPicture {
         { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
+        self.manage.launch = None;
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
         if let Some(uri) = self.game_backdrop.take() {
@@ -670,6 +683,7 @@ impl BigPicture {
         self.queued.clear();
         self.pointer_hint = None;
         self.modal_keys.clear();
+        self.wheel = 0.0;
         if was_active {
             if !self.in_game() && !self.windowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -698,7 +712,8 @@ impl BigPicture {
 
     pub(crate) fn osk_open(&self) -> bool {
         let page = self.page();
-        (page == Page::Search && self.search_osk_open)
+        matches!(page, Page::GameManage(id) if self.manage.launch.as_ref().is_some_and(|edit| edit.app == id))
+            || (page == Page::Search && self.search_osk_open)
             || (matches!(page, Page::Chat(_)) && self.chat_keys)
             || (page.library_field() && self.library_search_open)
             || self.profile.active_text_open(&page)
@@ -724,6 +739,9 @@ impl BigPicture {
         }
         if page.library_field() && self.library_search_open {
             self.library_search_open = false;
+            return true;
+        }
+        if matches!(page, Page::GameManage(_)) && self.manage.launch.take().is_some() {
             return true;
         }
         self.profile.close_osk(&page)
@@ -848,6 +866,7 @@ impl BigPicture {
         self.chat_layout_cache = None;
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
+        self.manage.launch = None;
         self.select_page();
         shortcuts::close_picker(self);
         self.chat_keys = false;
@@ -970,7 +989,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     });
     // A game launched by Aurora owns Guide while the client is in the background.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let shortcuts = if app.bigpicture.active && !app.demo && !app.exiting {
+    // Guide can enter Big Picture from the desktop too. Include the same
+    // in-memory launch set before deciding whether to raise the window.
+    let tracks_launches = app.bigpicture.active || (signed_in && app.bigpicture.pad.is_some());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shortcuts = if tracks_launches && !app.demo && !app.exiting {
         screens::with_library(app, &mut vec![], |library, _| library.running_shortcuts()).unwrap_or_default()
     } else {
         vec![]
@@ -988,9 +1011,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         // once even when the now-hidden reader has no fresh press to send.
         ctx.request_repaint();
     }
-    if !focused && let Some(menu) = &mut bp.menu {
+    if !focused {
         // A hidden launcher may not paint a frame during this focus change.
-        menu.blur();
+        if let Some(menu) = &mut bp.menu {
+            menu.blur();
+        }
+        // A footer click is deferred even on pages without a menu.
+        bp.modal_keys.clear();
         bp.pointer_hint = None;
         bp.queued.clear();
     }
@@ -1010,6 +1037,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     for event in rx.try_iter() {
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
+            // Guide raised a different input surface. Keep connection changes,
+            // but do not deliver the desktop batch to its first tile or modal.
+            _ if show_window => continue,
             PadEvent::Touchpads(pads) => {
                 let open = if signed_in { bp.osk_open() } else { app.login.bp_osk_open };
                 bp.osk.update_touchpads(pads, focused && bp.active && open);
@@ -1256,7 +1286,7 @@ impl BigPicture {
         });
         let lib_typing = page.library_field() && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
-        let typing = (page == Page::Search || chat || lib_typing || prof_typing) && !drawer_open && !self.launch_dialog;
+        let typing = (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()) && !drawer_open && !self.launch_dialog;
         self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
         let osk_active = self.osk_open() && !drawer_open && !self.launch_dialog;
         let mut submit = false;
@@ -1393,6 +1423,9 @@ impl BigPicture {
         if self.page() != page {
             dir = None;
             press = false;
+            // A back/shoulder press can land on an actionable page.
+            // Never replay shortcuts collected for the previous page.
+            (x, y, lt, rt) = (false, false, false, false);
             stick_scroll = 0.0;
         }
         // A trailer: A pauses, left/right move 10 seconds.
@@ -1509,7 +1542,7 @@ impl BigPicture {
         }
         let clip_top = screen.top() + (top_h - 28.0 * s).max(0.0) * (1.0 - self.bar_hide);
         let mut page_view = view.translate(vec2(dx, 0.0));
-        if osk_active && (page.library_field() || matches!(page, Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
+        if osk_active && (page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
             let visible_bottom = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
             page_view.max.y = page_view.bottom().min(visible_bottom).max(page_view.top());
         }
@@ -1589,6 +1622,7 @@ impl BigPicture {
             let go_label = match self.page() {
                 Page::Search | Page::ProfileGames(_) => t!("Search"),
                 Page::Chat(_) => t!("Send"),
+                Page::GameManage(_) => t!("Save"),
                 Page::Profile(_) => t!("Post comment"),
                 _ => t!("Done"),
             };
@@ -1596,6 +1630,15 @@ impl BigPicture {
                 ctx.request_repaint();
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
+                    if outcome.submitted && let Page::GameManage(id) = page {
+                        self.osk.reset_focus();
+                        if let Some(draft) = self.manage.launch.take()
+                            && self.page() == page
+                            && let Some(text) = draft.submitted(f.app.state.steam_id, id)
+                        {
+                            screens::with_library(f.app, f.actions, |lib, _| lib.set_game_launch_options(id, text));
+                        }
+                    }
                     if outcome.changed && page == Page::Search {
                         self.query_changed = now;
                     }
@@ -2095,6 +2138,7 @@ impl BigPicture {
 
 fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     match page {
+        Page::GameManage(id) if bp.manage.launch.is_some() => Some(Id::unique(("bp-launch-options", *id))),
         Page::Search => Some(Id::unique("bp-osk-search")),
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2108,6 +2152,10 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(page, Page::LocalCollections(..)) && bp.library_search_open {
         return Some((&mut bp.osk, &mut bp.local_groups.draft));
+    }
+    if let Page::GameManage(id) = page {
+        let draft = bp.manage.launch.as_mut().filter(|edit| edit.app == *id)?;
+        return Some((&mut bp.osk, &mut draft.text));
     }
     let BigPicture { osk, query, drafts, library_query, profile, library_search_open, .. } = bp;
     let field: &mut String = if matches!(page, Page::Chat(_)) {
@@ -2388,6 +2436,31 @@ mod guide_tests {
         assert!(!game.fullscreen_sent);
         game.leave(&ctx);
         assert!(!game.active);
+    }
+
+    #[test]
+    fn library_notification_returns_to_its_source_without_leaving() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.open(Page::Notifications, 0.0);
+        assert!(bp.navigate(&ctx, "library", Some("42")));
+        assert_eq!(bp.page(), Page::Game(42));
+        bp.back(1.0);
+        assert!(bp.active && bp.page() == Page::Notifications);
+        assert!(bp.navigate(&ctx, "library", Some("install:42")));
+        assert_eq!(bp.page(), Page::Install(42));
+    }
+
+    #[test]
+    fn desktop_handoff_retires_the_embedded_page_and_pending_scroll() {
+        let ctx = egui::Context::default();
+        for (page, arg) in [("settings", "security"), ("support", "ticket:1"), ("library", "add")] {
+            let mut bp = BigPicture { active: true, embedded: Some(("inventory".into(), None)), wheel: 120.0, ..Default::default() };
+            bp.queued.push(Press::A);
+            assert!(!bp.navigate(&ctx, page, Some(arg)));
+            assert!(!bp.active && bp.queued.is_empty() && bp.embedded.is_none());
+            assert_eq!(bp.wheel, 0.0);
+        }
     }
 
     #[test]

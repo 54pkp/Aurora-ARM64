@@ -178,7 +178,7 @@ impl CustomGame {
         self.exe.trim().trim_matches('"') == s.exe
             && self.args.trim() == s.launch_options
             && self.steam_app_id.is_none_or(|id| id == s.app_id)
-            && (self.start_dir.is_empty() || self.start_dir == s.start_dir)
+            && self.start_dir == s.start_dir
     }
 
     fn already_imported(&self, s: &local::shortcuts::Shortcut) -> bool {
@@ -187,19 +187,10 @@ impl CustomGame {
         (s.app_id != 0 && self.steam_app_id == Some(s.app_id)) || self.matches_shortcut(s)
     }
 
-    fn fill_shortcut_metadata(&mut self, shortcuts: &[local::shortcuts::Shortcut]) {
-        // Several games can use one program. Never guess between ambiguous entries.
-        let mut matches = shortcuts.iter().filter(|s| self.matches_shortcut(s));
-        let Some(s) = matches.next() else { return };
-        if matches.next().is_some() {
-            return;
-        }
-        if self.steam_app_id.is_none() && s.app_id != 0 {
-            self.steam_app_id = Some(s.app_id);
-        }
-        if self.start_dir.is_empty() {
-            self.start_dir.clone_from(&s.start_dir);
-        }
+    fn normalize(&mut self) {
+        self.exe = self.exe.trim().trim_matches('"').to_owned();
+        self.start_dir = self.start_dir.trim().trim_matches('"').to_owned();
+        self.name = self.name.trim().to_owned();
     }
 }
 
@@ -461,8 +452,7 @@ pub struct Library {
     family_loading: bool,
     /// Sidebar grouped by recent activity instead of the theme's grouping.
     recent_order: bool,
-    /// Checked `shortcuts.vdf` for missing IDs and start directories of legacy entries.
-    shortcuts_backfilled: Option<SteamId>,
+    editing_shortcut: Option<(usize, egui::Id)>,
 }
 
 impl Extension for Library {
@@ -515,6 +505,7 @@ impl Extension for Library {
         }
         // Links can ask for an action: "add", "install:ID", "uninstall:ID", "verify:ID".
         if arg == Some("add") {
+            self.editing_shortcut = None;
             self.adding = Some(CustomGame::default());
             return;
         }
@@ -550,6 +541,8 @@ impl Extension for Library {
             {
                 self.switch_collections(None);
                 self.account = None;
+                // Login failures and connection errors invalidate the picker too.
+                self.importing = None;
             }
         }
         // An uninstall can end while another page is open.
@@ -616,6 +609,9 @@ impl Extension for Library {
                     self.switch_collections((ctx.state.account != "demo").then_some(*steam_id));
                     self.collection_demo = ctx.state.account == "demo";
                 }
+                if self.account != Some(*steam_id) {
+                    self.cancel_shortcut_dialogs();
+                }
                 self.account = Some(*steam_id);
                 self.collections_loaded = false;
                 self.send_cloud_settings(ctx);
@@ -626,6 +622,7 @@ impl Extension for Library {
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
             client::Event::LoggedOut { .. } => {
+                self.cancel_shortcut_dialogs();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.auto_queued.clear();
@@ -918,7 +915,9 @@ impl Extension for Library {
         self.favorites = saved.favorites;
         self.hidden = saved.hidden;
         self.custom = saved.custom;
-        self.shortcuts_backfilled = None;
+        self.adding = None;
+        self.editing_shortcut = None;
+        self.custom_selected = None;
         self.importing = None;
         self.collections = saved.collections;
         self.hide_collections = saved.hide_collections;
@@ -1483,6 +1482,11 @@ impl Library {
         }
     }
 
+    // Keep ties in discovery order and keep each library paired with its app.
+    fn prioritize_updates(&self, due: &mut [(AppId, std::path::PathBuf)]) {
+        due.sort_by_key(|(id, _)| self.games.get(id).is_none_or(|s| s.auto_update != 2));
+    }
+
     /// Like Steam: queue games that need an update, unless auto-updates are
     /// off (globally, or "only when I launch it" for the game).
     fn auto_update(&mut self, ctx: &mut Ctx) {
@@ -1509,7 +1513,7 @@ impl Library {
                 }
             }
         }
-        let due: Vec<(AppId, std::path::PathBuf)> = ctx
+        let mut due: Vec<(AppId, std::path::PathBuf)> = ctx
             .local
             .games
             .iter()
@@ -1542,6 +1546,7 @@ impl Library {
             })
             .map(|g| (g.app_id, g.library.clone()))
             .collect();
+        self.prioritize_updates(&mut due);
         for (id, lib) in due {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.queue_install_as(ctx, id, Some(lib), String::new(), None, true);
@@ -1983,6 +1988,7 @@ impl Library {
                 self.return_home();
             }
             if w::icon_button(ui, t, icons::PLUS, t!("Add a non-Steam game"), false, 0).clicked() {
+                self.editing_shortcut = None;
                 self.adding = Some(CustomGame::default());
             }
         });
@@ -2072,9 +2078,10 @@ impl Library {
         ui.add_space(8.0);
         let items = self.filtered(ctx);
         let searching = !self.search.trim().is_empty();
+        let shortcuts = self.matching_shortcuts();
         let groups = self.sidebar_groups(&items, ctx, themes::LibraryGrouping::Installed, t!("Not installed"), !self.hide_collections);
         let mut all_keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
-        if !self.custom.is_empty() {
+        if !shortcuts.is_empty() {
             all_keys.push("sys:non_steam".into());
         }
         let total_groups = all_keys.len();
@@ -2178,10 +2185,10 @@ impl Library {
                 });
                 ui.add_space(8.0);
             }
-            if !self.custom.is_empty() {
+            if !shortcuts.is_empty() {
                 let key = "sys:non_steam";
                 let mut open = self.is_group_open(ui, key, searching);
-                let hresp = sidebar_group_header(ui, t, t!("Non-Steam"), self.custom.len(), open, ui.available_width() - 6.0);
+                let hresp = sidebar_group_header(ui, t, t!("Non-Steam"), shortcuts.len(), open, ui.available_width() - 6.0);
                 if hresp.clicked() {
                     self.toggle_group(ui, key, searching);
                     open = !open;
@@ -2189,7 +2196,8 @@ impl Library {
                 group_context_menu(&hresp, None, total_groups, &mut group_act);
                 if open {
                     ui.add_space(2.0);
-                    for (i, g) in self.custom.iter().enumerate() {
+                    for &i in &shortcuts {
+                        let g = &self.custom[i];
                         let sel = self.custom_selected == Some(i);
                         let r = ui.add(egui::Button::selectable(sel, w::text_medium(format!("{}   {}", icons::CONTROLLER, g.name), 13.5, t.text_dim)).min_size(vec2(ui.available_width() - 6.0, 32.0)));
                         if r.clicked() {
@@ -2215,16 +2223,17 @@ impl Library {
     }
 
     fn add_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let editing = self.editing_shortcut.is_some();
         let Some(g) = &mut self.adding else { return };
         let mut close = false;
         let mut add = false;
         let mut import = false;
-        ui::widgets::modal(ui.ctx(), egui::Id::unique("add-game")).show(ui.ctx(), |ui| {
+        let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique("add-game")).show(ui.ctx(), |ui| {
             ui.set_width(500.0);
             ui.horizontal(|ui| {
-                ui.label(w::text_bold(t!("Add a non-Steam game"), 20.0, t.text));
+                ui.label(w::text_bold(if editing { t!("Edit shortcut") } else { t!("Add a non-Steam game") }, 20.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::button(ui, t, Some(icons::DOWNLOAD), t!("Import from Steam…"), w::Kind::Ghost, w::Size::Sm).on_hover_text(t!("The non-Steam games you added in the official Steam client")).clicked() {
+                    if !editing && w::button(ui, t, Some(icons::DOWNLOAD), t!("Import from Steam…"), w::Kind::Ghost, w::Size::Sm).on_hover_text(t!("The non-Steam games you added in the official Steam client")).clicked() {
                         import = true;
                     }
                 });
@@ -2246,6 +2255,20 @@ impl Library {
                 }
             });
             ui.add_space(6.0);
+            #[cfg(not(windows))]
+            {
+                ui.label(w::text_medium(t!("Working directory"), 12.5, t.text_dim));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut g.start_dir)
+                        .hint_text(t!("Defaults to the program folder")).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
+                    if w::button(ui, t, Some(icons::FOLDER), t!("Choose…"), w::Kind::Secondary, w::Size::Sm).clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        g.start_dir = path.display().to_string();
+                    }
+                });
+                ui.add_space(6.0);
+            }
             ui.label(w::text_medium(t!("Display name"), 12.5, t.text_dim));
             ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
             ui.add_space(6.0);
@@ -2253,8 +2276,9 @@ impl Library {
             ui.add(egui::TextEdit::singleline(&mut g.args).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let ok = !g.exe.trim().is_empty() && !g.name.trim().is_empty();
-                if ui.add_enabled_ui(ok, |ui| w::button(ui, t, Some(icons::PLUS), t!("Add to library"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                let ok = !g.exe.trim().trim_matches('"').trim().is_empty() && !g.name.trim().is_empty();
+                let label = if editing { t!("Save") } else { t!("Add to library") };
+                if ui.add_enabled_ui(ok, |ui| w::button(ui, t, (!editing).then_some(icons::PLUS), label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     add = true;
                 }
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -2263,16 +2287,23 @@ impl Library {
             });
         });
         if add {
-            let mut g = self.adding.take().unwrap();
-            if g.steam_app_id.is_none() && !ctx.local.steam_root.as_os_str().is_empty() {
-                g.fill_shortcut_metadata(&Self::account_shortcuts(ctx));
+            let game = self.adding.as_ref().unwrap().clone();
+            match self.save_shortcut(game) {
+                Ok(index) => {
+                    if !editing {
+                        ctx.toast(t!("{name} was added to your library", name = self.custom[index].name));
+                    }
+                    self.custom_selected = Some(index);
+                    self.selected = None;
+                    self.collections_view = None;
+                    self.adding = None;
+                    self.editing_shortcut = None;
+                }
+                Err(message) => ctx.toast(message),
             }
-            ctx.toast(t!("{name} was added to your library", name = g.name));
-            self.custom.push(g);
-            self.custom_selected = Some(self.custom.len() - 1);
-            self.selected = None;
-        } else if close {
+        } else if close || modal.should_close() {
             self.adding = None;
+            self.editing_shortcut = None;
         } else if import {
             self.adding = None;
             self.begin_shortcut_import(ctx);
@@ -2282,11 +2313,16 @@ impl Library {
     /// Steam's non-Steam games for this account, each with whether it's
     /// new here (not in Aurora's list yet).
     fn begin_shortcut_import(&mut self, ctx: &mut Ctx) {
-        if ctx.state.steam_id == 0 {
+        if !self.can_import_shortcuts(ctx) {
             ctx.toast(t!("Sign in to import your Steam shortcuts."));
             return;
         }
         self.importing = Some((ctx.state.steam_id, Self::account_shortcuts(ctx).into_iter().map(|s| (s, false)).collect()));
+    }
+
+    fn can_import_shortcuts(&self, ctx: &Ctx) -> bool {
+        let owner = ctx.state.steam_id;
+        owner != 0 && (!client::STANDALONE_ARM || (self.account == Some(owner) && ctx.state.account != "demo"))
     }
 
     fn account_shortcuts(ctx: &Ctx) -> Vec<local::shortcuts::Shortcut> {
@@ -2301,6 +2337,9 @@ impl Library {
     }
 
     pub(crate) fn steam_shortcuts(&self, ctx: &Ctx) -> Vec<(local::shortcuts::Shortcut, bool)> {
+        if !self.can_import_shortcuts(ctx) {
+            return Vec::new();
+        }
         Self::account_shortcuts(ctx).into_iter().map(|s| {
             let new = !self.custom.iter().any(|c| c.already_imported(&s));
             (s, new)
@@ -2696,13 +2735,40 @@ impl Library {
         }
     }
 
-    fn backfill_shortcuts(&mut self, ctx: &Ctx) {
-        if self.shortcuts_backfilled != Some(ctx.state.steam_id) && !ctx.local.steam_root.as_os_str().is_empty() && self.custom.iter().any(|g| g.steam_app_id.is_none() || g.start_dir.is_empty()) {
-            let shortcuts = Self::account_shortcuts(ctx);
-            for c in &mut self.custom {
-                c.fill_shortcut_metadata(&shortcuts);
+    fn cancel_shortcut_dialogs(&mut self) {
+        self.adding = None;
+        self.editing_shortcut = None;
+        self.importing = None;
+    }
+
+    fn matching_shortcuts(&self) -> Vec<usize> {
+        let query = crate::bigpicture::LibraryQuery::new(&self.search);
+        self.custom.iter().enumerate().filter_map(|(i, g)| query.matches(&g.name).then_some(i)).collect()
+    }
+
+    fn save_shortcut(&mut self, mut game: CustomGame) -> Result<usize, &'static str> {
+        game.normalize();
+        if game.exe.trim().is_empty() || game.name.is_empty() {
+            return Err(t!("Choose a program and enter a name."));
+        }
+        let target = self.editing_shortcut.map(|(i, _)| i);
+        if self.custom.iter().enumerate().any(|(i, g)| Some(i) != target && g.key() == game.key()) {
+            return Err(t!("Already imported"));
+        }
+        if let Some((index, original)) = self.editing_shortcut {
+            let previous = self.custom.get_mut(index).filter(|g| g.key() == original).ok_or(t!("No matching games"))?;
+            if self.running_shortcuts.lock().unwrap().contains_key(&original) {
+                return Err(t!("Running"));
             }
-            self.shortcuts_backfilled = Some(ctx.state.steam_id);
+            // A locally entered name has never been approved for plugin metadata.
+            if previous.name != game.name {
+                game.visible_import_owner = None;
+            }
+            *previous = game;
+            Ok(index)
+        } else {
+            self.custom.push(game);
+            Ok(self.custom.len() - 1)
         }
     }
 
@@ -2738,8 +2804,7 @@ impl Library {
         self.custom.len()
     }
 
-    pub(crate) fn shortcut_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
-        self.backfill_shortcuts(ctx);
+    pub(crate) fn shortcut_rows(&mut self, _ctx: &Ctx) -> Vec<ShortcutRow> {
         let running = self.running_shortcuts.lock().unwrap();
         self.custom.iter().map(|g| {
             let key = g.key();
@@ -2787,7 +2852,6 @@ impl Library {
     }
 
     fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        self.backfill_shortcuts(ctx);
         let Some(g) = self.custom.get(i).cloned() else {
             self.custom_selected = None;
             return;
@@ -2798,14 +2862,21 @@ impl Library {
             w::pill(ui, t!("Non-Steam game"), t.text_dim, t.raised);
             ui.label(w::text_bold(&g.name, 32.0, t.text));
             ui.label(w::text(&g.exe, 13.0, t.text_faint).monospace());
+            if !g.start_dir.is_empty() {
+                ui.label(w::text(format!("{} · {}", t!("Working directory"), g.start_dir), 13.0, t.text_dim));
+            }
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let running = self.running_shortcuts.lock().unwrap().contains_key(&g.key());
                 let label = if running { t!("Running") } else { t!("Play") };
                 if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
                     && !running && let Err(e) = self.launch_shortcut(g.key(), ui.ctx())
                 {
                     ctx.toast(e);
+                }
+                if ui.add_enabled_ui(!running, |ui| w::button(ui, t, None, t!("Edit shortcut"), w::Kind::Secondary, w::Size::Lg)).inner.clicked() {
+                    self.editing_shortcut = Some((i, g.key()));
+                    self.adding = Some(g.clone());
                 }
                 if let Some(dir) = std::path::Path::new(g.exe.trim().trim_matches('"')).parent() {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Browse local files"), w::Kind::Secondary, w::Size::Lg).clicked() {
@@ -5347,6 +5418,7 @@ impl crate::theme_renderer::LibraryHost for Library {
         } else if action == "library:collections" {
             self.toggle_collections_overview();
         } else if action == "add_game" {
+            self.editing_shortcut = None;
             self.adding = Some(CustomGame::default());
         } else if let Some(rest) = action.strip_prefix("navigate:") {
             if let Some((page, arg)) = rest.split_once(':') {
@@ -5506,9 +5578,10 @@ impl crate::theme_renderer::LibraryHost for Library {
         let group_by = if self.recent_order { themes::LibraryGrouping::LastPlayed } else { group_by };
         let items = self.filtered(ctx);
         let searching = !self.search.trim().is_empty();
+        let shortcuts = self.matching_shortcuts();
         let groups = self.sidebar_groups(&items, ctx, group_by, t!("All games"), !self.hide_collections && group_headers);
         let mut all_keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
-        if !self.custom.is_empty() {
+        if !shortcuts.is_empty() {
             all_keys.push("sys:non_steam".into());
         }
         let total_groups = all_keys.len();
@@ -5647,7 +5720,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                 });
                 ui.add_space(6.0);
             }
-            if !self.custom.is_empty() {
+            if !shortcuts.is_empty() {
                 let key = "sys:non_steam";
                 let mut open = true;
                 if group_headers {
@@ -5662,12 +5735,13 @@ impl crate::theme_renderer::LibraryHost for Library {
                     group_context_menu(&hresp, None, total_groups, &mut group_act);
                     ui.painter().rect_filled(hrect, CornerRadius::ZERO, w::mix(t.raised.gamma_multiply(0.45), t.surface_hover.gamma_multiply(0.55), hhover));
                     let mark = if open { "−" } else { "+" };
-                    let suffix = if show_counts { format!(" ({})", self.custom.len()) } else { String::new() };
+                    let suffix = if show_counts { format!(" ({})", shortcuts.len()) } else { String::new() };
                     let label = format!("{mark} {}{suffix}", t!("Non-Steam").to_uppercase());
                     ui.painter().text(pos2(hrect.left() + 4.0, hrect.center().y), Align2::LEFT_CENTER, label, w::font(11.5), w::mix(t.text_dim, t.text, hhover));
                 }
                 if open {
-                    for (i, g) in self.custom.iter().enumerate() {
+                    for &i in &shortcuts {
+                        let g = &self.custom[i];
                         let sel = self.custom_selected == Some(i);
                         let r = ui.add(egui::Button::selectable(sel, w::text(format!("{}  {}", icons::CONTROLLER, g.name), fs, t.text)).min_size(vec2(ui.available_width() - 4.0, row_h)));
                         if r.clicked() {
@@ -6072,12 +6146,10 @@ mod themed_library_tests {
         let selected = |id: u32, name: &str, hidden: bool| local::shortcuts::Shortcut {
             name: name.into(), app_id: id, exe: format!("/private/bin/{id}"), hidden, ..Default::default()
         };
-        let mut legacy: CustomGame = serde_json::from_str(r#"{"name":"Old","steam_app_id":80}"#).unwrap();
-        legacy.fill_shortcut_metadata(&[selected(80, "Old", false)]);
+        let legacy: CustomGame = serde_json::from_str(r#"{"name":"Old","steam_app_id":80}"#).unwrap();
         assert!(serde_json::to_value(&legacy).unwrap().get("visible_import_owner").is_none());
         library.custom.push(legacy);
-        let mut auto = CustomGame { name: "Other".into(), exe: "/private/bin/81".into(), ..Default::default() };
-        auto.fill_shortcut_metadata(&[selected(81, "Other", false)]);
+        let auto = CustomGame { steam_app_id: Some(81), name: "Other".into(), exe: "/private/bin/81".into(), ..Default::default() };
         assert_eq!(auto.steam_app_id, Some(81));
         library.custom.push(auto);
         library.import_shortcuts(vec![
@@ -6149,25 +6221,22 @@ mod themed_library_tests {
     }
 
     #[test]
-    fn legacy_shortcuts_match_by_options_and_preserve_existing_metadata() {
-        let mut game: CustomGame = serde_json::from_str(r#"{"name":"Saved","exe":"/bin/launcher","args":"--slot 2"}"#).unwrap();
-        let shortcuts = [1u32, 2].map(|n| local::shortcuts::Shortcut {
-            exe: "/bin/launcher".into(),
-            launch_options: format!("--slot {n}"),
-            app_id: 0x9000_0000 + n,
-            start_dir: format!("/games/{n}"),
-            ..Default::default()
-        });
-        let mut other = shortcuts[1].clone();
-        other.start_dir = "/elsewhere".into();
-        other.app_id += 1;
-        game.fill_shortcut_metadata(&[other.clone(), shortcuts[1].clone()]);
-        assert!(game.steam_app_id.is_none() && game.start_dir.is_empty());
-        game.fill_shortcut_metadata(&shortcuts);
-        assert_eq!(game.steam_app_id, Some(0x9000_0002));
-        assert_eq!(game.start_dir, "/games/2");
-        game.fill_shortcut_metadata(&[other]);
-        assert_eq!((game.steam_app_id, game.start_dir.as_str(), game.name.as_str()), (Some(0x9000_0002), "/games/2", "Saved"));
+    fn shortcut_edits_keep_profiles_and_filter_original_indices() {
+        let mut library = Library::default();
+        let first = CustomGame { name: "First".into(), exe: "/one".into(), ..Default::default() };
+        assert_eq!(library.save_shortcut(first), Ok(0));
+        let next = CustomGame { name: "花生".into(), exe: "\"/sd/My Games/花生\"".into(), ..Default::default() };
+        assert_eq!(library.save_shortcut(next), Ok(1));
+        library.search = "huasheng".into();
+        assert_eq!(library.matching_shortcuts(), [1]);
+        let mut edited = library.custom[1].clone();
+        assert_eq!(edited.exe, "/sd/My Games/花生");
+        assert_eq!(edited.steam_app_id, None);
+        library.editing_shortcut = Some((1, edited.key()));
+        edited.start_dir = "data files".into();
+        assert_eq!(library.save_shortcut(edited.clone()), Ok(1));
+        assert!(library.save_shortcut(edited).is_err());
+        assert_eq!(library.custom.len(), 2);
     }
 
     #[test]
@@ -6365,6 +6434,17 @@ mod themed_library_tests {
             (3, "Local only".into(), 250),
             (1, "Account name".into(), 200),
         ]);
+    }
+
+    #[test]
+    fn automatic_update_priority_keeps_libraries_and_tie_order() {
+        let mut lib = Library::default();
+        lib.set_game_auto_update(4, 2);
+        lib.set_game_auto_update(2, 2);
+        lib.set_game_auto_update(1, 0);
+        let mut due = [(3, "sd".into()), (4, "main".into()), (1, "main".into()), (2, "sd".into())];
+        lib.prioritize_updates(&mut due);
+        assert_eq!(due, [(4, "main".into()), (2, "sd".into()), (3, "sd".into()), (1, "main".into())]);
     }
 
     #[test]
@@ -6625,6 +6705,14 @@ impl Library {
     pub(crate) fn set_game_overlay(&mut self, id: AppId, enabled: bool) {
         self.games.entry(id).or_default().overlay_on = enabled;
         client::set_app_overlay(id, enabled);
+    }
+
+    pub(crate) fn game_launch_options(&self, id: AppId) -> &str {
+        self.games.get(&id).map_or("", |game| game.args.as_str())
+    }
+
+    pub(crate) fn set_game_launch_options(&mut self, id: AppId, args: String) {
+        self.games.entry(id).or_default().args = args;
     }
 
     pub(crate) fn set_game_auto_update(&mut self, id: AppId, mode: u8) {

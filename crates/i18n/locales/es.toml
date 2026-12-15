@@ -3346,3 +3346,7 @@
 "io: {detail}" = "Error de E/S: {detail}"
 "bad message: {detail}" = "Mensaje no válido: {detail}"
 "could not encrypt password: {detail}" = "No se pudo cifrar la contraseña: {detail}"
+"Edit shortcut" = "Editar acceso directo"
+"Working directory" = "Directorio de trabajo"
+"Defaults to the program folder" = "Por defecto se usa la carpeta del programa"
+"Choose a program and enter a name." = "Elige un programa y escribe un nombre."
