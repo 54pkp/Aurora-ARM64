@@ -25,6 +25,7 @@ struct Directory {
     mount: u64,
     device: u64,
     inode: u64,
+    subvolumes: bool,
 }
 
 impl Directory {
@@ -48,7 +49,7 @@ impl Directory {
             &fs::read_link(fd_path(&file)).map_err(|_| StorageError::IdentityUnknown)?,
         )?;
         let info = fs::read(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(|_| StorageError::IdentityUnknown)?;
-        Ok(Some(Self { file, mount: mount::fd_mount_id(&info)?, device: meta.dev(), inode: meta.ino() }))
+        Ok(Some(Self { file, mount: mount::fd_mount_id(&info)?, device: meta.dev(), inode: meta.ino(), subvolumes: false }))
     }
 
     fn child(&self, name: &str, canonical: &Path) -> Result<Option<Self>, StorageError> {
@@ -60,9 +61,10 @@ impl Directory {
     }
 
     fn read_child(&self, name: &str, canonical: &Path) -> Result<Option<Self>, StorageError> {
-        let child = Self::open(&fd_path(&self.file).join(name), &canonical.join(name))?;
-        if let Some(child) = &child {
-            mount::check_child((self.mount, self.device), (child.mount, child.device))?;
+        let mut child = Self::open(&fd_path(&self.file).join(name), &canonical.join(name))?;
+        if let Some(child) = &mut child {
+            mount::check_child((self.mount, self.device), (child.mount, child.device), self.subvolumes)?;
+            child.subvolumes = self.subvolumes;
         }
         Ok(child)
     }
@@ -129,26 +131,27 @@ pub fn recheck(root: &Path, expected: Option<&LibraryId>) -> Result<CheckedLibra
 }
 
 fn identify(root: &Path) -> Result<(LibraryId, Directory), StorageError> {
-    let (id, apps) = read_identity(root, mount::mount_point)?;
+    let (id, apps) = read_identity(root, mount::Access::Write)?;
     apps.writable()?;
     Ok((id, apps))
 }
 
-fn read_identity(
-    root: &Path, lookup: fn(&[u8], u64) -> Result<Vec<u8>, StorageError>,
-) -> Result<(LibraryId, Directory), StorageError> {
+fn read_identity(root: &Path, access: mount::Access) -> Result<(LibraryId, Directory), StorageError> {
     if !valid_root(root) {
         return Err(StorageError::UnsafeDirectory);
     }
     let canonical = fs::canonicalize(root).map_err(io_error)?;
-    let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
-    let apps = base.read_child("steamapps", &canonical)?.ok_or(StorageError::Unavailable)?;
+    let mut base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
     let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
-    let mount_point = PathBuf::from(OsString::from_vec(lookup(&table, base.mount)?));
+    let entry = mount::mount_entry(&table, base.mount, access)?;
+    let subvolumes = entry.subvolumes();
+    let mount_point = PathBuf::from(OsString::from_vec(entry.point));
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| StorageError::IdentityUnknown)?;
     if boot.trim().is_empty() || !canonical.starts_with(&mount_point) {
         return Err(StorageError::IdentityUnknown);
     }
+    base.subvolumes = subvolumes;
+    let apps = base.read_child("steamapps", &canonical)?.ok_or(StorageError::Unavailable)?;
     #[cfg(target_env = "gnu")]
     let unique_mount = unique_mount(&base.file);
     #[cfg(not(target_env = "gnu"))]
@@ -164,6 +167,7 @@ fn read_identity(
         device: base.device,
         root_inode: base.inode,
         apps_inode: apps.inode,
+        apps_device: Some(apps.device),
     };
     Ok((id, apps))
 }
@@ -173,7 +177,7 @@ fn read_identity(
 #[cfg(target_arch = "aarch64")]
 impl LibraryId {
     pub fn for_launch(root: &Path) -> Result<Self, StorageError> {
-        let (id, _) = read_identity(root, mount::read_mount_point)?;
+        let (id, _) = read_identity(root, mount::Access::Launch)?;
         mount::check_location(&id.canonical, &id.mount_point, None)?;
         Ok(id)
     }
@@ -185,7 +189,7 @@ impl LibraryId {
         if install_dir != self.root.join("steamapps/common").join(folder) {
             return Err(StorageError::UnsafeDirectory);
         }
-        let (current, apps) = read_identity(&self.root, mount::read_mount_point)?;
+        let (current, apps) = read_identity(&self.root, mount::Access::Launch)?;
         self.check(&self.root, &current)?;
         mount::check_location(&current.canonical, &current.mount_point, Some(&self.mount_point))?;
         let parent = current.canonical.join("steamapps");
@@ -257,16 +261,26 @@ pub fn register_restore_library(root: &Path) -> Result<LibraryId, StorageError> 
         return Err(StorageError::UnsafeDirectory);
     }
     let canonical = fs::canonicalize(root).map_err(io_error)?;
-    let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
+    let mut base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
     let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
-    let point = PathBuf::from(OsString::from_vec(mount::mount_point(&table, base.mount)?));
+    let entry = mount::mount_entry(&table, base.mount, mount::Access::Write)?;
+    let subvolumes = entry.subvolumes();
+    let point = PathBuf::from(OsString::from_vec(entry.point));
     mount::check_location(&canonical, &point, None)?;
-    if base.child("steamapps", &canonical)?.is_none() {
+    base.subvolumes = subvolumes;
+    let mut apps = base.child("steamapps", &canonical)?;
+    if apps.is_none() {
         base.writable()?;
         fs::create_dir(fd_path(&base.file).join("steamapps")).map_err(io_error)?;
+        apps = base.child("steamapps", &canonical)?;
     }
     let (id, _) = preview(root, Some(&point))?;
-    if id.canonical != canonical || id.mount != base.mount || id.device != base.device || id.root_inode != base.inode {
+    if id.canonical != canonical
+        || id.mount != base.mount
+        || id.device != base.device
+        || id.root_inode != base.inode
+        || apps.as_ref().is_none_or(|a| id.apps_inode != a.inode || id.apps_device != Some(a.device))
+    {
         return Err(StorageError::LibraryChanged);
     }
     crate::remember_install_location(&id)?;
@@ -288,10 +302,13 @@ impl BackupFolder {
             return Err(StorageError::UnsafeDirectory);
         }
         let canonical = fs::canonicalize(root).map_err(io_error)?;
-        let base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
+        let mut base = Directory::open(&canonical, &canonical)?.ok_or(StorageError::Unavailable)?;
         let table = fs::read("/proc/self/mountinfo").map_err(|_| StorageError::IdentityUnknown)?;
-        let point = PathBuf::from(OsString::from_vec(mount::mount_point(&table, base.mount)?));
+        let entry = mount::mount_entry(&table, base.mount, mount::Access::Write)?;
+        let subvolumes = entry.subvolumes();
+        let point = PathBuf::from(OsString::from_vec(entry.point));
         mount::check_location(&canonical, &point, None)?;
+        base.subvolumes = subvolumes;
         base.writable()?;
         Ok(Self { root: root.to_owned(), dir: std::sync::Arc::new(base.file) })
     }

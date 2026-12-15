@@ -2,6 +2,9 @@
 
 use super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::input::Press;
+use super::system::power::{
+    ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
+};
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
 use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -15,10 +18,15 @@ const OPEN_SECS: f32 = 0.28;
 enum View {
     Main,
     Power,
+    /// Lock/sleep/restart/shut down live on their own page so the existing
+    /// Power page keeps its rows and Back visible. No host action lives in
+    /// the in-game drawing, which has no launcher session.
+    SystemPower,
     ConfirmLeave { from_power: bool },
     ConfirmQuit,
     ConfirmStop(AppId),
     ConfirmSignOut,
+    ConfirmSystem(PowerAction),
 }
 
 impl View {
@@ -27,7 +35,8 @@ impl View {
             Self::Main => None,
             Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
             Self::ConfirmLeave { from_power: true } => Some(Self::Power),
-            Self::ConfirmQuit | Self::ConfirmSignOut => Some(Self::Power),
+            Self::ConfirmQuit | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
+            Self::ConfirmSystem(_) => Some(Self::SystemPower),
         }
     }
 
@@ -37,6 +46,7 @@ impl View {
             Self::ConfirmQuit => menu_id("confirm-quit"),
             Self::ConfirmSignOut => menu_id("confirm-signout"),
             Self::ConfirmStop(id) => Id::unique(("bp-stop", id)),
+            Self::ConfirmSystem(action) => Id::unique(("bp-system", action)),
             _ => return None,
         })
     }
@@ -44,7 +54,7 @@ impl View {
     fn default_item(self) -> Id {
         menu_id(match self {
             Self::Main => "home",
-            Self::Power => "back",
+            Self::Power | Self::SystemPower => "back",
             _ => "cancel",
         })
     }
@@ -52,11 +62,20 @@ impl View {
 
 /// Bind the visible question to the account and game that were shown.
 /// A changed download warning must also be seen before it can be accepted.
+/// A system action is additionally bound to the current availability, so a
+/// capability/authorization change revokes an old prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Review {
     account: SteamId,
     playing: Option<AppId>,
     quit_download: Option<AppId>,
+    power: Option<PowerReview>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PowerReview {
+    action: PowerAction,
+    availability: Option<Availability>,
 }
 
 // Review exactly the item named in the warning, not progress or queue length.
@@ -126,6 +145,23 @@ impl Menu {
         self.stick = 0.0;
     }
 
+    /// Leave the current view for its parent. The system submenu and its
+    /// prompts remember the row that opened them; existing confirmations keep
+    /// their default-item behaviour. Returns false from Main (drawer closes).
+    fn leave_to_parent(&mut self) -> bool {
+        let Some(parent) = self.view.parent() else { return false };
+        let restore = match self.view {
+            View::ConfirmSystem(action) => Some(power_row_id(action)),
+            View::SystemPower => Some(menu_id("system")),
+            _ => None,
+        };
+        self.set_view(parent);
+        if let Some(id) = restore {
+            self.focus.current = Some(id);
+        }
+        true
+    }
+
     fn on_confirm(&self) -> bool {
         self.view.confirm_id().is_some_and(|id| self.focus.current == Some(id))
     }
@@ -182,10 +218,12 @@ impl Menu {
             return false;
         }
         self.cancelled = true;
-        if let Some(parent) = self.view.parent().filter(|_| self.view != View::Power) {
-            self.set_view(parent);
-        } else {
+        // Outside clicks close the drawer from the top-level pages; a
+        // confirmation or the system submenu only steps back one layer.
+        if matches!(self.view, View::Main | View::Power | View::SystemPower) {
             self.closing = Some(now);
+        } else {
+            self.leave_to_parent();
         }
         true
     }
@@ -195,7 +233,12 @@ impl Menu {
     }
 
     pub(super) fn blur(&mut self) {
-        self.set_view(if self.view.confirm_id().is_some() { self.view.parent().unwrap() } else { self.view });
+        if self.view.confirm_id().is_some() {
+            self.leave_to_parent();
+        } else {
+            // Safe default on focus loss outside a prompt (unchanged).
+            self.set_view(self.view);
+        }
         self.cancelled = true;
     }
 
@@ -206,6 +249,13 @@ impl Menu {
         }
         let invalid = match self.view {
             View::ConfirmStop(id) => state.playing != Some(id),
+            View::ConfirmSystem(action) => {
+                in_game
+                    || state.power.is_none_or(|power| {
+                        power.action != action
+                            || !power.availability.is_some_and(Availability::is_available)
+                    })
+            }
             _ => in_game,
         };
         if invalid || self.reviewed.is_some_and(|old| old != state) {
@@ -247,8 +297,7 @@ impl Menu {
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
-                    if let Some(parent) = self.view.parent() {
-                        self.set_view(parent);
+                    if self.leave_to_parent() {
                         self.cancelled = true;
                     } else {
                         self.closing = Some(now);
@@ -301,11 +350,31 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_height));
     ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, t.surface_hover));
 
-    let download = if menu.view == View::ConfirmQuit { quit_download(&f.app.state) } else { None };
+    // Capability queries only run when this page is reachable; a snapshot is
+    // read-only and never starts a bus operation by itself.
+    let mut power = bp.power.snapshot();
+    if menu.view == View::SystemPower && power.supported && !power.loading && power.capabilities.is_none() {
+        bp.power.probe();
+        power = bp.power.snapshot();
+    }
+    let download = match menu.view {
+        View::ConfirmQuit => quit_download(&f.app.state),
+        // Locking the session does not interrupt a download, so it neither
+        // warns nor binds the confirmation to download state.
+        View::ConfirmSystem(action) if action != PowerAction::Lock => quit_download(&f.app.state),
+        _ => None,
+    };
+    let power_review = match menu.view {
+        View::ConfirmSystem(action) => {
+            Some(PowerReview { action, availability: power.confirm_availability(action) })
+        }
+        _ => None,
+    };
     let ready = menu.review(Review {
         account: f.app.state.steam_id,
         playing: f.app.state.playing,
         quit_download: download,
+        power: power_review,
     }, bp.in_game());
     let cancelled = std::mem::take(&mut menu.cancelled);
     let active = !cancelled && focused && menu.closing.is_none();
@@ -334,8 +403,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     let mut action = match menu.view {
         View::Main => main_rows(&mut rows, &f.app.state),
-        View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game()),
-        view => confirm_rows(&mut rows, f, view, download, ready && dir.is_none(), press.then_some(previous).flatten()),
+        View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game(), &power),
+        View::SystemPower => system_power_rows(&mut rows, &power),
+        view => confirm_rows(
+            &mut rows,
+            f,
+            view,
+            download,
+            ready && dir.is_none(),
+            press.then_some(previous).flatten(),
+            &power,
+        ),
     };
     if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
         action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
@@ -378,7 +456,32 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     match action.filter(|_| active) {
         Some(MenuAction::View(view)) => {
+            if view == View::SystemPower {
+                bp.power.probe();
+            }
+            if matches!(view, View::ConfirmSystem(_)) {
+                bp.power.clear_outcome();
+            }
+            // Cancel/blur/stale paths derive the restored row from the view.
             menu.set_view(view);
+            ui.ctx().request_repaint();
+        }
+        Some(MenuAction::Cancel) => {
+            menu.leave_to_parent();
+            ui.ctx().request_repaint();
+        }
+        Some(MenuAction::System(action)) => {
+            if !bp.power.perform(action) {
+                // The snapshot changed between review and dispatch, or a
+                // request is already in flight. Never execute a stale confirm;
+                // refresh the page instead.
+                bp.power.probe();
+            }
+            // Keep focus on the action row while the request is pending and
+            // after its result arrives; backing out to Power restores the
+            // System power entry.
+            menu.set_view(View::SystemPower);
+            menu.focus.current = Some(power_row_id(action));
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Tab(tab)) => {
@@ -426,11 +529,22 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if active && menu.closing.is_some() {
         ui.ctx().request_repaint();
     }
+    if matches!(menu.view, View::SystemPower | View::ConfirmSystem(_))
+        && (power.loading || power.in_flight.is_some())
+    {
+        // The power worker cannot paint; poll only while a result is pending.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
     bp.menu = Some(menu);
 }
 
 enum MenuAction {
     View(View),
+    /// Leave the current page/prompt for its parent, restoring remembered
+    /// focus (used by Cancel and the System power page's Back row).
+    Cancel,
+    /// Queue a user-confirmed system action.
+    System(PowerAction),
     Tab(Tab),
     Page(Page),
     QuickAccess,
@@ -522,7 +636,81 @@ fn footer_exit(rows: &mut DrawerRows<'_>, in_game: bool) -> bool {
     rows.button(menu_id("leave"), icon, label, "", false)
 }
 
-fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Option<MenuAction> {
+fn power_action_label(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => t!("Lock"),
+        PowerAction::Sleep => t!("Sleep"),
+        PowerAction::Restart => t!("Restart"),
+        PowerAction::ShutDown => t!("Shut down"),
+    }
+}
+
+fn power_action_icon(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => icons::LOCK,
+        PowerAction::Sleep => icons::CLOCK,
+        PowerAction::Restart => icons::REFRESH,
+        PowerAction::ShutDown => icons::POWER,
+    }
+}
+
+fn power_row_id(action: PowerAction) -> Id {
+    menu_id(match action {
+        PowerAction::Lock => "sys-lock",
+        PowerAction::Sleep => "sys-sleep",
+        PowerAction::Restart => "sys-restart",
+        PowerAction::ShutDown => "sys-shut-down",
+    })
+}
+
+fn power_question(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => t!("Lock this session?"),
+        PowerAction::Sleep => t!("Put this device to sleep?"),
+        PowerAction::Restart => t!("Restart this device?"),
+        PowerAction::ShutDown => t!("Shut down this device?"),
+    }
+}
+
+fn power_consequence(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => t!("The system will be asked to lock this session."),
+        PowerAction::Sleep => t!("The device will sleep until you wake it."),
+        PowerAction::Restart => t!("All apps and games will close and the device will restart."),
+        PowerAction::ShutDown => t!("All apps and games will close and the device will turn off."),
+    }
+}
+
+// These are the only user-visible causes. A refusal is never described as a
+// completed action and never suggests bypassing polkit or inhibitors.
+fn blocked_reason(blocked: Blocked) -> &'static str {
+    match blocked {
+        Blocked::Unsupported => t!("This device does not support this action."),
+        Blocked::LockUnsupported => t!("This session does not support screen locking."),
+        Blocked::NotPermitted => t!("System policy does not allow this action."),
+        Blocked::Inhibited => t!("Another program is blocking this action."),
+        Blocked::NoSession => t!("Aurora is not running in a login session."),
+        Blocked::LoginUnavailable => t!("The system login service is not available."),
+        Blocked::Timeout => t!("The system did not respond in time."),
+        Blocked::Unknown => t!("The system returned an unexpected reply."),
+    }
+}
+
+fn failure_reason(failure: Failure) -> &'static str {
+    match failure {
+        Failure::Blocked(blocked) => blocked_reason(blocked),
+        Failure::AuthorizationRequired => {
+            t!("Administrator authorization is required, but no authorization prompt is available.")
+        }
+        Failure::AuthorizationCancelled => t!("Authorization was cancelled."),
+        Failure::NotAuthorized => {
+            t!("The system refused the request. Authorization may be required, or another program may be blocking it.")
+        }
+        Failure::Failed => t!("The system could not complete the request."),
+    }
+}
+
+fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &PowerStatus) -> Option<MenuAction> {
     rows.heading(t!("Power"));
     if in_game {
         // The overlay owns no desktop window or login session.
@@ -538,12 +726,75 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Optio
         ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::View(View::ConfirmLeave { from_power: true })),
         ("fullscreen", icons::MONITOR, t!("Fullscreen"), false, MenuAction::Fullscreen),
         ("signout", icons::SIGN_OUT, t!("Sign out of account"), true, MenuAction::View(View::ConfirmSignOut)),
-        ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
-        ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
     ] {
         let value = if key == "fullscreen" { fullscreen } else { "" };
         if rows.button(menu_id(key), icon, label, value, danger) {
             action = Some(result);
+        }
+    }
+    // Host power actions are separate from quitting Aurora and only exist
+    // where a Linux logind implementation is compiled in.
+    if power.supported {
+        rows.separator();
+        if rows.button(menu_id("system"), icons::POWER, t!("System power"), icons::CARET_RIGHT, false) {
+            action = Some(MenuAction::View(View::SystemPower));
+        }
+    }
+    for (key, icon, label, danger, result) in [
+        ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
+        ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
+    ] {
+        if rows.button(menu_id(key), icon, label, "", danger) {
+            action = Some(result);
+        }
+    }
+    action
+}
+
+fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<MenuAction> {
+    rows.heading(t!("System power"));
+    let mut action = None;
+    // Back is first and default-focused: reasons and outcome notes can make
+    // this page taller than one viewport at large UI scales.
+    if rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false) {
+        action = Some(MenuAction::Cancel);
+    }
+    if power.in_flight.is_some() {
+        rows.note(t!("Waiting for the system…"));
+    } else if power.loading || power.capabilities.is_none() {
+        rows.note(t!("Checking what system power actions are available…"));
+    } else {
+        match power.outcome {
+            Some(PowerOutcome::Accepted(_)) => rows.note(t!("Request sent.")),
+            Some(PowerOutcome::Failed(_, failure)) => {
+                rows.note(&t!("The request was not completed: {reason}", reason = failure_reason(failure)));
+            }
+            None => {}
+        }
+    }
+    if power.loading {
+        return action;
+    }
+    let Some(capabilities) = &power.capabilities else { return action };
+    let values = POWER_ACTIONS.map(|action| capabilities.actions[action.index()]);
+    let all_blocked_alike = values.first().copied().filter(|first| {
+        matches!(first, Availability::Blocked(_)) && values.iter().all(|value| value == first)
+    });
+    if let Some(Availability::Blocked(blocked)) = all_blocked_alike {
+        // A bus/login failure applies to every row; say it once.
+        rows.note(blocked_reason(blocked));
+        return action;
+    }
+    for kind in POWER_ACTIONS {
+        if capabilities.actions[kind.index()].is_available()
+            && rows.button(power_row_id(kind), power_action_icon(kind), power_action_label(kind), "", false)
+        {
+            action = Some(MenuAction::View(View::ConfirmSystem(kind)));
+        }
+    }
+    for kind in POWER_ACTIONS {
+        if let Availability::Blocked(blocked) = capabilities.actions[kind.index()] {
+            rows.note(&t!("{action} isn't available: {reason}", action = power_action_label(kind), reason = blocked_reason(blocked)));
         }
     }
     action
@@ -551,6 +802,7 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool) -> Optio
 
 fn confirm_rows(
     rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, download: Option<AppId>, ready: bool, pressed: Option<Id>,
+    power: &PowerStatus,
 ) -> Option<MenuAction> {
     let (title, label, icon, action) = match view {
         View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
@@ -558,6 +810,9 @@ fn confirm_rows(
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
         View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
         View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
+        View::ConfirmSystem(action) => {
+            (power_question(action), power_action_label(action), power_action_icon(action), MenuAction::System(action))
+        }
         _ => unreachable!(),
     };
     rows.heading(title);
@@ -576,6 +831,18 @@ fn confirm_rows(
                 rows.note(t!("To switch accounts, sign out and choose another account on the sign-in screen."));
             }
         }
+        (View::ConfirmSystem(action), _) => {
+            rows.note(power_consequence(action));
+            if power.confirm_availability(action) == Some(Availability::Challenge) {
+                rows.note(t!("The system may ask you to authorize this action."));
+            }
+            if download.is_some() && action != PowerAction::Lock {
+                rows.note(t!("A download is in progress. It may be interrupted."));
+            }
+            if matches!(action, PowerAction::Restart | PowerAction::ShutDown) && f.app.state.playing.is_some() {
+                rows.note(t!("A game is running. It will be closed."));
+            }
+        }
         _ => {}
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -589,7 +856,7 @@ fn confirm_rows(
     rows.button_text(rect, icon, label, "", rows.theme.danger);
     let tapped = hit.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let confirm = ready && hit.activated && (tapped || pressed == Some(id));
-    if cancel { view.parent().map(MenuAction::View) } else { confirm.then_some(action) }
+    if cancel { Some(MenuAction::Cancel) } else { confirm.then_some(action) }
 }
 
 fn user_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_>, rect: Rect, clip: Rect, active: bool) -> bool {
@@ -1046,6 +1313,7 @@ fn offline_pad_reaches_settings_and_game_details() {
             let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
             let mut nav = Some(menu.take_navigation(active));
             let mut action = None;
+            let power = bp.power.snapshot();
             let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let clip = Rect::from_min_max(clip.min, menu_footer(panel, s, menu.view).right_top());
                 let (dir, press) = nav.take().unwrap_or_default();
@@ -1057,7 +1325,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                 };
                 let picked = match menu.view {
                     View::Main => main_rows(&mut rows, state),
-                    View::Power => power_rows(&mut rows, false, false),
+                    View::Power => power_rows(&mut rows, false, false, &power),
                     _ => panic!("unexpected confirmation"),
                 };
                 if let Some(picked) = picked {
@@ -1171,14 +1439,25 @@ mod power_tests {
     use super::*;
     use std::time::Duration;
 
-    const STATE: Review = Review { account: 7, playing: Some(42), quit_download: None };
+    const STATE: Review = Review { account: 7, playing: Some(42), quit_download: None, power: None };
+
+    fn review_for(view: View) -> Review {
+        let power = match view {
+            View::ConfirmSystem(action) => {
+                Some(PowerReview { action, availability: Some(Availability::Ready) })
+            }
+            _ => None,
+        };
+        Review { power, ..STATE }
+    }
 
     fn shown(view: View) -> Menu {
+        let state = review_for(view);
         let mut m = Menu::new(0.0);
         m.set_view(view);
         assert_eq!(m.focus.current, Some(menu_id("cancel")));
-        assert!(!m.review(STATE, false));
-        assert!(m.review(STATE, false));
+        assert!(!m.review(state, false));
+        assert!(m.review(state, false));
         m.focus.current = view.confirm_id();
         m
     }
@@ -1374,5 +1653,204 @@ mod power_tests {
         assert!(m.cancelled);
         let mut m = shown(View::ConfirmStop(42));
         assert!(m.review(STATE, true));
+    }
+
+    #[test]
+    fn system_power_views_have_safe_defaults_and_parents() {
+        assert_eq!(View::SystemPower.parent(), Some(View::Power));
+        assert_eq!(View::SystemPower.default_item(), menu_id("back"));
+        let mut ids = std::collections::HashSet::new();
+        for action in POWER_ACTIONS {
+            let view = View::ConfirmSystem(action);
+            assert_eq!(view.parent(), Some(View::SystemPower));
+            assert_eq!(view.default_item(), menu_id("cancel"));
+            assert!(view.confirm_id().is_some());
+            assert!(ids.insert(view.confirm_id().unwrap()), "each system action needs its own confirm id");
+        }
+        assert_eq!(ids.len(), POWER_ACTIONS.len());
+    }
+
+    #[test]
+    fn system_confirmation_needs_a_fresh_ready_capability() {
+        for action in POWER_ACTIONS {
+            let view = View::ConfirmSystem(action);
+            let ready = Review {
+                power: Some(PowerReview { action, availability: Some(Availability::Ready) }),
+                ..STATE
+            };
+            let challenge = Review {
+                power: Some(PowerReview { action, availability: Some(Availability::Challenge) }),
+                ..STATE
+            };
+            let blocked = Review {
+                power: Some(PowerReview { action, availability: Some(Availability::Blocked(Blocked::NotPermitted)) }),
+                ..STATE
+            };
+            let loading = Review {
+                power: Some(PowerReview { action, availability: None }),
+                ..STATE
+            };
+            let mut m = Menu::new(0.0);
+            m.set_view(view);
+            // One draw separates the question from confirmation.
+            assert!(!m.review(ready, false));
+            assert!(m.review(ready, false));
+            // A changed capability revokes the prompt and restores the row.
+            assert!(!m.review(challenge, false));
+            assert!(m.cancelled);
+            assert_eq!(m.view, View::SystemPower);
+            assert_eq!(m.focus.current, Some(power_row_id(action)));
+            for invalid in [blocked, loading] {
+                let mut m = Menu::new(0.0);
+                m.set_view(view);
+                assert!(!m.review(invalid, false));
+                assert!(m.cancelled && m.view == View::SystemPower);
+                assert_eq!(m.focus.current, Some(power_row_id(action)));
+            }
+            // The in-game layer never owns host power.
+            let mut m = Menu::new(0.0);
+            m.set_view(view);
+            assert!(!m.review(ready, true));
+            assert!(m.cancelled && m.view == View::SystemPower);
+            // Another action's capability cannot satisfy this prompt.
+            let other = if action == PowerAction::Lock { PowerAction::Sleep } else { PowerAction::Lock };
+            let mismatch = Review {
+                power: Some(PowerReview { action: other, availability: Some(Availability::Ready) }),
+                ..STATE
+            };
+            let mut m = Menu::new(0.0);
+            m.set_view(view);
+            assert!(!m.review(mismatch, false));
+            assert!(m.cancelled && m.view == View::SystemPower);
+        }
+    }
+
+    #[test]
+    fn system_confirm_cancel_and_blur_restore_the_opening_row() {
+        for action in POWER_ACTIONS {
+            let state = Review {
+                power: Some(PowerReview { action, availability: Some(Availability::Ready) }),
+                ..STATE
+            };
+            let open = |m: &mut Menu| {
+                m.set_view(View::Power);
+                m.set_view(View::SystemPower);
+                m.set_view(View::ConfirmSystem(action));
+                assert!(!m.review(state, false));
+                assert!(m.review(state, false));
+                m.focus.current = m.view.confirm_id();
+            };
+            // B returns to the action row; a second back restores the System
+            // power entry on the Power page.
+            let mut m = Menu::new(0.0);
+            open(&mut m);
+            assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
+            assert_eq!(m.view, View::SystemPower);
+            assert_eq!(m.focus.current, Some(power_row_id(action)));
+            assert!(m.cancelled && m.closing.is_none());
+            assert!(m.input(&[(Press::B, false)], 2.0) == Outcome::None);
+            assert_eq!(m.view, View::Power);
+            assert_eq!(m.focus.current, Some(menu_id("system")));
+            assert!(m.closing.is_none());
+            // Blur behaves like cancel for the prompt.
+            let mut m = Menu::new(0.0);
+            open(&mut m);
+            m.blur();
+            assert_eq!(m.view, View::SystemPower);
+            assert_eq!(m.focus.current, Some(power_row_id(action)));
+            assert!(m.cancelled);
+            // Outside click steps back one layer from a prompt, but closes the
+            // drawer from the System power page like the Power page.
+            let mut m = Menu::new(0.0);
+            open(&mut m);
+            assert!(m.dismiss_outside(3.0));
+            assert_eq!(m.view, View::SystemPower);
+            assert_eq!(m.focus.current, Some(power_row_id(action)));
+            assert!(m.closing.is_none());
+            let mut m = Menu::new(0.0);
+            m.set_view(View::Power);
+            m.set_view(View::SystemPower);
+            assert!(m.dismiss_outside(4.0));
+            assert_eq!(m.closing, Some(4.0));
+        }
+    }
+
+    #[test]
+    fn system_confirm_cancels_without_leaking_a_release() {
+        for action in POWER_ACTIONS {
+            for key in [Press::B, Press::Guide, Press::Start] {
+                let state = Review {
+                    power: Some(PowerReview { action, availability: Some(Availability::Ready) }),
+                    ..STATE
+                };
+                let mut m = Menu::new(0.0);
+                m.set_view(View::ConfirmSystem(action));
+                assert!(!m.review(state, false));
+                assert!(m.review(state, false));
+                m.focus.current = m.view.confirm_id();
+                assert!(m.capture_pad(Press::A));
+                m.input(&[(key, false)], 1.0);
+                m.input(&[(Press::A, false)], 1.0);
+                assert!(m.cancelled);
+                assert_eq!(m.view, View::SystemPower);
+                assert_eq!(m.focus.current, Some(power_row_id(action)));
+                assert!(!m.release_pad(Some(Duration::from_millis(50))));
+                assert_eq!(m.take_navigation(false), (None, false));
+            }
+        }
+    }
+
+    #[test]
+    fn download_and_game_changes_revoke_a_system_confirmation() {
+        for action in [PowerAction::Sleep, PowerAction::Restart, PowerAction::ShutDown] {
+            let base = |download, playing| Review {
+                playing,
+                quit_download: download,
+                power: Some(PowerReview { action, availability: Some(Availability::Ready) }),
+                ..STATE
+            };
+            let mut m = Menu::new(0.0);
+            m.set_view(View::ConfirmSystem(action));
+            assert!(!m.review(base(Some(7), Some(42)), false));
+            assert!(m.review(base(Some(7), Some(42)), false));
+            // A different download item revokes the old prompt.
+            assert!(!m.review(base(Some(8), Some(42)), false));
+            assert!(m.cancelled && m.view == View::SystemPower);
+            assert_eq!(m.focus.current, Some(power_row_id(action)));
+            // A game starting or ending revokes it too.
+            let mut m = Menu::new(0.0);
+            m.set_view(View::ConfirmSystem(action));
+            assert!(!m.review(base(None, Some(42)), false));
+            assert!(m.review(base(None, Some(42)), false));
+            assert!(!m.review(base(None, None), false));
+            assert!(m.cancelled && m.view == View::SystemPower);
+        }
+    }
+
+    #[test]
+    fn system_confirm_rejects_stale_pad_release_like_existing_prompts() {
+        let ready = Review {
+            power: Some(PowerReview { action: PowerAction::Restart, availability: Some(Availability::Ready) }),
+            ..STATE
+        };
+        let mut m = Menu::new(0.0);
+        m.set_view(View::ConfirmSystem(PowerAction::Restart));
+        assert!(!m.review(ready, false));
+        assert!(m.review(ready, false));
+        m.focus.current = m.view.confirm_id();
+        assert!(m.capture_pad(Press::A));
+        assert!(!m.release_pad(Some(Duration::from_millis(651))));
+        assert!(m.capture_pad(Press::A));
+        assert!(m.release_pad(Some(Duration::from_millis(120))));
+        // A capability change between press and release revokes the prompt.
+        assert!(m.capture_pad(Press::A));
+        let changed = Review {
+            power: Some(PowerReview { action: PowerAction::Restart, availability: Some(Availability::Challenge) }),
+            ..STATE
+        };
+        assert!(!m.review(changed, false));
+        assert!(m.cancelled);
+        assert!(!m.release_pad(Some(Duration::from_millis(20))));
+        assert_eq!(m.focus.current, Some(power_row_id(PowerAction::Restart)));
     }
 }

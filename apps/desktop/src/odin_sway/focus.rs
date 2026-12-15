@@ -129,6 +129,11 @@ pub(super) struct Watch<F> {
     identify: F,
     mapped: HashMap<u64, Mapped>,
     returning: Option<View>,
+    // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
+    // tests inject a lease so the event loop and restore policy can run
+    // without systemd or compositor access.
+    #[cfg(test)]
+    pub(crate) pin_override: Option<Box<dyn Fn(split::Pair) -> Option<split::Lease>>>,
     #[cfg(test)]
     pub fixture_launcher: bool,
 }
@@ -140,6 +145,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             identify,
             mapped: HashMap::new(),
             returning: None,
+            #[cfg(test)]
+            pin_override: None,
             #[cfg(test)]
             fixture_launcher: false,
         }

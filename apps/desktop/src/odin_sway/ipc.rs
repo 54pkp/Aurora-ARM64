@@ -3,14 +3,16 @@
 //! separate request/reply socket and fixed selectors with numeric IDs.
 use super::{
     Result,
-    focus::{self, Process, Reason, View, Watch, split::Lease},
+    focus::{
+        Process, Reason, View, Watch,
+        split::{Lease, Plan, RESTORE_WAIT},
+    },
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(target_os = "linux")]
+use tokio::net::UnixStream;
 
 const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
@@ -20,15 +22,49 @@ const WORKSPACE: u32 = 0x80000000;
 const OUTPUT: u32 = 0x80000001;
 const WINDOW: u32 = 0x80000003;
 
+/// Coalesce the initial layout burst after a new mapping or fullscreen exit.
+#[cfg(test)]
+const DEBOUNCE: Duration = Duration::from_millis(40);
+#[cfg(not(test))]
+const DEBOUNCE: Duration = Duration::from_millis(85);
+/// Window destruction can precede the last process in the launch scope.
+#[cfg(test)]
+const RESTORE_DELAY: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+const RESTORE_DELAY: Duration = Duration::from_millis(150);
+const ACTION_TIMEOUT: Duration = Duration::from_millis(800);
+
 #[derive(Clone, Copy)]
 enum Action {
     Focus(Reason),
     Park(View),
     Restore,
 }
+
+struct Restore {
+    /// When the game window closed. The scope wait is bounded from here, so
+    /// re-reading the tree on unrelated events cannot postpone it.
+    since: Instant,
+}
+
+enum Outcome {
+    Parked(Lease),
+    Restore(RestoreFlow),
+}
+
+enum RestoreFlow {
+    /// The leased launcher is back on its workspace or no longer ours to
+    /// manage. Stop holding the lease.
+    Release,
+    /// The user is using the home workspace, another window is in the way, the
+    /// output is not ready, or the tree changed while we looked. Keep the
+    /// lease and retry from the next relevant event.
+    Wait,
+}
+
 const MAGIC: &[u8; 6] = b"i3-ipc";
 
-async fn recv(s: &mut UnixStream) -> Result<(u32, Value)> {
+async fn recv<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u32, Value)> {
     let mut header = [0; 14];
     s.read_exact(&mut header).await?;
     if &header[..6] != MAGIC {
@@ -44,7 +80,7 @@ async fn recv(s: &mut UnixStream) -> Result<(u32, Value)> {
     Ok((kind, serde_json::from_slice(&body)?))
 }
 
-async fn request(s: &mut UnixStream, kind: u32, body: &str) -> Result<Value> {
+async fn request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, kind: u32, body: &str) -> Result<Value> {
     let mut bytes = Vec::with_capacity(14 + body.len());
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&u32::try_from(body.len())?.to_ne_bytes());
@@ -58,25 +94,28 @@ async fn request(s: &mut UnixStream, kind: u32, body: &str) -> Result<Value> {
     Ok(value)
 }
 
-pub(super) async fn outputs(s: &mut UnixStream) -> Result<Value> {
+pub(super) async fn outputs<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
     request(s, GET_OUTPUTS, "").await
 }
 
-pub(super) async fn window_tree(s: &mut UnixStream) -> Result<Value> {
+pub(super) async fn window_tree<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
     request(s, GET_TREE, "").await
 }
 
-pub(super) struct Events {
-    stream: UnixStream,
-    commands: UnixStream,
+pub(super) struct Events<S> {
+    stream: S,
+    commands: S,
 }
 
-impl Events {
-    #[cfg(test)]
-    pub(super) fn mock_connection(stream: UnixStream, commands: UnixStream) -> Self {
+#[cfg(test)]
+impl<S> Events<S> {
+    pub(super) fn mock_connection(stream: S, commands: S) -> Self {
         Self { stream, commands }
     }
+}
 
+#[cfg(target_os = "linux")]
+impl Events<UnixStream> {
     pub(super) async fn connect(path: &str, pid: u32) -> Result<Self> {
         let mut stream = UnixStream::connect(path).await?;
         let commands = UnixStream::connect(path).await?;
@@ -95,7 +134,7 @@ impl Events {
 
     pub(super) async fn follow(mut self, pid: u32) {
         let enabled = std::env::var_os("AURORA_GAME_FOCUS").as_deref() != Some(std::ffi::OsStr::new("0"));
-        let watch = Watch::new(pid, move |p| if enabled { focus::process(p, pid) } else { None });
+        let watch = Watch::new(pid, move |p| if enabled { super::focus::process(p, pid) } else { None });
         if let Err(e) = self.run(pid, watch).await {
             // An unavailable window manager interface must never kill games.
             eprintln!("aurora-sway: window events stopped: {e}");
@@ -103,12 +142,28 @@ impl Events {
         std::future::pending::<()>().await
     }
 
-    pub(super) async fn run<F: Fn(u32) -> Option<Process>>(&mut self, pid: u32, mut watch: Watch<F>) -> Result<()> {
-        let mut pending: Option<(tokio::time::Instant, Action)> = None;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
+    pub(super) async fn run<F: Fn(u32) -> Option<Process>>(&mut self, pid: u32, watch: Watch<F>) -> Result<()> {
         // Keep workspace parking opt-in until return across focus/output
         // changes has passed the physical panel checks.
         let park_split = std::env::var_os("AURORA_SWAY_PARK_SPLIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        self.run_with(pid, watch, park_split).await
+    }
+
+    pub(super) async fn run_with<F: Fn(u32) -> Option<Process>>(
+        &mut self,
+        pid: u32,
+        mut watch: Watch<F>,
+        park_split: bool,
+    ) -> Result<()> {
+        // A pending Focus correction or Park move can be coalesced. Restore
+        // is driven by the same timer, but keeps its lease until the game's
+        // launch scope is gone and the tree says it is safe to return.
+        let mut pending: Option<(tokio::time::Instant, Action)> = None;
         let mut parked: Option<Lease> = None;
+        let mut restore: Option<Restore> = None;
         loop {
             // recv() uses read_exact. Keep the partially read frame across
             // timer firings instead of losing bytes to select cancellation.
@@ -121,32 +176,71 @@ impl Events {
                 tokio::select! {
                     biased;
                     frame = &mut packet => break frame?,
-                    ready = async {
+                    _ready = async {
                         tokio::time::sleep_until(deadline).await;
-                        if let (Action::Restore, Some(lease)) = (reason, parked.as_ref()) {
-                            return lease.retired().await;
+                        if let (Action::Restore, Some(lease), Some(state)) =
+                            (reason, parked.as_ref(), restore.as_ref())
+                        {
+                            // Bound the scope wait. The tree check below still
+                            // verifies that no game window is visible.
+                            return lease.settled(state.since, RESTORE_WAIT).await;
                         }
                         true
                     } => {
                         pending = None;
-                        tokio::time::timeout(Duration::from_millis(600), async {
+                        let action = async {
                             match reason {
-                                Action::Focus(why) => correct(&mut self.commands, &mut watch, why).await?,
-                                Action::Park(game) => parked = park(&mut self.commands, &watch, game).await?,
+                                Action::Focus(why) => {
+                                    correct(&mut self.commands, &mut watch, why).await?;
+                                    Ok::<Option<Outcome>, Box<dyn std::error::Error>>(None)
+                                }
+                                Action::Park(game) => Ok(park(&mut self.commands, &watch, game).await?.map(Outcome::Parked)),
                                 Action::Restore => {
-                                    if let Some(lease) = parked.take().filter(|_| ready) {
-                                        restore(&mut self.commands, lease).await?;
-                                    }
+                                    let flow = match parked.as_ref() {
+                                        Some(lease) => restore_now(&mut self.commands, &watch, lease).await?,
+                                        None => RestoreFlow::Release,
+                                    };
+                                    Ok(Some(Outcome::Restore(flow)))
                                 }
                             }
-                            Result::Ok(())
-                        }).await??;
+                        };
+                        // The scope wait happens before this timeout, so a
+                        // restore action is only a few local requests. A
+                        // timeout here is a real IPC failure: stop tracking
+                        // rather than risk reading a desynchronised reply.
+                        let outcome = tokio::time::timeout(ACTION_TIMEOUT, action).await??;
+                        match outcome {
+                            Some(Outcome::Parked(lease)) => {
+                                parked = Some(lease);
+                                restore = None;
+                            }
+                            Some(Outcome::Restore(RestoreFlow::Release)) => {
+                                parked = None;
+                                restore = None;
+                            }
+                            Some(Outcome::Restore(RestoreFlow::Wait)) | None => {}
+                        }
                     }
                 }
             };
             if kind != WINDOW {
+                if parked.is_some() {
+                    // Focus and output changes are not interruptions. Keep the
+                    // lease; only re-check whether it is now safe to restore.
+                    if restore.is_some() {
+                        let relevant = kind == OUTPUT
+                            || (kind == WORKSPACE
+                                && matches!(
+                                    event["change"].as_str(),
+                                    Some("focus" | "init" | "empty" | "move" | "rename")
+                                ));
+                        if relevant {
+                            pending = Some((tokio::time::Instant::now(), Action::Restore));
+                        }
+                    }
+                    continue;
+                }
                 if kind == OUTPUT || (kind == WORKSPACE && !matches!(event["change"].as_str(), Some("init" | "empty"))) {
-                    parked = None;
                     if !matches!(pending, Some((_, Action::Focus(_)))) {
                         pending = None;
                     }
@@ -156,27 +250,54 @@ impl Events {
             let now = Instant::now();
             let close = event["change"] == "close";
             let view = View::from(&event["container"]);
-            if let Some(lease) = &parked {
-                let pair = lease.pair;
+            if let Some(lease) = parked.as_ref() {
+                let pair = lease.pair.clone();
                 watch.event(&event, now);
-                if close && view == Some(pair.game()) {
-                    // Window destruction can precede the last process in the scope.
-                    pending = Some((tokio::time::Instant::now() + Duration::from_millis(150), Action::Restore));
-                } else if pair.interrupted(&event, &watch) {
-                    pending = None;
+                if close && view == Some(pair.launcher()) {
+                    // Nothing to bring back.
                     parked = None;
+                    restore = None;
+                    pending = None;
+                } else if restore.is_some() {
+                    // The user may have returned to the launcher's workspace,
+                    // or another window may have appeared or closed. Re-read
+                    // the tree instead of interpreting each event.
+                    pending = Some((tokio::time::Instant::now(), Action::Restore));
+                } else if close && view == Some(pair.game()) {
+                    // Window destruction can precede the last process in the
+                    // launch scope. Wait briefly, then watch the scope retire.
+                    restore = Some(Restore { since: Instant::now() });
+                    pending = Some((tokio::time::Instant::now() + RESTORE_DELAY, Action::Restore));
                 }
                 continue;
             }
-            if close || event["change"] == "new"
-                || matches!(pending, Some((_, Action::Park(game))) if event["change"] == "focus" && view != Some(game)) {
-                pending = None;
+            if close || event["change"] == "new" {
+                let cancel = match pending {
+                    // A game window closing makes a queued move pointless; a
+                    // dialog mapping or closing does not. Let split_pair()
+                    // validate the scene when the timer fires.
+                    Some((_, Action::Park(game))) => close && view == Some(game),
+                    _ => true,
+                };
+                if cancel {
+                    pending = None;
+                }
             }
             let split = if park_split { watch.split_trigger(&event, now) } else { None };
-            if let Some(reason) = watch.event(&event, now).map(Action::Focus).or_else(|| split.map(Action::Park)) {
+            let focus = watch.event(&event, now).map(Action::Focus);
+            // A pending park is a structural repair of the split. Closing an
+            // in-process dialog must not replace it with a fullscreen replay.
+            let keep_park = matches!(pending, Some((_, Action::Park(_))));
+            let reason = match (focus, split) {
+                (Some(_), _) if keep_park => None,
+                (Some(why), Some(_)) => Some(why),
+                (Some(why), None) => Some(why),
+                (None, split) => split.map(Action::Park),
+            };
+            if let Some(reason) = reason {
                 // Sway emits new before evaluating floating rules and
                 // fullscreen requests. Coalesce the initial resize burst.
-                pending = Some((tokio::time::Instant::now() + Duration::from_millis(85), reason));
+                pending = Some((tokio::time::Instant::now() + DEBOUNCE, reason));
             }
             if close {
                 let tree = window_tree(&mut self.commands).await?;
@@ -190,32 +311,67 @@ impl Events {
     }
 }
 
-async fn park<F: Fn(u32) -> Option<Process>>(s: &mut UnixStream, watch: &Watch<F>, game: View) -> Result<Option<Lease>> {
+async fn park<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    watch: &Watch<F>,
+    game: View,
+) -> Result<Option<Lease>> {
     let Some(pair) = watch.split_pair(&window_tree(s).await?, game, Instant::now()) else { return Ok(None) };
-    let Some(lease) = watch.pin_split(pair) else { return Ok(None) };
-    if watch.split_pair(&window_tree(s).await?, game, Instant::now()) != Some(pair) || lease.populated() != Some(true) {
+    let Some(lease) = watch.pin_split(pair.clone()) else { return Ok(None) };
+    if watch.split_pair(&window_tree(s).await?, game, Instant::now()) != Some(pair.clone()) || lease.populated() != Some(true) {
         return Ok(None);
     }
-    let reply = request(s, RUN_COMMAND, &pair.command(false)).await?;
+    let reply = request(s, RUN_COMMAND, &pair.park_command()).await?;
     Ok((reply[0]["success"] == true).then_some(lease))
 }
 
-async fn restore(s: &mut UnixStream, lease: Lease) -> Result<()> {
-    let pair = lease.pair;
-    if !pair.can_restore(&window_tree(s).await?) || !pair.can_restore(&window_tree(s).await?) || lease.populated() != Some(false) {
-        return Ok(());
+/// Bring the parked launcher back only when a fresh tree says it is safe, and
+/// verify the tree again between deciding and issuing a command. Every step is
+/// idempotent: the result of a move is checked by planning again from a new
+/// tree, rather than assuming Sway's reply described the final state.
+async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    watch: &Watch<F>,
+    lease: &Lease,
+) -> Result<RestoreFlow> {
+    let pair = &lease.pair;
+    // After the grace window, still refuse while a live window from this
+    // launch remains mapped (for example a dialog belonging to the game).
+    if lease.populated() != Some(false) && watch.scope_open(pair.scope()) {
+        return Ok(RestoreFlow::Wait);
     }
-    let reply = request(s, RUN_COMMAND, &pair.command(true)).await?;
-    // Moving into an empty workspace can leave focus on the workspace itself.
-    if reply[0]["success"] == true && pair.returned(&window_tree(s).await?) {
-        fullscreen(s, pair.launcher()).await?;
+    for _ in 0..3 {
+        let plan = pair.plan(&window_tree(s).await?);
+        match &plan {
+            Plan::Done => return Ok(RestoreFlow::Release),
+            Plan::Wait => return Ok(RestoreFlow::Wait),
+            Plan::Move { from, to } => {
+                if pair.plan(&window_tree(s).await?) != plan {
+                    continue;
+                }
+                let Some(command) = pair.restore_command(from, to) else {
+                    return Ok(RestoreFlow::Wait);
+                };
+                if request(s, RUN_COMMAND, &command).await?[0]["success"] != true {
+                    return Ok(RestoreFlow::Wait);
+                }
+            }
+            Plan::ShowHome { .. } => {
+                if pair.plan(&window_tree(s).await?) != plan {
+                    continue;
+                }
+                if !fullscreen(s, pair.launcher()).await? {
+                    return Ok(RestoreFlow::Wait);
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(RestoreFlow::Wait)
 }
 
 // Numeric selectors only. Sway's workspace fullscreen operation also focuses
 // the destination. Never issue a separate focus against an unverified view.
-async fn fullscreen(commands: &mut UnixStream, v: View) -> Result<bool> {
+async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
     let reply = request(
         commands,
         RUN_COMMAND,
@@ -225,7 +381,11 @@ async fn fullscreen(commands: &mut UnixStream, v: View) -> Result<bool> {
     Ok(reply[0]["success"] == true)
 }
 
-async fn correct<F: Fn(u32) -> Option<Process>>(commands: &mut UnixStream, watch: &mut Watch<F>, reason: Reason) -> Result<()> {
+async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S,
+    watch: &mut Watch<F>,
+    reason: Reason,
+) -> Result<()> {
     let tree = window_tree(commands).await?;
     let Some(target) = watch.select(&tree, reason, Instant::now()) else {
         return Ok(());
@@ -314,7 +474,7 @@ mod tests {
             .unwrap()
             .block_on(async {
                 for tag in [b"i3-ipc", b"broken"] {
-                    let (mut tx, mut rx) = UnixStream::pair().unwrap();
+                    let (mut tx, mut rx) = tokio::io::duplex(1024);
                     tx.write_all(tag).await.unwrap();
                     tx.write_all(&u32::MAX.to_ne_bytes()).await.unwrap();
                     tx.write_all(&0u32.to_ne_bytes()).await.unwrap();

@@ -16,6 +16,7 @@ pub mod steam_settings;
 
 use model::{AppId, InstallState, InstalledGame, LocalAccount};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -30,6 +31,61 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Steam installs soundtracks as music apps under `steamapps/music`, next to
+/// the same `appmanifest_<appid>.acf` as games. They are content, not games.
+pub const MUSIC_KIND: &str = "music";
+
+/// Where a scanned install actually lives decides its kind. Soundtracks have
+/// no `kind` field in `InstalledGame` (the app manifest has none either), so
+/// the real content directory is the durable record.
+fn music_install_dir(dir: &Path) -> bool {
+    let Some(parent) = dir.parent() else { return false };
+    parent.file_name() == Some(OsStr::new("music"))
+        && parent.parent().and_then(Path::file_name) == Some(OsStr::new("steamapps"))
+}
+
+pub fn is_soundtrack(game: &InstalledGame) -> bool {
+    music_install_dir(&game.install_dir)
+}
+
+pub fn install_kind(game: &InstalledGame) -> &'static str {
+    if is_soundtrack(game) { MUSIC_KIND } else { "game" }
+}
+
+/// What the local scan found, keeping installed games and soundtracks apart.
+/// Sizes come from each row's real content directory (`common` or `music`).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct ContentSummary {
+    pub games: usize,
+    pub soundtracks: usize,
+    pub game_bytes: u64,
+    pub soundtrack_bytes: u64,
+}
+
+impl ContentSummary {
+    pub fn total(&self) -> usize {
+        self.games + self.soundtracks
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.game_bytes.saturating_add(self.soundtrack_bytes)
+    }
+}
+
+pub fn summarize_installed<'a>(games: impl IntoIterator<Item = &'a InstalledGame>) -> ContentSummary {
+    let mut summary = ContentSummary::default();
+    for game in games {
+        if is_soundtrack(game) {
+            summary.soundtracks += 1;
+            summary.soundtrack_bytes = summary.soundtrack_bytes.saturating_add(game.size_on_disk);
+        } else {
+            summary.games += 1;
+            summary.game_bytes = summary.game_bytes.saturating_add(game.size_on_disk);
+        }
+    }
+    summary
+}
 
 /// Snapshot of everything we know about the local install.
 #[derive(Debug, Clone, Default)]
@@ -667,10 +723,13 @@ fn parse_manifest(path: &Path, lib: &Path, ownership: bool) -> Result<Option<Ins
         tracing::warn!("ignoring {}: unsafe installdir {:?}", path.display(), app.str("installdir"));
         return Ok(None);
     };
-    let install_dir = lib
-        .join("steamapps")
-        .join("common")
-        .join(raw_install_dir);
+    let steamapps = lib.join("steamapps");
+    let common = steamapps.join("common").join(raw_install_dir);
+    let music = steamapps.join("music").join(raw_install_dir);
+    // A soundtrack's content exists only under `steamapps/music`. An existing
+    // common directory stays authoritative if both ever exist, so a game row
+    // never gets redirected into the music tree.
+    let install_dir = if !common.is_dir() && music.is_dir() { music } else { common };
     Ok(Some(InstalledGame {
         app_id,
         name,
@@ -780,6 +839,84 @@ mod tests {
         assert_eq!(games.len(), 1, "unsafe installdir entries were not rejected: {games:?}");
         assert_eq!(games[0].app_id, 2000);
         assert_eq!(games[0].install_dir, apps.join("common").join("Good Game"));
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    fn write_manifest(apps: &Path, id: u32, name: &str, folder: &str, size: u64) {
+        let state = vdf::Obj::default()
+            .with("appid", id.to_string())
+            .with("name", name)
+            .with("installdir", folder)
+            .with("StateFlags", "4")
+            .with("SizeOnDisk", size.to_string());
+        let doc = vdf::Obj::default().with_obj("AppState", state);
+        fs::write(apps.join(format!("appmanifest_{id}.acf")), vdf::write(&doc)).unwrap();
+    }
+
+    #[test]
+    fn scans_soundtracks_from_music_and_games_from_common() {
+        let lib = std::env::temp_dir().join(format!("sir-local-music-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&lib);
+        let apps = lib.join("steamapps");
+        fs::create_dir_all(apps.join("common").join("Game One")).unwrap();
+        fs::create_dir_all(apps.join("music").join("Game One Soundtrack")).unwrap();
+        write_manifest(&apps, 1000, "Game One", "Game One", 4096);
+        write_manifest(&apps, 2000, "Game One Soundtrack", "Game One Soundtrack", 1024);
+        // A manifest without an actual directory keeps its previous game row.
+        write_manifest(&apps, 3000, "Missing Content", "Missing Content", 8192);
+
+        let mut games = scan_library(&lib);
+        games.sort_by_key(|g| g.app_id);
+        assert_eq!(games.len(), 3);
+
+        let game = games.iter().find(|g| g.app_id == 1000).unwrap();
+        assert_eq!(game.install_dir, apps.join("common").join("Game One"));
+        assert_eq!(install_kind(game), "game");
+        assert!(!is_soundtrack(game));
+
+        let soundtrack = games.iter().find(|g| g.app_id == 2000).unwrap();
+        assert_eq!(soundtrack.install_dir, apps.join("music").join("Game One Soundtrack"));
+        assert_eq!(install_kind(soundtrack), MUSIC_KIND);
+        assert!(is_soundtrack(soundtrack));
+        assert!(soundtrack.install_dir.is_dir(), "the soundtrack must point at its real directory");
+
+        let missing = games.iter().find(|g| g.app_id == 3000).unwrap();
+        assert_eq!(missing.install_dir, apps.join("common").join("Missing Content"));
+        assert_eq!(install_kind(missing), "game");
+
+        let summary = summarize_installed(&games);
+        assert_eq!(summary.games, 2);
+        assert_eq!(summary.soundtracks, 1);
+        assert_eq!(summary.game_bytes, 4096 + 8192);
+        assert_eq!(summary.soundtrack_bytes, 1024);
+        assert_eq!(summary.bytes(), 4096 + 8192 + 1024);
+        assert_eq!(summary.total(), 3);
+
+        // Ownership scans still see every manifest, including soundtracks, at
+        // the directory where its content really lives.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let owned = move_owners(&lib).unwrap();
+            assert_eq!(owned.len(), 3);
+            assert!(owned.iter().any(|g| g.app_id == 2000 && is_soundtrack(g)));
+        }
+
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn common_directory_stays_authoritative_when_music_directory_exists_too() {
+        let lib = std::env::temp_dir().join(format!("sir-local-music-priority-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&lib);
+        let apps = lib.join("steamapps");
+        fs::create_dir_all(apps.join("common").join("Same Name")).unwrap();
+        fs::create_dir_all(apps.join("music").join("Same Name")).unwrap();
+        write_manifest(&apps, 4000, "Same Name", "Same Name", 2048);
+
+        let rows = scan_library(&lib);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].install_dir, apps.join("common").join("Same Name"));
+        assert!(!is_soundtrack(&rows[0]));
         let _ = fs::remove_dir_all(&lib);
     }
 

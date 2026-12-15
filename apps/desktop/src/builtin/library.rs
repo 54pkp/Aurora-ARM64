@@ -1393,6 +1393,7 @@ impl Library {
     fn game_menu(&mut self, t: &Theme, ctx: &Ctx, resp: &egui::Response, id: AppId, installed: bool, running: bool) {
         let fav = self.favorites.contains(&id);
         let hid = self.hidden.contains(&id);
+        let music = is_soundtrack_app(ctx, id);
         let pick = std::cell::Cell::new(None);
         resp.context_menu(|ui| {
             ui.set_min_width(200.0);
@@ -1419,14 +1420,18 @@ impl Library {
             } else if self.queued.contains(&id) {
                 item(ui, icons::X, t!("Remove from download queue"), MenuAct::CancelDownload);
             } else if installed {
-                item(ui, icons::PLAY, t!("Play"), MenuAct::Play);
+                if music {
+                    item(ui, icons::FOLDER, t!("Browse local files"), MenuAct::Browse);
+                } else {
+                    item(ui, icons::PLAY, t!("Play"), MenuAct::Play);
+                }
             } else {
                 item(ui, icons::DOWNLOAD, t!("Install"), MenuAct::Install);
             }
             w::menu_separator(ui, t);
             item(ui, icons::STAR, if fav { t!("Remove from favorites") } else { t!("Add to favorites") }, MenuAct::Favorite);
             item(ui, icons::EYE, if hid { t!("Unhide") } else { t!("Hide this game") }, MenuAct::Hide);
-            if installed {
+            if installed && !music {
                 let manage = w::submenu_item(ui, t, icons::GEAR, t!("Manage"));
                 SubMenu::new().show(ui, &manage, |ui| {
                     ui.set_min_width(200.0);
@@ -1449,7 +1454,7 @@ impl Library {
                         ui.close();
                     }
                 });
-            } else {
+            } else if !installed {
                 item(ui, icons::RESTORE, t!("Restore game backup…"), MenuAct::Restore);
             }
             if !self.hide_collections {
@@ -1482,11 +1487,14 @@ impl Library {
 
     fn apply_menu(&mut self, ctx: &mut Ctx, id: AppId, act: MenuAct) {
         let local = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
+        let music = is_soundtrack_app(ctx, id);
         match act {
             MenuAct::Play => {
-                if let Some(g) = local {
-                    let args = self.launch_args_for(id);
-                    self.launch_or_notice(ctx, id, g.install_dir.clone(), args);
+                if !music {
+                    if let Some(g) = local {
+                        let args = self.launch_args_for(id);
+                        self.launch_or_notice(ctx, id, g.install_dir.clone(), args);
+                    }
                 }
             }
             MenuAct::Stop => ctx.send(Command::StopGame { app_id: id }),
@@ -1505,8 +1513,10 @@ impl Library {
                 }
             }
             MenuAct::Shortcut => {
-                if let Some(g) = local {
-                    self.add_shortcut(ctx, id, &g);
+                if !music {
+                    if let Some(g) = local {
+                        self.add_shortcut(ctx, id, &g);
+                    }
                 }
             }
             MenuAct::Browse => {
@@ -1521,29 +1531,37 @@ impl Library {
                 }
             }
             MenuAct::Verify => {
-                if let Some(g) = local {
-                    self.start_verify(ctx, &g);
+                if !music {
+                    if let Some(g) = local {
+                        self.start_verify(ctx, &g);
+                    }
                 }
             }
             MenuAct::Move => {
-                if let Some(g) = local {
-                    let name = ctx.state.app_name(id).map(String::from).unwrap_or_else(|| g.name.clone());
-                    self.storage_dialog = Some(super::storage_ui::StorageDialog::Move(super::storage_ui::MoveDialog::new(g, name, ctx)));
+                if !music {
+                    if let Some(g) = local {
+                        let name = ctx.state.app_name(id).map(String::from).unwrap_or_else(|| g.name.clone());
+                        self.storage_dialog = Some(super::storage_ui::StorageDialog::Move(super::storage_ui::MoveDialog::new(g, name, ctx)));
+                    }
                 }
             }
             MenuAct::Backup => {
-                if let Some(g) = local {
-                    let name = ctx.state.app_name(id).map(String::from).unwrap_or_else(|| g.name.clone());
-                    self.storage_dialog = Some(super::storage_ui::StorageDialog::Backup(super::storage_ui::BackupDialog::new(g, name)));
+                if !music {
+                    if let Some(g) = local {
+                        let name = ctx.state.app_name(id).map(String::from).unwrap_or_else(|| g.name.clone());
+                        self.storage_dialog = Some(super::storage_ui::StorageDialog::Backup(super::storage_ui::BackupDialog::new(g, name)));
+                    }
                 }
             }
             MenuAct::Restore => {
                 self.storage_dialog = Some(super::storage_ui::StorageDialog::Restore(super::storage_ui::RestoreDialog::new(ctx)));
             }
             MenuAct::Uninstall => {
-                self.selected = Some(id);
-                self.custom_selected = None;
-                self.dialog = Some(Dialog::Uninstall);
+                if !music {
+                    self.selected = Some(id);
+                    self.custom_selected = None;
+                    self.dialog = Some(Dialog::Uninstall);
+                }
             }
             MenuAct::Store => ctx.navigate("store", Some(format!("app:{id}"))),
             MenuAct::Help => ctx.navigate("support", Some(format!("game:{id}"))),
@@ -1564,6 +1582,10 @@ impl Library {
     /// Runs from the download event, so it works whatever page is open.
     fn shortcut_for_finished(&mut self, ctx: &mut Ctx, id: AppId) {
         let Some(library) = self.shortcut_after_install.remove(&id) else { return };
+        // A soundtrack is not a game to launch later from a desktop shortcut.
+        if is_soundtrack_app(ctx, id) {
+            return;
+        }
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         let name = owned.map(|o| o.name.clone()).or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone())).unwrap_or_else(|| id.to_string());
         let folder = owned.map(|o| o.install_dir.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| name.clone());
@@ -1624,6 +1646,8 @@ impl Library {
             .local
             .games
             .iter()
+            // Soundtracks are not games to update through the game pipeline.
+            .filter(|g| !local::is_soundtrack(g))
             .filter(|g| {
                 if g.state == model::InstallState::UpdateRequired { return true; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1704,14 +1728,18 @@ impl Library {
     fn adv_match(&self, e: &Entry, playtime: &HashMap<AppId, u64>, owns_history: bool) -> bool {
         let f = &self.adv;
         let o = e.owned;
+        // Soundtracks are "music" apps even when an offline scan has no
+        // ownership metadata for them.
+        let music = o.is_some_and(|o| o.kind.eq_ignore_ascii_case("music"))
+            || e.installed.is_some_and(local::is_soundtrack);
         // Like Steam, the library lists games unless other types are picked
         // in the filters: no dedicated servers, SDKs, tools or soundtracks.
         // (Games without app info, e.g. non-Steam ones, always show.)
         if self.soundtracks_only {
-            if !o.is_some_and(|o| o.kind.eq_ignore_ascii_case("music")) {
+            if !music {
                 return false;
             }
-        } else if f.kinds.is_empty() && o.is_some_and(|o| !is_game_kind(&o.kind)) {
+        } else if f.kinds.is_empty() && (music || o.is_some_and(|o| !is_game_kind(&o.kind))) {
             return false;
         }
         if f.count() == 0 {
@@ -1730,7 +1758,10 @@ impl Library {
                 2 => minutes > 0,
                 _ => minutes == 0,
             });
-        let kind_ok = self.soundtracks_only || f.kinds.is_empty() || o.is_some_and(|o| f.kinds.contains(&o.kind));
+        let kind_ok = self.soundtracks_only
+            || f.kinds.is_empty()
+            || o.is_some_and(|o| f.kinds.contains(&o.kind))
+            || (o.is_none() && e.installed.is_some_and(|g| f.kinds.contains(local::install_kind(g))));
         let genre_ok = f.genres.is_empty() || o.is_some_and(|o| o.genres.iter().any(|g| f.genres.contains(g)));
         let feature_ok = f.features.is_empty() || o.is_some_and(|o| f.features.iter().all(|c| o.categories.contains(c)));
         let deck_ok = f.deck.is_empty() || f.deck.contains(&o.map(|o| o.deck).unwrap_or(0));
@@ -3173,8 +3204,13 @@ impl Library {
 
                 // All games grid.
                 let items = self.filtered(ctx);
+                let heading = if self.adv.kinds.len() == 1 && self.adv.kinds.contains("music") {
+                    format!("{} ({})", t!("Soundtracks"), items.len())
+                } else {
+                    t!("All games ({n})", n = items.len())
+                };
                 ui.horizontal(|ui| {
-                    ui.label(w::text_bold(t!("All games ({n})", n = items.len()), 18.0, t.text));
+                    ui.label(w::text_bold(heading, 18.0, t.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add(egui::Slider::new(&mut self.tile, 110.0..=220.0).show_value(false)).on_hover_text(t!("Tile size"));
                         ui.label(w::text(icons::GRID, 15.0, t.text_faint));
@@ -3237,6 +3273,7 @@ impl Library {
         let (name, installed, owned) = (name.clone(), installed.cloned(), owned.cloned());
         let download = ctx.state.downloads.get(&id).cloned().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
         let queued = ctx.state.download_queue.contains(&id);
+        let soundtrack = is_soundtrack_app(ctx, id);
 
         egui::ScrollArea::vertical().id_salt(("game", id)).auto_shrink([false, false]).show(ui, |ui| {
             // Hero with logo.
@@ -3274,6 +3311,12 @@ impl Library {
                             Some(_) if ctx.state.backing_up.contains_key(&id) => {
                                 let p = ctx.state.backing_up[&id].fraction();
                                 busy_bar(ui, t, t!("Backing up… {pct}%", pct = (p * 100.0).round() as u32), p);
+                            }
+                            Some(g) if soundtrack => {
+                                // Steam soundtracks are files to open, not games to launch.
+                                if w::button(ui, t, Some(icons::FOLDER), t!("Browse files"), w::Kind::Secondary, w::Size::Lg).clicked() {
+                                    local::open_folder(&g.install_dir);
+                                }
                             }
                             Some(_) if playing => {
                                 if w::button(ui, t, Some(icons::X), t!("Stop"), w::Kind::Danger, w::Size::Lg).on_hover_text(t!("Close the game")).clicked() {
@@ -3342,11 +3385,11 @@ impl Library {
                             // Where the game's Steam features come from (see docs/steam-compatibility.md).
                             // Worked out in the background: reading the install folder
                             // would hold up the frame (the stat appears a moment later).
-                            let mode = owned.as_ref().and_then(|o| client::launch_mode_peek(o, &g.install_dir));
-                            if owned.is_some() && mode.is_none() {
+                            let mode = (!soundtrack).then(|| owned.as_ref().and_then(|o| client::launch_mode_peek(o, &g.install_dir))).flatten();
+                            if !soundtrack && owned.is_some() && mode.is_none() {
                                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                             }
-                            if client::STANDALONE_ARM && owned.is_some() {
+                            if !soundtrack && client::STANDALONE_ARM && owned.is_some() {
                                 preview = Some(launch_hint::preview(mode.as_ref()));
                             } else if let Some(mode) = mode {
                                 let (mode, why) = match mode {
@@ -4178,20 +4221,37 @@ impl Library {
     fn soundtracks_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let mut rows: Vec<(AppId, String, Option<String>, Option<InstalledGame>)> = entries(ctx.state, ctx.local)
             .into_iter()
-            .filter(|e| e.owned.is_some_and(|o| o.kind.eq_ignore_ascii_case("music")))
-            .map(|e| {
+            .filter_map(|e| {
+                let music = e.owned.is_some_and(|o| o.kind.eq_ignore_ascii_case("music"))
+                    || e.installed.is_some_and(local::is_soundtrack);
+                if !music {
+                    return None;
+                }
                 let icon = e.owned.and_then(|o| o.icon.as_deref()).map(|h| art::icon(e.app_id, h));
-                (e.app_id, e.name.to_owned(), icon, e.installed.cloned())
+                // Only a real content directory under `steamapps/music` counts
+                // as downloaded; a manifest alone must not prompt a re-download,
+                // and a same-named game folder under `common` is not audio.
+                let installed = e.installed.filter(|g| local::is_soundtrack(g)).cloned();
+                Some((e.app_id, e.name.to_owned(), icon, installed))
             })
             .collect();
         rows.sort_by(|a, b| model::cmp_ignore_case(&a.1, &b.1));
+        let downloaded: Vec<&InstalledGame> = rows.iter().filter_map(|r| r.3.as_ref()).collect();
+        let downloaded_bytes: u64 = downloaded.iter().map(|g| g.size_on_disk).sum();
+        let title = format!("{} ({})", t!("Soundtracks"), rows.len());
+        let summary = (!downloaded.is_empty()).then(|| {
+            t!("{n} soundtracks · {size}", n = downloaded.len(), size = ui::bytes(downloaded_bytes))
+        });
         egui::ScrollArea::vertical().id_salt("lib-soundtracks").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(22.0);
             w::centered(ui, 980.0, 28.0, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(w::caption_text(t, t!("LIBRARY")));
-                        ui.label(w::text_bold(t!("Soundtracks"), 24.0, t.text));
+                        ui.label(w::text_bold(title, 24.0, t.text));
+                        if let Some(summary) = &summary {
+                            ui.label(w::text(summary.clone(), 12.5, t.text_dim));
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::button(ui, t, Some(icons::BACK), t!("Show all games"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -4402,9 +4462,12 @@ impl Library {
         if ctx.state.download_queue.contains(&id) {
             return MainAction::Queued;
         }
+        let soundtrack = is_soundtrack_app(ctx, id);
         let installed = copy.cloned();
         match installed {
             Some(_) if self.uninstalling.contains_key(&id) => MainAction::Uninstalling,
+            // Never offer Play for audio; the store page is the only safe action.
+            Some(_) if soundtrack => MainAction::StorePage,
             Some(g) => installed_action(ctx.state, &g, || self.needs_update(ctx, &g)),
             None if ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) => MainAction::Install,
             None => MainAction::StorePage,
@@ -4506,6 +4569,11 @@ impl Library {
     /// Start a game, or — the first time a Steam-DRM game is launched — show
     /// the one-time notice about the background Steam instance first.
     fn launch_or_notice(&mut self, ctx: &mut Ctx, id: AppId, install_dir: PathBuf, args: client::LaunchArgs) {
+        // Soundtracks are content, not launchable games. Guard the last step
+        // so shortcuts and other old callers cannot start audio as a game.
+        if is_soundtrack_app(ctx, id) {
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if offline_update_required(ctx.state.online(), ctx.local, id, &install_dir) {
             ctx.toast(t!("Update required"));
@@ -4526,6 +4594,12 @@ impl Library {
 
     fn play_button(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &InstalledGame) {
         let id = g.app_id;
+        if is_soundtrack_app(ctx, id) {
+            if w::button(ui, t, Some(icons::FOLDER), t!("Browse files"), w::Kind::Secondary, w::Size::Lg).clicked() {
+                local::open_folder(&g.install_dir);
+            }
+            return;
+        }
         let busy = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned();
         if let Some(d) = busy {
             let what = if d.verifying() { t!("Verifying…") } else { t!("Updating…") };
@@ -4980,6 +5054,14 @@ fn home_button(ui: &mut Ui, t: &Theme, selected: bool, width: f32) -> egui::Resp
 /// App types the library shows by default. Unknown types count as games.
 fn is_game_kind(kind: &str) -> bool {
     matches!(kind, "game" | "demo" | "")
+}
+
+/// Soundtracks are Steam "music" apps. The owned app type and the directory
+/// the content actually lives in both mark one, so an offline scan without
+/// ownership metadata still never launches audio as a game.
+fn is_soundtrack_app(ctx: &Ctx, id: AppId) -> bool {
+    ctx.local.games.iter().any(|g| g.app_id == id && local::is_soundtrack(g))
+        || ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| o.kind.eq_ignore_ascii_case("music"))
 }
 
 /// Linux: "Compatibility" in a game's Manage menu, like Steam's Properties >
@@ -6425,6 +6507,45 @@ mod themed_library_tests {
         assert!(visible_release(&[b], " beta").is_none());
     }
 
+    #[test]
+    fn default_library_counts_games_but_not_soundtracks() {
+        let library = Library::default();
+        let playtime = HashMap::new();
+        let game = InstalledGame {
+            app_id: 1000, name: "Game".into(),
+            install_dir: "/fixture/steamapps/common/Game".into(), library: "/fixture".into(),
+            size_on_disk: 4096, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let game_entry = Entry { app_id: 1000, name: "Game", installed: Some(&game), owned: None };
+        assert!(library.adv_match(&game_entry, &playtime, false));
+
+        let music = InstalledGame {
+            app_id: 2000, name: "Soundtrack".into(),
+            install_dir: "/fixture/steamapps/music/Soundtrack".into(), library: "/fixture".into(),
+            size_on_disk: 1024, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let music_entry = Entry { app_id: 2000, name: "Soundtrack", installed: Some(&music), owned: None };
+        // Local-only audio is still a soundtrack, not a game, even without PICS metadata.
+        assert!(!library.adv_match(&music_entry, &playtime, false));
+        let mut soundtracks = Library::default();
+        soundtracks.soundtracks_only = true;
+        assert!(soundtracks.adv_match(&music_entry, &playtime, false));
+        let mut type_music = Library::default();
+        type_music.adv.kinds.insert("music".into());
+        assert!(type_music.adv_match(&music_entry, &playtime, false));
+        let mut type_game = Library::default();
+        type_game.adv.kinds.insert("game".into());
+        assert!(!type_game.adv_match(&music_entry, &playtime, false));
+
+        // Owned metadata (offline or online) keeps the same classification.
+        let owned = model::OwnedApp { app_id: 2000, name: "Soundtrack".into(), kind: "music".into(), ..Default::default() };
+        let owned_entry = Entry { app_id: 2000, name: "Soundtrack", installed: None, owned: Some(&owned) };
+        assert!(!library.adv_match(&owned_entry, &playtime, false));
+        assert!(soundtracks.adv_match(&owned_entry, &playtime, false));
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn offline_saved_library_play_return_and_reconnect() {
@@ -7309,7 +7430,7 @@ impl Library {
                 || ctx.state.download_queue.contains(&id)
                 || ctx.state.download_held(id)
         };
-        let games: Vec<InstalledGame> = ctx.local.games.clone();
+        let games: Vec<InstalledGame> = ctx.local.games.iter().filter(|g| !local::is_soundtrack(g)).cloned().collect();
         let mut out = Vec::new();
         for g in games {
             if !busy(g.app_id) && self.needs_update(ctx, &g) {

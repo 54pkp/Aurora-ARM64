@@ -1295,14 +1295,20 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
         if ctx.local.incomplete_scans.contains(lib) {
             ui.label(w::text(t!("Some library files could not be read. Check the drive and rescan."), 13.0, t.danger));
         }
-        let size: u64 = games.iter().map(|g| g.size_on_disk).sum();
+        let summary = local::summarize_installed(games.iter().copied());
+        let size = summary.bytes();
+        let installed_label = if summary.soundtracks == 0 {
+            t!("{n} games · {size}", n = summary.games, size = ui::bytes(size))
+        } else {
+            t!("{n} games · {m} soundtracks · {size}", n = summary.games, m = summary.soundtracks, size = ui::bytes(size))
+        };
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(w::text(icons::DRIVES, 24.0, t.accent));
                 ui.vertical(|ui| {
                     ui.label(w::text_semibold(lib.display().to_string(), 14.5, t.text));
-                    ui.label(w::text(t!("{n} games · {size}", n = games.len(), size = ui::bytes(size)), 13.0, t.text_dim));
+                    ui.label(w::text(installed_label, 13.0, t.text_dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Open"), w::Kind::Secondary, w::Size::Sm).clicked() {

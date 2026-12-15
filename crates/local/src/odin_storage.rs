@@ -91,6 +91,11 @@ pub struct LibraryId {
     device: u64,
     root_inode: u64,
     apps_inode: u64,
+    /// Device number of `steamapps`. Btrfs subvolumes report a different
+    /// `st_dev` than the library root while sharing its mount ID. Missing in
+    /// identities saved before subvolume support, which must be reconfirmed.
+    #[serde(default)]
+    apps_device: Option<u64>,
 }
 
 impl LibraryId {
@@ -116,6 +121,11 @@ impl LibraryId {
     /// can authorize the next step. Never "refresh" an old request in place.
     pub fn check(&self, requested: &Path, current: &Self) -> Result<(), StorageError> {
         if !self.can_restore() && !self.session_only {
+            return Err(StorageError::ConfirmationRequired);
+        }
+        // An older saved identity cannot prove which steamapps device it
+        // confirmed. Never treat the missing field as matching anything.
+        if self.apps_device.is_none() || current.apps_device.is_none() {
             return Err(StorageError::ConfirmationRequired);
         }
         if self.root != requested || self != current {

@@ -1,6 +1,8 @@
+diff --git a/include/sway/tree/view.h b/include/sway/tree/view.h
+index 26148a9..4de74d0 100644
 --- a/include/sway/tree/view.h
 +++ b/include/sway/tree/view.h
-@@ -86,6 +86,7 @@
+@@ -86,6 +86,7 @@ struct sway_view {
  	// The size the view would want to be if it weren't tiled.
  	// Used when changing a view from tiled to floating.
  	int natural_width, natural_height;
@@ -8,7 +10,7 @@
  
  	bool using_csd;
  
-@@ -344,6 +345,7 @@
+@@ -344,6 +345,7 @@ void view_update_title(struct sway_view *view, bool force);
   * before.
   */
  void view_execute_criteria(struct sway_view *view);
@@ -16,6 +18,48 @@
  
  /**
   * Returns true if there's a possibility the view may be rendered on screen.
+diff --git a/sway/desktop/xdg_shell.c b/sway/desktop/xdg_shell.c
+index 7217e13..3902cf4 100644
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -346,6 +346,9 @@ static void handle_commit(struct wl_listener *listener, void *data) {
+ 			view_send_frame_done(view);
+ 		}
+ 	}
++	if (view->odin_placeholder_foreground) {
++		view_odin_placeholder_commit(view);
++	}
+ }
+ 
+ static void handle_set_title(struct wl_listener *listener, void *data) {
+@@ -403,6 +406,8 @@ static void handle_request_fullscreen(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	struct sway_container *container = view->container;
++	// A later explicit request supersedes the deferred automatic rule.
++	view->odin_placeholder_foreground = 0;
+ 	struct wlr_xdg_toplevel_requested *req = &toplevel->requested;
+ 	if (req->fullscreen && req->fullscreen_output && req->fullscreen_output->data) {
+ 		struct sway_output *output = req->fullscreen_output->data;
+diff --git a/sway/tree/container.c b/sway/tree/container.c
+index 6880841..a04490f 100644
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -1297,6 +1297,12 @@ void container_fullscreen_disable(struct sway_container *con) {
+ 
+ void container_set_fullscreen(struct sway_container *con,
+ 		enum sway_fullscreen_mode mode) {
++	// An explicit fullscreen change (client request, IPC command or foreign
++	// toplevel request) always supersedes a deferred automatic rule, even
++	// when the requested mode already matches the current one.
++	if (con->view) {
++		con->view->odin_placeholder_foreground = 0;
++	}
+ 	if (con->pending.fullscreen_mode == mode) {
+ 		return;
+ 	}
+diff --git a/sway/tree/view.c b/sway/tree/view.c
+index 83b4972..54c2e18 100644
 --- a/sway/tree/view.c
 +++ b/sway/tree/view.c
 @@ -12,6 +12,8 @@
@@ -27,12 +71,14 @@
  #include <wlr/types/wlr_session_lock_v1.h>
  #if WLR_HAS_XWAYLAND
  #include <wlr/xwayland.h>
-@@ -567,6 +569,39 @@
+@@ -567,6 +569,40 @@ static bool view_has_executed_criteria(struct sway_view *view,
  	return false;
  }
  
 +// Keep the current fullscreen view visible underneath a newly mapped
-+// 1x1 XDG toplevel. No titles or executable names are consulted.
++// 1x1 XDG toplevel. A dialog or layer surface owning focus is not a
++// reason to let the placeholder replace the fullscreen view. No titles
++// or executable names are consulted.
 +static size_t odin_foreground(struct sway_view *view) {
 +	struct sway_container *con = view->container;
 +	if (!con || con->node.destroying || con->pending.parent ||
@@ -43,9 +89,8 @@
 +	}
 +	struct sway_workspace *ws = con->pending.workspace;
 +	struct sway_container *prev = ws->fullscreen;
-+	struct sway_seat *seat = input_manager_current_seat();
 +	if (!prev || prev == con || prev->node.destroying || !prev->view ||
-+			!seat || seat->focused_layer || seat_get_focus(seat) != &prev->node) {
++			prev->pending.workspace != ws) {
 +		return 0;
 +	}
 +	return prev->node.id;
@@ -67,7 +112,7 @@
  void view_execute_criteria(struct sway_view *view) {
  	list_t *criterias = criteria_for_view(view, CT_COMMAND);
  	for (int i = 0; i < criterias->length; i++) {
-@@ -579,6 +614,20 @@
+@@ -579,6 +615,20 @@ void view_execute_criteria(struct sway_view *view) {
  		sway_log(SWAY_DEBUG, "for_window '%s' matches view %p, cmd: '%s'",
  				criteria->raw, view, criteria->cmdlist);
  		list_add(view->executed_criteria, criteria);
@@ -88,7 +133,7 @@
  		list_t *res_list = execute_command(criteria->cmdlist, NULL, view->container);
  		while (res_list->length) {
  			struct cmd_results *res = res_list->items[0];
-@@ -816,6 +865,7 @@
+@@ -816,6 +866,7 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  		return;
  	}
  	view->surface = wlr_surface;
@@ -96,24 +141,3 @@
  	view_populate_pid(view);
  	view->container = container_create(view);
  
---- a/sway/desktop/xdg_shell.c
-+++ b/sway/desktop/xdg_shell.c
-@@ -346,6 +346,9 @@
- 			view_send_frame_done(view);
- 		}
- 	}
-+	if (view->odin_placeholder_foreground) {
-+		view_odin_placeholder_commit(view);
-+	}
- }
- 
- static void handle_set_title(struct wl_listener *listener, void *data) {
-@@ -403,6 +406,8 @@
- 	}
- 
- 	struct sway_container *container = view->container;
-+	// A later explicit request supersedes the deferred automatic rule.
-+	view->odin_placeholder_foreground = 0;
- 	struct wlr_xdg_toplevel_requested *req = &toplevel->requested;
- 	if (req->fullscreen && req->fullscreen_output && req->fullscreen_output->data) {
- 		struct sway_output *output = req->fullscreen_output->data;

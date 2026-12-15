@@ -17,6 +17,7 @@ fn card() -> LibraryId {
         device: 179,
         root_inode: 37,
         apps_inode: 53,
+        apps_device: Some(179),
     }
 }
 
@@ -45,6 +46,9 @@ fn identity_survives_queue_roundtrip_but_rejects_remount_or_replacement() {
     let current: LibraryId = serde_json::from_slice(&serde_json::to_vec(&expected).unwrap()).unwrap();
     assert_eq!(expected.check(expected.root(), &current), Ok(()));
     assert_eq!(expected.check(&path("home/local"), &current), Err(LibraryChanged));
+    // Btrfs root and steamapps may report different st_dev on one mount.
+    let btrfs = LibraryId { apps_device: Some(180), ..card() };
+    assert_eq!(btrfs.check(btrfs.root(), &btrfs), Ok(()));
     for changed in [
         LibraryId { boot: "another-boot".into(), ..card() },
         LibraryId { mount: 32, ..card() },
@@ -54,9 +58,17 @@ fn identity_survives_queue_roundtrip_but_rejects_remount_or_replacement() {
         LibraryId { device: 2, ..card() },
         LibraryId { root_inode: 38, ..card() },
         LibraryId { apps_inode: 54, ..card() },
+        LibraryId { apps_device: Some(180), ..card() },
     ] {
         assert_eq!(expected.check(expected.root(), &changed), Err(LibraryChanged));
     }
+    assert_eq!(expected.check(expected.root(), &LibraryId { apps_device: None, ..card() }), Err(ConfirmationRequired));
+    let mut legacy = serde_json::to_value(expected.clone()).unwrap();
+    legacy.as_object_mut().unwrap().remove("apps_device");
+    let legacy: LibraryId = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.apps_device, None);
+    assert_eq!(legacy.check(legacy.root(), &expected), Err(ConfirmationRequired));
+    assert_eq!(expected.check(expected.root(), &legacy), Err(ConfirmationRequired));
 }
 
 #[test]
@@ -192,7 +204,32 @@ fn redirected_children_and_same_device_bind_mounts_are_not_originals() {
     assert_eq!(mount::check_directory(None, inode, &expected, &redirected), Err(UnsafeDirectory));
     assert_eq!(mount::check_directory(inode, Some((179, 21)), &expected, &expected), Err(LibraryChanged));
     assert_eq!(mount::check_directory(inode, inode, &expected, &redirected), Err(LibraryChanged));
-    assert_eq!(mount::check_child((31, 179), (31, 179)), Ok(()));
-    assert_eq!(mount::check_child((31, 179), (32, 179)), Err(LibraryChanged));
-    assert_eq!(mount::check_child((31, 179), (31, 180)), Err(LibraryChanged));
+    assert_eq!(mount::check_child((31, 179), (31, 179), false), Ok(()));
+    assert_eq!(mount::check_child((31, 179), (32, 179), false), Err(LibraryChanged));
+    assert_eq!(mount::check_child((31, 179), (31, 180), false), Err(LibraryChanged));
+    // Same mount on Btrfs: a subvolume's different st_dev is accepted.
+    assert_eq!(mount::check_child((31, 179), (31, 180), true), Ok(()));
+    // A bind mount or another mount always has its own mount ID.
+    assert_eq!(mount::check_child((31, 179), (32, 180), true), Err(LibraryChanged));
+}
+
+#[test]
+fn btrfs_subvolumes_are_accepted_only_on_one_btrfs_mount() {
+    let btrfs = b"30 1 0:28 / / rw - btrfs /dev/nvme0n1p2 rw,subvolid=5\n";
+    let entry = mount::mount_entry(btrfs, 30, mount::Access::Write).unwrap();
+    assert_eq!(entry.point, b"/");
+    assert_eq!(entry.fs_type, b"btrfs");
+    assert!(entry.subvolumes());
+    assert_eq!(mount::check_child((30, 179), (30, 180), entry.subvolumes()), Ok(()));
+
+    // A non-Btrfs mount with the same mount ID still refuses a device change.
+    let ext4 = b"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+    let entry = mount::mount_entry(ext4, 30, mount::Access::Write).unwrap();
+    assert_eq!(entry.fs_type, b"ext4");
+    assert!(!entry.subvolumes());
+    assert_eq!(mount::check_child((30, 179), (30, 180), entry.subvolumes()), Err(LibraryChanged));
+
+    // A missing access flag stays unknown for launch identity, never a volume.
+    let unknown = b"30 1 0:28 / / rw - btrfs /dev/nvme0n1p2\n";
+    assert_eq!(mount::mount_entry(unknown, 30, mount::Access::Launch).map(|_| ()), Err(IdentityUnknown));
 }

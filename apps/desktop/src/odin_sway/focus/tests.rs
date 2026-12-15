@@ -263,6 +263,364 @@ fn queued_return_expires_on_launcher_focus_or_game_recovery() {
     }
 }
 
+// The cgroup side is replaced with a lease whose populated state the test
+// controls; every other step (events, GET_TREE, RUN_COMMAND, plan, move and
+// fullscreen commands) is the production path. In-memory duplex streams make
+// the whole flow runnable without a compositor, sockets or systemd.
+mod parked_ipc {
+    use super::super::super::ipc::Events;
+    use super::super::split::Lease;
+    use super::super::{Process, View, Watch};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+        time::timeout,
+    };
+
+    const LAUNCHER: u32 = 99;
+    const LAUNCHER_VIEW: View = View { id: 7, pid: 99 };
+    const GAME: View = View { id: 8, pid: 313 };
+    const DIALOG: View = View { id: 10, pid: 313 };
+    const OTHER: View = View { id: 20, pid: 401 };
+    const WINDOW: u32 = 0x80000003;
+    const WORKSPACE: u32 = 0x80000000;
+    const OUTPUT: u32 = 0x80000001;
+    const RUN_COMMAND: u32 = 0;
+    const GET_TREE: u32 = 4;
+    const PARK_CMD: &str =
+        r#"[con_id=7 pid=99 app_id="^SteamInRust$" workspace="^1$" tiling] move container to workspace number 9001"#;
+    const MOVE_CMD: &str =
+        r#"[con_id=7 pid=99 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#;
+    const FULL_CMD: &str = "[con_id=7 pid=99 tiling] fullscreen enable";
+
+    fn identify(pid: u32) -> Option<Process> {
+        (pid == GAME.pid).then(|| Process {
+            scope: "app.slice/app-aurora-game42-99.scope".into(),
+            started: 44,
+            console: false,
+        })
+    }
+
+    fn event(change: &str, view: View, mode: u8) -> Value {
+        json!({"change":change,"container":{"id":view.id,"pid":view.pid,"fullscreen_mode":mode}})
+    }
+
+    fn packet(kind: u32, value: &Value) -> Vec<u8> {
+        let raw = serde_json::to_vec(value).unwrap();
+        [
+            b"i3-ipc".as_slice(),
+            &(raw.len() as u32).to_ne_bytes(),
+            &kind.to_ne_bytes(),
+            &raw,
+        ]
+        .concat()
+    }
+
+    async fn send(s: &mut DuplexStream, kind: u32, value: &Value) {
+        s.write_all(&packet(kind, value)).await.unwrap();
+    }
+
+    async fn exchange(command: &mut DuplexStream, kind: u32, want: &str, response: &Value) {
+        let mut header = [0u8; 14];
+        timeout(Duration::from_secs(2), command.read_exact(&mut header))
+            .await
+            .expect("timed out waiting for Sway IPC")
+            .unwrap();
+        assert_eq!(&header[..6], b"i3-ipc");
+        assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), kind);
+        assert_eq!(u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize, want.len());
+        let mut body = vec![0u8; want.len()];
+        command.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, want.as_bytes());
+        command.write_all(&packet(kind, response)).await.unwrap();
+    }
+
+    async fn tree(command: &mut DuplexStream, value: &Value) {
+        exchange(command, GET_TREE, "", value).await;
+    }
+
+    async fn command(command: &mut DuplexStream, want: &str) {
+        exchange(command, RUN_COMMAND, want, &json!([{"success":true}])).await;
+    }
+
+    fn rect() -> Value {
+        json!({"x":0,"y":0,"width":1920,"height":1080})
+    }
+
+    fn output(name: &str, current: &str, workspaces: Vec<Value>) -> Value {
+        json!({"type":"output","name":name,"current_workspace":current,"active":true,"power":true,
+            "scale":1.0,"transform":"90","rect":rect(),"nodes":workspaces,"floating_nodes":[]})
+    }
+
+    fn root(name: &str, current: &str, workspaces: Vec<Value>) -> Value {
+        json!({"type":"root","nodes":[
+            {"name":"__i3","type":"output","nodes":[
+                {"name":"__i3_scratch","type":"workspace","nodes":[],"floating_nodes":[]}],
+             "floating_nodes":[]},
+            output(name, current, workspaces)
+        ],"floating_nodes":[]})
+    }
+
+    fn view(id: u64, pid: u32, app_id: &str, focused: bool, visible: bool, x: i64, mode: u8) -> Value {
+        json!({"id":id,"pid":pid,"shell":"xdg_shell","type":"con","app_id":app_id,
+            "focused":focused,"visible":visible,
+            "rect":{"x":x,"y":0,"width":960,"height":1080},
+            "nodes":[],"floating_nodes":[],"fullscreen_mode":mode,"window":null})
+    }
+
+    fn floating(id: u64, pid: u32, focused: bool) -> Value {
+        json!({"id":id,"pid":pid,"shell":"xdg_shell","type":"floating_con","app_id":"test",
+            "focused":focused,"visible":true,"rect":{"x":100,"y":100,"width":400,"height":300},
+            "nodes":[],"floating_nodes":[],"fullscreen_mode":0,"window":null})
+    }
+
+    fn workspace(id: u64, name: &str, out: &str, focused: bool, nodes: Vec<Value>, floating: Vec<Value>) -> Value {
+        json!({"type":"workspace","name":name,"id":id,"layout":"splith","output":out,
+            "urgent":false,"focused":focused,"rect":rect(),"nodes":nodes,"floating_nodes":floating})
+    }
+
+    fn split_tree(focus: View, floating: Vec<Value>) -> Value {
+        let launcher = view(7, 99, "SteamInRust", focus == LAUNCHER_VIEW, true, 0, 0);
+        let game = view(8, 313, "test", focus == GAME, true, 960, 0);
+        let home = workspace(3, "1", "DSI-1", false, vec![launcher, game], floating);
+        root("DSI-1", "1", vec![home])
+    }
+
+    fn parked_on(name: &str) -> Value {
+        let launcher = view(7, 99, "SteamInRust", false, false, 0, 0);
+        let home = workspace(3, "1", name, true, vec![], vec![]);
+        let away = workspace(9, "9001", name, false, vec![launcher], vec![]);
+        root(name, "1", vec![home, away])
+    }
+
+    fn moved_on(name: &str) -> Value {
+        let mut launcher = view(7, 99, "SteamInRust", false, true, 0, 0);
+        launcher["rect"] = rect();
+        let home = workspace(3, "1", name, true, vec![launcher], vec![]);
+        root(name, "1", vec![home])
+    }
+
+    fn shown_on(name: &str) -> Value {
+        let mut launcher = view(7, 99, "SteamInRust", true, true, 0, 1);
+        launcher["rect"] = rect();
+        let home = workspace(3, "1", name, false, vec![launcher], vec![]);
+        root(name, "1", vec![home])
+    }
+
+    fn busy_tree() -> Value {
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let home = workspace(3, "1", "DSI-1", false, vec![other], vec![]);
+        let launcher = view(7, 99, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, "9001", "DSI-1", false, vec![launcher], vec![]);
+        root("DSI-1", "1", vec![home, away])
+    }
+
+    fn bg_tree() -> Value {
+        let launcher = view(7, 99, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, "9001", "DSI-1", false, vec![launcher], vec![]);
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let second = workspace(11, "2", "DSI-1", false, vec![other], vec![]);
+        root("DSI-1", "2", vec![away, second])
+    }
+
+    fn bg_moved() -> Value {
+        let launcher = view(7, 99, "SteamInRust", false, false, 0, 0);
+        let home = workspace(3, "1", "DSI-1", false, vec![launcher], vec![]);
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let second = workspace(11, "2", "DSI-1", false, vec![other], vec![]);
+        root("DSI-1", "2", vec![home, second])
+    }
+
+    fn bg_shown() -> Value {
+        let mut launcher = view(7, 99, "SteamInRust", false, false, 0, 1);
+        launcher["rect"] = rect();
+        let home = workspace(3, "1", "DSI-1", false, vec![launcher], vec![]);
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let second = workspace(11, "2", "DSI-1", false, vec![other], vec![]);
+        root("DSI-1", "2", vec![home, second])
+    }
+
+    struct Rig {
+        compositor: DuplexStream,
+        control: DuplexStream,
+        populated: Arc<AtomicU8>,
+    }
+
+    fn rig() -> (Rig, Events<DuplexStream>, Watch<impl Fn(u32) -> Option<Process>>) {
+        let (compositor, stream) = duplex(64 * 1024);
+        let (control, commands) = duplex(64 * 1024);
+        let events = Events::mock_connection(stream, commands);
+        let populated = Arc::new(AtomicU8::new(1));
+        let mut watch = Watch::new(LAUNCHER, identify);
+        let state = populated.clone();
+        watch.pin_override = Some(Box::new(move |pair| Some(Lease::mock(pair, state.clone()))));
+        (Rig { compositor, control, populated }, events, watch)
+    }
+
+    async fn park(rig: &mut Rig) {
+        send(&mut rig.compositor, WINDOW, &event("new", GAME, 0)).await;
+        send(&mut rig.compositor, WINDOW, &event("fullscreen_mode", GAME, 1)).await;
+        send(&mut rig.compositor, WINDOW, &event("fullscreen_mode", GAME, 0)).await;
+        tree(&mut rig.control, &split_tree(GAME, vec![])).await;
+        tree(&mut rig.control, &split_tree(GAME, vec![])).await;
+        command(&mut rig.control, PARK_CMD).await;
+    }
+
+    async fn restore_after(rig: &mut Rig, parked: &Value, name: &str) {
+        tree(&mut rig.control, parked).await;
+        tree(&mut rig.control, parked).await;
+        command(&mut rig.control, MOVE_CMD).await;
+        tree(&mut rig.control, &moved_on(name)).await;
+        tree(&mut rig.control, &moved_on(name)).await;
+        command(&mut rig.control, FULL_CMD).await;
+        tree(&mut rig.control, &shown_on(name)).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parked_launcher_survives_focus_dialog_output_changes_and_restores() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            park(&mut rig).await;
+            // Temporary focus switches, an in-process dialog that maps and
+            // closes, and an output layout change while parked.
+            send(&mut rig.compositor, WINDOW, &event("focus", OTHER, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("focus", GAME, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("new", DIALOG, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("focus", DIALOG, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("close", DIALOG, 0)).await;
+            send(&mut rig.compositor, OUTPUT, &json!({"change":"unspecified"})).await;
+            send(&mut rig.compositor, WORKSPACE, &json!({"change":"focus"})).await;
+            // The game exits and its launch scope becomes empty.
+            rig.populated.store(0, Ordering::SeqCst);
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            // The output moved under a new name before the restore.
+            restore_after(&mut rig, &parked_on("DP-1"), "DP-1").await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("park/restore timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_focused_window_on_home_is_never_replaced_or_restealed() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            park(&mut rig).await;
+            rig.populated.store(0, Ordering::SeqCst);
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            // The user is on another window on the home workspace: the first
+            // restore attempt reads the tree and leaves everything alone.
+            tree(&mut rig.control, &busy_tree()).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            // The user closes that window and is back on an empty workspace.
+            send(&mut rig.compositor, WINDOW, &event("close", OTHER, 0)).await;
+            restore_after(&mut rig, &parked_on("DSI-1"), "DSI-1").await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("focus retention timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_live_dialog_holds_the_restore_until_the_scope_exits() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            park(&mut rig).await;
+            send(&mut rig.compositor, WINDOW, &event("new", DIALOG, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("focus", DIALOG, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            // The dialog keeps the launch scope populated. The bounded wait
+            // expires but the mapped dialog blocks the restore without even
+            // reading a tree.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            rig.populated.store(0, Ordering::SeqCst);
+            send(&mut rig.compositor, WINDOW, &event("close", DIALOG, 0)).await;
+            restore_after(&mut rig, &parked_on("DSI-1"), "DSI-1").await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("dialog wait timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_user_on_another_workspace_gets_a_background_restore_without_a_focus_command() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            park(&mut rig).await;
+            send(&mut rig.compositor, WINDOW, &event("focus", OTHER, 0)).await;
+            rig.populated.store(0, Ordering::SeqCst);
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            // The home workspace was destroyed while the user was on workspace
+            // 2. Recreate it; only move + fullscreen (which does not focus a
+            // non-active workspace) are issued.
+            tree(&mut rig.control, &bg_tree()).await;
+            tree(&mut rig.control, &bg_tree()).await;
+            command(&mut rig.control, MOVE_CMD).await;
+            tree(&mut rig.control, &bg_moved()).await;
+            tree(&mut rig.control, &bg_moved()).await;
+            command(&mut rig.control, FULL_CMD).await;
+            tree(&mut rig.control, &bg_shown()).await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("background restore timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dialog_focus_or_close_does_not_cancel_the_pending_park() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            send(&mut rig.compositor, WINDOW, &event("new", GAME, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("fullscreen_mode", GAME, 1)).await;
+            send(&mut rig.compositor, WINDOW, &event("new", DIALOG, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("fullscreen_mode", GAME, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("focus", DIALOG, 0)).await;
+            // The dialog closes during the debounce window. Its Return
+            // correction must not replace the structural park.
+            send(&mut rig.compositor, WINDOW, &event("close", DIALOG, 0)).await;
+            // The legacy close path reads the tree once before the park
+            // timer fires; two views mean it neither restores nor fullscreens.
+            tree(&mut rig.control, &split_tree(GAME, vec![])).await;
+            tree(&mut rig.control, &split_tree(GAME, vec![])).await;
+            tree(&mut rig.control, &split_tree(GAME, vec![])).await;
+            command(&mut rig.control, PARK_CMD).await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("park with dialog timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_focused_dialog_is_kept_while_the_launcher_is_parked() {
+        let (mut rig, mut events, watch) = rig();
+        let scenario = async {
+            send(&mut rig.compositor, WINDOW, &event("new", GAME, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("fullscreen_mode", GAME, 1)).await;
+            send(&mut rig.compositor, WINDOW, &event("new", DIALOG, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("fullscreen_mode", GAME, 0)).await;
+            send(&mut rig.compositor, WINDOW, &event("focus", DIALOG, 0)).await;
+            let snapshot = split_tree(DIALOG, vec![floating(DIALOG.id, DIALOG.pid, true)]);
+            tree(&mut rig.control, &snapshot).await;
+            tree(&mut rig.control, &snapshot).await;
+            command(&mut rig.control, PARK_CMD).await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("dialog park timed out"),
+        }
+    }
+}
+
 #[test]
 fn a_late_console_does_not_change_an_intentionally_windowed_game() {
     let now = Instant::now();

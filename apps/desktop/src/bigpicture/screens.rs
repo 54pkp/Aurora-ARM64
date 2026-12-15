@@ -785,6 +785,17 @@ fn complete_manifest(state: model::InstallState) -> bool {
     matches!(state, model::InstallState::Installed | model::InstallState::UpdateRequired)
 }
 
+/// Soundtracks are "music" apps whose content lives under `steamapps/music`.
+/// They are content, not installed games.
+fn is_soundtrack_entry(owned: Option<&model::OwnedApp>, local: Option<&model::InstalledGame>) -> bool {
+    owned.is_some_and(|o| o.kind.eq_ignore_ascii_case("music")) || local.is_some_and(local::is_soundtrack)
+}
+
+/// Only a reachable folder counts toward the installed game count.
+fn installed_game(valid: bool, soundtrack: bool) -> bool {
+    valid && !soundtrack
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn forget_folder_check(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
@@ -1010,6 +1021,11 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             let account = history.get(&e.app_id);
             let valid = installed.and_then(|rows| rows.get(&e.app_id)).and_then(|&i| folder_rows(f.app).get(i));
             let local = valid.or(e.installed);
+            // Soundtracks are music apps: keep them out of the installed game
+            // count and Installed view, but show their real folder state when
+            // the Soundtracks type is selected.
+            let soundtrack = is_soundtrack_entry(e.owned, local);
+            let game_installed = installed_game(valid.is_some(), soundtrack);
             let played = crate::offline_ui::indexed_play_history(
                 &f.app.state, e.app_id, local.filter(|_| owns_history), account.copied(),
             );
@@ -1031,7 +1047,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             Some(super::LibraryEntry {
                 id: e.app_id,
                 name,
-                installed: valid.is_some(),
+                installed: game_installed,
                 runs: e.owned.is_some_and(runs_here),
                 favorite: favorites.contains(&e.app_id),
                 last_played,
@@ -1549,7 +1565,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             bp.focus.moved = true;
         }
         if near {
-            let installed = game.installed;
+            let game_installed = game.installed;
             let favorite = game.favorite;
             let local = folders
                 .ready
@@ -1557,6 +1573,15 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 .and_then(|rows| rows.get(&id))
                 .and_then(|&i| folder_rows(f.app).get(i))
                 .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id));
+            // Music is excluded from the Installed count/filter above. When a
+            // soundtrack is listed through All or the Soundtracks type, use
+            // the folder check again so downloaded audio is still marked as
+            // installed instead of looking like a re-download.
+            let soundtrack = is_soundtrack_entry(f.app.state.apps.as_ref().and_then(|a| a.get(&id)), local);
+            let installed = game_installed
+                || (soundtrack
+                    && local.is_some_and(local::is_soundtrack)
+                    && folders.ready.get().is_some_and(|rows| rows.contains_key(&id)));
             let caption = match local.map(|g| g.state) {
                 Some(model::InstallState::Downloading) => t!("Downloading").to_string(),
                 Some(model::InstallState::Unknown) => t!("Unknown install state").to_string(),
@@ -1609,6 +1634,32 @@ mod library_tests {
         assert!(complete_manifest(Installed) && complete_manifest(UpdateRequired));
         assert!(!complete_manifest(Downloading) && !complete_manifest(Unknown));
         assert!(!runs_here(&model::OwnedApp::default()));
+    }
+
+    #[test]
+    fn soundtracks_are_not_counted_as_installed_games() {
+        let music = model::OwnedApp { app_id: 2, kind: "music".into(), ..Default::default() };
+        let game = model::OwnedApp { app_id: 1, kind: "game".into(), ..Default::default() };
+        assert!(is_soundtrack_entry(Some(&music), None));
+        assert!(!is_soundtrack_entry(Some(&game), None));
+        assert!(!is_soundtrack_entry(None, None));
+        let local_music = model::InstalledGame {
+            app_id: 2, name: "Track".into(),
+            install_dir: "/fixture/steamapps/music/Track".into(), library: "/fixture".into(),
+            size_on_disk: 1024, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        assert!(is_soundtrack_entry(None, Some(&local_music)));
+        let local_game = model::InstalledGame {
+            app_id: 1, name: "Game".into(),
+            install_dir: "/fixture/steamapps/common/Game".into(), library: "/fixture".into(),
+            size_on_disk: 4096, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        assert!(!is_soundtrack_entry(None, Some(&local_game)));
+        assert!(installed_game(true, false));
+        assert!(!installed_game(true, true));
+        assert!(!installed_game(false, false));
     }
 
     #[test]
@@ -3154,6 +3205,14 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let completed: Vec<_> = history.into_iter().cloned().collect();
     let queue = f.app.state.download_queue.clone();
     let updates = with_library(f.app, f.actions, |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
+    // Soundtracks are content, not games to update through the game pipeline.
+    let updates: Vec<_> = updates
+        .into_iter()
+        .filter(|(id, ..)| {
+            let local = f.app.local.games.iter().find(|g| g.app_id == *id);
+            !is_soundtrack_entry(f.app.state.apps.as_ref().and_then(|a| a.get(id)), local)
+        })
+        .collect();
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let clear = f.app.state.held.is_empty() && crate::builtin::downloads::held_ui::warning(&f.app.state.held).is_none();

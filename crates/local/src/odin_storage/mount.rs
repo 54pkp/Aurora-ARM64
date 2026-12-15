@@ -89,20 +89,43 @@ fn move_refuses_nested_mounts_without_rejecting_neighbours() {
     assert_eq!(check_move_paths(b"", apps, paths), Err(IdentityUnknown));
 }
 
-/// A disconnected mount can still have open handles. Require its entry to
-/// remain visible, and check both the mount and the superblock flags.
-pub(super) fn mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError> {
-    parse_mount(table, id, writable)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Access {
+    Write,
+    Launch,
 }
 
-// This is for launch identity only. Never make a missing or ambiguous
-// access flag look like a connected volume, even for a read-only probe.
-#[cfg(any(test, target_arch = "aarch64"))]
-pub(super) fn read_mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError> {
-    parse_mount(table, id, |options| {
-        let mut modes = options.split(|&c| c == b',').filter(|&s| s == b"ro" || s == b"rw");
-        if modes.next().is_some() && modes.next().is_none() { Ok(()) } else { Err(IdentityUnknown) }
-    })
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct MountEntry {
+    pub(super) point: Vec<u8>,
+    pub(super) fs_type: Vec<u8>,
+}
+
+impl MountEntry {
+    /// Btrfs subvolumes inside one mount can report different `st_dev`
+    /// values. Every other kind of nested path has its own mount ID.
+    pub(super) fn subvolumes(&self) -> bool {
+        self.fs_type == b"btrfs"
+    }
+}
+
+fn launch_access(options: &[u8]) -> Result<(), StorageError> {
+    let mut modes = options.split(|&c| c == b',').filter(|&s| s == b"ro" || s == b"rw");
+    if modes.next().is_some() && modes.next().is_none() { Ok(()) } else { Err(IdentityUnknown) }
+}
+
+pub(super) fn mount_entry(table: &[u8], id: u64, access: Access) -> Result<MountEntry, StorageError> {
+    match access {
+        Access::Write => parse_mount(table, id, writable),
+        Access::Launch => parse_mount(table, id, launch_access),
+    }
+}
+
+/// A disconnected mount can still have open handles. Require its entry to
+/// remain visible, and check both the mount and the superblock flags.
+#[cfg(test)]
+pub(super) fn mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError> {
+    Ok(mount_entry(table, id, Access::Write)?.point)
 }
 
 #[cfg(test)]
@@ -110,18 +133,18 @@ pub(super) fn read_mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, Storage
 fn launch_mount_accepts_read_only_without_relaxing_writes() {
     for (mount, backing) in [("ro", "rw"), ("rw", "ro"), ("ro", "ro")] {
         let line = format!("7 1 8:1 / /mnt/card {mount},nodev - ext4 /dev/test {backing}");
-        assert_eq!(read_mount_point(line.as_bytes(), 7).unwrap(), b"/mnt/card");
+        assert_eq!(mount_entry(line.as_bytes(), 7, Access::Launch).unwrap().point, b"/mnt/card");
         assert_eq!(mount_point(line.as_bytes(), 7), Err(ReadOnly));
     }
     for flags in ["nodev", "rw,ro", "ro,ro"] {
         let line = format!("7 1 8:1 / /mnt/card {flags} - ext4 /dev/test rw");
-        assert_eq!(read_mount_point(line.as_bytes(), 7), Err(IdentityUnknown));
+        assert_eq!(mount_entry(line.as_bytes(), 7, Access::Launch).map(|_| ()), Err(IdentityUnknown));
     }
 }
 
 fn parse_mount(
     table: &[u8], id: u64, check_access: fn(&[u8]) -> Result<(), StorageError>,
-) -> Result<Vec<u8>, StorageError> {
+) -> Result<MountEntry, StorageError> {
     let mut result = None;
     for line in table.split(|&c| c == b'\n') {
         let mut fields = line.split(|&c| c == b' ');
@@ -139,16 +162,16 @@ fn parse_mount(
             return Err(IdentityUnknown);
         }
         unescape(fields.next().ok_or(IdentityUnknown)?)?;
-        result = Some(unescape(fields.next().ok_or(IdentityUnknown)?)?);
+        let point = unescape(fields.next().ok_or(IdentityUnknown)?)?;
         check_access(fields.next().ok_or(IdentityUnknown)?)?;
         if !fields.any(|f| f == b"-") {
             return Err(IdentityUnknown);
         }
         // fs_type, mount_source, super_options
-        for _ in 0..2 {
-            fields.next().filter(|f| !f.is_empty()).ok_or(IdentityUnknown)?;
-        }
+        let fs_type = fields.next().filter(|f| !f.is_empty() && !f.contains(&0)).ok_or(IdentityUnknown)?.to_vec();
+        fields.next().filter(|f| !f.is_empty()).ok_or(IdentityUnknown)?;
         check_access(fields.next().ok_or(IdentityUnknown)?)?;
+        result = Some(MountEntry { point, fs_type });
     }
     result.ok_or(IdentityUnknown)
 }
@@ -184,7 +207,13 @@ pub(super) fn check_directory(
     Ok(())
 }
 
-/// st_dev alone does not distinguish a bind mount on the same device.
-pub(super) fn check_child(parent: (u64, u64), child: (u64, u64)) -> Result<(), StorageError> {
-    if parent == child { Ok(()) } else { Err(StorageError::LibraryChanged) }
+/// A child must stay on the parent's mount. Btrfs subvolumes are the one
+/// case where one mount can report different `st_dev` values; a bind mount or
+/// another filesystem has its own mount ID and stays rejected.
+pub(super) fn check_child(parent: (u64, u64), child: (u64, u64), subvolumes: bool) -> Result<(), StorageError> {
+    if parent.0 == child.0 && (parent.1 == child.1 || subvolumes) {
+        Ok(())
+    } else {
+        Err(StorageError::LibraryChanged)
+    }
 }

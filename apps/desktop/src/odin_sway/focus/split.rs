@@ -1,8 +1,27 @@
 //! Native Wayland only. Temporarily remove the unfocused launcher from a
 //! proven, equal split. Never target a game or infer ownership from a title.
+//!
+//! The parked launcher stays on a private workspace until the game's launch
+//! scope is gone. Focus changes, dialogs and output layout changes may all
+//! happen while it waits: they must not lose its original workspace. The
+//! decision to bring it back is made from the current tree, never from a
+//! remembered focus event, and a launcher is only moved without focusing it
+//! when the focused workspace is somewhere else.
 use super::{STARTUP, View, Watch, eligible};
 use serde_json::Value;
 use std::time::Instant;
+
+const PARK: &str = "9001";
+const MAX_DIALOGS: usize = 2;
+
+/// How long the launcher may be held while the game process group exits.
+/// A bounded wait keeps `cgroup.events` notification failures from stranding
+/// the launcher forever; the tree is still verified before anything moves.
+#[cfg(test)]
+pub(crate) const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+#[cfg(not(test))]
+pub(crate) const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[cfg(target_os = "linux")]
 use std::{
     fs::File,
@@ -12,13 +31,34 @@ use std::{
 #[cfg(target_os = "linux")]
 use tokio::io::{Interest, unix::AsyncFd};
 
-const PARK: &str = "9001";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Home {
+    id: u64,
+    name: String,
+    output: String,
+}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pair {
     game: View,
     launcher: View,
-    home: u64,
+    home: Home,
+    scope: String,
+}
+
+/// The next safe step for a parked launcher, derived from a fresh IPC tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    /// Move the launcher from its parked workspace back to `to`.
+    Move { from: String, to: String },
+    /// The launcher is already on its home workspace as its only view; make
+    /// it fullscreen again.
+    ShowHome { home: String },
+    /// The launcher is restored, visible to the user, or changed by someone
+    /// else. Stop watching it.
+    Done,
+    /// Leave everything untouched and retry on the next relevant event.
+    Wait,
 }
 
 fn children(node: &Value) -> Option<&[Value]> {
@@ -38,8 +78,117 @@ fn rect(node: &Value) -> Option<(i64, i64, i64, i64)> {
     ))
 }
 
-// GET_TREE includes inactive workspaces and __i3's hidden scratch containers.
-fn workspaces(root: &Value) -> Option<&[Value]> {
+fn is_view(node: &Value) -> bool {
+    node["pid"].is_u64() || node["shell"].is_string() || node["window"].is_number()
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Only enabled, non-desktop outputs are part of the sway tree.
+fn real_outputs(root: &Value) -> Vec<&Value> {
+    root["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| node["type"] == "output" && node["name"] != "__i3")
+        .collect()
+}
+
+fn all_workspaces<'a>(root: &'a Value) -> Vec<(&'a Value, &'a Value)> {
+    let mut found = Vec::new();
+    for output in real_outputs(root) {
+        for workspace in output["nodes"].as_array().into_iter().flatten() {
+            if workspace["type"] == "workspace" {
+                found.push((output, workspace));
+            }
+        }
+    }
+    found
+}
+
+fn walk<'a>(node: &'a Value, workspace: &'a Value, out: &mut Vec<(&'a Value, &'a Value)>) {
+    out.push((workspace, node));
+    for child in node["nodes"].as_array().into_iter().flatten() {
+        if child["type"] == "workspace" {
+            walk(child, child, out);
+        } else {
+            walk(child, workspace, out);
+        }
+    }
+    for child in node["floating_nodes"].as_array().into_iter().flatten() {
+        walk(child, workspace, out);
+    }
+}
+
+fn all_nodes<'a>(root: &'a Value) -> Vec<(&'a Value, &'a Value)> {
+    let mut out = Vec::new();
+    for (_, workspace) in all_workspaces(root) {
+        walk(workspace, workspace, &mut out);
+    }
+    out
+}
+
+struct Focus<'a> {
+    workspace: &'a Value,
+    view: Option<View>,
+}
+
+/// Sway reports at most one focused node. Refuse to guess if that is not so.
+fn focus(root: &Value) -> Option<Focus<'_>> {
+    let mut found = None;
+    for (workspace, node) in all_nodes(root) {
+        if node["focused"] != true {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(Focus {
+            workspace,
+            view: is_view(node).then(|| View::from(node)).flatten(),
+        });
+    }
+    found
+}
+
+struct Located<'a> {
+    workspace: &'a Value,
+    view: &'a Value,
+}
+
+fn locate_view<'a>(root: &'a Value, view: View) -> Option<Located<'a>> {
+    for (workspace, node) in all_nodes(root) {
+        if is_view(node) && View::from(node) == Some(view) {
+            return Some(Located { workspace, view: node });
+        }
+    }
+    None
+}
+
+struct WsLoc<'a> {
+    output: &'a Value,
+    workspace: &'a Value,
+}
+
+fn locate_home<'a>(root: &'a Value, home: &Home) -> Option<WsLoc<'a>> {
+    let mut by_name = None;
+    for (output, workspace) in all_workspaces(root) {
+        if workspace["id"].as_u64() == Some(home.id) {
+            return Some(WsLoc { output, workspace });
+        }
+        if workspace["name"].as_str() == Some(home.name.as_str()) {
+            by_name = Some(WsLoc { output, workspace });
+        }
+    }
+    by_name
+}
+
+fn park_scene(root: &Value) -> Option<&Value> {
     let [scratch, output] = children(root)? else { return None };
     let [hidden] = children(scratch)? else { return None };
     if root["type"] != "root"
@@ -57,13 +206,17 @@ fn workspaces(root: &Value) -> Option<&[Value]> {
     {
         return None;
     }
-    let all = children(output)?;
-    for ws in all {
-        if ws["type"] != "workspace" || ws["output"] != "DSI-1" || ws["urgent"] != false || rect(ws)? != (0, 0, 1920, 1080) {
-            return None;
-        }
+    let [home] = children(output)? else { return None };
+    if home["type"] != "workspace"
+        || home["name"] != "1"
+        || home["output"] != "DSI-1"
+        || home["urgent"] != false
+        || rect(home)? != (0, 0, 1920, 1080)
+        || home["layout"] != "splith"
+    {
+        return None;
     }
-    (all.first()?["name"] == "1").then_some(all)
+    Some(home)
 }
 
 fn native(v: &Value) -> Option<View> {
@@ -71,21 +224,44 @@ fn native(v: &Value) -> Option<View> {
         .then_some(View::from(v)?)
 }
 
+/// A floating toplevel belonging to the game's own launch is a dialog, not a
+/// second game window. Its geometry and class are irrelevant.
+fn dialog(v: &Value) -> Option<View> {
+    (v["type"] == "floating_con"
+        && v["shell"] == "xdg_shell"
+        && v["sticky"] != true
+        && v["urgent"] != true
+        && v["fullscreen_mode"] == 0
+        && v["window"].is_null()
+        && children(v).is_some_and(<[Value]>::is_empty))
+        .then(|| View::from(v))?
+}
+
+fn sole_view(workspace: &Value, view: View) -> bool {
+    workspace["type"] == "workspace"
+        && workspace["floating_nodes"].as_array().is_some_and(Vec::is_empty)
+        && match workspace["nodes"].as_array().map(Vec::as_slice) {
+            Some([only]) => is_view(only) && View::from(only) == Some(view),
+            _ => false,
+        }
+}
+
+fn empty_workspace(workspace: &Value) -> bool {
+    workspace["type"] == "workspace"
+        && workspace["nodes"].as_array().is_some_and(Vec::is_empty)
+        && workspace["floating_nodes"].as_array().is_some_and(Vec::is_empty)
+}
+
 impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
     /// Called before event() updates the previous fullscreen state.
     pub(crate) fn split_trigger(&mut self, event: &Value, now: Instant) -> Option<View> {
         let v = &event["container"];
-        if event["change"] != "fullscreen_mode" || v["fullscreen_mode"] != 0 || self.mapped.len() != 1 {
+        if event["change"] != "fullscreen_mode" || v["fullscreen_mode"] != 0 {
             return None;
         }
         let view = View::from(v)?;
         let w = self.mapped.get_mut(&view.id)?;
-        if view != w.view
-            || !w.fullscreen
-            || w.process.console
-            || w.split_spent
-            || now.saturating_duration_since(w.mapped) > STARTUP
-        {
+        if view != w.view || !w.fullscreen || w.process.console || w.split_spent || now.saturating_duration_since(w.mapped) > STARTUP {
             return None;
         }
         w.split_spent = true;
@@ -94,129 +270,263 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
 
     pub(crate) fn split_pair(&self, root: &Value, game: View, now: Instant) -> Option<Pair> {
         let w = self.still_owned(game)?;
-        if self.mapped.len() != 1 || w.process.console || w.fullscreen || now.saturating_duration_since(w.mapped) > STARTUP {
+        if w.process.console || w.fullscreen || now.saturating_duration_since(w.mapped) > STARTUP {
             return None;
         }
-        let [home] = workspaces(root)? else { return None };
-        let [left, right] = children(home)? else { return None };
-        if home["layout"] != "splith" || rect(left)? != (0, 0, 960, 1080) || rect(right)? != (960, 0, 960, 1080) {
+        let home = park_scene(root)?;
+        let tiling = home["nodes"].as_array()?;
+        let floating = home["floating_nodes"].as_array()?;
+        if tiling.len() != 2 || floating.len() > MAX_DIALOGS {
+            return None;
+        }
+        let (left, right) = (&tiling[0], &tiling[1]);
+        if rect(left)? != (0, 0, 960, 1080) || rect(right)? != (960, 0, 960, 1080) {
             return None;
         }
         let (target, ui) = if native(left)? == game { (left, right) } else { (right, left) };
         let launcher = native(ui)?;
-        (native(target)? == game
-            && game.pid != self.launcher
-            && game.id != launcher.id
-            && target["focused"] == true
-            && target["visible"] == true
-            && ui["focused"] == false
-            && ui["visible"] == true
-            && launcher.pid == self.launcher
-            && ui["app_id"] == "SteamInRust")
-            .then_some(Pair {
-                game,
-                launcher,
-                home: home["id"].as_u64()?,
-            })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn pin_split(&self, pair: Pair) -> Option<Lease> {
-        let scope = &self.still_owned(pair.game)?.process.scope;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let expected = format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/");
-        let leaf = scope.strip_prefix(&expected)?;
-        if leaf.contains('/') || super::launch_scope(&format!("0::/{scope}"), self.launcher)? != scope {
+        if native(target)? != game
+            || game.pid == self.launcher
+            || game.id == launcher.id
+            || launcher.pid != self.launcher
+            || launcher.id == game.id
+            || target["visible"] != true
+            || ui["visible"] != true
+            || ui["focused"] != false
+            || ui["app_id"] != "SteamInRust"
+        {
             return None;
         }
-        let path = PathBuf::from("/sys/fs/cgroup").join(scope).join("cgroup.events");
-        let file = File::open(&path).ok()?;
-        // SAFETY: AsyncFd owns this File. Its descriptor is never replaced,
-        // borrowed for closing, or transferred during registration.
-        let fd = unsafe { AsyncFd::register_with_interest(file, Interest::PRIORITY | Interest::ERROR) }.ok()?;
-        let lease = Lease { pair, path, fd };
-        (lease.populated()? && self.still_owned(pair.game).is_some()).then_some(lease)
+        let mut dialogs = Vec::new();
+        for node in floating {
+            let view = dialog(node)?;
+            let owned = self.still_owned(view)?;
+            if view.pid != game.pid || view.id == game.id || view.id == launcher.id || owned.process != w.process {
+                return None;
+            }
+            dialogs.push(view);
+        }
+        // The game keeps focus, or one of its own floating dialogs does.
+        let focused = focus(root)?;
+        if focused.workspace["id"] != home["id"] {
+            return None;
+        }
+        let focused = focused.view?;
+        if focused != game && !dialogs.contains(&focused) {
+            return None;
+        }
+        Some(Pair {
+            game,
+            launcher,
+            home: Home {
+                id: home["id"].as_u64()?,
+                name: home["name"].as_str()?.to_owned(),
+                output: home["output"].as_str()?.to_owned(),
+            },
+            scope: w.process.scope.clone(),
+        })
+    }
+
+    /// Whether any window from this launch scope is still mapped. While one
+    /// remains, restoring the launcher would cover a live game window.
+    pub(crate) fn scope_open(&self, scope: &str) -> bool {
+        self.mapped.values().any(|w| w.process.scope == scope)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn pin_split(&self, pair: Pair) -> Option<Lease> {
+        #[cfg(test)]
+        if let Some(pin) = &self.pin_override {
+            return pin(pair);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let scope = self.still_owned(pair.game)?.process.scope.clone();
+            // The exact leaf was already checked against /proc/<pid>/cgroup in
+            // launch_scope(), and still_owned() just re-read it. Use that path
+            // instead of guessing the user-manager prefix: nested slices and
+            // session scopes still address the same verified launch unit.
+            if scope.len() > 4096 {
+                return None;
+            }
+            // `path` is the events file itself: populated() compares the open
+            // descriptor's inode with this path to reject a replaced unit.
+            let path = PathBuf::from("/sys/fs/cgroup").join(&scope).join("cgroup.events");
+            let file = File::open(&path).ok()?;
+            // SAFETY: AsyncFd owns this File. Its descriptor is never replaced,
+            // borrowed for closing, or transferred during registration.
+            let fd = match unsafe { AsyncFd::register_with_interest(file, Interest::PRIORITY | Interest::ERROR) } {
+                Ok(fd) => LeaseFd::Notify(fd),
+                // Event notification is an optimisation. A plain open file still
+                // lets restore re-check the state without depending on epoll.
+                Err(error) => LeaseFd::Poll(error.into_parts().0),
+            };
+            let still = self.still_owned(pair.game).is_some();
+            let lease = Lease { pair, path, fd };
+            (lease.populated()? && still).then_some(lease)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pair;
+            None
+        }
     }
 }
 
 impl Pair {
-    pub(crate) fn game(self) -> View {
+    pub(crate) fn game(&self) -> View {
         self.game
     }
-    pub(crate) fn interrupted<F: Fn(u32) -> Option<super::Process>>(self, event: &Value, watch: &Watch<F>) -> bool {
-        let node = &event["container"];
-        let view = View::from(node);
-        // An in-process xdg transient is not a manual switch. Do not act on
-        // the dialog. Keep the lease until both the game and scope close.
-        if matches!(event["change"].as_str(), Some("focus" | "floating"))
-            && node["type"] == "floating_con"
-            && node["shell"] == "xdg_shell"
-            && let Some(v) = view
-            && v.pid == self.game.pid
-            && v.id != self.game.id
-            && let (Some(game), Some(dialog)) = (watch.still_owned(self.game), watch.still_owned(v))
-            && game.process == dialog.process
-        {
-            return false;
-        }
-        match event["change"].as_str() {
-            Some("close") => view == Some(self.launcher),
-            Some("focus") => view != Some(self.game),
-            Some("move") => view != Some(self.launcher),
-            Some("floating") => true,
-            _ => false,
-        }
+    pub(crate) fn launcher(&self) -> View {
+        self.launcher
     }
-    pub(crate) fn command(self, restore: bool) -> String {
-        let (from, to) = if restore { (PARK, "1") } else { ("1", PARK) };
-        let View { id, pid } = self.launcher;
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Exact selector: only the verified launcher, currently on its original
+    /// workspace, may be moved to the parked workspace.
+    pub(crate) fn park_command(&self) -> String {
         format!(
-            r#"[con_id={id} pid={pid} app_id="^SteamInRust$" workspace="^{from}$" tiling] move container to workspace number {to}"#
+            r#"[con_id={} pid={} app_id="^SteamInRust$" workspace="^{}$" tiling] move container to workspace number {PARK}"#,
+            self.launcher.id, self.launcher.pid, self.home.name
         )
     }
 
-    pub(crate) fn can_restore(self, root: &Value) -> bool {
-        let Some([home, away]) = workspaces(root) else { return false };
-        let Some([ui]) = children(away) else { return false };
-        home["id"] == self.home
-            && home["focused"] == true
-            && children(home) == Some(&[][..])
-            && away["name"] == PARK
-            && away["focused"] == false
-            && native(ui) == Some(self.launcher)
-            && ui["app_id"] == "SteamInRust"
-            && ui["focused"] == false
-            && ui["visible"] == false
+    /// Exact selector: only the verified launcher, currently on the parked
+    /// workspace, may be moved back. Names come from validated tree values.
+    pub(crate) fn restore_command(&self, from: &str, to: &str) -> Option<String> {
+        if !safe_name(from) || !safe_name(to) {
+            return None;
+        }
+        Some(format!(
+            r#"[con_id={} pid={} app_id="^SteamInRust$" workspace="^{from}$" tiling] move container to workspace {to}"#,
+            self.launcher.id, self.launcher.pid
+        ))
     }
 
-    pub(crate) fn returned(self, root: &Value) -> bool {
-        let Some([home]) = workspaces(root) else { return false };
-        let Some([ui]) = children(home) else { return false };
-        home["id"] == self.home
-            && native(ui) == Some(self.launcher)
-            && ui["app_id"] == "SteamInRust"
-            && (home["focused"] == true || ui["focused"] == true)
+    /// Decide the next step from a fresh GET_TREE. No event history is used:
+    /// a temporary focus change, a dialog, an output move or the user taking
+    /// the launcher all leave the same usable state.
+    pub(crate) fn plan(&self, root: &Value) -> Plan {
+        let Some(focus) = focus(root) else { return Plan::Wait };
+        // The launcher's own close event releases the lease. Missing from the
+        // tree while we still hold it can also mean its output is temporarily
+        // disabled, so wait for an output event instead of forgetting it.
+        let Some(launcher) = locate_view(root, self.launcher) else { return Plan::Wait };
+        let launcher_ws = launcher.workspace;
+        let Some(launcher_name) = launcher_ws["name"].as_str() else { return Plan::Wait };
+        let home = locate_home(root, &self.home);
+        let on_home = home.as_ref().is_some_and(|h| h.workspace["id"] == launcher_ws["id"]);
+        if on_home {
+            return self.plan_home(launcher);
+        }
+        if launcher_name != PARK {
+            // The launcher was moved elsewhere (or its workspace was renamed).
+            // Do not fight whoever did that.
+            return Plan::Done;
+        }
+        // The user is looking at the parked launcher (workspace switch, or
+        // another output showing it). Leaving it alone is the whole restore.
+        let visible = launcher.view["visible"] == true
+            || launcher.view["focused"] == true
+            || focus.workspace["id"] == launcher_ws["id"];
+        if visible {
+            return Plan::Done;
+        }
+        if !sole_view(launcher_ws, self.launcher) || native(launcher.view) != Some(self.launcher) {
+            return Plan::Wait;
+        }
+        let Some(home) = home else {
+            // The original workspace was destroyed (for example while the
+            // user was on another workspace when the game exited). Recreate
+            // it only once the original output is enabled again.
+            let original = real_outputs(root)
+                .iter()
+                .any(|output| output["name"] == self.home.output && output["active"] == true);
+            if !original || !safe_name(&self.home.name) {
+                return Plan::Wait;
+            }
+            return Plan::Move { from: PARK.to_owned(), to: self.home.name.clone() };
+        };
+        if home.output["active"] != true || home.output["name"] == "__i3" {
+            return Plan::Wait;
+        }
+        let Some(to) = home.workspace["name"].as_str().filter(|name| safe_name(name)).map(str::to_owned) else {
+            return Plan::Wait;
+        };
+        if to == PARK || !empty_workspace(home.workspace) {
+            // Somebody is using the home workspace. Wait until it is empty;
+            // a focus event or the closing window will wake the restore.
+            return Plan::Wait;
+        }
+        Plan::Move { from: PARK.to_owned(), to }
     }
 
-    pub(crate) fn launcher(self) -> View {
-        self.launcher
+    fn plan_home(&self, launcher: Located<'_>) -> Plan {
+        let workspace = launcher.workspace;
+        if !sole_view(workspace, self.launcher) {
+            // Other windows share the home workspace; leave them alone.
+            return Plan::Done;
+        }
+        if launcher.view["fullscreen_mode"] == 1 {
+            return Plan::Done;
+        }
+        if native(launcher.view) != Some(self.launcher) {
+            return Plan::Done;
+        }
+        let Some(home) = workspace["name"].as_str().filter(|name| safe_name(name)).map(str::to_owned) else {
+            return Plan::Done;
+        };
+        Plan::ShowHome { home }
     }
+}
+
+#[cfg(target_os = "linux")]
+enum LeaseFd {
+    Notify(AsyncFd<File>),
+    Poll(File),
+    #[cfg(test)]
+    Mock(std::sync::Arc<std::sync::atomic::AtomicU8>),
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) struct Lease {
     pub(crate) pair: Pair,
     path: PathBuf,
-    fd: AsyncFd<File>,
+    fd: LeaseFd,
 }
 
 #[cfg(target_os = "linux")]
 impl Lease {
+    #[cfg(test)]
+    pub(crate) fn mock(pair: Pair, populated: std::sync::Arc<std::sync::atomic::AtomicU8>) -> Lease {
+        Lease { pair, path: PathBuf::new(), fd: LeaseFd::Mock(populated) }
+    }
+
+    fn file(&self) -> Option<&File> {
+        match &self.fd {
+            LeaseFd::Notify(fd) => Some(fd.get_ref()),
+            LeaseFd::Poll(file) => Some(file),
+            #[cfg(test)]
+            LeaseFd::Mock(_) => None,
+        }
+    }
+
     // Pin the events inode, not just the reusable unit name. A failed read
     // or a replacement with the same name grants no permission to move.
     pub(crate) fn populated(&self) -> Option<bool> {
-        let file = self.fd.get_ref();
+        let Some(file) = self.file() else {
+            #[cfg(test)]
+            if let LeaseFd::Mock(state) = &self.fd {
+                return match state.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                };
+            }
+            return None;
+        };
         let now = match self.path.symlink_metadata() {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
@@ -239,14 +549,73 @@ impl Lease {
         }
     }
 
-    pub(crate) async fn retired(&self) -> bool {
-        while self.populated() == Some(true) {
-            let Ok(mut notice) = self.fd.ready(Interest::PRIORITY | Interest::ERROR).await else {
-                return false;
+    /// Wait, bounded by `since + grace`, for the launch scope to become
+    /// empty. `cgroup.events` is polled through epoll when registration
+    /// succeeded, and re-read on a short timer in all cases so a missing
+    /// notification cannot hold the launcher forever.
+    pub(crate) async fn settled(&self, since: Instant, grace: std::time::Duration) -> bool {
+        loop {
+            if self.populated() == Some(false) {
+                return true;
+            }
+            let now = Instant::now();
+            let deadline = since + grace;
+            if now >= deadline {
+                return true;
+            }
+            let tick = (deadline - now).min(std::time::Duration::from_millis(250));
+            let notified = async {
+                match &self.fd {
+                    LeaseFd::Notify(fd) => {
+                        if let Ok(mut notice) = fd.ready(Interest::PRIORITY | Interest::ERROR).await {
+                            notice.clear_ready();
+                        }
+                    }
+                    LeaseFd::Poll(_) => std::future::pending::<()>().await,
+                    #[cfg(test)]
+                    LeaseFd::Mock(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                }
             };
-            notice.clear_ready();
+            let _ = tokio::time::timeout(tick, notified).await;
         }
-        self.populated() == Some(false)
+    }
+}
+
+// Host tests use the same event loop, plan and commands with an in-memory
+// lease. Only the Linux build owns a real cgroup event descriptor.
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) struct Lease {
+    pub(crate) pair: Pair,
+    populated: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+impl Lease {
+    pub(crate) fn mock(pair: Pair, populated: std::sync::Arc<std::sync::atomic::AtomicU8>) -> Lease {
+        Lease { pair, populated }
+    }
+
+    pub(crate) fn populated(&self) -> Option<bool> {
+        match self.populated.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn settled(&self, since: Instant, grace: std::time::Duration) -> bool {
+        loop {
+            if self.populated() == Some(false) {
+                return true;
+            }
+            let now = Instant::now();
+            let deadline = since + grace;
+            if now >= deadline {
+                return true;
+            }
+            let tick = (deadline - now).min(std::time::Duration::from_millis(250));
+            let _ = tokio::time::timeout(tick, tokio::time::sleep(std::time::Duration::from_millis(5))).await;
+        }
     }
 }
 
@@ -255,7 +624,11 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    const LAUNCHER: View = View { id: 7, pid: 99 };
     const GAME: View = View { id: 8, pid: 313 };
+    const DIALOG: View = View { id: 10, pid: 313 };
+
     fn process(pid: u32) -> Option<super::super::Process> {
         (pid == GAME.pid).then(|| super::super::Process {
             scope: "app.slice/app-aurora-game42-99.scope".into(),
@@ -264,48 +637,105 @@ mod tests {
         })
     }
 
-    fn event(change: &str, id: u64, pid: u32, mode: u8) -> Value {
-        json!({"change":change,"container":{"id":id,"pid":pid,"fullscreen_mode":mode}})
+    fn event(change: &str, view: View, mode: u8) -> Value {
+        json!({"change":change,"container":{"id":view.id,"pid":view.pid,"fullscreen_mode":mode}})
     }
+
     fn ready(now: Instant) -> Watch<impl Fn(u32) -> Option<super::super::Process>> {
-        let mut w = Watch::new(99, process);
-        w.event(&event("new", 8, 313, 0), now);
-        w.event(&event("fullscreen_mode", 8, 313, 1), now);
-        let leave = event("fullscreen_mode", 8, 313, 0);
+        let mut w = Watch::new(LAUNCHER.pid, process);
+        w.event(&event("new", GAME, 0), now);
+        w.event(&event("fullscreen_mode", GAME, 1), now);
+        let leave = event("fullscreen_mode", GAME, 0);
         assert_eq!(w.split_trigger(&leave, now), Some(GAME));
         w.event(&leave, now);
         w
     }
-    fn scene() -> Value {
-        let rect = json!({"x":0,"y":0,"width":1920,"height":1080});
-        let view = |id: u64, pid: u32, game: bool| {
-            json!({"id":id,"pid":pid,"shell":"xdg_shell","type":"con",
-            "focused":game,"visible":true,"app_id":if game {"test"} else {"SteamInRust"},
-            "rect":{"x":if game {960} else {0},"y":0,"width":960,"height":1080},
-            "nodes":[],"floating_nodes":[],"fullscreen_mode":0})
-        };
-        let ws = json!({"type":"workspace","name":"1","id":3,"layout":"splith","output":"DSI-1",
-            "urgent":false,"rect":rect,"nodes":[view(7,99,false),view(8,313,true)],"floating_nodes":[]});
-        json!({"type":"root","nodes":[
-            {"name":"__i3","nodes":[{"name":"__i3_scratch","nodes":[],"floating_nodes":[]}],"floating_nodes":[]},
-            {"type":"output","name":"DSI-1","current_workspace":"1","active":true,"power":true,"scale":1.0,
-             "transform":"90","rect":rect,"nodes":[ws],"floating_nodes":[]}],"floating_nodes":[]})
+
+    fn rect() -> Value {
+        json!({"x":0,"y":0,"width":1920,"height":1080})
+    }
+
+    fn output(name: &str, current: &str, workspaces: Vec<Value>) -> Value {
+        json!({"type":"output","name":name,"current_workspace":current,"active":true,"power":true,
+            "scale":1.0,"transform":"90","rect":rect(),"nodes":workspaces,"floating_nodes":[]})
+    }
+
+    fn root(outputs: Vec<Value>) -> Value {
+        let mut nodes = vec![json!({"name":"__i3","type":"output",
+            "nodes":[{"name":"__i3_scratch","type":"workspace","nodes":[],"floating_nodes":[]}],
+            "floating_nodes":[]})];
+        nodes.extend(outputs);
+        json!({"type":"root","nodes":nodes,"floating_nodes":[]})
+    }
+
+    fn view(id: u64, pid: u32, app_id: &str, focused: bool, visible: bool, x: i64, mode: u8) -> Value {
+        json!({"id":id,"pid":pid,"shell":"xdg_shell","type":"con","app_id":app_id,
+            "focused":focused,"visible":visible,"rect":{"x":x,"y":0,"width":960,"height":1080},
+            "nodes":[],"floating_nodes":[],"fullscreen_mode":mode,"window":null})
+    }
+
+    fn floating(id: u64, pid: u32, focused: bool) -> Value {
+        json!({"id":id,"pid":pid,"shell":"xdg_shell","type":"floating_con","app_id":"test",
+            "focused":focused,"visible":true,"rect":{"x":100,"y":100,"width":400,"height":300},
+            "nodes":[],"floating_nodes":[],"fullscreen_mode":0,"window":null})
+    }
+
+    fn workspace(id: u64, name: &str, focused: bool, nodes: Vec<Value>, floating: Vec<Value>) -> Value {
+        json!({"type":"workspace","name":name,"id":id,"layout":"splith","output":"DSI-1",
+            "urgent":false,"focused":focused,"rect":rect(),"nodes":nodes,"floating_nodes":floating})
+    }
+
+    fn split(focused: Option<View>, floating: Vec<Value>) -> Value {
+        let game_focused = focused == Some(GAME);
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", focused == Some(LAUNCHER), true, 0, 0);
+        let game = view(GAME.id, GAME.pid, "test", game_focused, true, 960, 0);
+        let home = workspace(3, "1", false, vec![launcher, game], floating);
+        root(vec![output("DSI-1", "1", vec![home])])
+    }
+
+    fn parked() -> Value {
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let home = workspace(3, "1", true, vec![], vec![]);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        root(vec![output("DSI-1", "1", vec![home, away])])
+    }
+
+    fn on_home(fullscreen: bool, focused_launcher: bool) -> Value {
+        let mut launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", focused_launcher, true, 0, u8::from(fullscreen));
+        launcher["rect"] = rect();
+        let home = workspace(3, "1", !focused_launcher, vec![launcher], vec![]);
+        root(vec![output("DSI-1", "1", vec![home])])
+    }
+
+    fn parked_on(output_name: &str) -> Value {
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let mut home = workspace(3, "1", true, vec![], vec![]);
+        let mut away = workspace(9, PARK, false, vec![launcher], vec![]);
+        home["output"] = json!(output_name);
+        away["output"] = json!(output_name);
+        root(vec![output(output_name, "1", vec![home, away])])
+    }
+
+    fn pair(now: Instant) -> Pair {
+        let watch = ready(now);
+        watch.split_pair(&split(Some(GAME), vec![]), GAME, now).unwrap()
     }
 
     #[test]
     fn native_split_only_moves_the_exact_unfocused_launcher() {
         let now = Instant::now();
         let mut watch = ready(now);
-        let t = scene();
-        let pair = watch.split_pair(&t, GAME, now).unwrap();
+        let tree = split(Some(GAME), vec![]);
+        let pair = watch.split_pair(&tree, GAME, now).unwrap();
         assert_eq!(pair.game(), GAME);
-        assert_eq!(pair.launcher(), View { id: 7, pid: 99 });
+        assert_eq!(pair.launcher(), LAUNCHER);
+        assert_eq!(pair.scope(), "app.slice/app-aurora-game42-99.scope");
         assert_eq!(
-            pair.command(false),
+            pair.park_command(),
             r#"[con_id=7 pid=99 app_id="^SteamInRust$" workspace="^1$" tiling] move container to workspace number 9001"#
         );
-        assert_eq!(watch.split_trigger(&event("fullscreen_mode", 8, 313, 0), now), None);
-        assert_eq!(watch.split_pair(&t, GAME, now + Duration::from_secs(3)), None);
+        assert_eq!(watch.split_trigger(&event("fullscreen_mode", GAME, 0), now), None);
+        assert_eq!(watch.split_pair(&tree, GAME, now + Duration::from_secs(3)), None);
         for (pointer, value) in [
             ("/nodes/1/name", json!("DP-1")),
             ("/nodes/1/current_workspace", json!("9001")),
@@ -317,80 +747,181 @@ mod tests {
             ("/nodes/1/nodes/0/nodes/1/rect/width", json!(950)),
             ("/nodes/1/nodes/0/nodes/1/fullscreen_mode", json!(1)),
             ("/nodes/1/nodes/0/floating_nodes", json!([{"type":"floating_con"}])),
+            ("/nodes/1/nodes/0/floating_nodes", json!([{"id":10,"pid":313,"type":"con"}])),
             ("/nodes/0/nodes/0/floating_nodes", json!([{}])),
         ] {
-            let mut bad = t.clone();
+            let mut bad = tree.clone();
             *bad.pointer_mut(pointer).unwrap() = value;
             assert_eq!(watch.split_pair(&bad, GAME, now), None, "{pointer}");
         }
-        let mut third = t.clone();
-        third["nodes"][1]["nodes"][0]["nodes"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":9}));
+        let mut third = tree.clone();
+        third["nodes"][1]["nodes"][0]["nodes"].as_array_mut().unwrap().push(json!({"id":9}));
         assert_eq!(watch.split_pair(&third, GAME, now), None);
-        watch.mapped.get_mut(&8).unwrap().process.started += 1;
-        assert_eq!(watch.split_pair(&t, GAME, now), None);
+        let mut focused_launcher = split(Some(LAUNCHER), vec![]);
+        focused_launcher["nodes"][1]["nodes"][0]["nodes"][1]["focused"] = json!(false);
+        assert_eq!(watch.split_pair(&focused_launcher, GAME, now), None);
+        watch.mapped.get_mut(&GAME.id).unwrap().process.started += 1;
+        assert_eq!(watch.split_pair(&tree, GAME, now), None);
     }
 
     #[test]
     fn native_split_requires_own_new_game_and_observed_fullscreen_exit() {
         let now = Instant::now();
-        let leave = event("fullscreen_mode", 8, 313, 0);
-        let mut watch = Watch::new(99, process);
-        watch.event(&event("new", 8, 314, 0), now);
+        let leave = event("fullscreen_mode", GAME, 0);
+        let mut watch = Watch::new(LAUNCHER.pid, process);
+        watch.event(&event("new", GAME, 0), now);
         assert_eq!(watch.split_trigger(&leave, now), None);
-        watch.event(&event("new", 8, 313, 0), now);
-        assert_eq!(watch.split_trigger(&leave, now), None);
-        watch.event(&event("fullscreen_mode", 8, 313, 1), now);
-        watch.event(&event("focus", 7, 99, 0), now);
+        watch.event(&event("fullscreen_mode", GAME, 1), now);
+        watch.event(&event("focus", LAUNCHER, 0), now);
         assert_eq!(watch.split_trigger(&leave, now), None);
     }
 
     #[test]
-    fn native_split_return_requires_original_empty_focused_workspace() {
+    fn a_dialog_keeps_focus_and_does_not_cancel_the_split() {
         let now = Instant::now();
-        let mut t = scene();
+        // A dialog already mapped when the game leaves fullscreen must not
+        // block the trigger.
+        let mut early = Watch::new(LAUNCHER.pid, process);
+        early.event(&event("new", GAME, 0), now);
+        early.event(&event("fullscreen_mode", GAME, 1), now);
+        early.event(&event("new", DIALOG, 0), now);
+        let leave = event("fullscreen_mode", GAME, 0);
+        assert_eq!(early.split_trigger(&leave, now), Some(GAME));
+        early.event(&leave, now);
+
         let mut watch = ready(now);
+        watch.event(&event("new", DIALOG, 0), now);
+        let mut t = split(Some(DIALOG), vec![floating(DIALOG.id, DIALOG.pid, true)]);
+        t["nodes"][1]["nodes"][0]["nodes"][1]["focused"] = json!(false);
         let pair = watch.split_pair(&t, GAME, now).unwrap();
-        assert!(pair.interrupted(&event("focus", 7, 99, 0), &watch));
-        assert!(pair.interrupted(&event("focus", 20, 401, 0), &watch));
-        assert!(!pair.interrupted(&event("move", 7, 99, 0), &watch));
-        watch.event(&event("new", 10, 313, 0), now);
-        let mut dialog = event("focus", 10, 313, 0);
-        dialog["container"]["type"] = json!("floating_con");
-        dialog["container"]["shell"] = json!("xdg_shell");
-        assert!(!pair.interrupted(&dialog, &watch));
-        watch.mapped.get_mut(&10).unwrap().process.started += 1;
-        assert!(pair.interrupted(&dialog, &watch));
-        let all = t["nodes"][1]["nodes"].as_array_mut().unwrap();
-        let mut away = all[0].clone();
-        away["name"] = json!("9001");
-        away["id"] = json!(9);
-        away["focused"] = json!(false);
-        away["nodes"].as_array_mut().unwrap().pop();
-        away["nodes"][0]["visible"] = json!(false);
-        all[0]["nodes"] = json!([]);
-        all[0]["focused"] = json!(true);
-        all.push(away);
-        assert!(pair.can_restore(&t));
-        assert!(!pair.returned(&t));
-        for (pointer, value) in [
-            ("/nodes/1/current_workspace", json!("9001")),
-            ("/nodes/1/nodes/0/focused", json!(false)),
-            ("/nodes/1/nodes/0/id", json!(10)),
-            ("/nodes/1/nodes/0/nodes", json!([{"pid":313}])),
-            ("/nodes/1/nodes/1/nodes/0/pid", json!(44)),
-            ("/nodes/1/nodes/1/nodes/0/visible", json!(true)),
-        ] {
-            let mut bad = t.clone();
-            *bad.pointer_mut(pointer).unwrap() = value;
-            assert!(!pair.can_restore(&bad), "{pointer}");
-        }
-        let all = t["nodes"][1]["nodes"].as_array_mut().unwrap();
-        let ui = all.pop().unwrap();
-        all[0]["nodes"] = ui["nodes"].clone();
-        all[0]["nodes"][0]["visible"] = json!(true);
-        assert!(pair.returned(&t));
+        assert_eq!(pair.game(), GAME);
+        // A dialog we did not observe in the launch scope is never accepted.
+        let mut stranger = t.clone();
+        stranger["nodes"][1]["nodes"][0]["floating_nodes"][0]["pid"] = json!(401);
+        assert_eq!(watch.split_pair(&stranger, GAME, now), None);
+        let mut unowned = t.clone();
+        unowned["nodes"][1]["nodes"][0]["floating_nodes"] = json!([floating(11, GAME.pid, false)]);
+        assert_eq!(watch.split_pair(&unowned, GAME, now), None);
+        let mut foreign_focus = t.clone();
+        foreign_focus["nodes"][1]["nodes"][0]["floating_nodes"] = json!([floating(11, GAME.pid, false)]);
+        foreign_focus["nodes"][1]["nodes"][0]["nodes"][1]["focused"] = json!(false);
+        foreign_focus["nodes"][1]["nodes"][0]["floating_nodes"][0]["focused"] = json!(false);
+        assert_eq!(watch.split_pair(&foreign_focus, GAME, now), None);
+    }
+
+    #[test]
+    fn restore_moves_the_launcher_home_and_then_makes_it_fullscreen() {
+        let now = Instant::now();
+        let pair = pair(now);
+        let move_plan = Plan::Move { from: PARK.into(), to: "1".into() };
+        assert_eq!(pair.plan(&parked()), move_plan);
+        assert_eq!(
+            pair.restore_command(PARK, "1").unwrap(),
+            r#"[con_id=7 pid=99 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#
+        );
+        assert_eq!(pair.restore_command("9001; exit", "1"), None);
+        assert_eq!(pair.plan(&on_home(false, false)), Plan::ShowHome { home: "1".into() });
+        assert_eq!(pair.plan(&on_home(true, true)), Plan::Done);
+        assert_eq!(pair.plan(&on_home(false, true)), Plan::ShowHome { home: "1".into() });
+    }
+
+    #[test]
+    fn focus_elsewhere_never_moves_the_launcher_back_over_the_user() {
+        let now = Instant::now();
+        let pair = pair(now);
+        // The user switched to another window on the home workspace.
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let home = workspace(3, "1", false, vec![other], vec![]);
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        let tree = root(vec![output("DSI-1", "1", vec![home, away])]);
+        assert_eq!(pair.plan(&tree), Plan::Wait);
+        // The user's dialog also blocks the move until it closes.
+        let dialog = floating(DIALOG.id, DIALOG.pid, true);
+        let home = workspace(3, "1", false, vec![], vec![dialog]);
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        let tree = root(vec![output("DSI-1", "1", vec![home, away])]);
+        assert_eq!(pair.plan(&tree), Plan::Wait);
+        // Once the user is on the empty home workspace again it restores.
+        assert_eq!(pair.plan(&parked()), Plan::Move { from: PARK.into(), to: "1".into() });
+    }
+
+    #[test]
+    fn a_launcher_the_user_is_viewing_or_moved_is_released_not_restealed() {
+        let now = Instant::now();
+        let pair = pair(now);
+        // The user switched to the parked workspace: launcher is visible and
+        // focused, home is no longer the focused workspace.
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", true, true, 0, 0);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        let home = workspace(3, "1", false, vec![], vec![]);
+        let tree = root(vec![output("DSI-1", PARK, vec![home, away])]);
+        assert_eq!(pair.plan(&tree), Plan::Done);
+        // Another application moved the launcher somewhere else.
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, true, 0, 0);
+        let other = workspace(11, "2", true, vec![launcher], vec![]);
+        let away = workspace(9, PARK, false, vec![], vec![]);
+        let home = workspace(3, "1", false, vec![], vec![]);
+        let tree = root(vec![output("DSI-1", "2", vec![home, away, other])]);
+        assert_eq!(pair.plan(&tree), Plan::Done);
+        // A temporarily disabled output removes the launcher from GET_TREE;
+        // its close event is what releases the lease.
+        let home = workspace(3, "1", true, vec![], vec![]);
+        let away = workspace(9, PARK, false, vec![], vec![]);
+        let tree = root(vec![output("DSI-1", "1", vec![home, away])]);
+        assert_eq!(pair.plan(&tree), Plan::Wait);
+    }
+
+    #[test]
+    fn home_workspace_and_output_changes_do_not_strand_the_launcher() {
+        let now = Instant::now();
+        let pair = pair(now);
+        // The user is on another workspace while the home workspace is still
+        // empty: move back in the background (fullscreen will not focus it).
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        let home = workspace(3, "1", false, vec![], vec![]);
+        let other = view(20, 401, "Other", true, true, 0, 0);
+        let second = workspace(11, "2", false, vec![other], vec![]);
+        let tree = root(vec![output("DSI-1", "2", vec![home, away, second])]);
+        assert_eq!(pair.plan(&tree), Plan::Move { from: PARK.into(), to: "1".into() });
+        // The panel was reconfigured under a new output name; the workspace
+        // moved with it and is still usable.
+        assert_eq!(pair.plan(&parked_on("DP-1")), Plan::Move { from: PARK.into(), to: "1".into() });
+        // The original workspace was destroyed while focus is elsewhere on
+        // the original output: recreate it and restore in the background.
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        let second = workspace(11, "2", false, vec![view(20, 401, "Other", true, true, 0, 0)], vec![]);
+        let tree = root(vec![output("DSI-1", "2", vec![away, second])]);
+        assert_eq!(pair.plan(&tree), Plan::Move { from: PARK.into(), to: "1".into() });
+        // The original output is gone: wait instead of recreating the
+        // workspace on an unrelated display.
+        let launcher = view(LAUNCHER.id, LAUNCHER.pid, "SteamInRust", false, false, 0, 0);
+        let away = workspace(9, PARK, false, vec![launcher], vec![]);
+        let second = workspace(11, "2", false, vec![view(20, 401, "Other", true, true, 0, 0)], vec![]);
+        let tree = root(vec![output("DP-1", "2", vec![away, second])]);
+        assert_eq!(pair.plan(&tree), Plan::Wait);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_events_path_parses_populated_and_rejects_a_replaced_unit() {
+        use std::fs;
+
+        let now = Instant::now();
+        let pair = pair(now);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("aurora-split-events-{}-{stamp}.tmp", std::process::id()));
+        fs::write(&path, b"populated 1\n").unwrap();
+        let file = File::open(&path).unwrap();
+        let lease = Lease { pair, path: path.clone(), fd: LeaseFd::Poll(file) };
+        assert_eq!(lease.populated(), Some(true));
+        fs::write(&path, b"populated 0\n").unwrap();
+        assert_eq!(lease.populated(), Some(false));
+        fs::remove_file(&path).unwrap();
+        // --collect removes the unit; a missing path also means empty.
+        assert_eq!(lease.populated(), Some(false));
     }
 }

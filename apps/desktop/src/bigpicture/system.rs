@@ -21,6 +21,11 @@ pub use controls::{Backlight, Output, SystemMonitor};
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 pub use controls::Target;
 
+/// System power (lock, sleep, restart, shut down) through logind. Portable
+/// capability/confirmation logic; the live bus is compiled on Linux only.
+pub(crate) mod power;
+pub(crate) use power::PowerMonitor;
+
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

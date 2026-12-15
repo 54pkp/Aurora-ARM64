@@ -309,6 +309,9 @@ pub struct BigPicture {
     odin: odin::GameMenu,
     quick_access: Option<quick_access::QuickAccess>,
     pub(crate) system: system::SystemMonitor,
+    /// Logind capability/actions for the system power submenu. No bus work
+    /// happens until the user opens that page.
+    pub(crate) power: system::PowerMonitor,
     pub(crate) sys_status: system::SystemStatus,
     pad: Option<mpsc::Receiver<PadEvent>>,
     last_tuned: Option<(bool, u8, u8)>,
@@ -446,7 +449,10 @@ impl BigPicture {
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(input) = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(egui::Id::NULL)) {
-            bp.system.bind_resume(input);
+            bp.system.bind_resume(input.clone());
+            // Power requests queued before sleep are dropped by the same
+            // monitor generation that invalidates launcher input.
+            bp.power.bind_resume(input);
         }
         if bp.deck_mode() {
             bp.device = Device::Pad;
