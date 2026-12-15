@@ -93,6 +93,7 @@ pub(crate) enum Page {
     #[cfg(target_os = "linux")]
     Compatibility(AppId),
     StoreApp(AppId),
+    Cart,
     Review(AppId, String),
     News(AppId, usize),
     Search,
@@ -592,6 +593,7 @@ impl BigPicture {
         let now = ctx.input(|i| i.time);
         let id_after = |prefix: &str| arg?.strip_prefix(prefix)?.parse().ok();
         match (page, arg) {
+            ("store", Some("cart")) => self.open(Page::Cart, now),
             ("store", _) if let Some(id) = id_after("app:") => self.open(Page::StoreApp(id), now),
             ("library", _) if let Some(id) = id_after("install:") => self.open(Page::Install(id), now),
             #[cfg(target_os = "linux")]

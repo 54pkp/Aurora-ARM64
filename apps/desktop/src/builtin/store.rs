@@ -143,7 +143,8 @@ pub struct Store {
     itad_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
     price_log_dirty: bool,
-    lists_requested: bool,
+    cart_pending: bool,
+    cart_browser: Option<Arc<()>>,
     /// Big Picture's search, kept apart from the store page's own.
     tv_search: Option<(String, Shared<Vec<Item>>)>,
 }
@@ -207,7 +208,8 @@ impl Store {
             itad_key: String::new(),
             price_log: Default::default(),
             price_log_dirty: false,
-            lists_requested: false,
+            cart_pending: false,
+            cart_browser: None,
             tv_search: None,
             search: None,
             view: View::Home,
@@ -442,6 +444,9 @@ impl Store {
     }
 
     fn open(&mut self, view: View) {
+        self.cart_browser = None;
+        self.gift = None;
+        self.cart_popup = None;
         self.trailer = None;
         self.micro = Default::default();
         self.suggest.open = false;
@@ -654,6 +659,18 @@ impl Extension for Store {
             }
             self.wish.cancel_edit();
         }
+        if matches!(event, client::Event::Cart(_) | client::Event::CartStatus(_) | client::Event::Link(_)
+            | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)) {
+            self.cart_pending = false;
+            self.cart_browser = None;
+            self.gift = None;
+            if !matches!(event, client::Event::Cart(_) | client::Event::CartStatus(
+                client::CartStatus::Ready(_) | client::CartStatus::Updating)) {
+                self.cart_popup = None;
+                self.cart_names = None;
+            }
+        }
         if let client::Event::DiscoveryQueue(r) = event {
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -668,10 +685,7 @@ impl Extension for Store {
             self.owned_source = None;
             self.owned.clear();
             self.allowed.clear();
-            self.lists_requested = false;
             self.wish = Default::default();
-            self.cart_popup = None;
-            self.gift = None;
             self.free_pending = None;
             self.reviews = None;
             self.points = Default::default();
@@ -749,6 +763,9 @@ impl Extension for Store {
     fn tick(&mut self, _ctx: &mut Ctx) {
         self.frames += 1;
         if self.frames.saturating_sub(self.drawn_frame) > 2 {
+            self.cart_browser = None;
+            self.cart_popup = None;
+            self.gift = None;
             self.trailer = None;
             self.micro = Default::default();
         }
@@ -767,6 +784,17 @@ impl Extension for Store {
             self.owned_installed = installed.collect();
             self.owned = ctx.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default();
             self.owned.extend(self.owned_installed.iter().copied());
+        }
+        if self.view == View::Cart && (!ctx.state.online() || ctx.state.account == "demo" || ctx.state.steam_id == 0) {
+            // A local snapshot does not need a country, recommendations, or store metadata.
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if w::button(ui, &t, None, t!("Back"), w::Kind::Secondary, w::Size::Md).clicked() {
+                    self.open(View::Home);
+                    return;
+                }
+                self.cart_page(ui, &t, ctx);
+            });
+            return;
         }
         if let Some(load) = ctx.state.wishlist_load(false) {
             ctx.send(load);
@@ -790,9 +818,20 @@ impl Extension for Store {
             return;
         }
         self.personal(ctx);
-        if !self.lists_requested && ctx.state.steam_id != 0 && ctx.state.online() && ctx.state.account != "demo" {
-            self.lists_requested = true;
-            ctx.send(client::Command::LoadCart);
+        if !self.cart_pending {
+            if let Some(read) = ctx.state.cart_load(false) {
+                self.cart_pending = true;
+                ctx.send(read);
+            } else if matches!(ctx.state.cart_status, client::CartStatus::Failed(_) | client::CartStatus::Unconfirmed(_))
+                && let Some(retry) = ctx.state.cart_load(true) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(w::text(Self::cart_note(ctx.state), 14.0, t.text));
+                    if w::button(ui, &t, Some(icons::REFRESH), t!("Reload cart"), w::Kind::Secondary, w::Size::Md).clicked() {
+                        self.cart_pending = true;
+                        ctx.send(retry);
+                    }
+                });
+            }
         }
         if self.front.is_none() {
             let api = self.api.clone();
@@ -996,8 +1035,7 @@ impl Store {
             }
         }
 
-        let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
-        let cart_label = format!("{} ({cart})", t!("Cart"));
+        let cart_label = Self::cart_count_label(ctx.state);
         let wish_label = match self.wishlist_entries(ctx) {
             Some(list) => format!("{} ({})", t!("Wishlist"), list.len()),
             None => t!("Wishlist").to_string(),

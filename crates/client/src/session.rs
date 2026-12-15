@@ -17,6 +17,7 @@ const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 mod cloud_policy;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+mod cart_scope;
 mod wishlist_sync;
 use wishlist_sync::Action as WishAction;
 
@@ -750,6 +751,7 @@ struct Online {
     refresh_token: String,
     /// Short-lived web token for steamcommunity.com (memory only).
     web: crate::market::WebCache,
+    cart: cart_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
     ipc: crate::ipc::Server,
@@ -908,6 +910,7 @@ async fn online(
         concurrency: 16,
         refresh_token: account.refresh_token.clone(),
         web: Default::default(),
+        cart: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
         launch_tokens: HashMap::new(),
@@ -1209,6 +1212,7 @@ async fn online(
         let mut cloud_revision = 0;
         let mut cloud_review = None;
         tokio::select! {
+            result = st.cart.next() => st.cart.finish(result, sink),
             result = st.wishlist.next() => st.wishlist.finish(result, sink),
             p = events.recv() => match p {
                 Some(p) => {
@@ -2276,9 +2280,15 @@ async fn online(
                     }
                     sink(Event::AppFollowed { app_id, result });
                 }),
-                Some(Command::LoadCart) => st.load_cart(sink),
-                Some(Command::CartAdd { package_id, gift, gift_to }) => st.cart_add(package_id, gift, gift_to, sink),
-                Some(Command::CartModify { line_item_id, gift, gift_to }) => st.cart_modify(line_item_id, gift, gift_to, sink),
+                Some(Command::LoadCart { ticket }) => {
+                    if st.cart.begin(st.link, &ticket, false, sink) { st.load_cart(); }
+                }
+                Some(Command::CartAdd { package_id, gift, gift_to, ticket }) => {
+                    if st.cart.begin(st.link, &ticket, true, sink) { st.cart_add(package_id, gift, gift_to); }
+                }
+                Some(Command::CartModify { line_item_id, gift, gift_to, ticket }) => {
+                    if st.cart.begin(st.link, &ticket, true, sink) { st.cart_modify(line_item_id, gift, gift_to); }
+                }
                 Some(Command::RequestFreeLicense { app_id }) => {
                     let (conn, sink) = (conn.clone(), sink.clone());
                     tokio::spawn(async move {
@@ -2295,7 +2305,9 @@ async fn online(
                         sink(Event::FreeLicense { app_id, result });
                     });
                 }
-                Some(Command::CartRemove { line_item_id }) => st.cart_remove(line_item_id, sink),
+                Some(Command::CartRemove { line_item_id, ticket }) => {
+                    if st.cart.begin(st.link, &ticket, true, sink) { st.cart_remove(line_item_id); }
+                }
                 Some(Command::Hub(req)) => {
                     let (conn, me) = (conn.clone(), st.me);
                     st.with_web(sink, move |web, sink| crate::hub::handle(conn, me, web, req, sink));
@@ -3353,20 +3365,19 @@ impl Online {
         model::store_country(self.wallet_currency, &self.country).map(|c| c.to_uppercase())
     }
 
-    fn load_cart(&self, sink: &Sink) {
-        let (conn, sink, country) = (self.conn.clone(), sink.clone(), self.cart_country());
-        tokio::spawn(async move {
+    fn load_cart(&mut self) {
+        let (conn, country) = (self.conn.clone(), self.cart_country());
+        self.cart.pending = Some(Box::pin(async move {
             use proto::webui::*;
-            match conn.call::<_, CAccountCartGetCartResponse>("AccountCart.GetCart#1", &CAccountCartGetCartRequest { user_country: country }).await {
-                Ok(r) => sink(Event::Cart(cart_lines(r.cart))),
-                Err(e) => sink(Event::StoreError(e.to_string())),
-            }
-        });
+            let r = conn.call::<_, CAccountCartGetCartResponse>("AccountCart.GetCart#1", &CAccountCartGetCartRequest { user_country: country })
+                .await.map_err(|_| ())?;
+            Ok(cart_lines(r.cart))
+        }));
     }
 
-    fn cart_add(&self, package_id: u32, gift: bool, gift_to: Option<SteamId>, sink: &Sink) {
-        let (conn, sink, country) = (self.conn.clone(), sink.clone(), self.cart_country());
-        tokio::spawn(async move {
+    fn cart_add(&mut self, package_id: u32, gift: bool, gift_to: Option<SteamId>) {
+        let (conn, country) = (self.conn.clone(), self.cart_country());
+        self.cart.pending = Some(Box::pin(async move {
             use proto::webui::*;
             let gift = gift || gift_to.is_some();
             let item = CAccountCartAddItemsToCartRequestItemToAdd {
@@ -3380,21 +3391,19 @@ impl Online {
                 Ok(r) => {
                     let lines = cart_lines(r.cart);
                     // Steam can answer "OK" without adding anything: check.
-                    let added = !r.line_item_ids.is_empty() && lines.iter().any(|l| r.line_item_ids.contains(&l.line_item_id));
-                    if !added {
-                        tracing::warn!("cart: package {package_id} not added (line items {:?})", r.line_item_ids);
-                        sink(Event::StoreError("Steam didn't add it to your cart. It may not be sold in your region, or gifting it isn't allowed.".into()));
-                    }
-                    sink(Event::Cart(lines));
+                    let added = lines.iter().any(|line| line.package_id == package_id
+                        && line.line_item_id != 0 && r.line_item_ids.contains(&line.line_item_id)
+                        && line.is_gift == gift && line.gift_to == gift_to.map(model::account_id));
+                    added.then_some(lines).ok_or(())
                 }
-                Err(e) => sink(Event::StoreError(format!("Couldn't add it to your cart: {e}"))),
+                Err(_) => Err(()),
             }
-        });
+        }));
     }
 
-    fn cart_modify(&self, line_item_id: u64, gift: bool, gift_to: Option<SteamId>, sink: &Sink) {
-        let (conn, sink, country) = (self.conn.clone(), sink.clone(), self.cart_country());
-        tokio::spawn(async move {
+    fn cart_modify(&mut self, line_item_id: u64, gift: bool, gift_to: Option<SteamId>) {
+        let (conn, country) = (self.conn.clone(), self.cart_country());
+        self.cart.pending = Some(Box::pin(async move {
             use proto::webui::*;
             let gift = gift || gift_to.is_some();
             let req = CAccountCartModifyLineItemRequest {
@@ -3405,22 +3414,23 @@ impl Online {
                 flags: Some(AccountCartLineItemFlags { is_gift: Some(gift), is_private: None }),
                 ..Default::default()
             };
-            match conn.call::<_, CAccountCartModifyLineItemResponse>("AccountCart.ModifyLineItem#1", &req).await {
-                Ok(r) => sink(Event::Cart(cart_lines(r.cart))),
-                Err(e) => sink(Event::StoreError(format!("Couldn't change that cart item: {e}"))),
-            }
-        });
+            let r = conn.call::<_, CAccountCartModifyLineItemResponse>("AccountCart.ModifyLineItem#1", &req).await.map_err(|_| ())?;
+            let lines = cart_lines(r.cart);
+            let matched = lines.iter().any(|line| line.line_item_id == line_item_id
+                && line.is_gift == gift && line.gift_to == gift_to.map(model::account_id));
+            matched.then_some(lines).ok_or(())
+        }));
     }
 
-    fn cart_remove(&self, line_item_id: u64, sink: &Sink) {
-        let (conn, sink, country) = (self.conn.clone(), sink.clone(), self.cart_country());
-        tokio::spawn(async move {
+    fn cart_remove(&mut self, line_item_id: u64) {
+        let (conn, country) = (self.conn.clone(), self.cart_country());
+        self.cart.pending = Some(Box::pin(async move {
             use proto::webui::*;
-            match conn.call::<_, CAccountCartRemoveItemFromCartResponse>("AccountCart.RemoveItemFromCart#1", &CAccountCartRemoveItemFromCartRequest { line_item_id: Some(line_item_id), user_country: country }).await {
-                Ok(r) => sink(Event::Cart(cart_lines(r.cart))),
-                Err(e) => sink(Event::StoreError(e.to_string())),
-            }
-        });
+            let r = conn.call::<_, CAccountCartRemoveItemFromCartResponse>("AccountCart.RemoveItemFromCart#1", &CAccountCartRemoveItemFromCartRequest { line_item_id: Some(line_item_id), user_country: country }).await.map_err(|_| ())?;
+            if r.cart.is_none() { return Err(()); }
+            let lines = cart_lines(r.cart);
+            (!lines.iter().any(|line| line.line_item_id == line_item_id)).then_some(lines).ok_or(())
+        }));
     }
 
     fn activate_key(&self, key: String, sink: &Sink) {
@@ -4775,6 +4785,7 @@ impl Online {
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+        self.cart = Default::default();
         self.wishlist = Default::default();
         self.auto_cloud.disconnect();
         self.cloud_reviews.clear();
@@ -4844,6 +4855,7 @@ impl Online {
     /// What a fresh connection needs: our status, the game we're in, level
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
+        self.cart.connected(sink);
         self.wishlist.connected(sink);
         let _ = set_persona(&self.conn, self.persona_state);
         if let Some(app) = self.playing {

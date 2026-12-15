@@ -80,6 +80,7 @@ fn account_event(event: &Event) -> bool {
             | WishlistChanging { .. }
             | StoreError(_)
             | Cart(_)
+            | CartStatus(_)
             | StoreRecommendations(_)
             | DiscoveryQueue(_)
             | FollowedApps(_)
@@ -174,6 +175,8 @@ mod tests {
             Event::DiscoveryQueue(Ok(vec![17])),
             Event::StoreError("old".into()),
             Event::Cart(vec![]),
+            Event::CartStatus(crate::CartStatus::Ready(Arc::new(()))),
+            Event::CartStatus(crate::CartStatus::Unconfirmed(Arc::new(()))),
             Event::PointsBalance(Ok(1)),
             Event::AccountSecurity(Err("old".into())),
         ] {

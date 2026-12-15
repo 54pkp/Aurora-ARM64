@@ -93,6 +93,9 @@ pub fn in_app(url: &str) -> Option<(String, Option<String>)> {
             let who = if kind.eq_ignore_ascii_case("id") { format!("id:{who}") } else { who.parse::<u64>().ok()?.to_string() };
             return Some(("profile".into(), Some(format!("{who}{section}"))));
         }
+        ("store.steampowered.com", [page]) if page.eq_ignore_ascii_case("cart") => {
+            return Some(("store".into(), Some("cart".into())));
+        }
         ("store.steampowered.com", [app, id, ..]) if app.eq_ignore_ascii_case("app") => {
             return Some(("store".into(), Some(format!("app:{}", id.parse::<u64>().ok()?))));
         }
@@ -996,6 +999,8 @@ mod tests {
     #[test]
     fn steam_web_links_open_in_aurora() {
         let page = |u: &str| in_app(u).map(|(p, a)| (p, a.unwrap_or_default()));
+        assert_eq!(page("https://store.steampowered.com/cart/"), Some(("store".into(), "cart".into())));
+        assert_eq!(page("steam://openurl/https://store.steampowered.com/cart"), Some(("store".into(), "cart".into())));
         let p = |page: &str, arg: &str| Some((page.to_string(), arg.to_string()));
         assert_eq!(page("https://steamcommunity.com/profiles/76561198000000001"), p("profile", "76561198000000001"));
         // Custom profile URLs keep their name's case for Steam to resolve.

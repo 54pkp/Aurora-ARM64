@@ -58,6 +58,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         #[cfg(target_os = "linux")]
         Page::Compatibility(id) => compatibility_page(bp, ui, f, top, id),
         Page::StoreApp(id) => store_app(bp, ui, f, top, id),
+        Page::Cart => cart_page(bp, ui, f, top),
         Page::Review(id, review) => review_page(ui, f, top, id, &review),
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
         Page::Search => search(bp, ui, f, top),
@@ -1917,6 +1918,45 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
 
 // ---------- Store ----------
 
+// Read-only in game mode. No package lookup, browser or cart edits here.
+fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = f.view.width() - 2.0 * f.pad;
+    let mut y = top + 16.0 * s;
+    heading(ui, f, &mut y, t!("Your cart"));
+    let note = Store::cart_note(&f.app.state);
+    y = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+    let (back, hit) = button(bp, ui, f, Id::unique("bp-cart-back"), pos2(left, y), 0.0,
+        None, t!("Back"), Kind::Secondary, None);
+    if hit.activated {
+        bp.back(f.now);
+        return y - top + 90.0 * s;
+    }
+    if !f.app.demo && let Some(read) = f.app.state.cart_load(true) {
+        let label = if f.app.state.cart.is_some() { t!("Reload cart") } else { t!("Load cart") };
+        let (_, hit) = button(bp, ui, f, Id::unique("bp-cart-read"), pos2(back.right() + 20.0 * s, y), 0.0,
+            Some(icons::REFRESH), label, Kind::Primary, None);
+        if hit.activated {
+            f.app.client.send(read);
+        }
+    }
+    y += 104.0 * s;
+    let titles = with_store(f.app, f.actions, |store, _| store.cart_titles()).unwrap_or_default();
+    if let Some(lines) = &f.app.state.cart {
+        if lines.is_empty() && (f.app.demo || f.app.state.cart_ticket().is_some()) {
+            heading(ui, f, &mut y, t!("Your cart is empty"));
+        }
+        for (i, line) in lines.iter().enumerate() {
+            let label = Store::cart_label(line, &titles);
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
+            compact_row(bp, ui, f, Id::unique(("bp-cart-row", i)), rect, icons::CART, &label, &line.price);
+            y += 82.0 * s;
+        }
+    }
+    y - top + 24.0 * s
+}
+
 fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -1925,11 +1965,27 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if hit.activated {
         bp.open(Page::Search, f.now);
     }
+    let label = Store::cart_count_label(&f.app.state);
+    let mut x = search.right() + 20.0 * s;
+    if x + paint::pill_width(ui, true, &label, s) > f.view.right() - f.pad {
+        x = f.view.left() + f.pad;
+        y += 88.0 * s;
+    }
+    let (cart, hit) = button(bp, ui, f, Id::unique("bp-store-cart"), pos2(x, y), 0.0,
+        Some(icons::CART), &label, Kind::Secondary, None);
+    if hit.activated {
+        bp.open(Page::Cart, f.now);
+    }
     if !f.app.demo {
         if let Some(load) = f.app.state.wishlist_load(false) {
             f.app.client.send(load);
         } else if let Some(retry) = f.app.state.wishlist_load(true) {
-            let (_, hit) = button(bp, ui, f, Id::unique("bp-store-reload-wishlist"), pos2(search.right() + 20.0 * s, y), 0.0,
+            let mut x = cart.right() + 20.0 * s;
+            if x + paint::pill_width(ui, true, t!("Reload wishlist"), s) > f.view.right() - f.pad {
+                x = f.view.left() + f.pad;
+                y += 88.0 * s;
+            }
+            let (_, hit) = button(bp, ui, f, Id::unique("bp-store-reload-wishlist"), pos2(x, y), 0.0,
                 Some(icons::REFRESH), t!("Reload wishlist"), Kind::Secondary, None);
             if hit.activated {
                 f.app.client.send(retry);

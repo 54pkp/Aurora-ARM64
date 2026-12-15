@@ -124,6 +124,19 @@ pub enum WishlistStatus {
     Unconfirmed(Arc<()>),
 }
 
+/// The cart and its single-use tickets are specific to one connection.
+#[derive(Clone, Debug, Default)]
+pub enum CartStatus {
+    #[default]
+    Unavailable,
+    Initial(Arc<()>),
+    Loading,
+    Ready(Arc<()>),
+    Updating,
+    Failed(Arc<()>),
+    Unconfirmed(Arc<()>),
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -423,15 +436,15 @@ pub enum Command {
     WishlistRemove { app_id: AppId, ticket: Arc<()> },
     /// Put wishlisted `app_id` at `to` (0-based in "Your rank" order).
     WishlistMove { app_id: AppId, to: usize, ticket: Arc<()> },
-    LoadCart,
+    LoadCart { ticket: Arc<()> },
     /// Add a package to the cart, optionally as a gift for a friend.
     /// Add a copy to the cart: for this account, or as a gift (optionally
     /// already for a friend).
-    CartAdd { package_id: u32, gift: bool, gift_to: Option<SteamId> },
+    CartAdd { package_id: u32, gift: bool, gift_to: Option<SteamId>, ticket: Arc<()> },
     /// Switch a cart line between "For my account" and "This is a gift"
     /// (optionally for a friend), like the dropdown in Steam's cart.
-    CartModify { line_item_id: u64, gift: bool, gift_to: Option<SteamId> },
-    CartRemove { line_item_id: u64 },
+    CartModify { line_item_id: u64, gift: bool, gift_to: Option<SteamId>, ticket: Arc<()> },
+    CartRemove { line_item_id: u64, ticket: Arc<()> },
     /// Community pages: Workshop items, guides, discussions, hub, achievements.
     Hub(hub::Request),
     LogOut,
@@ -613,10 +626,10 @@ impl std::fmt::Debug for Command {
             Command::WishlistAdd { app_id, .. } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
             Command::WishlistRemove { app_id, .. } => f.debug_struct("WishlistRemove").field("app_id", app_id).finish(),
             Command::WishlistMove { app_id, to, .. } => f.debug_struct("WishlistMove").field("app_id", app_id).field("to", to).finish(),
-            Command::LoadCart => f.write_str("LoadCart"),
-            Command::CartAdd { package_id, gift, gift_to } => f.debug_struct("CartAdd").field("package_id", package_id).field("gift", gift).field("gift_to", gift_to).finish(),
-            Command::CartModify { line_item_id, gift, gift_to } => f.debug_struct("CartModify").field("line_item_id", line_item_id).field("gift", gift).field("gift_to", gift_to).finish(),
-            Command::CartRemove { line_item_id } => f.debug_struct("CartRemove").field("line_item_id", line_item_id).finish(),
+            Command::LoadCart { .. } => f.write_str("LoadCart"),
+            Command::CartAdd { .. } => f.write_str("CartAdd"),
+            Command::CartModify { .. } => f.write_str("CartModify"),
+            Command::CartRemove { .. } => f.write_str("CartRemove"),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
             Command::LogOut => f.write_str("LogOut"),
@@ -839,6 +852,7 @@ pub enum Event {
     /// A wishlist add/remove is in flight.
     WishlistChanging { app_id: AppId, add: bool },
     Cart(Vec<model::CartLine>),
+    CartStatus(CartStatus),
     /// A store action failed (cart, wishlist).
     StoreError(String),
     /// A message the client doesn't handle yet; useful for extension authors.

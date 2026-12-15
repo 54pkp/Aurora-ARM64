@@ -113,6 +113,7 @@ pub struct State {
     pub wishlist: Option<Vec<(AppId, u64)>>,
     pub wishlist_status: crate::WishlistStatus,
     pub cart: Option<Vec<model::CartLine>>,
+    pub cart_status: crate::CartStatus,
     pub license_count: usize,
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
@@ -225,6 +226,10 @@ impl State {
             }
             Event::LoggedIn { steam_id, account } => {
                 self.wishlist_status = Default::default();
+                self.retire_cart();
+                if (self.account == "demo") != (account == "demo") {
+                    self.cart = None;
+                }
                 if self.steam_id != *steam_id {
                     // A direct identity replacement need not include LoggedOut.
                     // Keep transport/link and unrelated background jobs intact.
@@ -880,7 +885,17 @@ impl State {
                 self.wishlist_status = Default::default();
             }
             Event::WishlistStatus(status) => self.wishlist_status = status.clone(),
-            Event::Cart(c) => self.cart = Some(c.clone()),
+            Event::Cart(c) => {
+                if self.phase == Phase::LoggedIn && self.steam_id != 0 && self.online() {
+                    self.cart = Some(c.clone());
+                    self.cart_status = Default::default();
+                }
+            }
+            Event::CartStatus(status) => {
+                if self.phase == Phase::LoggedIn && self.steam_id != 0 && self.online() {
+                    self.cart_status = status.clone();
+                }
+            }
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());
@@ -893,6 +908,7 @@ impl State {
                 self.link = *l;
                 if !self.online() {
                     self.wishlist_status = Default::default();
+                    self.retire_cart();
                 }
             }
             Event::OfflinePlaytime(list) => self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect(),
@@ -947,6 +963,42 @@ impl State {
     pub fn wishlist_ticket(&self) -> Option<std::sync::Arc<()>> {
         match &self.wishlist_status {
             crate::WishlistStatus::Ready(ticket) if self.live_wishlist() && self.wishlist.is_some() => Some(ticket.clone()),
+            _ => None,
+        }
+    }
+
+    // A disconnected view may still display this account's package and price.
+    // Drop server row handles, recipients and any live mutation capability.
+    fn retire_cart(&mut self) {
+        self.cart_status = Default::default();
+        if let Some(lines) = &mut self.cart {
+            for line in lines {
+                line.line_item_id = 0;
+                line.gift_to = None;
+            }
+        }
+    }
+
+    fn live_cart(&self) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0 && self.account != "demo"
+    }
+
+    pub fn cart_load(&self, manual: bool) -> Option<crate::Command> {
+        use crate::CartStatus::*;
+        if !self.live_cart() {
+            return None;
+        }
+        let ticket = match &self.cart_status {
+            Initial(key) => key,
+            Ready(key) | Failed(key) | Unconfirmed(key) if manual => key,
+            _ => return None,
+        };
+        Some(crate::Command::LoadCart { ticket: ticket.clone() })
+    }
+
+    pub fn cart_ticket(&self) -> Option<std::sync::Arc<()>> {
+        match &self.cart_status {
+            crate::CartStatus::Ready(key) if self.live_cart() && self.cart.is_some() => Some(key.clone()),
             _ => None,
         }
     }

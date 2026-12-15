@@ -394,12 +394,14 @@ impl Store {
         }
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(side).layout(Layout::right_to_left(Align::Max)));
         b.set_clip_rect(side.intersect(ui.clip_rect()));
-        if !owned && !it.coming_soon {
+        if !owned && !it.coming_soon && self.cart_editable(ctx) {
             if let Some(pkg) = it.package_id {
+                let in_cart = ctx.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.package_id == pkg));
+                let label = if in_cart { t!("In cart") } else { t!("Add to cart") };
                 let clicked = if side.width() < 215.0 {
-                    w::icon_button(&mut b, t, icons::CART, t!("Add to cart"), false, 0).clicked()
+                    w::icon_button(&mut b, t, icons::CART, label, false, 0).clicked()
                 } else {
-                    w::button(&mut b, t, Some(icons::CART), t!("Add to cart"), w::Kind::Primary, w::Size::Sm).clicked()
+                    w::button(&mut b, t, Some(icons::CART), label, w::Kind::Primary, w::Size::Sm).clicked()
                 };
                 if clicked {
                     let price = it.formatted_price.clone().map(|p| (p, it.formatted_original.clone(), it.price.discount));
@@ -765,12 +767,96 @@ impl Store {
 
     // ---------- cart ----------
 
+    pub(crate) fn cart_count_label(state: &client::State) -> String {
+        match &state.cart {
+            Some(lines) => format!("{} ({})", t!("Cart"), lines.len()),
+            None => t!("Cart").to_string(),
+        }
+    }
+
+    pub(crate) fn cart_note(state: &client::State) -> &'static str {
+        use client::CartStatus::*;
+        if !state.online() {
+            return if state.cart.is_some() {
+                t!("Offline. Showing the last cart for this account. Prices may have changed.")
+            } else {
+                t!("Offline. No cart is available for this account.")
+            };
+        }
+        match state.cart_status {
+            Failed(_) => t!("Couldn't load your cart."),
+            Unconfirmed(_) => t!("Your cart change hasn't been confirmed. Reload to check it."),
+            Loading => t!("Loading…"),
+            Updating => t!("Saving…"),
+            Ready(_) => t!("Read only. Prices are from when each item was added."),
+            Initial(_) if state.cart.is_some() => t!("This cart may be out of date. Reload to check it."),
+            Initial(_) => t!("Load your cart to see what's in it."),
+            Unavailable if state.account == "demo" && state.cart.is_some() => t!("Read only. Prices are from when each item was added."),
+            Unavailable => t!("Cart unavailable."),
+        }
+    }
+
+    // Use only already loaded public titles allowed by the store filters.
+    pub(crate) fn cart_titles(&self) -> std::collections::HashMap<u32, String> {
+        let mut titles = std::collections::HashMap::new();
+        if let Some(Ok(items)) = self.cart_names.as_ref().and_then(|(_, slot)| snapshot(slot)) {
+            for (pkg, name, _, id) in items {
+                if self.hidden.is_empty() || self.allowed.contains(&id) {
+                    titles.insert(pkg, name);
+                }
+            }
+        }
+        for (id, slot) in &self.details {
+            if let Some(Ok(details)) = snapshot(slot)
+                && let Some(pkg) = details.package_id
+                && (self.allowed.contains(id) || !details.content_descriptors.iter().any(|d| self.hidden.contains(d))) {
+                titles.insert(pkg, details.name.clone());
+            }
+        }
+        titles
+    }
+
+    pub(crate) fn cart_label(line: &model::CartLine, titles: &std::collections::HashMap<u32, String>) -> String {
+        let name = titles.get(&line.package_id).filter(|n| !n.is_empty()).cloned()
+            .unwrap_or_else(|| if line.package_id == 0 { t!("Cart item").to_string() } else { t!("Package {id}", id = line.package_id) });
+        if line.is_gift { format!("{name} · {}", t!("This is a gift")) } else { name }
+    }
+
+    fn cart_editable(&self, ctx: &Ctx) -> bool {
+        !self.cart_pending && ctx.state.cart_ticket().is_some()
+    }
+
+    fn begin_cart_edit(&mut self, ctx: &Ctx) -> Option<std::sync::Arc<()>> {
+        if self.cart_pending {
+            return None;
+        }
+        let ticket = ctx.state.cart_ticket()?;
+        self.cart_pending = true;
+        self.cart_browser = None;
+        Some(ticket)
+    }
+
     pub(super) fn cart_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         w::page_title(ui, t, t!("Your cart"), None);
-        let Some(lines) = ctx.state.cart.clone() else {
-            w::loading(ui, t, t!("Loading…"));
+        if !self.cart_editable(ctx) {
+            self.cart_browser = None;
+            if !matches!(ctx.state.cart_status, client::CartStatus::Failed(_) | client::CartStatus::Unconfirmed(_)) {
+                let note = if self.cart_pending { t!("Loading…") } else { Self::cart_note(ctx.state) };
+                ui.label(w::text(note, 14.0, t.text_dim));
+            }
+            let titles = self.cart_titles();
+            if let Some(lines) = &ctx.state.cart {
+                if lines.is_empty() && ctx.state.account == "demo" {
+                    ui.label(w::text(t!("Your cart is empty"), 15.0, t.text));
+                }
+                for line in lines {
+                    let name = Self::cart_label(line, &titles);
+                    ui.label(w::text(format!("{name}   {}", line.price), 15.0, t.text));
+                }
+            }
             return;
-        };
+        }
+        let Some(lines) = ctx.state.cart.clone() else { return };
         if lines.is_empty() {
             w::empty(ui, t, icons::CART, t!("Your cart is empty"), t!("Add games from the store; it's the same cart as on Steam's website."));
             return;
@@ -795,15 +881,30 @@ impl Store {
         for (a, app, pkg, name) in acts {
             self.cart_act(ctx, a, app, pkg, &name);
         }
+        if !self.cart_editable(ctx) || self.gift.is_some() || self.cart_popup.is_some() {
+            self.cart_browser = None;
+            return;
+        }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let r = w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg)
-                .on_hover_text(t!("Steam only takes payment on its website, so checkout opens in your browser."));
-            if r.clicked() {
-                crate::links::open_http("https://store.steampowered.com/cart");
+        if self.cart_browser.is_none() {
+            if w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg).clicked() {
+                self.cart_browser = ctx.state.cart_ticket();
             }
-            ui.label(w::text(t!("Payment happens on Steam's checkout page. Your cart is already there."), 12.5, t.text_faint));
-        });
+        } else {
+            ui.push_id("cart-browser-review", |ui| {
+                ui.label(w::text(t!("Open the Steam cart in your browser? Check the signed-in account before continuing."), 14.0, t.text));
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)
+                            || i.viewport().minimized == Some(true)
+                            || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+                    let confirm = w::button(ui, t, None, t!("Open in browser"), w::Kind::Primary, w::Size::Md).clicked();
+                    if confirm_cart_browser(&mut self.cart_browser, ctx.state.cart_ticket(), confirm, cancel) {
+                        crate::links::open_http("https://store.steampowered.com/cart");
+                    }
+                });
+            });
+        }
     }
 
     // ---------- purchase box helpers ----------
@@ -816,49 +917,47 @@ impl Store {
         if !owned && self.wishlist_editable(ctx) && w::heart_button(ui, t, wished, if wished { t!("On wishlist") } else { t!("Add to wishlist") }).clicked() {
             self.toggle_wishlist(ctx, id, wished);
         }
+        if !self.cart_editable(ctx) { return; }
         let Some(pkg) = package else { return };
         let copies = ctx.state.cart.as_ref().map(|c| c.iter().filter(|l| l.package_id == pkg).count()).unwrap_or(0);
         ui.add_space(6.0);
         if copies > 0 {
             let label = if copies > 1 { t!("In cart ({n})", n = copies).to_string() } else { t!("In cart").to_string() };
             if w::button(ui, t, Some(icons::CART), &label, w::Kind::Play, w::Size::Lg).on_hover_text(t!("Add another copy, or make one a gift")).clicked() {
-                self.cart_popup = Some(CartPopup { app: id, package: pkg, name: name.to_string(), price, owned, waiting: false });
+                self.cart_popup = Some(CartPopup { app: id, package: pkg, name: name.to_string(), price, owned });
             }
-        } else if w::button(ui, t, Some(icons::CART), t!("Add to cart"), w::Kind::Primary, w::Size::Lg).clicked() {
+        } else if w::button(ui, t, Some(icons::CART), if owned { t!("Add gift to cart") } else { t!("Add to cart") }, w::Kind::Primary, w::Size::Lg).clicked() {
             self.add_to_cart(ctx, id, pkg, name, price, owned);
         }
     }
 
-    /// Add a copy like Steam does: for this account when it can be, else as
-    /// a gift (already owned, or a copy for the account is in the cart).
+    /// A repeated click on an existing item only shows its copies.
     pub(super) fn add_to_cart(&mut self, ctx: &mut Ctx, app: AppId, package: u32, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
-        let mine_in_cart = ctx.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.package_id == package && !l.is_gift));
-        ctx.send(Command::CartAdd { package_id: package, gift: owned || mine_in_cart, gift_to: None });
-        self.cart_popup = Some(CartPopup { app, package, name: name.to_string(), price, owned, waiting: true });
+        if !self.cart_editable(ctx) { return; }
+        if !ctx.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.package_id == package)) {
+            let Some(ticket) = self.begin_cart_edit(ctx) else { return };
+            ctx.send(Command::CartAdd { package_id: package, gift: owned, gift_to: None, ticket });
+        }
+        self.cart_popup = Some(CartPopup { app, package, name: name.to_string(), price, owned });
     }
 
     /// Steam's "Added to your cart!" window: every copy of this game in the
     /// cart, each for the account or a gift, with Add and Remove.
     pub(super) fn cart_popup_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(pop) = self.cart_popup.clone() else { return };
+        if !self.cart_editable(ctx) || self.gift.is_some() { return; }
         let all = ctx.state.cart.clone().unwrap_or_default();
         let lines: Vec<model::CartLine> = all.iter().filter(|l| l.package_id == pop.package).cloned().collect();
-        // Every copy removed: nothing left to show.
-        if lines.is_empty() && !pop.waiting {
+        if lines.is_empty() {
             self.cart_popup = None;
             return;
-        }
-        if !lines.is_empty() && pop.waiting {
-            if let Some(p) = &mut self.cart_popup {
-                p.waiting = false;
-            }
         }
         let mut close = false;
         let mut acts = Vec::new();
         ui::widgets::modal(ui.ctx(), egui::Id::unique("cart-popup")).show(ui.ctx(), |ui| {
             ui.set_width(620.0);
             ui.horizontal(|ui| {
-                ui.label(w::text_bold(t!("Added to your cart!"), 20.0, t.text));
+                ui.label(w::text_bold(t!("In cart"), 20.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
                         close = true;
@@ -866,9 +965,6 @@ impl Store {
                 });
             });
             ui.add_space(8.0);
-            if lines.is_empty() {
-                w::loading(ui, t, t!("Adding…"));
-            }
             egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
                 for l in &lines {
                     let art = model::art::header(pop.app);
@@ -891,28 +987,35 @@ impl Store {
                 });
             });
         });
-        for a in acts {
-            self.cart_act(ctx, a, pop.app, pop.package, &pop.name);
-        }
         if close {
             self.cart_popup = None;
+        } else if let Some(a) = acts.into_iter().next() {
+            self.cart_act(ctx, a, pop.app, pop.package, &pop.name);
         }
     }
 
     /// Carry out what a cart row asked for.
     pub(super) fn cart_act(&mut self, ctx: &mut Ctx, act: CartAct, app: AppId, package: u32, name: &str) {
+        if self.cart_pending { return; }
+        let Some(ticket) = ctx.state.cart_ticket() else { return };
+        self.cart_browser = None;
+        self.cart_pending = !matches!(&act, CartAct::ChooseFriend(_));
         match act {
-            CartAct::SetGift(line, gift) => ctx.send(Command::CartModify { line_item_id: line, gift, gift_to: None }),
-            // Another copy: always a gift (one copy per account).
-            CartAct::AddCopy => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: None }),
-            CartAct::Remove(line) => ctx.send(Command::CartRemove { line_item_id: line }),
-            CartAct::ChooseFriend(line, to) => {
-                self.gift = Some(Gift { app, package, name: name.to_string(), to, line: Some(line), search: String::new(), checks: Default::default() });
+            CartAct::SetGift(line, gift) => ctx.send(Command::CartModify { line_item_id: line, gift, gift_to: None, ticket }),
+            CartAct::AddCopy => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: None, ticket }),
+            CartAct::Remove(line) => ctx.send(Command::CartRemove { line_item_id: line, ticket }),
+            CartAct::ChooseFriend(line) => {
+                // Viewing the picker must not start a region check for the previous recipient.
+                self.gift = Some(Gift { app, package, name: name.to_string(), to: None, line: Some(line), search: String::new(), checks: Default::default() });
             }
         }
     }
 
     pub(super) fn gift_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        if !self.cart_editable(ctx) {
+            self.gift = None;
+            return;
+        }
         // Start the region check for the picked friend (once per friend).
         let pending = self.gift.as_ref().and_then(|g| g.to.filter(|to| !g.checks.contains_key(to)).map(|to| (g.app, to)));
         if let Some((app, to)) = pending {
@@ -982,7 +1085,7 @@ impl Store {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let ok = if g.line.is_some() { t!("Give it to them") } else { t!("Add gift to cart") };
+                let ok = if g.line.is_some() { t!("Save recipient in cart") } else { t!("Add gift to cart") };
                 if ui.add_enabled_ui(g.to.is_some(), |ui| w::button(ui, t, Some(icons::CART), ok, w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     send = g.to.map(|to| (g.package, to));
                 }
@@ -991,10 +1094,10 @@ impl Store {
                 }
             });
         });
-        if let Some((package, to)) = send {
+        if !close && let Some((package, to)) = send && let Some(ticket) = self.begin_cart_edit(ctx) {
             match self.gift.as_ref().and_then(|g| g.line) {
-                Some(line) => ctx.send(Command::CartModify { line_item_id: line, gift: true, gift_to: Some(to) }),
-                None => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: Some(to) }),
+                Some(line) => ctx.send(Command::CartModify { line_item_id: line, gift: true, gift_to: Some(to), ticket }),
+                None => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: Some(to), ticket }),
             }
             close = true;
         }
@@ -1123,8 +1226,38 @@ pub struct CartPopup {
     /// (price, original price, discount %) as shown on the game page.
     pub price: Option<(String, Option<String>, u8)>,
     pub owned: bool,
-    /// Just added: Steam hasn't sent the cart back yet.
-    pub waiting: bool,
+}
+
+// A second explicit press must refer to the same live cart. A cancel,
+// replacement or loss of focus invalidates even a simultaneous press.
+fn confirm_cart_browser(
+    pending: &mut Option<std::sync::Arc<()>>, live: Option<std::sync::Arc<()>>, confirm: bool, cancel: bool,
+) -> bool {
+    if cancel || !pending.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
+        *pending = None;
+        return false;
+    }
+    confirm && pending.take().is_some()
+}
+
+#[cfg(test)]
+mod cart_review_tests {
+    use super::confirm_cart_browser;
+    use std::sync::Arc;
+
+    #[test]
+    fn browser_review_is_explicit_current_cancelable_and_single_use() {
+        let live = Arc::new(());
+        let mut pending = Some(live.clone());
+        assert!(!confirm_cart_browser(&mut pending, Some(live.clone()), false, false));
+        assert!(confirm_cart_browser(&mut pending, Some(live.clone()), true, false));
+        assert!(!confirm_cart_browser(&mut pending, Some(live.clone()), true, false));
+        for (now, cancel) in [(None, false), (Some(Arc::new(())), false), (Some(live.clone()), true)] {
+            let mut request = Some(live.clone());
+            assert!(!confirm_cart_browser(&mut request, now, true, cancel));
+            assert!(request.is_none());
+        }
+    }
 }
 
 /// What a cart row's controls asked for.
@@ -1135,7 +1268,7 @@ pub enum CartAct {
     AddCopy,
     Remove(u64),
     /// Pick (or change) the friend a gift line is for.
-    ChooseFriend(u64, Option<SteamId>),
+    ChooseFriend(u64),
 }
 
 /// One cart line like Steam's: art, name, "For my account" / "This is a
@@ -1180,12 +1313,12 @@ fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[mode
                             Some(id) => {
                                 ui.label(w::text(format!("{}  {}", icons::USER, t!("For {name}", name = ctx.state.persona(id).name)), 12.5, t.accent));
                                 if ui.link(w::text(t!("Change"), 12.5, t.text_dim)).clicked() {
-                                    act = Some(CartAct::ChooseFriend(l.line_item_id, to));
+                                    act = Some(CartAct::ChooseFriend(l.line_item_id));
                                 }
                             }
                             None => {
                                 if ui.link(w::text(format!("{}  {}", icons::USER, t!("Choose a friend…")), 12.5, t.accent)).on_hover_text(t!("Or pick who gets it on Steam's checkout page")).clicked() {
-                                    act = Some(CartAct::ChooseFriend(l.line_item_id, None));
+                                    act = Some(CartAct::ChooseFriend(l.line_item_id));
                                 }
                             }
                         }
@@ -1206,7 +1339,7 @@ fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[mode
                             act = Some(CartAct::Remove(l.line_item_id));
                         }
                         ui.label(w::text("|", 12.5, t.text_faint));
-                        if ui.link(w::text(t!("Add"), 12.5, t.text_dim)).on_hover_text(t!("Another copy, as a gift")).clicked() {
+                        if ui.link(w::text(t!("Add gift to cart"), 12.5, t.text_dim)).on_hover_text(t!("Another copy, as a gift")).clicked() {
                             act = Some(CartAct::AddCopy);
                         }
                     });

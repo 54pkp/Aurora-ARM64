@@ -369,8 +369,6 @@ pub struct SteamApp {
     pub activate: Option<Activate>,
     /// Set by "Exit" so closing really quits instead of hiding to the tray.
     pub exiting: bool,
-    /// Items in the Steam cart last time we heard (for "added" toasts).
-    cart_count: Option<usize>,
     /// "A download is in progress, exit anyway?" is showing.
     confirm_exit: bool,
     window_mode: Option<WindowMode>,
@@ -614,7 +612,6 @@ impl SteamApp {
             demo,
             activate: None,
             exiting: false,
-            cart_count: None,
             confirm_exit: false,
             window_mode: None,
             bigpicture,
@@ -725,7 +722,6 @@ impl SteamApp {
         self.friend_dialog = None;
         self.toasts.clear();
         self.activate = None;
-        self.cart_count = None;
         self.launch_popup = None;
         self.current_arg = None;
         self.back.clear();
@@ -829,9 +825,9 @@ impl SteamApp {
                 Event::WishlistStatus(client::WishlistStatus::Unconfirmed(_)) => {
                     self.toast(now, i18n::t!("Your wishlist change hasn't been confirmed. Reload to check it."), "");
                 }
-                // Additions show in the store's "Added to your cart!" popup.
-                Event::Cart(lines) => {
-                    self.cart_count = Some(lines.len());
+                Event::CartStatus(client::CartStatus::Failed(_)) => self.toast(now, i18n::t!("Couldn't load your cart."), ""),
+                Event::CartStatus(client::CartStatus::Unconfirmed(_)) => {
+                    self.toast(now, i18n::t!("Your cart change hasn't been confirmed. Reload to check it."), "");
                 }
                 Event::LoginFailed(msg) => {
                     self.prefs.auto_login = None;
