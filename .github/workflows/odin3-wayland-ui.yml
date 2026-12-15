@@ -3,6 +3,10 @@ name: Odin 3 Wayland UI
 on:
   workflow_dispatch:
     inputs:
+      kwin_vm:
+        description: Run only the isolated Fedora ARM64 KWin VM
+        type: boolean
+        default: false
       build:
         description: Completed Linux ARM64 push run on codex/linux-arm64
         type: string
@@ -14,6 +18,7 @@ permissions:
 
 jobs:
   demo:
+    if: ${{ !inputs.kwin_vm }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 18
     steps:
@@ -99,3 +104,68 @@ jobs:
             ${{ runner.temp }}/captures/*/revisions.json
             ${{ runner.temp }}/captures/*/result.json
             ${{ runner.temp }}/captures/*/*.png
+
+  kwin:
+    if: ${{ inputs.kwin_vm }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the selected release and isolate its test files
+        env:
+          BUILD: ${{ inputs.build }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD" =~ ^[1-9][0-9]{6,15}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD" >"$RUNNER_TEMP/build.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/linux-arm64.yml" and
+            .head_repository.full_name == $repo and .head_branch == "codex/linux-arm64" and
+            .event == "push" and .conclusion == "success"
+          ' "$RUNNER_TEMP/build.json"
+          jq -r '.head_sha' "$RUNNER_TEMP/build.json"
+          box="$RUNNER_TEMP/odin3-bundle-check-wayland"
+          mkdir -m700 "$box"
+          gh run download "$BUILD" -R "$GITHUB_REPOSITORY" -n Aurora-Linux-aarch64 -D "$box"
+          python3 -I -B tools/odin3-bundle-check/check.py --sandbox "$box"
+          root="$RUNNER_TEMP/fixture"
+          mkdir "$root"
+          tar -xzf "$box/Aurora-Linux-aarch64.tar.gz" --no-same-owner -C "$root"
+          tool=tools/odin3-wayland-ui
+          bash -n "$tool/kwin-fedora.sh"
+          bash -n "$tool/kwin-init"
+          python3 -I -B "$tool/test_kwin.py"
+          python3 -I -B tools/odin3-decky-vm/test_run.py
+      - name: Prepare a Fedora 44 kernel and in-memory root without host mounts
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-arm cpio zstd
+          qemu-system-aarch64 --version
+          image=registry.fedoraproject.org/fedora@sha256:348d4f7da78e2e32ab65e74de059745e9ddbaf853ee557bf47dd4c4d5f9f9fdb
+          work="$RUNNER_TEMP/guest"
+          mkdir -m 700 "$work"
+          docker pull --platform linux/arm64 "$image"
+          id="$(docker create -i --platform linux/arm64 --entrypoint /usr/bin/bash "$image" -s)"
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          docker start -ai "$id" < tools/odin3-wayland-ui/kwin-fedora.sh
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0
+          docker cp "$id:/vm/kernel" "$work/kernel"
+          docker cp "$id:/vm/root.cpio" "$work/root.cpio"
+          file "$work/kernel"
+          python3 -I -B tools/odin3-decky-vm/image.py "$work"
+          test -s "$work/root.cpio"
+      - name: Require KWin virtual rotation, native Wayland and all five controller paths
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/guest"
+          tool=tools/odin3-wayland-ui
+          mkdir -p "$work/payload/opt/aurora" "$work/payload/app"
+          install -m755 "$tool/kwin-init" "$work/payload/init"
+          cp "$tool"/{kwin_guest,check}.py tools/odin3-wayland-probe.py "$work/payload/opt/aurora/"
+          cp -R "$RUNNER_TEMP/fixture/Aurora-Linux-aarch64" "$work/payload/app/"
+          (cd "$work/payload" && find init app opt -print0 | cpio --quiet --null -o --owner=0:0 -H newc) >> "$work/root.cpio"
+          timeout --kill-after=10s 26m python3 -u -I -B "$tool/kwin_run.py" "$work"

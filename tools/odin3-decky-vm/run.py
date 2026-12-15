@@ -52,12 +52,15 @@ class Results:
 
 
 def verify(root):
-    if os.geteuid() == 0 or os.uname().machine != "aarch64":
-        raise ValueError("requires an unprivileged ARM64 worker")
     digest = (root / "payload/opt/aurora/digest").read_text().strip()
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("missing package digest")
-    results = Results(digest)
+    return boot(root, Results(digest))
+
+
+def boot(root, results):
+    if os.geteuid() == 0 or os.uname().machine != "aarch64":
+        raise ValueError("requires an unprivileged ARM64 worker")
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     print("ARM64 guest acceleration", "KVM" if kvm else "TCG", flush=True)
     cmd = ["/usr/bin/qemu-system-aarch64", "-nodefaults", "-no-user-config", "-no-reboot",

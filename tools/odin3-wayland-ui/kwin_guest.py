@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+"""Run the regular Wayland journeys on a private KWin virtual output in QEMU."""
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path("/opt/aurora")
+DISPLAY = "wayland-kwin-test"
+
+
+def status(step, **values):
+    payload = " " + json.dumps(values, separators=(",", ":")) if values else ""
+    print("AURORA-VM " + step + payload, flush=True)
+
+
+def check_boundary():
+    return (os.getuid() == os.geteuid() == 12121 and os.uname().machine == "aarch64"
+            and Path.cwd() == Path("/app") and os.getenv("HOME") == "/tmp/home"
+            and Path("/dev/udmabuf").is_char_device()
+            and not Path("/dev/dri").exists()
+            and not any(os.access(p, os.R_OK) for p in Path("/dev/input").glob("event*"))
+            and not Path("/run/dbus/system_bus_socket").exists()
+            and set(s for _, s in socket.if_nameindex()) == {"lo"}
+            and "rdinit=/init" in Path("/proc/cmdline").read_text().split()
+            and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:"))
+
+
+def test(ui, probe, info, server, client):
+    run, app = ui["RUN"], ui["APP"]
+    start, wait, require = ui["start"], ui["wait"], ui["require"]
+    run.mkdir(mode=0o700)
+    cfg = Path("/tmp/home/.config")
+    cfg.mkdir(mode=0o700)
+    hz = 120
+    probe["seed_virtual_kwin"](cfg / "kwinoutputconfig.json", hz)
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(run), XDG_CONFIG_HOME=str(cfg),
+               XDG_SESSION_TYPE="wayland", QT_QPA_PLATFORM="wayland", LIBGL_ALWAYS_SOFTWARE="1",
+               KWIN_RENDER_NODES="", MESA_SHADER_CACHE_DISABLE="true", LP_NUM_THREADS="2",
+               XKB_DEFAULT_LAYOUT="us", DISABLE_LSFG_SGSR="1")
+    command = ["/usr/bin/kwin_wayland", "--virtual", "--width", "1080", "--height", "1920",
+               "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities", "--socket", DISPLAY]
+    info["stage"] = "kwin"
+    status("start-kwin")
+    with start(command, env, server) as compositor:
+        wait((run / DISPLAY).is_socket, 90, compositor)
+        env.update(WAYLAND_DISPLAY=DISPLAY)
+        info["stage"] = "mode"
+        output = subprocess.run(["/usr/bin/wayland-info"], env=env, capture_output=True,
+                                text=True, timeout=60, check=True).stdout
+        mode = probe["check_virtual_mode"](output, hz)
+        require(all(name in output for name in ("wp_presentation", "zwlr_layer_shell_v1", "xdg_wm_base")),
+                "missing protocol")
+        status("mode", **mode)
+        env.update(AURORA_WAYLAND_SESSION="probe", AURORA_ISOLATED_PROBE="1", AURORA_MENU_PROBE="1",
+                   AURORA_PINYIN_FIXTURE="1", AURORA_LANGUAGE_FIXTURE="1")
+        info["stage"] = "wayland"
+        with start([str(app / "launch-aurora")], env, client) as aurora:
+            wait(lambda: b"Aurora: native Wayland viewport confirmed" in ui["read"](client),
+                 180, aurora, compositor)
+            info["stage"] = "ready"
+            wait(ui["PORT"].is_socket, 60, aurora, compositor)
+            status("native")
+            time.sleep(1.5)
+            # No wlroots screencopy on KWin. Verify each actual presentation,
+            # without treating the virtual display as a hardware timing sample.
+            ui["exercise"](info, client, aurora, compositor, lambda label: None, timeout=80,
+                           progress=lambda route, n: status(route, steps=n))
+            info["stage"] = "privacy"
+
+
+def main():
+    info = dict(stage="guest", steps=0, presented=0, released=0)
+    if not check_boundary():
+        status("failed", stage="boundary")
+        return
+    ui = runpy.run_path(str(ROOT / "check.py"))
+    probe = runpy.run_path(str(ROOT / "odin3-wayland-probe.py"))
+    with tempfile.TemporaryFile() as server, tempfile.TemporaryFile() as client:
+        try:
+            with ui["audit_private_home"](info, server, client):
+                test(ui, probe, info, server, client)
+            info.update(stage="complete")
+            status("result", **info)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            categories = {b"found no render device": "no-device", b"initialize egl": "egl-init",
+                          b"egl_context": "context", b"swapchain": "swapchain",
+                          b"no suitable": "no-match", b"binding": "bind",
+                          b"udmabuf": "udmabuf", b"not supported": "unsupported",
+                          b"cannot open shared": "library", b"could not load": "load",
+                          b"compositing": "compositing", b"failed to": "failed",
+                          b"dbus": "dbus", b"not found": "missing", b"aborted": "aborted"}
+            logs = (ui["read"](server) + ui["read"](client)).lower()
+            status("failed", stage=info["stage"], error=type(exc).__name__, steps=info["steps"],
+                   hints=sorted(set(ui["hints"](server) + ui["hints"](client)
+                                    + [label for text, label in categories.items() if text in logs])))
+
+
+if __name__ == "__main__":
+    main()

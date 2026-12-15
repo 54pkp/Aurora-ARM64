@@ -1,0 +1,70 @@
+#!/usr/bin/python3
+"""Accept only the dedicated VM's ordered synthetic KWin observations."""
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+
+EXPECTED = (
+    ("init", None), ("udmabuf", None), ("start-kwin", None),
+    ("mode", dict(width=1080, height=1920, rotation=270, hz=120)), ("native", None),
+    ("quick", dict(steps=4)), ("menu", dict(steps=7)), ("tabs", dict(steps=5)),
+    ("pinyin", dict(steps=25)), ("languages", dict(steps=36)),
+    ("result", None), ("complete", None),
+)
+
+
+def strict(actual, expected):
+    return type(actual) is type(expected) and (actual.keys() == expected.keys()
+        and all(strict(actual[k], expected[k]) for k in actual) if isinstance(actual, dict)
+        else actual == expected)
+
+
+def validate(result):
+    if not isinstance(result, dict):
+        return False
+    privacy = result.get("privacy")
+    if not isinstance(privacy, dict) or privacy.keys() != {
+        "bytes", "entries", "profile_files", "log_files", "matched_files", "skipped"
+    } or not all(type(n) is int and n >= 0 for n in privacy.values()):
+        return False
+    return (privacy["bytes"] > 0 and 0 < privacy["profile_files"] <= privacy["entries"]
+            and privacy["log_files"] == 2 and privacy["matched_files"] == 0
+            and privacy["skipped"] == 0 and strict(result, dict(
+                stage="complete", steps=77, presented=72, released=5, privacy=privacy)))
+
+
+class Results:
+    def __init__(self):
+        self.index = 0
+        self.success = False
+
+    def accept(self, raw):
+        if len(raw) > 2048 or self.finished():
+            raise ValueError("unexpected VM data")
+        step, _, payload = raw.removeprefix(b"AURORA-VM ").strip().partition(b" ")
+        name, expected = EXPECTED[self.index]
+        value = json.loads(payload) if payload else None
+        if step == b"failed" and isinstance(value, dict):
+            parts = (value.get("stage"), value.get("error"), *value.get("hints", []))
+            print("Guest failure", [s for s in parts if isinstance(s, str)
+                                      and re.fullmatch("[A-Za-z/-]{1,35}", s)][:32])
+        if step != name.encode("ascii") or not (validate(value) if name == "result"
+                                                 else strict(value, expected)):
+            raise ValueError(f"VM did not confirm {name}")
+        self.index += 1
+        self.success = self.finished()
+        print(name, value if value else "", flush=True)
+
+    def finished(self):
+        return self.index == len(EXPECTED)
+
+
+if __name__ == "__main__":
+    boot = runpy.run_path(str(Path(__file__).resolve().parents[1] / "odin3-decky-vm/run.py"))["boot"]
+    try:
+        sys.exit(boot(Path(sys.argv[1]), Results()))
+    except (OSError, ValueError, TypeError, IndexError) as e:
+        print("KWin VM not verified", str(e)[:100])
+        sys.exit(1)

@@ -203,7 +203,7 @@ def scan_private_tree(root, counts, depth=0):
 
 @contextlib.contextmanager
 def audit_private_home(info, *logs):
-    # Called after the Docker boundary check. Refuse a pre-existing HOME.
+    # Called after the disposable guest or Docker boundary check. Refuse a pre-existing HOME.
     # Retain its descriptor until both child processes have stopped.
     home = Path("/tmp/home")
     home.mkdir(mode=0o700)
@@ -222,6 +222,28 @@ def audit_private_home(info, *logs):
             require(counts["matched_files"] == 0, "keyboard privacy")
         finally:
             os.close(root)
+
+
+def exercise(info, log, app, compositor, capture, *, timeout=18, progress=None):
+    """Replay identical synthetic input, require presentation or complete layer teardown."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as pad:
+        pad.settimeout(3)
+        pad.connect(str(PORT))
+        for route, steps in ROUTES.items():
+            for key, target in steps:
+                info["stage"] = route + "/" + target
+                cursor = os.fstat(log.fileno()).st_size
+                since = time.monotonic_ns()
+                pad.send(key.encode("ascii"))
+                wait(lambda: confirmed(os.pread(log.fileno(), 2**18, cursor), target, since),
+                     timeout, app, compositor)
+                info["steps"] += 1
+                info["released" if target == "closed" else "presented"] += 1
+                capture(target)
+                time.sleep(0.36 if target == "closed" else 0.12)
+            if progress:
+                progress(route, len(steps))
+    require(app.poll() is None and compositor.poll() is None, "ended before completion")
 
 
 def trial(size, info, server_log, log):
@@ -254,23 +276,9 @@ def trial(size, info, server_log, log):
             wait(PORT.is_socket, 10, app, compositor)
             time.sleep(1.5)
             record("launcher", env, info["screens"], size)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as pad:
-                pad.settimeout(3)
-                pad.connect(str(PORT))
-                for route, steps in ROUTES.items():
-                    for key, target in steps:
-                        info["stage"] = route + "/" + target
-                        cursor = os.fstat(log.fileno()).st_size
-                        since = time.monotonic_ns()
-                        pad.send(key.encode("ascii"))
-                        wait(lambda: confirmed(os.pread(log.fileno(), 2**18, cursor), target, since),
-                             18, app, compositor)
-                        info["steps"] += 1
-                        info["released" if target == "closed" else "presented"] += 1
-                        record(target, env, info["screens"], size)
-                        time.sleep(0.36 if target == "closed" else 0.12)
-                    print("Completed", route, len(steps), flush=True)
-            require(app.poll() is None and compositor.poll() is None, "ended before completion")
+            exercise(info, log, app, compositor,
+                     lambda label: record(label, env, info["screens"], size),
+                     progress=lambda route, n: print("Completed", route, n, flush=True))
             require(set(info["screens"]) == SHOTS, "incomplete screens")
             info["stage"] = "privacy"
     info.update(stage="complete", ok=True)

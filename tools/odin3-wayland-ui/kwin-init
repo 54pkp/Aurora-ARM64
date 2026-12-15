@@ -1,0 +1,36 @@
+#!/bin/bash
+# Only PID 1 in the disposable ARM64 guest. Never operate on a host device.
+set -eu
+test "$$" = 1
+test -f /opt/aurora/kwin_guest.py
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/null >/dev/console 2>&1
+echo 'AURORA-VM init'
+trap 'echo "AURORA-VM init-error"' ERR
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=0755 tmpfs /run
+mkdir -p /var/tmp /var/lib/dbus /var/cache/fontconfig
+chmod 1777 /var/tmp
+echo 'qa:x:12121:12121::/tmp/home:/bin/false' >>/etc/passwd
+echo 'qa:x:12121:' >>/etc/group
+dbus-uuidgen --ensure=/etc/machine-id
+if [[ -f /vm/modules/load ]]; then
+    while read -r module; do
+        [[ "$module" =~ ^[a-zA-Z0-9_-]+\.ko(\.(xz|zst|gz))?$ ]]
+        insmod "/vm/modules/$module"
+    done < /vm/modules/load
+fi
+test -c /dev/udmabuf
+test ! -d /dev/dri
+chmod 0600 /dev/udmabuf
+chown 12121:12121 /dev/udmabuf
+echo 'AURORA-VM udmabuf'
+cd /app
+setpriv --reuid 12121 --regid 12121 --clear-groups --no-new-privs \
+    env -i PATH=/usr/bin:/bin HOME=/tmp/home LANG=C.UTF-8 \
+    /usr/bin/dbus-run-session -- /usr/bin/python3 -I -B /opt/aurora/kwin_guest.py
+echo 'AURORA-VM complete'
+exec /usr/bin/tail -f /dev/null
