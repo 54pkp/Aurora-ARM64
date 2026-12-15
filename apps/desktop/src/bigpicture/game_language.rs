@@ -55,6 +55,10 @@ pub(crate) fn label(key: &str) -> &str {
 /// This never applies a pending beta, DLC selection, platform or library move.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Update {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    target: Option<client::download::odin::Target>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    owner: model::SteamId,
     id: AppId,
     language: String,
     library: PathBuf,
@@ -104,6 +108,10 @@ impl Update {
         let mut depots: Vec<_> = state.installed_depots.iter().map(|d| (d.depot, d.manifest)).collect();
         depots.sort_unstable();
         Some(Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            owner: 0,
             id: game.app_id,
             language: chosen.to_owned(),
             library: game.library.clone(),
@@ -117,6 +125,8 @@ impl Update {
 
     fn request(&self, root: &std::path::Path) -> client::download::InstallRequest {
         client::download::InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: self.target.clone(),
             app_id: self.id,
             library: self.library.clone(),
             steam_root: if root.as_os_str().is_empty() {
@@ -152,7 +162,13 @@ fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, bu
     }
     let game = f.app.local.games.iter().find(|g| g.app_id == id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
-    Update::plan(app, game, language, &bp.manage)
+    let plan = Update::plan(app, game, language, &bp.manage);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let plan = plan.map(|mut update| {
+        update.owner = f.app.state.steam_id;
+        update
+    });
+    plan
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
@@ -201,6 +217,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         )
         .activated
         {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let update = {
+                let mut selected = update;
+                match f.app.local.games.iter().find(|g| g.app_id == id && g.library == selected.library)
+                    .ok_or(local::odin_storage::StorageError::GameMissing).and_then(client::download::odin::Target::update)
+                {
+                    Ok(target) => selected.target = Some(target),
+                    Err(error) => {
+                        f.actions.push(extensions::Action::Toast(crate::builtin::library::install_storage::message(error).into()));
+                        return y - top + 64.0 * s;
+                    }
+                }
+                selected
+            };
             bp.open(Page::LanguageUpdate(update), f.now);
         }
         y += 64.0 * s;
@@ -328,8 +358,16 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let game = f.app.local.games.iter().find(|g| g.app_id == id);
         bp.manage.app_id = None;
         bp.manage.refresh_if_needed(id, game, &f.app.local.libraries, busy);
-        let valid =
-            game.is_some_and(|g| g.install_dir.is_dir()) && next_update(bp, f, id, &choice, busy).as_ref() == Some(&update);
+        let folder_present = game.is_some_and(|g| g.install_dir.is_dir());
+        let current = folder_present.then(|| next_update(bp, f, id, &choice, busy)).flatten();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let current = current.and_then(|mut plan| {
+            let target = update.target.as_ref()?;
+            target.check(id).ok()?;
+            plan.target = Some(target.clone());
+            Some(plan)
+        });
+        let valid = current.as_ref() == Some(&update);
         if valid {
             f.app
                 .client

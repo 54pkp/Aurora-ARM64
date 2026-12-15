@@ -5,6 +5,8 @@
 
 pub mod shortcuts;
 pub mod manage;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod odin_storage;
 pub mod servers;
 
 pub mod compat;
@@ -111,6 +113,11 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
         .map(|a| playtime(&root, model::account_id(a.steam_id)))
         .unwrap_or_default();
 
+    // Associate each scan with the volume actually present then, not the one
+    // a pending update might find later at the same path.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    odin_storage::remember_libraries(&libraries);
+
     let mut games: Vec<InstalledGame> = libraries
         .iter()
         .flat_map(|lib| scan_library(lib))
@@ -146,6 +153,40 @@ pub fn own_root() -> Option<PathBuf> {
 
 fn libraries_file() -> Option<PathBuf> {
     Some(dirs()?.config_dir().join("libraries.txt"))
+}
+
+/// Existing configuration for the install picker, including offline drives.
+/// Never use these unfiltered paths for scanning, automatic selection or writes.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn install_locations(root: &Path, selected: Option<&Path>) -> Vec<PathBuf> {
+    let doc = root.is_absolute().then(|| read_vdf(&root.join("steamapps/libraryfolders.vdf")).ok()).flatten();
+    let extras = libraries_file().and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
+    odin_storage::configured_roots(root, doc.as_ref(), &extras, selected)
+}
+
+/// Remember an explicitly confirmed, already existing extra library. Do not
+/// create a missing mount point or rewrite Steam's libraryfolders.vdf.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn remember_install_location(id: &odin_storage::LibraryId) -> std::result::Result<(), odin_storage::StorageError> {
+    use odin_storage::StorageError;
+    let root = id.root();
+    let _guard = odin_storage::recheck(root, Some(id))?;
+    let value = root.to_str().filter(|s| !s.contains(['\n', '\r']) && s.trim() == *s).ok_or(StorageError::UnsafeDirectory)?;
+    let path = libraries_file().ok_or(StorageError::Unavailable)?;
+    let mut text = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(StorageError::PermissionDenied),
+    };
+    if text.lines().any(|s| Path::new(s.trim()) == root) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(value);
+    text.push('\n');
+    steam_settings::write_vdf_atomic(&path, text.as_bytes()).map_err(|_| StorageError::PermissionDenied)
 }
 
 /// Library folders added in Aurora (one per line), on top of the ones

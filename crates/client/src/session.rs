@@ -16,6 +16,26 @@ const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
 type Cmds = mpsc::UnboundedReceiver<Command>;
 
+// A single FIFO carries both edges. A short game can start and exit before
+// this loop next runs. Separate channels would let exit overtake startup.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_tracking;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_observer;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type LaunchProbe = odin_observer::Probe;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+type LaunchProbe = ();
+
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+enum LaunchUpdate {
+    LeaderExited(u32),
+    Started,
+    Failed(&'static str),
+    Exited(Option<std::path::PathBuf>),
+}
+type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
+
 enum Login {
     Password { account: String, password: String },
     Qr,
@@ -549,6 +569,8 @@ struct Online {
     playing: Option<AppId>,
     /// Process ids of games we started.
     running: HashMap<AppId, u32>,
+    /// Reserve the slot, input and IPC before the first verified game window.
+    pending_play: HashSet<AppId>,
     /// Per-game stop flags to cancel launch waits or post-exit grace immediately.
     stop_flags: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cell_id: u32,
@@ -569,6 +591,8 @@ struct Online {
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
     /// The running download's request, kept so it can be saved and resumed.
     active_req: Option<crate::download::InstallRequest>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    held_downloads: Vec<crate::download::InstallRequest>,
     /// Unfinished downloads from the last run were put back in the queue.
     downloads_restored: bool,
     /// The library came from Steam this session (not just the saved copy
@@ -702,6 +726,7 @@ async fn online(
         apps: HashMap::new(),
         playing: None,
         running: HashMap::new(),
+        pending_play: HashSet::new(),
         stop_flags: HashMap::new(),
         cell_id: info.cell_id,
         download_cell: None,
@@ -713,6 +738,8 @@ async fn online(
         launched_dirs: HashMap::new(),
         queue: Default::default(),
         active_req: None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        held_downloads: Vec::new(),
         downloads_restored: false,
         apps_fresh: false,
         verifying: HashMap::new(),
@@ -748,9 +775,9 @@ async fn online(
         prefix_setups: Default::default(),
         from_offline: false,
     };
-    let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, String>)>();
+    let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<Vec<OwnedApp>>();
-    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, Option<std::path::PathBuf>)>();
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     // Launches that waited for a Steam Cloud download.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
     // Launches that waited for Workshop downloads (Steam Cloud comes next).
@@ -845,6 +872,11 @@ async fn online(
             #[cfg(windows)]
             let setup: Option<std::process::Command> = None;
             if let Some(mut cmd) = setup {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Err(error) = crate::odin_uri::attach(app_id, &mut cmd, &[]) {
+                    sink(Event::Error(error));
+                    continue;
+                }
                 let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
                 let (sink, tx) = (sink.clone(), launch_tx.clone());
@@ -1211,7 +1243,7 @@ async fn online(
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
                     if let Some(Err(e)) = then_launch.as_ref().map(|a| launch::safe_connect_args(&a.connect)) {
                         sink(Event::Error(e));
-                    } else if mode != crate::cloud::Mode::Check && st.playing == Some(app_id) {
+                    } else if mode != crate::cloud::Mode::Check && (st.playing == Some(app_id) || st.pending_play.contains(&app_id)) {
                         sink(Event::Error("Close the game before syncing Steam Cloud.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
@@ -1237,7 +1269,7 @@ async fn online(
                     }
                 }
                 Some(Command::CloudDelete { app_id, install_dir, names }) => {
-                    if st.playing == Some(app_id) {
+                    if st.playing == Some(app_id) || st.pending_play.contains(&app_id) {
                         sink(Event::Error("Close the game before deleting Steam Cloud files.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
@@ -1791,6 +1823,8 @@ async fn online(
                         // A download being cancelled doesn't count: "Apply now" restarts it.
                         let running = st.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
                         if !running && !st.queue.iter().any(|q| q.app_id == req.app_id) {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            st.held_downloads.retain(|old| old.app_id != req.app_id);
                             st.queue.push_back(req);
                         }
                         st.pump(sink, &dl_tx);
@@ -1801,7 +1835,7 @@ async fn online(
                     st.auto_paused = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
                 }
-                Some(Command::ResumeDownload { app_id }) => st.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed)),
+                Some(Command::ResumeDownload { app_id }) => st.resume_download(app_id),
                 Some(Command::SetAutoDownloads(on)) => {
                     st.auto_downloads = on;
                     // Turned back on: pick up anything saved and get it going
@@ -1812,6 +1846,8 @@ async fn online(
                 }
                 Some(Command::CancelDownload { app_id }) => {
                     st.queue.retain(|q| q.app_id != app_id);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    st.held_downloads.retain(|r| r.app_id != app_id);
                     st.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
                     if st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
                         st.active_req = None;
@@ -1962,9 +1998,18 @@ async fn online(
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
             Some((app_id, result)) = dl_rx.recv() => {
                 st.active = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if result.as_ref().is_err_and(|e| e.storage.is_some()) {
+                    // Only a structured storage failure can retain a job. A
+                    // cancelled request has already released active_req.
+                    if let Some(req) = st.active_req.as_ref().filter(|req| req.app_id == app_id) {
+                        st.held_downloads.retain(|old| old.app_id != app_id);
+                        st.held_downloads.push(req.clone());
+                    }
+                }
                 st.active_req = None;
                 st.auto_paused = false;
-                sink(Event::DownloadFinished { app_id, result });
+                sink(Event::DownloadFinished { app_id, result: result.map_err(|e| e.message) });
                 st.pump(sink, &dl_tx);
                 st.save_downloads();
             }
@@ -1979,8 +2024,29 @@ async fn online(
                 sink(Event::VerifyFinished { app_id, result: Ok(report) });
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink),
-            Some((app_id, host_cloud_dir)) = exit_rx.recv() => {
-                st.running.remove(&app_id);
+            Some((app_id, update)) = exit_rx.recv() => {
+                let (host_cloud_dir, failure) = match update {
+                    LaunchUpdate::LeaderExited(pid) => {
+                        // Keep the reservation without following a recycled PID.
+                        // kill_tree(0) is inert, including after a PGID switch.
+                        if let Some(root) = st.running.get_mut(&app_id) && *root == pid {
+                            *root = 0;
+                        }
+                        continue;
+                    }
+                    LaunchUpdate::Started => {
+                        if st.pending_play.remove(&app_id) && st.running.contains_key(&app_id) {
+                            st.confirm_play(app_id, sink);
+                        }
+                        continue;
+                    }
+                    LaunchUpdate::Failed(_) if !st.pending_play.contains(&app_id) => continue,
+                    LaunchUpdate::Failed(reason) => (None, Some(reason)),
+                    LaunchUpdate::Exited(dir) => (dir, None),
+                };
+                if st.running.remove(&app_id).is_none() {
+                    continue;
+                }
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
                 st.official.remove(&app_id);
@@ -1994,6 +2060,19 @@ async fn online(
                     launch::swap_exited(&token);
                     st.ipc.forget(&token);
                     crate::ipc::game_closed(&conn, &st.auth, app_id);
+                }
+                if st.pending_play.remove(&app_id) {
+                    // No start edge, no playtime, presence or exit upload.
+                    // The directory may have been needed by IPC during startup.
+                    st.launched_dirs.remove(&app_id);
+                    st.unconnected_play.remove(&app_id);
+                    sink(Event::ControllerLayoutRoute { app_id, enabled: false });
+                    if st.drm_relaunch.remove(&app_id) {
+                        sink(Event::RelaunchForSteamDrm { app_id });
+                    } else {
+                        sink(Event::Error(failure.unwrap_or("Game launch could not be verified.").into()));
+                    }
+                    continue;
                 }
                 // Played while not connected: keep the time here (Steam never saw it).
                 if let Some((start, offline_mode)) = st.unconnected_play.remove(&app_id) {
@@ -2490,6 +2569,26 @@ impl Online {
         }
     }
 
+    fn resume_download(&self, app_id: AppId) {
+        self.with_progress(app_id, |progress| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let checked = self.active_req.as_ref()
+                    .filter(|req| req.app_id == app_id).and_then(|req| req.target.as_ref())
+                    .ok_or(local::odin_storage::StorageError::ConfirmationRequired)
+                    .and_then(|target| target.check(app_id));
+                if let Err(error) = checked {
+                    if let Ok(mut notes) = progress.notes.lock() {
+                        let reason = error.to_string();
+                        if !notes.contains(&reason) { notes.push(reason); }
+                    }
+                    return;
+                }
+            }
+            progress.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
     fn with_progress(&self, app_id: AppId, f: impl FnOnce(&depot::Progress)) {
         if let Some((id, p)) = &self.active {
             if *id == app_id {
@@ -2499,7 +2598,7 @@ impl Online {
     }
 
     /// Start the next queued download if nothing is running.
-    fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+    fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
         // The queue is reported after the next game leaves it, so the one
         // that's downloading isn't also listed as "queued".
         if self.active.is_some() || self.link != Link::Online || !self.apps_fresh {
@@ -2515,6 +2614,9 @@ impl Online {
             return;
         };
         self.active_req = Some(req.clone());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let dest = req.library.join("steamapps/common").join(req.target.as_ref().map(|t| t.folder()).unwrap_or(&app.install_dir));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());
         progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
@@ -2562,7 +2664,7 @@ impl Online {
         });
         tokio::spawn(async move {
             let ended = progress.clone();
-            let result = crate::download::run(conn, app, owned, req, cell, host, me, progress).await;
+            let result = crate::download::run_tracked(conn, app, owned, req, cell, host, me, progress).await;
             ended.ended.store(true, std::sync::atomic::Ordering::Relaxed);
             let msg = result.map(|r| {
                 format!(
@@ -2586,7 +2688,10 @@ impl Online {
     }
 
     fn save_downloads(&self) {
-        let list: Vec<&crate::download::InstallRequest> = self.active_req.iter().chain(self.queue.iter()).collect();
+        let pending = self.active_req.iter().chain(self.queue.iter());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let pending = pending.chain(self.held_downloads.iter());
+        let list: Vec<&crate::download::InstallRequest> = pending.collect();
         let path = self.downloads_path();
         if list.is_empty() {
             let _ = std::fs::remove_file(&path);
@@ -2597,7 +2702,7 @@ impl Online {
         }
     }
 
-    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
         // With automatic downloads off, don't resume by ourselves on startup;
         // the saved list stays on disk and comes back when they're turned on
         // again (or the player starts the game).
@@ -2606,9 +2711,28 @@ impl Online {
             return;
         }
         let Ok(text) = std::fs::read_to_string(self.downloads_path()) else { return };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let Ok(list) = serde_json::from_str::<Vec<crate::download::InstallRequest>>(&text) else { return };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let list = {
+            let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return };
+            items.into_iter().filter_map(|mut item| {
+                match serde_json::from_value::<crate::download::InstallRequest>(item.clone()) {
+                    Ok(req) => Some(req),
+                    Err(error) => {
+                        tracing::warn!("invalid saved download target, requesting confirmation: {error}");
+                        // An unreadable identity may only degrade to a blocked
+                        // request. Do not drop unrelated, well-formed jobs.
+                        item.as_object_mut()?.remove("target");
+                        serde_json::from_value::<crate::download::InstallRequest>(item).ok()
+                    }
+                }
+            }).collect::<Vec<_>>()
+        };
         for req in list {
             let busy = self.active.as_ref().is_some_and(|a| a.0 == req.app_id) || self.queue.iter().any(|q| q.app_id == req.app_id);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let busy = busy || self.held_downloads.iter().any(|q| q.app_id == req.app_id);
             if !busy && self.apps.contains_key(&req.app_id) {
                 tracing::info!("resuming the download of {}", req.app_id);
                 self.queue.push_back(req);
@@ -3340,6 +3464,10 @@ impl Online {
         // compatibility tool can disappear while another async job runs.
         let mode = launch::checked_mode_for_launch(app, dir, args.controller, self.link == Link::Online)?;
         mode.validate_saved_options(args)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(&mode, crate::LaunchMode::NoSteam { .. } | crate::LaunchMode::Aurora) {
+            crate::odin_uri::ensure_profile(app.app_id)?;
+        }
         Ok(mode)
     }
 
@@ -3349,7 +3477,7 @@ impl Online {
         dir: &std::path::Path,
         args: &crate::LaunchArgs,
         sink: &Sink,
-        exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>,
+        exit_tx: &LaunchTx,
         accepted_route: Option<(&str, bool)>,
     ) -> Result<(), Error> {
         if let Err(e) = launch::safe_connect_args(&args.connect) {
@@ -3399,6 +3527,18 @@ impl Online {
         tracing::info!("{} starts as {mode:?}", app.name);
         sink(Event::LaunchMode { app_id, mode: mode.clone() });
         sink(Event::GameLaunching { app_id });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let probe = if matches!(&mode, crate::LaunchMode::Aurora | crate::LaunchMode::NoSteam { .. }) {
+            match LaunchProbe::prepare(app_id) {
+                Ok(probe) => probe,
+                Err(reason) => {
+                    sink(Event::Error(reason.into()));
+                    return Ok(());
+                }
+            }
+        } else { None };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let probe = None;
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
@@ -3413,7 +3553,7 @@ impl Online {
                     if let Err(e) = launch::run_through_steam(app_id, &args, me, offline, started) {
                         sink(Event::Error(e));
                     }
-                    let _ = tx.send((app_id, None));
+                    let _ = tx.send((app_id, LaunchUpdate::Exited(None)));
                 });
                 return Ok(());
             }
@@ -3482,7 +3622,7 @@ impl Online {
                             None
                         }
                     };
-                    let _ = tx.send((app_id, cloud_dir));
+                    let _ = tx.send((app_id, LaunchUpdate::Exited(cloud_dir)));
                 });
                 return Ok(());
             }
@@ -3557,7 +3697,7 @@ impl Online {
                             tokio::time::sleep(Duration::from_secs(300)).await;
                             launch::swap_loaded(&token);
                         });
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, dir, child, sink, exit_tx, probe)?;
                     }
                     Err(e) => {
                         launch::swap_exited(&token);
@@ -3584,7 +3724,7 @@ impl Online {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
                         }
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, dir, child, sink, exit_tx, probe)?;
                     }
                     Err(e) => {
                         if let Some((_, tok)) = overlay {
@@ -3598,12 +3738,31 @@ impl Online {
         Ok(())
     }
 
-    /// A game we started ourselves: we're the one "playing" it.
-    fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
+    /// Reserve the owned process immediately. Accounting may start later.
+    fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &LaunchTx, probe: Option<LaunchProbe>) -> Result<(), Error> {
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.running.insert(app_id, child.id());
         self.stop_flags.insert(app_id, stop_flag.clone());
         self.launched_dirs.insert(app_id, dir.to_path_buf());
+        let tx = exit_tx.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(probe) = probe {
+            self.pending_play.insert(app_id);
+            tokio::task::spawn_blocking(move || probe.wait(child, &stop_flag, &tx));
+            return Ok(());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = probe;
+        self.confirm_play(app_id, sink);
+        let dir_owned = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let id = launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag));
+            let _ = tx.send((id, LaunchUpdate::Exited(None)));
+        });
+        Ok(())
+    }
+
+    fn confirm_play(&mut self, app_id: AppId, sink: &Sink) {
         self.playing = Some(app_id);
         if self.link == Link::Online {
             let _ = games_played(&self.conn, Some(app_id));
@@ -3612,12 +3771,6 @@ impl Online {
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
         }
         sink(Event::GameStarted { app_id });
-        let tx = exit_tx.clone();
-        let dir_owned = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let _ = tx.send((launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag)), None));
-        });
-        Ok(())
     }
 
     /// A request from a game running with our steamclient DLL.
@@ -4195,7 +4348,7 @@ impl Online {
         self.from_offline = false;
         let now = unix_now();
         for app in self.running.keys() {
-            if !self.official.contains_key(app) {
+            if !self.official.contains_key(app) && !self.pending_play.contains(app) {
                 self.unconnected_play.entry(*app).or_insert((now, offline_mode));
             }
         }
@@ -4227,8 +4380,8 @@ impl Online {
         self.connected(sink);
         if self.auto_paused {
             self.auto_paused = false;
-            if let Some((_, p)) = &self.active {
-                p.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some((app_id, _)) = &self.active {
+                self.resume_download(*app_id);
             }
         }
         self.flush_offline(sink);
@@ -4714,7 +4867,10 @@ mod reorder_tests {
     use super::reorder;
 
     fn q(ids: &[u32]) -> std::collections::VecDeque<crate::download::InstallRequest> {
-        ids.iter().map(|&app_id| crate::download::InstallRequest { app_id, library: Default::default(), steam_root: Default::default(), branch: String::new(), language: String::new(), skip_dlc: Vec::new(), add_dlc: Vec::new(), platform: String::new() }).collect()
+        ids.iter().map(|&app_id| crate::download::InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id, library: Default::default(), steam_root: Default::default(), branch: String::new(), language: String::new(), skip_dlc: Vec::new(), add_dlc: Vec::new(), platform: String::new() }).collect()
     }
     fn ids(q: &std::collections::VecDeque<crate::download::InstallRequest>) -> Vec<u32> {
         q.iter().map(|r| r.app_id).collect()

@@ -9,11 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod odin;
+
+mod failure;
+pub(crate) use failure::Failure;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstallRequest {
     pub app_id: AppId,
     /// Library folder (the one that contains `steamapps`).
     pub library: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(default)]
+    pub target: Option<odin::Target>,
     /// Steam install root (for `depotcache`).
     pub steam_root: PathBuf,
     pub branch: String,
@@ -176,8 +185,8 @@ pub(crate) async fn request_code(conn: &Connection, app: AppId, depot: u32, gid:
 }
 
 /// Read what's installed now: depot -> manifest id (from the app manifest).
-fn installed_manifests(req: &InstallRequest) -> Vec<(u32, u64)> {
-    let path = req.library.join("steamapps").join(format!("appmanifest_{}.acf", req.app_id));
+fn installed_manifests(apps: &Path, app_id: AppId) -> Vec<(u32, u64)> {
+    let path = apps.join(format!("appmanifest_{app_id}.acf"));
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let Ok(doc) = vdf::parse(&text) else { return Vec::new() };
     doc.path(&["AppState", "InstalledDepots"])
@@ -236,16 +245,42 @@ pub async fn run(
     owner: u64,
     progress: Arc<depot::Progress>,
 ) -> Result<depot::Report, String> {
+    run_tracked(conn, app, owned, req, cell_id, preferred_host, owner, progress)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Session-only entry point. Preserve typed storage failures until the job
+/// has been either removed or placed on hold.
+pub(crate) async fn run_tracked(
+    conn: Connection,
+    app: OwnedApp,
+    owned: HashSet<AppId>,
+    req: InstallRequest,
+    cell_id: u32,
+    preferred_host: Option<String>,
+    owner: u64,
+    progress: Arc<depot::Progress>,
+) -> Result<depot::Report, Failure> {
     progress.set_phase(depot::Phase::Preparing);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let placement = odin::open(&req)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (folder, common) = (placement.folder.clone(), placement.apps.join("common"));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let folder = install_folder_name(&app)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let common = req.library.join("steamapps").join("common");
     let dir = depot::install::resolve_inside(&common, &folder).map_err(|e| e.to_string())?;
-    let old = installed_manifests(&req);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let old = installed_manifests(&placement.apps, req.app_id);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let old = installed_manifests(&req.library.join("steamapps"), req.app_id);
     let on_disk: HashSet<u32> = old.iter().map(|(d, _)| *d).collect();
     let depots = pick_depots(&app, &owned, &req, &on_disk);
     if depots.is_empty() {
         let system = if platform_for(&app, &req, &on_disk) == "linux" { "Linux" } else { "Windows" };
-        return Err(format!("{} has no downloadable content for {system}", app.name));
+        return Err(format!("{} has no downloadable content for {system}", app.name).into());
     }
     let mut servers = content_servers(&conn, cell_id).await?;
     // A host the player picked goes first (the others stay as fallbacks).
@@ -268,7 +303,7 @@ pub async fn run(
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
         let key = match depot_key(&conn, app.app_id, d.id).await {
             Ok(k) => k,
-            Err(DepotKeyError::Failed(e)) => return Err(e),
+            Err(DepotKeyError::Failed(e)) => return Err(e.into()),
             Err(e @ DepotKeyError::Excluded(_)) => {
                 // Usually a depot this account doesn't own (optional content);
                 // Steam's client skips these too. Shown on the Downloads page.
@@ -300,11 +335,15 @@ pub async fn run(
     }
 
     // Make sure it fits (a rough upper bound: the full new size).
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let need = jobs.iter().try_fold(0u64, |sum, j| sum.checked_add(j.manifest.original_size)).ok_or("Invalid manifest size")?;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let need: u64 = jobs.iter().map(|j| j.manifest.original_size).sum();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if let Ok(free) = fs4::available_space(&req.library) {
         let have: u64 = dir_size(&dir);
         if need > free + have {
-            return Err(format!("Not enough disk space: needs {} MB more", (need - free - have) / 1_048_576));
+            return Err(format!("Not enough disk space: needs {} MB more", (need - free - have) / 1_048_576).into());
         }
     }
 
@@ -319,34 +358,58 @@ pub async fn run(
     installed.extend(kept.iter().copied());
     // A new install creates its folder; an update writes into the game's.
     let fresh = !dir.exists();
-    let report = match depot::install(cdn, &dir, jobs, progress).await {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let result = {
+        let check = req.clone();
+        depot::install::install_checked(cdn, &dir, jobs, progress, move |parts| odin::before_write(&check, parts)).await
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let result = depot::install(cdn, &dir, jobs, progress).await;
+    let report = match result {
         Ok(r) => r,
         Err(depot::Error::Cancelled) => {
-            // Unfinished files are reserved at full size: give the space back.
-            remove_unfinished(&req, &dir, fresh);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let _cancel_guard = match odin::open(&req) {
+                Ok(p) if p.game.is_some() => p,
+                _ => return Err(depot::Error::Cancelled.into()),
+            };
+            // Keep the original steamapps FD alive through cleanup. Never
+            // resolve a stale absolute path on a newly mounted filesystem.
+            remove_unfinished_from(&common, &dir, fresh);
             // An update that was adding depots (e.g. DLC): undo those too,
             // finished files included, so the game is as it was.
             let added: Vec<&depot::Manifest> = manifests.iter().filter(|m| !on_disk.contains(&m.depot)).collect();
             if !fresh && !added.is_empty() {
                 remove_added(&req, &dir, &added, &old);
             }
-            return Err(depot::Error::Cancelled.to_string());
+            return Err(depot::Error::Cancelled.into());
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(e.into()),
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let completed = odin::open(&req)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if completed.game.is_none() {
+        return Err(local::odin_storage::StorageError::GameMissing.into());
+    }
     // Leftovers of earlier interrupted attempts are junk once it's complete.
-    remove_unfinished(&req, &dir, false);
+    remove_unfinished_from(&common, &dir, false);
     if !dropped.is_empty() {
         remove_dropped(&req, &dir, &dropped, &manifests);
     }
     // Leave the same records Steam does, so both clients agree.
-    let cache = req.steam_root.join("depotcache");
-    let _ = std::fs::create_dir_all(&cache);
-    for m in &manifests {
-        let _ = std::fs::write(cache.join(format!("{}_{}.manifest", m.depot, m.gid)), m.to_bytes());
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let cache = req.steam_root.join("depotcache");
+        let _ = std::fs::create_dir_all(&cache);
+        for m in &manifests {
+            let _ = std::fs::write(cache.join(format!("{}_{}.manifest", m.depot, m.gid)), m.to_bytes());
+        }
     }
-    write_app_manifest(&req, &app, &folder, &installed, need, owner).map_err(|e| e.to_string())?;
+    write_app_manifest(&req, &app, &folder, &installed, need, owner)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    odin::cache_manifests(&req, &manifests);
     Ok(report)
 }
 
@@ -401,14 +464,18 @@ fn remove_added(req: &InstallRequest, dir: &Path, added: &[&depot::Manifest], be
 
 /// After a cancelled download: delete the folder of a new install, or just
 /// the unfinished `*.sirpart` files of an update (the game stays playable).
+#[cfg(test)]
 fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
+    remove_unfinished_from(&req.library.join("steamapps/common"), dir, fresh);
+}
+
+fn remove_unfinished_from(common: &Path, dir: &Path, fresh: bool) {
     // Only ever inside <library>/steamapps/common/<game>.
-    let common = req.library.join("steamapps").join("common");
-    if let Err(e) = local::validate_common_child(&common, dir) {
+    if let Err(e) = local::validate_common_child(common, dir) {
         tracing::warn!("cancelled: {e}");
         return;
     }
-    let Ok(common_meta) = std::fs::symlink_metadata(&common) else {
+    let Ok(common_meta) = std::fs::symlink_metadata(common) else {
         return;
     };
     if local::is_symlink_or_reparse(&common_meta) || !common_meta.is_dir() {
@@ -477,6 +544,7 @@ fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
     tracing::info!("cancelled: removed {} MB of unfinished files in {}", freed / 1_048_576, dir.display());
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn dir_size(dir: &Path) -> u64 {
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -523,6 +591,9 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
         .with_obj("UserConfig", user.clone())
         .with_obj("MountedConfig", user);
     let doc = vdf::Obj::default().with_obj("AppState", state);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return odin::publish(req, &vdf::write(&doc));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     std::fs::write(req.library.join("steamapps").join(format!("appmanifest_{}.acf", app.app_id)), vdf::write(&doc))
 }
 
@@ -559,7 +630,7 @@ mod tests {
             depots: vec![d(11, "windows", "64", "", None), d(12, "windows", "32", "", None), d(13, "linux", "", "", None), d(14, "", "", "german", None), d(15, "windows", "", "", Some(99))],
             ..Default::default()
         };
-        let req = InstallRequest { app_id: 10, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
+        let req = InstallRequest { #[cfg(all(target_os = "linux", target_arch = "aarch64"))] target: None, app_id: 10, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
         let fresh = HashSet::new();
         let ids: Vec<u32> = pick_depots(&app, &HashSet::new(), &req, &fresh).iter().map(|d| d.id).collect();
         assert_eq!(ids, vec![11]);
@@ -622,6 +693,8 @@ mod tests {
             ..Default::default()
         };
         let req = InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
             app_id: 431960,
             library: ".".into(),
             steam_root: ".".into(),
@@ -665,6 +738,8 @@ mod uninstall_tests {
         std::fs::write(&keep, b"keep").unwrap();
 
         let req = InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
             app_id: 1,
             library: lib.clone(),
             steam_root: lib.clone(),
@@ -720,7 +795,7 @@ mod cancel_tests {
         std::fs::create_dir_all(game.join("data")).unwrap();
         std::fs::write(game.join("game.exe"), b"done").unwrap();
         std::fs::write(game.join("data").join("big.pak.sirpart"), b"half").unwrap();
-        let req = InstallRequest { app_id: 1, library: lib.clone(), steam_root: lib.clone(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
+        let req = InstallRequest { #[cfg(all(target_os = "linux", target_arch = "aarch64"))] target: None, app_id: 1, library: lib.clone(), steam_root: lib.clone(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
         // An update: the finished file stays, the unfinished one goes.
         remove_unfinished(&req, &game, false);
         assert!(game.join("game.exe").exists());
@@ -775,6 +850,8 @@ mod cancel_tests {
         };
         std::fs::write(cache.join("77_1.manifest"), bad_manifest.to_bytes()).unwrap();
         let req = InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
             app_id: 1,
             library: root.clone(),
             steam_root: root.clone(),

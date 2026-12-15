@@ -18,6 +18,8 @@ pub mod ipc;
 pub use launch::STANDALONE_ARM;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use launch::odin_display;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod odin_uri;
 #[cfg(target_os="linux")]
 pub mod odin_turnip;
 mod launch;

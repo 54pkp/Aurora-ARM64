@@ -1,0 +1,225 @@
+//! Odin installs always carry the identity confirmed at selection or library
+//! discovery. Never turn an update into a fresh install after media removal.
+use super::{AppId, InstallRequest, OwnedApp};
+use local::odin_storage::{self, CheckedLibrary, GameTarget, LibraryId, Space, StorageError};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Target {
+    library: LibraryId,
+    folder: String,
+    update: bool,
+}
+
+impl Target {
+    pub fn new(library: LibraryId, app: &OwnedApp) -> Result<Self, StorageError> {
+        let folder = super::install_folder_name(app).map_err(|_| StorageError::UnsafeDirectory)?;
+        let target = Self { library, folder, update: false };
+        target.check(app.app_id)?;
+        Ok(target)
+    }
+
+    /// Use the recorded directory even when current app metadata renamed it.
+    pub fn update(game: &model::InstalledGame) -> Result<Self, StorageError> {
+        let library = odin_storage::scanned_library(&game.library)?;
+        let folder = game.install_dir.file_name().and_then(|s| s.to_str()).ok_or(StorageError::UnsafeDirectory)?;
+        if game.install_dir != game.library.join("steamapps/common").join(folder) {
+            return Err(StorageError::UnsafeDirectory);
+        }
+        let target = Self { library, folder: folder.to_owned(), update: true };
+        target.check(game.app_id)?;
+        Ok(target)
+    }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    pub fn check(&self, app_id: AppId) -> Result<(), StorageError> {
+        let p = inspect(self.library.root(), app_id, self)?;
+        p.guard.space().require_peak(Some(0))
+    }
+}
+
+pub(super) struct Placement {
+    guard: CheckedLibrary,
+    pub apps: PathBuf,
+    pub folder: String,
+    pub game: Option<File>,
+}
+
+fn fd(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn matches_install(text: &str, app_id: AppId, folder: &str) -> bool {
+    let Ok(doc) = vdf::parse(text) else { return false };
+    doc.obj("AppState").is_some_and(|s| s.u64("appid") == Some(u64::from(app_id)) && s.str("installdir") == Some(folder))
+}
+
+fn regular(path: &Path) -> Result<bool, StorageError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(true),
+        Ok(_) => Err(StorageError::UnsafeDirectory),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(StorageError::PermissionDenied),
+        Err(_) => Err(StorageError::Unavailable),
+    }
+}
+
+fn receipt(apps: &Path, id: AppId) -> PathBuf {
+    apps.join(format!(".aurora-install-{id}"))
+}
+
+fn stamp(file: &File, folder: &str) -> io::Result<String> {
+    Ok(format!("{}\n{folder}", file.metadata()?.ino()))
+}
+
+fn inspect(root: &Path, id: AppId, target: &Target) -> Result<Placement, StorageError> {
+    let guard = odin_storage::recheck(root, Some(&target.library))?;
+    let apps = fd(guard.steamapps());
+    let acf = apps.join(format!("appmanifest_{id}.acf"));
+    let present = regular(&acf)?;
+    let folder = &target.folder;
+    let game = if target.update {
+        if !present || !matches_install(&fs::read_to_string(acf).map_err(|_| StorageError::Unavailable)?, id, folder) {
+            return Err(StorageError::LibraryChanged);
+        }
+        guard.check_game(folder, GameTarget::Existing)?
+    } else {
+        if present {
+            return Err(StorageError::Occupied);
+        }
+        match guard.check_game(folder, GameTarget::Fresh) {
+            Err(StorageError::Occupied) => {
+                // Only resume a directory we previously created for this app.
+                let game = guard.check_game(folder, GameTarget::Existing)?.ok_or(StorageError::GameMissing)?;
+                let mark = receipt(&apps, id);
+                if !regular(&mark)? || fs::read_to_string(mark).ok() != Some(stamp(&game, folder).map_err(|_| StorageError::Unavailable)?) {
+                    return Err(StorageError::Occupied);
+                }
+                Some(game)
+            }
+            other => other?,
+        }
+    };
+    Ok(Placement { guard, apps, folder: folder.clone(), game })
+}
+
+pub(super) fn open(req: &InstallRequest) -> Result<Placement, StorageError> {
+    inspect(&req.library, req.app_id, req.target.as_ref().ok_or(StorageError::ConfirmationRequired)?)
+}
+
+/// A sparse .sirpart's logical length is not allocated space. Only account
+/// for blocks already allocated to this exact regular, same-length part.
+fn additional(size: u64, old: Option<(u64, u64)>, unit: u64) -> u64 {
+    match old {
+        Some((length, allocated)) if length == size && unit != 0 => size.saturating_sub(allocated / unit * unit),
+        _ => size,
+    }
+}
+
+fn peak(space: Space, parts: &[(PathBuf, u64)]) -> Result<(), StorageError> {
+    let mut sizes = Vec::with_capacity(parts.len());
+    for (part, size) in parts {
+        let old = if regular(part)? {
+            let m = fs::symlink_metadata(part).map_err(|_| StorageError::Unavailable)?;
+            Some((m.len(), m.blocks().saturating_mul(512)))
+        } else {
+            None
+        };
+        sizes.push(additional(*size, old, space.allocation_unit));
+    }
+    // At least one extra allocation for the new app manifest.
+    space.require_staging(sizes, space.allocation_unit)?;
+    Ok(())
+}
+
+pub(super) fn before_write(req: &InstallRequest, parts: &[(PathBuf, u64)]) -> depot::Result<()> {
+    let error = |e: StorageError| depot::Error::Io(io::Error::other(e));
+    let p = open(req).map_err(error)?;
+    peak(p.guard.space(), parts).map_err(error)?;
+    if p.game.is_none() {
+        if p.guard.common().is_none() {
+            fs::create_dir(p.apps.join("common"))?;
+        }
+        let current = odin_storage::recheck(&req.library, req.target.as_ref().map(|t| &t.library)).map_err(error)?;
+        let common = current.common().ok_or_else(|| error(StorageError::Unavailable))?;
+        let dir = fd(common).join(&p.folder);
+        fs::create_dir(&dir)?;
+        let game = current.check_game(&p.folder, GameTarget::Existing).map_err(error)?.ok_or_else(|| error(StorageError::GameMissing))?;
+        if let Err(err) = replace(&receipt(&p.apps, req.app_id), stamp(&game, &p.folder)?.as_bytes()) {
+            // Only our just-created empty directory is eligible here.
+            let _ = fs::remove_dir(&dir);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("aurora-{}-{serial}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all()).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub(super) fn publish(req: &InstallRequest, text: &str) -> io::Result<()> {
+    let p = open(req).map_err(io::Error::other)?;
+    if p.game.is_none() || !matches_install(text, req.app_id, &p.folder) {
+        return Err(io::Error::other(StorageError::LibraryChanged));
+    }
+    replace(&p.apps.join(format!("appmanifest_{}.acf", req.app_id)), text.as_bytes())?;
+    if req.target.as_ref().is_some_and(|t| !t.update) {
+        let _ = fs::remove_file(receipt(&p.apps, req.app_id));
+    }
+    Ok(())
+}
+
+// Cache is optional and may be on another drive. Never recreate a missing
+// root or direct cache writes into the game's library as a fallback.
+pub(super) fn cache_manifests(req: &InstallRequest, manifests: &[depot::Manifest]) {
+    let Ok(id) = odin_storage::scanned_library(&req.steam_root) else { return };
+    let Ok(root) = odin_storage::recheck(&req.steam_root, Some(&id)) else { return };
+    let cache = fd(root.steamapps()).join("../depotcache");
+    if depot::install::ensure_real_dir(&cache).is_err() || (!cache.exists() && fs::create_dir(&cache).is_err()) {
+        return;
+    }
+    for m in manifests {
+        if let Err(e) = replace(&cache.join(format!("{}_{}.manifest", m.depot, m.gid)), &m.to_bytes()) {
+            tracing::warn!("could not save depot manifest: {e}");
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_requires_the_original_app_and_folder() {
+        let text = r#""AppState" { "appid" "42" "installdir" "Sample A" }"#;
+        assert!(matches_install(text, 42, "Sample A"));
+        assert!(!matches_install(text, 43, "Sample A"));
+        assert!(!matches_install(text, 42, "Sample B"));
+        assert!(!matches_install("", 42, "Sample A"));
+    }
+
+    #[test]
+    fn full_length_sparse_part_does_not_reduce_the_peak() {
+        assert_eq!(additional(8192, Some((8192, 0)), 4096), 8192);
+        assert_eq!(additional(8192, Some((8192, 4096)), 4096), 4096);
+        assert_eq!(additional(8192, Some((4096, 4096)), 4096), 8192);
+        assert_eq!(additional(8192, None, 4096), 8192);
+    }
+}

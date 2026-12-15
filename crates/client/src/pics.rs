@@ -600,6 +600,8 @@ mod tests {
         let (installed, _, _) = crate::ipc::manifest_info(42, &dir);
         let current = crate::game_language::resolve(Some(&app), "", installed.as_deref(), Some("schinese")).current;
         let mut req = InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
             app_id: 42, library: tmp.path().into(), steam_root: tmp.path().into(), branch: "public".into(),
             language: current, skip_dlc: vec![], add_dlc: vec![], platform: "linux".into(),
         };

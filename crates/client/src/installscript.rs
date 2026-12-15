@@ -414,6 +414,8 @@ fn import(app: &OwnedApp, install_dir: &Path, text: &str) -> Result<(), String> 
         {
             let args = ["import".to_string(), Vars::win_path(&file), "/reg:32".to_string()];
             let mut cmd = crate::launch::in_prefix(app, install_dir, "reg", &args).ok_or("not a Proton game")?;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            crate::odin_uri::attach(app.app_id, &mut cmd, &[])?;
             let status = quiet(&mut cmd).status().map_err(|e| e.to_string())?;
             if status.success() { Ok(()) } else { Err(format!("reg import exited with {status}")) }
         }
@@ -461,6 +463,8 @@ fn run_process(app: &OwnedApp, install_dir: &Path, exe: &Path, args: &str) -> Re
         }
         .ok_or("not a Proton game")?;
         cmd.current_dir(&dir);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_uri::attach(app.app_id, &mut cmd, &[])?;
         let status = quiet(&mut cmd).status().map_err(|e| e.to_string())?;
         tracing::info!("{} exited with {status}", exe.display());
         if installer_exit_ok(status.code()) {

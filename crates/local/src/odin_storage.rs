@@ -1,0 +1,238 @@
+//! Read-only preflight for existing libraries. Keep a missing selection visible.
+//! A configured path is never proof of which filesystem the user selected.
+//! Linux probes are blocking: run on discovery, user action or mount change,
+//! never in a render loop. Do not substitute a parent path or another library.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{CheckedLibrary, preview, recheck};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static LIBRARIES: std::sync::RwLock<Vec<(PathBuf, Result<LibraryId, StorageError>)>> = std::sync::RwLock::new(Vec::new());
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn remember_libraries(roots: &[PathBuf]) {
+    let entries = roots.iter().map(|root| (root.clone(), preview(root, None).map(|(id, _)| id))).collect();
+    if let Ok(mut current) = LIBRARIES.write() {
+        *current = entries;
+    }
+}
+
+/// Updates require the identity from local discovery. Never adopt whatever
+/// now happens to be mounted just because an old game row still exists.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn scanned_library(root: &Path) -> Result<LibraryId, StorageError> {
+    LIBRARIES.read().map_err(|_| StorageError::IdentityUnknown)?
+        .iter().find(|(path, _)| path == root).map(|(_, id)| id.clone()).unwrap_or(Err(StorageError::Unavailable))
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod mount;
+
+#[cfg(test)]
+mod tests;
+
+/// Merge *unfiltered* configuration for the picker only. The caller retains
+/// the selected path separately, even if it no longer appears in either file.
+/// No filesystem access, directory creation, lowercasing or default selection.
+pub fn configured_roots(root: &Path, folders: Option<&vdf::Obj>, extras: &str, selected: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut add = |path: &Path| {
+        if valid_root(path) && !paths.iter().any(|p: &PathBuf| p == path) {
+            paths.push(path.to_owned());
+        }
+    };
+    add(root);
+    if let Some(libraries) = folders.and_then(|doc| doc.obj("libraryfolders")) {
+        for (index, entry) in libraries.iter() {
+            if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(path) = entry.as_str().or_else(|| entry.get("path").and_then(vdf::Value::as_str)) {
+                    add(Path::new(path));
+                }
+            }
+        }
+    }
+    for line in extras.lines() {
+        add(Path::new(line.trim()));
+    }
+    if let Some(path) = selected {
+        add(path);
+    }
+    paths
+}
+
+fn valid_root(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+        && !path.components().any(|part| matches!(part, Component::ParentDir))
+}
+
+/// Captured while the user can see and confirm the actual target. Persist
+/// beside the request. A stale or missing identity requires a new confirmation.
+/// Mount IDs are local to a boot, not permanent identifiers of removable media.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LibraryId {
+    root: PathBuf,
+    canonical: PathBuf,
+    boot: String,
+    mount: u64,
+    unique_mount: Option<u64>,
+    // Set only for live probes on older kernels. Never serialize a fallback
+    // approval that would let a reused legacy ID authorize a restored job.
+    #[serde(skip)]
+    session_only: bool,
+    mount_point: PathBuf,
+    device: u64,
+    root_inode: u64,
+    apps_inode: u64,
+}
+
+impl LibraryId {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn mount_point(&self) -> &Path {
+        &self.mount_point
+    }
+
+    pub fn canonical_root(&self) -> &Path {
+        &self.canonical
+    }
+
+    /// Kernels without unique mount IDs can recycle a legacy mount ID.
+    /// Require an explicit selection on restoring persisted jobs in that case.
+    pub fn can_restore(&self) -> bool {
+        self.unique_mount.is_some()
+    }
+
+    /// Only the originally displayed path and confirmed directory identities
+    /// can authorize the next step. Never "refresh" an old request in place.
+    pub fn check(&self, requested: &Path, current: &Self) -> Result<(), StorageError> {
+        if !self.can_restore() && !self.session_only {
+            return Err(StorageError::ConfirmationRequired);
+        }
+        if self.root != requested || self != current {
+            return Err(StorageError::LibraryChanged);
+        }
+        Ok(())
+    }
+}
+
+/// Caller must match an existing installation to its ACF (or the task's
+/// own interrupted install) before requesting Existing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GameTarget {
+    Fresh,
+    Existing,
+}
+
+impl GameTarget {
+    #[cfg(any(target_os = "linux", test))]
+    fn check(self, exists: bool) -> Result<(), StorageError> {
+        match (self, exists) {
+            (Self::Fresh, true) => Err(StorageError::Occupied),
+            (Self::Existing, false) => Err(StorageError::GameMissing),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Keep failures structured so the caller can localize the reason and retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum StorageError {
+    #[error("The selected library is unavailable")]
+    Unavailable,
+    #[error("The original game folder is unavailable")]
+    GameMissing,
+    #[error("The installation folder already exists")]
+    Occupied,
+    #[error("The target directory is unsafe or redirected")]
+    UnsafeDirectory,
+    #[error("Confirm the installation location before continuing")]
+    ConfirmationRequired,
+    #[error("Cannot identify the selected storage device")]
+    IdentityUnknown,
+    #[error("The selected library or mount changed. Select it again")]
+    LibraryChanged,
+    #[error("The filesystem is read-only")]
+    ReadOnly,
+    #[error("Permission denied for the selected directory")]
+    PermissionDenied,
+    #[error("Cannot determine available space on the selected drive")]
+    SpaceUnknown,
+    #[error("No space available on the selected drive")]
+    Full,
+    #[error("The required space is unknown")]
+    SizeUnknown,
+    #[error("The required space is too large")]
+    SizeOverflow,
+    #[error("Insufficient space: need {required} bytes, {available} available")]
+    Insufficient { required: u64, available: u64 },
+}
+
+/// Available bytes for the process, not total free bytes (may include
+/// privileged reserves). One instance per filesystem, never sum across drives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Space {
+    pub available: u64,
+    pub allocation_unit: u64,
+}
+
+impl Space {
+    #[cfg(any(target_os = "linux", test))]
+    fn from_probe(result: std::io::Result<(u64, u64)>) -> Result<Self, StorageError> {
+        match result {
+            Ok((available, unit)) => Self::measured(available, unit),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(StorageError::PermissionDenied),
+            Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => Err(StorageError::ReadOnly),
+            Err(_) => Err(StorageError::SpaceUnknown),
+        }
+    }
+
+    /// A failed capacity probe must never be converted to zero or old data.
+    pub fn measured(available: u64, allocation_unit: u64) -> Result<Self, StorageError> {
+        if allocation_unit == 0 {
+            return Err(StorageError::SpaceUnknown);
+        }
+        Ok(Self { available, allocation_unit })
+    }
+
+    /// Compare a known *additional peak*, including temporary files and
+    /// metadata. An unknown estimate never means zero bytes.
+    pub fn require_peak(self, required: Option<u64>) -> Result<(), StorageError> {
+        if self.allocation_unit == 0 {
+            return Err(StorageError::SpaceUnknown);
+        }
+        if self.available == 0 {
+            return Err(StorageError::Full);
+        }
+        let required = required.ok_or(StorageError::SizeUnknown)?;
+        if required > self.available {
+            return Err(StorageError::Insufficient { required, available: self.available });
+        }
+        Ok(())
+    }
+
+    /// Use the final list of files the installer must rewrite after conflict
+    /// resolution and verified skips. Each full .sirpart coexists with its old
+    /// file until commit. No credit for old files, sparse lengths or old chunks.
+    /// Reserve is a separate, already block-rounded byte allowance for metadata.
+    pub fn require_staging(self, files: impl IntoIterator<Item = u64>, reserve: u64) -> Result<u64, StorageError> {
+        let unit = self.allocation_unit;
+        if unit == 0 {
+            return Err(StorageError::SpaceUnknown);
+        }
+        let mut peak = reserve;
+        for size in files {
+            let bytes = size.div_ceil(unit).checked_mul(unit).ok_or(StorageError::SizeOverflow)?;
+            peak = peak.checked_add(bytes).ok_or(StorageError::SizeOverflow)?;
+        }
+        self.require_peak(Some(peak))?;
+        Ok(peak)
+    }
+}

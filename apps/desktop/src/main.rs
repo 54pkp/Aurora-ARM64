@@ -40,6 +40,12 @@ mod wayland_activate;
 
 fn main() -> eframe::Result {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if client::odin_uri::handle_invocation(std::env::args_os().skip(1), |notice| {
+        let _ = links::forward_to_running(notice, None);
+    }) {
+        return Ok(());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--odin-menu-guard")) {
         if let Err(e) = bigpicture::odin::guard() {
             eprintln!("aurora-menu-input: {e}");
@@ -86,6 +92,18 @@ fn main() -> eframe::Result {
     }
 
     init_logging();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let _uri_session = if client::odin_uri::enabled() {
+        match links::begin_game_uri_session() {
+            Ok(session) => Some(session),
+            Err(_) => {
+                tracing::warn!("The experimental game link handler is unavailable.");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

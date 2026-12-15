@@ -377,6 +377,10 @@ pub(crate) fn desktop_requested(args: impl IntoIterator<Item = impl AsRef<str>>)
 
 pub(crate) fn is_allowed_payload(payload: &str) -> bool {
     let p = payload.trim();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if p == client::odin_uri::NOTICE {
+        return true;
+    }
     p == "show" || big_picture_mode(p).is_some() || parse(p).is_some()
 }
 
@@ -561,6 +565,12 @@ pub fn unregister() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn begin_game_uri_session() -> std::io::Result<std::sync::Arc<client::odin_uri::Session>> {
+    let executable = arm_desktop::exec_path(&std::env::current_exe()?)?;
+    client::odin_uri::Session::begin(executable)
+}
+
 // In a standalone session a URI given to the system handler could start the
 // official Steam client. Pass it directly to Aurora's existing parser instead.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -593,7 +603,7 @@ mod arm_desktop {
 
     // Desktop Entry string escapes are decoded before Exec quoting. Escape
     // literal field codes too, even inside a quoted path. Do not use a shell.
-    fn exec_path(path: &Path) -> io::Result<String> {
+    pub(super) fn exec_path(path: &Path) -> io::Result<String> {
         let raw = path.to_str().filter(|s| path.is_absolute() && !s.contains('=') && !s.chars().any(char::is_control))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid executable path for a desktop entry"))?;
         let mut out = String::from("\"");

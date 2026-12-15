@@ -537,6 +537,8 @@ pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Opt
         cmd.env_remove("AURORA_ODIN_SESSION");
     }
     let mut cmd = finish(app, install_dir, &opts, cmd);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     #[cfg(target_os = "linux")]
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
@@ -647,6 +649,8 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
         }
     }
     let mut cmd = finish(app, install_dir, &opts, cmd);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
     apply_vk_overlay_env(&mut cmd, overlay, overlay_on);
@@ -802,7 +806,7 @@ fn odin_scoped_command(cmd: Command, app_id: Option<AppId>, owner: u32) -> Comma
     }
     UserOptions {
         wrapper: vec![
-            "/usr/bin/systemd-run".into(), "--user".into(), "--scope".into(),
+            "/usr/bin/systemd-run".into(), "--user".into(), "--scope".into(), "--slice=app.slice".into(),
             "--quiet".into(), "--collect".into(), "--expand-environment=no".into(),
             format!("--unit=app-aurora-game{id}-{owner}.scope"),
             format!("--description=Aurora game {id}"), "--".into(),
@@ -895,6 +899,10 @@ impl UserOptions {
         let opts = Self::parse(user);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let opts = odin_wrapper::prepare(opts)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if crate::odin_uri::enabled() {
+            crate::odin_uri::check_wrapper(&opts.wrapper)?;
+        }
         Ok(opts)
     }
 
@@ -3868,6 +3876,7 @@ mod tests {
         assert_eq!(launch.get_current_dir(), Some(Path::new("/tmp")));
         let args: Vec<_> = launch.get_args().collect();
         assert!(args.contains(&OsStr::new("--unit=app-aurora-game3000000123-42.scope")));
+        assert!(args.contains(&OsStr::new("--slice=app.slice")));
         assert!(args.contains(&OsStr::new("--expand-environment=no")));
         assert!(args.contains(&OsStr::new("--collect")));
         assert_eq!(args[args.len() - 5..], ["--", "/bin/true", "--", "$HOME", "中文 名称"]);

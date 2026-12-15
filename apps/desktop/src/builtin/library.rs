@@ -584,7 +584,11 @@ impl Extension for Library {
             client::Event::GameStopped { .. } => self.auto_update(ctx),
             client::Event::RelaunchForSteamDrm { app_id } => {
                 let Some(g) = ctx.local.games.iter().find(|g| g.app_id == *app_id).cloned() else { return };
-                ctx.toast(t!("{name} uses Steam DRM: starting it again through Steam", name = g.name.clone()));
+                if client::STANDALONE_ARM {
+                    ctx.toast(t!("{name} requested Steam DRM. Aurora will ask before opening Steam.", name = g.name.clone()));
+                } else {
+                    ctx.toast(t!("{name} uses Steam DRM: starting it again through Steam", name = g.name.clone()));
+                }
                 let args = self.launch_args_for(*app_id);
                 self.launch_or_notice(ctx, *app_id, g.install_dir, args);
             }
@@ -635,7 +639,11 @@ impl Extension for Library {
                         ctx.act(extensions::Action::ReloadLocal);
                         self.shortcut_for_finished(ctx, *app_id);
                     }
-                    Err(e) => ctx.toast(t!("Download failed: {error}", error = e)),
+                    Err(e) => {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        let e = install_storage::failure(e);
+                        ctx.toast(t!("Download failed: {error}", error = e));
+                    }
                 }
             }
         }
@@ -2867,6 +2875,10 @@ impl Library {
                             if let Some(mode) = mode {
                                 let (mode, why) = match mode {
                                     client::LaunchMode::Aurora => (t!("Aurora"), t!("Achievements, cloud saves and friends work through Aurora.").to_string()),
+                                    client::LaunchMode::OfficialSteam { anti_cheat } if client::STANDALONE_ARM => (
+                                        t!("Ask before opening Steam"),
+                                        t!("Required for {name}. Aurora asks each time before opening the official Steam client.", name = anti_cheat),
+                                    ),
                                     client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
                                     client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),
@@ -3198,19 +3210,56 @@ impl Library {
     }
 
     fn queue_install(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>) {
-        self.queue_install_as(ctx, id, library, String::new());
+        self.queue_install_as(ctx, id, library, String::new(), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None);
     }
 
     /// `platform`: the build to download ("windows", "linux"; empty keeps
     /// the installed one, else Windows).
-    fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) {
+    fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] selection: Option<&install_storage::Picker>,
+    ) -> bool {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         let installed = ctx.local.games.iter().find(|g| g.app_id == id && library.as_ref().is_none_or(|root| &g.library == root));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (library, target) = {
+            use client::download::odin::Target;
+            use local::odin_storage::StorageError;
+            let attempt = || -> Result<_, &'static str> {
+                let path = library.as_ref().ok_or_else(|| install_storage::message(StorageError::GameMissing))?;
+                let target = if let Some(picker) = selection {
+                    if ctx.local.games.iter().any(|g| g.app_id == id) || self.is_app_busy(ctx, id) {
+                        return Err(t!("The game or its installation has changed. Return to the game and try again."));
+                    }
+                    let (confirmed, _) = picker.checked(path)?;
+                    let app = ctx.state.apps.as_ref().and_then(|apps| apps.get(&id)).ok_or_else(|| t!("The selected storage device is unavailable."))?;
+                    let target = Target::new(confirmed.clone(), app).map_err(install_storage::message)?;
+                    if !ctx.local.libraries.contains(path) {
+                        local::remember_install_location(confirmed).map_err(install_storage::message)?;
+                    }
+                    Ok(target)
+                } else {
+                    let game = installed.ok_or_else(|| install_storage::message(StorageError::GameMissing))?;
+                    Target::update(game)
+                };
+                Ok((path.clone(), target.map_err(install_storage::message)?))
+            };
+            match attempt() {
+                Ok(value) => value,
+                Err(reason) => {
+                    self.auto_queued.remove(&id);
+                    ctx.toast(reason);
+                    return false;
+                }
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let library = library.or_else(|| installed.map(|g| g.library.clone())).or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
         ctx.send(Command::Install(client::download::InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: Some(target),
             app_id: id,
             library,
             steam_root,
@@ -3221,6 +3270,7 @@ impl Library {
             platform,
         }));
         ctx.toast(t!("Added to downloads"));
+        true
     }
 
     fn add_shortcut(&mut self, ctx: &mut Ctx, id: AppId, g: &InstalledGame) {
@@ -3249,11 +3299,44 @@ impl Library {
             });
             ui.add_space(12.0);
             ui.label(w::text_medium(t!("Install to"), 12.5, t.text_dim));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let again = w::button(ui, t, Some(icons::DRIVES), t!("Recheck storage"), w::Kind::Ghost, w::Size::Sm).clicked();
+                dlg.picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut dlg.library, again);
+                let rows = dlg.picker.rows.clone();
+                if let Some(rows) = rows.get() {
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for (path, probe) in rows {
+                            let label = format!("{}   ·   {}", path.display(), install_storage::label(probe));
+                            if ui.radio(path == &dlg.library, label).clicked() {
+                                dlg.picker.select(&mut dlg.library, path, probe);
+                            }
+                        }
+                    });
+                }
+                if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        // Only accept an existing library. Registration is deferred until Install.
+                        match local::odin_storage::preview(&path, None) {
+                            Ok((id, space)) => {
+                                dlg.picker.select(&mut dlg.library, &path, &Ok((id, space)));
+                                dlg.picker.restart(ui, &dlg.library);
+                            }
+                            Err(error) => ctx.toast(install_storage::message(error)),
+                        }
+                    }
+                }
+                if let Err(reason) = dlg.picker.checked(&dlg.library) {
+                    ui.label(w::text(reason, 13.0, t.text_dim));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             for lib in &dlg.libraries {
                 let free = fs4_free(lib);
                 let label = format!("{}   ·   {}", lib.display(), t!("{size} free", size = free.map(ui::bytes).unwrap_or_else(|| "?".into())));
                 w::radio_value(ui, t, &mut dlg.library, lib.clone(), w::text(label, 13.5, t.text));
             }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
                     // Remembered, so games installed there show up (with or
@@ -3277,7 +3360,11 @@ impl Library {
             ui.add_space(8.0);
             let size = dlg.size(ctx);
             if size > 0 {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                ui.label(w::text(format!("{}   {}", t!("Estimated size"), ui::bytes(size)), 13.5, t.text));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 ui.label(w::text(t!("Space required: {size}", size = ui::bytes(size)), 13.5, t.text));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 if fs4_free(&dlg.library).is_some_and(|f| f < size) {
                     ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
                 }
@@ -3286,6 +3373,11 @@ impl Library {
             w::check(ui, t, &mut dlg.desktop, t!("Create a desktop shortcut"));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                ui.add_enabled_ui(dlg.picker.checked(&dlg.library).is_ok(), |ui| {
+                    go = w::button(ui, t, Some(icons::DOWNLOAD), t!("Install"), w::Kind::Primary, w::Size::Md).clicked();
+                });
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 if w::button(ui, t, Some(icons::DOWNLOAD), t!("Install"), w::Kind::Primary, w::Size::Md).clicked() {
                     go = true;
                 }
@@ -3294,6 +3386,17 @@ impl Library {
                 }
             });
         });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if go {
+            let mut d = self.install_dialog.take().unwrap();
+            if !self.install_selected(ctx, id, d.library.clone(), d.desktop, &d.platform, &d.picker) {
+                d.picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut d.library, true);
+                self.install_dialog = Some(d);
+            }
+        } else if close {
+            self.install_dialog = None;
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if go {
             let d = self.install_dialog.take().unwrap();
             if d.desktop {
@@ -4046,12 +4149,142 @@ fn check_grid(ui: &mut Ui, t: &Theme, id: &str, cols: usize, items: impl Iterato
     hit
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn fs4_free(path: &std::path::Path) -> Option<u64> {
     fs4::available_space(path).ok()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod install_storage {
+    use super::*;
+    use local::odin_storage::{LibraryId, Space, StorageError};
+    use std::sync::OnceLock;
+
+    pub(crate) fn message(error: StorageError) -> &'static str {
+        use StorageError::*;
+        match error {
+            Unavailable => t!("This library is offline"),
+            LibraryChanged | ConfirmationRequired => t!("Storage changed. Select the library again."),
+            ReadOnly => t!("This drive is read-only"),
+            PermissionDenied => t!("No permission to write to this library"),
+            SpaceUnknown => t!("Free space is unknown"),
+            Full => t!("This drive is full"),
+            Occupied => t!("The installation folder already exists"),
+            GameMissing => t!("The original game folder is unavailable"),
+            UnsafeDirectory => t!("The library folder is unsafe"),
+            IdentityUnknown => t!("Could not identify this drive"),
+            Insufficient { .. } | SizeOverflow => t!("Not enough space for this installation"),
+            SizeUnknown => t!("Unknown"),
+        }
+    }
+
+    // Client errors arrive as strings. Leave unrelated service messages intact.
+    pub(crate) fn failure(reason: &str) -> String {
+        use StorageError::*;
+        let raw = reason.strip_prefix("disk error: ").unwrap_or(reason);
+        if let Some(tail) = raw.strip_prefix("Insufficient space: need ") {
+            if let Some((need, free)) = tail.strip_suffix(" available").and_then(|s| s.split_once(" bytes, ")) {
+                if let (Ok(need), Ok(free)) = (need.parse::<u64>(), free.parse::<u64>()) {
+                    return format!("{}   {} / {}", t!("Not enough space for this installation"), ui::bytes(need), ui::bytes(free));
+                }
+            }
+        }
+        for error in [Unavailable, GameMissing, Occupied, UnsafeDirectory, ConfirmationRequired, IdentityUnknown, LibraryChanged,
+            ReadOnly, PermissionDenied, SpaceUnknown, Full, SizeUnknown, SizeOverflow]
+        {
+            if error.to_string() == raw {
+                return message(error).into();
+            }
+        }
+        reason.to_owned()
+    }
+
+    pub(crate) type Probe = Result<(LibraryId, Space), StorageError>;
+    type Rows = Vec<(PathBuf, Probe)>;
+
+    pub(crate) fn label(probe: &Probe) -> String {
+        match probe {
+            Ok((_, space)) if space.available > 0 => t!("{free} free", free = ui::bytes(space.available)),
+            Ok(_) => message(StorageError::Full).into(),
+            Err(error) => message(*error).into(),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Picker {
+        owner: Option<SteamId>,
+        root: PathBuf,
+        known: Vec<PathBuf>,
+        pub rows: Arc<OnceLock<Rows>>,
+        selected: Option<LibraryId>,
+    }
+
+    impl Picker {
+        // Each worker owns only its original cell. Refresh discards late results.
+        pub(crate) fn refresh(&mut self, ui: &Ui, owner: SteamId, root: &std::path::Path, known: &[PathBuf], choice: &mut PathBuf, force: bool) {
+            let same = self.owner == Some(owner) && self.root == root;
+            if same && self.known == known && (!force || self.rows.get().is_none()) {
+                return;
+            }
+            if !same {
+                self.selected = None;
+                choice.clear();
+            }
+            self.owner = Some(owner);
+            self.root = root.to_owned();
+            self.known = known.to_vec();
+            self.restart(ui, choice);
+        }
+
+        pub(super) fn restart(&mut self, ui: &Ui, choice: &std::path::Path) {
+            self.rows = Arc::new(OnceLock::new());
+            let (root, known, choice) = (self.root.clone(), self.known.clone(), choice.to_owned());
+            let (cell, ctx) = (self.rows.clone(), ui.ctx().clone());
+            let job = std::thread::Builder::new().name("install-libraries".into()).spawn(move || {
+                let mut paths = local::install_locations(&root, Some(&choice));
+                for path in known {
+                    if path.is_absolute() && !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+                let rows = paths.into_iter().map(|path| {
+                    let result = local::odin_storage::preview(&path, None);
+                    (path, result)
+                }).collect();
+                let _ = cell.set(rows);
+                ctx.request_repaint();
+            });
+            if job.is_err() {
+                let _ = self.rows.set(vec![(self.root.clone(), Err(StorageError::Unavailable))]);
+            }
+        }
+
+        pub(crate) fn select(&mut self, choice: &mut PathBuf, path: &std::path::Path, probe: &Probe) {
+            *choice = path.to_owned();
+            self.selected = probe.as_ref().ok().map(|(id, _)| id.clone());
+        }
+
+        pub(crate) fn checked(&self, path: &std::path::Path) -> Result<(&LibraryId, Space), &'static str> {
+            let rows = self.rows.get().ok_or_else(|| t!("Checking storage…"))?;
+            if path.as_os_str().is_empty() {
+                return Err(t!("Choose an install location"));
+            }
+            let probe = rows.iter().find(|(p, _)| p == path).ok_or_else(|| t!("This library is offline"))?;
+            let (id, space) = probe.1.as_ref().map_err(|e| message(*e))?;
+            if self.selected.as_ref() != Some(id) {
+                return Err(message(StorageError::LibraryChanged));
+            }
+            space.require_peak(Some(0)).map_err(message)?;
+            Ok((id, *space))
+        }
+    }
+}
+
 pub(crate) struct InstallDialog {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    picker: install_storage::Picker,
     app: AppId,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     libraries: Vec<std::path::PathBuf>,
     library: std::path::PathBuf,
     desktop: bool,
@@ -4063,7 +4296,9 @@ pub(crate) struct InstallDialog {
 
 impl InstallDialog {
     pub(crate) fn new(app: AppId, ctx: &Ctx) -> Self {
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let mut libraries = ctx.local.libraries.clone();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if libraries.is_empty() {
             let default = client::store::config_dir().join("Library");
             let _ = std::fs::create_dir_all(default.join("steamapps"));
@@ -4072,8 +4307,17 @@ impl InstallDialog {
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app));
         let choose_platform = cfg!(not(windows)) && owned.is_some_and(|o| client::download::has_build(o, "linux") && client::download::has_build(o, "windows"));
         // Pick the library with the most free space.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let library = libraries.iter().max_by_key(|l| fs4_free(l).unwrap_or(0)).cloned().unwrap_or_default();
-        Self { app, libraries, library, desktop: true, platform: "windows".into(), choose_platform }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let library = PathBuf::new();
+        Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            picker: Default::default(),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            libraries,
+            app, library, desktop: true, platform: "windows".into(), choose_platform
+        }
     }
 
     /// Download size of the chosen build (base game, no DLC).
@@ -5975,9 +6219,12 @@ mod themed_library_tests {
 /// What installing a game needs (for Big Picture's install screen).
 #[derive(Clone)]
 pub(crate) struct InstallPlan {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub picker: install_storage::Picker,
     /// Library folders with their free space.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     pub libraries: Vec<(std::path::PathBuf, u64)>,
-    /// The one with the most free space.
+    /// Empty until an explicit choice on Odin. Else the one with the most free space.
     pub default: std::path::PathBuf,
     /// Size on disk.
     pub size: u64,
@@ -5988,12 +6235,33 @@ impl Library {
     pub(crate) fn install_plan(&self, ctx: &Ctx, id: AppId, platform: &str) -> InstallPlan {
         let mut d = InstallDialog::new(id, ctx);
         d.platform = platform.into();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let libraries = d.libraries.iter().map(|l| (l.clone(), fs4_free(l).unwrap_or(0))).collect();
         let size = d.size(ctx);
-        InstallPlan { libraries, default: d.library, size, choose_platform: d.choose_platform }
+        InstallPlan {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            picker: d.picker,
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            libraries,
+            default: d.library, size, choose_platform: d.choose_platform
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn install_selected(&mut self, ctx: &mut Ctx, id: AppId, path: PathBuf, shortcut: bool, platform: &str, picker: &install_storage::Picker) -> bool {
+        if !self.queue_install_as(ctx, id, Some(path.clone()), platform.into(), Some(picker)) {
+            return false;
+        }
+        if shortcut {
+            self.shortcut_after_install.insert(id, path);
+        } else {
+            self.shortcut_after_install.remove(&id);
+        }
+        true
     }
 
     /// Install to a chosen folder, with a desktop shortcut afterwards if asked.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn install_to(&mut self, ctx: &mut Ctx, id: AppId, library: std::path::PathBuf, shortcut: bool, platform: &str) {
         if shortcut {
             self.shortcut_after_install.insert(id, library.clone());
@@ -6121,6 +6389,13 @@ impl Library {
             !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) && !d.verifying()
         });
         if running {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Err(reason) = ctx.local.games.iter().find(|g| g.app_id == id && g.library == library)
+                .ok_or(local::odin_storage::StorageError::GameMissing).and_then(client::download::odin::Target::update)
+            {
+                ctx.toast(install_storage::message(reason));
+                return;
+            }
             ctx.send(Command::CancelDownload { app_id: id });
         }
         self.queue_install(ctx, id, Some(library));

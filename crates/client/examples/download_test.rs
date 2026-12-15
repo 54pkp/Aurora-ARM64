@@ -46,6 +46,11 @@ fn main() {
                 println!("installing {} ({}) ~{} MB", app.name, app.app_id, size / 1_048_576);
                 picked = Some(app.clone());
                 c.send(Command::Install(InstallRequest {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    target: Some({
+                        let (id, _) = local::odin_storage::preview(&dir, None).expect("existing absolute library path");
+                        client::download::odin::Target::new(id, app).expect("confirmed install destination")
+                    }),
                     app_id: app.app_id,
                     library: dir.clone(),
                     steam_root: dir.clone(),

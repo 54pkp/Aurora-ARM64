@@ -1177,6 +1177,15 @@ impl SteamApp {
 
     fn handle_links(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
         while let Ok(request) = self.links.try_recv() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if request.arg == client::odin_uri::NOTICE {
+                let now = ctx.input(|i| i.time);
+                let title = i18n::tr("Steam link requested");
+                if !self.toasts.iter().any(|item| item.until > now && item.title == title) {
+                    self.toast(now, title, i18n::tr("A game requested a Steam link. Aurora did not open it."));
+                }
+                continue;
+            }
             let in_game = self.state.phase == Phase::LoggedIn
                 && crate::links::is_aurora_link(&request.arg)
                 && (self.overlay.is_visible() || self.overlay.game_has_focus(&self.local));

@@ -277,6 +277,22 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
+    install_inner(cdn, dir, jobs, progress, None).await
+}
+
+// Only the caller knows which drive was confirmed. Pass the final set of
+// partial files after deduplication and verified skips, before the first write.
+type Preflight = Box<dyn FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send>;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub async fn install_checked(
+    cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
+    preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
+) -> Result<Report> {
+    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight))).await
+}
+
+async fn install_inner(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>, preflight: Option<Preflight>) -> Result<Report> {
     progress.set_phase(Phase::Checking);
     let dir_buf = dir.to_path_buf();
     let progress_plan = progress.clone();
@@ -292,8 +308,11 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 validate_rel_path(&f.name)?;
             }
         }
-        fs::create_dir_all(dir)?;
-        ensure_real_dir(dir)?;
+        let mut directories = Vec::new();
+        if preflight.is_none() {
+            fs::create_dir_all(dir)?;
+            ensure_real_dir(dir)?;
+        }
 
         // A file can be in more than one depot (a language or platform depot
         // replacing a base file). Like Steam, the later depot's copy wins; the
@@ -335,8 +354,12 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             for f in &job.manifest.files {
                 let path = resolve_inside(dir, &f.name)?;
                 if f.directory {
-                    fs::create_dir_all(&path)?;
-                    ensure_real_dir(&path)?;
+                    if preflight.is_some() {
+                        directories.push(f.name.clone());
+                    } else {
+                        fs::create_dir_all(&path)?;
+                        ensure_real_dir(&path)?;
+                    }
                     continue;
                 }
                 let fkey = key_of(&f.name);
@@ -371,6 +394,25 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             }
         }
         progress_plan.files_total.store(files.len(), Ordering::Relaxed);
+
+        if let Some(check) = preflight {
+            if progress_plan.cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let staged: Vec<_> = files.iter().map(|(path, _, f)| (part_path(path), f.size)).collect();
+            check(&staged)?;
+            if progress_plan.cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            ensure_real_dir(dir)?;
+            fs::create_dir_all(dir)?;
+            ensure_real_dir(dir)?;
+            for name in directories {
+                let path = resolve_inside(dir, &name)?;
+                fs::create_dir_all(&path)?;
+                ensure_real_dir(&path)?;
+            }
+        }
 
         // Pre-allocate partial files.
         for (path, rel, f) in &files {
@@ -832,6 +874,27 @@ mod security_tests {
             executable: true,
             link: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn odin_preflight_fails_before_creating_directories() {
+        let dir = std::env::temp_dir().join(format!("aurora-storage-preflight-{}", std::process::id()));
+        assert!(!dir.exists());
+        let mut folder = empty_file("sub");
+        folder.directory = true;
+        let mut file = empty_file("sub/demo");
+        file.size = 17;
+        let manifest = Manifest { depot: 1, gid: 1, files: vec![folder, file], ..Default::default() };
+        let job = DepotJob { depot: 1, manifest, key: vec![0; 32], old: None };
+        let res = install_checked(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default()), |parts| {
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].1, 17);
+            assert!(parts[0].0.ends_with("sub/demo.sirpart"));
+            Err(Error::Io(std::io::Error::other("storage rejected")))
+        }).await;
+        assert!(matches!(res, Err(Error::Io(e)) if e.to_string() == "storage rejected"));
+        assert!(!dir.exists());
     }
 
     #[tokio::test]
