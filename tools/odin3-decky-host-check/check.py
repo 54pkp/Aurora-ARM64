@@ -384,6 +384,28 @@ def stage(exe, payload, dest):
     return folder, digest
 
 
+def failed_case(result):
+    """Only expose known test fixture stages, never raw stdout, stderr or packets."""
+    names = ("pending_shutdown", "deny_then_allow", "replayed_call", "replayed_service", "watchdog_cancel")
+    stage = next((n for n in reversed(names) if b"running-case=" + n.encode() + b"\n" in result.stderr), "before-controller")
+    message = "test-process-exit"
+    try:
+        data = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        data = None
+    if isinstance(data, dict) and data.get("failure") in (
+        "controller watchdog", "controller channel", "expected trusted review", "trusted review mismatch",
+        "missing stale sender", "JS cancellation not seen by controller", "back not delivered",
+        "cannot go back after timeout", "duplicate request reached native UI",
+        "renderer or disposal", "duplicate service reached native handler", "runtime lifecycle",
+        "frame dimensions", "synthetic rejection or event mismatch", "synthetic glyph geometry",
+        "native frame wait", "failed wire accounting", "missing mock connection", "mock stopped",
+        "directory mismatch", "fixture bytes mismatch", "wire length", "missing exact ACK",
+    ):
+        message = data["failure"]
+    return {"status": "failed", "stage": stage, "failure": message, "code": result.returncode}
+
+
 def verify_result(web):
     names = (
         "pending_shutdown",
@@ -495,8 +517,11 @@ def main():
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=110,
-                check=True,
+                check=False,
             )
+            if result.returncode != 0:
+                print(json.dumps(failed_case(result), separators=(",", ":")))
+                return 1
             cases = verify_result(json.loads(result.stdout))
             info.update(webkit="passed", cases=cases)
         print(json.dumps(info, separators=(",", ":")))

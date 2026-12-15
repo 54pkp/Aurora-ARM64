@@ -269,6 +269,32 @@ async def drive(reader, writer, report):
     report.update(counts)
 
 
+def diagnostic_tags(data):
+    """Expose only known categories, never process output, pages or host paths."""
+    tags = {
+        "sandbox": (b"bwrap:", b"bubblewrap", b"namespace"),
+        "permissions": (b"permission denied", b"operation not permitted"),
+        "missing-file": (b"no such file", b"not found"),
+        "broadway": (b"broadway", b"cannot open display"),
+        "bus": (b"dbus", b"d-bus"),
+        "fonts": (b"fontconfig", b"pango"),
+        "python": (b"traceback", b"importerror", b"typelib"),
+        "webkit": (b"webkit", b"webprocess"),
+        "gtk": (b"gtk-", b"gdk-"),
+        "renderer": (b"egl", b"dmabuf", b"gbm", b"vulkan"),
+    }
+    text = data.lower()
+    return sorted(name for name, hints in tags.items() if any(h in text for h in hints))
+
+
+async def diagnostics(pipe):
+    first = bytearray()
+    while chunk := await pipe.read(8192):
+        if len(first) < 32768:
+            first.extend(chunk[:32768-len(first)])
+    return diagnostic_tags(first)
+
+
 async def run_package(host, expected, report):
     report["stage"] = "preflight"
     need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
@@ -279,7 +305,8 @@ async def run_package(host, expected, report):
     proc = await asyncio.create_subprocess_exec(
         str(launcher), cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
         close_fds=True, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=MAX_LINE)
+        stderr=asyncio.subprocess.PIPE, limit=MAX_LINE)
+    diagnostic = asyncio.create_task(diagnostics(proc.stderr))
     report["webkit"] = "failed"
     try:
         await asyncio.wait_for(drive(proc.stdout, proc.stdin, report), 24)
@@ -291,8 +318,20 @@ async def run_package(host, expected, report):
                 proc.kill()
             except ProcessLookupError:
                 pass
-            # Drain any paused binary pipe as well as reaping the child.
-            await asyncio.wait_for(proc.communicate(), 3)
+            # Never call communicate() while the private stderr reader is active.
+            async def drain():
+                while await proc.stdout.read(65536):
+                    pass
+                await proc.wait()
+            await asyncio.wait_for(drain(), 3)
+        try:
+            tags = await asyncio.wait_for(diagnostic, 2)
+        except asyncio.TimeoutError:
+            tags = ["diagnostics-timeout"]
+        if proc.returncode:
+            report["renderer_status"] = proc.returncode
+        if tags:
+            report["runtime_hints"] = tags
     report.update(webkit="passed", checks=list(dict.fromkeys(case for case, _, _ in plan())),
                   protected_fields=13, protected_requests=0)
 
@@ -310,6 +349,10 @@ def snapshot():
 async def simulate(report):
     """Only memory streams. No helper startup, package access or JS execution."""
     report["stage"] = "self-test"
+    diagnostic = asyncio.StreamReader()
+    diagnostic.feed_data(b"bwrap: permission denied /private-path\n" + bytes(40000) + b"glib Gtk-")
+    diagnostic.feed_eof()
+    need(await diagnostics(diagnostic) == ["permissions", "sandbox"], "diagnostic-redaction")
     steps = plan()
     # Independent digest of the ordered keyboard exchange, including the
     # extra old-ID reply before the valid Chinese commit.

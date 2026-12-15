@@ -40,6 +40,20 @@ class PreflightTests(unittest.TestCase):
                 self.assertNotIn("private data", str(failure.exception))
 
 
+    def test_failed_case_keeps_only_known_fixture_labels(self):
+        result = SimpleNamespace(
+            stdout=b'{"failure":"controller watchdog","extra":"private"}',
+            stderr=b"private\nrunning-case=pending_shutdown\nrunning-case=deny_then_allow\n",
+            returncode=1,
+        )
+        self.assertEqual(driver["failed_case"](result), {
+            "status": "failed", "stage": "deny_then_allow", "failure": "controller watchdog", "code": 1,
+        })
+        for out in (b'invalid private', b'{"failure":"private"}', b'{"failure":["private"]}'):
+            result.stdout = out
+            self.assertNotIn("private", str(driver["failed_case"](result)))
+
+
 class DriverTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       newer_image:
-        description: Also available for comparison on Ubuntu 26.04 ARM64
+        description: Use Ubuntu 26.04 ARM64 for the private WebKit sandbox
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -51,6 +51,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Prepare the same four files used by the ARM64 package
+        id: stage
         working-directory: packaging/odin3/decky
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -69,9 +70,18 @@ jobs:
           host="$RUNNER_TEMP/packaged/libexec/decky"
           python3 -I -B tools/odin3-decky-host-check/check.py --run --host "$host" \
             --out "$RUNNER_TEMP/odin3-decky-check" | tee "$RUNNER_TEMP/host.json"
+      - name: Exercise the keyboard even if a Loader test failed
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          host="$RUNNER_TEMP/packaged/libexec/decky"
           digest=$(sha256sum "$host/host.js" | cut -d ' ' -f 1)
           python3 -I -B tools/odin3-decky-keyboard/check.py --host "$host" \
             --host-js-sha256 "$digest" | tee "$RUNNER_TEMP/keyboard.json"
+      - name: Confirm both checks used the staged frontend
+        run: |
+          digest=$(sha256sum "$RUNNER_TEMP/packaged/libexec/decky/host.js" | cut -d ' ' -f 1)
           python3 -I -B - "$RUNNER_TEMP" "$digest" <<'PY'
           import json, pathlib, sys
           for name in ("host", "keyboard"):

@@ -153,7 +153,9 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     };
     // fixture=false is intentional. Only the in-memory connector exists in
     // this binary, so the complete production authorization path executes.
-    let server = runtime::run(plugin, info, false, [W, H], rx, &client);
+    // Drop the last event sender as soon as the server exits. Otherwise
+    // a failed startup leaves review() waiting until the watchdog fires.
+    let server = async move { runtime::run(plugin, info, false, [W, H], rx, &client).await };
     let controller = drive(case, tx, events, frames, stale, png);
     let (result, control) = tokio::join!(server, controller);
     let verified = loader::finish(case == NORMAL).await?;

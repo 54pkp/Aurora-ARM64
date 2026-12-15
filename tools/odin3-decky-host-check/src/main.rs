@@ -77,6 +77,7 @@ async fn tests(png: bool) -> Result<Value> {
     let mut stale = None;
     let mut cases = Vec::new();
     for case in [CLOSED, NORMAL, CALL, SERVICE, CANCEL] {
+        eprintln!("running-case={case}");
         let from = Instant::now();
         let (mut trace, old) = tokio::time::timeout(
             Duration::from_secs(24),
