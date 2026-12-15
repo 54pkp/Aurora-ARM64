@@ -27,4 +27,4 @@ if [ -n "$role" ]; then
   [ "$role" = drm ] || exit 2
   "$base/aurora" --odin-controller-guard "$$" &
 fi
-exec "$base/aurora" --steam-deck --lang=zh-CN "$@"
+exec "$base/aurora" --steam-deck --odin-default-zh-cn "$@"

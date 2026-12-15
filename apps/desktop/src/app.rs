@@ -468,6 +468,18 @@ impl SteamApp {
         let lang_flag = std::env::args().find_map(|a| a.strip_prefix("--lang=").map(String::from));
         // The language picked in setup counts until one is chosen in the app.
         let from_setup = || std::fs::read_to_string(client::store::config_dir().join("language")).ok().map(|s| s.trim().to_string());
+        // Only the packaged handheld entry point supplies this fallback.
+        // Keep it out of prefs, just like a one-shot command-line override.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let lang_flag = if std::env::args_os().any(|a| a == "--odin-default-zh-cn") {
+            let lang = lang_flag.as_deref().and_then(i18n::Lang::from_code)
+                .or_else(|| prefs.language.as_deref().and_then(i18n::Lang::from_code))
+                .or_else(|| from_setup().as_deref().and_then(i18n::Lang::from_code))
+                .unwrap_or(i18n::Lang::SimplifiedChinese);
+            Some(lang.code().to_owned())
+        } else {
+            lang_flag
+        };
         // First launch (nothing chosen anywhere yet): ask before sign-in.
         let first_launch = lang_flag.is_none() && prefs.language.is_none() && !prefs.language_asked && from_setup().is_none();
         i18n::set_language(lang_flag.or_else(|| prefs.language.clone()).or_else(from_setup).as_deref().and_then(i18n::Lang::from_code).unwrap_or_else(i18n::Lang::detect));
