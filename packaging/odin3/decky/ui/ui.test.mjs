@@ -272,6 +272,161 @@ test("controlled tabs consume arrows and consecutive bumper presses, skipping di
   assert.equal(active().textContent, "three content");
 });
 
+test("a delayed tab acknowledgement cannot steal focus from a different settings group", t => {
+  const {api, h, mount, document, active, pointer, key} = setup(t);
+  const requested = [];
+  const render = id => mount(h(api.PanelSection, null,
+    h(api.Tabs, {activeTab: id, onShowTab: next => requested.push(next),
+      tabs: ["一", "二"].map(id => ({id, title: id, content: id + "的内容"}))}),
+    h(api.DialogButton, {id: "outside"}, "其他设置")));
+  render("一");
+  key("rb");
+  assert.deepEqual(requested, ["二"]);
+  const outside = document.querySelector("[id=outside]");
+  document.elementFromPoint = () => outside;
+  pointer({kind: "tap", x: 8, y: 8});
+  assert.ok(active() === outside);
+  render("二");
+  assert.equal(document.querySelector("[role=tabpanel]").textContent, "二的内容");
+  assert.ok(active() === outside);
+});
+
+test("touching an inactive controlled tab does not arm the unconfirmed tab for A", t => {
+  const {api, h, mount, document, active, pointer, key} = setup(t);
+  const requests = [];
+  const render = activeTab => mount(h(api.Tabs, {activeTab, onShowTab: id => requests.push(id),
+    tabs: ["常规", "显示"].map(id => ({id, title: id, content: h(api.DialogButton, null, id + "选项")}))}));
+  render("常规");
+  document.elementFromPoint = () => document.querySelectorAll("[role=tab]")[1];
+  pointer({kind: "tap", x: 150, y: 10});
+  assert.equal(active().textContent, "常规");
+  key("accept");
+  assert.deepEqual(requests, ["显示"]);
+  assert.equal(active().textContent, "常规选项");
+  render("显示");
+  assert.equal(active().textContent, "显示");
+});
+
+test("auto-focused tab content follows a loading placeholder without overriding manual focus", async t => {
+  const {api, h, mount, active, useState, flushSync} = setup(t);
+  let ready;
+  function Content() {
+    const [loaded, setLoaded] = useState(false);
+    ready = () => setLoaded(true);
+    return loaded ? h(api.DialogButton, null, "已加载") : h(api.Spinner);
+  }
+  mount(h(api.Tabs, {autoFocusContents: true, tabs: [{id: "a", title: "常规", content: h(Content)}]}));
+  await Promise.resolve();
+  flushSync(ready);
+  await Promise.resolve();
+  assert.equal(active().tagName, "BUTTON");
+  assert.equal(active().textContent, "已加载");
+});
+
+test("a clipped slider is revealed before a direction can edit its value", t => {
+  const {api, h, mount, active, key, document} = setup(t);
+  const changes = [];
+  mount(h(api.Focusable, {style: {overflowY: "auto"}},
+    h(api.SliderField, {value: 5, onChange: value => changes.push(value)})));
+  const box = document.querySelector(".dfl-focus");
+  box.getBoundingClientRect = () => ({top: 200, bottom: 400, left: 0, right: 160});
+  const slider = active();
+  slider.position = [0, 50];
+  slider.scrollIntoView = () => { slider.position = [0, 240]; };
+  key("right");
+  assert.deepEqual(changes, []);
+  key("right");
+  assert.deepEqual(changes, [6]);
+});
+
+test("rapid shoulder input tracks requested tabs without activating stale controlled content", t => {
+  const {api, h, mount, key, document, cancel} = setup(t);
+  const actions = [];
+  mount(h(api.Tabs, {activeTab: "a", autoFocusContents: true, onShowTab: id => actions.push(id),
+    tabs: ["a", "skip", "b", "c"].map(id => ({id, disabled: id === "skip", title: id,
+      content: h(api.DialogButton, {onClick: () => actions.push("old action")}, id)}))}));
+  key("rb");
+  key("rb");
+  key("lb");
+  key("lb");
+  key("accept");
+  assert.equal(cancel(), false);
+  assert.equal(document.querySelector("[role=tabpanel]").textContent, "a");
+  assert.deepEqual(actions, ["b", "c", "b", "a"]);
+});
+
+test("uncontrolled insertion preserves the selection, and re-enabling restores automatic content focus", t => {
+  const {api, h, mount, active} = setup(t);
+  const render = ids => mount(h(api.Tabs, {autoFocusContents: true, tabs: ids.map(id => ({
+    id, title: id, content: h(api.DialogButton, null, "内容" + id),
+  }))}));
+  render(["甲", "乙"]);
+  render(["新", "甲", "乙"]);
+  assert.equal(active().textContent, "内容甲");
+  render([]);
+  render(["甲"]);
+  assert.equal(active().textContent, "内容甲");
+});
+
+test("vertical navigation reaches staggered settings rows in both directions", t => {
+  const {api, h, mount, buttons, active, key} = setup(t);
+  mount(h(api.PanelSection, null, [0, 1, 2, 3].map(i =>
+    h(api.ButtonItem, {key: i, disabled: i === 2}, "设置" + i))));
+  buttons().forEach((node, i) => { node.position = [i === 1 ? 0 : 360, i * 40]; });
+  for (const [direction, index] of [["down", 1], ["down", 3], ["up", 1], ["up", 0]]) {
+    key(direction);
+    assert.equal(active().textContent, "设置" + index);
+  }
+});
+
+test("a native field enabled after Down takes focus only while its panel is still focused", async t => {
+  const {api, h, mount, active, document, pointer, key, useState, flushSync} = setup(t);
+  let enable;
+  function Page() {
+    const [locked, setLocked] = useState(true);
+    enable = () => setLocked(false);
+    return h(api.PanelSection, null,
+      h(api.Tabs, {tabs: [{id: 0, title: "设置", content: h("button", {disabled: locked}, "编辑")}]}),
+      h(api.DialogButton, {id: "other"}, "其他"));
+  }
+  for (const leave of [false, true]) {
+    mount(h(Page, {key: String(leave)}));
+    await Promise.resolve();
+    key("down");
+    await Promise.resolve();
+    if (leave) {
+      document.elementFromPoint = () => document.querySelector("[id=other]");
+      pointer({kind: "tap", x: 4, y: 4});
+    }
+    flushSync(enable);
+    await Promise.resolve();
+    assert.equal(active().tagName, "BUTTON");
+    assert.equal(active().textContent, leave ? "其他" : "编辑");
+  }
+});
+
+test("disabled tabs skip touch and shoulders, then restore controlled content without extra requests", t => {
+  const {api, h, mount, document, active, pointer, key} = setup(t);
+  const requests = [];
+  const render = disabled => mount(h(api.Tabs, {activeTab: 0, autoFocusContents: true,
+    onShowTab: id => requests.push(id), tabs: [0, 1].map(id => ({
+      id, disabled: disabled.includes(id), title: String(id), content: h(api.DialogButton, null, "内容" + id),
+    }))}));
+  render([0]);
+  document.elementFromPoint = () => document.querySelector("[role=tab]");
+  pointer({kind: "tap", x: 5, y: 5});
+  key("rb");
+  key("lb");
+  assert.equal(active().textContent, "内容1");
+  render([0, 1]);
+  assert.equal(document.querySelector("[role=tab]"), null);
+  render([0]);
+  assert.equal(active().textContent, "内容1");
+  render([]);
+  assert.equal(active().textContent, "内容0");
+  assert.deepEqual(requests, []);
+});
+
 test("spatial focus skips disabled and hidden targets and never wraps vertically", t => {
   const {api, h, mount, buttons, key, active, dirty, document} = setup(t);
   const activated = [];

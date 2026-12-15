@@ -1,38 +1,57 @@
 import * as React from "react";
 import {DialogButton, Focusable} from "./controls.jsx";
-import {focus, takeFocus, GamepadButton} from "./focus.js";
+import {focus, focusOutside, scheduleFocus, takeFocus, GamepadButton} from "./focus.js";
 
 export function Tabs({tabs = [], activeTab, onShowTab, autoFocusContents = false}) {
-  const [local, setLocal] = React.useState(null);
   const first = tabs.find(tab => !tab.disabled);
+  const [local, setLocal] = React.useState(first?.id);
   const active = tabs.find(tab => !tab.disabled && tab.id === (activeTab ?? local)) ?? first;
   const panel = React.useRef(null);
   const bar = React.useRef(null);
   const previous = React.useRef(null);
-  const index = tabs.indexOf(active);
+  const requested = React.useRef(null);
+  const selectedButton = () => bar.current?.querySelector('[aria-selected="true"]');
   React.useLayoutEffect(() => {
-    if (!active || previous.current === active.id) return;
-    if (autoFocusContents && panel.current) takeFocus(panel.current);
-    else if (previous.current != null) focus(bar.current?.querySelector('[aria-selected="true"]'));
-    previous.current = active.id;
-  }, [active?.id, autoFocusContents]);
+    if (activeTab == null && active && local !== active.id) setLocal(active.id);
+    const last = previous.current;
+    previous.current = active?.id;
+    requested.current = null;
+    if (!active || last === active.id || focusOutside(bar.current?.parentElement)) return;
+    if (autoFocusContents) takeFocus(panel.current);
+    else if (last != null) focus(selectedButton());
+  }, [active?.id, activeTab, autoFocusContents, local]);
+  React.useLayoutEffect(() => {
+    // Plain HTML controls do not run Pad's focus recovery when they arrive.
+    if (panel.current?.hasAttribute("data-decky-focus")) scheduleFocus();
+  }, [active?.content]);
   if (!active) return null;
-  function show(tab) {
-    if (tab === active) return takeFocus(panel.current);
-    setLocal(tab.id);
-    onShowTab?.(tab.id);
+  function show(tab, stepping = false) {
+    if (tab === active && !stepping) {
+      requested.current = null;
+      return takeFocus(panel.current);
+    }
+    if (activeTab == null) setLocal(tab.id);
+    else {
+      // Keep A on the selected tab until the owner commits the new page.
+      // Consecutive shoulder presses advance from the latest request.
+      focus(selectedButton());
+      requested.current = tab.id;
+    }
+    if (onShowTab?.(tab.id) === false) requested.current = null;
   }
   function step(offset) {
+    const pending = tabs.findIndex(tab => !tab.disabled && tab.id === requested.current);
+    const index = pending < 0 ? tabs.indexOf(active) : pending;
     for (let i = 1; i < tabs.length; i++) {
       const tab = tabs[(index + i * offset + tabs.length) % tabs.length];
       if (!tab.disabled) {
-        show(tab);
+        show(tab, true);
         break;
       }
     }
     return true;
   }
-  return <Focusable className="dfl-tabs" onButtonDown={event => {
+  return <Focusable className="dfl-tabs" onGamepadBlur={() => { requested.current = null; }} onButtonDown={event => {
     if (event.detail.button === GamepadButton.BUMPER_LEFT) return step(-1);
     if (event.detail.button === GamepadButton.BUMPER_RIGHT) return step(1);
   }}>
@@ -43,7 +62,7 @@ export function Tabs({tabs = [], activeTab, onShowTab, autoFocusContents = false
         {tab.title}
       </DialogButton>)}
     </Focusable>
-    <div key={active.id} ref={panel} role="tabpanel" className="dfl-tab-content" tabIndex={-1}>
+    <div key={active.id} ref={panel} role="tabpanel" className="dfl-tab-content" tabIndex={-1} data-decky-group>
       {active.content}
     </div>
   </Focusable>;

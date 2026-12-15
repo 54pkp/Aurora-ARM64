@@ -106,6 +106,11 @@ function mark(node, virtual = false) {
 function currentFocus(root = scope()) {
   return marked && root?.contains(marked) && usable(marked) ? marked : document.activeElement;
 }
+export function focusOutside(element) {
+  const root = scope();
+  const active = currentFocus(root);
+  return active !== root && root?.contains(active) && usable(active) && !element?.contains(active);
+}
 export function focusWithin(element) {
   return !!element?.contains(currentFocus());
 }
@@ -367,6 +372,7 @@ function neighbor(root, from, key) {
   const axis = horizontal ? ["left", "right", "top", "bottom"] : ["top", "bottom", "left", "right"];
   const [start, end, low, high] = axis;
   const a = from.getBoundingClientRect();
+  const field = !horizontal && from.closest(".dfl-field");
   let best, distance = Infinity;
   for (const node of candidates(root)) {
     if (node === from || node.contains(from) || from.contains(node)) continue;
@@ -376,7 +382,12 @@ function neighbor(root, from, key) {
     const cross = Math.max(a[low] - b[high], b[low] - a[high], 0);
     if (horizontal && cross > 0) continue;
     const center = Math.abs(a[low] + a[high] - b[low] - b[high]) / 2;
-    const score = gap + cross * 3 + center * 0.12;
+    // In a vertical settings list, adjacent rows can align their controls
+    // to opposite edges. Use lateral distance only to break same-row ties.
+    const lateral = cross * 3 + center * 0.12;
+    const row = field && node.closest(".dfl-field");
+    const siblings = row && row !== field && row.parentElement === field.parentElement;
+    const score = gap + (siblings ? lateral / (1 + lateral) : lateral);
     if (score < distance) {
       distance = score;
       best = node;
@@ -425,14 +436,15 @@ export function move(key) {
   if (!root) return;
   const current = currentFocus();
   if (!root.contains(current) || !usable(current)) return focusFirst();
-  if (key === "accept" && current !== root && clipped(current)) return focus(current);
+  const adjusting = (key === "left" || key === "right") && current.matches("input[type=range]");
+  if ((key === "accept" || adjusting) && current !== root && clipped(current)) return focus(current);
   if (dispatch(current, key)) return;
   if (key === "accept") {
     if (!readOnly && current !== root) flushSync(() => current.click());
     return;
   }
   if (!["up", "down", "left", "right"].includes(key)) return;
-  if (current.matches("input[type=range]") && (key === "left" || key === "right")) {
+  if (adjusting) {
     if (!readOnly && !current.readOnly) {
       if (current.step?.toLowerCase() === "any") {
         // Native stepUp/stepDown throw on continuous sliders.
