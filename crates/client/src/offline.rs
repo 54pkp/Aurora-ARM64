@@ -34,7 +34,7 @@ pub(crate) fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 pub(crate) fn write<T: Serialize>(path: &Path, value: &T) {
     let Ok(json) = serde_json::to_string(value) else { return };
     if let Err(e) = crate::store::write_private(path, json.as_bytes()) {
-        tracing::warn!("couldn't save {}: {e}", path.display());
+        tracing::warn!("offline data could not be saved ({:?})", e.kind());
     }
 }
 
@@ -44,30 +44,207 @@ fn now() -> u64 {
 
 /// The last successful sign-in, enough to show the library offline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct AccountCache {
     pub steam_id: SteamId,
     pub account: String,
+    #[serde(default)]
     pub persona_name: String,
+    #[serde(default)]
     pub avatar_hash: Option<String>,
+    #[serde(default)]
     pub country: String,
     pub apps: Vec<OwnedApp>,
+    #[serde(default)]
     pub friends: Vec<(SteamId, Relationship)>,
     /// Friends' names and avatars (their status isn't kept: it's unknown offline).
+    #[serde(default)]
     pub personas: Vec<Persona>,
     /// Unix seconds of the snapshot.
     pub saved: u64,
 }
 
+impl AccountCache {
+    fn belongs_to(&self, owner: SteamId) -> bool {
+        owner != 0 && self.steam_id == owner && self.saved != 0
+            && !self.account.trim().is_empty()
+    }
+
+    fn matches_name(&self, expected: &str) -> bool {
+        // Same account-name comparison as store::find. A persona name can change.
+        self.account.eq_ignore_ascii_case(expected)
+    }
+}
+
+fn decode_account(owner: SteamId, text: &str) -> Option<AccountCache> {
+    // Structs may deserialize from positional arrays too. A snapshot must
+    // explicitly name its owner, account, apps (possibly []) and timestamp.
+    if !text.trim_start().starts_with('{') { return None; }
+    let cache: AccountCache = serde_json::from_str(text).ok()?;
+    cache.belongs_to(owner).then_some(cache)
+}
+
 pub fn load_account(steam_id: SteamId) -> Option<AccountCache> {
-    read(&dir(steam_id).join("account.json"))
+    if steam_id == 0 { return None; }
+    let text = std::fs::read_to_string(dir(steam_id).join("account.json")).ok()?;
+    decode_account(steam_id, &text)
+}
+
+pub(super) fn load_account_for(steam_id: SteamId, account: &str) -> Option<AccountCache> {
+    load_account(steam_id).filter(|cache| cache.matches_name(account))
 }
 
 pub fn save_account(cache: &AccountCache) {
-    if cache.steam_id == 0 || cache.apps.is_empty() {
-        return; // Never replace a good snapshot with an empty one.
+    // Keep the existing public entry point conservative. Only the session
+    // can attest that an empty library came from a completed online refresh.
+    if !cache.apps.is_empty() { save_confirmed_account(cache); }
+}
+
+fn can_replace(cache: &AccountCache, text: &str) -> bool {
+    // Ownership is the full id, not the 32-bit directory name. Check just
+    // the header on regular refreshes without allocating another library.
+    #[derive(Deserialize)]
+    struct Owner { steam_id: SteamId, account: String, saved: u64 }
+
+    if cache.apps.is_empty() {
+        return decode_account(cache.steam_id, text).is_some_and(|old|
+            old.matches_name(&cache.account) && old.apps.is_empty() && old.saved <= cache.saved);
     }
-    write(&dir(cache.steam_id).join("account.json"), cache);
+    text.trim_start().starts_with('{') && serde_json::from_str::<Owner>(text).is_ok_and(|old|
+        old.steam_id == cache.steam_id && cache.matches_name(&old.account) && old.saved <= cache.saved)
+}
+
+pub(super) fn save_confirmed_account(cache: &AccountCache) {
+    if !cache.belongs_to(cache.steam_id) { return; }
+    let path = dir(cache.steam_id).join("account.json");
+    // Detached writes may overlap. Never let an empty result clobber a
+    // previous library, including a file we cannot read or identify.
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = WRITES.lock() else { return };
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(text) if can_replace(cache, &text) => {}
+        _ => return,
+    }
+    write(&path, cache);
+}
+
+// A cached preview, an old response, or presence data alone must never
+// turn into proof that an online library refresh completed.
+#[derive(Default)]
+pub(super) struct CacheRefresh {
+    turn: u64,
+    accepted: bool,
+    ready: bool,
+}
+
+impl CacheRefresh {
+    pub(super) fn begin(&mut self, accepted: bool) -> u64 {
+        self.turn = self.turn.wrapping_add(1);
+        self.accepted = accepted;
+        self.ready = false;
+        self.turn
+    }
+
+    pub(super) fn received(&mut self, turn: u64) -> bool {
+        // Ignore late responses without revoking a newer successful refresh.
+        if self.turn != turn || !self.accepted || self.ready {
+            return false;
+        }
+        self.ready = true;
+        true
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.accepted = false;
+        self.ready = false;
+    }
+
+    pub(super) fn can_publish(&self, online: bool) -> bool {
+        online && self.ready
+    }
+}
+
+#[cfg(test)]
+mod account_cache_tests {
+    use super::{CacheRefresh, can_replace, decode_account};
+    use serde_json::json;
+
+    const OWNER: u64 = (1 << 32) + 17;
+
+    #[test]
+    fn historical_snapshot_and_explicit_empty_library_are_distinct_from_missing_data() {
+        let mut row = json!({"steam_id":OWNER, "account":"Sample", "saved":1, "apps":[]});
+        let empty = decode_account(OWNER, &row.to_string()).unwrap();
+        assert!(empty.apps.is_empty() && empty.matches_name("sample"));
+        assert!(!empty.matches_name("different"));
+        row["apps"] = json!([{"app_id":42, "name":"Example", "kind":"game", "launch":[]}]);
+        row["future"] = json!(true);
+        let old = decode_account(OWNER, &row.to_string()).unwrap();
+        assert_eq!(old.apps[0].app_id, 42);
+        assert!(old.friends.is_empty() && old.persona_name.is_empty());
+        for key in ["steam_id", "account", "apps", "saved"] {
+            let mut missing = row.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(decode_account(OWNER, &missing.to_string()).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_or_wrong_owner_cannot_reuse_the_same_local_directory() {
+        let row = json!({"steam_id":OWNER, "account":"Sample", "saved":1, "apps":[]});
+        assert!(decode_account(OWNER + (1 << 32), &row.to_string()).is_none());
+        for (field, bad) in [("steam_id", json!(0)), ("saved", json!(0)),
+            ("account", json!("   ")), ("apps", json!(null)), ("apps", json!([{}]))] {
+            let mut item = row.clone();
+            item[field] = bad;
+            assert!(decode_account(OWNER, &item.to_string()).is_none());
+            assert!(decode_account(0, &item.to_string()).is_none());
+        }
+        for text in ["", "{}", "{", "null", "[4294967313,\"Sample\",\"\",null,\"\",[],[],[],1]"] {
+            assert!(decode_account(OWNER, text).is_none());
+        }
+    }
+
+    #[test]
+    fn no_empty_result_or_stale_write_can_destroy_another_library() {
+        let mut row = json!({"steam_id":OWNER, "account":"Sample", "saved":2, "apps":[]});
+        let empty = decode_account(OWNER, &row.to_string()).unwrap();
+        row["apps"] = json!([{"app_id":42, "name":"Example", "kind":"game", "launch":[]}]);
+        let full = decode_account(OWNER, &row.to_string()).unwrap();
+        assert!(!can_replace(&empty, &row.to_string()));
+        assert!(can_replace(&full, &row.to_string()));
+        for (field, value) in [("steam_id", json!(OWNER + (1 << 32))), ("account", json!("Other")), ("saved", json!(3))] {
+            let mut previous = row.clone();
+            previous[field] = value;
+            assert!(!can_replace(&full, &previous.to_string()));
+        }
+    }
+
+    #[test]
+    fn only_the_current_confirmed_library_can_refresh_an_offline_snapshot() {
+        let mut gate = CacheRefresh::default();
+        assert!(!gate.can_publish(true));
+        let failed = gate.begin(false);
+        assert!(!gate.received(failed));
+        assert!(!gate.can_publish(true));
+        let old = gate.begin(true);
+        let current = gate.begin(true);
+        assert!(!gate.received(old));
+        assert!(!gate.can_publish(true));
+        assert!(gate.received(current));
+        assert!(!gate.received(old));
+        assert!(!gate.received(current));
+        assert!(!gate.can_publish(false));
+        assert!(gate.can_publish(true));
+        gate.disconnected();
+        assert!(!gate.received(current));
+        assert!(!gate.can_publish(true));
+        let after = gate.begin(true);
+        assert!(!gate.can_publish(true));
+        assert!(gate.received(after));
+        assert!(!gate.received(current));
+        assert!(gate.can_publish(true));
+    }
 }
 
 /// One stretch of play while not connected to Steam.

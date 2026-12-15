@@ -355,7 +355,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Err(e) if saved.is_some() && is_network(&e) => {
                 let Some(a) = saved else { continue };
                 tracing::warn!("can't reach Steam for {}: {e}", a.account_name);
-                let offline_ready = offline::load_account(a.steam_id).is_some();
+                let offline_ready = offline::load_account_for(a.steam_id, &a.account_name).is_some();
                 sink(Event::ConnectionError { account: a.account_name, message: e.to_string(), offline_ready });
             }
             Err(e) => sink(Event::LoginFailed(e.to_string())),
@@ -464,7 +464,7 @@ async fn reconnect(account: store::SavedAccount) -> Result<(Connection, net::con
 
 async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>, storage: &SharedStorageJobs) -> Result<String, Error> {
     if let Login::Offline(account) = &login {
-        if offline::load_account(account.steam_id).is_none() {
+        if offline::load_account_for(account.steam_id, &account.account_name).is_none() {
             return Err(Error::Other("This account hasn't signed in online on this PC yet, so it can't start in offline mode.".into()));
         }
         return online(None, cmds, sink, account, storage).await;
@@ -758,6 +758,7 @@ struct Online {
     auto_downloads: bool,
     /// The offline cache needs writing; when it was last written.
     cache_dirty: bool,
+    cache_refresh: offline::CacheRefresh,
     cache_saved: std::time::Instant,
     active_groups: crate::chat_groups::ActiveGroups,
     /// Games compiling their shaders before launch; set to skip the rest.
@@ -893,6 +894,7 @@ async fn online(
         auto_paused: false,
         auto_downloads: !cfg!(all(target_os = "linux", target_arch = "aarch64")) || cmds.auto_downloads,
         cache_dirty: false,
+        cache_refresh: offline::CacheRefresh::default(),
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
         shader_jobs: Default::default(),
@@ -928,7 +930,7 @@ async fn online(
         if !offline_start { st.publish_held(sink); }
     }
     if offline_start {
-        match offline::load_account(me) {
+        match offline::load_account_for(me, &account.account_name) {
             Some(cache) => st.start_offline(cache, sink),
             None => return Err(Error::Other("No offline data for this account".into())),
         }
@@ -937,7 +939,7 @@ async fn online(
         st.connected(sink);
         // Show the library saved at the last sign-in right away, like Steam;
         // the fresh one from Steam replaces it in a few seconds.
-        if let Some(cache) = offline::load_account(me).filter(|c| !c.apps.is_empty()) {
+        if let Some(cache) = offline::load_account_for(me, &account.account_name).filter(|c| !c.apps.is_empty()) {
             tracing::info!("showing the saved library ({} apps) while Steam sends the current one", cache.apps.len());
             st.apps = cache.apps.iter().map(|a| (a.app_id, a.clone())).collect();
             sink(Event::Apps(cache.apps));
@@ -2280,10 +2282,12 @@ async fn online(
                     }
                 }
             },
-            Some((_catalog_generation, apps)) = apps_rx.recv() => {
+            Some((catalog_generation, apps)) = apps_rx.recv() => {
+                if st.link != Link::Online || !st.cache_refresh.received(catalog_generation) {
+                    continue;
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    if st.held.catalog_generation != _catalog_generation || st.link != Link::Online { continue; }
                     st.held.catalog_ready = true;
                     st.publish_held(sink);
                 }
@@ -2587,6 +2591,18 @@ impl Online {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
+                let accepted = list.eresult() == eresult::OK;
+                let catalog_generation = self.cache_refresh.begin(accepted);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    self.held.catalog_ready = false;
+                }
+                if !accepted {
+                    // An error is not an authoritative empty catalog. Keep the
+                    // last view and wait for a successful list before restoring.
+                    sink(Event::Error("Could not load library".into()));
+                    return Ok(None);
+                }
                 let licenses: Vec<(u32, u64)> = list
                     .licenses
                     .iter()
@@ -2594,13 +2610,6 @@ impl Online {
                     .collect();
                 sink(Event::Licenses { count: licenses.len() });
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let catalog_generation = {
-                    self.held.catalog_generation = self.held.catalog_generation.wrapping_add(1);
-                    self.held.catalog_generation
-                };
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let catalog_generation = self.generation;
                 tokio::spawn(async move {
                     match pics::resolve(&conn, &licenses, me).await {
                         Ok(apps) => {
@@ -4801,13 +4810,13 @@ impl Online {
         if self.cache_dirty {
             self.save_cache();
         }
+        self.cache_refresh.disconnected();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.held.leave();
             self.held.catalog_ready = false;
             self.apps_fresh = false;
             self.downloads_restored = false;
-            self.held.catalog_generation = self.held.catalog_generation.wrapping_add(1);
             self.publish_held(sink);
         }
         self.conn = Connection::closed();
@@ -4912,7 +4921,7 @@ impl Online {
 
     /// Write the offline cache (only from live data).
     fn save_cache(&mut self) {
-        if self.link != Link::Online || self.apps.is_empty() {
+        if !self.cache_refresh.can_publish(self.link == Link::Online) {
             return;
         }
         self.cache_dirty = false;
@@ -4935,7 +4944,7 @@ impl Online {
                 .collect(),
             saved: unix_now(),
         };
-        tokio::task::spawn_blocking(move || offline::save_account(&cache));
+        tokio::task::spawn_blocking(move || offline::save_confirmed_account(&cache));
     }
 
     /// A game may be preparing or attached before it appears in the

@@ -163,7 +163,6 @@ pub struct Queue {
     // Only this transient counter is shared between session and UI snapshots.
     visit: Arc<AtomicU64>,
     pub catalog_ready: bool,
-    pub(crate) catalog_generation: u64,
     unknown: Vec<Value>,
 }
 
