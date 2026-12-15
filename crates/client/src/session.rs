@@ -2846,7 +2846,8 @@ async fn online(
                 Some(Command::GameDownloadPause { job, game, playing }) => {
                     let Some((id, p)) = st.active.as_ref() else { continue };
                     let id = *id;
-                    if st.held.worker() != Some((id, job)) || !st.active_req.as_ref().is_some_and(|req| req.app_id == id) {
+                    if crate::odin_install_finish::publishing(p)
+                        || st.held.worker() != Some((id, job)) || !st.active_req.as_ref().is_some_and(|req| req.app_id == id) {
                         continue;
                     }
                     // A connectivity pause is not a user pause. Transfer
@@ -2871,6 +2872,9 @@ async fn online(
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         if !st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) { continue; }
+                        if st.active.as_ref().is_some_and(|(id, p)| *id == app_id && crate::odin_install_finish::publishing(p)) {
+                            continue;
+                        }
                         st.held.manual_control(app_id, true);
                     }
                     st.auto_paused = false;
@@ -2889,12 +2893,20 @@ async fn online(
                 }
                 Some(Command::CancelDownload { app_id }) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some((id, progress)) = &st.active
+                        && *id == app_id && st.active_req.as_ref().is_some_and(|req| req.app_id == app_id)
+                        && !crate::odin_install_finish::cancel_transfer(progress)
+                    {
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if let Some(req) = st.active_req.iter().chain(st.queue.iter()).find(|r| r.app_id == app_id) {
                         st.held.dismiss(req);
                         st.held.manual_control(app_id, false);
                         if st.held.paused.is_some_and(|(id, _)| id == app_id) { st.held.paused = None; }
                     }
                     st.queue.retain(|q| q.app_id != app_id);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     st.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
                     if st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
                         st.active_req = None;
@@ -3848,6 +3860,9 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let Some(req) = self.active_req.as_ref().filter(|r| r.app_id == app_id) else { return };
+            if self.active.as_ref().is_some_and(|(id, p)| *id == app_id && crate::odin_install_finish::publishing(p)) {
+                return;
+            }
             self.held.manual_control(app_id, true);
             if self.link != Link::Online {
                 // Keep the worker paused until reconnection, unless a later

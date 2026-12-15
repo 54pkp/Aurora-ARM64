@@ -19,6 +19,10 @@ pub mod login;
 mod manage;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod slot;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn needs_copy_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bool {
+    slot::needs_picker(ctx, app, id)
+}
 mod menu;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;

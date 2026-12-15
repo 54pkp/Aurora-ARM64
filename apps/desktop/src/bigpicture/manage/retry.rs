@@ -111,9 +111,9 @@ pub(super) fn show(
     };
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let action = if action == Choice::InstallOptions
-        && missing_library(failed.and_then(|d| d.install_dir.as_deref()), &f.app.local.libraries)
-    {
+    // A stale installed row may survive removal of its library. Don't
+    // queue the update just because the directory strings still match.
+    let action = if missing_library(failed.and_then(|d| d.install_dir.as_deref()), &f.app.local.libraries) {
         Choice::CheckLocation
     } else {
         action
@@ -132,7 +132,7 @@ pub(super) fn show(
             )
             .bottom()
                 + 10.0 * s;
-            return false;
+            return super::progress::storage_row(bp, ui, f, id, y, width);
         }
         Choice::Update => {
             let Some(g) = path else { return false };

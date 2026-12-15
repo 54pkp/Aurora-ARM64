@@ -10,7 +10,24 @@ pub(crate) fn pending(status: &mut DownloadStatus) {
         // The sliding window may still include network and disk activity.
         status.speed = 0;
         status.disk_speed = 0;
+        status.paused = false;
     }
+}
+
+pub(crate) fn publishing(progress: &depot::Progress) -> bool {
+    matches!(progress.phase(), depot::Phase::Finishing | depot::Phase::Done)
+}
+
+// A delayed button can arrive after the last progress poll. Hold the same
+// mutex as Progress::set_phase until the worker can see the cancel flag.
+// A rejected cancellation must not remove the active request or its receipt.
+pub(crate) fn cancel_transfer(progress: &depot::Progress) -> bool {
+    let phase = progress.phase.lock().unwrap();
+    if matches!(*phase, depot::Phase::Finishing | depot::Phase::Done) {
+        return false;
+    }
+    progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+    true
 }
 
 /// Flush actual counters even when the worker beats the first progress tick.
@@ -45,6 +62,21 @@ mod tests {
     }
 
     #[test]
+    fn late_cancel_cannot_change_a_publishing_worker() {
+        use depot::Phase::*;
+        use std::sync::atomic::Ordering;
+        for phase in [Preparing, Checking, Downloading, Finishing, Done] {
+            let worker = depot::Progress::default();
+            worker.set_phase(phase);
+            let allowed = matches!(phase, Preparing | Checking | Downloading);
+            assert_eq!(publishing(&worker), !allowed);
+            assert_eq!(cancel_transfer(&worker), allowed);
+            assert_eq!(worker.cancel.load(Ordering::Acquire), allowed);
+            assert_eq!(worker.phase(), phase);
+        }
+    }
+
+    #[test]
     fn ordinary_ticks_keep_phase_and_activity() {
         for phase in [DownloadPhase::Preparing, DownloadPhase::Checking, DownloadPhase::Downloading] {
             let mut tick = sample(phase);
@@ -60,7 +92,9 @@ mod tests {
     fn depot_done_is_not_a_published_install() {
         for phase in [DownloadPhase::Finishing, DownloadPhase::Done] {
             let mut tick = sample(phase);
+            tick.paused = true;
             pending(&mut tick);
+            assert!(!tick.paused);
             assert_eq!(tick.phase, DownloadPhase::Finishing);
             assert_eq!((tick.speed, tick.disk_speed), (0, 0));
         }

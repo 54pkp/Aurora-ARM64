@@ -361,7 +361,106 @@ const SCROLL_REPEAT: Duration = Duration::from_millis(65);
 const TRIGGER_PRESS_THRESHOLD: f32 = 0.45;
 const TRIGGER_RELEASE_THRESHOLD: f32 = 0.20;
 
+// SDL publishes all pads together. A fresh navigation gesture owns the
+// repeat timer; a displaced held direction must return to neutral first.
+// Never choose by controller name, slot or HashMap iteration order.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+struct Navigation {
+    owner: Option<(bool, std::cmp::Reverse<u32>)>,
+    scroll: Option<u32>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Navigation {
+    fn update(&mut self, pad: &mut HeldDirections, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
+        let previous = pad.prev_buttons;
+        let stick_was_idle = !pad.stick.contains(&true);
+        let was_vertical = pad.stick[..2].contains(&true);
+        let digital = sample.buttons & !previous & DPAD_BITS != 0;
+        if digital && !stick_was_idle {
+            // A D-pad press on a drifting axis still deserves a fresh
+            // edge, but rolling the D-pad must not retrigger its old axis.
+            pad.next = [None; 4];
+        }
+        let previous_scroll = pad.scroll_dir;
+        pad.update_sample(sample, out);
+        if previous_scroll != pad.scroll_dir {
+            // A rapid reversal can skip the neutral sample. Do not inherit
+            // the opposite direction's repeat deadline.
+            pad.next_scroll = None;
+            if pad.scroll_dir != 0 {
+                self.scroll = Some(self.scroll.map_or(sample.id, |id| id.min(sample.id)));
+            }
+        }
+        if pad.dpad.contains(&true) && pad.stick.contains(&true) {
+            pad.park_stick();
+        } else if pad.stick[..2].contains(&true) && pad.stick[2..].contains(&true) {
+            // The shell has one focus direction. Resolve diagonals here,
+            // rather than allowing the last enumerated axis to always win.
+            let (on, off) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
+            let delta = sample.ly.abs() - sample.lx.abs();
+            let vertical = if !stick_was_idle && delta.abs() <= on - off {
+                was_vertical
+            } else {
+                delta > 0.0
+            };
+            if vertical {
+                pad.stick[2..].fill(false);
+            } else {
+                pad.stick[..2].fill(false);
+            }
+        }
+        if digital || (stick_was_idle && pad.stick.contains(&true)) {
+            let candidate = (digital, std::cmp::Reverse(sample.id));
+            self.owner = self.owner.max(Some(candidate));
+        }
+    }
+
+    fn resolve(self, held: &mut HashMap<u32, HeldDirections>, presses: &[Press]) {
+        // A repeat scheduled on the old screen must not move the target
+        // of a confirm, or select a different row in a freshly opened menu.
+        let boundary = presses.iter().any(|p| matches!(p,
+            Press::A | Press::B | Press::Guide | Press::Start | Press::QuickAccess | Press::ToggleOsk
+        ));
+        if self.owner.is_none() && self.scroll.is_none() && !boundary {
+            return;
+        }
+        for (&id, pad) in held {
+            if pad.scroll_dir != 0 && (boundary || self.scroll.is_some_and(|owner| owner != id))
+            {
+                pad.blocked.ry = pad.last_raw.ry;
+                pad.scroll_dir = 0;
+                pad.next_scroll = None;
+            }
+            // The shell receives actions before due() emits a movement.
+            // A new edge in that same sample must not move the next screen.
+            if !boundary && self.owner.is_none_or(|(_, owner)| owner.0 == id) {
+                continue;
+            }
+            if pad.dpad.contains(&true) {
+                pad.blocked.buttons |= pad.last_raw.buttons & DPAD_BITS;
+                pad.dpad = [false; 4];
+            }
+            if pad.stick.contains(&true) {
+                pad.park_stick();
+            }
+            pad.next = [None; 4];
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const DPAD_BITS: u16 = BTN_DPAD_UP | BTN_DPAD_DOWN | BTN_DPAD_LEFT | BTN_DPAD_RIGHT;
+
 impl HeldDirections {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn park_stick(&mut self) {
+        self.blocked.lx = self.last_raw.lx;
+        self.blocked.ly = self.last_raw.ly;
+        self.stick = [false; 4];
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn baseline(sample: client::LauncherPadSample) -> Self {
         Self { last_raw: sample, blocked: sample, ..Default::default() }
@@ -409,9 +508,14 @@ impl HeldDirections {
         blocked.misc &= sample.misc;
         sample.misc &= !blocked.misc;
         let (_, off) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
+        // One physical stick can rotate across axes without returning to
+        // center. Match the tester release barrier while leaving Back usable.
+        if blocked.lx.abs().max(blocked.ly.abs()) > off && sample.lx.abs().max(sample.ly.abs()) > off {
+            (sample.lx, sample.ly) = (0.0, 0.0);
+        } else {
+            (blocked.lx, blocked.ly) = (0.0, 0.0);
+        }
         for (old, current, threshold) in [
-            (&mut blocked.lx, &mut sample.lx, off),
-            (&mut blocked.ly, &mut sample.ly, off),
             (&mut blocked.ry, &mut sample.ry, 0.25),
             (&mut blocked.lt, &mut sample.lt, TRIGGER_RELEASE_THRESHOLD),
             (&mut blocked.rt, &mut sample.rt, TRIGGER_RELEASE_THRESHOLD),
@@ -748,6 +852,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     // Drop disconnected pads.
                     held.retain(|id, _| frame.pads.iter().any(|p| p.id == *id));
                     presses.clear();
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let mut navigation = Navigation::default();
                     for sample in &mut frame.pads {
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let state = held.entry(sample.id).or_default();
@@ -764,6 +870,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         });
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         state.suppress_held(sample);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        navigation.update(state, sample, &mut presses);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         state.update_sample(sample, &mut presses);
                         if !active {
                             // Keep Guide edges/chords for background wake, but
@@ -783,6 +892,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     }
                     let bit = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
                     let transition = confirm.update(&frame.pads, bit, &mut presses, Instant::now());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    navigation.resolve(&mut held, &presses);
                     for p in presses.drain(..) {
                         if !send(PadEvent::Press(p)) {
                             return;
@@ -795,8 +906,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         return;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if input.is_some() {
-                        // Check each published stamp before processing it.
+                    if input.is_some() || !held.is_empty() {
+                        // Check each published stamp. Without a resume monitor,
+                        // finish the direction edge before draining its release.
                         break;
                     }
                     let next = frames.try_recv();
@@ -1089,6 +1201,246 @@ mod tests {
             assert!(on > off && off > 0.0 && on < 1.0, "the stick needs a gap between on and off");
         }
         assert!(stick_edges(0).0 > stick_edges(1).0 && stick_edges(1).0 > stick_edges(2).0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn a_dpad_tap_supersedes_a_drifting_stick_even_on_the_same_axis() {
+        let mut held = HashMap::<u32, HeldDirections>::new();
+        let (first, repeat) = repeat_times(1);
+        let mut step = |now, buttons, lx| {
+            let mut nav = Navigation::default();
+            let mut sample = client::LauncherPadSample { id: 7, buttons, lx, ..Default::default() };
+            let pad = held.entry(7).or_default();
+            pad.suppress_held(&mut sample);
+            nav.update(pad, &sample, &mut Vec::new());
+            nav.resolve(&mut held, &[]);
+            held.get_mut(&7).unwrap().due(now, first, repeat).collect::<Vec<_>>()
+        };
+        let now = Instant::now();
+        assert_eq!(step(now, 0, 0.90), [Dir::Right]);
+        assert_eq!(step(now + repeat, BTN_DPAD_RIGHT, 0.90), [Dir::Right]);
+        assert!(step(now + first, 0, 0.90).is_empty());
+        assert!(step(now + first * 2, 0, 0.90).is_empty());
+        assert!(step(now + first * 3, 0, 0.0).is_empty());
+        assert_eq!(step(now + first * 4, 0, -0.90), [Dir::Left]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn a_new_pad_retires_only_the_old_move_and_keeps_the_other_buttons() {
+        for reverse in [false, true] {
+            let mut held = HashMap::<u32, HeldDirections>::new();
+            let (first, repeat) = repeat_times(1);
+            let mut step = |now, left, right| {
+                let mut nav = Navigation::default();
+                let mut events = Vec::new();
+                let mut pads = [(1, left), (2, right)];
+                if reverse {
+                    pads.reverse();
+                }
+                for (id, buttons) in pads {
+                    let mut sample = client::LauncherPadSample { id, buttons, ..Default::default() };
+                    let pad = held.entry(id).or_default();
+                    pad.suppress_held(&mut sample);
+                    nav.update(pad, &sample, &mut events);
+                }
+                nav.resolve(&mut held, &[]);
+                for pad in held.values_mut() {
+                    events.extend(pad.due(now, first, repeat).map(Press::Move));
+                }
+                events
+            };
+            let now = Instant::now();
+            assert_eq!(step(now, BTN_DPAD_LEFT, 0), [Press::Move(Dir::Left)]);
+            assert_eq!(step(now + repeat, BTN_DPAD_LEFT | BTN_DPAD_UP, 0), [Press::Move(Dir::Up)]);
+            assert_eq!(step(now + first, BTN_DPAD_LEFT, BTN_DPAD_RIGHT), [Press::Move(Dir::Right)]);
+            assert!(step(now + first + repeat, BTN_DPAD_LEFT, 0).is_empty());
+            assert_eq!(step(now + first * 2, BTN_DPAD_LEFT | BTN_Y, 0), [Press::Y]);
+            assert!(step(now + first * 3, 0, 0).is_empty());
+            assert_eq!(step(now + first * 4, BTN_DPAD_LEFT, 0), [Press::Move(Dir::Left)]);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn queued_taps_are_not_swallowed_without_a_resume_monitor() {
+        let (send, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        for buttons in [0, BTN_DPAD_RIGHT, 0, BTN_DPAD_RIGHT, 0] {
+            let pad = client::LauncherPadSample { id: 7, buttons, ..Default::default() };
+            let frame = LauncherPadFrame { connected: 1, pads: vec![pad] };
+            send.send((InputStamp::default(), frame)).unwrap();
+        }
+        drop(send);
+        read_pads(frames, tx, egui::Context::default());
+        let moves = rx.try_iter().filter_map(|e| match e {
+            PadEvent::Press(Press::Move(dir)) => Some(dir),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(moves, [Dir::Right, Dir::Right]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn opening_a_menu_or_confirming_cancels_the_previous_repeat_deadline() {
+        let now = Instant::now();
+        let (first, repeat) = repeat_times(1);
+        for action in [Press::A, Press::B, Press::Guide, Press::Start, Press::QuickAccess, Press::ToggleOsk] {
+            let mut held = HashMap::<u32, HeldDirections>::new();
+            let pad = held.entry(7).or_default();
+            let raw = client::LauncherPadSample { id: 7, ly: -0.9, ry: 0.9, ..Default::default() };
+            let mut sample = raw;
+            pad.suppress_held(&mut sample);
+            pad.update_sample(&sample, &mut Vec::new());
+            assert_eq!(pad.due(now, first, repeat).next(), Some(Dir::Down));
+            assert_eq!(pad.due_scroll(now), Some(-1));
+            Navigation::default().resolve(&mut held, &[action]);
+            assert_eq!(next_repeat(&held, now), None);
+            let pad = held.get_mut(&7).unwrap();
+            let mut sample = raw;
+            sample.buttons = BTN_Y;
+            pad.suppress_held(&mut sample);
+            let mut out = Vec::new();
+            pad.update_sample(&sample, &mut out);
+            assert_eq!(out, [Press::Y]);
+            assert_eq!(pad.due(now + first, first, repeat).next(), None);
+            assert_eq!(pad.due_scroll(now + first), None);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn simultaneous_confirmation_retires_fresh_moves_until_neutral() {
+        let mut held = HashMap::<u32, HeldDirections>::new();
+        let now = Instant::now();
+        let (first, repeat) = repeat_times(1);
+        let mut step = |buttons, ry| {
+            let mut sample = client::LauncherPadSample { id: 2, buttons, ry, ..Default::default() };
+            let pad = held.entry(2).or_default();
+            let mut navigation = Navigation::default();
+            let mut events = Vec::new();
+            pad.suppress_held(&mut sample);
+            navigation.update(pad, &sample, &mut events);
+            navigation.resolve(&mut held, &events);
+            let pad = held.get_mut(&2).unwrap();
+            let direction = pad.due(now, first, repeat).next();
+            (events, direction, pad.due_scroll(now))
+        };
+        let button = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
+        assert_eq!(step(button | BTN_DPAD_UP, -0.8), (vec![Press::A], None, None));
+        assert_eq!(step(BTN_DPAD_UP, -0.8), (vec![], None, None));
+        assert_eq!(step(0, 0.0), (vec![], None, None));
+        assert_eq!(step(BTN_DPAD_UP, -0.8), (vec![], Some(Dir::Up), Some(1)));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn a_short_reverse_scroll_is_immediate_and_retires_the_other_scroll() {
+        let mut held = HashMap::<u32, HeldDirections>::new();
+        let mut step = |now, a, b| {
+            let mut nav = Navigation::default();
+            for (id, ry) in [(7, a), (8, b)] {
+                let mut sample = client::LauncherPadSample { id, ry, ..Default::default() };
+                let pad = held.entry(id).or_default();
+                pad.suppress_held(&mut sample);
+                nav.update(pad, &sample, &mut Vec::new());
+            }
+            nav.resolve(&mut held, &[]);
+            held.values_mut().filter_map(|pad| pad.due_scroll(now)).collect::<Vec<_>>()
+        };
+        let now = Instant::now();
+        assert_eq!(step(now, -0.9, 0.0), [1]);
+        assert_eq!(step(now + Duration::from_millis(10), 0.9, 0.0), [-1]);
+        assert_eq!(step(now + SCROLL_REPEAT * 2, 0.9, -0.9), [1]);
+        assert!(step(now + SCROLL_REPEAT * 3, 0.9, 0.0).is_empty());
+        assert_eq!(next_repeat(&held, now), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn same_count_replacement_needs_neutral_and_never_steals_background_focus() {
+        for focused in [true, false] {
+            let ctx = egui::Context::default();
+            let (input, _publisher) = Input::test_pair();
+            let focus = PadFocus::default();
+            focus.set(focused);
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::NULL, input.clone());
+                d.insert_temp(egui::Id::NULL, focus);
+            });
+            let (send, frames) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let sample = |id, buttons, lx| client::LauncherPadSample { id, buttons, lx, ..Default::default() };
+            let drifting = sample(21, 0, 0.9);
+            for pads in [
+                vec![sample(21, 0, 0.0), sample(22, 0, 0.0)],
+                vec![drifting, sample(22, 0, 0.0)],
+                vec![sample(22, BTN_DPAD_DOWN, 0.0), drifting],
+                vec![drifting, sample(23, BTN_DPAD_DOWN | BTN_A | BTN_GUIDE, 0.0)],
+                vec![sample(23, 0, 0.0), drifting],
+                vec![sample(23, BTN_DPAD_UP, 0.0), drifting],
+                vec![drifting],
+                vec![],
+            ] {
+                send.send((input.stamp(), LauncherPadFrame { connected: pads.len(), pads })).unwrap();
+            }
+            drop(send);
+            read_pads(frames, tx, ctx);
+            let mut connected = Vec::new();
+            let mut presses = Vec::new();
+            for event in rx.try_iter() {
+                match event {
+                    PadEvent::Connected(n) => connected.push(n),
+                    PadEvent::Press(p) => presses.push(p),
+                    _ => panic!("replacement must not synthesize a confirm or touch"),
+                }
+            }
+            assert_eq!(connected, [2, 1, 0]);
+            if focused {
+                assert_eq!(presses, [Press::Move(Dir::Right), Press::Move(Dir::Down), Press::Move(Dir::Up)]);
+            } else {
+                assert!(presses.is_empty());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn stick_diagonal_tracks_one_axis_without_repeating_on_minor_jitter() {
+        let now = Instant::now();
+        let (first, repeat) = repeat_times(1);
+        let mut pad = HeldDirections::default();
+        let mut step = |ms, lx, ly| {
+            let sample = client::LauncherPadSample { lx, ly, ..Default::default() };
+            Navigation::default().update(&mut pad, &sample, &mut Vec::new());
+            pad.due(now + Duration::from_millis(ms), first, repeat).collect::<Vec<_>>()
+        };
+        assert_eq!(step(0, 0.75, 0.96), [Dir::Up]);
+        assert!(step(10, 0.81, 0.79).is_empty());
+        assert!(step(20, 0.79, 0.81).is_empty());
+        assert_eq!(step(30, 1.0, 0.74), [Dir::Right]);
+        assert!(step(40, 0.80, 0.82).is_empty());
+        assert_eq!(step(410, 0.82, 0.80), [Dir::Right]);
+        assert!(step(420, 0.0, 0.0).is_empty());
+        assert_eq!(pad.next_deadline(), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn rolling_a_held_stick_across_a_focus_boundary_cannot_leak_the_other_axis() {
+        let raw = client::LauncherPadSample { lx: 0.93, ..Default::default() };
+        let mut state = HeldDirections::baseline(raw);
+        for (lx, ly) in [(0.8, 0.8), (0.05, 0.96), (0.0, 0.88)] {
+            let mut sample = client::LauncherPadSample { lx, ly, buttons: BTN_Y, ..Default::default() };
+            state.suppress_held(&mut sample);
+            assert_eq!(sample.buttons, BTN_Y);
+            assert_eq!((sample.lx, sample.ly), (0.0, 0.0));
+        }
+        state.suppress_held(&mut client::LauncherPadSample::default());
+        let mut fresh = client::LauncherPadSample { ly: 0.8, ..Default::default() };
+        state.suppress_held(&mut fresh);
+        assert_eq!(fresh.ly, 0.8);
     }
 
     #[test]

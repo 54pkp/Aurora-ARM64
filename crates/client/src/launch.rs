@@ -3372,12 +3372,27 @@ mod linux {
         }
     }
 
-    fn runtime_for(tool: &CompatTool, root: &Path) -> Result<Option<PathBuf>, String> {
-        let Some(id) = tool.runtime_app.filter(|&id| id != 0) else { return Ok(None) };
-        let entry = compat::app_dir(root, id).map(|d| d.join("_v2-entry-point")).filter(|p| p.is_file());
-        if super::STANDALONE_ARM && entry.is_none() {
+    // The runtime itself is exec'd. Inspect it again before creating a prefix
+    // because it can change between preview, plan selection and preparation.
+    fn check_runtime_entry(entry: &Path) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = entry.metadata().map_err(|_| odin_launch::RUNTIME)?;
+        if !meta.is_file() {
             return Err(odin_launch::RUNTIME.into());
         }
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(odin_launch::RUNTIME_PERMISSION.into());
+        }
+        Ok(())
+    }
+
+    fn runtime_for(tool: &CompatTool, root: &Path) -> Result<Option<PathBuf>, String> {
+        let Some(id) = tool.runtime_app.filter(|&id| id != 0) else { return Ok(None) };
+        let entry = compat::app_dir(root, id).map(|d| d.join("_v2-entry-point"));
+        if !super::STANDALONE_ARM {
+            return Ok(entry.filter(|p| p.is_file()));
+        }
+        check_runtime_entry(entry.as_deref().ok_or(odin_launch::RUNTIME)?)?;
         Ok(entry)
     }
 
@@ -3402,7 +3417,10 @@ mod linux {
         for (runtime, name) in [(4183110, "SteamLinuxRuntime_4"), (4185400, "SteamLinuxRuntime_4-arm64")] {
             let dir = apps.join("common").join(name);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("_v2-entry-point"), b"").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let entry = dir.join("_v2-entry-point");
+            std::fs::write(&entry, b"").unwrap();
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(
                 apps.join(format!("appmanifest_{runtime}.acf")),
                 format!(r#""AppState" {{ "appid" "{runtime}" "installdir" "{name}" }}"#),
@@ -3503,8 +3521,8 @@ mod linux {
                 if !tool.script().is_file() {
                     return Err(odin_launch::MISSING_TOOL.into());
                 }
-                if self.runtime.as_ref().is_some_and(|entry| !entry.is_file()) {
-                    return Err(odin_launch::RUNTIME.into());
+                if let Some(entry) = self.runtime.as_deref() {
+                    check_runtime_entry(entry)?;
                 }
                 let data = odin_launch::prefix(install_dir, app.app_id)?;
                 std::fs::create_dir_all(&data).map_err(|_| odin_launch::PREFIX)?;

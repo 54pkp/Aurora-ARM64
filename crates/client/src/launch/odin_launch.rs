@@ -14,6 +14,8 @@ const PROTON_ACCESS: &str = "Cannot access the selected Proton launcher. Check l
 pub(super) const MISSING_GLOBAL: &str =
     "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.";
 pub(super) const ROOT: &str = "The Steam library used for Proton is unavailable. Check the library folder.";
+pub(super) const RUNTIME_PERMISSION: &str =
+    "The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version.";
 pub(super) const RUNTIME: &str =
     "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.";
 pub(super) const PREFIX: &str = "The Proton prefix is unavailable. Check free space and write access to the game library.";
@@ -31,31 +33,49 @@ pub(super) fn library(app_id: u32, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn installed(install_dir: &Path, option: &LaunchOption) -> bool {
+fn executable_path(install_dir: &Path, option: &LaunchOption) -> Option<std::path::PathBuf> {
     // safe_install_rel also handles directories and strips trailing "./".
     // Plan::command preserves directory suffixes, which cannot name a file.
     if matches!(option.executable.rsplit(['/', '\\']).next(), Some("" | ".")) {
-        return false;
+        return None;
     }
-    super::safe_install_rel(install_dir, &option.executable).is_some_and(|p| p.is_file())
+    super::safe_install_rel(install_dir, &option.executable)
+}
+
+pub(super) fn installed(install_dir: &Path, option: &LaunchOption) -> bool {
+    executable_path(install_dir, option).is_some_and(|p| p.is_file())
+}
+
+const GAME_ACCESS: &str = "Cannot access the game files. Check the library drive and folder permissions before trying again.";
+
+// The library may have disappeared since plan selection. A failed stat
+// alone says nothing about whether the game needs repair.
+fn check_path(
+    status: std::io::Result<bool>,
+    missing: &'static str,
+    library_present: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match status {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(missing),
+        Err(_) if !library_present() => Err(LIBRARY),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(missing),
+        Err(_) => Err(GAME_ACCESS),
+    }
 }
 
 pub(super) fn validate(option: &LaunchOption, dir: &Path) -> Result<(), String> {
-    if !installed(dir, option) {
-        return Err(GAME_FILE.into());
-    }
+    let exe = executable_path(dir, option).ok_or(GAME_FILE)?;
+    check_path(exe.metadata().map(|m| m.is_file()), GAME_FILE, || dir.is_dir())?;
     let cwd = &option.working_dir;
     // Steam also uses "." or ".\\" to designate the install directory.
-    if !cwd.is_empty()
-        && !cwd
-            .split(['/', '\\'])
-            .all(|component| component == "." || component.is_empty())
-        && !super::safe_install_rel(dir, cwd).is_some_and(|path| path.is_dir())
-    {
-        return Err(WORKING_DIR.into());
-    }
     if cwd.starts_with(['/', '\\']) {
         return Err(WORKING_DIR.into());
+    }
+    if !cwd.split(['/', '\\']).all(|component| component == "." || component.is_empty()) {
+        let path = super::safe_install_rel(dir, cwd).ok_or(WORKING_DIR)?;
+        check_path(path.metadata().map(|m| m.is_dir()), WORKING_DIR, || dir.is_dir())?;
     }
     Ok(())
 }
@@ -161,6 +181,18 @@ mod tests {
             assert_eq!(validate(&native(exe, ""), &dir).unwrap_err(), GAME_FILE);
         }
         assert!(!base.path().join("steamapps/compatdata").exists());
+    }
+
+    #[test]
+    fn check_path_distinguishes_detached_storage_from_local_failure() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        for missing in [GAME_FILE, WORKING_DIR] {
+            assert_eq!(check_path(Err(NotFound.into()), missing, || false), Err(LIBRARY));
+            assert_eq!(check_path(Err(NotFound.into()), missing, || true), Err(missing));
+            assert_eq!(check_path(Err(PermissionDenied.into()), missing, || true), Err(GAME_ACCESS));
+            assert_eq!(check_path(Ok(false), missing, || true), Err(missing));
+            assert_eq!(check_path(Ok(true), missing, || panic!("no redundant library check")), Ok(()));
+        }
     }
 
     #[test]
@@ -358,8 +390,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan(tool).err().unwrap(), RUNTIME);
+        use std::os::unix::fs::PermissionsExt;
         let entry = runtime.join("_v2-entry-point");
+        fs::create_dir(&entry).unwrap();
+        assert_eq!(plan(tool).err().unwrap(), RUNTIME);
+        fs::remove_dir(&entry).unwrap();
         fs::write(&entry, []).unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(plan(tool).err().unwrap(), RUNTIME_PERMISSION);
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
         let selected = plan(tool).unwrap();
         assert!(selected.uses_proton());
         assert!(!apps.join("compatdata").exists());
@@ -371,6 +410,11 @@ mod tests {
         assert!(selected.in_prefix(&app, &game, "unused", &[]).is_none());
         assert!(!apps.join("compatdata").exists());
         fs::write(&entry, []).unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(selected.command(&app, &game).unwrap_err(), RUNTIME_PERMISSION);
+        assert!(selected.in_prefix(&app, &game, "unused", &[]).is_none());
+        assert!(!apps.join("compatdata").exists());
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(apps.join("compatdata"), b"existing file").unwrap();
         assert_eq!(plan(tool).err().unwrap(), PREFIX);
         assert_eq!(selected.command(&app, &game).unwrap_err(), PREFIX);

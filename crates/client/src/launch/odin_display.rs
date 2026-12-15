@@ -5,7 +5,7 @@ use super::{UserOptions, linux};
 use model::{AppId, OwnedApp};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
@@ -65,18 +65,47 @@ pub fn set(id: AppId, value: Choice) {
     }
 }
 
+// Forget only this installation. The next mode_peek uses the existing
+// bounded worker pool. It may already be looking up this very copy.
+pub fn forget_launch_preview(app: AppId, dir: &Path) {
+    if let Some(cache) = super::MODE_CACHE.lock().unwrap().as_mut() {
+        forget_copy(cache, app, dir);
+    }
+}
+
+fn forget_copy<T>(cache: &mut std::collections::HashMap<(AppId, PathBuf), T>, app: AppId, dir: &Path) {
+    cache.remove(&(app, dir.to_path_buf()));
+}
+
+#[test]
+fn recheck_only_forgets_the_selected_installation() {
+    use std::collections::HashMap;
+    let card = Path::new("/外置 游戏库/游戏");
+    let internal = Path::new("/internal/game");
+    let mut cache = HashMap::from([
+        ((7, card.to_path_buf()), "missing tool"),
+        ((7, internal.to_path_buf()), "ready"),
+        ((8, card.to_path_buf()), "other app"),
+    ]);
+    forget_copy(&mut cache, 7, card);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache[&(7, internal.to_path_buf())], "ready");
+    assert_eq!(cache[&(8, card.to_path_buf())], "other app");
+    assert_eq!(cache.insert((7, card.to_path_buf()), "reconnected"), None);
+}
+
 const FEX_PROFILE: &str = "libexec/odin3-fex-wayland.json";
 const FEX_BYTES: &[u8] = include_bytes!("../../../../packaging/odin3/libexec/odin3-fex-wayland.json");
 
 fn file_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
     // Never block on special files. A non-standard layout is not a reason
     // to change a title's launch variables.
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > limit {
+    let file = super::odin_native::open_regular(path).ok()??;
+    if file.metadata().ok()?.len() > limit {
         return None;
     }
     let mut v = Vec::new();
-    fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut v).ok()?;
+    file.take(limit + 1).read_to_end(&mut v).ok()?;
     (v.len() <= limit as usize).then_some(v)
 }
 
@@ -113,8 +142,8 @@ fn proton_support(dir: &Path, bits: Option<bool>) -> Support {
 
 fn x64_elf(path: &Path) -> bool {
     let mut header = [0; 20];
-    path.is_file()
-        && fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
+    super::odin_native::open_regular(path)
+        .is_ok_and(|file| file.is_some_and(|mut f| f.read_exact(&mut header).is_ok()))
         && &header[..7] == b"\x7fELF\x02\x01\x01"
         && header[18..20] == [62, 0]
 }
@@ -339,7 +368,7 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{fs, os::unix::fs::symlink};
 
     #[test]
     fn explicit_child_display_removal_wins_for_this_launch_only() {

@@ -81,6 +81,10 @@ struct DvrState {
     behind: f32,
     /// Paused playback: video stays pinned and audio is silent.
     paused: bool,
+    /// Measured at the decoder, independent of pause, seeking and UI frames.
+    last_video: std::time::Instant,
+    /// PCM queued before a transport change must never play after it.
+    audio_epoch: u64,
     /// Monotonic counter bumped whenever the displayed frame changes.
     revision: u64,
 }
@@ -93,12 +97,23 @@ impl Default for DvrState {
             audio: VecDeque::new(),
             behind: 0.0,
             paused: false,
+            last_video: std::time::Instant::now(),
+            audio_epoch: 0,
             revision: 0,
         }
     }
 }
 
 impl DvrState {
+    fn remaining(&self, now: std::time::Instant) -> std::time::Duration {
+        std::time::Duration::from_secs(30).saturating_sub(now.saturating_duration_since(self.last_video))
+    }
+
+    fn transport_changed(&mut self) {
+        self.audio_epoch = self.audio_epoch.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn buffered_secs(&self) -> f32 {
         (self.frames.len().saturating_sub(1)) as f32 / DVR_FPS as f32
     }
@@ -128,6 +143,7 @@ impl DvrState {
                 self.clamp_behind();
             }
         }
+        self.last_video = std::time::Instant::now();
         let old = self.live_frame.replace(image);
         if !self.paused && (self.is_live() || push_dvr) {
             self.revision = self.revision.wrapping_add(1);
@@ -140,7 +156,7 @@ impl DvrState {
             self.audio.pop_front();
         }
         self.audio.push_back(live_chunk);
-        if self.paused {
+        if self.paused || self.live_frame.is_none() || self.remaining(std::time::Instant::now()).is_zero() {
             return None;
         }
         if self.is_live() {
@@ -182,11 +198,26 @@ fn downsample_2x_rgb(src: &[u8], w: usize, h: usize, dst: &mut [u8]) {
     }
 }
 
+/// Audio preferences for a manual reconnect of the same broadcast. This
+/// deliberately carries no decoder, playback cursor or authentication data.
+#[derive(Clone, Copy)]
+pub struct LiveSound {
+    muted: bool,
+    volume: f32,
+}
+
+impl Default for LiveSound {
+    fn default() -> Self {
+        Self { muted: false, volume: 0.8 }
+    }
+}
+
 pub struct LivePlayer {
     dvr: Arc<Mutex<DvrState>>,
     uploaded_rev: u64,
     texture: Option<egui::TextureHandle>,
     muted: Arc<AtomicBool>,
+    audio_failed: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
@@ -223,9 +254,19 @@ impl LivePlayer {
     }
 
     pub fn start_with_auth(ctx: &egui::Context, url: String, auth_params: String) -> Self {
+        Self::start_with_sound(ctx, url, auth_params, LiveSound::default())
+    }
+
+    pub fn sound(&self) -> LiveSound {
+        LiveSound { muted: self.is_muted(), volume: self.volume() }
+    }
+
+    pub fn start_with_sound(ctx: &egui::Context, url: String, auth_params: String, sound: LiveSound) -> Self {
+        // Restore before starting the workers, never after the first PCM write.
         let dvr = Arc::new(Mutex::new(DvrState::default()));
-        let muted = Arc::new(AtomicBool::new(false));
-        let volume = Arc::new(AtomicU32::new(0.8_f32.to_bits()));
+        let muted = Arc::new(AtomicBool::new(sound.muted));
+        let audio_failed = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(sound.volume.to_bits()));
         let stop = Arc::new(AtomicBool::new(false));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let has_frame = Arc::new(AtomicBool::new(false));
@@ -267,9 +308,13 @@ impl LivePlayer {
 
             // FFmpeg writes PCM to its full-duplex stdin socket. -nostdin
             // disables interactive reads, and diagnostics may contain signed URLs.
-            if let Ok((mut audio_input, audio_output)) = UnixStream::pair() {
-                let bin_v = bin.clone();
-                let url_v = url.clone();
+            if url.is_empty() {
+                // Proxy setup failed. An empty input cannot recover and must
+                // not start an FFmpeg process or create audio workers.
+                finish_video(&stop, &has_frame, &error);
+            } else if let Ok((mut audio_input, audio_output)) = UnixStream::pair() {
+                let bin_v = bin;
+                let url_v = url;
                 let dvr_v = dvr.clone();
                 let stop_v = stop.clone();
                 let err_v = error.clone();
@@ -277,6 +322,9 @@ impl LivePlayer {
                 let procs_v = procs.clone();
                 let ctx_v = ctx.clone();
                 let video = std::thread::Builder::new().name("live-video".into()).spawn(move || {
+                    if stop_v.load(Ordering::Acquire) {
+                        return;
+                    }
                     let frame_bytes = LIVE_W * LIVE_H * 3;
                     let vf = format!(
                         "scale={LIVE_W}:{LIVE_H}:force_original_aspect_ratio=decrease,pad={LIVE_W}:{LIVE_H}:(ow-iw)/2:(oh-ih)/2"
@@ -385,6 +433,11 @@ impl LivePlayer {
                                 }
                             }
                         }
+                        // The user may have closed or replaced the player
+                        // while this frame was waiting for its presentation.
+                        if stop_v.load(Ordering::Acquire) {
+                            break;
+                        }
                         let push_dvr = frame_idx % DVR_STRIDE == 0;
                         frame_idx = frame_idx.wrapping_add(1);
                         free_pixels.clear();
@@ -405,7 +458,7 @@ impl LivePlayer {
                     *error.lock().unwrap() = Some(e.to_string());
                 }
 
-                let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Option<Vec<f32>>>(16);
+                let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<(u64, Option<Vec<f32>>)>(16);
                 let dvr_a = dvr.clone();
                 let stop_a = stop.clone();
                 // Drain FFmpeg's audio pipe without ever blocking on PulseAudio:
@@ -428,27 +481,33 @@ impl LivePlayer {
                         for ch in raw[..count * 4].chunks_exact(4) {
                             chunk.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
                         }
-                        let to_play = dvr_a.lock().unwrap().push_audio_and_pick(chunk);
+                        let to_play = {
+                            let mut dvr = dvr_a.lock().unwrap();
+                            (dvr.audio_epoch, dvr.push_audio_and_pick(chunk))
+                        };
                         // Non-blocking send: drop if PulseAudio is temporarily behind.
                         let _ = audio_tx.try_send(to_play);
                     }
                 });
 
+                // A blocked audio server must not retain the full DVR on close.
+                let dvr_p = Arc::downgrade(&dvr);
+                let failed_p = audio_failed.clone();
+                let ctx_p = ctx.clone();
                 let muted_p = muted.clone();
                 let vol_p = volume.clone();
                 let stop_p = stop.clone();
                 let _ = std::thread::Builder::new().name("live-audio-play".into()).spawn(move || {
                     let mut out = None;
-                    let mut attempted_audio = false;
                     let mut scaled = vec![0.0f32; AUDIO_CHUNK_SAMPLES];
                     let mut was_paused = false;
+                    let mut playing_epoch = 0;
                     while !stop_p.load(Ordering::Relaxed) {
-                        let Ok(to_play) = audio_rx.recv() else { break };
-                        if stop_p.load(Ordering::Relaxed) {
+                        let Ok((epoch, to_play)) = audio_rx.recv() else { break };
+                        if stop_p.load(Ordering::Acquire) {
                             break;
                         }
-                        if !attempted_audio {
-                            attempted_audio = true;
+                        if out.is_none() && to_play.is_some() && !failed_p.load(Ordering::Acquire) {
                             match crate::pulse::Output::new(AUDIO_RATE, AUDIO_CHANNELS as u16)
                                 .and_then(|mut output| {
                                     output.start()?;
@@ -456,10 +515,29 @@ impl LivePlayer {
                                 })
                             {
                                 Ok(output) => out = Some(output),
-                                Err(error) => tracing::warn!("broadcast audio output unavailable: {error}"),
+                                Err(error) => {
+                                    tracing::warn!("broadcast audio output unavailable: {error}");
+                                    failed_p.store(true, Ordering::Release);
+                                    ctx_p.request_repaint();
+                                }
                             }
                         }
                         let Some(output) = &mut out else { continue };
+                        // Opening PulseAudio may have blocked through a close,
+                        // pause or seek. Never hold the DVR lock during I/O.
+                        if stop_p.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(current) = dvr_p.upgrade().map(|d| d.lock().unwrap().audio_epoch) else { break };
+                        if current != playing_epoch {
+                            let _ = output.reset();
+                            let _ = output.start();
+                            playing_epoch = current;
+                            was_paused = true;
+                        }
+                        if epoch != current {
+                            continue;
+                        }
                         match to_play {
                             None => {
                                 if !was_paused {
@@ -474,12 +552,20 @@ impl LivePlayer {
                                 let gain = if muted_p.load(Ordering::Relaxed) { 0.0 } else { v * v };
                                 scaled.clear();
                                 scaled.extend(samples.iter().map(|s| s * gain));
+                                if stop_p.load(Ordering::Acquire) {
+                                    break;
+                                }
                                 if let Err(e) = output.write(&scaled) {
                                     tracing::warn!("broadcast audio write failed: {e}");
                                     out = None;
+                                    failed_p.store(true, Ordering::Release);
+                                    ctx_p.request_repaint();
                                 }
                             }
                         }
+                    }
+                    if stop_p.load(Ordering::Acquire) && let Some(output) = &mut out {
+                        let _ = output.reset();
                     }
                 });
             } else {
@@ -499,6 +585,7 @@ impl LivePlayer {
             uploaded_rev: u64::MAX,
             texture: None,
             muted,
+            audio_failed,
             volume,
             stop,
             error,
@@ -506,6 +593,16 @@ impl LivePlayer {
             #[cfg(not(windows))]
             procs,
         }
+    }
+
+    pub fn audio_failed(&self) -> bool {
+        self.audio_failed.load(Ordering::Acquire)
+    }
+
+    /// Permit one more open on the next playable PCM chunk, without
+    /// reconnecting the broadcast or changing its volume and mute settings.
+    pub fn retry_audio(&self) {
+        self.audio_failed.store(false, Ordering::Release);
     }
 
     pub fn is_muted(&self) -> bool {
@@ -535,7 +632,7 @@ impl LivePlayer {
     pub fn toggle_pause(&self) {
         let mut st = self.dvr.lock().unwrap();
         st.paused = !st.paused;
-        st.revision = st.revision.wrapping_add(1);
+        st.transport_changed();
     }
 
     pub fn behind_secs(&self) -> f32 {
@@ -544,6 +641,17 @@ impl LivePlayer {
 
     pub fn buffered_secs(&self) -> f32 {
         self.dvr.lock().unwrap().buffered_secs()
+    }
+
+    /// Offer manual recovery on a silent video pipe. Leave FFmpeg's own
+    /// reconnect and the existing DVR intact, even when this returns true.
+    pub fn video_stalled(&self, ctx: &egui::Context) -> bool {
+        let remaining = self.dvr.lock().unwrap().remaining(std::time::Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        ctx.request_repaint_after(remaining);
+        false
     }
 
     pub fn ended(&self) -> bool {
@@ -561,26 +669,26 @@ impl LivePlayer {
     pub fn rewind(&self, secs: f32) {
         let mut st = self.dvr.lock().unwrap();
         st.behind = (st.behind + secs.max(0.0)).min(st.buffered_secs());
-        st.revision = st.revision.wrapping_add(1);
+        st.transport_changed();
     }
 
     pub fn forward(&self, secs: f32) {
         let mut st = self.dvr.lock().unwrap();
         st.behind = (st.behind - secs.max(0.0)).max(0.0);
-        st.revision = st.revision.wrapping_add(1);
+        st.transport_changed();
     }
 
     pub fn seek_behind(&self, secs: f32) {
         let mut st = self.dvr.lock().unwrap();
         st.behind = secs.clamp(0.0, st.buffered_secs());
-        st.revision = st.revision.wrapping_add(1);
+        st.transport_changed();
     }
 
     pub fn jump_to_live(&self) {
         let mut st = self.dvr.lock().unwrap();
         st.behind = 0.0;
         st.paused = false;
-        st.revision = st.revision.wrapping_add(1);
+        st.transport_changed();
     }
 
     pub fn error(&self) -> Option<String> {
@@ -625,6 +733,31 @@ impl Drop for LivePlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_silent_preroll_resumes_only_on_decoded_video() {
+        let mut dvr = DvrState::default();
+        assert!(dvr.push_audio_and_pick(vec![0.1; 8]).is_none());
+        dvr.push_video(Arc::new(egui::ColorImage::from_rgb([1, 1], &[0; 3])), &[], false);
+        assert_eq!(dvr.push_audio_and_pick(vec![0.2; 8]), Some(vec![0.2; 8]));
+        dvr.paused = true;
+        assert!(dvr.push_audio_and_pick(vec![0.3; 8]).is_none());
+    }
+
+    #[test]
+    fn broadcast_stall_uses_decoder_progress_not_pause_or_seek() {
+        use std::time::Duration;
+        let mut dvr = DvrState::default();
+        let deadline = dvr.last_video + Duration::from_secs(30);
+        assert!(!dvr.remaining(deadline - Duration::from_millis(1)).is_zero());
+        assert!(dvr.remaining(deadline).is_zero());
+        dvr.paused = true;
+        dvr.revision += 1;
+        assert!(dvr.remaining(deadline).is_zero());
+        dvr.push_video(Arc::new(egui::ColorImage::from_rgb([1, 1], &[0; 3])), &[], false);
+        assert!(!dvr.remaining(dvr.last_video).is_zero());
+        assert!(dvr.remaining(dvr.last_video + Duration::from_secs(31)).is_zero());
+    }
 
     #[cfg(not(windows))]
     #[test]

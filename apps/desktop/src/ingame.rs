@@ -26,10 +26,7 @@ pub struct Session {
     pub conn: Conn,
     pub ctx: egui::Context,
     size: (u32, u32),
-    /// What the DLL last heard: overlay open (it has the input).
-    pub game_open: bool,
-    events: Vec<Event>,
-    modifiers: Modifiers,
+    input: CapturedInput,
     started: Instant,
     /// When the overlay's UI wants to run again (egui's repaint requests).
     wake_at: Arc<Mutex<Option<Instant>>>,
@@ -66,9 +63,7 @@ impl Session {
             conn,
             ctx,
             size,
-            game_open: false,
-            events: Vec::new(),
-            modifiers: Modifiers::default(),
+            input: CapturedInput::default(),
             started: Instant::now(),
             wake_at,
             last_run: None,
@@ -94,7 +89,7 @@ impl Session {
         loop {
             match self.conn.from_game.try_recv() {
                 Ok(FromGame::Opened(open)) => {
-                    self.game_open = open;
+                    self.input.set_open(&self.ctx, open);
                     res.opened = Some(open);
                     self.wake_now();
                 }
@@ -103,8 +98,9 @@ impl Session {
                     self.wake_now();
                 }
                 Ok(FromGame::Input { modifiers, events }) => {
-                    self.input(modifiers, events);
-                    self.wake_now();
+                    if self.input.push(modifiers, events, self.native()) {
+                        self.wake_now();
+                    }
                 }
                 Ok(FromGame::Fps(n)) => {
                     if self.fps != Some(n) {
@@ -176,14 +172,63 @@ impl Session {
     /// Tell the game to open or close (the overlay's close button, Esc, a
     /// game asking for a dialog).
     pub fn set_open(&mut self, open: bool) {
-        if self.game_open != open {
-            self.game_open = open;
+        if self.input.set_open(&self.ctx, open) {
             self.conn.send(&ToGame::SetOpen(open));
             self.wake_now();
         }
     }
+}
 
-    fn input(&mut self, mods: u8, events: Vec<Input>) {
+// Pinned panels can still draw after the game has taken back input. Process
+// capture edges in wire order, even when a single poll ends up open again.
+#[derive(Default)]
+struct CapturedInput {
+    open: bool,
+    cancel_pointer: bool,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+}
+
+impl CapturedInput {
+    fn set_open(&mut self, ctx: &egui::Context, open: bool) -> bool {
+        if self.open == open {
+            return false;
+        }
+        self.open = open;
+        if !open {
+            self.events.clear();
+            self.modifiers = Modifiers::default();
+            // This context belongs only to the in-game renderer. Cancel
+            // held inputs without inventing a release that could click.
+            self.cancel_pointer |= ctx.input_mut(|i| {
+                let held = i.pointer.any_down();
+                i.keys_down.clear();
+                i.modifiers = Modifiers::default();
+                i.pointer = Default::default();
+                held
+            });
+            ctx.stop_dragging();
+            ctx.memory_mut(|m| m.stop_text_input());
+            egui::Popup::close_all(ctx);
+        }
+        true
+    }
+
+    fn take_events(&mut self) -> Vec<Event> {
+        // egui clears the previous click target in a pass with no held
+        // buttons. If we reopened before that pass, defer the first click.
+        if std::mem::take(&mut self.cancel_pointer)
+            && self.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
+        {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.events)
+    }
+
+    fn push(&mut self, mods: u8, events: Vec<Input>, ppp: f32) -> bool {
+        if !self.open {
+            return false;
+        }
         let m = Modifiers {
             alt: mods & wire::MOD_ALT != 0,
             ctrl: mods & wire::MOD_CTRL != 0,
@@ -195,7 +240,6 @@ impl Session {
             self.modifiers = m;
             self.events.push(Event::ModifiersChanged(m));
         }
-        let ppp = self.native();
         let pos = |x: f32, y: f32| Pos2::new(x / ppp, y / ppp);
         for e in events {
             match e {
@@ -229,6 +273,12 @@ impl Session {
                         }
                     }
                     if let Some(key) = key_from_vk(vk) {
+                        // egui recomputes repeat from its held keys. A hold
+                        // across capture loss must not become a submit, click or Back.
+                        // Text and arrow repeats stay available to editors.
+                        if down && repeat && matches!(key, Key::Escape | Key::BrowserBack | Key::Enter | Key::Space) {
+                            continue;
+                        }
                         self.events.push(Event::Key { key, physical_key: None, pressed: down, repeat, modifiers: m });
                     }
                 }
@@ -237,8 +287,11 @@ impl Session {
                 Input::Leave => self.events.push(Event::PointerGone),
             }
         }
+        true
     }
+}
 
+impl Session {
     /// Whether the UI should run now; if not yet, asks the main window to
     /// come back in time.
     fn due(&self, main: &egui::Context) -> bool {
@@ -262,7 +315,7 @@ impl Session {
                 self.conn.send(&ToGame::Frame { pixels_per_point: self.pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] });
                 self.sent_empty = true;
             }
-            self.events.clear();
+            self.input.events.clear();
             return;
         }
         if self.sent_empty {
@@ -281,7 +334,7 @@ impl Session {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h) / native)),
             time: Some(self.started.elapsed().as_secs_f64()),
             predicted_dt: 1.0 / 60.0,
-            events: std::mem::take(&mut self.events),
+            events: self.input.take_events(),
             focused: true,
             max_texture_side: Some(8192),
             ..Default::default()
@@ -290,6 +343,11 @@ impl Session {
         vp.native_pixels_per_point = Some(native);
         vp.focused = Some(true);
         vp.monitor_size = Some(Vec2::new(w, h) / native);
+        if !self.input.events.is_empty() {
+            // Only the single deferred batch above. Never wake a hidden overlay.
+            self.wake_now();
+            wake(main, Duration::from_millis(15));
+        }
         let mut out = self.ctx.run_ui(raw, ui);
         self.pixels_per_point = out.pixels_per_point;
         for c in &out.platform_output.commands {
@@ -400,6 +458,9 @@ fn key_from_vk(vk: u32) -> Option<Key> {
         0x30..=0x39 => Key::from_name(&char::from_u32(vk)?.to_string())?,
         0x41..=0x5A => Key::from_name(&char::from_u32(vk)?.to_string())?,
         0x70..=0x7B => Key::from_name(&format!("F{}", vk - 0x6F))?,
+        // Only an already delivered VK_BROWSER_BACK. Printable B is text,
+        // and the renderer has no ownership signal for a physical gamepad.
+        0xA6 => Key::BrowserBack,
         0xBA => Key::Semicolon,
         0xBB => Key::Equals,
         0xBC => Key::Comma,
@@ -418,6 +479,64 @@ fn key_from_vk(vk: u32) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_reopen_uses_only_the_new_input_batch() {
+        let ctx = egui::Context::default();
+        let mut input = CapturedInput::default();
+        let enter = Input::Key { vk: 0x0D, down: true, repeat: false };
+        assert!(!input.push(0, vec![enter.clone()], 1.0));
+        assert!(input.set_open(&ctx, true));
+        assert!(input.push(wire::MOD_CTRL, vec![Input::Paste("old".into()), enter.clone()], 1.0));
+        assert!(input.set_open(&ctx, false));
+        assert!(!input.push(0, vec![enter], 1.0));
+        assert!(input.set_open(&ctx, true));
+        assert!(input.push(0, vec![Input::Text("new".into())], 1.0));
+        assert!(!input.set_open(&ctx, true));
+        assert!(matches!(input.events.as_slice(), [Event::Text(t)] if t == "new"));
+        assert!(input.modifiers.is_none());
+    }
+
+    #[test]
+    fn renderer_close_cancels_drag_without_clicking_on_reopen() {
+        let ctx = egui::Context::default();
+        let mut input = CapturedInput::default();
+        let press = Input::Button { button: 0, down: true, x: 9.0, y: 8.0 };
+        input.set_open(&ctx, true);
+        input.push(wire::MOD_CTRL, vec![press.clone(), Input::Key { vk: 0x1B, down: true, repeat: false }], 1.0);
+        let raw = egui::RawInput { events: input.take_events(), ..Default::default() };
+        let _ = ctx.run_ui(raw, |_| {});
+        assert!(ctx.input(|i| i.pointer.any_down() && i.key_down(Key::Escape)));
+        input.set_open(&ctx, false);
+        assert!(ctx.input(|i| !i.pointer.any_down() && i.keys_down.is_empty() && i.modifiers.is_none()));
+        input.set_open(&ctx, true);
+        input.push(0, vec![press], 1.0);
+        assert!(input.take_events().is_empty());
+        let _ = ctx.run_ui(Default::default(), |ui| assert!(!ui.input(|i| i.pointer.any_click())));
+        assert!(matches!(input.take_events().as_slice(),
+            [Event::PointerMoved(_), Event::PointerButton { pressed: true, .. }]));
+        assert!(input.take_events().is_empty());
+    }
+
+    #[test]
+    fn renderer_back_only_accepts_an_explicit_fresh_navigation_key() {
+        let ctx = egui::Context::default();
+        let mut input = CapturedInput::default();
+        input.set_open(&ctx, true);
+        let key = |vk, down, repeat| Input::Key { vk, down, repeat };
+        input.push(0, vec![
+            key(0x42, true, false), Input::Text("b".into()),
+            key(0xC4, true, false), // VK_GAMEPAD_B has no exclusive owner on this wire.
+            key(0x1B, true, true), key(0xA6, true, true),
+            key(0x0D, true, true), key(0x20, true, true),
+            key(0xA6, true, false), key(0xA6, false, false),
+        ], 1.0);
+        assert!(matches!(input.take_events().as_slice(), [
+            Event::Key { key: Key::B, pressed: true, .. }, Event::Text(t),
+            Event::Key { key: Key::BrowserBack, pressed: true, .. },
+            Event::Key { key: Key::BrowserBack, pressed: false, .. },
+        ] if t == "b"));
+    }
 
     #[test]
     fn keys() {

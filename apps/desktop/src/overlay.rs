@@ -1613,10 +1613,22 @@ fn take_overlay_back(ctx: &egui::Context, nested: bool) -> bool {
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) && !nested
 }
 
-fn discard_passive_keys(events: &mut Vec<egui::Event>) {
-    events.retain(|e| !matches!(e,
-        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
-    ));
+fn discard_passive_keys(events: &mut Vec<egui::Event>, accepting: bool) {
+    use egui::Event;
+    // A focus loss and regain can share one pass. Keep releases, but
+    // accept commands only after the last loss has been followed by focus.
+    let mut lost = events.iter().filter(|e| matches!(e, Event::WindowFocused(false))).count();
+    let mut ready = accepting && lost == 0;
+    events.retain(|e| {
+        match e {
+            Event::WindowFocused(false) => lost -= 1,
+            Event::WindowFocused(true) => ready = accepting && lost == 0,
+            Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_)
+            | Event::Ime(_) | Event::Copy | Event::Cut => return ready,
+            _ => {}
+        }
+        true
+    });
 }
 
 // Map back events already delivered to this viewport. Never treat the
@@ -1667,10 +1679,8 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     let popup = active && egui::Popup::is_any_open(&ctx);
     let nested = popup || ctx.memory(|m| m.top_modal_layer().is_some()) || app.overlay.group_ui.modal.is_some();
     let dedicated = capture.is_some() || ctx.viewport_id() == overlay_viewport();
-    if !active && dedicated {
-        // A final input batch can arrive with Opened(false). Pinned panels
-        // still draw, but a stale Enter must not send a chat on focus loss.
-        ctx.input_mut(|i| discard_passive_keys(&mut i.events));
+    if dedicated {
+        ctx.input_mut(|i| discard_passive_keys(&mut i.events, active && i.focused));
     }
     let exit = active && ctx.input_mut(|input| {
         let close = input.viewport().close_requested();
@@ -2998,12 +3008,32 @@ mod overlay_return_tests {
         }
         let mut events = vec![
             key(Key::Enter, false), egui::Event::Text("fixture".into()),
-            egui::Event::Paste("fixture".into()), release, egui::Event::WindowFocused(false),
+            egui::Event::Paste("fixture".into()), egui::Event::Copy, egui::Event::Cut,
+            release, egui::Event::WindowFocused(false),
         ];
-        discard_passive_keys(&mut events);
+        discard_passive_keys(&mut events, false);
         assert!(matches!(events.as_slice(), [
             egui::Event::Key { pressed: false, .. }, egui::Event::WindowFocused(false),
         ]));
+    }
+
+    #[test]
+    fn overlay_focus_handoff_preserves_only_new_commands() {
+        use egui::Event;
+        let mut events = vec![
+            key(Key::Enter, false), Event::WindowFocused(false), Event::WindowFocused(true),
+            key(Key::BrowserBack, false), Event::WindowFocused(false), Event::Cut,
+            Event::WindowFocused(true), Event::Text("b".into()), key(Key::Escape, false),
+        ];
+        discard_passive_keys(&mut events, true);
+        assert!(matches!(events.as_slice(), [
+            Event::WindowFocused(false), Event::WindowFocused(true),
+            Event::WindowFocused(false), Event::WindowFocused(true),
+            Event::Text(s), Event::Key { key: Key::Escape, .. },
+        ] if s == "b"));
+        let mut unfocused = vec![key(Key::Enter, false), Event::Paste("old".into())];
+        discard_passive_keys(&mut unfocused, false);
+        assert!(unfocused.is_empty());
     }
 
     #[test]

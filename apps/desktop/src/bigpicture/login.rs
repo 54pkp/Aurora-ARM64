@@ -312,7 +312,9 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 true
             }
             LoginScreen::ConnectionError => {
-                app.login.connection_error = None;
+                if let Some(err) = app.login.connection_error.clone() {
+                    crate::offline_ui::choose_connection(app, &err, crate::offline_ui::ConnectionChoice::Back);
+                }
                 true
             }
             LoginScreen::Form if !app.saved.is_empty() => {
@@ -342,13 +344,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             return;
         }
     }
-    if screen_kind == LoginScreen::Form
-        && phase == Phase::LoggedOut
-        && !app.login.qr_requested
-        && !app.login.qr_failed
-    {
-        app.login.qr_requested = true;
-        app.client.send(Command::LoginQr);
+    if screen_kind == LoginScreen::Form && let Some(cmd) = app.login.request_qr(&phase, false) {
+        app.client.send(cmd);
     }
 
     let mut dir: Option<Dir> = None;
@@ -485,7 +482,12 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::ConnectionError => draw_connection_error(bp, ui, &mut f),
         LoginScreen::Splash => draw_splash(bp, ui, &mut f),
         LoginScreen::Saved => draw_saved(bp, ui, &mut f),
-        LoginScreen::Form => draw_form(bp, ui, &mut f, &phase),
+        LoginScreen::Form => {
+            // The side-by-side card and the saved-account row must both fit.
+            // Leave the system bars, hints and keyboard at their chosen scale.
+            f.s = login_form_scale(view.width() - 2.0 * pad, view.height(), s);
+            draw_form(bp, ui, &mut f, &phase)
+        }
     };
 
     if !f.app.login.bp_osk_open {
@@ -1044,118 +1046,158 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard])
 
 // ---------- 3. Connection error ----------
 
-fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
-    let Some(err) = f.app.login.connection_error.clone() else { return None };
-    let s = f.s;
-    let p = ui.painter().clone();
-    let col_w = (f.view.width() - 2.0 * f.pad).min(820.0 * s);
-    let who = f.app.saved.iter().find(|a| a.account_name == err.account).cloned();
+/// Measure in unscaled points, including translated pill widths, before
+/// centering. Otherwise a stacked action row can fall outside the focus clip.
+fn recovery_layout(width: f32, height: f32, scale: f32, widths: &[f32]) -> (bool, f32, f32, f32) {
+    let total = widths.iter().sum::<f32>() + 16.0 * widths.len().saturating_sub(1) as f32;
+    let stacked = total * scale > width.min(980.0 * scale);
+    let rows = if stacked { widths.len() } else { 1 };
+    let buttons = if stacked { widths.iter().copied().fold(360.0_f32, f32::max) } else { total };
+    let content = 198.0 + rows as f32 * 68.0 + 94.0;
+    let s = scale.min(width / buttons.max(480.0)).min(height / content);
+    (stacked, s, buttons * s, content * s)
+}
 
-    let mut y = f.view.center().y - 170.0 * s;
-    y = y.max(f.view.top() + 20.0 * s);
+struct RecoveryControls {
+    scale: f32,
+    top: f32,
+    buttons: Vec<Rect>,
+    notice: Rect,
+}
 
-    p.text(pos2(f.view.center().x, y), Align2::CENTER_TOP, icons::PLUGS, w::font(52.0 * s), f.t.away);
-    y += 62.0 * s;
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Connection error"), w::font_bold(34.0 * s), f.t.text, col_w);
-    y += 44.0 * s;
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Aurora can't reach the Steam servers right now."), w::font(20.0 * s), f.t.text_dim, col_w);
-    y += 28.0 * s;
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &crate::login::login_error_text(&err.message), w::font(16.0 * s), f.t.text_faint, col_w);
-    y += 34.0 * s;
-
-    if let Some(acc) = &who {
-        let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
-        let nw = paint::text_width(&p, name, w::font_semibold(20.0 * s));
-        let av_sz = 48.0 * s;
-        let row_w = av_sz + 14.0 * s + nw;
-        let ax = f.view.center().x - row_w * 0.5;
-        let av_r = Rect::from_min_size(pos2(ax, y), vec2(av_sz, av_sz));
-        if !w::paint_cover(ui, av_r, &model::art::avatar(acc.avatar_hash.as_deref()), paint::radius(av_sz * 0.5)) {
-            p.circle_filled(av_r.center(), av_sz * 0.5, f.t.raised);
+fn recovery_controls(view: Rect, width: f32, scale: f32, widths: &[f32]) -> RecoveryControls {
+    let (stacked, s, row_w, total_h) = recovery_layout(width, view.height().max(1.0), scale, widths);
+    let top = view.center().y - total_h * 0.5;
+    let mut x = view.center().x - row_w * 0.5;
+    let mut y = top + 198.0 * s;
+    let mut buttons = Vec::with_capacity(widths.len());
+    for natural in widths {
+        let bw = if stacked { row_w } else { *natural * s };
+        buttons.push(Rect::from_min_size(pos2(x, y), vec2(bw, 56.0 * s)));
+        if stacked {
+            y += 68.0 * s;
+        } else {
+            x += bw + 16.0 * s;
         }
-        p.text(pos2(av_r.right() + 14.0 * s, av_r.center().y), Align2::LEFT_CENTER, name, w::font_semibold(20.0 * s), f.t.text);
-        y += av_sz + 24.0 * s;
     }
+    if !stacked {
+        y += 68.0 * s;
+    }
+    let col_w = width.min(980.0 * s);
+    let notice = Rect::from_min_size(pos2(view.center().x - col_w * 0.5, y), vec2(col_w, 78.0 * s));
+    RecoveryControls { scale: s, top, buttons, notice }
+}
 
-    let retry_w = paint::pill_width(ui, true, t!("Retry connection"), s);
-    let offline_w = paint::pill_width(ui, true, t!("Start in offline mode"), s);
-    let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s);
-    let gap = 16.0 * s;
-    let total_w = retry_w + offline_w + cancel_w + gap * 2.0;
-    let btn_h = 56.0 * s;
+fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
+    use crate::offline_ui::ConnectionChoice as Choice;
+    let err = f.app.login.connection_error.clone()?;
+    let scope = (f.app.login.saved_focus, err.offline_ready);
+    let retry = if err.offline_ready { Kind::Secondary } else { Kind::Primary };
+    let mut buttons = vec![
+        (err_retry_id(), Some(icons::REFRESH), t!("Retry connection"), retry, Choice::Retry),
+    ];
+    if err.offline_ready {
+        buttons.push((err_offline_id(), Some(icons::PLUGS), t!("Start in offline mode"), Kind::Primary, Choice::Offline));
+    }
+    buttons.push((err_cancel_id(), None, t!("Cancel"), Kind::Secondary, Choice::Back));
 
-    let mut retry = false;
-    let mut offline = false;
-    let mut cancel = false;
+    let widths: Vec<_> = buttons.iter().map(|(_, icon, label, _, _)| {
+        paint::pill_width(ui, icon.is_some(), label, f.s) / f.s
+    }).collect();
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let layout = recovery_controls(f.view, width, f.s, &widths);
+    let s = layout.scale;
+    let col_w = layout.notice.width();
+    let p = ui.painter().clone();
+    let cx = f.view.center().x;
+    let at = |line: f32| pos2(cx, layout.top + line * s);
+    p.text(at(0.0), Align2::CENTER_TOP, icons::PLUGS, w::font(40.0 * s), f.t.away);
+    paint::line(&p, at(50.0), Align2::CENTER_TOP, t!("Connection error"), w::font_bold(30.0 * s), f.t.text, col_w);
+    let subtitle = t!("Aurora can't reach the Steam servers right now.");
+    let font = w::font(18.0 * s);
+    let sw = paint::text_width(&p, subtitle, font.clone()).min(col_w);
+    paint::wrapped(&p, at(90.0) - vec2(sw * 0.5, 0.0), subtitle, font, f.t.text_dim, sw, 2);
+    paint::line(&p, at(136.0), Align2::CENTER_TOP, &crate::login::login_error_text(&err.message), w::font(15.0 * s), f.t.text_faint, col_w);
+    let who = f.app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(&err.account));
+    let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
+    paint::line(&p, at(161.0), Align2::CENTER_TOP, name, w::font_semibold(20.0 * s), f.t.text, col_w);
 
-    if total_w <= col_w {
-        let mut bx = f.view.center().x - total_w * 0.5;
-        if pill_btn(bp, ui, f, err_retry_id(), Rect::from_min_size(pos2(bx, y), vec2(retry_w, btn_h)), Some(icons::REFRESH), t!("Retry connection"), if err.offline_ready { Kind::Secondary } else { Kind::Primary }) {
-            retry = true;
+    let mut choice = None;
+    for ((id, icon, label, kind, action), rect) in buttons.into_iter().zip(layout.buttons) {
+        let hit = bp.focus.item(ui, id.with(scope), rect, f.view, Place::Page);
+        let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, s, None);
+        if hit.focused {
+            bp.focus.ring_around(shown, shown.height() * 0.5);
         }
-        bx += retry_w + gap;
-        if pill_btn(bp, ui, f, err_offline_id(), Rect::from_min_size(pos2(bx, y), vec2(offline_w, btn_h)), Some(icons::PLUGS), t!("Start in offline mode"), if err.offline_ready { Kind::Primary } else { Kind::Muted }) && err.offline_ready {
-            offline = true;
+        if hit.activated && !bp.focus.moved {
+            choice = Some(action);
         }
-        bx += offline_w + gap;
-        if pill_btn(bp, ui, f, err_cancel_id(), Rect::from_min_size(pos2(bx, y), vec2(cancel_w, btn_h)), None, t!("Cancel"), Kind::Secondary) {
-            cancel = true;
-        }
-        y += btn_h + 24.0 * s;
-    } else {
-        let bw = col_w.min(360.0 * s);
-        let bx = f.view.center().x - bw * 0.5;
-        if pill_btn(bp, ui, f, err_retry_id(), Rect::from_min_size(pos2(bx, y), vec2(bw, btn_h)), Some(icons::REFRESH), t!("Retry connection"), if err.offline_ready { Kind::Secondary } else { Kind::Primary }) {
-            retry = true;
-        }
-        y += btn_h + 12.0 * s;
-        if pill_btn(bp, ui, f, err_offline_id(), Rect::from_min_size(pos2(bx, y), vec2(bw, btn_h)), Some(icons::PLUGS), t!("Start in offline mode"), if err.offline_ready { Kind::Primary } else { Kind::Muted }) && err.offline_ready {
-            offline = true;
-        }
-        y += btn_h + 12.0 * s;
-        if pill_btn(bp, ui, f, err_cancel_id(), Rect::from_min_size(pos2(bx, y), vec2(bw, btn_h)), None, t!("Cancel"), Kind::Secondary) {
-            cancel = true;
-        }
-        y += btn_h + 20.0 * s;
     }
 
     if err.offline_ready {
-        let auto_lbl = t!("Next time, start in offline mode by itself when Steam can't be reached");
-        let row_w = col_w.min(720.0 * s);
-        let row_r = Rect::from_min_size(pos2(f.view.center().x - row_w * 0.5, y), vec2(row_w, 48.0 * s));
-        let hit = bp.focus.item(ui, err_auto_id(), row_r, f.view, Place::Page);
+        let row_r = layout.notice;
+        let hit = bp.focus.item(ui, err_auto_id().with(scope), row_r, f.view, Place::Page);
         p.rect_filled(row_r, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, 0.4 + 0.5 * hit.glow));
         let check_r = Rect::from_center_size(pos2(row_r.left() + 26.0 * s, row_r.center().y), vec2(26.0 * s, 26.0 * s));
         p.rect_filled(check_r, paint::radius(7.0 * s), if f.app.prefs.auto_offline { f.t.accent } else { f.t.surface });
-        p.rect_stroke(check_r, paint::radius(7.0 * s), Stroke::new(1.5 * s, if f.app.prefs.auto_offline { f.t.accent } else { f.t.border }), StrokeKind::Inside);
+        p.rect_stroke(check_r, paint::radius(7.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
         if f.app.prefs.auto_offline {
-            p.text(check_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font_bold(15.0 * s), f.t.on_accent);
+            p.text(check_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * s), f.t.on_accent);
         }
-        paint::line(&p, pos2(check_r.right() + 14.0 * s, row_r.center().y), Align2::LEFT_CENTER, auto_lbl, w::font(17.0 * s), f.t.text_dim, row_r.width() - 68.0 * s);
+        let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
+        let width = (col_w - 68.0 * s).max(1.0);
+        let font = w::font(17.0 * s);
+        let height = p.layout(label.to_string(), font.clone(), f.t.text_dim, width).size().y.min(66.0 * s);
+        paint::wrapped(&p, pos2(check_r.right() + 14.0 * s, row_r.center().y - height * 0.5), label, font, f.t.text_dim, width, 3);
         if hit.focused {
             bp.focus.ring_around(row_r, 12.0 * s);
         }
-        if hit.activated {
+        if hit.activated && !bp.focus.moved && choice.is_none() {
             f.app.prefs.auto_offline = !f.app.prefs.auto_offline;
         }
     } else {
-        paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Offline mode needs one online sign-in on this PC first."), w::font(17.0 * s), f.t.text_faint, col_w);
+        let label = t!("Offline mode needs one online sign-in on this PC first.");
+        let font = w::font(17.0 * s);
+        let width = paint::text_width(&p, label, font.clone()).min(col_w);
+        paint::wrapped(&p, pos2(cx - width * 0.5, layout.notice.top()), label, font, f.t.text_faint, width, 3);
     }
 
-    if retry || offline {
-        f.app.login.connection_error = None;
-        f.app.login.signing_in = Some(err.account.clone());
-        f.app.client.send(if offline {
-            Command::StartOffline { account: err.account }
-        } else {
-            Command::LoginSaved { account: err.account }
+    if let Some(choice) = choice {
+        crate::offline_ui::choose_connection(f.app, &err, choice);
+    }
+    Some(if err.offline_ready { err_offline_id() } else { err_retry_id() }.with(scope))
+}
+
+#[cfg(test)]
+#[test]
+fn connection_recovery_keeps_back_reachable_with_long_labels() {
+    let ctx = egui::Context::default();
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(772.0, 364.0));
+    let layout = recovery_controls(view, view.width(), 1.35, &[412.0, 468.0, 176.0]);
+    assert!(view.contains_rect(layout.notice));
+    let mut focus = super::focus::Focus::default();
+    let ids = [err_retry_id(), err_offline_id(), err_cancel_id()];
+    focus.current = Some(ids[0]);
+    for (dir, press, target) in [
+        (None, false, ids[0]), (Some(Dir::Down), false, ids[1]),
+        (Some(Dir::Down), false, ids[2]), (None, true, ids[2]),
+    ] {
+        let mut selected = None;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            focus.begin(ui, dir, press);
+            for (id, &rect) in ids.into_iter().zip(&layout.buttons) {
+                assert!(view.contains_rect(rect));
+                if focus.item(ui, id, rect, view, Place::Page).activated {
+                    selected = Some(id);
+                }
+            }
+            focus.item(ui, err_auto_id(), layout.notice, view, Place::Page);
+            focus.end(&ids, exit_bp_id());
         });
-    } else if cancel {
-        f.app.login.connection_error = None;
-        f.app.state.last_error = None;
+        output.textures_delta.clear();
+        assert_eq!(focus.current, Some(target));
+        assert_eq!(selected, press.then_some(ids[2]));
     }
-
-    Some(if err.offline_ready { err_offline_id() } else { err_retry_id() })
 }
 
 // ---------- 4. Signing-in splash ----------
@@ -1175,7 +1217,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     match &who {
         Some(acc) => {
             let av_r = Rect::from_center_size(pos2(f.view.center().x, y + 48.0 * s), vec2(96.0 * s, 96.0 * s));
-            if f.app.login.offline_once.protected() || !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(48.0 * s)) {
+            if f.app.login.loading_offline || !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(48.0 * s)) {
                 p.circle_filled(av_r.center(), 48.0 * s, f.t.raised);
             }
             p.circle_stroke(av_r.center(), 50.0 * s, Stroke::new(2.5 * s, f.t.accent));
@@ -1428,35 +1470,9 @@ fn saved_account_grid_visits_hidden_rows_before_the_fixed_header() {
 
 // ---------- 6. Sign-in form + QR ----------
 
-// LoginFailed currently carries display text only. Recognize specific engine
-// messages for presentation, never echo transport details or infer permission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QrFailure {
-    Expired,
-    Connection,
-    FirstConnection,
-    Other,
-}
-
-fn qr_failure(message: Option<&str>, has_saved: bool) -> QrFailure {
-    let text = message.unwrap_or_default();
-    // EResult::describe can append an optional parenthesized detail.
-    let reason = text.split_once(" (").map_or(text, |(reason, _)| reason);
-    if reason == "The login session expired, try again" {
-        QrFailure::Expired
-    } else if matches!(reason, "request timed out" | "disconnected from Steam"
-        | "no Steam servers available" | "Steam is temporarily unavailable" | "Server busy, try again")
-        || ["websocket: ", "http: ", "io: "].iter().any(|prefix| text.starts_with(prefix))
-    {
-        if has_saved { QrFailure::Connection } else { QrFailure::FirstConnection }
-    } else {
-        QrFailure::Other
-    }
-}
-
 #[cfg(test)]
 mod qr_failure_tests {
-    use super::{QrFailure, qr_failure};
+    use crate::login::{QrFailure, qr_failure};
 
     #[test]
     fn no_saved_sign_in_and_no_connection_never_claim_expiry() {
@@ -1475,11 +1491,28 @@ mod qr_failure_tests {
         for has_saved in [false, true] {
             assert_eq!(qr_failure(Some("The login session expired, try again"), has_saved), QrFailure::Expired);
             assert_eq!(qr_failure(Some("The login session expired, try again (detail)"), has_saved), QrFailure::Expired);
-            for msg in [None, Some(""), Some("Login cancelled"), Some("Unknown failure"), Some("The login session expired, try again later")] {
+            assert_eq!(qr_failure(Some("Login cancelled"), has_saved), QrFailure::Cancelled);
+            for msg in [None, Some(""), Some("Unknown failure"), Some("The login session expired, try again later")] {
                 assert_eq!(qr_failure(msg, has_saved), QrFailure::Other);
             }
         }
     }
+}
+
+fn login_form_scale(width: f32, height: f32, requested: f32) -> f32 {
+    // 360 + 48 + 320 for fields, gap, QR. The last button ends at 404
+    // with an error row. Keep a little room for the focus ring.
+    requested.min(width.max(1.0) / 740.0).min(height.max(1.0) / 416.0)
+}
+
+#[cfg(test)]
+#[test]
+fn qr_form_fits_refresh_and_saved_account_buttons_in_short_views() {
+    for (w, h, requested) in [(772.0, 364.0, 1.35), (640.0, 320.0, 1.0), (1184.0, 648.0, 1.0)] {
+        let s = login_form_scale(w, h, requested);
+        assert!(s <= requested && 728.0 * s <= w && 404.0 * s < h);
+    }
+    assert_eq!(login_form_scale(1184.0, 648.0, 1.0), 1.0);
 }
 
 fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> Option<Id> {
@@ -1563,7 +1596,10 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     y += 56.0 * s + 16.0 * s;
 
     // Secondary action row: Keyboard toggle + Saved accounts.
-    let kbd_w = (paint::text_width(&p, t!("Keyboard"), w::font_semibold(17.0 * s)) + 38.0 * s).max(140.0 * s);
+    let mut kbd_w = (paint::text_width(&p, t!("Keyboard"), w::font_semibold(17.0 * s)) + 38.0 * s).max(140.0 * s);
+    if !f.app.saved.is_empty() {
+        kbd_w = kbd_w.min(form_w * 0.45);
+    }
     let kbd_r = Rect::from_min_size(pos2(left, y), vec2(kbd_w, 44.0 * s));
     if compact_btn(bp, ui, f, form_osk_btn_id(), kbd_r, None, t!("Keyboard"), osk_open) {
         f.app.login.bp_osk_open = !f.app.login.bp_osk_open;
@@ -1572,7 +1608,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         }
     }
     if !f.app.saved.is_empty() {
-        let saved_w = (paint::text_width(&p, t!("Saved accounts"), w::font_semibold(17.0 * s)) + 44.0 * s).max(180.0 * s);
+        let saved_w = (paint::text_width(&p, t!("Saved accounts"), w::font_semibold(17.0 * s)) + 44.0 * s)
+            .max(180.0 * s).min(form_w - kbd_w - 12.0 * s);
         let saved_r = Rect::from_min_size(pos2(kbd_r.right() + 12.0 * s, y), vec2(saved_w, 44.0 * s));
         if compact_btn(bp, ui, f, form_saved_btn_id(), saved_r, Some(icons::USERS), t!("Saved accounts"), false) {
             if let Some(cmd) = f.app.login.back_to_saved() {
@@ -1592,36 +1629,36 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     paint::line(&p, pos2(card_r.center().x, card_r.top() + 24.0 * s), Align2::CENTER_TOP, t!("Or sign in with QR"), w::font_semibold(19.0 * s), f.t.text, qr_col_w - 24.0 * s);
     let qr_side = 224.0 * s;
     let qr_r = Rect::from_center_size(pos2(card_r.center().x, card_r.top() + 58.0 * s + qr_side * 0.5), vec2(qr_side, qr_side));
-    match phase {
-        Phase::Qr(url) => crate::login::draw_qr(ui, &mut f.app.login.qr_cache, url, qr_r),
-        _ if f.app.login.qr_failed => {
+    let issue = f.app.login.qr.failure();
+    match issue {
+        Some(reason) => {
             p.rect_filled(qr_r, paint::radius(14.0 * s), f.t.surface);
-            let issue = qr_failure(f.app.state.last_error.as_deref(), !f.app.saved.is_empty());
-            let (title, detail) = match issue {
-                QrFailure::Expired => (t!("This code has expired"), None),
-                QrFailure::FirstConnection => (t!("Connection error"), Some(t!("Offline mode needs one online sign-in on this PC first."))),
-                QrFailure::Connection => (t!("Connection error"), Some(t!("Aurora can't reach the Steam servers right now."))),
-                QrFailure::Other => (t!("Something went wrong"), None),
-            };
+            let (title, detail) = reason.labels();
             let center = qr_r.center() - vec2(0.0, if detail.is_some() { 38.0 * s } else { 0.0 });
             let icon = if detail.is_some() { icons::PLUGS } else { icons::QR };
             p.text(center - vec2(0.0, 18.0 * s), Align2::CENTER_CENTER, icon, w::font(44.0 * s), f.t.text_faint);
-            paint::line(&p, center + vec2(0.0, 24.0 * s), Align2::CENTER_CENTER, title, w::font_medium(15.0 * s), f.t.text_dim, qr_side - 20.0 * s);
+            let font = w::font_medium(15.0 * s);
+            let width = paint::text_width(&p, title, font.clone()).min(qr_side - 20.0 * s);
+            paint::wrapped(&p, center + vec2(-width * 0.5, 12.0 * s), title, font, f.t.text_dim, width, 2);
             if let Some(text) = detail {
-                let at = pos2(qr_r.left() + 12.0 * s, qr_r.center().y + 6.0 * s);
+                let at = pos2(qr_r.left() + 12.0 * s, qr_r.center().y + 18.0 * s);
                 paint::wrapped(&p, at, text, w::font(15.0 * s), f.t.text_dim, qr_side - 24.0 * s, 4);
             }
         }
-        _ => paint::skeleton(ui, &f.t, qr_r, paint::radius(14.0 * s)),
+        None if f.app.login.qr.visible(phase) => {
+            crate::login::draw_qr(ui, &f.app.login.qr, qr_r);
+        }
+        None => paint::skeleton(ui, &f.t, qr_r, paint::radius(14.0 * s)),
     }
 
-    if f.app.login.qr_failed {
-        let ref_w = paint::pill_width(ui, true, t!("Get a new code"), s).min(qr_col_w - 32.0 * s);
-        let ref_r = Rect::from_center_size(pos2(card_r.center().x, qr_r.bottom() + 42.0 * s), vec2(ref_w, 46.0 * s));
-        if pill_btn(bp, ui, f, form_qr_refresh_id(), ref_r, Some(icons::REFRESH), t!("Get a new code"), Kind::Secondary) {
-            f.app.login.qr_failed = false;
+    if issue.is_some() && !f.app.login.submitted {
+        let ref_r = Rect::from_center_size(pos2(card_r.center().x, qr_r.bottom() + 42.0 * s), vec2(qr_col_w - 32.0 * s, 46.0 * s));
+        if compact_btn(bp, ui, f, form_qr_refresh_id(), ref_r, Some(icons::REFRESH), t!("Get a new code"), false)
+            && !bp.focus.moved && let Some(cmd) = f.app.login.request_qr(phase, true)
+        {
+            f.app.client.send(cmd);
         }
-    } else {
+    } else if f.app.login.qr.visible(phase) {
         paint::wrapped(
             &p,
             pos2(card_r.left() + 24.0 * s, qr_r.bottom() + 18.0 * s),

@@ -18,6 +18,14 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
+    /// Compare the visible choice and the exact import payload. An icon
+    /// refresh alone does not change the program the player selected.
+    pub fn same_import(&self, current: &Self) -> bool {
+        self.app_id == current.app_id && self.name == current.name
+            && self.hidden == current.hidden && self.exe == current.exe
+            && self.start_dir == current.start_dir && self.launch_options == current.launch_options
+    }
+
     /// The name to show: Steam names games added from a file after the
     /// file (`Game.exe`), so the extension goes.
     pub fn display_name(&self) -> String {
@@ -65,7 +73,7 @@ fn same_launch(a: &Shortcut, b: &Shortcut) -> bool {
     a.exe == b.exe && a.launch_options == b.launch_options && norm_dir(&a.start_dir) == norm_dir(&b.start_dir)
 }
 
-fn normalize_shortcuts(items: Vec<Shortcut>) -> Vec<Shortcut> {
+fn distinct_launches(items: Vec<Shortcut>) -> Vec<Shortcut> {
     let mut out: Vec<Shortcut> = Vec::new();
     for s in items {
         if let Some(existing) = out.iter_mut().find(|o| o.app_id == s.app_id && same_launch(o, &s)) {
@@ -78,18 +86,28 @@ fn normalize_shortcuts(items: Vec<Shortcut>) -> Vec<Shortcut> {
             out.push(s);
         }
     }
+    out
+}
+
+fn normalize_shortcuts(items: Vec<Shortcut>) -> Vec<Shortcut> {
+    let mut out = distinct_launches(items);
     let mut id_counts = std::collections::HashMap::<u32, usize>::new();
     for s in &out {
         if s.app_id != 0 {
             *id_counts.entry(s.app_id).or_insert(0) += 1;
         }
     }
+    if id_counts.values().all(|&count| count == 1) {
+        return out;
+    }
     for s in &mut out {
         if s.app_id != 0 && id_counts.get(&s.app_id).copied().unwrap_or(0) > 1 {
             s.app_id = 0;
         }
     }
-    out
+    // Clearing a reused ID can create another copy of an ID-less row.
+    // Keep distinct launcher profiles and combine visibility conservatively.
+    distinct_launches(out)
 }
 
 /// Match launch::shell_words and UserOptions::parse. Only a complete word
@@ -475,6 +493,26 @@ mod tests {
         assert!(super::merge_launch_options("--flag %COMMAND%", "--lang=de").is_none());
         assert!(super::split_exe("\"/games/not closed").is_none());
         assert!(super::split_exe("\"/games/run\"suffix").is_none());
+    }
+
+    #[test]
+    fn cleared_shortcut_ids_do_not_duplicate_an_existing_profile() {
+        let row = |app_id, args: &str, hidden| super::Shortcut {
+            name: "Demo".into(), exe: "/mock/launcher".into(), start_dir: "/mock/games".into(),
+            launch_options: args.into(), app_id, hidden, ..Default::default()
+        };
+        for mut entries in [
+            vec![row(44, "one", false), row(44, "two", false), row(0, "one", true)],
+            vec![row(0, "one", true), row(44, "two", false), row(44, "one", false)],
+        ] {
+            entries.push(row(55, "one", false));
+            let rows = super::normalize_shortcuts(entries);
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().any(|s| s.app_id == 55 && !s.hidden));
+            assert!(rows.iter().any(|s| s.app_id == 0 && s.launch_options == "one" && s.hidden));
+            assert!(rows.iter().any(|s| s.app_id == 0 && s.launch_options == "two" && !s.hidden));
+            assert_eq!(super::normalize_shortcuts(rows.clone()), rows);
+        }
     }
 
     #[test]

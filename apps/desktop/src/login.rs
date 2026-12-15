@@ -64,6 +64,80 @@ impl OfflineOnce {
     }
 }
 
+// LoginFailed currently carries display text only. Recognize specific engine
+// messages for presentation, never echo transport details or infer permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QrFailure {
+    Expired,
+    Connection,
+    FirstConnection,
+    Other,
+    Cancelled,
+    Unreadable,
+}
+
+pub(crate) fn qr_failure(message: Option<&str>, has_saved: bool) -> QrFailure {
+    let text = message.unwrap_or_default();
+    // EResult::describe can append an optional parenthesized detail.
+    let reason = text.split_once(" (").map_or(text, |(reason, _)| reason);
+    if reason == "Login cancelled" {
+        QrFailure::Cancelled
+    } else if reason == "The login session expired, try again" {
+        QrFailure::Expired
+    } else if matches!(reason, "request timed out" | "disconnected from Steam"
+        | "no Steam servers available" | "Steam is temporarily unavailable" | "Server busy, try again")
+        || ["websocket: ", "http: ", "io: "].iter().any(|prefix| text.starts_with(prefix))
+    {
+        if has_saved { QrFailure::Connection } else { QrFailure::FirstConnection }
+    } else {
+        QrFailure::Other
+    }
+}
+
+impl QrFailure {
+    pub(crate) fn labels(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Expired => (t!("This code has expired"), None),
+            Self::FirstConnection => (t!("Connection error"), Some(t!("Offline mode needs one online sign-in on this PC first."))),
+            Self::Connection => (t!("Connection error"), Some(t!("Aurora can't reach the Steam servers right now."))),
+            Self::Cancelled => (t!("Login cancelled"), None),
+            Self::Unreadable => (t!("Unable to display the QR code."), None),
+            Self::Other => (t!("Something went wrong"), None),
+        }
+    }
+}
+
+/// Store only the current raster in the form. The challenge string already
+/// belongs to the client phase and must not be copied into widget state.
+#[derive(Default)]
+pub(crate) enum LoginQr {
+    #[default]
+    Idle,
+    Waiting,
+    Ready { dark: Vec<bool>, width: usize },
+    // A local rendering failure leaves the engine polling; Back must cancel it.
+    Unreadable,
+    Failed(QrFailure),
+}
+
+impl LoginQr {
+    fn active(&self) -> bool {
+        matches!(self, Self::Waiting | Self::Ready { .. } | Self::Unreadable)
+    }
+
+    pub(crate) fn visible(&self, phase: &Phase) -> bool {
+        matches!((self, phase), (Self::Ready { .. }, Phase::Qr(_)))
+    }
+
+    pub(crate) fn failure(&self) -> Option<QrFailure> {
+        match self {
+            Self::Failed(reason) => Some(*reason),
+            Self::Unreadable => Some(QrFailure::Unreadable),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LoginForm {
     pub account: String,
@@ -76,11 +150,12 @@ pub struct LoginForm {
     /// The last failure came from a password attempt (show its error even after
     /// the background QR refresh clears `state.last_error`).
     pub(crate) password_error: Option<String>,
-    pub(crate) qr_requested: bool,
-    pub(crate) qr_failed: bool,
-    pub(crate) qr_cache: Option<(String, Vec<bool>, usize)>,
+    pub(crate) qr: LoginQr,
     /// Saved account being signed in (for the splash).
     pub signing_in: Option<String>,
+    /// Covers both a one-time choice and ordinary offline recovery. This
+    /// affects the pending UI only, never the stored offline preference.
+    pub(crate) loading_offline: bool,
     /// A saved login couldn't reach Steam ("Connection error").
     pub connection_error: Option<crate::offline_ui::ConnectionError>,
     /// Which field receives desktop OSK / Big Picture login text input.
@@ -143,12 +218,16 @@ impl LoginForm {
         }
         match event {
             Event::LoginCancelled => false,
+            // Auth polling can also supply a replacement challenge for a form login.
+            Event::QrChallenge { .. } => {
+                (self.qr.active() || self.submitted) && self.signing_in.is_none() && self.connection_error.is_none()
+            }
             // Auto-login, Retry and remembered offline mode use the regular
             // saved path. Check those results before State::apply too.
             Event::LoggedIn { steam_id, account } if self.signing_in.is_some() => {
                 self.awaiting_saved(account) && self.saved_focus.is_none_or(|owner| owner == *steam_id)
             }
-            Event::ConnectionError { account, .. } => self.awaiting_saved(account),
+            Event::ConnectionError { account, .. } => !self.loading_offline && self.awaiting_saved(account),
             _ => true,
         }
     }
@@ -173,13 +252,15 @@ impl LoginForm {
         self.signing_in = Some(account.clone());
         self.submitted = true;
         self.saved_focus = Some(owner);
-        if self.offline_picker() {
+        let command = if self.offline_picker() {
             self.offline_link = false;
             self.offline_once = OfflineOnce::Starting;
-            Some(Command::StartOffline { account })
+            Command::StartOffline { account }
         } else {
-            Some(saved_login(account, previous, wants_offline))
-        }
+            saved_login(account, previous, wants_offline)
+        };
+        self.loading_offline = matches!(&command, Command::StartOffline { .. });
+        Some(command)
     }
 
     pub(crate) fn awaiting_saved(&self, account: &str) -> bool {
@@ -194,7 +275,7 @@ impl LoginForm {
             cancelling: true,
             saved_focus: self.saved_focus,
             offline_once: if self.offline_once.protected() { OfflineOnce::Cancelling } else { OfflineOnce::Normal },
-            qr_failed: self.signing_in.is_none(),
+            qr: if self.signing_in.is_none() { LoginQr::Failed(QrFailure::Cancelled) } else { LoginQr::Idle },
             ..Default::default()
         };
         Command::CancelLogin
@@ -204,24 +285,54 @@ impl LoginForm {
         if self.cancelling {
             return None;
         }
-        let pending = self.qr_requested || self.submitted;
+        let pending = self.qr.active() || self.submitted;
         *self = Self { cancelling: pending, ..Default::default() };
         pending.then_some(Command::CancelLogin)
     }
 
-    pub fn on_failed(&mut self, msg: &str) {
+    pub(crate) fn request_qr(&mut self, phase: &Phase, retry: bool) -> Option<Command> {
+        if self.cancelling || self.submitted || self.signing_in.is_some()
+            || self.connection_error.is_some() || self.offline_once != OfflineOnce::Normal
+        {
+            return None;
+        }
+        match (&self.qr, phase, retry) {
+            (LoginQr::Idle, Phase::LoggedOut, false)
+            | (LoginQr::Failed(_), Phase::LoggedOut, true)
+            | (LoginQr::Unreadable, Phase::Qr(_), true) => {
+                self.qr = LoginQr::Waiting;
+                Some(Command::LoginQr)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn receive_qr(&mut self, url: &str) {
+        // The event pump has already checked that this form owns the challenge.
+        self.qr = if url.trim().is_empty() {
+            LoginQr::Unreadable
+        } else if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+            let width = code.width();
+            let dark = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
+            LoginQr::Ready { dark, width }
+        } else {
+            LoginQr::Unreadable
+        };
+    }
+
+    pub fn on_failed(&mut self, msg: &str, has_saved: bool) {
         self.code.clear();
-        self.qr_cache = None;
+        self.qr = LoginQr::Idle;
         if self.offline_once.protected() {
             self.offline_once = OfflineOnce::Picker;
         } else if self.submitted {
             self.password_error = Some(msg.to_string());
         } else {
-            self.qr_failed = true;
+            self.qr = LoginQr::Failed(qr_failure(Some(msg), has_saved));
         }
         self.submitted = false;
-        self.qr_requested = false;
         self.signing_in = None;
+        self.loading_offline = false;
         self.show_password = false;
     }
 
@@ -237,6 +348,7 @@ impl LoginForm {
     }
 
     pub(crate) fn submit_password(&mut self) -> Command {
+        self.qr = LoginQr::Idle;
         self.submitted = true;
         self.password_error = None;
         self.show_password = false;
@@ -314,9 +426,10 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
         ui.ctx().request_repaint();
         return;
     }
-    if show_form && phase == Phase::LoggedOut && !app.login.qr_requested && !app.login.qr_failed {
-        app.login.qr_requested = true;
-        app.client.send(Command::LoginQr);
+    if show_form && app.ask_language.is_none() && app.login.connection_error.is_none()
+        && let Some(cmd) = app.login.request_qr(&phase, false)
+    {
+        app.client.send(cmd);
     }
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
         let full = ui.max_rect();
@@ -402,7 +515,7 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         ui.add_space(8.0);
         match &who {
             Some(acc) => {
-                if app.login.offline_once.protected() {
+                if app.login.loading_offline {
                     w::logo(ui, t, 56.0);
                 } else {
                     w::avatar(ui, t, &model::art::avatar(acc.avatar_hash.as_deref()), 56.0, None);
@@ -660,21 +773,30 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
             ui.add_space(8.0);
             let qr_side = if osk_open { 164.0 } else { 190.0 };
             let (rect, _) = ui.allocate_exact_size(vec2(qr_side, qr_side), Sense::hover());
-            match phase {
-                Phase::Qr(url) => draw_qr(ui, &mut app.login.qr_cache, url, rect),
-                _ if app.login.qr_failed => {
-                    ui.painter().rect_filled(rect, t.corner(), t.raised);
-                    ui.painter().text(rect.center() - vec2(0.0, 16.0), Align2::CENTER_CENTER, icons::QR, w::font(36.0), t.text_faint);
-                    ui.painter().text(rect.center() + vec2(0.0, 22.0), Align2::CENTER_CENTER, t!("This code has expired"), w::font_medium(12.5), t.text_dim);
+            if let Some(issue) = app.login.qr.failure() {
+                ui.painter().rect_filled(rect, t.corner(), t.raised);
+                let (title, detail) = issue.labels();
+                let inner = rect.shrink(8.0);
+                let mut card = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Center)));
+                card.add_space(if detail.is_some() { 4.0 } else { 26.0 });
+                card.label(w::text(if detail.is_some() { icons::PLUGS } else { icons::QR }, 28.0, t.text_faint));
+                card.add(egui::Label::new(w::text_semibold(title, 12.5, t.text)).wrap());
+                if let Some(text) = detail {
+                    card.add(egui::Label::new(w::text(text, 12.0, t.text_dim)).wrap());
                 }
-                _ => w::skeleton(ui, t, rect, t.corner()),
+            } else if app.login.qr.visible(phase) {
+                draw_qr(ui, &app.login.qr, rect);
+            } else {
+                w::skeleton(ui, t, rect, t.corner());
             }
             ui.add_space(8.0);
-            if app.login.qr_failed {
-                if w::button(ui, t, Some(icons::REFRESH), t!("Get a new code"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    app.login.qr_failed = false;
+            if app.login.qr.failure().is_some() && !app.login.submitted {
+                if w::button(ui, t, Some(icons::REFRESH), t!("Get a new code"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    && let Some(cmd) = app.login.request_qr(phase, true)
+                {
+                    app.client.send(cmd);
                 }
-            } else {
+            } else if app.login.qr.visible(phase) {
                 ui.add(egui::Label::new(w::text(t!("Use the Steam Mobile App to sign in with a QR code"), 12.0, t.text_dim)).wrap());
             }
         });
@@ -739,25 +861,37 @@ pub(crate) fn apply_guard_osk_key(
     }
 }
 
-pub(crate) fn draw_qr(ui: &Ui, cache: &mut Option<(String, Vec<bool>, usize)>, url: &str, rect: Rect) {
-    if cache.as_ref().is_none_or(|(u, _, _)| u != url) {
-        *cache = qrcode::QrCode::new(url.as_bytes()).ok().map(|code| {
-            let width = code.width();
-            let dark = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
-            (url.to_string(), dark, width)
-        });
-    }
-    let Some((_, dark, n)) = cache else { return };
+/// Return the pitch in physical pixels. Reserve a blank margin relative
+/// to the symbol size and avoid fractional module seams when it fits.
+fn qr_pitch(side_pixels: f32, modules: usize) -> f32 {
+    let available = side_pixels / (modules as f32 + 8.0);
+    if available >= 1.0 { available.floor() } else { available }
+}
+
+pub(crate) fn draw_qr(ui: &Ui, qr: &LoginQr, rect: Rect) {
+    let LoginQr::Ready { dark, width: n } = qr else { return };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
-    let inner = rect.shrink(12.0);
-    let cell = inner.width() / *n as f32;
-    for y in 0..*n {
-        for x in 0..*n {
-            if dark[y * *n + x] {
-                let r = Rect::from_min_size(inner.min + vec2(x as f32 * cell, y as f32 * cell), vec2(cell + 0.4, cell + 0.4));
-                p.rect_filled(r, CornerRadius::ZERO, Color32::from_rgb(0x0A, 0x0D, 0x12));
+    let ppp = ui.ctx().pixels_per_point();
+    let pitch = qr_pitch(rect.width().min(rect.height()) * ppp, *n);
+    let side = pitch * *n as f32;
+    let left = (rect.center().x * ppp - side * 0.5).round();
+    let top = (rect.center().y * ppp - side * 0.5).round();
+    for (y, row) in dark.chunks_exact(*n).enumerate() {
+        // Emit a single rectangle for each contiguous run of dark modules.
+        let mut x = 0;
+        while x < row.len() {
+            if !row[x] {
+                x += 1;
+                continue;
             }
+            let start = x;
+            while x < row.len() && row[x] {
+                x += 1;
+            }
+            let min = pos2((left + start as f32 * pitch) / ppp, (top + y as f32 * pitch) / ppp);
+            let max = pos2((left + x as f32 * pitch) / ppp, (top + (y + 1) as f32 * pitch) / ppp);
+            p.rect_filled(Rect::from_min_max(min, max), CornerRadius::ZERO, Color32::from_rgb(0x0A, 0x0D, 0x12));
         }
     }
 }
@@ -862,12 +996,76 @@ mod tests {
     }
 
     #[test]
+    fn qr_pitch_leaves_clear_edges_at_fractional_display_scales() {
+        for side in [164.0, 190.0, 224.0] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for width in [21, 33, 41, 57] {
+                    let pixels = side * scale;
+                    let pitch = qr_pitch(pixels, width);
+                    assert!(pitch >= 1.0 && pitch.fract() == 0.0);
+                    assert!(pitch * (width as f32 + 8.0) <= pixels);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qr_retry_is_explicit_after_failure_and_does_not_cross_saved_login() {
+        let mut form = LoginForm::default();
+        let idle = Phase::LoggedOut;
+        assert!(matches!(form.request_qr(&idle, false), Some(Command::LoginQr)));
+        assert!(form.request_qr(&idle, false).is_none());
+        form.on_failed("request timed out", false);
+        assert_eq!(form.qr.failure(), Some(QrFailure::FirstConnection));
+        assert!(form.request_qr(&idle, false).is_none());
+        assert!(matches!(form.request_qr(&idle, true), Some(Command::LoginQr)));
+        assert!(form.request_qr(&idle, true).is_none());
+        form.on_failed("websocket: fixture", true);
+        assert_eq!(form.qr.failure(), Some(QrFailure::Connection));
+        assert!(form.back_to_saved().is_none());
+        form.toggle_offline();
+        assert!(form.request_qr(&idle, false).is_none());
+        let _ = form.begin_saved("fixture".into(), 11, None, false);
+        assert!(form.request_qr(&idle, true).is_none());
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: String::new() }));
+    }
+
+    #[test]
+    fn qr_unreadable_replaces_old_pixels_and_back_cancels_polling() {
+        let mut form = LoginForm { qr: LoginQr::Ready { dark: vec![true], width: 1 }, ..Default::default() };
+        let active = Phase::Qr(String::new());
+        assert!(form.qr.visible(&active));
+        assert!(!form.qr.visible(&Phase::Connecting));
+        form.receive_qr("");
+        assert_eq!(form.qr.failure(), Some(QrFailure::Unreadable));
+        assert!(!form.qr.visible(&active));
+        assert!(form.request_qr(&active, false).is_none());
+        assert!(matches!(form.request_qr(&active, true), Some(Command::LoginQr)));
+        assert!(form.request_qr(&active, true).is_none());
+        form.receive_qr(" ");
+        assert!(matches!(form.back_to_saved(), Some(Command::CancelLogin)));
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: String::new() }));
+        assert!(form.back_to_saved().is_none());
+    }
+
+    #[test]
+    fn qr_after_guard_cancel_does_not_report_expiry() {
+        let mut form = LoginForm { submitted: true, adding: true, ..Default::default() };
+        let _ = form.cancel_login();
+        assert_eq!(form.qr.failure(), Some(QrFailure::Cancelled));
+        assert!(form.request_qr(&Phase::LoggedOut, true).is_none());
+        assert!(form.admit_event(&client::Event::LoginCancelled));
+        assert!(form.request_qr(&Phase::LoggedOut, false).is_none());
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+    }
+
+    #[test]
     fn stale_failure_cannot_reopen_a_cancelled_or_replaced_saved_account() {
         let mut form = LoginForm { signing_in: Some("Alice".into()), ..Default::default() };
         assert!(form.awaiting_saved("alice"));
         let _ = form.cancel_login();
         assert!(!form.awaiting_saved("Alice"));
-        assert!(!form.qr_failed); // opening Add Account later should offer a fresh QR
+        assert!(form.qr.failure().is_none()); // opening Add Account later should offer a fresh QR
         form.signing_in = Some("Bob".into());
         assert!(!form.awaiting_saved("Alice"));
         assert!(form.awaiting_saved("Bob"));
@@ -877,19 +1075,36 @@ mod tests {
     fn returning_to_saved_accounts_cancels_once_and_forgets_the_form() {
         let mut form = LoginForm {
             account: "fixture".into(), password: "dummy".into(), code: "ABCDE".into(),
-            qr_requested: true, adding: true, qr_cache: Some(("synthetic".into(), vec![true], 1)),
+            qr: LoginQr::Ready { dark: vec![true], width: 1 }, adding: true,
             ..Default::default()
         };
         assert!(matches!(form.back_to_saved(), Some(Command::CancelLogin)));
         assert!(form.back_to_saved().is_none());
         assert!(form.account.is_empty() && form.password.is_empty() && form.code.is_empty());
-        assert!(form.qr_cache.is_none() && !form.adding && !form.qr_requested && !form.qr_failed);
+        assert!(matches!(form.qr, LoginQr::Idle) && !form.adding);
         assert!(form.admit_event(&client::Event::LoginCancelled));
         form.submitted = true;
         form.adding = true;
         form.code = "ABC".into();
         assert!(matches!(form.cancel_login(), Command::CancelLogin));
-        assert!(form.adding && form.qr_failed && !form.submitted && form.code.is_empty());
+        assert!(form.adding && form.qr.failure().is_some() && !form.submitted && form.code.is_empty());
+    }
+
+    #[test]
+    fn saved_offline_splash_uses_request_not_another_accounts_preference() {
+        let mut form = LoginForm::default();
+        let _ = form.begin_saved("one".into(), 11, Some("ONE"), true);
+        assert!(form.loading_offline);
+        assert!(!form.admit_event(&client::Event::ConnectionError {
+            account: "one".into(), message: String::new(), offline_ready: true,
+        }));
+        form.on_failed("No offline data for this account", true);
+        assert!(!form.loading_offline);
+        let _ = form.begin_saved("two".into(), 22, Some("one"), true);
+        assert!(!form.loading_offline);
+        assert!(form.admit_event(&client::Event::ConnectionError {
+            account: "two".into(), message: String::new(), offline_ready: true,
+        }));
     }
 
     #[test]
@@ -902,7 +1117,7 @@ mod tests {
             assert!(!form.admit_event(&Event::LoggedIn { steam_id: 22, account: "first".into() }));
             assert!(form.admit_event(&Event::LoggedIn { steam_id: 22, account: "SECOND".into() }));
         }
-        let mut qr = LoginForm { qr_requested: true, ..Default::default() };
+        let mut qr = LoginForm { qr: LoginQr::Waiting, ..Default::default() };
         assert!(qr.admit_event(&Event::LoggedIn { steam_id: 11, account: "first".into() }));
     }
 
@@ -910,11 +1125,11 @@ mod tests {
     fn saved_login_failure_restores_owner_without_poisoning_add_account() {
         let mut form = LoginForm { osk_manual: Some(false), ..Default::default() };
         let _ = form.begin_saved("second".into(), 22, Some("first"), true);
-        form.on_failed("fixture");
+        form.on_failed("fixture", true);
         assert_eq!(form.saved_focus, Some(22));
         assert!(form.signing_in.is_none());
         form.open_add_account();
-        assert!(form.adding && !form.qr_failed && !form.submitted && form.password_error.is_none());
+        assert!(form.adding && form.qr.failure().is_none() && !form.submitted && form.password_error.is_none());
         assert_eq!(form.osk_manual, Some(false));
         assert_eq!(form.saved_focus, None);
     }
@@ -944,7 +1159,7 @@ mod tests {
     #[test]
     fn offline_once_qr_back_fences_cancel_before_another_saved_selection() {
         use client::Event;
-        let mut form = LoginForm { qr_requested: true, adding: true, ..Default::default() };
+        let mut form = LoginForm { qr: LoginQr::Waiting, adding: true, ..Default::default() };
         assert!(matches!(form.back_to_saved(), Some(Command::CancelLogin)));
         assert!(form.back_to_saved().is_none());
         assert!(form.cancelling);
@@ -976,10 +1191,10 @@ mod tests {
         assert!(!form.admit_event(&Event::LoggedIn { steam_id: 22, account: "second".into() }));
         let reason = "No offline data for this account";
         assert!(form.admit_event(&Event::LoginFailed(reason.into())));
-        form.on_failed(reason);
+        form.on_failed(reason, true);
         assert!(form.offline_picker());
         assert_eq!(form.saved_focus, Some(22));
-        assert!(!form.qr_requested && !form.cancelling);
+        assert!(!form.qr.active() && !form.cancelling);
     }
 
     #[test]
@@ -990,10 +1205,10 @@ mod tests {
         assert!(matches!(form.begin_saved("second".into(), 22, Some("first"), false),
             Some(Command::StartOffline { account }) if account == "second"));
         assert!(form.begin_saved("first".into(), 11, Some("first"), true).is_none());
-        form.on_failed("No offline data for this account");
+        form.on_failed("No offline data for this account", true);
         assert!(form.offline_picker());
         assert_eq!(form.saved_focus, Some(22));
-        assert!(!form.qr_failed && form.password_error.is_none());
+        assert!(form.qr.failure().is_none() && form.password_error.is_none());
         form.toggle_offline();
         assert!(matches!(form.begin_saved("second".into(), 22, Some("first"), true),
             Some(Command::LoginSaved { account }) if account == "second"));
@@ -1106,7 +1321,7 @@ mod tests {
         let mut form = LoginForm {
             account: "alice".into(),
             password: "wrong".into(),
-            qr_requested: true,
+            qr: LoginQr::Waiting,
             ..Default::default()
         };
         let _ = form.submit_password();
@@ -1114,15 +1329,15 @@ mod tests {
         assert!(form.password_error.is_none());
 
         // Password login fails: error is kept on LoginForm even though QR resets.
-        form.on_failed("Incorrect account name or password");
+        form.on_failed("Incorrect account name or password", true);
         assert_eq!(form.password_error.as_deref(), Some("Incorrect account name or password"));
         assert!(!form.submitted);
-        assert!(!form.qr_requested);
-        assert!(!form.qr_failed);
+        assert!(!form.qr.active());
+        assert!(form.qr.failure().is_none());
 
         // A later QR expiry (submitted == false) must not wipe the password error.
-        form.on_failed("The login session expired, try again");
-        assert!(form.qr_failed);
+        form.on_failed("The login session expired, try again", true);
+        assert!(form.qr.failure().is_some());
         assert_eq!(form.password_error.as_deref(), Some("Incorrect account name or password"));
 
         // Submitting a new password clears the stale error.

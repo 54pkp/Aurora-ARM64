@@ -297,6 +297,34 @@ fn overlay_primary_button_does_not_stop_or_replace_the_current_game() {
     assert_eq!(game_button(false, Some(42), 42, MainAction::Running), GameButton::Normal);
 }
 
+// The same spot changes from Cancel to Play (or Stop) as an observer
+// finishes. A tap or controller press aimed at the old action must not
+// activate its replacement. Focus::end selects the new preferred item.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn launch_action_id(base: Id, action: MainAction, target: GameButton, cancel: bool) -> Id {
+    if cancel {
+        base.with("cancel-launch")
+    } else if target == GameButton::Normal && action == MainAction::Play {
+        base.with("play")
+    } else {
+        base
+    }
+}
+
+#[test]
+fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
+    let base = Id::unique(("bp-game-main", 7u32));
+    let cancel = launch_action_id(base, MainAction::Preparing, GameButton::Normal, true);
+    let play = launch_action_id(base, MainAction::Play, GameButton::Normal, false);
+    assert_ne!(cancel, play);
+    for action in [MainAction::Running, MainAction::Install, MainAction::Update, MainAction::Preparing] {
+        let other = launch_action_id(base, action, GameButton::Normal, false);
+        assert_ne!(other, cancel);
+        assert_ne!(other, play);
+    }
+    assert_eq!(play, launch_action_id(base, MainAction::Play, GameButton::Normal, false));
+}
+
 /// Keep game stop behind the menu's existing confirmation.
 fn main_button(a: MainAction, target: GameButton) -> (String, &'static str, Kind, Option<f32>) {
     match target {
@@ -315,6 +343,8 @@ fn main_button(a: MainAction, target: GameButton) -> (String, &'static str, Kind
         MainAction::Syncing => (t!("Syncing Steam Cloud…").into(), icons::CLOUD_CHECK, Kind::Muted, None),
         MainAction::Queued => (t!("Queued").into(), icons::CLOCK, Kind::Muted, None),
         MainAction::Uninstalling => (t!("Uninstalling…").into(), icons::TRASH, Kind::Muted, None),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        MainAction::Finishing => (t!("Finishing…").into(), icons::CLOCK, Kind::Muted, None),
         MainAction::Busy { fraction, verifying, paused } => {
             let pct = (fraction * 100.0) as u32;
             // Says what A does: resume or pause (verifying can only be cancelled).
@@ -1652,7 +1682,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
     let target = game_button(bp.in_game(), f.app.state.playing, id, action);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. });
+    let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. } | MainAction::Finishing);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shared_job = false;
     let cancel_launch = client::STANDALONE_ARM && action == MainAction::Preparing
@@ -1663,6 +1693,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
     } else { main_button(action, target) };
     let main_id = Id::unique(("bp-game-main", id));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let main_id = launch_action_id(main_id, action, target, cancel_launch);
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
     if main.activated {
@@ -1749,9 +1781,13 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         bp.open(Page::StoreApp(id), f.now);
     }
     #[cfg(target_os = "linux")]
+    let transferring = matches!(action, MainAction::Busy { .. });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let transferring = transferring || action == MainAction::Finishing;
+    #[cfg(target_os = "linux")]
     if installed.is_some()
         && !f.app.demo
-        && !matches!(action, MainAction::Busy { .. })
+        && !transferring
         && place_btn(bp, ui, f, Id::unique(("bp-game-compatibility", id)), icons::GEAR, t!("Compatibility"), Kind::Secondary, &mut x, &mut y)
     {
         bp.open(Page::Compatibility(id), f.now);
@@ -1785,6 +1821,30 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let text = format!("{} · {}", t!("Launch preview"), hint);
         let note = paint::wrapped(ui.painter(), pos2(left, y), &text, w::font(20.0 * s), f.t.text_dim, right - left, usize::MAX);
         y = note.bottom() + 18.0 * s;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if action == MainAction::Play && !bp.in_game() && f.app.state.launching.is_none() && f.app.state.playing.is_none() {
+            // An external library or a missing tool can return while the cached
+            // preview still reports the previous failure. Never retry Play here.
+            let key = Id::unique(("bp-check-launch", f.app.state.steam_id, id, &game.install_dir));
+            let rect = Rect::from_min_size(pos2(left, y), vec2((right - left).min(950.0 * s), 56.0 * s));
+            let hit = compact_row(bp, ui, f, key, rect, icons::REFRESH, t!("Refresh launch preview without starting"), "");
+            y = rect.bottom() + 16.0 * s;
+            if hit.activated && ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+                && super::handoff::focused(ui.ctx())
+            {
+                client::odin_display::forget_launch_preview(id, &game.install_dir);
+                bp.compat_cache = None;
+                bp.odin_display_cache = None;
+                // Start the same bounded preview read now. One deferred paint
+                // lets idle pages pick up the result without a polling loop.
+                let _ = client::launch_mode_peek(app, &game.install_dir);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            if hit.focused {
+                let advice = t!("If the launcher closed early, check the library drive and Compatibility. For x86 Linux games, also check FEX and guest libraries. Press Play to retry.");
+                y = paint::wrapped(ui.painter(), pos2(left, y), advice, w::font(19.0 * s), f.t.text_dim, right - left, usize::MAX).bottom() + 18.0 * s;
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3091,6 +3151,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let text_w = (card.right() - tx - right_reserve).max(160.0 * s);
         let name = f.app.state.app_name(id).unwrap_or_default().to_string();
         paint::line(c.painter(), pos2(tx, art_r.top() + 4.0 * s), Align2::LEFT_TOP, &name, w::font_bold(28.0 * s), f.t.text, text_w);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let status = i18n::tr_dyn(crate::builtin::downloads::held_ui::activity(d));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let status = if d.paused { t!("Paused").to_string() } else { i18n::tr_dyn(d.activity()) };
         c.painter().text(pos2(tx, art_r.top() + 48.0 * s), Align2::LEFT_TOP, status, w::font_medium(20.0 * s), if d.paused { f.t.away } else { f.t.accent });
         let (done, total) = d.shown();
@@ -3108,6 +3171,12 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             line = format!("{line}  ·  {}", t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))));
         }
         paint::line(c.painter(), pos2(tx, bar.bottom() + 14.0 * s), Align2::LEFT_TOP, &line, w::font(18.0 * s), f.t.text_dim, text_w);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker()) {
+            bp.bg_want = bp.bg_want.or(Some(id));
+            y += 210.0 * s + 22.0 * s;
+            continue;
+        }
         // Buttons on the right.
         let mut bx = card.right() - 26.0 * s;
         let (r, cancel) = {

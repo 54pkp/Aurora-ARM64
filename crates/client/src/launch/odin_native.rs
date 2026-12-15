@@ -179,6 +179,22 @@ fn inspect(
     }
 }
 
+// Selection and opening are separate. A replaced path must not make a
+// preview or launch wait for a FIFO writer. Keep library symlinks usable
+// and check the descriptor as well as the original path.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn open_regular(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn check(exe: &std::path::Path) -> Result<(), String> {
     use std::{fs, path::Path};
@@ -190,8 +206,9 @@ pub(super) fn check(exe: &std::path::Path) -> Result<(), String> {
             _ => None,
         }
     }
-    let file = match fs::File::open(exe) {
-        Ok(file) => file,
+    let file = match open_regular(exe) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(super::odin_launch::GAME_FILE.into()),
         // The library can detach after plan selection and before command construction.
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             return Err(super::odin_launch::GAME_FILE.into());
@@ -369,6 +386,7 @@ mod tests {
     #[test]
     fn disappeared_native_game_is_a_local_file_error() {
         let library = tempfile::tempdir().unwrap();
+        assert_eq!(check(library.path()).unwrap_err(), super::super::odin_launch::GAME_FILE);
         let exe = library.path().join("街机 游戏");
         assert_eq!(check(&exe).unwrap_err(), super::super::odin_launch::GAME_FILE);
     }

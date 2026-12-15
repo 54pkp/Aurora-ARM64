@@ -365,6 +365,8 @@ pub(crate) enum MainAction {
     BackingUp(f32),
     Queued,
     Uninstalling,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Finishing,
     /// Downloading or verifying.
     Busy { fraction: f32, verifying: bool, paused: bool },
     /// Not owned: only the store page.
@@ -586,7 +588,12 @@ impl Extension for Library {
                 self.selected = id.parse().ok();
                 self.pending = Some(action.to_string());
             }
-            None => self.selected = arg.and_then(|a| a.parse().ok()),
+            None => {
+                self.selected = arg.and_then(|a| a.parse().ok());
+                // A plain details link must not retarget an earlier deferred install/verify.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.selected.is_some() { self.pending = None; }
+            }
         }
     }
 
@@ -1398,6 +1405,10 @@ impl Library {
             };
             if running {
                 item(ui, icons::X, t!("Stop"), MenuAct::Stop);
+            } else if client::STANDALONE_ARM
+                && ctx.state.downloads.get(&id).is_some_and(|d| d.phase == model::DownloadPhase::Finishing)
+            {
+                ui.label(t!("Finishing…"));
             } else if let Some(paused) = self.downloading.get(&id) {
                 if *paused {
                     item(ui, icons::PLAY, t!("Resume download"), MenuAct::ResumeDownload);
@@ -3469,6 +3480,8 @@ impl Library {
         if t.name.eq_ignore_ascii_case("Metro") {
             ui.add_space(8.0);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !super::downloads::held_ui::active_controls(d, ctx.state.held.worker()) { return; }
         if d.verifying() {
             if w::icon_button(ui, t, icons::X, t!("Cancel"), false, 0).clicked() {
                 ctx.send(Command::CancelVerify { app_id: id });
@@ -4380,6 +4393,10 @@ impl Library {
             return MainAction::Preparing;
         }
         if let Some(d) = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if d.phase == model::DownloadPhase::Finishing {
+                return MainAction::Finishing;
+            }
             return MainAction::Busy { fraction: d.fraction(), verifying: d.verifying(), paused: d.paused };
         }
         if ctx.state.download_queue.contains(&id) {
@@ -4469,7 +4486,7 @@ impl Library {
         build != 0 && latest.is_some_and(|b| b.build_id != build)
     }
 
-    fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
+    pub(crate) fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
         let s = self.games.get(&id);
         client::LaunchArgs::user(s.map(|x| x.args.clone()).unwrap_or_default())
             .with_controller(s.map(|x| x.controller).unwrap_or(0))
@@ -6895,6 +6912,17 @@ mod themed_library_tests {
         assert_eq!(due, [(4, "main".into()), (2, "sd".into()), (3, "sd".into()), (1, "main".into())]);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn protocol_detail_cannot_retarget_a_deferred_action() {
+        let mut lib = Library::default();
+        lib.on_navigate("library", Some("verify:7"));
+        assert!(lib.pending.is_some());
+        lib.on_navigate("library", Some("42"));
+        assert_eq!(lib.selected, Some(42));
+        assert!(lib.pending.is_none());
+    }
+
     #[test]
     fn launch_args_for_carries_controller_override() {
         let mut lib = Library::default();
@@ -7200,7 +7228,9 @@ impl Library {
 
     pub(crate) fn apply_game_changes(&mut self, ctx: &mut Ctx, id: AppId, library: std::path::PathBuf) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if pending_change(ctx.state, id) {
+        if pending_change(ctx.state, id)
+            || ctx.state.downloads.get(&id).is_some_and(|d| d.phase == model::DownloadPhase::Finishing)
+        {
             ctx.toast(t!("Review the pending task in Downloads first."));
             return;
         }

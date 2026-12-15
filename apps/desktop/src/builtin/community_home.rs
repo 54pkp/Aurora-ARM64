@@ -174,6 +174,19 @@ struct BroadcastLoad {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl BroadcastLoad {
+    fn start(rt: &tokio::runtime::Handle, egui: Option<egui::Context>, steam_id: u64) -> Self {
+        let (send, reply) = std::sync::mpsc::channel();
+        let task = rt.spawn(async move {
+            let res = fetch_broadcast_stream(steam_id).await;
+            if send.send(res).is_ok() && let Some(c) = egui {
+                c.request_repaint();
+            }
+        });
+        Self { reply, task }
+    }
+}
+
 impl Drop for BroadcastLoad {
     fn drop(&mut self) {
         self.task.abort();
@@ -197,6 +210,35 @@ struct BroadcastModal {
     steam_id: u64,
     page_url: String,
     state: BroadcastState,
+    sound: video::live::LiveSound,
+}
+
+impl BroadcastModal {
+    fn stalled(&self, ctx: &egui::Context) -> bool {
+        matches!(&self.state, BroadcastState::Playing { player, .. }
+            if player.error().is_none() && !player.ended() && player.video_stalled(ctx))
+    }
+
+    fn can_retry(&self, stalled: bool) -> bool {
+        match &self.state {
+            BroadcastState::Loading(_) => false,
+            BroadcastState::Failed(_) => true,
+            BroadcastState::Playing { player, .. } => stalled || player.ended() || player.error().is_some(),
+        }
+    }
+
+    fn retry(&mut self, ctx: &egui::Context, load: impl FnOnce(u64) -> BroadcastLoad) {
+        // A decoder may have recovered between rendering and activation.
+        if !self.can_retry(self.stalled(ctx)) {
+            return;
+        }
+        if let BroadcastState::Playing { player, .. } = &self.state {
+            self.sound = player.sound();
+        }
+        // Fetch fresh metadata instead of replaying the old signed URL.
+        self.state = BroadcastState::Loading(load(self.steam_id));
+        ctx.request_repaint();
+    }
 }
 
 /// Extract the broadcaster SteamID64 from a Steam broadcast URL
@@ -282,15 +324,10 @@ impl CommunityHome {
             crate::links::open_http(&page_url);
             return;
         };
-        let egui = self.egui.clone();
-        let (send, reply) = std::sync::mpsc::channel();
-        let task = rt.spawn(async move {
-            let res = fetch_broadcast_stream(steam_id).await;
-            if send.send(res).is_ok() && let Some(c) = egui {
-                c.request_repaint();
-            }
+        self.broadcast = Some(BroadcastModal {
+            steam_id, page_url, sound: Default::default(),
+            state: BroadcastState::Loading(BroadcastLoad::start(&rt, self.egui.clone(), steam_id)),
         });
-        self.broadcast = Some(BroadcastModal { steam_id, page_url, state: BroadcastState::Loading(BroadcastLoad { reply, task }) });
     }
 
     pub(crate) fn close_broadcast(&mut self) {
@@ -329,7 +366,9 @@ impl CommunityHome {
         match click {
             post::Click::Open(url) => {
                 if let Some(id) = broadcast_steam_id(&url) {
-                    self.open_broadcast(id, url);
+                    if !broadcast_hidden(ui.ctx()) && crate::bigpicture::handoff::focused(ui.ctx()) {
+                        self.open_broadcast(id, url);
+                    }
                     return;
                 }
                 match hub::route(&url) {
@@ -388,6 +427,8 @@ impl Extension for CommunityHome {
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+        // Subpages share the same registry entry and may never miss a tick.
+        let previous = (self.view, self.part, self.explore_section);
         self.to_top = true;
         match arg.unwrap_or_default() {
             "discussions" => self.view = View::Discussions,
@@ -401,6 +442,9 @@ impl Extension for CommunityHome {
             "developers" => (self.view, self.part) = (View::Home, Part::Developers),
             "friends" => (self.view, self.part) = (View::Home, Part::Friends),
             _ => self.view = View::Home,
+        }
+        if previous != (self.view, self.part, self.explore_section) {
+            self.close_broadcast();
         }
     }
 
@@ -470,38 +514,35 @@ impl Extension for CommunityHome {
     }
 }
 
+pub(crate) fn broadcast_hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().close_requested())
+}
+
 impl CommunityHome {
     fn broadcast_modal(&mut self, ui: &mut Ui, t: &Theme) {
+        if self.broadcast.is_some() && broadcast_hidden(ui.ctx()) {
+            self.close_broadcast();
+            return;
+        }
         let Some(modal) = self.broadcast.as_mut() else { return };
         self.broadcast_drawn = true;
-        if let BroadcastState::Loading(load) = &modal.state {
-            let ready = match load.reply.try_recv() {
-                Ok(answer) => Some(answer),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(t!("Couldn't play broadcast").to_string())),
-            };
-            if let Some(res) = ready {
-                match res {
-                    Ok(stream) => {
-                        let player = video::live::LivePlayer::start_with_auth(
-                            ui.ctx(),
-                            stream.hls_url.clone(),
-                            stream.auth_params.clone(),
-                        );
-                        modal.state = BroadcastState::Playing { stream, player };
-                    }
-                    Err(e) => {
-                        modal.state = BroadcastState::Failed(e);
-                    }
-                }
-            }
-        }
+        // Menus and IMEs can briefly take focus from a still visible video.
+        // Keep displaying it, but do not start new playback or process keys.
+        let accepting = crate::bigpicture::handoff::focused(ui.ctx());
+        let stalled = modal.stalled(ui.ctx());
+        let can_retry = cfg!(target_os = "linux") && self.rt.is_some() && modal.can_retry(stalled);
+        let mut retry = false;
+        let mut retry_audio = false;
+        let mut external = false;
         let mut close = false;
         let screen = ui.ctx().content_rect();
         let wdt = (screen.width() - 80.0).clamp(480.0, 960.0);
         let hgt = (wdt * 9.0 / 16.0 + 116.0).min(screen.height() - 80.0);
         w::modal(ui.ctx(), egui::Id::unique("community-broadcast-modal"))
             .show(ui.ctx(), |ui| {
+                if !accepting {
+                    ui.disable();
+                }
                 egui::Frame::new()
                     .fill(t.chrome)
                     .stroke(Stroke::new(1.0, t.border))
@@ -512,7 +553,7 @@ impl CommunityHome {
                     ui.set_min_height(hgt);
                     ui.horizontal(|ui| {
                         let is_live = match &modal.state {
-                            BroadcastState::Playing { player, .. } => player.is_live(),
+                            BroadcastState::Playing { player, .. } => !stalled && player.is_live(),
                             _ => false,
                         };
                         let pill_bg = if is_live { t.danger } else { t.surface };
@@ -522,28 +563,46 @@ impl CommunityHome {
                             BroadcastState::Loading(_) => t!("Connecting…").to_string(),
                             BroadcastState::Playing { player, .. } if player.error().is_some() => t!("Offline").to_string(),
                             BroadcastState::Playing { player, .. } if player.ended() => t!("Stream stopped").to_string(),
+                            BroadcastState::Playing { .. } if stalled => t!("Waiting for video").to_string(),
                             BroadcastState::Playing { player, .. } if !player.has_frame() => t!("Connecting…").to_string(),
                             BroadcastState::Playing { player, .. } if player.is_paused() => t!("Paused").to_string(),
                             BroadcastState::Playing { player, .. } if !player.is_live() => format!("-{}s", player.behind_secs().round() as u32),
                             _ => t!("LIVE").to_string(),
                         };
                         w::pill(ui, &pill_label, pill_fg, pill_bg);
-                        let heading = match &modal.state {
-                            BroadcastState::Playing { stream, .. } if !stream.title.is_empty() => stream.title.as_str(),
-                            _ => t!("Steam Broadcast"),
-                        };
-                        ui.add(egui::Label::new(w::text_semibold(heading, 15.0, t.text)).truncate());
-                        if let BroadcastState::Playing { stream, .. } = &modal.state
-                            && stream.viewers > 0
+                        if can_retry {
+                            ui.push_id(("broadcast-retry", modal.steam_id), |ui| {
+                                retry = w::button(ui, t, None, t!("Retry"), w::Kind::Primary, w::Size::Sm).clicked();
+                            });
+                        }
+                        if !can_retry && let BroadcastState::Playing { player, .. } = &modal.state
+                            && player.audio_failed() && !player.ended()
                         {
-                            ui.label(w::text(t!("{n} watching", n = stream.viewers), 12.5, t.text_dim));
+                            ui.push_id(("broadcast-sound", modal.steam_id), |ui| {
+                                if w::button(ui, t, None, t!("Retry audio"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    retry_audio = true;
+                                }
+                            });
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
                                 close = true;
                             }
                             if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                crate::links::open_page(ui.ctx(), &modal.page_url);
+                                external = true;
+                            }
+                            // Reserve the controls before truncating a long stream title.
+                            if let BroadcastState::Playing { stream, .. } = &modal.state
+                                && stream.viewers > 0 && ui.available_width() > 240.0
+                            {
+                                ui.label(w::text(t!("{n} watching", n = stream.viewers), 12.5, t.text_dim));
+                            }
+                            if ui.available_width() > 48.0 {
+                                let heading = match &modal.state {
+                                    BroadcastState::Playing { stream, .. } if !stream.title.is_empty() => stream.title.as_str(),
+                                    _ => t!("Steam Broadcast"),
+                                };
+                                ui.add(egui::Label::new(w::text_semibold(heading, 15.0, t.text)).truncate());
                             }
                         });
                     });
@@ -570,19 +629,27 @@ impl CommunityHome {
                                 ui.painter().rect_filled(rect, t.corner_small(), Color32::BLACK);
                                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                                 ui.painter().image(tex, rect, uv, Color32::WHITE);
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                                    || ui.input(|i| i.key_pressed(egui::Key::Space))
+                                if accepting && !player.ended() && !retry && !retry_audio
+                                    && (resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                        || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.events.iter().any(|event| {
+                                            matches!(event, egui::Event::Key { key: egui::Key::Space, pressed: true,
+                                                repeat: false, modifiers, .. } if modifiers.is_none())
+                                        }))))
                                 {
                                     player.toggle_pause();
                                 }
-                                if player.is_paused() {
+                                if !player.ended() && player.is_paused() {
                                     ui.painter().circle_filled(rect.center(), 30.0, Color32::from_black_alpha(160));
                                     ui.painter().text(rect.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icons::PLAY, w::font(26.0), Color32::WHITE);
                                 }
                             } else {
                                 ui.allocate_ui(vec2(wdt, vid_h), |ui| {
                                     ui.centered_and_justified(|ui| {
-                                        w::loading(ui, t, t!("Connecting to Steam Broadcast…"));
+                                        if stalled {
+                                            ui.label(w::text(t!("Waiting for video"), 15.0, t.text_dim));
+                                        } else {
+                                            w::loading(ui, t, t!("Connecting to Steam Broadcast…"));
+                                        }
                                     });
                                 });
                             }
@@ -596,7 +663,9 @@ impl CommunityHome {
                                 let paused = player.is_paused();
                                 let play_icon = if paused { icons::PLAY } else { "\u{E39E}" };
                                 let play_tip = if paused { t!("Play") } else { t!("Pause") };
-                                if w::icon_button(ui, t, play_icon, play_tip, paused, 0).clicked() {
+                                if ui.add_enabled_ui(!player.ended(), |ui| {
+                                    w::icon_button(ui, t, play_icon, play_tip, paused, 0)
+                                }).inner.clicked() {
                                     player.toggle_pause();
                                 }
                                 let buffered = player.buffered_secs();
@@ -646,7 +715,7 @@ impl CommunityHome {
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let kind = if player.is_live() { w::Kind::Ghost } else { w::Kind::Primary };
-                                    if !player.ended() && w::button(ui, t, None, t!("Back to live"), kind, w::Size::Sm).clicked() {
+                                    if !stalled && !player.ended() && w::button(ui, t, None, t!("Back to live"), kind, w::Size::Sm).clicked() {
                                         player.jump_to_live();
                                     }
                                 });
@@ -659,20 +728,60 @@ impl CommunityHome {
                                     w::empty(ui, t, icons::WARNING, t!("Couldn't play broadcast"), err);
                                     ui.add_space(10.0);
                                     if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Primary, w::Size::Md).clicked() {
-                                        crate::links::open_page(ui.ctx(), &modal.page_url);
+                                        external = true;
                                     }
                                 });
                             });
                         }
                     }
-                    let _ = modal.steam_id;
                 });
             });
+        if !accepting {
+            return;
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
         }
         if close {
             self.close_broadcast();
+            return;
+        }
+        // Closing wins over a ready metadata reply in the same frame. Never
+        // start a decoder (or a retry) on the way out.
+        if external {
+            let page_url = modal.page_url.clone();
+            self.close_broadcast();
+            crate::links::open_page(ui.ctx(), &page_url);
+            return;
+        }
+        if retry_audio && let BroadcastState::Playing { player, .. } = &modal.state {
+            player.retry_audio();
+        } else if retry && let Some(rt) = &self.rt {
+            let egui = self.egui.clone();
+            modal.retry(ui.ctx(), |id| BroadcastLoad::start(rt, egui, id));
+        } else if let BroadcastState::Loading(load) = &modal.state {
+            let ready = match load.reply.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(t!("Couldn't play broadcast").to_string())),
+            };
+            if let Some(res) = ready {
+                ui.ctx().request_repaint();
+                match res {
+                    Ok(mut stream) => {
+                        let player = video::live::LivePlayer::start_with_sound(
+                            ui.ctx(),
+                            std::mem::take(&mut stream.hls_url),
+                            std::mem::take(&mut stream.auth_params),
+                            modal.sound,
+                        );
+                        modal.state = BroadcastState::Playing { stream, player };
+                    }
+                    Err(e) => {
+                        modal.state = BroadcastState::Failed(e);
+                    }
+                }
+            }
         }
     }
 }
@@ -1390,6 +1499,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn broadcast_focus_loss_defers_ready_metadata_but_minimize_discards_it() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let theme = Theme::default();
+        for mode in 0..3 {
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            match mode {
+                0 => raw.focused = false,
+                1 => raw.events = vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)],
+                _ => raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true),
+            }
+            let (send, reply) = std::sync::mpsc::channel();
+            let task = rt.spawn(std::future::pending::<()>());
+            let mut home = CommunityHome::default();
+            home.broadcast = Some(BroadcastModal {
+                steam_id: 17, page_url: String::new(), sound: Default::default(),
+                state: BroadcastState::Loading(BroadcastLoad { reply, task }),
+            });
+            assert!(send.send(Err("queued".into())).is_ok());
+            let _ = ctx.run_ui(raw, |ui| home.broadcast_modal(ui, &theme));
+            if mode < 2 {
+                assert!(home.broadcast_drawn);
+                let Some(BroadcastModal { state: BroadcastState::Loading(load), .. }) = &home.broadcast else {
+                    panic!("focus alone must neither start playback nor close the modal");
+                };
+                assert!(matches!(load.reply.try_recv(), Ok(Err(msg)) if msg == "queued"));
+                home.close_broadcast();
+            }
+            assert!(home.broadcast.is_none());
+            assert!(!home.broadcast_drawn);
+            assert!(send.send(Err("stale".into())).is_err());
+        }
+    }
+
+    #[test]
+    fn broadcast_retry_has_one_receiver_and_ignores_the_old_reply() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut modal = BroadcastModal {
+            steam_id: 17, page_url: String::new(), sound: Default::default(),
+            state: BroadcastState::Failed(String::new()),
+        };
+        let load = |id| {
+            assert_eq!(id, 17);
+            let (send, reply) = std::sync::mpsc::channel();
+            let task = rt.spawn(std::future::pending::<()>());
+            (send, BroadcastLoad { reply, task })
+        };
+        let (old, first) = load(17);
+        modal.retry(&ctx, |_| first);
+        modal.retry(&ctx, |_| panic!("duplicate retry while loading"));
+        assert!(!modal.can_retry(false));
+        modal.state = BroadcastState::Failed(String::new());
+        let (new, second) = load(17);
+        modal.retry(&ctx, |_| second);
+        assert!(old.send(Err("stale".into())).is_err());
+        assert!(new.send(Err("current".into())).is_ok());
+        let BroadcastState::Loading(active) = &modal.state else { panic!("missing retry") };
+        assert!(matches!(active.reply.try_recv(), Ok(Err(message)) if message == "current"));
+    }
+
+    #[test]
     fn broadcast_load_ends_on_first_undrawn_frame() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let (send, reply) = std::sync::mpsc::channel();
@@ -1400,7 +1571,7 @@ mod tests {
         });
         let mut home = CommunityHome::default();
         home.broadcast = Some(BroadcastModal {
-            steam_id: 17, page_url: String::new(),
+            steam_id: 17, page_url: String::new(), sound: Default::default(),
             state: BroadcastState::Loading(BroadcastLoad { reply, task }),
         });
         home.broadcast_drawn = true;

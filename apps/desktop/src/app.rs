@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use ui::Theme;
 use crate::bigpicture::handoff;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_protocol;
+
 /// Shared theme manager state between `SteamApp` and `Settings → Appearance`.
 pub struct ThemeState {
     pub manager: themes::ThemeManager,
@@ -781,6 +784,7 @@ impl SteamApp {
         app.login.saved_focus = auto_account.as_deref().and_then(|account| {
             app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(account)).map(|a| a.steam_id)
         });
+        app.login.loading_offline = auto_account.is_some() && app.prefs.wants_offline;
         app.login.signing_in = auto_account;
         // `--overlay` opens the Shift+Tab overlay right away (for previews).
         // `--friends` opens the Friends & Chat window right away (for previews).
@@ -994,6 +998,7 @@ impl SteamApp {
                 Event::CartStatus(client::CartStatus::Unconfirmed(_)) => {
                     self.toast(now, i18n::t!("Your cart change hasn't been confirmed. Reload to check it."), "");
                 }
+                Event::QrChallenge { url } => self.login.receive_qr(url),
                 Event::LoginFailed(msg) => {
                     // A background QR refresh or a different account failing
                     // must not erase the saved offline account selection.
@@ -1001,7 +1006,7 @@ impl SteamApp {
                         self.prefs.auto_login = None;
                     }
                     self.saved = client::store::load();
-                    self.login.on_failed(msg);
+                    self.login.on_failed(msg, !self.saved.is_empty());
                 }
                 Event::AccountInfo { .. } => self.saved = client::store::load(),
                 Event::GroupJoined(gid) => {
@@ -1662,6 +1667,9 @@ impl SteamApp {
             return true;
         }
         match crate::links::parse(raw) {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Some(Link::Run(id)) => self.route_odin_run(ctx, id, actions),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             Some(Link::Run(id)) => match self.local.games.iter().find(|g| g.app_id == id) {
                 Some(g) => {
                     let now = ctx.input(|i| i.time);
@@ -1872,6 +1880,14 @@ impl eframe::App for SteamApp {
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
         self.handle_tray(ctx, frame, &mut actions);
+        // A minimized Wayland window may receive no further paints. A
+        // temporary focus change alone says nothing about visibility.
+        if self.prefs.page == crate::builtin::community_home::PAGE
+            && (self.exiting || self.hidden || self.bigpicture.active || !frame.is_window_attached()
+                || crate::builtin::community_home::broadcast_hidden(ctx))
+        {
+            self.close_community_broadcast();
+        }
         if self.exiting {
             return;
         }

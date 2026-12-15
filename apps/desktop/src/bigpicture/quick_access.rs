@@ -740,7 +740,11 @@ fn live_banner(
             vec2((rect.width() - 32.0 * s).max(0.0), 7.0 * s),
         );
         paint::bar(rows.ui, &f.t, track, d.fraction(), false);
-        if !d.verifying() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let controls = true;
+        if controls && !d.verifying() {
             let app_id = d.app_id;
             let (icon, label, command) = if d.paused {
                 (icons::PLAY, t!("Resume"), Command::ResumeDownload { app_id })

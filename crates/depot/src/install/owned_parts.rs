@@ -594,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_chunks_require_each_position_even_when_every_digest_matches() {
+        use std::os::unix::fs::FileExt;
+        example("zero-middle", |dir| {
+            let p = fixture(dir, Arc::new(AtomicBool::new(true)));
+            let dst = dir.join("data");
+            fs::write(&dst, b"old").unwrap();
+            allocate_test_part(&p, 0, &entry("data", &[0; 9]));
+            let f = p.open(0).unwrap();
+            // Equal hashes at different offsets are distinct obligations.
+            for offset in [6, 0] {
+                f.write_all_at(&[0; 3], offset).unwrap();
+                p.check(0, &f, Some((offset, 3))).unwrap();
+            }
+            assert!(p.check(0, &f, Some((0, 3))).is_err());
+            assert_eq!(fs::read(p.planned(dir, 0)).unwrap(), [0; 9]);
+            assert!(p.commit(&Progress::default(), 1).is_err());
+            assert_eq!(fs::read(&dst).unwrap(), b"old");
+            f.write_all_at(&[0; 3], 3).unwrap();
+            p.check(0, &f, Some((3, 3))).unwrap();
+            drop(f);
+            p.commit(&Progress::default(), 1).unwrap();
+            p.cleanup();
+            assert_eq!(fs::read(&dst).unwrap(), [0; 9]);
+            fs::remove_file(dst).unwrap();
+        });
+    }
+
+    #[test]
     fn cancelled_or_interrupted_run_never_adopts_shared_files_or_older_parts() {
         example("retry", |dir| {
             let live = Arc::new(AtomicBool::new(true));

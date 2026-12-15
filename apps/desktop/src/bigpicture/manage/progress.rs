@@ -39,7 +39,7 @@ impl Summary {
             return storage;
         }
         if let Some(d) = download.filter(|d| !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed)) {
-            return Some(Self::Transfer(d.activity(), d.shown()));
+            return Some(Self::Transfer(crate::builtin::downloads::held_ui::activity(d), d.shown()));
         }
         // A saved/queued request supersedes the previous session result.
         if let Some((reason, has_target)) = held {
@@ -58,7 +58,7 @@ impl Summary {
         // Cancellation also reports Failed. Neither this phase nor an error
         // string proves the old request can be retried.
         download
-            .filter(|d| d.phase == DownloadPhase::Failed)
+            .filter(|d| d.phase == DownloadPhase::Failed || d.error.is_some())
             .map(|_| Self::Incomplete)
     }
 
@@ -85,7 +85,44 @@ fn other_copy<'a>(
 
 // A worker can own the app after dequeue but before its first progress event.
 pub(super) fn worker_active(state: &client::State, id: model::AppId) -> bool {
-    state.held.worker().is_some_and(|(app, _)| app == id)
+    crate::builtin::downloads::held_ui::worker_active(state, id)
+}
+
+fn needs_storage(reason: Option<&Reason>, paused_on_drive: bool) -> bool {
+    paused_on_drive || matches!(reason, Some(Reason::Storage(_) | Reason::PausedFailure(Some(_))))
+}
+
+/// Navigate only. The existing Storage page owns probing and refresh.
+pub(super) fn storage_row(
+    bp: &mut super::BigPicture,
+    ui: &egui::Ui,
+    f: &super::Frame,
+    id: model::AppId,
+    y: &mut f32,
+    width: f32,
+) -> bool {
+    use super::{compact_row, icons};
+    use egui::{Id, Rect, pos2, vec2};
+    use i18n::t;
+
+    let state = &f.app.state;
+    if state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn || f.app.demo || f.app.exiting {
+        return false;
+    }
+    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, 58.0 * f.s));
+    let hit = compact_row(
+        bp, ui, f, Id::unique(("manage-recovery-storage", state.steam_id, id)),
+        rect, icons::DRIVES, t!("Open storage settings"), "",
+    );
+    *y = rect.bottom() + 14.0 * f.s;
+    if !hit.activated || !ui.is_enabled() || bp.launch_dialog || bp.menu.is_some()
+        || bp.quick_access.is_some() || !super::super::handoff::focused(ui.ctx())
+    {
+        return false;
+    }
+    bp.focus.pause_frame();
+    bp.open_settings_at(super::super::settings::STORAGE, f.now);
+    true
 }
 
 /// Return true only when leaving Manage so the old page stops registering actions.
@@ -119,16 +156,20 @@ pub(super) fn show(
         Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
         Summary::Moving(_) => t!("Moving game…").to_owned(),
         Summary::Transfer(key, _) => download
-            .filter(|d| d.paused)
+            .filter(|d| d.paused && d.phase != DownloadPhase::Finishing)
             .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))
             .unwrap_or_else(|| i18n::tr(key).to_owned()),
         Summary::Queued(n) => t!("Queued · position {n}", n = n),
         Summary::Paused => t!("Paused").to_owned(),
-        Summary::PausedFailure => t!("Download failed while paused. Review before resuming.").to_owned(),
+        Summary::PausedFailure | Summary::Review => held
+            .map(|row| crate::builtin::downloads::held_ui::hold_reason(&row.reason))
+            .unwrap_or_else(|| t!("Review the pending task in Downloads first.").to_owned()),
         Summary::Waiting => t!("Waiting for the library or automatic downloads").to_owned(),
         Summary::Unverified => t!("The original download location could not be verified.").to_owned(),
-        Summary::Review => t!("Review the pending task in Downloads first.").to_owned(),
-        Summary::Incomplete => t!("The last download did not finish.").to_owned(),
+        Summary::Incomplete => download
+            .and_then(|d| d.error.as_deref())
+            .map(crate::builtin::downloads::held_ui::failure_detail)
+            .unwrap_or_else(|| t!("The last download did not finish.").to_owned()),
     };
     if let Some(game) = bp.installation(f.app, id) {
         let target = match summary {
@@ -179,14 +220,34 @@ pub(super) fn show(
         "",
     );
     *y = row.bottom() + 14.0 * s;
-    if hit.activated && ui.is_enabled() && !bp.launch_dialog && handoff::focused(ui.ctx()) {
+    if hit.activated && ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
+        && bp.quick_access.is_none() && handoff::focused(ui.ctx())
+    {
         // Do not let a second A land on Cancel, Remove or a remembered Resume.
         bp.focus.pause_frame();
         bp.switch_tab(Tab::Downloads, f.now, true);
         bp.focus.current = Some(tab_id(Tab::Downloads));
         return true;
     }
-    false
+    let reason = held.filter(|_| matches!(summary, Summary::Review | Summary::PausedFailure))
+        .map(|row| &row.reason);
+    let paused_on_drive = download.is_some_and(|d| d.paused && matches!(
+        d.phase, DownloadPhase::Preparing | DownloadPhase::Checking | DownloadPhase::Downloading
+    ))
+        && state.held.paused.is_some_and(|(app, _)| app == id);
+    needs_storage(reason, paused_on_drive) && storage_row(bp, ui, f, id, y, width)
+}
+
+#[cfg(test)]
+#[test]
+fn storage_route_requires_a_real_storage_problem() {
+    assert!(needs_storage(Some(&Reason::Storage("offline".into())), false));
+    assert!(needs_storage(Some(&Reason::PausedFailure(Some("full".into()))), false));
+    assert!(needs_storage(None, true));
+    assert!(!needs_storage(Some(&Reason::PausedFailure(None)), false));
+    assert!(!needs_storage(Some(&Reason::NotReady), false));
+    assert!(!needs_storage(Some(&Reason::Paused), false));
+    assert!(!needs_storage(None, false));
 }
 
 #[cfg(test)]

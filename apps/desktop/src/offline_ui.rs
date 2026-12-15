@@ -103,6 +103,74 @@ pub struct ConnectionError {
     pub offline_ready: bool,
 }
 
+/// A choice consumes exactly the dialog on which it was made. An
+/// unavailable offline action never degrades to a network retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionChoice {
+    Retry,
+    Offline,
+    Back,
+}
+
+fn resolve_connection(
+    login: &mut crate::login::LoginForm,
+    shown: &ConnectionError,
+    choice: ConnectionChoice,
+) -> Option<Command> {
+    let current = login.connection_error.as_ref()?;
+    if !current.account.eq_ignore_ascii_case(&shown.account)
+        || current.offline_ready != shown.offline_ready
+        || login.cancelling || login.signing_in.is_some()
+        || (choice == ConnectionChoice::Offline && !current.offline_ready)
+    {
+        return None;
+    }
+    let account = login.connection_error.take()?.account;
+    let command = match choice {
+        ConnectionChoice::Offline => Command::StartOffline { account: account.clone() },
+        ConnectionChoice::Retry => Command::LoginSaved { account: account.clone() },
+        ConnectionChoice::Back => {
+            login.submitted = false;
+            return None;
+        }
+    };
+    login.loading_offline = choice == ConnectionChoice::Offline;
+    login.signing_in = Some(account);
+    Some(command)
+}
+
+pub(crate) fn choose_connection(app: &mut SteamApp, shown: &ConnectionError, choice: ConnectionChoice) {
+    if let Some(cmd) = resolve_connection(&mut app.login, shown, choice) {
+        app.client.send(cmd);
+    }
+    if app.login.connection_error.is_none() {
+        app.state.last_error = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn connection_choice_is_local_single_use_and_never_falls_back_online() {
+    let first = ConnectionError { account: "first".into(), message: String::new(), offline_ready: true };
+    let second = ConnectionError { account: "second".into(), message: String::new(), offline_ready: false };
+    let mut login = crate::login::LoginForm::default();
+    login.connection_error = Some(second.clone());
+    assert!(resolve_connection(&mut login, &first, ConnectionChoice::Retry).is_none());
+    assert!(resolve_connection(&mut login, &second, ConnectionChoice::Offline).is_none());
+    assert!(login.signing_in.is_none() && login.connection_error.is_some());
+    assert!(matches!(resolve_connection(&mut login, &second, ConnectionChoice::Retry),
+        Some(Command::LoginSaved { account }) if account == "second"));
+    assert!(resolve_connection(&mut login, &second, ConnectionChoice::Retry).is_none());
+    login.signing_in = None;
+    login.connection_error = Some(first.clone());
+    assert!(resolve_connection(&mut login, &first, ConnectionChoice::Back).is_none());
+    assert!(login.connection_error.is_none() && login.signing_in.is_none());
+    login.connection_error = Some(first.clone());
+    assert!(matches!(resolve_connection(&mut login, &first, ConnectionChoice::Offline),
+        Some(Command::StartOffline { account }) if account == "first"));
+    assert!(login.loading_offline);
+}
+
 /// Pages that only work with a connection to Steam.
 const NEEDS_STEAM: &[&str] = &["store", "community", "community_home", "profile", "inventory", "workshop", "support"];
 
@@ -117,6 +185,7 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             app.login.signing_in = None;
             if *offline_ready && app.prefs.auto_offline {
                 tracing::info!("Steam unreachable, starting {account} offline as chosen before");
+                app.login.loading_offline = true;
                 app.login.signing_in = Some(account.clone());
                 app.client.send(Command::StartOffline { account: account.clone() });
             } else {
@@ -158,70 +227,57 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
 
 /// Steam's "Connection error" window, in the sign-in window.
 pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &ConnectionError) {
-    let who = app.saved.iter().find(|s| s.account_name == err.account).cloned();
-    ui.vertical_centered(|ui| {
-        ui.add_space(6.0);
-        ui.label(w::text(icons::PLUGS, 40.0, t.away));
-        ui.add_space(4.0);
-        ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
-        ui.add_space(2.0);
-        ui.label(w::text(t!("Aurora can't reach the Steam servers right now."), 13.5, t.text_dim));
-        ui.add(egui::Label::new(w::text(crate::login::login_error_text(&err.message), 12.0, t.text_faint)).wrap());
-        ui.add_space(14.0);
-    });
-    let mut retry = false;
-    let mut offline = false;
-    let mut cancel = false;
-    ui.vertical_centered(|ui| {
-        if let Some(acc) = &who {
-            let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
-            ui.horizontal(|ui| {
-                let row_w = 44.0 + 10.0 + ui.painter().layout_no_wrap(name.clone(), w::font_semibold(14.0), t.text).size().x;
-                ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
-                w::avatar(ui, t, &model::art::avatar(acc.avatar_hash.as_deref()), 44.0, None);
-                ui.label(w::text_semibold(name, 14.0, t.text));
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        choose_connection(app, err, ConnectionChoice::Back);
+        return;
+    }
+
+    // The desktop dialog has only 472 logical points for the translated
+    // controls. Wrap the actions and keep raw diagnostics below them.
+    let id = ("connection-recovery", app.login.saved_focus, err.offline_ready);
+    let mut choice = None;
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(w::text(icons::PLUGS, 32.0, t.away));
+            ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
+            ui.add(egui::Label::new(w::text(t!("Aurora can't reach the Steam servers right now."), 13.5, t.text_dim)).wrap());
+            // Avoid asking the image loader for a remote avatar while disconnected.
+            let who = app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(&err.account));
+            let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
+            ui.add(egui::Label::new(w::text_semibold(name, 14.0, t.text)).truncate());
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let retry = if err.offline_ready { w::Kind::Secondary } else { w::Kind::Primary };
+                if w::button(ui, t, Some(icons::REFRESH), t!("Retry connection"), retry, w::Size::Md).clicked() {
+                    choice = Some(ConnectionChoice::Retry);
+                }
+                if err.offline_ready
+                    && w::button(ui, t, Some(icons::PLUGS), t!("Start in offline mode"), w::Kind::Primary, w::Size::Md).clicked()
+                {
+                    choice = Some(ConnectionChoice::Offline);
+                }
+                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                    choice = Some(ConnectionChoice::Back);
+                }
             });
             ui.add_space(12.0);
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            // Center the row: each button is its label plus icon and padding.
-            let label_w = |s: &str| ui.painter().layout_no_wrap(s.to_string(), w::font_medium(14.0), t.text).size().x + 56.0;
-            let width = label_w(&t!("Retry connection")) + label_w(&t!("Start in offline mode")) + label_w(&t!("Cancel")) + 20.0;
-            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-            if w::button(ui, t, Some(icons::REFRESH), t!("Retry connection"), w::Kind::Secondary, w::Size::Md).clicked() {
-                retry = true;
+            if err.offline_ready {
+                ui.horizontal(|ui| {
+                    ui.add(crate::builtin::settings::toggle(&mut app.prefs.auto_offline));
+                    let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
+                    ui.add(egui::Label::new(w::text(label, 12.5, t.text_dim)).wrap());
+                });
+            } else {
+                ui.add(egui::Label::new(w::text(t!("Offline mode needs one online sign-in on this PC first."), 12.5, t.text_dim)).wrap());
             }
-            let r = ui.add_enabled_ui(err.offline_ready, |ui| w::button(ui, t, Some(icons::PLUGS), t!("Start in offline mode"), w::Kind::Primary, w::Size::Md)).inner;
-            let r = if err.offline_ready { r } else { r.on_disabled_hover_text(t!("Sign in online once on this PC first, so your library can be kept for offline use.")) };
-            if r.clicked() {
-                offline = true;
-            }
-            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                cancel = true;
-            }
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(w::text(crate::login::login_error_text(&err.message), 12.0, t.text_faint)).wrap());
         });
-        ui.add_space(14.0);
-        if err.offline_ready {
-            ui.horizontal(|ui| {
-                let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
-                let row_w = 40.0 + 10.0 + ui.painter().layout_no_wrap(label.to_string(), w::font(12.5), t.text).size().x;
-                ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
-                ui.add(crate::builtin::settings::toggle(&mut app.prefs.auto_offline));
-                ui.label(w::text(label, 12.5, t.text_dim));
-            });
-        } else {
-            ui.label(w::text(t!("Offline mode needs one online sign-in on this PC first."), 12.5, t.text_faint));
-        }
     });
-    if retry || offline {
-        app.login.connection_error = None;
-        app.login.signing_in = Some(err.account.clone());
-        app.client.send(if offline { Command::StartOffline { account: err.account.clone() } } else { Command::LoginSaved { account: err.account.clone() } });
-    }
-    if cancel {
-        app.login.connection_error = None;
-        app.state.last_error = None;
+    if let Some(choice) = choice {
+        choose_connection(app, err, choice);
     }
 }
 

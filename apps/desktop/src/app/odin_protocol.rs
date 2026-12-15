@@ -1,0 +1,179 @@
+//! An external Run link names a game, never a copy, command line or approval.
+use super::{Action, Command, Env, LocalState, Phase, State, SteamApp};
+use crate::builtin::library::{Library, MainAction};
+use model::{AppId, InstallState, InstalledGame};
+
+fn known_copy<'a, V>(
+    state: &State, local: &'a LocalState, id: AppId, picker: bool,
+    probe: impl FnOnce(&InstalledGame) -> Option<V>,
+) -> Option<(&'a InstalledGame, V)> {
+    if id == 0 || picker || !local.incomplete_scans.is_empty()
+        || state.phase != Phase::LoggedIn || state.steam_id == 0 || state.account == "demo"
+        || matches!(state.link, client::Link::Reconnecting { .. })
+        || state.launching.is_some() || state.playing.is_some()
+        || state.download_held(id) || state.restoring.as_ref().is_some_and(|r| r.app_id == id)
+    {
+        return None;
+    }
+    let app = state.apps.as_ref()?.get(&id)?;
+    if app.app_id != id || app.is_dlc() || !app.launch.iter().any(|opt| {
+        !opt.executable.trim().is_empty()
+            && (opt.runs_on_this_os() || opt.os_list.split(',').any(|os| os.trim() == "windows"))
+    }) {
+        return None;
+    }
+    // Count all rows before filtering. A partial second copy is still ambiguous.
+    let mut rows = local.installations.iter().filter(|game| game.app_id == id);
+    let game = rows.next()?;
+    if rows.next().is_some() || game.state != InstallState::Installed
+        || (!app.install_dir.is_empty() && game.install_dir.file_name() != Some(std::ffi::OsStr::new(&app.install_dir)))
+        || local::odin_verify::manual_targets(id, &local.installations).next().is_none()
+    {
+        return None;
+    }
+    let listed = local.games.iter().find(|g| g.app_id == id)?;
+    if listed.state != game.state || listed.library != game.library || listed.install_dir != game.install_dir {
+        return None;
+    }
+    Some((game, probe(game)?))
+}
+
+// The normal multifunction button can also stop, update, pause or resume.
+// A protocol request may only produce Play, never invoke those other actions.
+fn play_args(lib: &Library, id: AppId, action: MainAction) -> Option<client::LaunchArgs> {
+    (action == MainAction::Play && !lib.launch_dialog_pending()).then(|| lib.launch_args_for(id))
+}
+
+impl SteamApp {
+    pub(super) fn route_odin_run(&mut self, ctx: &egui::Context, id: AppId, actions: &mut Vec<Action>) {
+        if id == 0 || self.exiting || self.confirm_exit { return; }
+        let picker = crate::bigpicture::needs_copy_picker(ctx, self, id);
+        if !self.demo && self.launch_popup.is_none() && !self.overlay.is_visible()
+            && self.overlay.game.is_none()
+            && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
+            && let Some((game, volume)) = known_copy(&self.state, &self.local, id, picker, |game| {
+                let volume = local::odin_storage::scanned_library(&game.library).ok()?;
+                volume.check_launch(&game.install_dir).ok()?;
+                Some(volume)
+            })
+        {
+            let env = Env {
+                state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                zoom: self.prefs.zoom, client: &self.client, actions,
+            };
+            let args = self.registry.with_ext::<Library, _>("library", env, |lib, cx| {
+                let action = lib.action_for_copy(cx, id, Some(game));
+                play_args(lib, id, action)
+            }).flatten();
+            if let Some(args) = args {
+                self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, game.name.clone(), ctx.input(|i| i.time)));
+                self.client.send(Command::Launch {
+                    app_id: id, install_dir: game.install_dir.clone(), args: args.with_selected_copy(game, volume),
+                });
+                return;
+            }
+        }
+        // Only Big Picture has the per-visit copy picker. Do not interrupt a game
+        // or redirect a request coming from its overlay to a new fullscreen UI.
+        if picker && !self.bigpicture.active && self.state.playing.is_none() && self.state.launching.is_none()
+            && !self.overlay.is_visible() && !self.overlay.game_has_focus(&self.local)
+        {
+            actions.push(Action::EnterBigPicture);
+        }
+        actions.push(Action::Navigate { page: "library".into(), arg: Some(id.to_string()) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{LaunchOption, OwnedApp};
+
+    fn fixture(id: AppId, os: &str) -> (State, LocalState) {
+        let game = InstalledGame {
+            app_id: id, name: "Fixture".into(), library: "/fixture".into(),
+            install_dir: "/fixture/steamapps/common/Test".into(), state: InstallState::Installed,
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None,
+        };
+        let local = LocalState { games: vec![game.clone()], installations: vec![game], ..Default::default() };
+        let app = OwnedApp {
+            app_id: id, kind: "game".into(), install_dir: "Test".into(),
+            launch: vec![LaunchOption { executable: "Test".into(), os_list: os.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut state = State::default();
+        state.phase = Phase::LoggedIn;
+        state.steam_id = 17;
+        state.account = "fixture".into();
+        state.apps = Some([(id, app)].into());
+        (state, local)
+    }
+
+    #[test]
+    fn protocol_uses_only_local_options_for_native_and_proton() {
+        let mut lib = Library::default();
+        for (id, os) in [(70300, "linux"), (553420, "windows")] {
+            let (mut state, local) = fixture(id, os);
+            assert_eq!(crate::links::parse(&format!("steam://run/{id}/ignored")), Some(crate::links::Link::Run(id)));
+            for link in [client::Link::Online, client::Link::Offline] {
+                state.link = link;
+                let (game, volume) = known_copy(&state, &local, id, false, |_| Some(7)).unwrap();
+                assert_eq!((game.app_id, volume), (id, 7));
+            }
+            lib.set_game_launch_options(id, format!("--fixture-{id}"));
+            let args = play_args(&lib, id, MainAction::Play).unwrap();
+            assert_eq!(args.user, format!("--fixture-{id}"));
+            assert!(args.connect.is_empty());
+            assert_eq!(args, lib.launch_args_for(id));
+            assert!(known_copy(&state, &local, id, false, |_| None::<u8>).is_none());
+        }
+    }
+
+    #[test]
+    fn ambiguous_missing_and_stale_copies_never_use_the_first_row() {
+        let (state, mut local) = fixture(42, "linux");
+        let ready = |local: &LocalState, picker| known_copy(&state, local, 42, picker, |_| Some(())).is_some();
+        assert!(ready(&local, false));
+        assert!(!ready(&local, true));
+        let mut other = local.games[0].clone();
+        other.library = "/other".into();
+        other.install_dir = "/other/steamapps/common/Test".into();
+        local.installations.push(other);
+        assert!(!ready(&local, false));
+        local.installations[1].state = InstallState::Downloading;
+        assert!(!ready(&local, false));
+        local.installations.pop();
+        local.incomplete_scans.push("/other".into());
+        assert!(!ready(&local, false));
+        local.incomplete_scans.clear();
+        local.games[0].install_dir = "/fixture/steamapps/common/Stale".into();
+        assert!(!ready(&local, false));
+        local.installations.clear();
+        assert!(!ready(&local, false));
+    }
+
+    #[test]
+    fn not_ready_or_busy_never_dispatches_an_alternate_button() {
+        let (mut state, local) = fixture(42, "windows");
+        let ready = |state: &State| known_copy(state, &local, 42, false, |_| Some(())).is_some();
+        state.playing = Some(7);
+        assert!(!ready(&state));
+        state.playing = None;
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 0 };
+        assert!(!ready(&state));
+        state.link = client::Link::Online;
+        state.apps.as_mut().unwrap().get_mut(&42).unwrap().install_dir = "Other".into();
+        assert!(!ready(&state));
+        state.apps.as_mut().unwrap().get_mut(&42).unwrap().install_dir = "Test".into();
+        state.apps.as_mut().unwrap().get_mut(&42).unwrap().app_id = 7;
+        assert!(!ready(&state));
+        state.apps = None;
+        assert!(!ready(&state));
+        let lib = Library::default();
+        for action in [MainAction::Running, MainAction::Update, MainAction::Queued, MainAction::Preparing,
+            MainAction::Syncing, MainAction::Install, MainAction::Busy { fraction: 0.0, verifying: false, paused: true }]
+        {
+            assert!(play_args(&lib, 42, action).is_none());
+        }
+    }
+}
