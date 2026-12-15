@@ -1,0 +1,48 @@
+"""Offline checks for fixture/key drift. No process or display is opened."""
+import re
+import runpy
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+ui = runpy.run_path(str(HERE / "check.py"))
+
+
+class Test(unittest.TestCase):
+    def test_coverage(self):
+        sources = ROOT / "apps/desktop/src/bigpicture/odin"
+        probe = (sources / "pinyin_probe.rs").read_text(encoding="utf-8")
+        labels = re.findall(r'"ime-([a-z]+)"', probe.split("const STEPS:")[1].split("];")[0])
+        self.assertEqual(labels, ui["IME"])
+        allowed = {"guide", "quick", "home", "next", "prev", "back", "ime", "lang", "lang-up"}
+        names = {"launcher"}
+        for route in ui["ROUTES"].values():
+            self.assertEqual(route[-1][1], "closed")
+            for key, label in route:
+                self.assertIn(key, allowed)
+                names.add(label)
+        self.assertTrue(ui["SHOTS"] <= names)
+        self.assertEqual(len(ui["SHOTS"]), 11)
+
+    def test_only_collects_fixed_stage_labels(self):
+        with tempfile.TemporaryFile() as log:
+            log.write(b"not a stage\naurora-layer-probe: guide\naurora-layer-probe: x /tmp/data\n")
+            log.flush()
+            from unittest.mock import patch
+            with patch.object(ui["stages"].__globals__["os"], "pread", create=True,
+                              side_effect=lambda fd, n, pos: (log.seek(pos), log.read(n))[1]):
+                self.assertEqual(ui["stages"](log), [b"guide"])
+
+    def test_png_dimensions(self):
+        frame = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 1280, 720) + bytes(1024)
+        self.assertEqual(ui["png"](frame), (1280, 720))
+        for bad in (bytes(1024), frame[:28]):
+            with self.assertRaises(RuntimeError):
+                ui["png"](bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

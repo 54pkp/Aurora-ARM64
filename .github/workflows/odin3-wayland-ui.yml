@@ -1,0 +1,80 @@
+name: Odin 3 Wayland UI
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Completed Linux ARM64 push run on codex/linux-arm64
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the selected release and isolate its test files
+        env:
+          BUILD: ${{ inputs.build }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD" =~ ^[1-9][0-9]{6,15}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD" >"$RUNNER_TEMP/build.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/linux-arm64.yml" and
+            .head_repository.full_name == $repo and .head_branch == "codex/linux-arm64" and
+            .event == "push" and .conclusion == "success"
+          ' "$RUNNER_TEMP/build.json"
+          jq -r '.head_sha' "$RUNNER_TEMP/build.json"
+          box="$RUNNER_TEMP/odin3-bundle-check-wayland"
+          mkdir -m700 "$box"
+          gh run download "$BUILD" -R "$GITHUB_REPOSITORY" -n Aurora-Linux-aarch64 -D "$box"
+          python3 -I -B tools/odin3-bundle-check/check.py --sandbox "$box"
+          root="$RUNNER_TEMP/fixture"
+          mkdir "$root"
+          tar -xzf "$box/Aurora-Linux-aarch64.tar.gz" --no-same-owner -C "$root"
+          cp tools/odin3-wayland-ui/{check.py,Dockerfile} "$root/"
+          python3 -I -B tools/odin3-wayland-ui/test_check.py
+      - name: Build an isolated Sway test environment
+        run: |
+          docker build --tag aurora-wayland-ci "$RUNNER_TEMP/fixture"
+      - name: Require all four journeys at both resolutions on a native Wayland surface
+        id: demo-check
+        run: |
+          set -euo pipefail
+          result=0
+          check_screen() (
+            size=$1
+            out="$RUNNER_TEMP/captures/$size"
+            mkdir -p "$out"
+            id=$(docker create --network none --cap-drop ALL --security-opt no-new-privileges \
+                   --pids-limit 512 --memory=4g --shm-size=256m aurora-wayland-ci "$size")
+            trap 'docker rm -f "$id" >/dev/null' EXIT
+            rc=0
+            timeout -k 8s 240s docker start -a "$id" || rc=$?
+            docker cp "$id:/evidence/." "$out/" || exit 1
+            test "$rc" = 0 && test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0 &&
+              jq -e '.ok and .native_wayland and (.screens | length == 11)' "$out/result.json"
+          )
+          for size in 720 1080; do
+            check_screen "$size" || result=1
+          done
+          exit "$result"
+      - name: Preserve only the synthetic captures and test result
+        if: ${{ !cancelled() && steps.demo-check.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Wayland-UI
+          retention-days: 5
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/captures/*/result.json
+            ${{ runner.temp }}/captures/*/*.png

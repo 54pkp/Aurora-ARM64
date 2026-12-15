@@ -7,6 +7,8 @@ on:
     paths-ignore:
       - '.github/workflows/odin3-decky-webkit.yml'
       - 'tools/odin3-decky-vm/**'
+      - '.github/workflows/odin3-wayland-ui.yml'
+      - 'tools/odin3-wayland-ui/**'
   workflow_dispatch:
 
 permissions:
