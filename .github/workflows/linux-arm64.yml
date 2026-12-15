@@ -37,6 +37,7 @@ jobs:
           python3 -B tools/test_odin3_progress.py
           python3 tools/odin3-progress.py --check
           python3 -I -B tools/odin3-core-coverage.py --check
+          python3 -I -B tools/test_odin3_package_guide.py
           python3 -B tools/test_odin3_hdr_report.py
           python3 tools/test_odin3_scanout.py
           python3 tools/test_odin3_panel_report.py
@@ -100,7 +101,9 @@ jobs:
             if grep -E 'not found|steamclient\.so|steamwebhelper' "$RUNNER_TEMP/dependencies.txt"; then exit 1; fi
             cp "$file" "dist/$name/"
           done
-          cp LICENSE README.md "dist/$name/"
+          guides=$(mktemp -d)
+          python3 -I -B tools/odin3-package-guide.py --sha "$GITHUB_SHA" --out "$guides"
+          install -m 644 LICENSE "$guides/README.md" "$guides/README.zh-CN.md" "dist/$name/"
           cp assets/icon-256.png "dist/$name/icon.png"
           cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
           mkdir -p "dist/$name/libexec"

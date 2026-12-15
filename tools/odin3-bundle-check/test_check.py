@@ -42,7 +42,7 @@ def fixture(private=False, lab=False):
                  "aurora-html-helper", "libexec/decky/start-host"):
         data[name] = (0o755, b"#!/bin/sh\n# inert fixture\n")
     for name in ("libexec/odin3-fex-wayland.json", "libexec/odin3-shell-graphics",
-                 "libexec/decky/bridge.py", "libexec/decky/host.js", "README.md"):
+                 "libexec/decky/bridge.py", "libexec/decky/host.js", "README.md", "README.zh-CN.md"):
         data[name] = (0o644, b"fixture")
     data["icon.png"] = (0o644, b"\x89PNG\r\n\x1a\n")
     data["libexec/decky/NOTICE"] = (0o644, b"react fixture notice\n")
@@ -139,6 +139,25 @@ class Check(unittest.TestCase):
         self.assertFalse(result["executed"])
         self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
                                   for p in self.dir.iterdir()})
+
+    def test_optional_chinese_guide_is_an_exact_data_file(self):
+        for private in (False, True):
+            data = fixture(private)
+            del data["README.zh-CN.md"]
+            synthesize(self.dir, data, private=private)
+            self.assertFalse(self.verify()["executed"])
+            data["README.zh-CN.md"] = (0o644, "简体中文".encode("utf-8"))
+            synthesize(self.dir, data, private=private)
+            self.assertFalse(self.verify()["executed"])
+            data["README.zh-CN.md"] = (0o755, b"wrong mode")
+            synthesize(self.dir, data, private=private)
+            with self.assertRaises(CheckError):
+                self.verify()
+            data["README.extra.md"] = (0o644, b"unrelated")
+            del data["README.zh-CN.md"]
+            synthesize(self.dir, data, private=private)
+            with self.assertRaisesRegex(CheckError, "unexpected-component"):
+                self.verify()
 
     def test_private_and_rotation_layout(self):
         for lab in (False, True):

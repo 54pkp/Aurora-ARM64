@@ -58,6 +58,7 @@ AURORA_FILES = {
     "icon.png",
     "LICENSE",
     "README.md",
+    "README.zh-CN.md",
     "PINYIN-NOTICE.txt",
     "libexec/aurora-html-helper",
     "libexec/odin3-planes",

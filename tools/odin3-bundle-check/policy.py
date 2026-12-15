@@ -185,6 +185,9 @@ def layout(archive):
             files[path] = m
 
     expected = BASE.copy()
+    # Older verified archives only shipped the English README.
+    if "README.zh-CN.md" in files:
+        expected["README.zh-CN.md"] = "data"
     lab = private and "libexec/sway-rotation" in directories
     if private:
         expected.update(SWAY)
