@@ -500,11 +500,22 @@ impl Store {
         Some(list)
     }
 
-    pub(super) fn is_wishlisted(&self, ctx: &Ctx, id: AppId) -> bool {
+    pub(crate) fn wishlist_editable(&self, ctx: &Ctx) -> bool {
+        if ctx.state.account == "demo" {
+            ctx.state.wishlist.is_some()
+        } else {
+            !self.wish.heart_pending && self.wish.pending.is_none() && ctx.state.wishlist_ticket().is_some()
+        }
+    }
+
+    pub(crate) fn is_wishlisted(&self, ctx: &Ctx, id: AppId) -> bool {
         self.wishlist_entries(ctx).is_some_and(|l| l.iter().any(|(a, _)| *a == id))
     }
 
-    pub(super) fn toggle_wishlist(&mut self, ctx: &mut Ctx, id: AppId, wished: bool) {
+    pub(crate) fn toggle_wishlist(&mut self, ctx: &mut Ctx, id: AppId, wished: bool) {
+        if !self.wishlist_editable(ctx) || wished != self.is_wishlisted(ctx, id) {
+            return;
+        }
         if ctx.state.account == "demo" {
             if wished {
                 self.demo_wish_removed.insert(id);
@@ -516,10 +527,19 @@ impl Store {
                     self.demo_wish_added.push((id, now));
                 }
             }
-            self.wish.pending = None;
+            if let Some(order) = &mut self.wish.pending {
+                order.retain(|&item| item != id);
+                if !wished {
+                    order.push(id);
+                }
+            }
+            self.wish.cancel_edit();
             return;
         }
-        ctx.send(if wished { client::Command::WishlistRemove { app_id: id } } else { client::Command::WishlistAdd { app_id: id } });
+        if let Some(ticket) = ctx.state.wishlist_ticket() {
+            self.wish.heart_pending = true;
+            ctx.send(if wished { client::Command::WishlistRemove { app_id: id, ticket } } else { client::Command::WishlistAdd { app_id: id, ticket } });
+        }
     }
 
     /// A developer's or publisher's games, like their store page.
@@ -628,8 +648,11 @@ impl Extension for Store {
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
         }
-        if let client::Event::Wishlist(_) = event {
-            self.wish.pending = None;
+        if matches!(event, client::Event::Wishlist(_) | client::Event::Link(_) | client::Event::WishlistStatus(_)) {
+            if !matches!(event, client::Event::WishlistStatus(client::WishlistStatus::Saving)) {
+                self.wish.pending = None;
+            }
+            self.wish.cancel_edit();
         }
         if let client::Event::DiscoveryQueue(r) = event {
             self.discovery_wait = false;
@@ -745,6 +768,21 @@ impl Extension for Store {
             self.owned = ctx.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default();
             self.owned.extend(self.owned_installed.iter().copied());
         }
+        if let Some(load) = ctx.state.wishlist_load(false) {
+            ctx.send(load);
+        } else if let Some(retry) = ctx.state.wishlist_load(true) {
+            let reason = if matches!(ctx.state.wishlist_status, client::WishlistStatus::Unconfirmed(_)) {
+                t!("Your wishlist change hasn't been confirmed. Reload to check it.")
+            } else {
+                t!("Couldn't load your wishlist.")
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(w::text(reason, 14.0, t.text));
+                if w::button(ui, &t, Some(icons::REFRESH), t!("Reload wishlist"), w::Kind::Secondary, w::Size::Md).clicked() {
+                    ctx.send(retry);
+                }
+            });
+        }
         if !self.sync_locale(ctx) {
             // Don't load prices in the wrong currency while sign-in finishes.
             let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -752,9 +790,8 @@ impl Extension for Store {
             return;
         }
         self.personal(ctx);
-        if !self.lists_requested && ctx.state.steam_id != 0 {
+        if !self.lists_requested && ctx.state.steam_id != 0 && ctx.state.online() && ctx.state.account != "demo" {
             self.lists_requested = true;
-            ctx.send(client::Command::LoadWishlist);
             ctx.send(client::Command::LoadCart);
         }
         if self.front.is_none() {
@@ -960,9 +997,11 @@ impl Store {
         }
 
         let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
-        let wish = self.wishlist_entries(ctx).map(|w| w.len()).unwrap_or(0);
         let cart_label = format!("{} ({cart})", t!("Cart"));
-        let wish_label = format!("{} ({wish})", t!("Wishlist"));
+        let wish_label = match self.wishlist_entries(ctx) {
+            Some(list) => format!("{} ({})", t!("Wishlist"), list.len()),
+            None => t!("Wishlist").to_string(),
+        };
         let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
         let right_reserve = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + 6.0 } else { 0.0 } + 16.0;
         let search_w = (ui.available_width() - right_reserve).clamp(150.0, 320.0);

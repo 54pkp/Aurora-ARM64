@@ -71,6 +71,18 @@ pub struct WishView {
     rank_edit: Option<(AppId, String, bool)>,
     /// Optimistic order while Steam saves a move (and local order in `--demo`).
     pub pending: Option<Vec<AppId>>,
+    /// A local heart click has been sent but Saving has not reached the UI yet.
+    pub(super) heart_pending: bool,
+}
+
+impl WishView {
+    pub(super) fn cancel_edit(&mut self) {
+        self.drag = None;
+        self.rank_edit = None;
+        self.rows.clear();
+        self.reorderable = false;
+        self.heart_pending = false;
+    }
 }
 
 pub struct Gift {
@@ -371,7 +383,7 @@ impl Store {
         let mut r = ui.new_child(egui::UiBuilder::new().max_rect(side).layout(Layout::right_to_left(Align::Min)));
         r.set_clip_rect(side.intersect(ui.clip_rect()));
         let heart = if wished { t!("Remove from wishlist") } else { t!("Add to wishlist") };
-        if w::heart_button(&mut r, t, wished, heart).clicked() {
+        if self.wishlist_editable(ctx) && w::heart_button(&mut r, t, wished, heart).clicked() {
             self.toggle_wishlist(ctx, it.app_id, wished);
         }
         if let Some(ends) = discount_ends_text(it.discount_ends) {
@@ -473,6 +485,21 @@ impl Store {
 
     pub(super) fn wishlist_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         w::page_title(ui, t, t!("Your wishlist"), None);
+        if !ctx.state.online() && ctx.state.account != "demo" {
+            w::empty(ui, t, icons::HEART, t!("You're offline"), "");
+            return;
+        }
+        if ctx.state.wishlist_load(true).is_some() && ctx.state.wishlist.as_ref().is_none_or(Vec::is_empty) {
+            // The store-level retry remains accessible even without a country.
+            return;
+        }
+        if matches!(ctx.state.wishlist_status, client::WishlistStatus::Loading) && ctx.state.wishlist.is_some() {
+            w::loading(ui, t, t!("Loading…"));
+            return;
+        }
+        if matches!(ctx.state.wishlist_status, client::WishlistStatus::Saving) {
+            ui.label(w::text(t!("Saving…"), 13.5, t.text_dim));
+        }
         let Some(list) = self.wishlist_entries(ctx) else {
             w::loading(ui, t, t!("Loading…"));
             return;
@@ -488,9 +515,19 @@ impl Store {
             let slot = self.fetch(async move { api.items(&ids2).await.map(std::sync::Arc::from) });
             self.wish_items = Some((sorted_ids, slot));
         }
-        let Some(Ok(items)) = self.wish_items.as_ref().and_then(|(_, s)| snapshot(s)) else {
-            w::loading(ui, t, t!("Loading…"));
-            return;
+        let items = match self.wish_items.as_ref().and_then(|(_, s)| snapshot(s)) {
+            Some(Ok(items)) => items,
+            Some(Err(_)) => {
+                w::empty(ui, t, icons::WARNING, t!("Couldn't load the games on your wishlist."), "");
+                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                    self.wish_items = None;
+                }
+                return;
+            }
+            None => {
+                w::loading(ui, t, t!("Loading…"));
+                return;
+            }
         };
 
         // Order by pending drag result, else Steam's wishlist rank order.
@@ -607,7 +644,7 @@ impl Store {
                     return;
                 }
                 self.wish.rows.clear();
-                self.wish.reorderable = self.wish.sort == WishSort::Rank && !self.wish.grid;
+                self.wish.reorderable = self.wish.sort == WishSort::Rank && !self.wish.grid && self.wishlist_editable(ctx);
                 if self.wish.grid {
                     let gap = 16.0;
                     let per = (((ui.available_width() + gap) / (250.0 + gap)).floor() as usize).max(1);
@@ -703,6 +740,9 @@ impl Store {
     }
 
     fn wish_move(&mut self, ctx: &mut Ctx, app_id: AppId, to: usize) {
+        if !self.wishlist_editable(ctx) {
+            return;
+        }
         let mut order: Vec<AppId> = if let Some(pending) = &self.wish.pending {
             pending.clone()
         } else if let Some(list) = self.wishlist_entries(ctx) {
@@ -718,8 +758,8 @@ impl Store {
         order.remove(from);
         order.insert(to, app_id);
         self.wish.pending = Some(order);
-        if ctx.state.account != "demo" {
-            ctx.send(Command::WishlistMove { app_id, to });
+        if let Some(ticket) = ctx.state.wishlist_ticket() {
+            ctx.send(Command::WishlistMove { app_id, to, ticket });
         }
     }
 
@@ -773,7 +813,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn purchase_actions(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, package: Option<u32>, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
         let wished = self.is_wishlisted(ctx, id);
-        if !owned && w::heart_button(ui, t, wished, if wished { t!("On wishlist") } else { t!("Add to wishlist") }).clicked() {
+        if !owned && self.wishlist_editable(ctx) && w::heart_button(ui, t, wished, if wished { t!("On wishlist") } else { t!("Add to wishlist") }).clicked() {
             self.toggle_wishlist(ctx, id, wished);
         }
         let Some(pkg) = package else { return };

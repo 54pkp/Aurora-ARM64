@@ -135,7 +135,7 @@ impl Store {
                             }
                             let wished = self.is_wishlisted(ctx, id);
                             let owned = self.owned.contains(&id);
-                            if !owned {
+                            if !owned && self.wishlist_editable(ctx) {
                                 let (icon, label) = if wished { (icons::CHECK, t!("On wishlist")) } else { (icons::HEART, t!("Add to wishlist")) };
                                 if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
                                     self.toggle_wishlist(ctx, id, wished);

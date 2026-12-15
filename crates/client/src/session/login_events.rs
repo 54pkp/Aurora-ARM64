@@ -71,6 +71,7 @@ fn account_event(event: &Event) -> bool {
             | Level(_)
             | Email { .. }
             | Wishlist(_)
+            | WishlistStatus(_)
             | WishlistChanging { .. }
             | StoreError(_)
             | Cart(_)
@@ -161,6 +162,9 @@ mod tests {
             Event::Apps(vec![]),
             Event::Wallet { balance: 1, currency: 1, pending: 0 },
             Event::Wishlist(vec![(17, 0)]),
+            Event::WishlistStatus(crate::WishlistStatus::Ready(Arc::new(()))),
+            Event::WishlistStatus(crate::WishlistStatus::Failed(Arc::new(()))),
+            Event::WishlistStatus(crate::WishlistStatus::Unconfirmed(Arc::new(()))),
             Event::WishlistChanging { app_id: 17, add: true },
             Event::DiscoveryQueue(Ok(vec![17])),
             Event::StoreError("old".into()),

@@ -3190,3 +3190,7 @@
 "Queue automatic updates only between" = "仅在以下时段将自动更新加入队列"
 "Equal hours block all new automatic updates." = "起止时间相同时，新的自动更新不会加入队列。"
 "Local time. Existing downloads continue. No scheduled wake." = "按本地时间，已有下载继续，不会定时唤醒。"
+"Couldn't load your wishlist." = "无法加载愿望单。"
+"Your wishlist change hasn't been confirmed. Reload to check it." = "愿望单更改尚未确认，请重新加载以核对。"
+"Reload wishlist" = "重新加载愿望单"
+"Couldn't load the games on your wishlist." = "无法加载愿望单中的游戏详情。"

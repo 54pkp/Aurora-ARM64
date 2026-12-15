@@ -111,6 +111,7 @@ pub struct State {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub held: crate::download::held::Queue,
     pub wishlist: Option<Vec<(AppId, u64)>>,
+    pub wishlist_status: crate::WishlistStatus,
     pub cart: Option<Vec<model::CartLine>>,
     pub license_count: usize,
     /// `None` until PICS has answered.
@@ -223,6 +224,7 @@ impl State {
                 *self = State { last_error: Some(msg.clone()), ..Default::default() };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.wishlist_status = Default::default();
                 if self.steam_id != *steam_id {
                     // A direct identity replacement need not include LoggedOut.
                     // Keep transport/link and unrelated background jobs intact.
@@ -873,7 +875,11 @@ impl State {
                     }
                 }
             }
-            Event::Wishlist(w) => self.wishlist = Some(w.clone()),
+            Event::Wishlist(w) => {
+                self.wishlist = Some(w.clone());
+                self.wishlist_status = Default::default();
+            }
+            Event::WishlistStatus(status) => self.wishlist_status = status.clone(),
             Event::Cart(c) => self.cart = Some(c.clone()),
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {
@@ -883,7 +889,12 @@ impl State {
             Event::ConnectionError { message, .. } => {
                 *self = State { last_error: Some(message.clone()), ..Default::default() };
             }
-            Event::Link(l) => self.link = *l,
+            Event::Link(l) => {
+                self.link = *l;
+                if !self.online() {
+                    self.wishlist_status = Default::default();
+                }
+            }
             Event::OfflinePlaytime(list) => self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect(),
             Event::CloudPending(list) => self.cloud_pending = list.iter().copied().collect(),
             Event::CloudSkipped { .. } => {}
@@ -913,6 +924,31 @@ impl State {
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
+    }
+
+    fn live_wishlist(&self) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0 && self.account != "demo"
+    }
+
+    /// Only an untouched connection loads automatically. A retry always reads.
+    pub fn wishlist_load(&self, retry: bool) -> Option<crate::Command> {
+        use crate::WishlistStatus::*;
+        if !self.live_wishlist() {
+            return None;
+        }
+        match (&self.wishlist_status, retry) {
+            (Initial(ticket), false) | (Failed(ticket) | Unconfirmed(ticket), true) => {
+                Some(crate::Command::LoadWishlist { ticket: ticket.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn wishlist_ticket(&self) -> Option<std::sync::Arc<()>> {
+        match &self.wishlist_status {
+            crate::WishlistStatus::Ready(ticket) if self.live_wishlist() && self.wishlist.is_some() => Some(ticket.clone()),
+            _ => None,
+        }
     }
 
     // A replacement login may arrive without a separate logout. Mark
@@ -1226,6 +1262,43 @@ mod notification_tests {
 mod group_tests {
     use super::*;
     use model::{ChatGroup, ChatRoomChannel, GroupMessage};
+
+    #[test]
+    fn wishlist_retries_read_only_and_disconnect_revokes_authority() {
+        use crate::{Command, Link, WishlistStatus as Status};
+        use std::sync::Arc;
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        state.apply(&login(7));
+        state.apply(&Event::WishlistStatus(Status::Initial(Arc::new(()))));
+        assert!(state.wishlist_load(false).is_some());
+        assert!(state.wishlist_ticket().is_none());
+        state.apply(&Event::WishlistStatus(Status::Loading));
+        assert!(state.wishlist_load(false).is_none() && state.wishlist_load(true).is_none());
+        state.apply(&Event::WishlistStatus(Status::Failed(Arc::new(()))));
+        assert!(state.wishlist_load(false).is_none() && state.wishlist_ticket().is_none());
+        assert!(matches!(state.wishlist_load(true), Some(Command::LoadWishlist { .. })));
+        state.apply(&Event::Wishlist(vec![]));
+        state.apply(&Event::WishlistStatus(Status::Ready(Arc::new(()))));
+        assert!(state.wishlist_ticket().is_some());
+        state.apply(&Event::WishlistStatus(Status::Saving));
+        assert!(state.wishlist_ticket().is_none() && state.wishlist_load(true).is_none());
+        state.apply(&Event::WishlistStatus(Status::Unconfirmed(Arc::new(()))));
+        assert!(state.wishlist_load(false).is_none() && state.wishlist_ticket().is_none());
+        assert!(matches!(state.wishlist_load(true), Some(Command::LoadWishlist { .. })));
+        state.apply(&Event::WishlistStatus(Status::Ready(Arc::new(()))));
+        state.apply(&Event::Link(Link::Offline));
+        assert!(state.wishlist_ticket().is_none() && state.wishlist_load(true).is_none());
+        state.apply(&Event::Link(Link::Online));
+        assert!(state.wishlist_ticket().is_none() && state.wishlist.is_some());
+        state.apply(&Event::WishlistStatus(Status::Ready(Arc::new(()))));
+        state.apply(&login(8));
+        assert!(state.wishlist_ticket().is_none() && state.wishlist.is_none());
+        state.apply(&Event::LoggedIn { steam_id: 9, account: "demo".into() });
+        state.apply(&Event::Wishlist(vec![(19, 0)]));
+        state.apply(&Event::WishlistStatus(Status::Ready(Arc::new(()))));
+        assert!(state.wishlist_ticket().is_none() && state.wishlist_load(false).is_none());
+    }
 
     #[test]
     fn reconnect_preserves_catalog_but_an_identity_replacement_clears_account_data() {

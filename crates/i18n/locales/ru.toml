@@ -3329,3 +3329,7 @@
 "Queue automatic updates only between" = "Ставить автообновления в очередь только в интервале"
 "Equal hours block all new automatic updates." = "При совпадении часов новые автообновления не попадают в очередь."
 "Local time. Existing downloads continue. No scheduled wake." = "Местное время. Загрузки продолжатся. Устройство не выйдет из сна по расписанию."
+"Couldn't load your wishlist." = "Не удалось загрузить список желаемого."
+"Your wishlist change hasn't been confirmed. Reload to check it." = "Изменение списка желаемого не подтверждено. Обновите его для проверки."
+"Reload wishlist" = "Обновить список желаемого"
+"Couldn't load the games on your wishlist." = "Не удалось загрузить игры из списка желаемого."

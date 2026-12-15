@@ -106,6 +106,20 @@ pub enum ChatAttachment {
     TradeOfferUrl,
 }
 
+/// Each actionable state is unique to one connection and one completed
+/// request. The engine consumes its ticket before polling any network work.
+#[derive(Clone, Debug, Default)]
+pub enum WishlistStatus {
+    #[default]
+    Unavailable,
+    Initial(Arc<()>),
+    Loading,
+    Ready(Arc<()>),
+    Saving,
+    Failed(Arc<()>),
+    Unconfirmed(Arc<()>),
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -396,11 +410,11 @@ pub enum Command {
     DownloadControllerLayout { key: LayoutRequest, id: u64 },
     /// The game's own Workshop tag groups (for filters).
     LoadWorkshopTags { app_id: AppId, language: String },
-    LoadWishlist,
-    WishlistAdd { app_id: AppId },
-    WishlistRemove { app_id: AppId },
+    LoadWishlist { ticket: Arc<()> },
+    WishlistAdd { app_id: AppId, ticket: Arc<()> },
+    WishlistRemove { app_id: AppId, ticket: Arc<()> },
     /// Put wishlisted `app_id` at `to` (0-based in "Your rank" order).
-    WishlistMove { app_id: AppId, to: usize },
+    WishlistMove { app_id: AppId, to: usize, ticket: Arc<()> },
     LoadCart,
     /// Add a package to the cart, optionally as a gift for a friend.
     /// Add a copy to the cart: for this account, or as a gift (optionally
@@ -587,10 +601,10 @@ impl std::fmt::Debug for Command {
             Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
             Command::DownloadControllerLayout { key, id } => f.debug_tuple("DownloadControllerLayout").field(key).field(id).finish(),
             Command::LoadWorkshopTags { app_id, language } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),
-            Command::LoadWishlist => f.write_str("LoadWishlist"),
-            Command::WishlistAdd { app_id } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
-            Command::WishlistRemove { app_id } => f.debug_struct("WishlistRemove").field("app_id", app_id).finish(),
-            Command::WishlistMove { app_id, to } => f.debug_struct("WishlistMove").field("app_id", app_id).field("to", to).finish(),
+            Command::LoadWishlist { .. } => f.write_str("LoadWishlist"),
+            Command::WishlistAdd { app_id, .. } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
+            Command::WishlistRemove { app_id, .. } => f.debug_struct("WishlistRemove").field("app_id", app_id).finish(),
+            Command::WishlistMove { app_id, to, .. } => f.debug_struct("WishlistMove").field("app_id", app_id).field("to", to).finish(),
             Command::LoadCart => f.write_str("LoadCart"),
             Command::CartAdd { package_id, gift, gift_to } => f.debug_struct("CartAdd").field("package_id", package_id).field("gift", gift).field("gift_to", gift_to).finish(),
             Command::CartModify { line_item_id, gift, gift_to } => f.debug_struct("CartModify").field("line_item_id", line_item_id).field("gift", gift).field("gift_to", gift_to).finish(),
@@ -813,6 +827,7 @@ pub enum Event {
     WorkshopTags { app_id: AppId, result: Result<Vec<model::WorkshopTagCategory>, String> },
     /// (app id, date added)
     Wishlist(Vec<(AppId, u64)>),
+    WishlistStatus(WishlistStatus),
     /// A wishlist add/remove is in flight.
     WishlistChanging { app_id: AppId, add: bool },
     Cart(Vec<model::CartLine>),

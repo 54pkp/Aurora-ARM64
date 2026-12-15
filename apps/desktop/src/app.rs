@@ -825,6 +825,10 @@ impl SteamApp {
                 }
                 // Store actions that failed (they used to be silent).
                 Event::StoreError(e) => self.toast(now, i18n::tr_dyn(e), ""),
+                Event::WishlistStatus(client::WishlistStatus::Failed(_)) => self.toast(now, i18n::t!("Couldn't load your wishlist."), ""),
+                Event::WishlistStatus(client::WishlistStatus::Unconfirmed(_)) => {
+                    self.toast(now, i18n::t!("Your wishlist change hasn't been confirmed. Reload to check it."), "");
+                }
                 // Additions show in the store's "Added to your cart!" popup.
                 Event::Cart(lines) => {
                     self.cart_count = Some(lines.len());

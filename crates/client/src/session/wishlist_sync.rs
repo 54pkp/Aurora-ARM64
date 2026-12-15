@@ -1,0 +1,270 @@
+//! A wishlist operation lives in the session's select loop. Dropping the
+//! connection drops its future, including any as-yet unsent write.
+use super::{Online, wishlist_in_order};
+use crate::{Event, Link, Sink, WishlistStatus as Status};
+use model::AppId;
+use std::{future::Future, pin::Pin, sync::Arc};
+
+type Reply = Result<Vec<(AppId, u64)>, ()>;
+
+#[derive(Default)]
+pub(super) struct Worker {
+    status: Status,
+    /// Exact rank order and addition timestamps for the last Ready ticket.
+    confirmed: Vec<(AppId, u64)>,
+    task: Option<Pin<Box<dyn Future<Output = Reply> + Send>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Load,
+    Change(AppId, bool),
+    Move(AppId, usize),
+}
+
+impl Worker {
+    fn publish(&mut self, status: Status, sink: &Sink) {
+        self.status = status.clone();
+        sink(Event::WishlistStatus(status));
+    }
+
+    pub(super) fn connected(&mut self, sink: &Sink) {
+        self.task = None;
+        self.confirmed.clear();
+        self.publish(Status::Initial(Arc::new(())), sink);
+    }
+
+    fn begin(&mut self, action: Action, ticket: &Arc<()>, sink: &Sink) -> bool {
+        let current = match (&self.status, action) {
+            (Status::Initial(key) | Status::Failed(key) | Status::Unconfirmed(key), Action::Load) => key,
+            (Status::Ready(key), Action::Change(_, _) | Action::Move(_, _)) => key,
+            _ => return false,
+        };
+        if self.task.is_some() || !Arc::ptr_eq(current, ticket) {
+            return false;
+        }
+        self.publish(if matches!(action, Action::Load) { Status::Loading } else { Status::Saving }, sink);
+        if let Action::Change(app_id, add) = action {
+            sink(Event::WishlistChanging { app_id, add });
+        }
+        true
+    }
+
+    pub(super) async fn next(&mut self) -> Reply {
+        match &mut self.task {
+            Some(task) => task.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(super) fn finish(&mut self, result: Reply, sink: &Sink) {
+        self.task = None;
+        let key = Arc::new(());
+        let status = match result {
+            Ok(items) => {
+                self.confirmed.clone_from(&items);
+                sink(Event::Wishlist(items));
+                Status::Ready(key)
+            }
+            Err(()) if matches!(self.status, Status::Saving) => Status::Unconfirmed(key),
+            Err(()) => Status::Failed(key),
+        };
+        self.publish(status, sink);
+    }
+}
+
+// Positions are relative to the list the player saw. Another device may have
+// reordered the list or removed and re-added a game while the UI was open.
+fn prepare_move(
+    shown: &mut Vec<(AppId, u64)>,
+    current: &mut [crate::wishlist::Ranked],
+    app_id: AppId,
+    to: usize,
+) -> Result<Vec<(AppId, u32)>, ()> {
+    crate::wishlist::sort(current);
+    if to >= shown.len() || current.iter().map(|item| (item.app_id, item.added)).ne(shown.iter().copied()) {
+        return Err(());
+    }
+    let from = shown.iter().position(|item| item.0 == app_id).ok_or(())?;
+    let moved = shown.remove(from);
+    shown.insert(to, moved);
+    Ok(crate::wishlist::move_updates(current, app_id, to))
+}
+
+impl Online {
+    pub(super) fn start_wishlist(&mut self, ticket: Arc<()>, action: Action, sink: &Sink) {
+        if self.link != Link::Online || self.me == 0 || !self.wishlist.begin(action, &ticket, sink) {
+            return;
+        }
+        let (conn, me, cache) = (self.conn.clone(), self.me, self.web.clone());
+        let refresh = (!matches!(action, Action::Load)).then(|| self.refresh_token.clone());
+        let mut expected = std::mem::take(&mut self.wishlist.confirmed);
+        self.wishlist.task = Some(Box::pin(async move {
+            use proto::webui::*;
+            let read = || async {
+                conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) })
+                    .await.map(|r| r.items).map_err(|_| ())
+            };
+            if let Some(refresh) = refresh {
+                let web = crate::market::web(&conn, me, &refresh, &cache).await;
+                if web.as_ref().is_ok_and(|w| w.me != me) {
+                    return Err(());
+                }
+                match action {
+                    Action::Change(app_id, add) => {
+                        // The service is an alternative only before sending a POST.
+                        // A lost HTTP reply cannot tell us whether a write took effect.
+                        if let Ok(w) = web {
+                            let url = format!("https://store.steampowered.com/api/{}", if add { "addtowishlist" } else { "removefromwishlist" });
+                            let r = w.http.post(url).form(&[("sessionid", w.session_id.clone()), ("appid", app_id.to_string())])
+                                .send().await.map_err(|_| ())?;
+                            if !r.status().is_success() {
+                                return Err(());
+                            }
+                            let v = r.json::<serde_json::Value>().await.map_err(|_| ())?;
+                            if !v.get("success").is_some_and(|s| s.as_bool() == Some(true) || s.as_i64() == Some(1)) {
+                                return Err(());
+                            }
+                        } else if add {
+                            conn.call::<_, CWishlistAddToWishlistResponse>("Wishlist.AddToWishlist#1",
+                                &CWishlistAddToWishlistRequest { appid: Some(app_id), navdata: None }).await.map_err(|_| ())?;
+                        } else {
+                            conn.call::<_, CWishlistRemoveFromWishlistResponse>("Wishlist.RemoveFromWishlist#1",
+                                &CWishlistRemoveFromWishlistRequest { appid: Some(app_id) }).await.map_err(|_| ())?;
+                        }
+                    }
+                    Action::Move(app_id, to) => {
+                        let w = web.map_err(|_| ())?;
+                        let current = read().await?;
+                        let mut ranked: Vec<_> = current.iter().map(|i| crate::wishlist::Ranked {
+                            app_id: i.appid(), priority: i.priority(), added: i.date_added() as u64,
+                        }).collect();
+                        let updates = prepare_move(&mut expected, &mut ranked, app_id, to)?;
+                        crate::wishlist::reorder(&w, &updates).await.map_err(|_| ())?;
+                    }
+                    Action::Load => unreachable!(),
+                }
+            }
+            let list = wishlist_in_order(&read().await?);
+            match action {
+                Action::Change(id, add) if list.iter().any(|(i, _)| *i == id) != add => Err(()),
+                Action::Move(..) if list != expected => Err(()),
+                _ => Ok(list),
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wishlist_state_receives_only_current_session_results_and_retries_are_reads() {
+        use super::super::login_events::LoginEvents;
+        use crate::{Command, State};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |e| tx.send(e).unwrap());
+        let drain = |ui: &mut State| {
+            for event in rx.try_iter() {
+                ui.apply(&event);
+            }
+        };
+        let login = LoginEvents::new(&output);
+        let send = login.events.clone();
+        let mut ui = State::default();
+        let mut w = Worker::default();
+        send(Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        w.connected(&send);
+        drain(&mut ui);
+        let read = |ui: &mut State, w: &mut Worker, retry: bool| {
+            let Some(Command::LoadWishlist { ticket }) = ui.wishlist_load(retry) else { panic!() };
+            assert!(w.begin(Action::Load, &ticket, &send));
+            drain(ui);
+            assert!(ui.wishlist_load(false).is_none() && ui.wishlist_ticket().is_none());
+        };
+        read(&mut ui, &mut w, false);
+        w.finish(Err(()), &send);
+        drain(&mut ui);
+        assert!(ui.wishlist.is_none() && ui.wishlist_load(false).is_none());
+        read(&mut ui, &mut w, true);
+        w.finish(Ok(vec![(7, 0), (8, 0)]), &send);
+        drain(&mut ui);
+        let stale = ui.wishlist_ticket().unwrap();
+        assert!(w.begin(Action::Move(8, 0), &stale, &send));
+        assert!(!w.begin(Action::Move(8, 0), &stale, &send));
+        w = Worker::default();
+        send(Event::Link(Link::Offline));
+        drain(&mut ui);
+        assert!(ui.wishlist_ticket().is_none());
+        send(Event::Link(Link::Online));
+        w.connected(&send);
+        drain(&mut ui);
+        read(&mut ui, &mut w, false);
+        w.finish(Ok(vec![]), &send);
+        drain(&mut ui);
+        assert!(ui.wishlist.as_ref().is_some_and(Vec::is_empty) && ui.wishlist_ticket().is_some());
+        assert!(!w.begin(Action::Change(7, true), &stale, &send));
+        drop(login);
+        let next = LoginEvents::new(&output);
+        (next.events)(Event::LoggedIn { steam_id: 2, account: "other".into() });
+        w.connected(&next.events);
+        send(Event::Wishlist(vec![(42, 0)]));
+        send(Event::WishlistStatus(Status::Ready(stale)));
+        drain(&mut ui);
+        assert!(ui.wishlist.is_none() && ui.wishlist_ticket().is_none() && ui.wishlist_load(false).is_some());
+    }
+
+    #[test]
+    fn stale_position_cannot_reorder_an_equally_long_replacement_or_new_addition() {
+        let rank = |app_id, priority, added| crate::wishlist::Ranked { app_id, priority, added };
+        let mut shown = vec![(7, 17), (8, 18)];
+        for mut changed in [
+            [rank(9, 1, 17), rank(8, 2, 18)],
+            [rank(7, 2, 17), rank(8, 1, 18)],
+            [rank(7, 1, 17), rank(8, 2, 19)],
+        ] {
+            assert!(prepare_move(&mut shown, &mut changed, 8, 0).is_err());
+            assert_eq!(shown, [(7, 17), (8, 18)]);
+        }
+        // The wire itself can be in a different order from the ranked view.
+        let mut current = [rank(8, 2, 18), rank(7, 1, 17)];
+        assert_eq!(prepare_move(&mut shown, &mut current, 8, 0), Ok(vec![(8, 1), (7, 2)]));
+        assert_eq!(shown, [(8, 18), (7, 17)]);
+    }
+
+    #[test]
+    fn only_the_current_snapshot_can_start_one_write_and_retry_is_read_only() {
+        let sink: Sink = Arc::new(|_| {});
+        let mut w = Worker::default();
+        w.connected(&sink);
+        let Status::Initial(load) = w.status.clone() else { panic!() };
+        assert!(!w.begin(Action::Change(7, true), &load, &sink));
+        assert!(w.begin(Action::Load, &load, &sink));
+        assert!(!w.begin(Action::Load, &load, &sink));
+        w.finish(Err(()), &sink);
+        let Status::Failed(retry) = w.status.clone() else { panic!() };
+        assert!(!w.begin(Action::Load, &load, &sink));
+        assert!(!w.begin(Action::Move(7, 0), &retry, &sink));
+        assert!(w.begin(Action::Load, &retry, &sink));
+        w.finish(Ok(vec![(7, 0), (8, 0)]), &sink);
+        let Status::Ready(ready) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Move(7, 1), &ready, &sink));
+        assert!(!w.begin(Action::Move(7, 1), &ready, &sink));
+        w.finish(Err(()), &sink);
+        let Status::Unconfirmed(check) = w.status.clone() else { panic!() };
+        assert!(!w.begin(Action::Move(7, 1), &check, &sink));
+        assert!(w.begin(Action::Load, &check, &sink));
+        w.finish(Ok(vec![]), &sink);
+        assert!(!w.begin(Action::Change(7, true), &ready, &sink));
+        let Status::Ready(next) = w.status.clone() else { panic!() };
+        w.connected(&sink);
+        let Status::Initial(reconnect) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Load, &reconnect, &sink));
+        w.finish(Ok(vec![]), &sink);
+        assert!(!w.begin(Action::Change(7, true), &next, &sink));
+        let Status::Ready(current) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Change(7, true), &current, &sink));
+    }
+}

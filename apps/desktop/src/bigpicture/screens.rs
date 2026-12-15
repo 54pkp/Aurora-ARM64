@@ -1907,12 +1907,20 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
     let search_id = Id::unique("bp-store-search");
-    let (_, hit) = button(bp, ui, f, search_id, pos2(f.view.left() + f.pad, y), 520.0 * s, Some(icons::SEARCH), t!("Search the store"), Kind::Secondary, None);
+    let (search, hit) = button(bp, ui, f, search_id, pos2(f.view.left() + f.pad, y), 520.0 * s, Some(icons::SEARCH), t!("Search the store"), Kind::Secondary, None);
     if hit.activated {
         bp.open(Page::Search, f.now);
     }
-    if !f.app.demo && f.app.state.wishlist.is_none() && f.app.state.online() && bp.asked.insert(0) {
-        f.app.client.send(Command::LoadWishlist);
+    if !f.app.demo {
+        if let Some(load) = f.app.state.wishlist_load(false) {
+            f.app.client.send(load);
+        } else if let Some(retry) = f.app.state.wishlist_load(true) {
+            let (_, hit) = button(bp, ui, f, Id::unique("bp-store-reload-wishlist"), pos2(search.right() + 20.0 * s, y), 0.0,
+                Some(icons::REFRESH), t!("Reload wishlist"), Kind::Secondary, None);
+            if hit.activated {
+                f.app.client.send(retry);
+            }
+        }
     }
     y += 72.0 * s + 44.0 * s;
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
@@ -2070,11 +2078,30 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             f.actions.push(Action::Navigate { page: "store".into(), arg: Some(format!("app:{id}")) });
         }
         let x = r.right() + 20.0 * s;
-        let wished = f.app.state.wishlist.as_ref().is_some_and(|w| w.iter().any(|(a, _)| *a == id));
-        let (label, kind) = if wished { (t!("On your wishlist"), Kind::Secondary) } else { (t!("Add to wishlist"), Kind::Secondary) };
-        let (_, hit) = button(bp, ui, f, Id::unique(("bp-sa-wish", id)), pos2(x, y), 0.0, Some(icons::HEART), label, kind, None);
-        if hit.activated {
-            f.app.client.send(if wished { Command::WishlistRemove { app_id: id } } else { Command::WishlistAdd { app_id: id } });
+        // Search and deep links can open a game without visiting the store tab.
+        let demo = f.app.demo;
+        if !demo && let Some(load) = f.app.state.wishlist_load(false) {
+            f.app.client.send(load);
+        }
+        if let Some(retry) = f.app.state.wishlist_load(true).filter(|_| !demo) {
+            let (_, hit) = button(bp, ui, f, Id::unique(("bp-sa-wish-reload", id)), pos2(x, y), 0.0,
+                Some(icons::REFRESH), t!("Reload wishlist"), Kind::Secondary, None);
+            if hit.activated {
+                f.app.client.send(retry);
+            }
+        } else if let Some(wished) = with_store(f.app, f.actions, |st, cx| {
+            (st.wishlist_editable(cx) && (!demo || cx.state.account == "demo")).then(|| st.is_wishlisted(cx, id))
+        }).flatten() {
+            let label = if wished { t!("On your wishlist") } else { t!("Add to wishlist") };
+            let (_, hit) = button(bp, ui, f, Id::unique(("bp-sa-wish", id)), pos2(x, y), 0.0, Some(icons::HEART), label, Kind::Secondary, None);
+            if hit.activated {
+                with_store(f.app, f.actions, |st, cx| st.toggle_wishlist(cx, id, wished));
+            }
+        } else {
+            let label = if !f.app.state.online() { t!("You're offline") }
+                else if matches!(f.app.state.wishlist_status, client::WishlistStatus::Saving) { t!("Saving…") }
+                else { t!("Loading…") };
+            paint::line(&p, pos2(x, y + 36.0 * s), Align2::LEFT_CENTER, label, w::font(20.0 * s), f.t.text_dim, (f.view.right() - f.pad - x).max(0.0));
         }
     }
     y += 72.0 * s + 56.0 * s;

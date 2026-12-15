@@ -3220,3 +3220,7 @@
 "Queue automatic updates only between" = "Ajouter les mises à jour automatiques à la file entre"
 "Equal hours block all new automatic updates." = "Si les heures sont identiques, aucune mise à jour automatique ne sera ajoutée."
 "Local time. Existing downloads continue. No scheduled wake." = "Heure locale. Les téléchargements continuent. Aucun réveil programmé."
+"Couldn't load your wishlist." = "Impossible de charger votre liste de souhaits."
+"Your wishlist change hasn't been confirmed. Reload to check it." = "La modification de votre liste de souhaits n’a pas été confirmée. Rechargez la liste pour vérifier."
+"Reload wishlist" = "Recharger la liste de souhaits"
+"Couldn't load the games on your wishlist." = "Impossible de charger les jeux de votre liste de souhaits."

@@ -17,6 +17,8 @@ const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 mod cloud_policy;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+mod wishlist_sync;
+use wishlist_sync::Action as WishAction;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_stop;
@@ -716,6 +718,7 @@ struct Online {
     refresh_token: String,
     /// Short-lived web token for steamcommunity.com (memory only).
     web: crate::market::WebCache,
+    wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
     ipc: crate::ipc::Server,
     /// Each running game's token on that pipe.
@@ -873,6 +876,7 @@ async fn online(
         concurrency: 16,
         refresh_token: account.refresh_token.clone(),
         web: Default::default(),
+        wishlist: Default::default(),
         ipc: ipc_server,
         launch_tokens: HashMap::new(),
         launch_layouts: HashMap::new(),
@@ -1173,6 +1177,7 @@ async fn online(
         let mut cloud_revision = 0;
         let mut cloud_review = None;
         tokio::select! {
+            result = st.wishlist.next() => st.wishlist.finish(result, sink),
             p = events.recv() => match p {
                 Some(p) => {
                     st.last_rx = std::time::Instant::now();
@@ -2190,10 +2195,10 @@ async fn online(
                         sink(Event::WorkshopTags { app_id, result });
                     });
                 }
-                Some(Command::LoadWishlist) => st.load_wishlist(sink),
-                Some(Command::WishlistAdd { app_id }) => st.wishlist_change(app_id, true, sink),
-                Some(Command::WishlistRemove { app_id }) => st.wishlist_change(app_id, false, sink),
-                Some(Command::WishlistMove { app_id, to }) => st.wishlist_move(app_id, to, sink),
+                Some(Command::LoadWishlist { ticket }) => st.start_wishlist(ticket, WishAction::Load, sink),
+                Some(Command::WishlistAdd { app_id, ticket }) => st.start_wishlist(ticket, WishAction::Change(app_id, true), sink),
+                Some(Command::WishlistRemove { app_id, ticket }) => st.start_wishlist(ticket, WishAction::Change(app_id, false), sink),
+                Some(Command::WishlistMove { app_id, to, ticket }) => st.start_wishlist(ticket, WishAction::Move(app_id, to), sink),
                 Some(Command::LoadDiscoveryQueue { country, rebuild }) => st.load_discovery_queue(country, rebuild, sink),
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
@@ -3285,91 +3290,6 @@ impl Online {
             sink(Event::DiscoveryQueue(result));
             if let Ok(followed) = crate::discovery::followed(&conn, me).await {
                 sink(Event::FollowedApps(followed));
-            }
-        });
-    }
-
-    fn load_wishlist(&self, sink: &Sink) {
-        let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
-        tokio::spawn(async move {
-            use proto::webui::*;
-            match conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) }).await {
-                Ok(r) => sink(Event::Wishlist(wishlist_in_order(&r.items))),
-                Err(e) => sink(Event::StoreError(e.to_string())),
-            }
-        });
-    }
-
-    /// Add to or remove from the wishlist the way the store page does (Steam
-    /// can refuse the wishlist service from a client), with the service as a
-    /// fallback. Steam's list is sent again afterwards either way.
-    fn wishlist_change(&self, app_id: AppId, add: bool, sink: &Sink) {
-        sink(Event::WishlistChanging { app_id, add });
-        let (conn, me) = (self.conn.clone(), self.me);
-        self.with_web(sink, move |web, sink| async move {
-            use proto::webui::*;
-            let via_web = match &web {
-                Ok(w) => {
-                    let url = format!("https://store.steampowered.com/api/{}", if add { "addtowishlist" } else { "removefromwishlist" });
-                    match w.http.post(url).form(&[("sessionid", w.session_id.clone()), ("appid", app_id.to_string())]).send().await {
-                        Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("success").and_then(|s| s.as_bool().or_else(|| s.as_i64().map(|n| n == 1)))).unwrap_or(false),
-                        Err(_) => false,
-                    }
-                }
-                Err(_) => false,
-            };
-            if !via_web {
-                let r = if add {
-                    conn.call::<_, CWishlistAddToWishlistResponse>("Wishlist.AddToWishlist#1", &CWishlistAddToWishlistRequest { appid: Some(app_id), navdata: None }).await.map(|_| ())
-                } else {
-                    conn.call::<_, CWishlistRemoveFromWishlistResponse>("Wishlist.RemoveFromWishlist#1", &CWishlistRemoveFromWishlistRequest { appid: Some(app_id) }).await.map(|_| ())
-                };
-                if let Err(e) = r {
-                    tracing::warn!("wishlist {}: {e}", if add { "add" } else { "remove" });
-                    sink(Event::StoreError(if add {
-                        "Couldn't add it to your wishlist. Try again in a moment.".into()
-                    } else {
-                        "Couldn't remove it from your wishlist. Try again in a moment.".into()
-                    }));
-                }
-            }
-            if let Ok(r) = conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) }).await {
-                sink(Event::Wishlist(wishlist_in_order(&r.items)));
-            }
-        });
-    }
-
-    fn wishlist_move(&self, app_id: AppId, to: usize, sink: &Sink) {
-        let (conn, me) = (self.conn.clone(), self.me);
-        self.with_web(sink, move |web, sink| async move {
-            use proto::webui::*;
-            let current = match conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) }).await {
-                Ok(r) => r.items,
-                Err(e) => {
-                    sink(Event::StoreError(e.to_string()));
-                    return;
-                }
-            };
-            let ranked: Vec<crate::wishlist::Ranked> =
-                current.iter().map(|i| crate::wishlist::Ranked { app_id: i.appid(), priority: i.priority(), added: i.date_added() as u64 }).collect();
-            let updates = crate::wishlist::move_updates(&ranked, app_id, to);
-            let save = if updates.is_empty() {
-                Ok(())
-            } else {
-                match &web {
-                    Ok(w) => crate::wishlist::reorder(w, &updates).await,
-                    Err(e) => Err(e.clone()),
-                }
-            };
-            if let Err(e) = save {
-                tracing::warn!("wishlist move {app_id} -> {to}: {e}");
-                sink(Event::StoreError("Couldn't save your wishlist's order. Try again in a moment.".into()));
-                sink(Event::Wishlist(wishlist_in_order(&current)));
-                return;
-            }
-            match conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) }).await {
-                Ok(r) => sink(Event::Wishlist(wishlist_in_order(&r.items))),
-                Err(_) => sink(Event::Wishlist(wishlist_in_order(&current))),
             }
         });
     }
@@ -4802,6 +4722,7 @@ impl Online {
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+        self.wishlist = Default::default();
         self.auto_cloud.disconnect();
         self.cloud_reviews.clear();
         for (app_id, turn) in std::mem::take(&mut self.cloud_active) {
@@ -4869,7 +4790,8 @@ impl Online {
 
     /// What a fresh connection needs: our status, the game we're in, level
     /// and notifications. Steam sends licenses, friends and personas itself.
-    fn connected(&self, sink: &Sink) {
+    fn connected(&mut self, sink: &Sink) {
+        self.wishlist.connected(sink);
         let _ = set_persona(&self.conn, self.persona_state);
         if let Some(app) = self.playing {
             let _ = games_played(&self.conn, Some(app));
