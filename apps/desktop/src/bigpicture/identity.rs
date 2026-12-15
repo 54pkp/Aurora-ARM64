@@ -8,7 +8,7 @@ pub(super) fn viewer(state: &State) -> Option<SteamId> {
         .then_some(state.steam_id)
 }
 
-fn label(state: &State, id: SteamId) -> String {
+pub(super) fn label(state: &State, id: SteamId) -> String {
     let name = state.personas.get(&id).filter(|p| p.steam_id == id)
         .map(|p| p.name.as_str()).unwrap_or_default();
     let name: String = name.chars().take(40).filter(|c| !c.is_control()
@@ -73,6 +73,14 @@ fn source(state: &State, app: AppId) -> Source {
         [id] => Source::Sole(*id),
         _ => group.preferred_copy(app).map_or(Source::Multiple, Source::Preferred),
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn selectable_family(state: &State, app: AppId) -> Option<&model::Family> {
+    if !matches!(source(state, app), Source::Multiple | Source::Preferred(_)) {
+        return None;
+    }
+    state.family.as_ref()?.as_ref().ok()?.family.as_ref()
 }
 
 pub(super) fn family_note(state: &State, app: AppId) -> String {

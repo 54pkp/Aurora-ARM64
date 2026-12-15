@@ -94,6 +94,21 @@ pub struct ControllerPage {
 }
 
 #[test]
+fn a_mismatched_layout_receipt_cannot_clear_the_visible_report() {
+    let key = LayoutRequest { account: 1, app_id: 7, request_id: 5 };
+    let mut page = ControllerPage {
+        owner: Some(1), selected_app: Some(7), inspected_app: Some(7),
+        downloading_req: Some((key, 9)), ..Default::default()
+    };
+    let stale = LayoutRequest { app_id: 8, ..key };
+    page.on_event(&client::Event::ControllerLayoutDownloaded { key: stale, result: Ok(BindingChoice::Community(9)) });
+    assert_eq!(page.downloading_req, Some((key, 9)));
+    page.on_event(&client::Event::ControllerLayoutDownloaded { key, result: Ok(BindingChoice::Community(10)) });
+    assert!(page.downloading_req.is_none());
+    assert_eq!(page.inspected_app, Some(7));
+}
+
+#[test]
 fn local_reset_only_invalidates_the_matching_pending_apply() {
     let key = LayoutRequest { account: 1, app_id: 7, request_id: 5 };
     let mut page = ControllerPage { downloading_req: Some((key, 9)), ..Default::default() };
@@ -146,6 +161,29 @@ impl ControllerPage {
     }
 
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn save_game_layout(
+        &mut self, owner: model::SteamId, game: AppId, expected: &BindingChoice, choice: &BindingChoice,
+    ) -> bool {
+        if self.owner != Some(owner) || owner == 0 || game == 0 || &client::app_binding(game) != expected
+            || matches!(choice, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_))
+        {
+            return false;
+        }
+        self.supersede_download(game);
+        if self.inspect_req.is_some_and(|key| key.app_id == game) {
+            self.inspect_req = None;
+            self.inspector_loading = false;
+        }
+        if self.inspected_app == Some(game) {
+            self.inspected_app = None;
+            self.inspected_choice = None;
+            self.report = None;
+        }
+        client::set_app_binding(game, choice.clone());
+        &client::app_binding(game) == choice
+    }
+
     fn next_request(&mut self, account: u32, app_id: AppId) -> LayoutRequest {
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
         LayoutRequest { account, app_id, request_id: self.next_req_id }
@@ -195,9 +233,14 @@ impl ControllerPage {
             client::Event::ControllerLayoutDownloaded { key, result }
                 if self.downloading_req.is_some_and(|(req, _)| req == *key) =>
             {
-                self.downloading_req = None;
+                let Some((_, requested)) = self.downloading_req.take() else { return };
                 match result {
                     Ok(choice) => {
+                        if choice != &BindingChoice::Community(requested) || key.account == 0
+                            || self.owner.map(model::account_id) != Some(key.account)
+                        {
+                            return;
+                        }
                         client::set_app_binding(key.app_id, choice.clone());
                         if self.selected_app == Some(key.app_id) {
                             self.community_error = None;

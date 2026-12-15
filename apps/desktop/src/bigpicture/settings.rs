@@ -33,6 +33,8 @@ struct StorageEntry {
 /// What Big Picture's settings remember while open (including cached probes).
 #[derive(Default)]
 pub struct SettingsState {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) layout: super::screens::controller_layout::Picker,
     section: usize,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,

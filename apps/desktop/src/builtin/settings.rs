@@ -130,6 +130,13 @@ pub struct Settings {
 }
 
 impl Settings {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn save_controller_layout(
+        &mut self, owner: model::SteamId, game: model::AppId, expected: &client::BindingChoice, choice: &client::BindingChoice,
+    ) -> bool {
+        self.controller.save_game_layout(owner, game, expected, choice)
+    }
+
     pub fn new(flags: SharedFlags, themes: crate::app::SharedThemeManager) -> Self {
         Self {
             section: Section::default(),
@@ -146,6 +153,11 @@ impl Settings {
 }
 
 impl Extension for Settings {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn manifest(&self) -> Manifest {
         Manifest { id: "settings", name: "Settings", author: "Aurora", description: "Appearance, plugins, account", core: true, ..Manifest::DEFAULT }
     }

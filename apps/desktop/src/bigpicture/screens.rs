@@ -2,6 +2,8 @@
 //! top of its scrolled content and returns how tall it is.
 
 pub(super) mod library_search;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) mod controller_layout;
 #[cfg(target_os = "linux")]
 pub(super) mod media;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2010,6 +2012,10 @@ fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mu
 }
 
 fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(height) = controller_layout::page(bp, ui, f, top, id) {
+        return height;
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 12.0 * s;
@@ -2045,6 +2051,11 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     if hit.activated {
         bp.settings.open_at(super::settings::CONTROLLER);
         bp.open(Page::Settings, f.now);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        y += step;
+        controller_layout::entry(bp, ui, f, id, Rect::from_min_size(pos2(left, y), size));
     }
     y - top + 96.0 * s
 }

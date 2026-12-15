@@ -552,10 +552,13 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.event(event);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.manage.family_event(event, my_id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(event, client::Event::LoggedOut { .. } | client::Event::LoggedIn { .. }
             | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. } | client::Event::LoginCancelled)
         {
             self.home_manage = None;
+            self.settings.layout = Default::default();
             self.slot.retire();
         }
         self.profile.on_event(event, client, my_id, actions);
@@ -701,6 +704,11 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.manage.dismiss_family();
+            self.settings.layout = Default::default();
+        }
         self.support_pending = None;
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
@@ -895,6 +903,11 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.manage.dismiss_family();
+            self.settings.layout = Default::default();
+        }
         self.home_manage = None;
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
@@ -975,7 +988,21 @@ impl BigPicture {
         self.arrive(now, 0.0);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn cancel_layout_review(&mut self) -> bool {
+        if !matches!(self.page(), Page::Controller(_)) || !self.settings.layout.back() {
+            return false;
+        }
+        self.focus.current = None;
+        self.focus.moved = true;
+        true
+    }
+
     pub(crate) fn back(&mut self, now: f64) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.cancel_layout_review() {
+            return;
+        }
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
             return;
         }
@@ -1480,7 +1507,7 @@ impl BigPicture {
                     Press::A if typing && from_keys && !chat && self.query.trim() != self.submitted => submit = true,
                     Press::A => press = true,
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    Press::B if self.cancel_move_review() => {
+                    Press::B if self.cancel_move_review() || self.cancel_family_review() || self.cancel_layout_review() => {
                         press = false;
                         dir = None;
                         break;

@@ -4,6 +4,8 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod progress;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod family_copy;
 
 use super::focus::Place;
 use super::paint::{self, Kind};
@@ -127,6 +129,8 @@ pub struct ManageState {
     pub confirm_uninstall: bool,
     pub cloud_checked: bool,
     family_details: Option<(model::SteamId, AppId)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    family_copy: family_copy::Panel,
 }
 
 impl ManageState {
@@ -163,6 +167,8 @@ impl ManageState {
             self.confirm_uninstall = false;
             self.cloud_checked = false;
             self.family_details = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.family_copy.clear_view();
         }
         self.cache_key = Some(key);
         self.probed_at = Some(Instant::now());
@@ -379,9 +385,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     if !f.app.demo && id != 0 && let Some(owner) = super::identity::viewer(&f.app.state) {
         let key = (owner, id);
         let open = bp.manage.family_details == Some(key);
+        let can_select = client::STANDALONE_ARM && f.app.state.online();
         if compact_row(bp, ui, f, Id::unique(("family-source", key)),
             Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-            icons::USERS, t!("Steam Family"), if open { t!("Close") } else { t!("Read only") }).activated {
+            icons::USERS, t!("Steam Family"), if open { t!("Close") } else if can_select { t!("View copies") } else { t!("Read only") }).activated {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            bp.manage.family_copy.clear_view();
             bp.manage.family_details = (!open).then_some(key);
         }
         y += row_step;
@@ -389,9 +398,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             let note = super::identity::family_note(&f.app.state, id);
             y = paint::wrapped(ui.painter(), pos2(left, y), &note, w::font(19.0 * s),
                 f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            family_copy::show(bp, ui, f, key, &mut y, left, width);
         }
     } else {
         bp.manage.family_details = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bp.manage.family_copy.clear_view();
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
