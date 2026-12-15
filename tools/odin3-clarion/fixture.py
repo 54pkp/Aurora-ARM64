@@ -373,12 +373,14 @@ def nested_trial(check, report, logs):
         check.wait(lambda: is_owned_socket(RUN / "bus"), 10, watch)
         report["stage"] = "host"
         host = stack.enter_context(check.start(
-            ["/usr/bin/sway", "-c", str(RUN / "sway.conf")],
+            ["/ci/sway", "-c", str(RUN / "sway.conf")],
             dict(base_env(), WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1",
                  WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1"), logs["host"]))
         watch.processes.append(host)
+        report["stage"] = "host-socket"
         check.wait(lambda: single_socket(r"wayland-[0-9]+"), 15, watch)
         outer = single_socket(r"wayland-[0-9]+")
+        report["stage"] = "host-peer"
         with peer(outer, host):
             pass
         report["host_ready"] = True
@@ -516,6 +518,13 @@ def main():
         run(check, report)
     except Exception as exc:
         report.update(ok=False, failure=reason(exc))
+        if isinstance(exc, OSError) and type(exc.errno) is int:
+            report["errno"] = exc.errno
+        frame = exc.__traceback__
+        while frame is not None:
+            if frame.tb_frame.f_code.co_filename == __file__:
+                report["step_line"] = frame.tb_lineno
+            frame = frame.tb_next
     line = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(line) > 4096 or "/" in line or "\\" in line:
         report = {"ok": False, "failure": "report-boundary"}

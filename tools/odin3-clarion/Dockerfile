@@ -12,6 +12,10 @@ RUN test "$(uname -m)" = aarch64 && test "$(rpm -E %fedora)" = 44 && \
       google-noto-sans-cjk-vf-fonts fontconfig libxdo libxkbcommon-x11 \
       libXi libXcursor libXrandr gtk3 openssl-libs shadow-utils && \
     dnf clean all && fc-cache -f && rustc -V && cargo -V
+# Run a private copy with no file capabilities or special mode bits. The
+# outer pixman display needs no scheduling, display or input privileges.
+RUN rpm -q --filecaps sway && install -m 0755 -D /usr/bin/sway /ci/sway && \
+    python3 -I -B -c 'import os; from pathlib import Path; assert "security.capability" not in os.listxattr("/ci/sway"); assert Path("/ci/sway").read_bytes() == Path("/usr/bin/sway").read_bytes()'
 RUN groupadd -g 12121 fixture && useradd -u 12121 -g 12121 -d /work -M -s /bin/false fixture \
     && mkdir /work /evidence && chown 12121:12121 /work /evidence
 USER 12121:12121
