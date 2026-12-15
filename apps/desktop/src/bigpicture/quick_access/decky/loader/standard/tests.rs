@@ -1,0 +1,516 @@
+//! Private ephemeral loopback pairs. Never authenticate or contact a Loader.
+use super::super::{check_frontend_slot, inventory_exchange, list};
+use super::*;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+const NAME: &str = "Sample";
+const VERSION: &str = "1.0.0";
+
+fn identity() -> Identity {
+    Identity {
+        name: NAME.to_owned(),
+        version: VERSION.to_owned(),
+        root: false,
+    }
+}
+
+fn inventory() -> Value {
+    json!([{"name":NAME, "version":VERSION, "disabled":false, "load_type":1}])
+}
+
+#[test]
+fn reject_unverified_metadata_before_connecting() {
+    let mut plugin = Plugin {
+        name: NPU.into(),
+        version: Some("0.1.1".into()),
+        api_version: Some(1),
+        root: true,
+        status: Status::Loaded,
+        loaded_version: Some("0.1.1".into()),
+    };
+    assert!(Identity::from_plugin(&plugin).is_ok());
+    plugin.status = Status::Disabled;
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Unavailable)));
+    plugin.status = Status::Unknown;
+    plugin.version = Some("0.1.2".into());
+    plugin.loaded_version = None;
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    plugin.name = NAME.into();
+    plugin.api_version = None;
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    plugin.api_version = Some(1);
+    plugin.loaded_version = Some("different".into());
+    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+}
+
+#[test]
+fn reject_other_frontends_before_websocket_upgrade() {
+    let check = |row: &str| check_frontend_slot(&format!("sl local_address rem_address st\n{row}\n"), 0x8135);
+    assert_eq!(check("0: 0100007F:0539 00000000:0000 0A"), Ok(false));
+    assert_eq!(check("1: 0100007F:0539 0100007F:8135 01"), Ok(true));
+    assert_eq!(check("2: 0100007F:0539 0100007F:8234 06"), Ok(false));
+    assert_eq!(
+        check("3: 0000000000000000FFFF00000100007F:0539 0000000000000000FFFF00000100007F:8135 01"),
+        Ok(true)
+    );
+    assert_eq!(check("3: 0100007F:0539 0100007F:8136 01"), Err(Failure::Busy));
+    assert_eq!(check("4: 0100007F:0539 0200007F:8135 01"), Err(Failure::Busy));
+    assert_eq!(
+        check("5: 00000000000000000000000001000000:0539 00000000000000000000000001000000:8135 01"),
+        Err(Failure::Busy)
+    );
+    assert_eq!(check_frontend_slot("", 1), Err(Failure::Session));
+    assert_eq!(check("truncated"), Err(Failure::Session));
+}
+
+#[test]
+fn require_unique_active_modern_backend_and_matching_version() {
+    let id = identity();
+    let item = inventory()[0].take();
+    assert_eq!(id.verify(inventory()), Ok(()));
+    assert_eq!(id.verify(json!([])), Err(Failure::Unavailable));
+    assert_eq!(id.verify(json!([item, item])), Err(Failure::Invalid));
+    for (field, value, error) in [
+        ("version", json!("1.0.1"), Failure::Version),
+        ("version", Value::Null, Failure::Version),
+        ("load_type", json!(0), Failure::Version),
+        ("disabled", json!(true), Failure::Unavailable),
+        ("disabled", Value::Null, Failure::Invalid),
+        ("name", json!("sample"), Failure::Unavailable),
+    ] {
+        let mut changed = inventory();
+        changed[0][field] = value;
+        assert_eq!(id.verify(changed), Err(error));
+    }
+}
+
+#[test]
+fn never_trust_method_names_or_web_activation_flags() {
+    let mut id = identity();
+    for bad in [
+        "",
+        " x",
+        "_main",
+        "__init__",
+        "loader/reload_plugin",
+        "exec\n",
+        "a.b",
+        "a:b",
+        "4x",
+        &"a".repeat(129),
+    ] {
+        assert_eq!(id.access(bad, &[]), Access::Denied);
+    }
+    for name in ["Armada Control", "LSFG-VK + SGSR", NAME] {
+        id.name = name.to_owned();
+        for root in [true, false] {
+            id.root = root;
+            for method in [
+                "get_status",
+                "get_panel_state",
+                "get_initial_config",
+                "get_webdav_config",
+                "patch_tweaks",
+                "apply",
+            ] {
+                assert_eq!(id.access(method, &[]), Access::Confirm);
+                assert_eq!(id.access(method, &[json!({"activated":true})]), Access::Confirm);
+            }
+        }
+    }
+    id.name = "Vela".to_owned();
+    assert_eq!(id.access("set_npu_power_mode", &[]), Access::Denied);
+    id.name = NPU.to_owned();
+    id.version = "0.1.1".to_owned();
+    assert_eq!(id.access("get_npu_status", &[]), Access::ReadOnly);
+    assert_eq!(id.access("get_npu_status", &[json!([])]), Access::Denied);
+    for method in ["set_npu_profile", "set_vela_service_enabled", "get_other"] {
+        assert_eq!(id.access(method, &[]), Access::Denied);
+    }
+}
+
+// Read each ack before accepting a subsequent request, so replay,
+// unrelated acknowledgements and FULL_SYNC fail.
+struct Peer(Socket, Value);
+
+impl Peer {
+    async fn read(&mut self) -> Value {
+        let Some(Ok(Message::Text(data))) = self.0.next().await else {
+            panic!("expected JSON")
+        };
+        serde_json::from_str(&data).unwrap()
+    }
+
+    async fn send(&mut self, msg: Value) {
+        self.0.send(Message::Text(msg.to_string().into())).await.unwrap();
+    }
+
+    async fn answer(&mut self, id: u64, result: Value) {
+        self.send(json!({"type":1,"id":id,"result":result})).await;
+        assert_eq!(self.read().await, acknowledge(id));
+    }
+
+    async fn verify(&mut self, disabled: Value) {
+        let msg = self.read().await;
+        let id = msg["id"].as_u64().unwrap();
+        assert_eq!(msg, inventory_call(id));
+        self.answer(id, self.1.clone()).await;
+        let check = self.read().await;
+        let next = check["id"].as_u64().unwrap();
+        assert_ne!(id, next);
+        assert_eq!(
+            check,
+            json!({"type":0,"id":next,"route":"utilities/settings/get","args":["disabled_plugins",[]]})
+        );
+        self.answer(next, disabled).await;
+    }
+
+    async fn closed(&mut self) {
+        assert!(matches!(self.0.next().await, None | Some(Err(_) | Ok(Message::Close(_)))));
+    }
+}
+
+async fn allow() -> Result<(), Failure> {
+    Ok(())
+}
+
+async fn pair() -> (Session, Peer) {
+    pair_with(identity()).await
+}
+
+async fn sockets(list: Value) -> (Socket, Peer) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let (client, server) = (client.unwrap(), server.unwrap().0);
+    client.set_nodelay(true).unwrap();
+    server.set_nodelay(true).unwrap();
+    let socket = Socket::from_raw_socket(client, Role::Client, None).await;
+    (socket, Peer(Socket::from_raw_socket(server, Role::Server, None).await, list))
+}
+
+async fn pair_with(plugin: Identity) -> (Session, Peer) {
+    let lease = CONNECTION.lock().await;
+    let list = json!([{"name":plugin.name,"version":plugin.version,"disabled":false,"load_type":1}]);
+    let (socket, mut peer) = sockets(list).await;
+    let (session, ()) = tokio::join!(start(plugin, socket, lease, allow), peer.verify(json!([])));
+    (session.unwrap(), peer)
+}
+
+async fn run(test: impl Future<Output = ()>) {
+    timeout(Duration::from_secs(5), test).await.expect("mock stalled");
+}
+
+#[tokio::test]
+async fn inventory_socket_only_requests_the_list_and_acknowledges_its_own_reply() {
+    run(async {
+        let (mut client, mut peer) = sockets(inventory()).await;
+        let (loaded, ()) = tokio::join!(inventory_exchange(&mut client), async {
+            let msg = peer.read().await;
+            let id = msg["id"].as_u64().unwrap();
+            assert_eq!(msg, inventory_call(id));
+            peer.send(json!({"type":5,"event":"loader/import_plugin","args":[NAME]}))
+                .await;
+            peer.send(json!({"type":1,"id":id+1,"result":[]})).await;
+            peer.answer(id, inventory()).await;
+        });
+        assert_eq!(loaded, decode_inventory(inventory()));
+        drop(client);
+        peer.closed().await;
+    })
+    .await;
+}
+
+#[test]
+fn npu_read_requires_exact_version_and_active_loader_entry() {
+    let plugin = Identity {
+        name: NPU.into(),
+        version: "0.1.1".into(),
+        root: true,
+    };
+    let mut list = json!([{"name":NPU,"version":"0.1.2","disabled":false,"load_type":1}]);
+    assert_eq!(plugin.verify(list.clone()), Err(Failure::Version));
+    list[0]["version"] = json!("0.1.1");
+    assert_eq!(plugin.verify(list.clone()), Ok(()));
+    list[0]["disabled"] = json!(true);
+    assert_eq!(plugin.verify(list), Err(Failure::Unavailable));
+    assert_eq!(plugin.verify(json!([])), Err(Failure::Unavailable));
+}
+
+#[tokio::test]
+async fn audited_read_permission_is_per_version_and_cannot_grant_root_or_private_access() {
+    run(async {
+        for root in [true, false] {
+            let (mut session, mut peer) = pair_with(Identity { root, ..identity() }).await;
+            session.set_reviewed_reads(&[
+                (NAME, VERSION, "snapshot"),
+                (NAME, "other", "get_state"),
+                ("Different", VERSION, "read"),
+                (NAME, VERSION, "_main"),
+            ]);
+            assert_eq!(session.access("_main", &[]), Access::Denied);
+            assert_eq!(session.access("snapshot", &[Value::Null]), Access::Confirm);
+            assert_eq!(session.access("get_state", &[]), Access::Confirm);
+            assert_eq!(session.access("read", &[]), Access::Confirm);
+            let call = session.call("snapshot", vec![], Approval::Automatic);
+            if root {
+                assert_eq!(call.await, Err(Failure::Rejected));
+            } else {
+                let (result, ()) = tokio::join!(call, async {
+                    peer.verify(json!([])).await;
+                    let msg = peer.read().await;
+                    assert_eq!(msg["args"], json!([NAME, "snapshot"]));
+                    peer.answer(msg["id"].as_u64().unwrap(), json!(7)).await;
+                });
+                assert_eq!(result, Ok(json!(7)));
+            }
+            tokio::join!(session.close(), peer.closed());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn even_native_confirmation_cannot_authorize_an_npu_write() {
+    run(async {
+        let plugin = Identity {
+            name: NPU.into(),
+            version: "0.1.1".into(),
+            root: true,
+        };
+        let (session, mut peer) = pair_with(plugin).await;
+        for (seq, method, args) in [
+            (1, "set_npu_profile", vec![json!("example")]),
+            (2, "set_vela_service_enabled", vec![json!(false)]),
+            (3, "get_npu_status", vec![Value::Null]),
+        ] {
+            assert_eq!(
+                session.call(method, args, Approval::Confirmed(seq)).await,
+                Err(Failure::Rejected)
+            );
+        }
+        let (result, ()) = tokio::join!(session.call("get_npu_status", vec![], Approval::Automatic), async {
+            peer.verify(json!([])).await;
+            let msg = peer.read().await;
+            let id = msg["id"].as_u64().unwrap();
+            assert_eq!(
+                msg,
+                json!({"type":0,"id":id,"route":"loader/call_plugin_method","args":[NPU,"get_npu_status"]})
+            );
+            peer.answer(id, json!({"active":false})).await;
+        });
+        assert_eq!(result, Ok(json!({"active":false})));
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn known_side_effects_cannot_be_automatically_approved() {
+    run(async {
+        for (name, method) in [
+            ("LSFG-VK + SGSR", "get_panel_state"),
+            ("Armada Control", "get_initial_config"),
+        ] {
+            let (mut session, mut peer) = pair_with(Identity {
+                name: name.into(),
+                ..identity()
+            })
+            .await;
+            session.set_reviewed_reads(&[
+                ("LSFG-VK + SGSR", VERSION, "get_panel_state"),
+                ("Armada Control", VERSION, "get_initial_config"),
+            ]);
+            assert_eq!(
+                session.call(method, vec![], Approval::Automatic).await,
+                Err(Failure::Rejected)
+            );
+            tokio::join!(session.close(), peer.closed());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_verification_closes_the_session_before_dispatch() {
+    run(async {
+        let (session, mut peer) = pair().await;
+        let (result, ()) = tokio::join!(session.call("write", vec![], Approval::Confirmed(1)), async {
+            let check = peer.read().await;
+            let id = check["id"].as_u64().unwrap();
+            assert_eq!(check, inventory_call(id));
+            peer.answer(id, inventory()).await;
+            let settings = peer.read().await;
+            assert_eq!(settings["route"], "utilities/settings/get");
+            let id = settings["id"].as_u64().unwrap();
+            peer.send(json!({"type":-1,"id":id,"error":{"message":"private"}})).await;
+            assert_eq!(peer.read().await, acknowledge(id));
+            peer.closed().await;
+        });
+        assert_eq!(result, Err(Failure::Rejected));
+        assert!(matches!(session.next_event().await, Err(Failure::Interrupted)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn timed_out_write_disconnects_and_does_not_replay() {
+    run(async {
+        let (session, mut peer) = pair().await;
+        let call = session.call_with_timeout("write", vec![], Approval::Confirmed(1), Duration::from_millis(400));
+        let (result, ()) = tokio::join!(call, async {
+            peer.verify(json!([])).await;
+            assert_eq!(peer.read().await["args"], json!([NAME, "write"]));
+            peer.closed().await;
+        });
+        assert_eq!(result, Err(Failure::Timeout));
+        session.commands.closed().await;
+        assert_eq!(
+            session.call("write", vec![], Approval::Confirmed(1)).await,
+            Err(Failure::Rejected)
+        );
+        assert_eq!(
+            session.call("write", vec![], Approval::Confirmed(2)).await,
+            Err(Failure::Interrupted)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn event_backlog_is_bounded_and_does_not_leak_after_disconnect() {
+    run(async {
+        let (session, mut peer) = pair().await;
+        let count = session.events.lock().await.max_capacity();
+        for n in 0..=count {
+            peer.send(json!({"type":5,"event":"loader/plugin_event","args":[{"plugin":NAME,"event":"progress","args":[n]}]}))
+                .await;
+        }
+        peer.closed().await;
+        session.commands.closed().await;
+        assert!(matches!(session.next_event().await, Err(Failure::Interrupted)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn positional_rpc_event_isolation_and_single_use_approval() {
+    run(async {
+        let (session, mut peer) = pair().await;
+        assert_eq!(list().await, Err(Failure::Busy));
+        let args = vec![json!({"route":"other","plugin":"other","id":1}), json!([1,2]), json!("中文"), Value::Null, json!(true)];
+        let call = |approval| session.call("update", args.clone(), approval);
+        assert_eq!(call(Approval::Automatic).await, Err(Failure::Rejected));
+        assert_eq!(call(Approval::Confirmed(0)).await, Err(Failure::Rejected));
+        assert_eq!(session.call("_private", vec![], Approval::Confirmed(1)).await, Err(Failure::Rejected));
+        assert_eq!(session.call("write", vec![json!("x".repeat(LIMIT))], Approval::Confirmed(2)).await, Err(Failure::Invalid));
+        let (progress, wait) = oneshot::channel();
+        let server = async {
+            peer.verify(json!([])).await;
+            let request = peer.read().await;
+            let id = request["id"].as_u64().unwrap();
+            assert_eq!(request, json!({"type":0,"route":"loader/call_plugin_method","id":id,
+                "args":[NAME,"update",args[0],args[1],args[2],args[3],args[4]]}));
+            peer.send(json!({"type":1,"id":0,"result":"unrelated"})).await;
+            peer.send(json!({"type":5,"event":"loader/unload_plugin","args":["other"]})).await;
+            for plugin in ["other",NAME] {
+                peer.send(json!({"type":5,"event":"loader/plugin_event","args":[{"plugin":plugin,"event":"progress","args":[plugin,42]}]})).await;
+            }
+            wait.await.unwrap();
+            peer.answer(id, Value::Null).await;
+        };
+        let event = async {
+            let event = session.next_event().await.unwrap();
+            assert_eq!(event.name, "progress");
+            assert_eq!(event.args, vec![json!(NAME), json!(42)]);
+            progress.send(()).unwrap();
+        };
+        let (a,b,(),()) = tokio::join!(call(Approval::Confirmed(3)), call(Approval::Confirmed(3)), event, server);
+        assert!(matches!((a,b), (Ok(Value::Null),Err(Failure::Rejected)) | (Err(Failure::Rejected),Ok(Value::Null))));
+        assert_eq!(call(Approval::Confirmed(2)).await, Err(Failure::Rejected));
+        tokio::join!(session.close(), peer.closed());
+    }).await;
+}
+
+#[tokio::test]
+async fn recheck_activation_before_dispatch() {
+    run(async {
+        for disabled in [json!([NAME]), Value::Null] {
+            let (session, mut peer) = pair().await;
+            let expected = if disabled.is_null() {
+                Failure::Invalid
+            } else {
+                Failure::Unavailable
+            };
+            let (result, ()) = tokio::join!(session.call("write", vec![], Approval::Confirmed(1)), peer.verify(disabled));
+            assert_eq!(result, Err(expected));
+            peer.closed().await;
+        }
+        let (session, mut peer) = pair().await;
+        let (result, ()) = tokio::join!(session.call("write", vec![], Approval::Confirmed(1)), async {
+            let request = peer.read().await;
+            let mut updated = inventory();
+            updated[0]["version"] = json!("next");
+            peer.answer(request["id"].as_u64().unwrap(), updated).await;
+            peer.closed().await;
+        });
+        assert_eq!(result, Err(Failure::Version));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn acknowledge_errors_discard_and_never_retry_a_lost_write() {
+    run(async {
+        for kind in [-1, 2, 0] {
+            let (session, mut peer) = pair().await;
+            let server = async move {
+                peer.verify(json!([])).await;
+                let call = peer.read().await;
+                assert_eq!(call["args"], json!([NAME, "write"]));
+                let id = call["id"].as_u64().unwrap();
+                if kind != 0 {
+                    peer.send(json!({"type":kind, "id":id, "error":{"traceback":"private"}}))
+                        .await;
+                    assert_eq!(peer.read().await, acknowledge(id));
+                    if kind == 2 {
+                        peer.closed().await;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(session.call("write", vec![], Approval::Confirmed(1)), server);
+            assert_eq!(result, Err(if kind == -1 { Failure::Rejected } else { Failure::Interrupted }));
+            assert_eq!(
+                session.call("write", vec![], Approval::Confirmed(1)).await,
+                Err(Failure::Rejected)
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_ping_reload_cancel_and_drop() {
+    run(async {
+        for event in ["loader/import_plugin", "loader/unload_plugin", "loader/disable_plugin"] {
+            let (session, mut peer) = pair().await;
+            peer.0.send(Message::Ping(vec![7].into())).await.unwrap();
+            assert_eq!(peer.0.next().await.unwrap().unwrap(), Message::Pong(vec![7].into()));
+            peer.send(json!({"type":5,"event":event,"args":[NAME,VERSION]})).await;
+            assert!(matches!(session.next_event().await, Err(Failure::Interrupted)));
+            peer.closed().await;
+        }
+        let (session, mut peer) = pair().await;
+        tokio::select! {
+            _ = session.call("write", vec![], Approval::Confirmed(1)) => panic!("missing preflight"),
+            request = peer.read() => assert_eq!(request["route"], "loader/get_plugins"),
+        }
+        // Cancelling while the inventory is pending must not send a write.
+        peer.closed().await;
+        drop(session);
+        let (session, mut peer) = pair().await;
+        drop(session);
+        peer.closed().await;
+    })
+    .await;
+}

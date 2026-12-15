@@ -33,7 +33,7 @@ pub struct OskState {
     pub cyrillic: bool,
     chinese_layout: bool,
     pinyin_enabled: bool,
-    game_draft: bool,
+    local_draft: bool,
     pinyin: super::pinyin::Pinyin,
     pub shift: bool,
     pub caps: bool,
@@ -69,7 +69,7 @@ impl Default for OskState {
             cyrillic: false,
             chinese_layout: false,
             pinyin_enabled: false,
-            game_draft: false,
+            local_draft: false,
             pinyin: Default::default(),
             shift: false,
             caps: false,
@@ -101,10 +101,14 @@ impl Default for OskState {
 }
 
 impl OskState {
-    /// A local, single-line game draft has no system clipboard, tabs or
+    /// A local, single-line draft has no system clipboard, tabs or
     /// launcher function-key actions. Those caps offer editing actions instead.
+    pub(super) fn local_draft() -> Self {
+        Self { local_draft: true, ..Default::default() }
+    }
+
     pub(super) fn game_draft() -> Self {
-        Self { game_draft: true, ..Default::default() }
+        Self::local_draft()
     }
 
     /// A key can be committed on release. A release from the previous field,
@@ -130,7 +134,7 @@ impl OskState {
         self.function_key = None;
     }
 
-    fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
         let focused = ctx.input(|i| {
             let viewport = i.viewport();
             viewport.focused.unwrap_or(i.raw.focused) && viewport.minimized != Some(true)
@@ -482,7 +486,7 @@ pub fn edit_physical(
     handled
 }
 
-fn char_to_byte(text: &str, char_idx: usize) -> usize {
+pub(super) fn char_to_byte(text: &str, char_idx: usize) -> usize {
     text.char_indices().nth(char_idx).map_or(text.len(), |(i, _)| i)
 }
 
@@ -818,6 +822,24 @@ pub fn paint_single_line_field(
     caret: usize,
     selected_all: bool,
 ) {
+    let selection = selected_all.then(|| 0..text.chars().count());
+    paint_single_line_selection(p, inner, text, placeholder, font, t, now, active, caret, selection);
+}
+
+/// The caret and selection use Unicode scalar offsets, as in the OSK editor.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_single_line_selection(
+    p: &Painter,
+    inner: Rect,
+    text: &str,
+    placeholder: &str,
+    font: FontId,
+    t: &Theme,
+    now: f64,
+    active: bool,
+    caret: usize,
+    selection: Option<std::ops::Range<usize>>,
+) {
     if inner.width() < 4.0 || inner.height() < 4.0 {
         return;
     }
@@ -837,8 +859,9 @@ pub fn paint_single_line_field(
             (local_x - inner.width() * 0.7).clamp(0.0, overflow)
         };
         let pos = pos2(inner.left() - scroll_x, inner.center().y - galley.size().y * 0.5);
-        if selected_all {
-            let sel = Rect::from_min_size(pos2(pos.x, pos.y - 2.0), vec2(galley.size().x, galley.size().y + 4.0));
+        if let Some(range) = selection {
+            let x = |i| pos.x + galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
+            let sel = Rect::from_min_max(pos2(x(range.start), pos.y - 2.0), pos2(x(range.end), pos.y + galley.size().y + 2.0));
             clip.rect_filled(sel, paint::radius(4.0), t.accent.gamma_multiply(0.35));
         }
         clip.galley(pos, galley, t.text);
@@ -1140,8 +1163,10 @@ fn draw_panel(
         p.with_clip_rect(cells[0]).text(cells[0].center(), Align2::CENTER_CENTER, page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), t.text);
         if raw.is_empty() {
             let guide = cells[1].union(cells[7]);
-            let hint = if state.game_draft {
-                "Y 空格    LB / RB 移动光标    X 退格    B 取消    R2 插入文字"
+            let draft_hint;
+            let hint = if state.local_draft {
+                draft_hint = format!("Y 空格    LB / RB 移动光标    X 退格    B 取消    R2 {go_label}");
+                &draft_hint
             } else {
                 "Y 空格    LB / RB 移动光标    X 退格    B 隐藏键盘"
             };
@@ -1191,7 +1216,7 @@ fn draw_panel(
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
     let pinyin_enabled = state.pinyin_enabled;
     let chinese_layout = state.chinese_layout;
-    let draft = state.game_draft;
+    let draft = state.local_draft;
     let composing = pinyin_enabled && !state.pinyin.is_empty();
     let commit_label = if !composing { None } else if state.pinyin.candidates().is_empty() { Some("输入字母") } else { Some("选首词") };
 
@@ -1993,12 +2018,13 @@ mod tests {
         let mut text = String::from("synthetic");
         state.sync_target(Id::unique("masked-field"), &text);
         state.selected_all = true;
-        let frame = ctx.run_ui(egui::RawInput {
+        let mut frame = ctx.run_ui(egui::RawInput {
             events: vec![egui::Event::Copy, egui::Event::Cut],
             ..Default::default()
         }, |ui| {
             edit_physical(&mut state, &mut text, ui.ctx(), true, false, false);
         });
+        frame.textures_delta.clear();
         assert_eq!(text, "synthetic");
         assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
         state.reset_focus();

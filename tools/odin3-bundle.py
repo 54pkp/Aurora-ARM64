@@ -4,6 +4,7 @@
 Never extract an archive on the build host. Take only the WebKit subtree
 from a previous private bundle. Leave the operating system and all existing
 installs alone. The rotation experiment is a separate opt-in component.
+Only an explicit legacy rebuild may omit the application's entire Decky host.
 """
 
 import argparse
@@ -36,14 +37,81 @@ def component(arg):
     return Path(name), sha
 
 
-def add(out, recorded, arg, prefix, dest, webkit=False):
+AURORA = "Aurora-Linux-aarch64"
+DECKY = "libexec/decky"
+DECKY_FILES = {
+    f"{DECKY}/start-host": 0o755,
+    f"{DECKY}/bridge.py": 0o644,
+    f"{DECKY}/host.js": 0o644,
+    f"{DECKY}/NOTICE": 0o644,
+}
+# Keep generated files, private plugin samples and profiles out of the
+# application archive even if a future packaging step copies a whole folder.
+AURORA_FILES = {
+    "aurora",
+    "aurora-html-helper",
+    "libaurora_htmlsurface.so",
+    "libVkLayer_aurora_overlay.so",
+    "launch-aurora",
+    "start-aurora-wayland",
+    "start-aurora-sway",
+    "icon.png",
+    "LICENSE",
+    "README.md",
+    "PINYIN-NOTICE.txt",
+    "libexec/aurora-html-helper",
+    "libexec/odin3-planes",
+    "libexec/odin3-fex-wayland.json",
+    "libexec/odin3-shell-graphics",
+}
+
+
+def aurora_payload(archive, legacy_no_decky=False):
+    """Check the CI component before normalizing its modes or merging it."""
+    seen = set()
+    for member in archive:
+        parts = PurePosixPath(member.name).parts
+        require(parts and parts[0] == AURORA, "unexpected Aurora prefix")
+        rel = "/".join(parts[1:])
+        require(rel not in seen, "duplicate Aurora member")
+        seen.add(rel)
+        if rel in ("", "libexec", DECKY):
+            require(member.isdir(), "expected Aurora directory")
+        elif rel in DECKY_FILES:
+            require(
+                member.isfile() and member.size > 0 and member.mode == DECKY_FILES[rel],
+                f"invalid Decky file or mode: {rel}",
+            )
+        else:
+            require(rel in AURORA_FILES and member.isfile(), "unexpected Aurora file")
+        yield member
+
+    require({"", "libexec", "aurora"} <= seen, "incomplete Aurora component")
+    expected = {DECKY, *DECKY_FILES}
+    present = seen & expected
+    require(
+        present == expected or (legacy_no_decky and not present),
+        "incomplete Decky host in Aurora component",
+    )
+
+
+def check_aurora(path):
+    with tarfile.open(path, mode="r|gz") as archive:
+        for _ in aurora_payload(archive):
+            pass
+
+
+def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
     source, expected = component(arg)
     require(not source.is_symlink() and source.is_file(), "invalid component")
     with source.open("rb") as fp:
         require(digest(fp) == expected, f"checksum mismatch: {source.name}")
         fp.seek(0)
         with tarfile.open(fileobj=fp, mode="r|gz") as archive:
-            for member in archive:
+            members = (
+                aurora_payload(archive, legacy_no_decky) if prefix == AURORA else archive
+            )
+            for member in members:
                 p = PurePosixPath(member.name)
                 require(
                     not p.is_absolute()
@@ -112,7 +180,10 @@ def build(args):
             ) as gz,
             tarfile.open(fileobj=gz, mode="w|") as out,
         ):
-            add(out, recorded, args.aurora, "Aurora-Linux-aarch64", "")
+            add(
+                out, recorded, args.aurora, AURORA, "",
+                legacy_no_decky=getattr(args, "legacy_no_decky", False),
+            )
             add(out, recorded, args.sway, "Sway-Odin3-aarch64", "libexec/sway")
             if args.lab:
                 add(
@@ -180,9 +251,24 @@ def build(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check-aurora", type=Path, metavar="ARCHIVE",
+        help="validate a production Aurora component without extracting it",
+    )
+    parser.add_argument(
+        "--legacy-no-decky", action="store_true",
+        help="allow an older Aurora component with no Decky host at all",
+    )
     for key in ("aurora", "sway", "lab", "webkit"):
-        parser.add_argument(
-            "--" + key, nargs=2, metavar=("ARCHIVE", "SHA256"), required=key != "lab"
-        )
-    parser.add_argument("output", type=Path)
-    build(parser.parse_args())
+        parser.add_argument("--" + key, nargs=2, metavar=("ARCHIVE", "SHA256"))
+    parser.add_argument("output", type=Path, nargs="?")
+    args = parser.parse_args()
+    if args.check_aurora:
+        components = (args.aurora, args.sway, args.lab, args.webkit)
+        if args.output or args.legacy_no_decky or any(components):
+            parser.error("--check-aurora takes a single production component")
+        check_aurora(args.check_aurora)
+    else:
+        if not all((args.aurora, args.sway, args.webkit, args.output)):
+            parser.error("bundling requires --aurora, --sway, --webkit and output")
+        build(args)

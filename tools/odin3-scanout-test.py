@@ -329,91 +329,118 @@ def utilization(before, after):
     }
 
 
-def lsfg_fixture():
-    """Synthetic per-game and global profiles, never a real Decky install."""
+DECKY_ROUTE = (
+    ("quick", "system"),
+    ("prev", "decky"),
+    ("plugin", "plugin"),
+    ("activate", "plugin-changed"),
+    ("back", "decky"),
+    ("back", "closed"),
+)
+
+# Self-contained ES module. Only the plugin's first button changes this view.
+# No backend, configuration profile or fabricated frame statistics are needed.
+DECKY_MODULE = b"""const React = window.SP_REACT;
+const {ButtonItem, PanelSection} = window.DFL;
+const h = React.createElement;
+
+function Probe() {
+    const [changed, setChanged] = React.useState(false);
+    return h(PanelSection, {title: "Aurora Probe"},
+        h(ButtonItem, {onClick: () => setChanged(true)},
+            changed ? "Plugin changed" : "Activate probe"));
+}
+
+export default function () {
+    return {title: "Aurora Probe", content: h(Probe), icon: h("span", null, "A")};
+}
+"""
+
+
+def decky_runtime():
+    # Both outer sandboxes bind the Aurora package and use isolation()'s
+    # read-only /usr and /etc mounts. Fail closed if nested bwrap cannot use them.
+    require(os.environ.get("HOME") == "/tmp/home", "private Decky HOME required")
+    host = PACKAGE / "libexec/decky"
+    for path in (Path("/usr"), Path("/etc/fonts"), host):
+        require(
+            path.is_dir() and os.access(path, os.R_OK | os.X_OK),
+            "missing private Decky directory: " + str(path),
+        )
+    for path in (
+        Path("/etc/ld.so.cache"),
+        Path("/usr/bin/bwrap"),
+        host / "start-host",
+        host / "host.js",
+        host / "bridge.py",
+    ):
+        mode = os.R_OK | (os.X_OK if path.name in ("start-host", "bwrap") else 0)
+        require(
+            path.is_file() and os.access(path, mode),
+            "missing private Decky dependency: " + str(path),
+        )
+
+
+def decky_fixture():
+    """Prepare only a synthetic plugin in the empty, isolated virtual HOME."""
     sandbox_check()
-    home = Path("/tmp/home")
-    plugin = home / "homebrew/plugins/lsfg-vk-sgsr"
-    config = home / ".config/lsfg-vk-sgsr"
-    live = home / ".cache/lsfg-vk-sgsr/live"
-    for path in (plugin, config / "profiles", live):
-        path.mkdir(mode=0o700, parents=True, exist_ok=False)
-    profiles = {
-        plugin / "plugin.json": {
-            "name": "LSFG-VK + SGSR",
-            "api_version": 1,
-            "flags": ["root"],
-        },
-        plugin / "package.json": {"version": "1.0.4-motion862.research.2"},
-        config / "global.json": {
-            "schema_version": 3,
-            "fg_enabled": True,
-            "multiplier": 2,
-            "fg_backend": "lsfg",
-            "odin_model": "r38_h1",
-            "performance_mode": True,
-            "fp16_enabled": True,
-            "flow_scale": 0.75,
-            "passthrough_only": False,
-            "uncapped_present": False,
-            "smooth_divisor_pacing": False,
-            "low_latency_pacing": False,
-            "phase_fifo_pacing": False,
-            "sgsr_enabled": True,
-            "sgsr_sharpness": 2.0,
-            "sgsr_edge_dir": True,
-            "scale_mode": "720p",
-            "pipeline_order": "post_fg",
-            "vela_override_sgsr": False,
-            "cpu_boost_enabled": True,
-            "thermal_target_c": 95,
-            "steam_tamer_enabled": True,
-        },
-        config / "profiles/999901.json": {
-            "schema_version": 3,
-            "override_lsfg": True,
-            "override_sgsr": False,
-            "override_opt": False,
-            "multiplier": 3,
-            "scale_mode": "900p",
-            "cpu_boost_enabled": False,
-        },
-        live / "status-999901.json": {
-            "app_id": "999901",
-            "native_fps": 39.8,
-            "actual_gen_frames": 198,
-            "expected_gen_frames": 200,
-            "output_fps": 119.4,
-            "output_frametime_p95_ms": 8.67,
-            "render_width": 1280,
-            "render_height": 720,
-            "output_width": 1920,
-            "output_height": 1080,
-            "fg_active": True,
-            "sgsr_active": True,
-            "passthrough_active": False,
-            "vela_detected": False,
-            "vela_yielded_sgsr": False,
-        },
+    decky_runtime()
+    homebrew = Path.home() / "homebrew"
+    plugin = homebrew / "plugins/aurora-probe"
+    for folder in (homebrew, plugin.parent, plugin, plugin / "dist"):
+        folder.mkdir(mode=0o700)
+    files = {
+        plugin / "plugin.json": json.dumps(
+            {"name": "Aurora Probe", "api_version": 1, "flags": []}
+        ).encode(),
+        plugin / "package.json": json.dumps(
+            {"version": "1.0.0", "type": "module"}
+        ).encode(),
+        plugin / "dist/index.js": DECKY_MODULE,
     }
-    for path, value in profiles.items():
-        with path.open("x") as out:
-            json.dump(value, out)
+    for path, blob in files.items():
+        with path.open("xb") as f:
+            f.write(blob)
 
     def state():
-        return {
-            path: (path.stat().st_mtime_ns, path.read_bytes())
-            for root in (plugin, config, live)
-            for path in root.rglob("*")
-            if path.is_file()
-        }
+        paths = list(homebrew.rglob("*"))
+        require(
+            set(paths) == {plugin.parent, plugin, plugin / "dist", *files}
+            and not any(path.is_symlink() for path in paths),
+            "unexpected change to private plugin tree",
+        )
+        return {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in files}
 
     before = state()
 
     def check():
-        require(state() == before, "the read-only panel changed a fixture")
+        require(state() == before, "synthetic Decky plugin changed")
 
     return check
+
+
+def decky_usage(pid):
+    """Count launcher resources without recording identifiers or paths."""
+    proc = Path("/proc", str(pid))
+    children = set()
+    for task in (proc / "task").iterdir():
+        try:
+            children.update((task / "children").read_text().split())
+        except (FileNotFoundError, ProcessLookupError):
+            if task.name == str(pid):
+                # Some kernels omit per-task children. Retain the FD check
+                # and never report an unreadable child count as zero.
+                return {"fd": len(list((proc / "fd").iterdir())), "children": None}
+    return {"fd": len(list((proc / "fd").iterdir())), "children": len(children)}
+
+
+def decky_released(pid, before):
+    after = decky_usage(pid)
+    if before["children"] is not None and (
+        after["children"] is None or after["children"] > before["children"]
+    ):
+        return None
+    return after if after["fd"] <= before["fd"] else None
 
 
 def check_keyboard_privacy(home, log):
@@ -498,7 +525,7 @@ def before_menu_snapshot():
     return screen.get("aurora_before_menu")
 
 
-def stress_trial(args, app, pad, log, out, game_log, env):
+def stress_trial(args, app, pad, log, out, game_log, env, check=None):
     """Hold one real opaque EGL surface over the demo, with no render loop."""
     server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
     result = {"intervals": {}, "cycles": []}
@@ -555,10 +582,12 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 return int(at[1])
 
         try:
-            at = ready(
-                matched,
-                6.5 if not key or key in (b"ime", b"compose", b"focus-away") else 1.5,
-            )
+            timeout = 6.5 if not key or key in (b"ime", b"compose", b"focus-away") else 1.5
+            at = ready(matched, 9 if label == "plugin" else timeout)
+            if label == "plugin":
+                result["warming"] = b"aurora-layer-ui: plugin-pending " in os.pread(
+                    log.fileno(), 2**18, cursor
+                )
         except RuntimeError as error:
             trace = os.pread(log.fileno(), 2**18, cursor)
             labels = re.findall(rb"aurora-layer-probe: ([a-z-]+)", trace)
@@ -605,8 +634,8 @@ def stress_trial(args, app, pad, log, out, game_log, env):
         ready(stationary, 3)
         time.sleep(0.5)
         if args.pages:
-            # No arbitrary confirm. "home" can only activate the already
-            # focused Home entry on the demo's main drawer.
+            # "activate" is confined to the isolated synthetic Decky route.
+            # "home" only selects the focused Home entry on the demo drawer.
             result["navigation"] = []
             routes = [
                 [
@@ -626,7 +655,6 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                     (b"back", "closed"),
                 ],
             ]
-            check = None
             if args.before_menu:
                 require(
                     before_menu_snapshot() is None, "idle sample must not be published"
@@ -752,29 +780,10 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         (b"back", "closed"),
                     ]
                 ]
-            if args.lsfg:
-                check = lsfg_fixture()
-                routes = [
-                    [
-                        (b"quick", "system"),
-                        (b"prev", "decky"),
-                        (b"lsfg", "lsfg"),
-                        (None, "stale"),
-                        (b"edit", "edit"),
-                        (b"adjust", "modified"),
-                        (b"review", "review"),
-                        (b"back", "modified"),
-                        (b"back", "stale"),
-                        (b"edit", "edit"),
-                        (b"back", "stale"),
-                        (b"turnip", "turnip"),
-                        (b"sysmem", "turnip-review"),
-                        (b"back", "turnip"),
-                        (b"back", "stale"),
-                        (b"back", "decky"),
-                        (b"back", "closed"),
-                    ]
-                ]
+            if args.decky:
+                require(check is not None, "missing private Decky fixture")
+                before = decky_usage(app.pid)
+                routes = [[(key.encode("ascii"), label) for key, label in DECKY_ROUTE]]
             for index, route in enumerate(routes):
                 for step, (key, label) in enumerate(route):
                     delta = send(key, label)
@@ -885,7 +894,9 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                     Path("/tmp/home"),
                     os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0),
                 )
-            if check:
+            if args.decky:
+                after = ready(lambda: decky_released(app.pid, before), 4)
+                result["drawer_resources"] = [before, after]
                 check()
                 result["fixtures_unchanged"] = True
             live()
@@ -934,6 +945,11 @@ def client(args):
         Path(display).name == display and (RUNTIME / display).is_socket(),
         "private display required",
     )
+    if args.decky:
+        require("AURORA_STRESS_COMPOSITOR" in os.environ, "virtual Decky trial required")
+        check = decky_fixture()
+    else:
+        check = None
     ctrl = RUNTIME / CONTROL
     require(not ctrl.exists(), "stale test socket")
     if args.instant:
@@ -947,7 +963,7 @@ def client(args):
         log = stack.enter_context(tempfile.TemporaryFile())
         game_log = stack.enter_context(tempfile.TemporaryFile())
         out = stack.enter_context(tempfile.TemporaryFile())
-        scope = {}
+        scope = {"AURORA_DECKY_FIXTURE": "1"} if args.decky else {}
         if args.text or args.before_menu:
             sockets = [p for p in RUNTIME.glob("sway-ipc.*.sock") if p.is_socket()]
             require(len(sockets) == 1, "private Sway IPC required")
@@ -964,7 +980,6 @@ def client(args):
                     os.environ,
                     AURORA_MENU_PROBE="1",
                     AURORA_WAYLAND_SESSION="probe",
-                    AURORA_LSFG_FIXTURE=str(int(args.lsfg)),
                     AURORA_COLOR_FIXTURE=str(int(args.color)),
                     AURORA_LANGUAGE_FIXTURE=str(int(args.language)),
                     AURORA_PINYIN_FIXTURE=str(int(args.pinyin)),
@@ -993,7 +1008,7 @@ def client(args):
             AURORA_PROBE_RGBA8=str(int(args.rgba8)),
         )
         if args.stress:
-            return stress_trial(args, app, pad, log, out, game_log, env)
+            return stress_trial(args, app, pad, log, out, game_log, env, check)
         game = stack.enter_context(
             running(
                 [
@@ -1280,7 +1295,7 @@ def switches(args):
         + (["--instant"] if args.instant else [])
         + (["--pages"] if args.pages else [])
         + (["--screens"] if args.screens else [])
-        + (["--lsfg"] if args.lsfg else [])
+        + (["--decky"] if args.decky else [])
         + (["--color"] if args.color else [])
         + (["--language"] if args.language else [])
         + (["--pinyin"] if args.pinyin else [])
@@ -1951,9 +1966,10 @@ def main():
         help="record isolated demo page images in a fresh test directory",
     )
     p.add_argument(
+        "--decky",
         "--lsfg",
         action="store_true",
-        help="verify the native plugin panel with virtual data",
+        help="exercise an isolated synthetic Decky frontend on a virtual output",
     )
     p.add_argument(
         "--late-field",
@@ -2003,7 +2019,7 @@ def main():
             and args.compositor.startswith("sway")
             and not args.stress
             and not args.pages
-            and not args.lsfg
+            and not args.decky
         ),
         "flip correlation needs an isolated Sway panel lab",
     )
@@ -2018,7 +2034,7 @@ def main():
             and not (
                 args.panel
                 or args.language
-                or args.lsfg
+                or args.decky
                 or args.color
                 or args.flips
                 or args.pinyin
@@ -2033,7 +2049,7 @@ def main():
             and not (
                 args.panel
                 or args.language
-                or args.lsfg
+                or args.decky
                 or args.color
                 or args.flips
                 or args.pinyin
@@ -2043,28 +2059,28 @@ def main():
         args.pages = True
     if args.pinyin:
         require(
-            not (args.panel or args.language or args.lsfg or args.color or args.flips),
+            not (args.panel or args.language or args.decky or args.color or args.flips),
             "pinyin exercise is virtual only",
         )
         args.pages = True
     if args.language:
         require(
-            not (args.panel or args.lsfg or args.color or args.flips),
+            not (args.panel or args.decky or args.color or args.flips),
             "language fixture is virtual only",
         )
         args.pages = True
     if args.color:
         require(
-            not (args.panel or args.lsfg or args.flips), "color replay is virtual only"
+            not (args.panel or args.decky or args.flips), "color replay is virtual only"
         )
         args.pages = True
     if args.control or args.virtual_hz:
         require(
-            not (args.panel or args.stress or args.lsfg or args.pages or args.flips)
+            not (args.panel or args.stress or args.decky or args.pages or args.flips)
             and (not args.virtual_hz or args.compositor.startswith("sway")),
             "pacing controls are virtual only",
         )
-    args.pages |= args.lsfg
+    args.pages |= args.decky
     require(
         not args.screens
         or (args.pages and not args.panel and args.compositor != "kwin"),

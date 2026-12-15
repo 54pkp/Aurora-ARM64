@@ -16,6 +16,8 @@ mod menu;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
+#[cfg(target_os = "linux")]
+pub(crate) mod web_input;
 mod paint;
 mod pinyin;
 mod profile;

@@ -1,11 +1,13 @@
-//! Native Decky browser for the dedicated Odin session.
+//! Decky plugin picker, native consent and original plugin web views.
 //! Local installation and Loader state are separate facts.
 
+mod bundle;
+mod context;
+mod host;
 mod inventory;
 mod loader;
-mod lsfg;
-mod npu;
-mod turnip;
+mod renderer;
+mod services;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
 use egui::{Align2, Id, vec2};
@@ -25,9 +27,8 @@ pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, SectionState)>,
-    npu: npu::Panel,
-    lsfg: lsfg::Panel,
-    turnip: Option<turnip::Panel>,
+    host: Option<host::Host>,
+    fixture: bool,
 }
 
 struct Snapshot {
@@ -37,72 +38,12 @@ struct Snapshot {
 
 pub(super) enum Navigation {
     Open(usize),
-    Turnip,
     Focus(&'static str),
     Back,
 }
 
-// Names are used only to route detected manifests. Never fabricate installed
-// plugins, even for the nine familiar Odin plugins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
-    ArmadaControl,
-    Emulation,
-    Store,
-    Clash,
-    Wine,
-    Lsfg,
-    Npu,
-    Collections,
-    Vela,
-    Other,
-}
-
-impl Route {
-    fn of(name: &str) -> Self {
-        match name {
-            "Armada Control" => Self::ArmadaControl,
-            "Armada Emulation" => Self::Emulation,
-            "Armada Store" => Self::Store,
-            "Decky Clash ARM64" => Self::Clash,
-            "Wine Cellar" => Self::Wine,
-            "LSFG-VK + SGSR" => Self::Lsfg,
-            npu::NAME => Self::Npu,
-            "Tech Collections" => Self::Collections,
-            "Vela" => Self::Vela,
-            _ => Self::Other,
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::ArmadaControl => icons::SLIDERS,
-            Self::Emulation => icons::CONTROLLER,
-            Self::Store => icons::STORE,
-            Self::Clash => icons::GLOBE,
-            Self::Wine => icons::PACKAGE,
-            Self::Lsfg => icons::CHART_BAR,
-            Self::Npu => icons::LIGHTNING,
-            Self::Collections => icons::BOOKS,
-            Self::Vela => icons::MONITOR,
-            Self::Other => icons::PUZZLE,
-        }
-    }
-
-    fn summary(self) -> &'static str {
-        match self {
-            Self::ArmadaControl => t!("Power, cooling, controller calibration and game profiles"),
-            Self::Emulation => t!("Emulators, updates and shortcuts"),
-            Self::Store => t!("App catalog, Android imports and shortcuts"),
-            Self::Clash => t!("Network profiles, subscriptions and dashboards"),
-            Self::Wine => t!("Wine and Proton compatibility tools"),
-            Self::Lsfg => t!("Frame generation, upscaling and frame pacing"),
-            Self::Npu => t!("NPU power profiles and Vela service"),
-            Self::Collections => t!("Game library collections"),
-            Self::Vela => t!("Upscaling, frame generation and NPU models"),
-            Self::Other => t!("Decky plugin"),
-        }
-    }
+fn ready(p: &Plugin) -> bool {
+    p.status == Status::Loaded && p.version.is_some() && p.loaded_version == p.version && p.api_version == Some(1)
 }
 
 impl Drop for Panel {
@@ -113,9 +54,8 @@ impl Drop for Panel {
 
 impl Panel {
     pub(super) fn cancel(&mut self) {
-        self.turnip = None;
-        self.npu.cancel_read();
-        self.lsfg.leave();
+        self.host = None;
+        self.fixture = false;
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
         }
@@ -126,11 +66,19 @@ impl Panel {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         let task = f.app._rt.spawn(async move {
             let mut local = tokio::task::spawn_blocking(Inventory::scan)
                 .await
-                .unwrap_or_else(|_| Inventory { unavailable: true, ..Default::default() });
-            let runtime = loader::list().await.map(|loaded| local.match_loaded(&loaded));
+                .unwrap_or_else(|_| Inventory {
+                    unavailable: true,
+                    ..Default::default()
+                });
+            let runtime = if isolated {
+                Err(Failure::NoLoader)
+            } else {
+                loader::list().await.map(|loaded| local.match_loaded(&loaded))
+            };
             if tx.send(Snapshot { local, runtime }).is_ok() {
                 ctx.request_repaint();
             }
@@ -146,7 +94,10 @@ impl Panel {
             Ok(snapshot) => snapshot,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Snapshot {
-                local: Inventory { unavailable: true, ..Default::default() },
+                local: Inventory {
+                    unavailable: true,
+                    ..Default::default()
+                },
                 runtime: Err(Failure::Interrupted),
             },
         };
@@ -155,8 +106,11 @@ impl Panel {
     }
 
     pub(super) fn show(
-        &mut self, rows: &mut DrawerRows<'_>, f: &Frame<'_>, target: crate::bigpicture::Playback,
-        detail_game: Option<u32>, step: super::Step,
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        f: &mut Frame<'_>,
+        target: crate::bigpicture::Playback,
+        detail_game: Option<u32>,
     ) -> Option<Navigation> {
         self.collect();
         if self.snapshot.is_none() && self.pending.is_none() && rows.active {
@@ -167,14 +121,16 @@ impl Panel {
             let Some(plugin) = snapshot.local.plugins.get(*index) else {
                 return Some(Navigation::Back);
             };
-            if let Some(page) = self.turnip.as_mut() {
-                return page.show(rows, f, turnip::Target::resolve(target, detail_game), &snapshot.local.plugins);
-            }
-            if Route::of(&plugin.name) == Route::Npu {
-                return self.npu.show(rows, f, plugin);
-            }
-            if Route::of(&plugin.name) == Route::Lsfg {
-                return self.lsfg.show(rows, f, plugin, target, step);
+            if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
+                if self.host.is_none() && rows.active {
+                    let info = if self.fixture {
+                        serde_json::json!({"language":"schinese","apps":[],"game":null})
+                    } else {
+                        context::snapshot(f, target, detail_game)
+                    };
+                    self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture));
+                }
+                return self.host.as_mut().and_then(|h| h.show(rows, plugin));
             }
             return details(rows, plugin, snapshot.runtime);
         }
@@ -199,7 +155,10 @@ impl Panel {
             rows.note(t!("No Decky plugins are installed."));
         }
         if installed.unreadable > 0 {
-            rows.note(&t!("Skipped unavailable or duplicate plugin entries: {n}", n = installed.unreadable));
+            rows.note(&t!(
+                "Skipped unavailable or duplicate plugin entries: {n}",
+                n = installed.unreadable
+            ));
         }
         if installed.truncated {
             rows.note(t!("Showing the first 256 plugins."));
@@ -227,12 +186,16 @@ impl Panel {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(super) fn open_demo_lsfg(&mut self, section: &mut SectionState) -> bool {
-        if self.detail.is_some() || !self.snapshot.as_ref().is_some_and(|s| {
-            matches!(s.local.plugins.as_slice(), [item] if item.name == "LSFG-VK + SGSR" && item.status == Status::Unknown)
-        }) {
+    pub(super) fn open_demo_plugin(&mut self, section: &mut SectionState) -> bool {
+        if self.detail.is_some()
+            || !self.snapshot.as_ref().is_some_and(|s| {
+                matches!(s.local.plugins.as_slice(), [item] if item.name == "Aurora Probe" && item.status == Status::Unknown
+                && item.version.as_deref()==Some("1.0.0") && !item.root && item.api_version==Some(1))
+            })
+        {
             return false;
         }
+        self.fixture = true;
         self.navigate(Navigation::Open(0), section);
         true
     }
@@ -240,18 +203,27 @@ impl Panel {
     #[cfg(target_arch = "aarch64")]
     pub(super) fn sample_label(&self) -> Option<&'static str> {
         self.detail.as_ref()?;
-        if let Some(page) = self.turnip.as_ref() {
-            return page.label();
+        Some(self.host.as_ref().map_or("plugin-pending", host::Host::label))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn preview(&mut self) -> bool {
+        self.fixture && self.host.as_mut().is_some_and(host::Host::preview)
+    }
+    pub(super) fn input(&mut self, p: super::Press) -> bool {
+        self.host.as_mut().is_some_and(|h| h.input(p))
+    }
+    pub(super) fn editing(&self) -> bool {
+        self.host.as_ref().is_some_and(host::Host::editing)
+    }
+    pub(super) fn keyboard(&mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64) {
+        if let Some(h) = self.host.as_mut().filter(|h| h.editing()) {
+            h.keyboard(ui, screen, s, t, now);
         }
-        self.lsfg.sample_label()
     }
 
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
-            Navigation::Turnip => {
-                self.turnip = Some(turnip::Panel::default());
-                self.navigate(Navigation::Focus(turnip::BACK), section);
-            }
             Navigation::Open(i) => {
                 self.detail = Some((i, std::mem::take(section)));
                 section.focus.current = Some(qa_id("decky-back"));
@@ -267,22 +239,9 @@ impl Panel {
     }
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
-        if let Some(page) = self.turnip.as_mut() {
-            if let Some(key) = page.back() {
-                self.navigate(Navigation::Focus(key), section);
-            } else {
-                self.turnip = None;
-                self.navigate(Navigation::Focus(turnip::BUTTON), section);
-            }
-            return true;
-        }
-        if let Some(key) = self.lsfg.back() {
-            self.navigate(Navigation::Focus(key), section);
-            return true;
-        }
         if let Some((_, list)) = self.detail.take() {
-            self.npu.leave();
-            self.lsfg.leave();
+            self.host = None;
+            self.fixture = false;
             *section = list;
             true
         } else {
@@ -303,8 +262,8 @@ fn error_text(error: Failure) -> &'static str {
         Failure::Invalid => t!("Decky returned an invalid plugin list."),
         Failure::Rejected => t!("Decky Loader rejected the plugin list request."),
         Failure::Interrupted => t!("The Decky check was interrupted. Refresh to try again."),
-        Failure::Version => t!("The NPU plugin version changed. Refresh the plugin list."),
-        Failure::Unavailable => t!("The NPU plugin is disabled or no longer loaded."),
+        Failure::Version => t!("The plugin version changed. Refresh the plugin list."),
+        Failure::Unavailable => t!("The plugin is disabled or no longer loaded."),
     }
 }
 
@@ -323,16 +282,55 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
     if r.intersects(rows.clip) {
         let s = rows.s;
         let p = rows.ui.painter();
-        let route = Route::of(&plugin.name);
         let label = status_label(plugin.status);
-        let color = if plugin.status == Status::Loaded { rows.theme.accent } else { rows.theme.text_dim };
-        p.text(r.left_center() + vec2(28.0 * s, 0.0), Align2::CENTER_CENTER, route.icon(), w::font(24.0 * s), rows.theme.text);
-        p.text(r.right_center() - vec2(20.0 * s, 0.0), Align2::CENTER_CENTER, icons::CARET_RIGHT, w::font(17.0 * s), rows.theme.text_dim);
-        let status = paint::line(p, r.right_center() - vec2(39.0 * s, 0.0), Align2::RIGHT_CENTER, label, w::font_medium(16.0 * s), color, r.width() * 0.32);
+        let color = if plugin.status == Status::Loaded {
+            rows.theme.accent
+        } else {
+            rows.theme.text_dim
+        };
+        p.text(
+            r.left_center() + vec2(28.0 * s, 0.0),
+            Align2::CENTER_CENTER,
+            icons::PUZZLE,
+            w::font(24.0 * s),
+            rows.theme.text,
+        );
+        p.text(
+            r.right_center() - vec2(20.0 * s, 0.0),
+            Align2::CENTER_CENTER,
+            icons::CARET_RIGHT,
+            w::font(17.0 * s),
+            rows.theme.text_dim,
+        );
+        let status = paint::line(
+            p,
+            r.right_center() - vec2(39.0 * s, 0.0),
+            Align2::RIGHT_CENTER,
+            label,
+            w::font_medium(16.0 * s),
+            color,
+            r.width() * 0.32,
+        );
         let width = status.left() - r.left() - 68.0 * s;
-        paint::line(p, r.left_top() + vec2(55.0 * s, 11.0 * s), Align2::LEFT_TOP, &plugin.name, w::font_semibold(20.0 * s), rows.theme.text, width);
+        paint::line(
+            p,
+            r.left_top() + vec2(55.0 * s, 11.0 * s),
+            Align2::LEFT_TOP,
+            &plugin.name,
+            w::font_semibold(20.0 * s),
+            rows.theme.text,
+            width,
+        );
         let version = plugin.version.as_deref().unwrap_or_else(|| t!("Unknown"));
-        paint::line(p, r.left_bottom() + vec2(55.0 * s, -10.0 * s), Align2::LEFT_BOTTOM, version, w::font_medium(16.0 * s), rows.theme.text_dim, width);
+        paint::line(
+            p,
+            r.left_bottom() + vec2(55.0 * s, -10.0 * s),
+            Align2::LEFT_BOTTOM,
+            version,
+            w::font_medium(16.0 * s),
+            rows.theme.text_dim,
+            width,
+        );
     }
     hit.activated
 }
@@ -342,7 +340,6 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
         return Some(Navigation::Back);
     }
     rows.heading(&plugin.name);
-    rows.note(Route::of(&plugin.name).summary());
     let version = plugin.version.as_deref().unwrap_or_else(|| t!("Unknown"));
     rows.note(&t!("Installed version {version}", version = version));
     rows.note(&t!("Decky status: {status}", status = status_label(plugin.status)));
@@ -357,12 +354,8 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
     if let Err(reason) = runtime {
         rows.note(error_text(reason));
     }
-    if Route::of(&plugin.name) == Route::ArmadaControl {
-        if turnip::open(rows) {
-            return Some(Navigation::Turnip);
-        }
-    } else {
-        rows.note(t!("This panel shows plugin information only. Settings are not yet available in Aurora."));
+    if plugin.status == Status::Loaded && !ready(plugin) {
+        rows.note(error_text(Failure::Version));
     }
     None
 }
@@ -370,18 +363,29 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn known_routes_and_unknown_plugins_are_distinct() {
-        let known = [
-            "Armada Control", "Armada Emulation", "Armada Store", "Decky Clash ARM64",
-            "Wine Cellar", "LSFG-VK + SGSR", "Odin3 NPU Power", "Tech Collections", "Vela",
-        ];
-        for (i, name) in known.iter().enumerate() {
-            let route = Route::of(name);
-            assert_ne!(route, Route::Other);
-            assert!(known[..i].iter().all(|other| Route::of(other) != route));
+    fn only_matching_enabled_modules_can_open() {
+        let mut p = Plugin {
+            name: "Any new name".into(),
+            version: Some("1".into()),
+            loaded_version: Some("1".into()),
+            status: Status::Loaded,
+            root: false,
+            api_version: Some(1),
+        };
+        assert!(ready(&p));
+        for state in [Status::Unknown, Status::Disabled, Status::Missing] {
+            p.status = state;
+            assert!(!ready(&p));
         }
-        assert_eq!(Route::of("Unrecognized"), Route::Other);
+        p.status = Status::Loaded;
+        p.api_version = None;
+        assert!(!ready(&p));
+        p.api_version = Some(1);
+        p.loaded_version = Some("2".into());
+        assert!(!ready(&p));
+        p.loaded_version = None;
+        p.version = None;
+        assert!(!ready(&p));
     }
 }

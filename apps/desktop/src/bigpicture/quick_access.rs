@@ -178,29 +178,13 @@ impl QuickAccess {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn open_demo_lsfg(&mut self) -> bool {
-        self.section == Section::Decky && self.closing.is_none() && self.decky.open_demo_lsfg(&mut self.sections[self.section.index()])
+    pub(super) fn open_demo_plugin(&mut self) -> bool {
+        self.section == Section::Decky && self.closing.is_none() && self.decky.open_demo_plugin(&mut self.sections[self.section.index()])
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn preview_action(&mut self, action:&str) -> bool {
-        if self.section != Section::Decky || self.closing.is_some() || self.pending.press || self.pending.dir.is_some() {
-            return false;
-        }
-        let (item, dir) = match (self.decky.sample_label(),action) {
-            (Some("stale"),"edit") => ("sgsr-edit",None),
-            (Some("edit"),"adjust") => ("scale_mode",Some(Dir::Right)),
-            (Some("modified"),"review") => ("lsfg-review",None),
-            (Some("stale"),"turnip") => ("turnip-page",None),
-            (Some("turnip"),"sysmem") => ("turnip-sysmem",None),
-            _ => return false,
-        };
-        let focus = &mut self.sections[self.section.index()].focus;
-        focus.current = Some(qa_id(item));
-        focus.by_pointer = false;
-        self.pending.dir = dir;
-        self.pending.press = dir.is_none();
-        true
+    pub(super) fn preview_plugin(&mut self) -> bool {
+        self.section==Section::Decky && self.closing.is_none() && self.decky.preview()
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -212,6 +196,7 @@ impl QuickAccess {
         if self.section != section {
             #[cfg(target_os = "linux")]
             if self.section == Section::Decky {
+                self.decky.back(&mut self.sections[self.section.index()]);
                 self.decky.cancel();
             }
             self.section = section;
@@ -239,6 +224,11 @@ impl QuickAccess {
             return;
         }
         for (p, _) in presses {
+            #[cfg(target_os="linux")]
+            if self.section==Section::Decky && self.decky.input(*p){
+                self.pending=PendingInput::default();
+                continue;
+            }
             match p {
                 Press::Move(d @ (Dir::Left | Dir::Right))
                     if self.sections[self.section.index()].focus.current.is_some_and(is_qa_tab) =>
@@ -297,11 +287,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     }
     let (panel, outside) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
-    if outside && drawer.closing.is_none() {
+    #[cfg(target_os="linux")]
+    let editing=drawer.decky.editing();
+    #[cfg(not(target_os="linux"))]
+    let editing=false;
+    if outside && !editing && drawer.closing.is_none() {
         drawer.close(now);
         ui.ctx().request_repaint();
     }
-    let active = drawer.closing.is_none();
+    let active = !editing && drawer.closing.is_none();
     let pad = (32.0 * s).min(width * 0.1);
     let span = Rangef::new(panel.left() + pad, panel.right() - pad);
     let tabs = Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s));
@@ -401,7 +395,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 Page::Game(id) | Page::GameManage(id) => Some(id),
                 _ => None,
             };
-            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, step);
+            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail);
             false
         }
     };
@@ -443,6 +437,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         focus.by_pointer = false;
         ui.ctx().request_repaint();
     }
+    #[cfg(target_os="linux")]
+    if drawer.closing.is_none(){drawer.decky.keyboard(ui,screen,s,&theme,now);}
     bp.quick_access = Some(drawer);
 }
 

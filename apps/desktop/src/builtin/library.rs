@@ -158,6 +158,10 @@ struct CustomGame {
     /// can reuse Steam's existing Proton prefix in `steamapps/compatdata/`.
     #[serde(default)]
     steam_app_id: Option<u32>,
+    // Only an explicit import of a visible shortcut establishes provenance.
+    // Older entries and automatically backfilled IDs have no such proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visible_import_owner: Option<SteamId>,
 }
 
 impl CustomGame {
@@ -2112,6 +2116,7 @@ impl Library {
                 args: s.launch_options,
                 start_dir: s.start_dir,
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
+                visible_import_owner: self.account.filter(|&owner| owner != 0 && !s.hidden && !s.name.trim().is_empty()),
             });
         }
         self.custom.len() - before
@@ -2487,6 +2492,34 @@ impl Library {
             }
             self.shortcuts_backfilled = Some(ctx.state.steam_id);
         }
+    }
+
+    /// Narrow read-only view for local plugin metadata. Never backfill
+    /// shortcuts or expose the launch command, account or filesystem paths.
+    pub(crate) fn imported_shortcut_names(&self, owner: SteamId) -> impl Iterator<Item = (AppId, &str)> + '_ {
+        self.custom.iter().filter_map(move |game| {
+            let id = game.steam_app_id?;
+            (owner != 0 && self.account == Some(owner) && game.visible_import_owner == Some(owner) && self.visible_to_plugins(id))
+                .then_some((id, game.name.as_str()))
+        })
+    }
+
+    pub(crate) fn visible_to_plugins(&self, id: AppId) -> bool {
+        id != 0 && !self.hidden.contains(&id) && !self.games.get(&id).is_some_and(|settings| settings.private)
+    }
+
+    /// Mirrors launch_args_for for regular library titles. Steam's launch
+    /// options are only used if the user explicitly copies them into Aurora.
+    /// Never return the string itself, even for an active game.
+    pub(crate) fn empty_user_launch_options(&self, id: AppId) -> bool {
+        self.visible_to_plugins(id) && self.games.get(&id).is_none_or(|settings| settings.args.is_empty())
+    }
+
+    /// Cached root-monitor size, not the page rectangle or a game override.
+    pub(crate) fn monitor_pixels(&self) -> Option<egui::Vec2> {
+        self.egui.as_ref()?.input_for(egui::ViewportId::ROOT, |input| {
+            input.raw.viewports.get(&egui::ViewportId::ROOT)?.monitor_size.map(|size| size * input.pixels_per_point())
+        })
     }
 
     pub(crate) fn shortcut_count(&self) -> usize {
@@ -5511,6 +5544,50 @@ mod themed_library_tests {
         assert_eq!(prefs(&saved.games[&42].language, ""), ("schinese".into(), "preview".into()));
         assert_eq!(prefs("", "public"), ("japanese".into(), "public".into()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn plugin_metadata_excludes_private_games_and_only_shares_explicit_visible_imports_with_the_owner() {
+        let mut library = Library { account: Some(42), ..Default::default() };
+        library.games.insert(12, GameSettings { private: true, ..Default::default() });
+        library.hidden.insert(13);
+        assert!(library.visible_to_plugins(11));
+        for id in [0, 12, 13] {
+            assert!(!library.visible_to_plugins(id));
+        }
+
+        let selected = |id: u32, name: &str, hidden: bool| local::shortcuts::Shortcut {
+            name: name.into(), app_id: id, exe: format!("/private/bin/{id}"), hidden, ..Default::default()
+        };
+        let mut legacy: CustomGame = serde_json::from_str(r#"{"name":"Old","steam_app_id":80}"#).unwrap();
+        legacy.fill_shortcut_metadata(&[selected(80, "Old", false)]);
+        assert!(serde_json::to_value(&legacy).unwrap().get("visible_import_owner").is_none());
+        library.custom.push(legacy);
+        let mut auto = CustomGame { name: "Other".into(), exe: "/private/bin/81".into(), ..Default::default() };
+        auto.fill_shortcut_metadata(&[selected(81, "Other", false)]);
+        assert_eq!(auto.steam_app_id, Some(81));
+        library.custom.push(auto);
+        library.import_shortcuts(vec![
+            selected(100, "Selected", false), selected(101, "Hidden in Steam", true),
+            selected(102, "", false), selected(12, "Private in Aurora", false), selected(13, "Hidden in Aurora", false),
+        ]);
+        assert_eq!(library.imported_shortcut_names(42).collect::<Vec<_>>(), [(100, "Selected")]);
+        assert_eq!(library.imported_shortcut_names(7).count(), 0);
+        library.account = Some(7);
+        assert_eq!(library.imported_shortcut_names(7).count(), 0);
+        assert_eq!(library.imported_shortcut_names(42).count(), 0);
+    }
+
+    #[test]
+    fn plugin_metadata_empty_options_match_aurora_without_reading_steam_config() {
+        let mut library = Library::default();
+        assert!(library.empty_user_launch_options(42));
+        for args in ["", " ", "--credential=private", "MANGOHUD=1 %command%"] {
+            library.games.insert(42, GameSettings { args: args.into(), ..Default::default() });
+            assert_eq!(library.empty_user_launch_options(42), args.is_empty());
+        }
+        library.hidden.insert(43);
+        assert!(!library.empty_user_launch_options(43));
     }
 
     #[test]

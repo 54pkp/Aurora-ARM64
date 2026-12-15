@@ -39,12 +39,12 @@ impl GameMenu {
 
 enum ProbeEvent {
     Key(Press),
-    LsfgFixture,
+    PluginFixture,
     PanelInfo,
     Language(bool),
     Pinyin,
     Text(bool),
-    Preview(&'static str),
+    ActivatePlugin,
 }
 
 // A small, one-way test port inside the disposable demo namespace only.
@@ -69,7 +69,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     let pinyin = env::var("AURORA_PINYIN_FIXTURE").as_deref() == Ok("1")
         && env::var("HOME").as_deref() == Ok("/tmp/home") && !Path::new("/dev/dri/card1").exists();
     let language = language_probe::enabled();
-    let fixture = env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home");
+    let fixture = env::var("AURORA_DECKY_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home")
+        && !Path::new("/dev/dri/card1").exists();
     let panel = env::var("AURORA_COLOR_FIXTURE").as_deref() == Ok("1")
         && !Path::new("/dev/dri/card1").exists() && Path::new("/app/color.json").is_file();
     let socket = UnixDatagram::bind("/tmp/run/aurora-menu-probe").ok()?;
@@ -80,14 +81,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
         .spawn(move || {
             let mut buf = [0; 16];
             while let Ok(len) = socket.recv(&mut buf) {
-                let key = if fixture && matches!(&buf[..len], b"edit" | b"adjust" | b"review" | b"turnip" | b"sysmem") {
-                    ProbeEvent::Preview(match &buf[..len] {
-                        b"edit" => "edit",
-                        b"adjust" => "adjust",
-                        b"turnip" => "turnip",
-                        b"sysmem" => "sysmem",
-                        _ => "review",
-                    })
+                let key = if fixture && &buf[..len]==b"activate" {
+                    ProbeEvent::ActivatePlugin
                 } else if text && &buf[..len] == b"text" {
                     ProbeEvent::Key(Press::ToggleOsk)
                 } else if text && matches!(&buf[..len], b"compose" | b"insert") {
@@ -98,8 +93,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
                     ProbeEvent::Language(&buf[..len] == b"lang-up")
                 } else if panel && &buf[..len] == b"panel" {
                     ProbeEvent::PanelInfo
-                } else if fixture && &buf[..len] == b"lsfg" {
-                    ProbeEvent::LsfgFixture
+                } else if fixture && &buf[..len] == b"plugin" {
+                    ProbeEvent::PluginFixture
                 } else {
                     ProbeEvent::Key(match &buf[..len] {
                         b"guide" => Press::Guide,
@@ -134,7 +129,6 @@ struct Drawer {
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     sheet: Box<BigPicture>,
-    lsfg_fixture: bool,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
     started: Instant,
@@ -180,7 +174,6 @@ impl Drawer {
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             editor: keyboard.map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
-            lsfg_fixture: false,
             ime: Default::default(),
             started,
             last_label: None,
@@ -273,11 +266,7 @@ impl Drawer {
         let bp = &mut *self.sheet;
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
-        bp.playback = if probe && self.lsfg_fixture {
-            Playback::Steam(999901)
-        } else {
-            root.playback
-        };
+        bp.playback = root.playback;
         if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
             self.keys.push(key);
         }
@@ -515,12 +504,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         for event in keys.try_iter() {
             match event {
                 ProbeEvent::Key(key) => buttons.push(key),
-                ProbeEvent::Preview(action) => {
+                ProbeEvent::ActivatePlugin => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
-                        && drawer.lsfg_fixture
                         && drawer.keys.is_empty()
-                        && drawer.sheet.quick_access.as_mut().is_some_and(|q| q.preview_action(action))
+                        && drawer.sheet.quick_access.as_mut().is_some_and(quick_access::QuickAccess::preview_plugin)
                     {
                         drawer.dirty = true;
                     }
@@ -553,16 +541,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         drawer.dirty = true;
                     }
                 }
-                ProbeEvent::LsfgFixture => {
+                ProbeEvent::PluginFixture => {
                     if let Some(drawer) = &mut state.drawer
                         && drawer.last_label == Some("decky")
                         && drawer
                             .sheet
                             .quick_access
                             .as_mut()
-                            .is_some_and(quick_access::QuickAccess::open_demo_lsfg)
+                            .is_some_and(quick_access::QuickAccess::open_demo_plugin)
                     {
-                        drawer.lsfg_fixture = true;
                         drawer.dirty = true;
                     }
                 }

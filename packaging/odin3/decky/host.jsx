@@ -1,0 +1,169 @@
+// Ordinary Decky plugin modules enter through import(). Do not rewrite their
+// code or give JavaScript the Loader's token, socket, or any host paths.
+import * as React from "react";
+import * as jsx from "react/jsx-runtime";
+import * as ReactDOM from "react-dom";
+import {createRoot} from "react-dom/client";
+import {components, move, setView, change, focusFirst, pointer, back as closePopup} from "./ui.jsx";
+import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
+import {installTransport} from "./transport.js";
+import style from "./style.css";
+import {installServices} from "./services.js";
+let services,closing=0;
+
+const send=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
+const pending=new Map(), listeners=new Map(), routes=new Map();
+let seq=0,plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
+let dirty=false,ready=false;
+const changed=()=>{
+  if(dirty||!alive||!ready)return;
+  dirty=true;
+  // A virtual display does not continuously acknowledge animation frames.
+  // Queue once per mutation batch. GTK coalesces changed pages before painting.
+  queueMicrotask(()=>{dirty=false; if(alive)send({type:"dirty"})});
+};
+function fault(error,kind="error"){
+  const message=String(error?.message??error??"").slice(0,200);
+  send({type:kind,message});
+}
+function request(method,args,type="call"){
+  if(!alive || pending.size>=64 || !/^[a-zA-Z][a-zA-Z0-9_]{0,95}$/.test(method)){
+    return Promise.reject(new Error("Decky method unavailable"));
+  }
+  const id=++seq;
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{pending.delete(id);reject(new Error("Decky request timed out"))},30000);
+    pending.set(id,{resolve,reject,timer});
+    try{send({type,id,method,args})}catch(e){clearTimeout(timer);pending.delete(id);reject(e)}
+  });
+}
+const call=(method,...args)=>request(method,args);
+function reply({id,result,error}){
+  const target=pending.get(id);
+  if(!target)return;
+  clearTimeout(target.timer);pending.delete(id);
+  if(error)target.reject(new Error(error));else target.resolve(result);
+}
+const on=(name,cb)=>{
+  if(!listeners.has(name))listeners.set(name,new Set());
+  listeners.get(name).add(cb);
+  return cb;
+};
+const off=(name,cb)=>listeners.get(name)?.delete(cb);
+function emit({name,args}){
+  for(const cb of listeners.get(name)??[]){
+    try{cb(...args)}catch(e){fault(e,"warning")}
+  }
+}
+function toasts({title,body}={}){
+  const label=[title,body].filter(v=>typeof v==="string"&&v).join(" · ");
+  if(!label)return;
+  const el=document.getElementById("toast");
+  el.textContent=label.slice(0,300);el.hidden=false;
+  clearTimeout(toasts.timer);
+  toasts.timer=setTimeout(()=>{el.hidden=true;el.textContent=""},3800);
+  return {dismiss:()=>{el.hidden=true}};
+}
+const routerHook={
+  addRoute(path,component,props){if(typeof path==="string")routes.set(path,{component,props});},
+  removeRoute(path){routes.delete(path);if(openRoute===path)navigate(null)},
+};
+function matchRoute(path){
+  return typeof path==="string" && [...routes.keys()].filter(k=>path===k||path.startsWith(k+"/")).sort((a,b)=>b.length-a.length)[0];
+}
+function closeSoon(){
+  const tag=++closing;
+  queueMicrotask(()=>{if(alive && tag===closing)send({type:"close"})});
+}
+function navigate(path){
+  closing++;
+  if(path!=null&&!matchRoute(path)){
+    toasts({title:"此页面需要更多 Steam 界面接口"});
+    return;
+  }
+  cancelWebKeyboard();openRoute=path;render();
+}
+function unavailable(){return Promise.reject(new Error("This host operation is not available"))}
+const toaster={toast:toasts};
+function connect(version,name){
+  if(![1,2].includes(version)||name!==context?.name)throw new Error("Decky module identity mismatch");
+  return Object.freeze({_version:version,call,callable:method=>(...args)=>call(method,...args),
+    useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,openFilePicker:unavailable,
+    executeInTab:unavailable,injectCssIntoTab:unavailable,removeCssFromTab:unavailable,
+    fetchNoCors:unavailable,openFilePickerV2:unavailable});
+}
+function bind(){
+  window.__auroraDirty=changed;
+  installTransport(window,()=>send({type:"warning",code:"socket_unavailable"}));
+  const router={get currentPath(){return openRoute},Navigate:navigate,GoBack:back,CloseSideMenus:closeSoon,
+    MainRunningApp:context.game??undefined,OpenQuickAccessMenu:()=>{},CloseQuickAccessMenu:()=>send({type:"close"})};
+  const DFL=components({router,toasts,changed,context});
+  const backend=(route,...args)=>{
+    if(route==="loader/call_plugin_method"&&args[0]===context.name)return call(...args.slice(1));
+    return unavailable();
+  };
+  Object.assign(window,{SP_REACT:React,SP_JSX:jsx,SP_REACTDOM:{...ReactDOM,createRoot},DFL,
+    React,ReactDOM,Router:router,DeckyBackend:{call:backend,callable:route=>(...args)=>backend(route,...args)},
+    DeckyPluginLoader:{routerHook,toaster},LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
+    __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit:{connect}});
+  services=installServices({context,router,send,on,off,toasts,changed,
+    request:(method,args)=>request(method,args,"service")});
+}
+class Boundary extends React.Component{
+  state={error:false};
+  static getDerivedStateFromError(){return {error:true}}
+  componentDidCatch(e){fault(e)}
+  render(){return this.state.error?<div role="alert">插件界面暂时无法显示</div>:this.props.children}
+}
+function render(){
+  const sub=routes.get(matchRoute(openRoute));
+  const view=sub?React.createElement(sub.component,sub.props??{}):plugin.content;
+  ReactDOM.flushSync(()=>root.render(<Boundary key={openRoute??"quick"}>
+    <div className="plugin-content">{view}</div>
+  </Boundary>));
+  queueMicrotask(()=>{focusFirst();changed()});
+}
+function back(){
+  if(closePopup())return;
+  if(openRoute){navigate(null);return}
+  send({type:"back"});
+}
+async function boot(data){
+  if(started)return;
+  started=true;
+  const {source,...config}=data;
+  context=Object.freeze(config);
+  bind();
+  const css=document.createElement("style");css.textContent=style;document.head.appendChild(css);
+  root=createRoot(document.getElementById("root"));
+  url=URL.createObjectURL(new Blob([source],{type:"text/javascript"}));
+  const entry=(await import(url)).default;
+  if(typeof entry!=="function")throw new Error("No Decky default export");
+  plugin=await entry();
+  if(!plugin || !("content" in plugin))throw new Error("No Decky panel");
+  render();
+  ready=true;
+  new MutationObserver(changed).observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
+  for(const evt of ["scroll","input","change","focusin","focusout"])document.addEventListener(evt,changed,true);
+  send({type:"mounted",routeCount:routes.size,alwaysRender:!!plugin.alwaysRender});
+  changed();
+}
+function dispose(){
+  cancelWebKeyboard();alive=false;
+  try{setView(false);root?.unmount();plugin?.onDismount?.()}finally{
+    for(const item of pending.values())clearTimeout(item.timer);
+    services?.dispose();pending.clear();listeners.clear();routes.clear();
+    if(url)URL.revokeObjectURL(url);
+    send({type:"disposed"});
+  }
+}
+window.AuroraDecky=Object.freeze({
+  boot:data=>boot(data).catch(e=>fault(e)),
+  reply,emit,pointer,dispose,update:data=>services?.update(data),
+  key(k){if(k==="back")back();else move(k);changed()},
+  visible:visible=>{if(!visible)cancelWebKeyboard();setView(visible)},
+  input:data=>finishWebKeyboard(data,change)
+});
+window.addEventListener("error",e=>fault(e.error??e.message,"warning"));
+window.addEventListener("unhandledrejection",e=>fault(e.reason,"warning"));
+send({type:"ready"});

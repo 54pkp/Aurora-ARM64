@@ -28,8 +28,25 @@ jobs:
         run: |
           python3 tools/test_odin3_scanout.py
           python3 tools/test_odin3_panel_report.py
-          python3 -B tools/test_odin3_lsfg.py Contract
+          python3 -B tools/test_odin3_decky_audit.py
+          python3 -B tools/test_odin3_compositor_compare.py
           python3 -B tools/test_odin3_layer.py
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build the isolated Decky host
+        working-directory: packaging/odin3/decky
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node build.mjs
+          node --test services/services.test.mjs ui/ui.test.mjs keyboard.test.mjs transport.test.mjs
+          for file in start-host bridge.py dist/host.js dist/NOTICE; do
+            test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
+          done
+          sh -n start-host
+          python3 -I -B -c 'from pathlib import Path; compile(Path("bridge.py").read_bytes(), "bridge.py", "exec")'
+          node --check dist/host.js
       - name: Install native build and display dependencies
         run: |
           sudo apt-get update
@@ -66,6 +83,12 @@ jobs:
           if "dist/$name/libexec/odin3-planes" --invalid; then exit 1; fi
           install -m 644 packaging/odin3/libexec/odin3-fex-wayland.json packaging/odin3/libexec/odin3-shell-graphics "dist/$name/libexec/"
           sh -n "dist/$name/libexec/odin3-shell-graphics"
+          # Only the runtime bridge, compiled host and its license notices.
+          decky=packaging/odin3/decky
+          host="dist/$name/libexec/decky"
+          install -d -m 755 "$host"
+          install -m 755 "$decky/start-host" "$host/"
+          install -m 644 "$decky/bridge.py" "$decky/dist/host.js" "$decky/dist/NOTICE" "$host/"
           install -m 755 packaging/odin3/start-aurora-wayland packaging/odin3/start-aurora-sway packaging/odin3/launch-aurora packaging/odin3/aurora-html-helper "dist/$name/"
           sh -n "dist/$name/start-aurora-sway"
           sh -n "dist/$name/start-aurora-wayland"
@@ -73,6 +96,7 @@ jobs:
           sh -n "dist/$name/aurora-html-helper"
           cd dist
           tar -czf "$name.tar.gz" "$name"
+          python3 -I -B ../tools/odin3-bundle.py --check-aurora "$name.tar.gz"
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
           if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.(so|dll))$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -139,7 +163,7 @@ jobs:
         run: |
           cargo test --release --locked -p local -p client --lib -- non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder
           cargo test --release --locked -p steamclient --lib -- input::tests::action_set_ game_language_
-          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: shortcut game_language_ links::arm_desktop::tests odin_controller:: odin_sway:: odin_layer::
+          cargo test --release --locked -p aurora --bin aurora -- bigpicture:: builtin::library::themed_library_tests::plugin_metadata_ shortcut game_language_ links::arm_desktop::tests odin_controller:: odin_sway:: odin_layer::
       - uses: actions/upload-artifact@v7
         with:
           name: Aurora-Linux-aarch64

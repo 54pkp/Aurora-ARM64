@@ -1,0 +1,230 @@
+/* These rules apply only to Decky content, detached dialogs and the host toast. */
+#root:has(> .plugin-content) {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+.plugin-content, .dfl-layer, #toast, #root > [role=alert] {
+  --dfl-base: #141f2b;
+  --dfl-raised: #2e4153;
+  --dfl-muted: #b3c6d6;
+  --dfl-accent: #70d5ff;
+  --dfl-line: #ffffff21;
+  color: #f3f8fc;
+  color-scheme: dark;
+  font: 17px/1.42 "Noto Sans CJK SC", "Noto Sans", "Microsoft YaHei", sans-serif;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#root > [role=alert] { background: var(--dfl-base); padding: 20px; }
+.plugin-content {
+  height: 100%;
+  padding: 12px 18px 24px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scroll-padding: 12px;
+  background: var(--dfl-base);
+  isolation: isolate;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-focus, .dfl-row, .dfl-control, .dfl-copy,
+    .dfl-section, .dfl-button, .dfl-input, .dfl-card, .dfl-slider) {
+  min-width: 0;
+  box-sizing: border-box;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-section) { margin-bottom: 14px; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-hints) {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--dfl-muted);
+  font-size: 14px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-hints b) { color: var(--dfl-accent); }
+:is(.plugin-content, .dfl-layer) :where(.dfl-section-title) {
+  padding: 9px 0 6px;
+  color: var(--dfl-accent);
+  font-weight: 650;
+  font-size: 16px;
+  letter-spacing: .03em;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-header) {
+  margin-block: 0 12px;
+  font-size: 21px;
+  font-weight: 650;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-row) { padding: 4px 0; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-field, .dfl-split, .dfl-footer, [data-decky-flow=row]) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-field) { padding: 6px 0; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-field[data-separator=standard]) { border-bottom: 1px solid var(--dfl-line); }
+:is(.plugin-content, .dfl-layer) :where(.dfl-field[data-padding=compact]) { padding-block: 3px; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-field[data-padding=none]) { padding: 0; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-below) { flex-direction: column; align-items: stretch; gap: 7px; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-field[data-spacing=none]) { gap: 0; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-copy) { flex: 1 1 auto; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-description) {
+  font-size: 15px;
+  color: var(--dfl-muted);
+  margin-block-start: 3px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-field:not(.dfl-below) > .dfl-control) { max-width: 56%; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-control[data-width=max]) { flex-grow: 1; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-button, .dfl-input) {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background-color: var(--dfl-raised);
+  color: inherit;
+  font: inherit;
+  overflow-wrap: anywhere;
+  scroll-margin: 5px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-button) { font-weight: 550; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-input) {
+  background-color: #0c151f;
+  border-color: #577085;
+  user-select: text;
+  -webkit-user-select: text;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-input)::placeholder { color: #9daebe; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-compact) { width: auto; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-primary) { background-color: #17699b; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-danger) { background-color: #7f3038; color: #fff; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-button:disabled, .dfl-input:disabled, .dfl-slider:disabled) { opacity: .5; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-button:enabled:active) { background-color: #146e9c; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-split, .dfl-dropdown) {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  text-align: start;
+  gap: 10px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-toggle) {
+  display: flex;
+  align-items: center;
+  width: 56px;
+  min-height: 32px;
+  padding: 4px;
+  border-radius: 20px;
+  border-color: #7b8d9d;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-toggle) > span {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #fff;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-toggle[aria-checked=true]) {
+  justify-content: flex-end;
+  background-color: #1688c2;
+  border-color: var(--dfl-accent);
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-slider) {
+  display: block;
+  width: 100%;
+  height: 30px;
+  margin: 0;
+  accent-color: var(--dfl-accent);
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-notches) {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+  color: var(--dfl-muted);
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-notches i) {
+  display: block;
+  height: 5px;
+  width: 1px;
+  margin: auto;
+  background: currentColor;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-progress) {
+  overflow: hidden;
+  height: 8px;
+  width: 100%;
+  background: var(--dfl-raised);
+  border-radius: 6px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-progress) > div { height: 100%; background: var(--dfl-accent); }
+:is(.plugin-content, .dfl-layer) .dfl-progress > [data-indeterminate=true] {
+  background: repeating-linear-gradient(-45deg, #49859a 0 6px, var(--dfl-accent) 6px 12px);
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-spinner) { display: inline-block; font-weight: 700; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-marquee) { display: block; white-space: normal; overflow-wrap: anywhere; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-tab-row) {
+  position: sticky;
+  top: -12px;
+  z-index: 2;
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 4px;
+  background-color: var(--dfl-base);
+  scrollbar-width: thin;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-tab-row > .dfl-button) {
+  width: auto;
+  flex: 1 0 auto;
+  min-height: 40px;
+  color: var(--dfl-muted);
+  padding: 6px 12px;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-tab-row > [aria-selected=true]) {
+  background: #164a6a;
+  color: white;
+  box-shadow: inset 0 -3px var(--dfl-accent);
+}
+/* Plugins can remove tab-strip padding. Keep its ring inside the scroll clip. */
+:is(.plugin-content, .dfl-layer) .dfl-tab-row [role=tab][data-decky-focus] { outline-offset: -3px; }
+.plugin-content:has(.dfl-tab-row) { scroll-padding-top: 68px; }
+.dfl-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background-color: #030910bb;
+}
+.dfl-layer .dfl-card {
+  width: min(100%, 550px);
+  max-height: calc(100vh - 32px);
+  background-color: var(--dfl-base);
+  border: 1px solid #41596e;
+  border-radius: 10px;
+  padding: 18px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scroll-padding: 12px;
+  box-shadow: 0 10px 36px #0008;
+}
+.dfl-layer .dfl-menu-item { text-align: start; margin-bottom: 6px; }
+.dfl-layer .dfl-menu-item[aria-checked=true] { background-color: #17567a; }
+.dfl-layer .dfl-message { margin-bottom: 14px; white-space: pre-wrap; }
+.dfl-layer .dfl-cancel, :is(.plugin-content, .dfl-layer) :where(.dfl-footer) { margin-top: 16px; }
+:is(.plugin-content, .dfl-layer) :where(.dfl-footer > .dfl-focus) { width: 100%; }
+:is(.plugin-content, .dfl-layer) :where(:focus:not([data-decky-no-ring])),
+:is(.plugin-content, .dfl-layer) [data-decky-focus]:not([data-decky-no-ring]) {
+  outline: 3px solid var(--dfl-accent);
+  outline-offset: 2px;
+}
+:is(.plugin-content, .dfl-layer):focus, :is(.plugin-content, .dfl-layer) [data-decky-no-ring]:focus { outline: none; }
+#toast:not([hidden]) {
+  position: fixed;
+  z-index: 2000;
+  inset: auto 16px 20px;
+  padding: 12px 18px;
+  background: #243d50;
+  box-shadow: 0 4px 20px #0009;
+  border-inline-start: 4px solid var(--dfl-accent);
+  pointer-events: none;
+}

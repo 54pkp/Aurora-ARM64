@@ -1,0 +1,226 @@
+import * as React from "react";
+import {classes, readOnly, text} from "./runtime.js";
+import {clearInput, focusWithin, padEvent, requestKeyboard, scheduleFocus, takeFocus} from "./focus.js";
+
+const directions = {up: "onMoveUp", down: "onMoveDown", left: "onMoveLeft", right: "onMoveRight"};
+const actions = {accept: "onOKButton", back: "onCancelButton", x: "onSecondaryButton", y: "onOptionsButton"};
+function handlePad(props, event) {
+  const key = event.detail.key;
+  const consume = () => { event.preventDefault(); event.stopPropagation(); };
+  if (props.onButtonDown?.(event) === true || event.defaultPrevented || event.cancelBubble) return consume();
+  if (directions[key]) {
+    if (props.onGamepadDirection?.(event) === true || event.defaultPrevented || event.cancelBubble) return consume();
+    if (props[directions[key]]?.(event) === true || event.defaultPrevented || event.cancelBubble) consume();
+    return;
+  }
+  const fn = props[actions[key]];
+  if (fn && fn(event) !== false) consume();
+}
+
+const attributes = new Set([
+  "id", "role", "style", "title", "lang", "dir", "hidden", "name", "draggable",
+  "onKeyDown", "onKeyUp", "onMouseDown", "onMouseUp", "onMouseEnter", "onMouseLeave",
+  "onPointerDown", "onPointerUp", "onPointerMove", "onPointerCancel", "onContextMenu", "onScroll",
+]);
+export function domProps(props) {
+  const result = {};
+  for (const [key, value] of Object.entries(props)) {
+    if (attributes.has(key) || /^(aria-|data-)/.test(key)) result[key] = value;
+  }
+  return result;
+}
+
+function Pad({element: Tag, base, props, children}) {
+  const node = React.useRef(null);
+  const [focused, setFocused] = React.useState(false);
+  const button = Tag === "button";
+  const disabled = !!props.disabled || (button && readOnly);
+  const click = props.onClick ?? props.onActivate;
+  const interactive = props.focusable ?? !!(click || props.onOKButton);
+  const tabIndex = disabled || props.focusable === false ? -1 :
+    props.tabIndex ?? (button || interactive ? 0 : props.focusableIfEmpty ? -1 : undefined);
+  React.useLayoutEffect(() => {
+    scheduleFocus();
+    return scheduleFocus;
+  }, [disabled, tabIndex]);
+  React.useImperativeHandle(props.ref, () => node.current, []);
+  React.useImperativeHandle(props.navRef, () => ({
+    TakeFocus: () => takeFocus(node.current),
+    BFocusWithin: () => focusWithin(node.current),
+    get Element() { return node.current; },
+  }), []);
+  function gained(event) {
+    if (event.target === node.current) setFocused(true);
+    if (!node.current?.contains(event.relatedTarget)) props.onGamepadFocus?.(event);
+    props.fnScrollIntoViewHandler?.({Element: event.target});
+  }
+  function lost(event) {
+    if (event.target === node.current) setFocused(false);
+    if (!node.current?.contains(event.relatedTarget)) props.onGamepadBlur?.(event);
+  }
+  React.useLayoutEffect(() => {
+    const target = node.current;
+    const listener = event => handlePad(props, event);
+    target.addEventListener(padEvent, listener);
+    target.addEventListener("aurora-focus", gained);
+    target.addEventListener("aurora-blur", lost);
+    return () => {
+      target.removeEventListener(padEvent, listener);
+      target.removeEventListener("aurora-focus", gained);
+      target.removeEventListener("aurora-blur", lost);
+    };
+  });
+  const flow = props["flow-children"];
+  return <Tag {...domProps(props)} ref={node} tabIndex={tabIndex}
+    type={button ? "button" : undefined} disabled={button && disabled || undefined}
+    aria-disabled={disabled || props["aria-disabled"]}
+    data-decky-fallback={props.focusableIfEmpty || undefined}
+    data-decky-flow={flow} data-decky-preferred={props.preferredFocus || undefined}
+    data-decky-no-ring={props.noFocusRing || undefined}
+    className={classes(base, props.className, focused && "gpfocus", focused && props.focusClassName)}
+    onFocus={event => { props.onFocus?.(event); gained(event); }}
+    onBlur={event => { props.onBlur?.(event); lost(event); }}
+    onClick={!disabled && !readOnly ? click : undefined}>
+    {children}
+  </Tag>;
+}
+
+export function Focusable(props) {
+  return <Pad element="div" base="dfl-focus" props={props}>{props.children}</Pad>;
+}
+export function DialogButton(props) {
+  return <Pad element="button" base="DialogButton dfl-button" props={props}>{props.children}</Pad>;
+}
+export function DialogButtonPrimary(props) {
+  return <DialogButton {...props} className={classes("dfl-primary", props.className)}/>;
+}
+export function PanelSection({title, children, className, ...props}) {
+  return <section {...domProps(props)} className={classes("dfl-section", className)}>
+    {title != null && <div className="dfl-section-title">{title}</div>}
+    {children}
+  </section>;
+}
+export function PanelSectionRow({children, className, ...props}) {
+  return <div {...domProps(props)} className={classes("dfl-row", className)}>{children}</div>;
+}
+
+export function Field({label, description, icon, children, childrenLayout, layout, className,
+  childrenContainerWidth, bottomSeparator, padding, spacingBetweenLabelAndChild, ...props}) {
+  const below = (childrenLayout ?? layout) === "below" || (!label && !description);
+  const hints = [["A", props.onOKActionDescription], ["B", props.onCancelActionDescription],
+    ["X", props.onSecondaryActionDescription], ["Y", props.onOptionsActionDescription]]
+    .filter(([, hint]) => hint);
+  return <Focusable {...props} className={classes("dfl-field", below && "dfl-below", className)}
+    data-separator={bottomSeparator} data-padding={padding} data-spacing={spacingBetweenLabelAndChild}>
+    {icon != null && <span className="dfl-icon">{icon}</span>}
+    {(label != null || description != null) && <div className="dfl-copy">
+      {label != null && <div className="dfl-label">{label}</div>}
+      {description != null && <div className="dfl-description">{description}</div>}
+      {hints.length > 0 && <div className="dfl-hints">
+        {hints.map(([button, hint]) => <span key={button}><b>{button}</b> {hint}</span>)}
+      </div>}
+    </div>}
+    {children != null && <div className="dfl-control" data-width={childrenContainerWidth}>{children}</div>}
+  </Focusable>;
+}
+
+export function ButtonItem({label, description, bottomSeparator, layout, childrenContainerWidth, ...props}) {
+  return <Field {...{label, description, bottomSeparator, layout, childrenContainerWidth}} disabled={props.disabled}>
+    <DialogButton {...props}/>
+  </Field>;
+}
+
+export function Toggle({checked, onChange, onClick, className, ...props}) {
+  return <DialogButton {...props} role="switch" aria-checked={!!checked}
+    className={classes("dfl-toggle", className)} onClick={event => {
+      onClick?.(event);
+      if (!event.defaultPrevented) onChange?.(!checked);
+    }}><span aria-hidden="true"/></DialogButton>;
+}
+export function ToggleField({checked, onChange, disabled, label, description, ...props}) {
+  return <Field {...props} {...{label, description, disabled}}>
+    <Toggle checked={checked} onChange={onChange} disabled={disabled}
+      aria-label={typeof label === "string" ? label : props["aria-label"]}/>
+  </Field>;
+}
+
+export function TextField({value, defaultValue, label, description, type, bIsPassword, mustBeNumeric,
+  mustBeURL, rangeMin, rangeMax, multiline, placeholder, disabled, readOnly: locked, className,
+  onChange, onBlur, onFocus, onClick, maxLength, ref, bShowClearAction, ...props}) {
+  const input = React.useRef(null);
+  React.useImperativeHandle(ref, () => input.current, [multiline, bIsPassword, type]);
+  React.useLayoutEffect(() => {
+    scheduleFocus();
+    return scheduleFocus;
+  }, [disabled]);
+  const password = bIsPassword || props.isPassword || props.password ||
+    [type, props.inputType].some(kind => String(kind).toLowerCase() === "password");
+  const protectedInput = !!(password || props.sensitive || props.protected || props.secret);
+  const Tag = multiline && !password ? "textarea" : "input";
+  const inputType = password ? "password" : type ?? props.inputType ?? (mustBeNumeric ? "number" : mustBeURL ? "url" : "text");
+  const field = <Tag {...domProps(props)} ref={input} type={Tag === "input" ? inputType : undefined}
+    className={classes("dfl-input", className)} data-decky-secret={protectedInput || undefined}
+    aria-label={props["aria-label"] ?? (typeof label === "string" ? label : undefined)}
+    disabled={disabled || readOnly} readOnly={locked} placeholder={placeholder} maxLength={maxLength}
+    min={rangeMin ?? props.min} max={rangeMax ?? props.max} step={props.step}
+    autoComplete={props.autoComplete ?? "off"} spellCheck={false} value={value} defaultValue={defaultValue}
+    onChange={onChange} onBlur={onBlur} onFocus={onFocus} onClick={event => {
+      onClick?.(event);
+      if (!event.defaultPrevented) requestKeyboard(event.currentTarget);
+    }}/>;
+  const control = bShowClearAction && !protectedInput ? <div className="dfl-split">
+    {field}
+    <DialogButton className="dfl-compact" disabled={disabled || locked || value === ""}
+      aria-label={text("Clear")} onClick={() => clearInput(input.current)}>×</DialogButton>
+  </div> : field;
+  return label != null || description != null ?
+    <Field {...{label, description, disabled}} layout="below">{control}</Field> : control;
+}
+
+export function SliderField({value, min = 0, max = 100, step = 1, disabled, onChange, label, description,
+  showValue, valueSuffix, renderValue, notchLabels, notchCount, notchTicksVisible, validValues, ...props}) {
+  React.useLayoutEffect(() => {
+    scheduleFocus();
+    return scheduleFocus;
+  }, [disabled]);
+  const choices = Array.isArray(validValues) && validValues.length ? validValues : null;
+  const position = choices ? Math.max(0, choices.indexOf(value)) : value;
+  const formatted = renderValue ? renderValue(value) : <>{value}{valueSuffix}</>;
+  const count = Math.min(100, notchCount ?? notchLabels?.length ?? 0);
+  return <Field {...props} layout="below" label={showValue ?
+    <div className="dfl-split"><span>{label}</span><output>{formatted}</output></div> : label}
+    description={description} disabled={disabled}>
+    <input className="dfl-slider" type="range" min={choices ? 0 : min} max={choices ? choices.length - 1 : max}
+      step={choices ? 1 : step} value={position ?? min} disabled={disabled || readOnly}
+      aria-label={typeof label === "string" ? label : props["aria-label"]}
+      aria-valuetext={String(value ?? "")}
+      onChange={event => onChange?.(choices ? choices[event.target.valueAsNumber] : event.target.valueAsNumber)}/>
+    {(notchTicksVisible || notchLabels?.length > 0) && <div className="dfl-notches">
+      {Array.from({length: count}, (_, i) => {
+        const entry = notchLabels?.find(label => label?.notchIndex === i) ?? notchLabels?.[i];
+        return <span key={i}>{notchTicksVisible && <i/>}{entry?.label ?? entry}</span>;
+      })}
+    </div>}
+  </Field>;
+}
+
+export function ProgressBar({nProgress, indeterminate, className, ...props}) {
+  const value = Math.min(100, Math.max(0, Number(nProgress) || 0));
+  return <div {...domProps(props)} className={classes("dfl-progress", className)} role="progressbar"
+    aria-valuenow={indeterminate ? undefined : value}>
+    <div style={{width: indeterminate ? "100%" : value + "%"}} data-indeterminate={indeterminate}/>
+  </div>;
+}
+export function ProgressBarWithInfo({sOperationText, nProgress, indeterminate, ...props}) {
+  return <Field {...props} layout="below" label={<div className="dfl-split">{sOperationText}
+    {!indeterminate && <output>{Math.round(nProgress || 0)}%</output>}</div>}>
+    <ProgressBar {...{nProgress, indeterminate}}/>
+  </Field>;
+}
+export function Spinner({className, ...props}) {
+  return <span aria-label={text("Loading")} role="status" {...domProps(props)}
+    className={classes("dfl-spinner", className)}>⋯</span>;
+}
+export function Marquee({children, className, ...props}) {
+  return <span {...domProps(props)} className={classes("dfl-marquee", className)}>{children}</span>;
+}

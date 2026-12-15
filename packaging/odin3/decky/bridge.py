@@ -1,0 +1,254 @@
+#!/usr/bin/python3
+"""Private GTK display bridge. Only UTF-8 JSON commands and bounded PNG replies.
+No access to accounts, the Loader socket, desktop session or real display.
+"""
+
+import base64
+import json
+import os
+import secrets
+import sys
+import time
+from pathlib import Path
+
+# Keep subprocess noise out of the framed output. Only this process holds
+# the close-on-exec descriptor. No cookie, URL or plugin output is logged.
+wire = os.fdopen(os.dup(1), "wb", buffering=0)
+os.dup2(2, 1)
+MAX_COMMAND = 8 * 1024 * 1024
+MAX_POST = 192 * 1024
+MAX_PNG = 6 * 1024 * 1024
+
+
+def send(meta, payload=b""):
+    line = (json.dumps(meta, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+    for data in (line, payload):
+        view = memoryview(data)
+        while view:
+            n = wire.write(view)
+            if not n:
+                os._exit(1)
+            view = view[n:]
+
+
+def require(value):
+    if not value:
+        raise RuntimeError("Invalid renderer context")
+
+
+def main():
+    require(os.environ.get("AURORA_DECKY_PRIVATE") == "1")
+    require(
+        os.environ.get("HOME") == "/tmp/home"
+        and os.environ.get("XDG_RUNTIME_DIR") == "/tmp/run"
+    )
+    require(os.environ.get("GDK_BACKEND") == "broadway")
+    require(
+        not any(
+            Path(p).exists()
+            for p in ("/run/dbus/system_bus_socket", "/dev/input", "/dev/dri", "/home")
+        )
+    )
+    import gi
+
+    gi.require_version("WebKit", "6.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GLib, Gtk, WebKit
+
+    loop = GLib.MainLoop()
+    buf = bytearray()
+    while b"\n" not in buf and len(buf) <= MAX_COMMAND:
+        part = os.read(0, 65536)
+        if not part:
+            return
+        buf.extend(part)
+    require(len(buf) <= MAX_COMMAND)
+    line, _, buf = buf.partition(b"\n")
+    first = json.loads(line)
+    require(first["action"] == "boot" and isinstance(first["data"], dict))
+    boot = first["data"]
+    width, height = first["width"], first["height"]
+    require(260 <= width <= 1920 and 200 <= height <= 1200)
+    require(isinstance(boot["source"], str) and isinstance(boot["name"], str))
+    window = Gtk.Window()
+    window.set_decorated(False)
+    window.set_default_size(width, height)
+    window.set_resizable(False)
+    # Use an ephemeral WebKit data store in addition to the private HOME.
+    web = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral())
+    web.set_size_request(width, height)
+    window.set_child(web)
+    settings = web.get_settings()
+    settings.set_enable_webgl(False)
+    settings.set_enable_media(False)
+    settings.set_enable_media_stream(False)
+    settings.set_javascript_can_open_windows_automatically(False)
+    settings.set_allow_file_access_from_file_urls(False)
+    settings.set_allow_universal_access_from_file_urls(False)
+    web.connect("permission-request", lambda w, q: (q.deny(), True)[1])
+    web.connect("run-file-chooser", lambda w, q: (q.cancel(), True)[1])
+    web.connect("script-dialog", lambda *_: True)
+    web.connect("web-process-terminated", lambda *_: loop.quit())
+    started = False
+    stopping = False
+    changed = False
+    drawing = False
+    scheduled = False
+    last = 0.0
+
+    def snapshot_done(view, result):
+        nonlocal drawing, last
+        try:
+            texture = view.get_snapshot_finish(result)
+            if (texture.get_width(), texture.get_height()) != (width, height):
+                send({"type": "error", "message": "Invalid frame size"})
+                loop.quit()
+                return
+            png = texture.save_to_png_bytes().get_data()
+            require(0 < len(png) <= MAX_PNG)
+            send({"type": "frame", "bytes": len(png)}, png)
+            last = time.monotonic()
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
+            send({"type": "error", "message": "Snapshot unavailable"})
+            loop.quit()
+        finally:
+            drawing = False
+        if changed:
+            schedule()
+
+    def capture():
+        nonlocal changed, drawing, scheduled
+        scheduled = False
+        if drawing or stopping or not changed:
+            return False
+        changed = False
+        drawing = True
+        web.get_snapshot(
+            WebKit.SnapshotRegion.VISIBLE,
+            WebKit.SnapshotOptions.NONE,
+            None,
+            snapshot_done,
+        )
+        return False
+
+    def schedule():
+        nonlocal changed, scheduled
+        changed = True
+        if not scheduled and not drawing and not stopping:
+            scheduled = True
+            # Coalesce only dirty pages. No periodic screenshot or JS timer.
+            delay = max(12, round(33 - (time.monotonic() - last) * 1000))
+            GLib.timeout_add(delay, capture)
+
+    allowed = {
+        "reply",
+        "emit",
+        "visible",
+        "key",
+        "pointer",
+        "input",
+        "dispose",
+        "update",
+    }
+
+    def evaluate(action, data):
+        raw = json.dumps(
+            data, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+        )
+        script = "window.AuroraDecky." + action + "(" + raw + ");void 0"
+        web.evaluate_javascript(script, -1, None, None, None, None)
+
+    def receive(_channel, condition):
+        nonlocal buf, stopping
+        try:
+            if condition:
+                part = os.read(0, 65536)
+                if not part:
+                    loop.quit()
+                    return False
+                buf.extend(part)
+            if len(buf) > MAX_COMMAND:
+                raise ValueError()
+            while b"\n" in buf:
+                line, _, buf = buf.partition(b"\n")
+                event = json.loads(line)
+                op = event["action"]
+                if op not in allowed:
+                    raise ValueError()
+                if op == "dispose":
+                    stopping = True
+                    evaluate(op, None)
+                    GLib.timeout_add(500, loop.quit)
+                    return False
+                evaluate(op, event.get("data"))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
+            loop.quit()
+            return False
+        return True
+
+    def message(_handler, value):
+        nonlocal started
+        try:
+            raw = value.to_string()
+            if len(raw) > MAX_POST:
+                return
+            item = json.loads(raw)
+            kind = item["type"]
+            if kind == "ready" and not started:
+                started = True
+                evaluate("boot", boot)
+                boot.clear()
+                if buf:
+                    receive(None, None)
+                GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, receive)
+            elif kind == "dirty":
+                schedule()
+            elif kind == "disposed" and stopping:
+                loop.quit()
+            elif kind in (
+                "call",
+                "service",
+                "back",
+                "close",
+                "keyboard",
+                "mounted",
+                "error",
+                "warning",
+            ):
+                send(item)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
+            loop.quit()
+
+    manager = web.get_user_content_manager()
+    manager.connect("script-message-received::aurora", message)
+    require(manager.register_script_message_handler("aurora", None))
+
+    def policy(_view, decision, kind):
+        if kind == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION or (
+            started and kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION
+        ):
+            decision.ignore()
+            return True
+        return False
+
+    web.connect("decide-policy", policy)
+    nonce = secrets.token_hex(16)
+    js = base64.b64encode(Path("/app/host.js").read_bytes()).decode("ascii")
+    csp = f"default-src 'none'; script-src 'nonce-{nonce}' blob:; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; object-src 'none'"
+    html = f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{csp}"></head>
+    <body><div id="root"></div><div id="toast" hidden></div>
+    <script nonce="{nonce}" src="data:text/javascript;base64,{js}"></script></body></html>"""
+    window.present()
+    web.load_html(html, "https://aurora.invalid/")
+    loop.run()
+    window.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError) as error:
+        send({"type": "error", "message": type(error).__name__})
+        sys.exit(1)

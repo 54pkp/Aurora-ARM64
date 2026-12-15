@@ -689,5 +689,137 @@ width: 1080 px, height: 1920 px, refresh: 120.000 Hz,
                         bundle["add"](dest, {}, (p, expected), "Aurora", "", True)
 
 
+class Bundle(unittest.TestCase):
+    root = "Aurora-Linux-aarch64"
+    host = {
+        "libexec/decky/start-host": 0o755,
+        "libexec/decky/bridge.py": 0o644,
+        "libexec/decky/host.js": 0o644,
+        "libexec/decky/NOTICE": 0o644,
+    }
+
+    def component(self, folder, prefix, files):
+        from pathlib import PurePosixPath
+
+        path = Path(folder) / (prefix + ".tgz")
+        with tarfile.open(path, "w:gz") as archive:
+            directories = set()
+            for name, mode in files.items():
+                file = PurePosixPath(prefix, name)
+                for parent in reversed(file.parents):
+                    if not parent.parts or parent in directories:
+                        continue
+                    directories.add(parent)
+                    item = tarfile.TarInfo(str(parent))
+                    item.type, item.mode = tarfile.DIRTYPE, 0o755
+                    archive.addfile(item)
+                content = str(file).encode()
+                item = tarfile.TarInfo(str(file))
+                item.mode, item.size = mode, len(content)
+                archive.addfile(item, io.BytesIO(content))
+        with path.open("rb") as stream:
+            return path, bundle["digest"](stream)
+
+    def test_bundle_uses_only_the_current_host_with_original_modes(self):
+        from types import SimpleNamespace
+
+        base = {
+            name: 0o755
+            for name in (
+                "aurora", "launch-aurora", "aurora-html-helper",
+                "libexec/aurora-html-helper",
+                "start-aurora-sway",
+                "start-aurora-wayland",
+            )
+        }
+        base.update({"LICENSE": 0o644, "PINYIN-NOTICE.txt": 0o644})
+        with tempfile.TemporaryDirectory() as folder:
+            args = SimpleNamespace(
+                output=Path(folder) / "bundle.tgz",
+                aurora=self.component(folder, self.root, {**base, **self.host}),
+                sway=self.component(
+                    folder,
+                    "Sway-Odin3-aarch64",
+                    {"sway": 0o755, "swaymsg": 0o755, "LICENSE": 0o644},
+                ),
+                lab=None,
+                webkit=self.component(folder, "Aurora", {
+                    "webkit/usr/libexec/webkit2gtk-4.1/WebKitWebProcess": 0o755,
+                    "libexec/decky/host.js": 0o644,
+                    "libexec/decky/profile.json": 0o644,
+                }),
+            )
+            bundle["check_aurora"](args.aurora[0])
+            with mock.patch("builtins.print"):
+                bundle["build"](args)
+            with tarfile.open(args.output) as archive:
+                files = {
+                    item.name.removeprefix("Aurora/"): item.mode
+                    for item in archive
+                    if item.isfile() and item.name.startswith("Aurora/libexec/decky/")
+                }
+                self.assertEqual(files, self.host)
+                for name in self.host:
+                    data = archive.extractfile(f"Aurora/{name}").read()
+                    self.assertEqual(data, f"{self.root}/{name}".encode())
+
+            # An old application needs explicit opt-in and must never inherit
+            # the web runtime donor's renderer or private profile.
+            args.aurora = self.component(folder, self.root, base)
+            args.output = Path(folder) / "legacy.tgz"
+            with self.assertRaisesRegex(ValueError, "Decky"):
+                bundle["build"](args)
+            self.assertFalse(args.output.exists())
+            self.assertFalse(args.output.with_suffix(".tgz.sha256").exists())
+            args.legacy_no_decky = True
+            with mock.patch("builtins.print"):
+                bundle["build"](args)
+            with tarfile.open(args.output) as archive:
+                self.assertFalse(any("/decky" in name for name in archive.getnames()))
+
+    def test_bundle_rejects_incomplete_unsafe_or_private_content(self):
+        def entries():
+            for name, mode in {"aurora": 0o755, **self.host}.items():
+                item = tarfile.TarInfo(f"{self.root}/{name}")
+                item.mode, item.size = mode, 1
+                yield item
+            for suffix in ("", "/libexec", "/libexec/decky"):
+                name = self.root + suffix
+                item = tarfile.TarInfo(name)
+                item.type = tarfile.DIRTYPE
+                yield item
+
+        def reject(items):
+            for legacy in (False, True):
+                with self.assertRaises(ValueError):
+                    list(bundle["aurora_payload"](items, legacy_no_decky=legacy))
+
+        for name in self.host:
+            with self.subTest(name=name):
+                files = list(entries())
+                target = next(
+                    member for member in files if member.name == f"{self.root}/{name}"
+                )
+                reject([member for member in files if member is not target])
+                reject(files + [target])
+                for field, value in (
+                    ("size", 0), ("type", tarfile.SYMTYPE), ("type", tarfile.LNKTYPE),
+                    ("type", tarfile.DIRTYPE),
+                    ("mode", target.mode ^ 0o111),
+                    ("mode", target.mode | 0o002),
+                ):
+                    previous = getattr(target, field)
+                    setattr(target, field, value)
+                    reject(files)
+                    setattr(target, field, previous)
+        for extra in (
+            "libexec/decky/dist/host.js", "libexec/decky/node_modules/react/index.js",
+            "libexec/decky/profile.json", "libexec/decky/host.js.map",
+            "decky-samples/example.js", "profile/Preferences", "node_modules/asset",
+        ):
+            with self.subTest(extra=extra):
+                reject([*entries(), tarfile.TarInfo(f"{self.root}/{extra}")])
+
+
 if __name__ == "__main__":
     unittest.main()

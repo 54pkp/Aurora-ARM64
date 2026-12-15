@@ -397,26 +397,14 @@ class LiveDrawer:
         self.focus = []
         self.kwin_fullscreen = []
         self.closed_at = None
-        # Only create the local manifest and profile. Frame reports have to
-        # come from the running Vulkan layer, never a prefilled status file.
-        plugin = Path.home() / "homebrew/plugins/lsfg-vk-sgsr"
-        config = Path.home() / ".config/lsfg-vk-sgsr"
-        plugin.mkdir(mode=0o700, parents=True)
-        (config / "profiles").mkdir(mode=0o700, parents=True)
+        # The Decky fixture never supplies a synthetic Vulkan status. Wait for
+        # a real layer report and separately protect its disposable profile.
         probe = Path("/tmp/run/aurora-menu-probe")
         require(not probe.exists() and not report_status(), "unexpected previous data")
-        self.config = {
-            plugin / "plugin.json": json.dumps(
-                {"name": "LSFG-VK + SGSR", "api_version": 1, "flags": ["root"]}
-            ).encode(),
-            plugin / "package.json": json.dumps(
-                {"version": "1.0.4-motion862.research.2"}
-            ).encode(),
-            config / "global.json": (LIVE / (APP_ID + ".json")).read_bytes(),
-        }
-        for path, blob in self.config.items():
-            with path.open("xb") as f:
-                f.write(blob)
+        self.check_plugin = tools["decky_fixture"]()
+        self.profile = LIVE / (APP_ID + ".json")
+        self.profile_before = self.profile_state()
+        self.unchanged = False
         self.log = stack.enter_context(tempfile.TemporaryFile())  # noqa: SIM115 - ExitStack owns the log until the child exits
         self.tools = tools
         self.app = stack.enter_context(
@@ -427,7 +415,7 @@ class LiveDrawer:
                     WAYLAND_DISPLAY=display,
                     AURORA_MENU_PROBE="1",
                     AURORA_WAYLAND_SESSION="probe",
-                    AURORA_LSFG_FIXTURE="1",
+                    AURORA_DECKY_FIXTURE="1",
                 ),
                 stdout=subprocess.DEVNULL,
                 stderr=self.log,
@@ -439,15 +427,11 @@ class LiveDrawer:
         self.pad.settimeout(1)
         self.pad.connect(str(probe))
         self.events = []
-        self.watches = []
+        self.resources = []
         self.warming = False
 
-    def watch_count(self):
-        count = 0
-        for fd in Path("/proc", str(self.app.pid), "fd").iterdir():
-            with contextlib.suppress(FileNotFoundError):
-                count += int(os.readlink(fd) == "anon_inode:inotify")
-        self.watches.append(count)
+    def profile_state(self):
+        return self.profile.stat().st_mtime_ns, trusted(self.profile, 131072)
 
     def observe(self, pid):
         if self.kwin:
@@ -481,21 +465,13 @@ class LiveDrawer:
             kwin_probe(game.pid, 2, self.server_log, configure=True)
             time.sleep(0.25)
         self.observe(game.pid)
-        self.watch_count()
-        for key, label in [
-            ("quick", "system"),
-            ("prev", "decky"),
-            ("lsfg", "lsfg"),
-            ("back", "decky"),
-            ("back", "closed"),
-        ]:
+        before = self.tools["decky_usage"](self.app.pid)
+        self.resources.append(before)
+        for key, label in self.tools["DECKY_ROUTE"]:
             self.send(key, label, game)
             time.sleep(0.28)
-            if label == "lsfg":
-                self.watch_count()
-                self.capture("layer")
-            elif key == "back" and label == "decky":
-                self.watch_count()
+            if label in ("plugin", "plugin-changed"):
+                self.capture(label)
 
         def released():
             for comm in Path("/proc", str(self.app.pid), "task").glob("*/comm"):
@@ -505,7 +481,11 @@ class LiveDrawer:
             return True
 
         self.tools["ready"](released, 1)
-        self.watch_count()
+        self.resources.append(
+            self.tools["ready"](
+                lambda: self.tools["decky_released"](self.app.pid, before), 4
+            )
+        )
         self.observe(game.pid)
         self.capture("returned")
         self.closed_at = os.fstat(output.fileno()).st_size
@@ -517,10 +497,9 @@ class LiveDrawer:
             SO not in Path("/proc", str(self.app.pid), "maps").read_text(),
             "layer in launcher",
         )
-        require(
-            all(trusted(path, 131072) == blob for path, blob in self.config.items()),
-            "profile changed",
-        )
+        self.check_plugin()
+        require(self.profile_state() == self.profile_before, "Vulkan profile changed")
+        self.unchanged = True
 
     def send(self, key, label, game):
         offset = os.fstat(self.log.fileno()).st_size
@@ -537,9 +516,9 @@ class LiveDrawer:
                 return int(at[1])
 
         try:
-            timestamp = self.tools["ready"](ack, 2.5 if label == "lsfg" else 1.5)
-            if label == "lsfg":
-                self.warming = b"aurora-layer-ui: lsfg-pending " in os.pread(
+            timestamp = self.tools["ready"](ack, 9 if label == "plugin" else 1.5)
+            if label == "plugin":
+                self.warming = b"aurora-layer-ui: plugin-pending " in os.pread(
                     self.log.fileno(), 2**18, offset
                 )
         except RuntimeError as error:
@@ -647,13 +626,27 @@ def checks(result):
             for x, (on, multiplier) in zip(seen, SwitchTrial.steps, strict=True)
         )
     if "drawer" in result:
-        watches = result.get("inotify", [])
-        answers["watch_lifetime"] = len(watches) == 4 and watches == [
-            watches[0],
-            watches[0] + 1,
-            watches[0],
-            watches[0],
-        ]
+        answers["virtual_layer"] = mode == "both" and result.get("scope") == "virtual"
+        samples = result.get("drawer_resources", [])
+        answers["resources_released"] = (
+            len(samples) == 2
+            and all(
+                isinstance(sample, dict)
+                and type(sample.get("fd")) is int
+                and sample["fd"] > 0
+                and "children" in sample
+                for sample in samples
+            )
+            and samples[1]["fd"] <= samples[0]["fd"]
+            and (
+                all(s["children"] is None for s in samples)
+                or (
+                    all(type(s["children"]) is int for s in samples)
+                    and 0 <= samples[1]["children"] <= samples[0]["children"]
+                )
+            )
+        )
+        answers["fixtures_unchanged"] = result.get("fixtures_unchanged") is True
         answers["game_focused"] = result.get("game_focus") == [True, True]
         if result.get("requested_fullscreen"):
             answers["kwin_fullscreen"] = result.get("kwin_fullscreen") == [True, True]
@@ -661,7 +654,8 @@ def checks(result):
         answers["live_drawer"] = [a[0] for a in result["drawer"]] == [
             "system",
             "decky",
-            "lsfg",
+            "plugin",
+            "plugin-changed",
             "decky",
             "closed",
         ]
@@ -771,7 +765,8 @@ def child(args):
         if drawer:
             result["drawer"] = drawer.events
             result["game_focus"] = drawer.focus
-            result["inotify"] = drawer.watches
+            result["drawer_resources"] = drawer.resources
+            result["fixtures_unchanged"] = drawer.unchanged
             result["warming"] = drawer.warming
             if drawer.kwin:
                 result["kwin_fullscreen"] = drawer.kwin_fullscreen
@@ -795,7 +790,11 @@ def main():
     parser.add_argument("mode", choices=["off", "pass", "sgsr", "odin", "both"])
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--switch", action="store_true")
-    parser.add_argument("--drawer", action="store_true")
+    parser.add_argument(
+        "--drawer", "--decky", "--lsfg",
+        action="store_true",
+        help="open the synthetic Decky plugin while sampling the real Vulkan layer",
+    )
     parser.add_argument(
         "--kwin-fullscreen",
         action="store_true",

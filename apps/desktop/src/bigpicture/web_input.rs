@@ -1,0 +1,633 @@
+//! Disposable single-line editor for a WebKit host, independent of plugins.
+//! Only an explicit confirmation returns a replacement value. The host owns
+//! the element identity and must recheck it before delivering the result.
+
+use super::{
+    Press,
+    osk::{self, OskInput, OskState, OverlayAction},
+    paint,
+};
+use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use ui::{Theme, widgets as w};
+
+const MAX_UNITS: usize = 4096;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One per view. Never reuse a focus generation, including after cancellation.
+#[derive(Default)]
+pub(crate) struct WebInput {
+    generation: u64,
+    last_web_id: u64,
+    draft: Option<Box<Draft>>,
+}
+
+/// Deliberately no Debug, logging, clipboard or deferred delivery queue.
+pub(crate) struct WebCommit {
+    pub(crate) focus: u64,
+    pub(crate) value: String,
+    /// Collapsed DOM selection, in UTF-16 code units.
+    pub(crate) caret: usize,
+}
+
+struct Draft {
+    osk: OskState,
+    web_id: Option<u64>,
+    value: String,
+    fresh: bool,
+    // A selection always ends at osk.caret. Both offsets count Rust chars.
+    anchor: Option<usize>,
+    limit: usize,
+    too_long: bool,
+    expires: Instant,
+}
+
+/// Reject a split surrogate pair rather than silently moving the cursor.
+fn scalar_offset(text: &str, mut units: usize) -> Option<usize> {
+    let mut offset = 0;
+    for ch in text.chars() {
+        if units == 0 {
+            break;
+        }
+        units = units.checked_sub(ch.len_utf16())?;
+        offset += 1;
+    }
+    (units == 0).then_some(offset)
+}
+
+impl Draft {
+    fn from_request(focus: u64, msg: &Value) -> Option<Self> {
+        if msg.get("type")?.as_str()? != "keyboard" || msg.get("secret")?.as_bool()? {
+            return None;
+        }
+        for flag in ["disabled", "readOnly", "readonly", "protected", "sensitive", "password"] {
+            if let Some(value) = msg.get(flag)
+                && value.as_bool()?
+            {
+                return None;
+            }
+        }
+        if let Some(kind) = msg.get("inputType")
+            && !matches!(kind.as_str()?, "text" | "search")
+        {
+            return None;
+        }
+        for key in ["autocomplete", "autoComplete"] {
+            if let Some(hint) = msg.get(key)
+                && !matches!(hint.as_str()?, "" | "off" | "on")
+            {
+                return None;
+            }
+        }
+
+        let value = msg.get("value")?.as_str()?;
+        let limit = match msg.get("maxLength") {
+            None => MAX_UNITS,
+            Some(n) => match n.as_i64()? {
+                -1 => MAX_UNITS,
+                n => usize::try_from(n).ok()?.min(MAX_UNITS),
+            },
+        };
+        // Cap work before walking a possibly oversized payload. Valid UTF-8
+        // never needs more than three bytes per UTF-16 unit.
+        if value.len() > 3 * limit || value.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return None;
+        }
+        let units = value.encode_utf16().count();
+        if units > limit {
+            return None;
+        }
+        let start = match msg.get("selectionStart") {
+            Some(n) => usize::try_from(n.as_u64()?).ok()?,
+            None if msg.get("selectionEnd").is_none() => units,
+            None => return None,
+        };
+        let end = match msg.get("selectionEnd") {
+            Some(n) => usize::try_from(n.as_u64()?).ok()?,
+            None => start,
+        };
+        if start > end || end > units {
+            return None;
+        }
+        let mut first = scalar_offset(value, start)?;
+        let mut last = scalar_offset(value, end)?;
+        if let Some(all) = msg.get("selectAll")
+            && all.as_bool()?
+        {
+            first = 0;
+            last = value.chars().count();
+        }
+        let mut osk = OskState::local_draft();
+        osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
+        osk.sync_target(Id::unique(("web-input", focus)), value);
+        osk.caret = last;
+        Some(Self {
+            osk,
+            web_id: None,
+            value: value.to_owned(),
+            fresh: true,
+            anchor: (first != last).then_some(first),
+            limit,
+            too_long: false,
+            expires: Instant::now() + IDLE_TIMEOUT,
+        })
+    }
+
+    fn replace(&mut self, insert: &str) {
+        let first = self.anchor.unwrap_or(self.osk.caret);
+        let start = osk::char_to_byte(&self.value, first);
+        let end = osk::char_to_byte(&self.value, self.osk.caret);
+        let units = self.value[..start].encode_utf16().count()
+            + insert.encode_utf16().count()
+            + self.value[end..].encode_utf16().count();
+        self.too_long = units > self.limit;
+        if !self.too_long {
+            self.value.replace_range(start..end, insert);
+            self.osk.caret = first + insert.chars().count();
+            self.anchor = None;
+        }
+    }
+
+    fn edit(&mut self, action: OverlayAction) {
+        use OverlayAction::*;
+        match action {
+            Char(ch) if !ch.is_control() => {
+                self.replace(ch.encode_utf8(&mut [0; 4]));
+                self.osk.shift = false;
+            }
+            SelectAll => {
+                self.osk.caret = self.value.chars().count();
+                self.anchor = (!self.value.is_empty()).then_some(0);
+            }
+            Backspace | ForwardDelete if self.anchor.is_some() => self.replace(""),
+            CaretLeft | CaretRight if self.anchor.is_some() => {
+                if action == CaretLeft
+                    && let Some(first) = self.anchor
+                {
+                    self.osk.caret = first;
+                }
+                self.anchor = None;
+            }
+            Home | End | CaretLeft | CaretRight | Backspace | ForwardDelete => {
+                self.anchor = None;
+                if osk::apply_overlay_action(&mut self.osk, &mut self.value, action, None, false).changed {
+                    self.too_long = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, input: OskInput) -> Vec<OverlayAction> {
+        let top = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
+        let bar =
+            Rect::from_min_max(pos2(screen.left(), (top - 92.0 * s).max(screen.top())), pos2(screen.right(), top));
+        // A Decky panel can be a clipped child of a much wider viewport.
+        // Keep the preview in the same foreground order as the keyboard.
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("web-input-preview"));
+        let p = &ui.ctx().layer_painter(layer).with_clip_rect(screen);
+        p.rect_filled(bar, 0.0, t.bg);
+        let caption = paint::line(
+            p,
+            pos2(bar.left() + 28.0 * s, bar.center().y),
+            Align2::LEFT_CENTER,
+            if self.too_long { t!("Text too long") } else { t!("Web keyboard") },
+            w::font_semibold(23.0 * s),
+            if self.too_long { t.accent } else { t.text },
+            bar.width() * 0.32,
+        );
+        let field = Rect::from_min_max(
+            pos2(caption.right() + 24.0 * s, bar.top() + 14.0 * s),
+            pos2(bar.right() - 28.0 * s, bar.bottom() - 14.0 * s),
+        );
+        p.rect_filled(field, paint::radius(12.0 * s), t.surface);
+        osk::paint_single_line_selection(
+            p,
+            field.shrink2(vec2(18.0 * s, 2.0 * s)),
+            &self.value,
+            "",
+            w::font(23.0 * s),
+            t,
+            now,
+            true,
+            self.osk.caret,
+            self.anchor.map(|start| start..self.osk.caret),
+        );
+        osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Done"), input)
+    }
+}
+
+impl WebInput {
+    /// One editor per WebKit process/document. Forward only foreground
+    /// keyboard events from a user-activated, writable view. A page request id
+    /// correlates replies; it never selects the Rust target or another view.
+    pub(crate) fn message(&mut self, msg: &Value) -> Option<Value> {
+        if msg.get("type")?.as_str()? != "keyboard" {
+            return None;
+        }
+        let id = msg.get("id")?.as_u64()?;
+        if !(1..=(1 << 53) - 1).contains(&id) {
+            return None;
+        }
+        if msg.get("cancel").is_some() {
+            if msg["cancel"] == true && self.draft.as_ref().and_then(|d| d.web_id) == Some(id) {
+                self.cancel();
+            }
+            return None;
+        }
+        if id <= self.last_web_id {
+            return None;
+        }
+        self.last_web_id = id;
+        if !self.open(self.generation.checked_add(1)?, msg) {
+            return Some(serde_json::json!({"id": id, "cancel": true}));
+        }
+        self.draft.as_mut()?.web_id = Some(id);
+        None
+    }
+
+    /// Send the returned object once via `action: "input"` on this view.
+    /// Drain focus-change messages before the frame, including cancellations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn web_frame(
+        &mut self,
+        ui: &Ui,
+        screen: Rect,
+        s: f32,
+        t: &Theme,
+        now: f64,
+        keys: &mut Vec<Press>,
+    ) -> Option<Value> {
+        let id = self.draft.as_ref()?.web_id?;
+        if let Some(done) = self.frame(ui, screen, s, t, now, keys, Some(self.generation)) {
+            return Some(serde_json::json!({"id": id, "value": done.value, "caret": done.caret}));
+        }
+        (!self.is_open()).then(|| serde_json::json!({"id": id, "cancel": true}))
+    }
+
+    /// Only the trusted host assigns this increasing id. Never take the
+    /// generation from plugin data. A rejected new field also revokes the old.
+    pub(crate) fn open(&mut self, focus: u64, msg: &Value) -> bool {
+        self.cancel();
+        if focus <= self.generation {
+            return false;
+        }
+        self.generation = focus;
+        self.draft = Draft::from_request(focus, msg).map(Box::new);
+        self.is_open()
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.draft = None;
+    }
+
+    fn current(&mut self, focus: Option<u64>, at: Instant) -> Option<&mut Draft> {
+        if focus != Some(self.generation) || at >= self.draft.as_ref()?.expires {
+            self.cancel();
+        }
+        self.draft.as_deref_mut()
+    }
+
+    fn apply(&mut self, focus: Option<u64>, actions: &[OverlayAction], at: Instant) -> Option<WebCommit> {
+        use OverlayAction::*;
+        let draft = self.current(focus, at)?;
+        if actions.iter().any(|a| matches!(a, Hide | Escape)) {
+            self.cancel();
+            return None;
+        }
+        // A candidate is emitted as a run of Char actions. Keep it intact
+        // when the remaining maxlength budget is shorter than the word.
+        if actions.len() > 1 && actions.iter().all(|a| matches!(a, Char(_))) {
+            let word: String = actions
+                .iter()
+                .filter_map(|a| match a {
+                    Char(c) if !c.is_control() => Some(*c),
+                    _ => None,
+                })
+                .collect();
+            if !word.is_empty() {
+                draft.replace(&word);
+                draft.osk.shift = false;
+            }
+            return None;
+        }
+        for &action in actions {
+            if action == Submit {
+                let draft = self.draft.take()?;
+                let end = osk::char_to_byte(&draft.value, draft.osk.caret);
+                return Some(WebCommit {
+                    focus: self.generation,
+                    caret: draft.value[..end].encode_utf16().count(),
+                    value: draft.value,
+                });
+            }
+            draft.edit(action);
+        }
+        None
+    }
+
+    /// Route presses here exclusively while open, before page navigation.
+    /// The UI clock animates keys. Deadlines use a separate monotonic clock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame(
+        &mut self,
+        ui: &Ui,
+        screen: Rect,
+        s: f32,
+        t: &Theme,
+        now: f64,
+        keys: &mut Vec<Press>,
+        focus: Option<u64>,
+    ) -> Option<WebCommit> {
+        if !self.is_open() {
+            return None;
+        }
+        let mut input = OskInput::default();
+        let mut active = !keys.is_empty();
+        for press in keys.drain(..) {
+            if matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
+                self.cancel();
+                ui.ctx().request_repaint();
+                return None;
+            }
+            input.handle_press(press, false);
+        }
+        let at = Instant::now();
+        let Some(draft) = self.current(focus, at) else {
+            ui.ctx().request_repaint();
+            return None;
+        };
+        if !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
+            self.cancel();
+            ui.ctx().request_repaint();
+            return None;
+        }
+        // The key that opened a field, or a late press from its predecessor,
+        // must not edit or immediately confirm a freshly bound draft.
+        if std::mem::take(&mut draft.fresh) && !input.back {
+            input = OskInput::default();
+        }
+        let actions = draft.draw(ui, screen, s, t, now, input);
+        active |= !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
+        if active {
+            draft.expires = at + IDLE_TIMEOUT;
+        }
+        let result = self.apply(focus, &actions, Instant::now());
+        if !actions.is_empty() || !self.is_open() {
+            ui.ctx().request_repaint();
+        } else if let Some(draft) = &self.draft {
+            ui.ctx().request_repaint_after(draft.expires.saturating_duration_since(Instant::now()));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use OverlayAction::*;
+    use serde_json::json;
+
+    fn request() -> Value {
+        json!({"type":"keyboard","secret":false,"value":"A😀中","selectionStart":1,"selectionEnd":3})
+    }
+
+    #[test]
+    fn webkit_packets_bind_to_one_view_and_cannot_revoke_a_newer_field() {
+        let mut editor = WebInput::default();
+        let mut msg = request();
+        for id in [json!(0), json!(-1), json!(1u64 << 53), json!("1")] {
+            msg["id"] = id;
+            assert!(editor.message(&msg).is_none() && !editor.is_open());
+        }
+        msg["id"] = json!(21);
+        assert!(editor.message(&msg).is_none() && editor.is_open());
+        let revoke = json!({"type":"keyboard","id":21,"cancel":true});
+        msg["id"] = json!(22);
+        assert!(editor.message(&msg).is_none());
+        assert!(editor.message(&revoke).is_none() && editor.is_open());
+        msg["id"] = json!(21);
+        assert!(editor.message(&msg).is_none());
+        assert_eq!(editor.draft.as_ref().unwrap().web_id, Some(22));
+        msg["id"] = json!(23);
+        msg["secret"] = json!(true);
+        assert_eq!(editor.message(&msg), Some(json!({"id":23,"cancel":true})));
+        assert!(!editor.is_open());
+        msg["secret"] = json!(false);
+        assert!(editor.message(&msg).is_none() && !editor.is_open());
+        msg["id"] = json!(24);
+        assert!(editor.message(&msg).is_none() && editor.is_open());
+        assert!(editor.message(&json!({"type":"keyboard","id":24,"cancel":true})).is_none());
+        assert!(!editor.is_open());
+    }
+
+    #[test]
+    fn webkit_reply_distinguishes_empty_replacement_from_cancel() {
+        let ctx = egui::Context::default();
+        let mut editor = WebInput::default();
+        let mut msg = json!({"type":"keyboard","id":7,"secret":false,"value":"😀","selectAll":true});
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let run = |editor: &mut WebInput, key| {
+            let mut reply = None;
+            let mut keys = Some(vec![key]);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(mut keys) = keys.take() {
+                    reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), 1.0, &mut keys);
+                }
+            })
+            .textures_delta
+            .clear();
+            reply
+        };
+        assert!(editor.message(&msg).is_none());
+        assert_eq!(run(&mut editor, Press::Rt), None);
+        assert_eq!(run(&mut editor, Press::X), None);
+        assert_eq!(run(&mut editor, Press::Rt), Some(json!({"id":7,"value":"","caret":0})));
+        assert_eq!(run(&mut editor, Press::Rt), None);
+        msg["id"] = json!(8);
+        assert!(editor.message(&msg).is_none());
+        assert_eq!(run(&mut editor, Press::B), Some(json!({"id":8,"cancel":true})));
+        assert_eq!(run(&mut editor, Press::B), None);
+    }
+
+    #[test]
+    fn utf16_selection_limits_and_explicit_empty_commit() {
+        let mut editor = WebInput::default();
+        let mut msg = request();
+        msg["maxLength"] = json!(4);
+        assert!(editor.open(1, &msg));
+        let at = Instant::now();
+        assert!(editor.apply(Some(1), &[Char('游'), Char('戏'), Char('库')], at).is_none());
+        assert_eq!(editor.draft.as_ref().unwrap().value, "A😀中");
+        let done = editor.apply(Some(1), &[Char('𠮷'), Submit], at).unwrap();
+        assert_eq!((done.focus, done.value.as_str(), done.caret), (1, "A𠮷中", 3));
+        assert!(editor.apply(Some(1), &[Submit], at).is_none());
+        assert!(editor.open(2, &msg));
+        let done = editor.apply(Some(2), &[SelectAll, Backspace, Submit], Instant::now()).unwrap();
+        assert_eq!((done.value.as_str(), done.caret), ("", 0));
+        assert_eq!(msg["value"], "A😀中");
+    }
+
+    #[test]
+    fn refused_fields_revoke_previous_draft() {
+        for (key, invalid) in [
+            ("secret", json!(true)),
+            ("secret", json!("false")),
+            ("inputType", json!("password")),
+            ("autocomplete", json!("one-time-code")),
+            ("readOnly", json!(true)),
+            ("disabled", json!(true)),
+            ("selectionEnd", json!(2)),
+            ("selectionStart", json!(4)),
+            ("value", json!("a\nb")),
+            ("value", json!("a\u{2028}b")),
+            ("value", json!("a".repeat(MAX_UNITS + 1))),
+        ] {
+            let mut editor = WebInput::default();
+            let mut msg = request();
+            assert!(editor.open(1, &msg));
+            msg[key] = invalid;
+            assert!(!editor.open(2, &msg));
+            assert!(!editor.is_open());
+            assert!(editor.apply(Some(1), &[Submit], Instant::now()).is_none());
+        }
+        assert!(!WebInput::default().open(1, &json!({"type":"keyboard","value":""})));
+    }
+
+    #[test]
+    fn focus_loss_cancel_and_timeout_are_final() {
+        let mut editor = WebInput::default();
+        for id in 1..=4 {
+            assert!(editor.open(id, &request()));
+            let at = Instant::now();
+            let result = match id {
+                1 => editor.apply(None, &[Submit], at),
+                2 => editor.apply(Some(3), &[Submit], at),
+                3 => editor.apply(Some(id), &[Submit], at + IDLE_TIMEOUT),
+                _ => editor.apply(Some(id), &[Hide, Submit], at),
+            };
+            assert!(result.is_none() && !editor.is_open());
+            assert!(!editor.open(id, &request()));
+            assert!(editor.apply(Some(id), &[Submit], at).is_none());
+        }
+    }
+
+    // Drive real OSK hit testing with synthetic D-pad presses, no hardware.
+    #[derive(Default)]
+    struct Pad {
+        ctx: egui::Context,
+        editor: WebInput,
+        now: f64,
+        repaint: Duration,
+    }
+
+    impl Pad {
+        fn frame(&mut self, pressed: &[Press], focused: bool) -> Option<WebCommit> {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            self.now += 0.3;
+            let raw = egui::RawInput { time: Some(self.now), screen_rect: Some(screen), focused, ..Default::default() };
+            let mut keys = Some(pressed.to_vec());
+            let mut done = None;
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                if let Some(mut keys) = keys.take() {
+                    let focus = Some(self.editor.generation);
+                    done = self.editor.frame(ui, screen, 0.72, &Theme::default(), self.now, &mut keys, focus);
+                    assert!(keys.is_empty());
+                }
+            });
+            out.textures_delta.clear();
+            self.repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            done
+        }
+
+        fn press(&mut self, key: Press) {
+            assert!(self.frame(&[key], true).is_none());
+        }
+
+        fn choose(&mut self, id: Id) {
+            for _ in 0..32 {
+                let focus = &self.editor.draft.as_ref().unwrap().osk.focus;
+                if focus.current == Some(id) {
+                    return self.press(Press::A);
+                }
+                self.press(Press::Move(focus.demo_direction(id).unwrap()));
+            }
+            panic!("could not navigate to a keyboard key");
+        }
+
+        fn type_letters(&mut self, letters: &str) {
+            for letter in letters.chars() {
+                let (row, col) = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(r, keys)| keys.find(letter).map(|c| (r + 1, c + 1)))
+                    .unwrap();
+                self.choose(Id::unique(("bp-osk-k", row, col)));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_keyboard_schedules_only_the_expiry_after_animation() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        for _ in 0..10 {
+            assert!(pad.frame(&[], true).is_none());
+        }
+        assert!(pad.repaint > IDLE_TIMEOUT / 2 && pad.repaint <= IDLE_TIMEOUT);
+        pad.editor.draft.as_mut().unwrap().expires = Instant::now();
+        assert!(pad.frame(&[Press::Rt], true).is_none());
+        assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn controller_pages_commits_a_word_switches_to_english_then_confirms() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::Rt); // stale on open
+        pad.type_letters("shi");
+        pad.press(Press::Rb);
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert_eq!(draft.osk.demo_composition(), Some(("shi", 2)));
+        assert_eq!((draft.value.as_str(), draft.osk.caret), ("A😀中", 2));
+        pad.press(Press::Lb);
+        pad.press(Press::Rb);
+        pad.choose(Id::unique(("bp-osk-pinyin", 3usize)));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "A实中");
+        pad.press(Press::X);
+        pad.type_letters("nihao");
+        pad.press(Press::Rt);
+        pad.choose(Id::unique(("bp-osk-k", 4usize, 1usize)));
+        pad.type_letters("hi");
+        let done = pad.frame(&[Press::Rt], true).unwrap();
+        assert_eq!((done.value.as_str(), done.caret), ("A你好hi中", 5));
+        assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn cancel_clears_preedit_then_draft_and_lost_focus_swallows_submit() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::A);
+        pad.type_letters("ni");
+        pad.press(Press::B);
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("", 0)));
+        pad.press(Press::B);
+        assert!(!pad.editor.is_open());
+        assert!(pad.editor.open(2, &request()));
+        pad.press(Press::Rt);
+        assert!(pad.frame(&[Press::Rt], false).is_none());
+        assert!(!pad.editor.is_open());
+        assert!(pad.editor.open(3, &request()));
+        assert!(pad.frame(&[Press::Rt, Press::Guide], true).is_none());
+        assert!(!pad.editor.is_open());
+    }
+}

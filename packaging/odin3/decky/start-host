@@ -1,0 +1,40 @@
+#!/bin/sh
+# Fixed mount list: no display socket, D-Bus session, device or home from the user.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+exec /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+ --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+ --dev /dev --proc /proc --tmpfs /tmp --dir /run --dir /var --dir /etc \
+ --dir /sys/block --dir /sys/bus --dir /sys/class --dir /sys/dev --dir /sys/devices --dir /sys/fs --dir /sys/module --dir /sys/firmware --dir /sys/kernel \
+ --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+ --ro-bind "$here/host.js" /app/host.js --ro-bind "$here/bridge.py" /app/bridge.py \
+ --setenv PATH /usr/bin --setenv LANG C.UTF-8 --setenv USER aurora --setenv HOME /tmp/home \
+ --setenv XDG_RUNTIME_DIR /tmp/run --setenv GDK_BACKEND broadway --setenv BROADWAY_DISPLAY :9 \
+ --setenv GTK_A11Y none --setenv GSK_RENDERER cairo --setenv GSETTINGS_BACKEND memory \
+ --setenv WEBKIT_DISABLE_DMABUF_RENDERER 1 --setenv AURORA_DECKY_PRIVATE 1 \
+ --chdir /tmp -- /bin/sh -ec '
+ umask 077
+ mkdir -p /tmp/home /tmp/run /var/tmp /var/lib/dbus
+ dbus-uuidgen --ensure=/etc/machine-id
+ echo "root:x:0:0::/root:/bin/false" > /etc/passwd
+ echo "aurora:x:$(id -u):$(id -g)::/tmp/home:/bin/false" >> /etc/passwd
+ echo "aurora:x:$(id -g):" > /etc/group
+ cat > /tmp/renderer.conf <<EOF
+<busconfig>
+ <type>session</type><listen>unix:tmpdir=/tmp/run</listen><auth>EXTERNAL</auth>
+ <policy context="default">
+  <allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>
+ </policy>
+</busconfig>
+EOF
+ gtk4-broadwayd -a 127.0.0.1 :9 </dev/null >&2 &
+ bpid=$!
+ trap "kill $bpid 2>/dev/null || :" EXIT
+ i=0
+ while [ ! -S /tmp/run/broadway10.socket ]; do
+   i=$((i+1))
+   [ "$i" -lt 100 ] || exit 1
+   sleep 0.01
+ done
+ dbus-run-session --config-file=/tmp/renderer.conf -- python3 -I -B /app/bridge.py
+ '

@@ -1,0 +1,229 @@
+// Run with node --test services/services.test.mjs. Synthetic snapshots only.
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {setImmediate as flush} from "node:timers/promises";
+import {installServices} from "../services.js";
+
+const game = {appid: 11, display_name: "A", app_type: 1, installed: true};
+const shortcut = {appid: 0xf0012345, display_name: "B", app_type: 0x40000000, launch_options: ""};
+const gameid = ((BigInt(shortcut.appid) << 32n) | 0x02000000n).toString();
+
+function setup(t, data = {}, handle = () => { throw Error("Unexpected request"); }) {
+  const calls = [], notices = [], paths = [];
+  const router = {Navigate: path => paths.push(path), CloseSideMenus: () => paths.push("closed")};
+  globalThis.window = {Router: router};
+  globalThis.document = {documentElement: {lang: "en"}};
+  const context = Object.freeze({game, apps: [game, shortcut], language: "schinese", ...data});
+  const services = installServices({
+    context, router, send: msg => notices.push(msg), toasts: msg => notices.push(msg),
+    request(method, args) {
+      calls.push([method, args]);
+      return handle(method, args);
+    },
+  });
+  t.after(() => {
+    services.dispose();
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+  return {services, router, calls, notices, paths, ...window.SteamClient, ...window};
+}
+
+test("running app, focused detail and language change independently", async t => {
+  const {services, router, SteamUIStore, Settings, LocalizationManager, appStore, calls} = setup(t);
+  const main = router.WindowStore.GamepadUIMainWindowInstance;
+  assert.equal(SteamUIStore.ActiveWindowInstance, main);
+  assert.equal(SteamUIStore.GetFocusedWindowInstance(), main);
+  assert.equal(LocalizationManager.m_rgLocalesToUse[0], "zh-CN");
+  services.update({viewedAppId: shortcut.appid, language: "french"});
+  assert.equal(main.m_history.location.pathname, "/library/app/" + shortcut.appid);
+  assert.equal(router.MainRunningApp.appid, game.appid);
+  assert.equal(await Settings.GetCurrentLanguage(), "french");
+  assert.equal(document.documentElement.lang, "fr");
+  assert.equal(appStore.GetAppOverviewByAppID(11).GetPerClientData("local").installed, true);
+  services.update({game: null});
+  assert.equal(router.MainRunningApp, undefined);
+  assert.equal(main.m_locationPathname, "/library/app/" + shortcut.appid);
+  services.dispose();
+  assert.equal(document.documentElement.lang, "en");
+  assert.equal(window.SteamClient, undefined);
+  assert.equal(calls.length, 0);
+});
+
+test("detail requests coalesce, respect app identity and lose to a newer snapshot", async t => {
+  let complete;
+  const {services, appDetailsStore: store, Apps, calls} = setup(t, {},
+    () => new Promise(resolve => { complete = resolve; }));
+  const events = [];
+  assert.equal(store.GetAppDetails(11).strLaunchOptions, undefined);
+  assert.equal(store.GetAppDetails(shortcut.appid).strShortcutLaunchOptions, "");
+  const sub = Apps.RegisterForAppDetails(11, d => events.push(d.strLaunchOptions));
+  const first = store.RequestAppDetails(11);
+  assert.equal(calls.length, 1);
+  services.update({game: null});
+  complete({...game, launch_options: "first"});
+  await first;
+  assert.deepEqual(events, [undefined, "first"]);
+  const second = store.RequestAppDetails(11);
+  services.update({apps: [{...game, launch_options: "new"}]});
+  complete({...game, launch_options: "old"});
+  await second;
+  assert.equal(store.GetAppDetails(11).strLaunchOptions, "new");
+  sub.unregister();
+  const third = store.RequestAppDetails(11);
+  complete(shortcut);
+  await assert.rejects(third);
+  services.update({apps: []});
+  assert.deepEqual(events, [undefined, "first", "new"]);
+});
+
+test("same-app writes keep order, preserve quoting and require explicit acknowledgement", async t => {
+  let confirm;
+  const {Apps, calls, appDetailsStore} = setup(t, {}, method => {
+    if (method === "set_shortcut_name") return new Promise(resolve => { confirm = resolve; });
+    return false;
+  });
+  const name = Apps.SetShortcutName(shortcut.appid, "Example");
+  const options = Apps.SetShortcutLaunchOptions(shortcut.appid, '  %command% "a b" ');
+  assert.equal(calls.length, 1);
+  confirm(true);
+  await name;
+  await assert.rejects(options);
+  assert.deepEqual(calls[1], ["set_launch_options", {
+    appid: shortcut.appid, shortcut: true, launch_options: '  %command% "a b" ',
+  }]);
+  assert.equal(appDetailsStore.GetAppDetails(shortcut.appid).strLaunchOptions, "");
+  assert.throws(() => Apps.RemoveShortcut(11));
+  await assert.rejects(Apps.AddShortcut("Test", "Example", "", ""));
+});
+
+test("launch uses exact unsigned AppID and never dispatches arbitrary Steam URLs", async t => {
+  const {Apps, URL, User, calls, notices} = setup(t, {}, () => true);
+  await Apps.RunGame(gameid, "", -1, 100);
+  await URL.ExecuteSteamURL("steam://rungameid/" + gameid);
+  assert.throws(() => Apps.RunGame(Number(gameid)));
+  assert.throws(() => Apps.RunGame(String(BigInt(gameid) + 1n)));
+  assert.throws(() => URL.ExecuteSteamURL("steam://open/private"));
+  assert.throws(() => User.StartRestart(false));
+  assert.deepEqual(calls, Array(2).fill(["run_game", {appid: shortcut.appid}]));
+  assert.doesNotMatch(JSON.stringify(notices), /private/);
+});
+
+test("unknown operations, sleep, external errors and read-only writes fail closed", async t => {
+  const {Apps, services, router, calls, notices, SuspendResumeStore} = setup(t, {}, () => {
+    throw Error("private");
+  });
+  for (let i = 0; i < 5; i++) assert.equal(Apps.MissingMethod, undefined);
+  assert.equal(notices.length, 1);
+  assert.throws(() => SuspendResumeStore.InitiateSleep());
+  assert.throws(() => router.NavigateToExternalWeb("file:///private"));
+  await assert.rejects(router.NavigateToExternalWeb("https://example.invalid/?id=private"),
+    error => !error.message.includes("private"));
+  services.update({readOnly: true});
+  assert.throws(() => Apps.RemoveShortcut(shortcut.appid));
+  assert.throws(() => Apps.RunGame(gameid));
+  assert.doesNotMatch(JSON.stringify(notices), /private/);
+  assert.equal(calls.length, 1);
+});
+
+test("local navigation cancels same-turn close, dispose cancels pending callbacks", async t => {
+  const {router, paths, services, Apps} = setup(t, {}, () => game);
+  router.CloseSideMenus();
+  router.Navigate("/test");
+  await flush();
+  assert.deepEqual(paths, ["/test"]);
+  Apps.RegisterForAppDetails(11, () => paths.push("late"));
+  router.CloseSideMenus();
+  services.dispose();
+  await flush();
+  assert.deepEqual(paths, ["/test"]);
+});
+
+test("settings and downloads publish new snapshots without replaying identical events", async t => {
+  const key = "system_enable_low_power_downloads";
+  const {Settings, Downloads, settingsStore, services, calls} = setup(t, {settings: {[key]: false}}, () => true);
+  const values = [];
+  const sub = Settings.RegisterForSettingsArrayChanges(() => values.push(settingsStore.GetClientSetting(key)[0]));
+  Downloads.RegisterForDownloadItems((paused, items) => values.push(paused, items[0].item_data[0].appid));
+  const [old, write] = settingsStore.GetClientSetting(key);
+  assert.equal(old, false);
+  await write(true);
+  const data = {settings: {[key]: true}, downloadsPaused: false, downloads: [{item_data: [{appid: 11}]}]};
+  services.update(data);
+  await flush();
+  services.update(structuredClone(data));
+  sub.unregister();
+  services.update({settings: {[key]: false}});
+  assert.deepEqual(values, [true, false, 11]);
+  assert.deepEqual(calls, [["set_setting", {key, value: true}]]);
+});
+
+test("collections save additions only, preserve drafts on failure and reject stale accounts", async t => {
+  let accepted = false;
+  const row = {id: "test", name: "Library", appids: [11]};
+  const {collectionStore, services, calls} = setup(t, {accountScope: "sample", collections: [row]}, () => accepted);
+  const existing = collectionStore.GetCollection(row.id);
+  existing.AddApps([shortcut, shortcut]);
+  await assert.rejects(existing.Save());
+  assert.equal(collectionStore.GetCollection(row.id).apps.has(shortcut.appid), false);
+  accepted = true;
+  await existing.Save();
+  assert.deepEqual(calls.at(-1)[1].appids, [shortcut.appid]);
+  assert.equal(collectionStore.GetCollection(row.id).apps.has(shortcut.appid), true);
+  const draft = collectionStore.NewUnsavedCollection("New", undefined, [game]);
+  assert.equal(collectionStore.GetCollection(draft.id), undefined);
+  services.update({accountScope: "second", collections: []});
+  await assert.rejects(draft.Save());
+  assert.equal(calls.length, 2);
+});
+
+test("shortcut creation and controller configuration use explicit arguments", async t => {
+  const {Apps, Input, calls} = setup(t, {}, method => {
+    if (method === "add_shortcut") return shortcut.appid;
+    if (method === "get_controller_config") return {bConfigurationEnabled: true, nControllerType: 4};
+    return true;
+  });
+  const id = await Apps.AddShortcut("B", "binary", "folder", "--test");
+  const template = "template://controller_neptune_gamepad.vdf";
+  const cfg = await Input.GetConfigForAppAndController(id, 0);
+  assert.equal(cfg.nControllerType, 4);
+  await Input.SetSelectedConfigForApp(id, 0, template, false, 0);
+  assert.throws(() => Input.SetSelectedConfigForApp(id, 0, "file:///input", false, 0));
+  assert.throws(() => Input.GetConfigForAppAndController(id, 16));
+  assert.deepEqual(calls, [
+    ["add_shortcut", {name: "B", exe: "binary", start_dir: "folder", launch_options: "--test"}],
+    ["get_controller_config", {appid: shortcut.appid, index: 0}],
+    ["set_controller_config", {appid: shortcut.appid, index: 0, template}],
+  ]);
+});
+
+test("tool and resolution reads distinguish empty results from unavailable capabilities", async t => {
+  const {Apps, Settings, calls} = setup(t, {}, (method, args) => {
+    if (method === "get_compat_tools") return args.appid ? [] : undefined;
+    if (method === "get_resolution") return null;
+    return true;
+  });
+  await assert.rejects(Settings.GetGlobalCompatTools());
+  assert.deepEqual(await Apps.GetAvailableCompatTools(11), []);
+  assert.equal(await Apps.GetResolutionOverrideForApp(11), null);
+  await Apps.SpecifyCompatTool(11, "");
+  await Apps.SetAppResolutionOverride(11, "Default");
+  assert.deepEqual(calls.slice(-2), [
+    ["set_compat_tool", {appid: 11, tool: ""}],
+    ["set_resolution", {appid: 11, resolution: "Default"}],
+  ]);
+});
+
+test("changing account prevents pending writes from crossing the boundary", async t => {
+  let complete;
+  const {Apps, calls, services} = setup(t, {accountScope: "old"},
+    () => new Promise(resolve => { complete = resolve; }));
+  const pending = Apps.SpecifyCompatTool(11, "example");
+  const queued = Apps.SetAppLaunchOptions(11, "new");
+  services.update({accountScope: "new", apps: [game]});
+  complete(true);
+  await assert.rejects(pending);
+  await assert.rejects(queued);
+  assert.throws(() => Apps.SetAppLaunchOptions(11, "later"));
+  assert.equal(calls.length, 1);
+});

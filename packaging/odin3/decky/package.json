@@ -1,0 +1,16 @@
+{
+  "name": "aurora-decky-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "react": "19.1.10",
+    "react-dom": "19.1.10"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}
