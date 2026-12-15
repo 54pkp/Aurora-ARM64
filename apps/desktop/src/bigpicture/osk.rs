@@ -999,6 +999,9 @@ fn key_legends<'a>(base: &'a str, shifted: &'a str, shift: bool, caps: bool) -> 
 
 fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAction>) {
     if let Some(word) = state.pinyin.commit(index) {
+        // A direct candidate tap bypasses compose's shortcut handling.
+        state.ctrl = false;
+        state.alt = false;
         out.extend(word.chars().map(OverlayAction::Char));
     } else if index == 0 {
         // An unmatched sequence can still be entered literally.
@@ -1078,6 +1081,8 @@ pub fn draw_overlay(
     }
     if input.back {
         if !state.pinyin.is_empty() {
+            state.ctrl = false;
+            state.alt = false;
             state.discard_presses();
             state.pinyin.clear();
             ui.ctx().request_repaint();
@@ -1938,6 +1943,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_candidate_after_modifier_keeps_first_character() {
+        for (raw, page, index) in [("nihao", 1, 0), ("shi", 2, 1)] {
+            let mut state = OskState::default();
+            preedit(&mut state, raw);
+            if page == 2 {
+                assert!(state.pinyin.next_page());
+            }
+            let expected = state.pinyin.candidates()[index];
+            state.ctrl = true;
+            state.alt = true;
+            let mut actions = Vec::new();
+            commit_candidate(&mut state, index, &mut actions);
+            let mut text = String::new();
+            for action in actions {
+                let effect = apply_overlay_action(&mut state, &mut text, action, None, false);
+                assert!(!effect.submitted && !effect.copy && !effect.request_paste);
+            }
+            assert_eq!(text, expected);
+            assert!(!state.ctrl && !state.alt && state.pinyin.is_empty());
+        }
+    }
+
+    #[test]
     fn pinyin_nonfirst_choice_and_punctuation_preserve_word_boundaries() {
         use OverlayAction::*;
         let mut state = OskState::default();
@@ -2029,7 +2057,10 @@ mod tests {
             output
         };
         let back = OskInput { back: true, ..Default::default() };
+        state.ctrl = true;
+        state.alt = true;
         assert!(draw(&mut state, back, 1.1).is_empty());
+        assert!(!state.ctrl && !state.alt);
         assert_no_pending_input(&state);
         state.set_confirm_down(false);
         assert!(draw(&mut state, OskInput::default(), 1.2).is_empty());

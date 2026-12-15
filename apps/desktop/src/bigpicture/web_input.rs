@@ -62,7 +62,7 @@ impl Draft {
         if msg.get("type")?.as_str()? != "keyboard" || msg.get("secret")?.as_bool()? {
             return None;
         }
-        for flag in ["disabled", "readOnly", "readonly", "protected", "sensitive", "password"] {
+        for flag in ["disabled", "readOnly", "readonly", "protected", "sensitive", "password", "isPassword", "bIsPassword"] {
             if let Some(value) = msg.get(flag)
                 && value.as_bool()?
             {
@@ -231,8 +231,11 @@ impl WebInput {
         if !(1..=(1 << 53) - 1).contains(&id) {
             return None;
         }
-        if msg.get("cancel").is_some() {
-            if msg["cancel"] == true && self.draft.as_ref().and_then(|d| d.web_id) == Some(id) {
+        if msg.get("cancel") == Some(&Value::Bool(true)) {
+            // A revoke may arrive before its matching open. Retire the ID
+            // even with no draft, and never clear a newer or non-web field.
+            self.last_web_id = self.last_web_id.max(id);
+            if self.draft.as_ref().and_then(|d| d.web_id).is_some_and(|open| open <= id) {
                 self.cancel();
             }
             return None;
@@ -241,6 +244,10 @@ impl WebInput {
             return None;
         }
         self.last_web_id = id;
+        if msg.get("cancel").is_some() {
+            self.cancel();
+            return Some(serde_json::json!({"id": id, "cancel": true}));
+        }
         if !self.open(self.generation.checked_add(1)?, msg) {
             return Some(serde_json::json!({"id": id, "cancel": true}));
         }
@@ -425,6 +432,73 @@ mod tests {
         assert!(editor.message(&msg).is_none() && editor.is_open());
         assert!(editor.message(&json!({"type":"keyboard","id":24,"cancel":true})).is_none());
         assert!(!editor.is_open());
+    }
+
+    #[test]
+    fn revoked_id_cannot_reopen_if_the_request_arrives_late() {
+        let mut editor = WebInput::default();
+        let mut msg = request();
+        msg["id"] = json!(7);
+        let cancel = json!({"type":"keyboard","id":7,"cancel":true});
+        assert!(editor.message(&cancel).is_none());
+        assert!(editor.message(&msg).is_none());
+        assert!(!editor.is_open());
+        assert!(editor.apply(Some(editor.generation), &[Submit], Instant::now()).is_none());
+
+        msg["id"] = json!(8);
+        assert!(editor.message(&msg).is_none() && editor.is_open());
+        assert!(editor.message(&cancel).is_none() && editor.is_open());
+        assert!(editor.message(&json!({"type":"keyboard","id":9,"cancel":true})).is_none());
+        assert!(!editor.is_open());
+        msg["id"] = json!(9);
+        assert!(editor.message(&msg).is_none() && !editor.is_open());
+    }
+
+    #[test]
+    fn refused_replacement_only_returns_cancel() {
+        for (flag, value) in [
+            ("bIsPassword", json!(true)), ("isPassword", json!(true)),
+            ("isPassword", json!("false")), ("cancel", json!(false)), ("cancel", Value::Null),
+        ] {
+            let mut editor = WebInput::default();
+            let mut msg = request();
+            msg["id"] = json!(1);
+            assert!(editor.message(&msg).is_none() && editor.is_open());
+            let previous = editor.generation;
+            msg["id"] = json!(2);
+            msg[flag] = value;
+            assert_eq!(editor.message(&msg), Some(json!({"id":2,"cancel":true})));
+            assert!(!editor.is_open());
+            assert!(editor.apply(Some(previous), &[Submit], Instant::now()).is_none());
+            msg.as_object_mut().unwrap().remove(flag);
+            assert!(editor.message(&msg).is_none() && !editor.is_open());
+        }
+    }
+
+    #[test]
+    fn switching_web_targets_discards_preedit_and_only_confirms_the_new_field() {
+        let mut pad = Pad::default();
+        let mut msg = request();
+        msg["id"] = json!(11);
+        assert!(pad.editor.message(&msg).is_none());
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::Rt);
+        pad.type_letters("shi");
+        pad.press(Press::Rb);
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("shi", 2)));
+
+        let next = json!({"type":"keyboard","id":12,"secret":false,"value":"新"});
+        assert!(pad.editor.message(&next).is_none());
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::Rt);
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("", 0)));
+        assert!(pad.editor.message(&json!({"type":"keyboard","id":11,"cancel":true})).is_none());
+        assert!(pad.editor.message(&msg).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().web_id, Some(12));
+        let generation = pad.editor.generation;
+        let done = pad.frame(&[Press::Rt], true).unwrap();
+        assert_eq!((done.focus, done.value.as_str(), done.caret), (generation, "新", 1));
+        assert!(pad.editor.apply(Some(generation), &[Submit], Instant::now()).is_none());
     }
 
     #[test]
