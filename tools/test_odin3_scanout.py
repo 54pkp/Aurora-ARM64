@@ -593,6 +593,105 @@ class Trial(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.measure(data)
 
+    def test_flags_and_feedback_counts_must_agree(self):
+        data = sample()
+        data["measured"].update(presented=299, discarded=1, timed_out=0, zero_copy=180,
+                                hw_clock=299, hw_completion=299, vsync=299)
+        self.assertGreater(self.measure(data)["phases"]["resumed"]["zero"], 0)
+        for row in data["frames"]:
+            if row[1] == "presented":
+                row[5] = 7
+        with self.subTest(counter="zero_copy"), self.assertRaises(RuntimeError):
+            self.measure(data)
+        data["measured"]["zero_copy"] = 0
+        self.assertIsNone(self.measure(data)["first_zero_after_close_ms"])
+        for field in ("ok", "fullscreen"):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.measure(dict(data, **{field: "false"}))
+        for invalid in (-1, 2**32+15, True):
+            with self.subTest(flags=invalid), self.assertRaises(RuntimeError):
+                bogus = sample()
+                for row in bogus["frames"][180:]:
+                    row[5] = invalid
+                self.measure(bogus)
+
+    def test_boolean_and_float_timestamps_are_not_integers(self):
+        for key, value in (("discarded", True), ("timed_out", False),
+                           ("submitted", 300.0), ("presented", 299.0)):
+            bad = sample()
+            bad["measured"][key] = value
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                self.measure(bad)
+        for index in (0, 2, 3):
+            bad = sample()
+            bad["frames"][0][index] = float(bad["frames"][0][index])
+            with self.subTest(column=index), self.assertRaises(RuntimeError):
+                self.measure(bad)
+        bad = sample()
+        bad["clock_id"] = True
+        with self.assertRaises(RuntimeError):
+            self.measure(bad)
+
+    def test_interval_chain_detects_missing_presentation(self):
+        data = sample()
+        data["columns"].append("interval_ns")
+        previous = None
+        for row in data["frames"]:
+            stamp = row[2]
+            row.append(None if previous is None or stamp is None else stamp - previous)
+            if stamp is not None:
+                previous = stamp
+        self.assertEqual(self.measure(data)["phases"]["menu"]["discarded"], 1)
+        del data["frames"][210]
+        data["measured"]["submitted"] -= 1
+        with self.assertRaises(RuntimeError):
+            self.measure(data)
+
+    def test_snapshot_times_and_flip_order_must_advance(self):
+        def classify(seqs, samples):
+            keys = [[seq, (i + 1) * 8_333_000] for i, seq in enumerate(seqs)]
+            raw = "".join(f"Odin flip {seq} {stamp} 257 68 {10+i%2} 8\n"
+                          for i, (seq, stamp) in enumerate(keys))
+            rows = [dict(planes=[dict(panel_crtc=257, crtc=257, plane=68,
+                         type="primary", stable=True, fb=10+i%2,
+                         t_ns=keys[i][1]+1000, rotation_mask=8)]) for i in samples]
+            return scan["join_flips"](rows, keys, scan["parse_flips"](raw), 120)["state"]
+
+        normal = [1, 2, 3, 4, 5]
+        self.assertEqual(classify([2**32-2, 2**32-1, 1, 2, 3], [0, 1, 2]), "aligned")
+        self.assertEqual(classify(normal, [0, 1, 2]), "aligned")
+        self.assertNotEqual(classify(normal, [0, 1, 1]), "aligned")
+        self.assertNotEqual(classify(normal, [0, 2, 1]), "aligned")
+        self.assertNotEqual(classify([1, 2, 9, 4, 5], [0, 1, 2]), "aligned")
+
+    def test_same_feedback_count_cannot_hide_out_of_phase_flip(self):
+        keys = [[i, i * 16_666_000] for i in range(1, 18)]
+        flips = {(7, n, t): (68, 10+n%2, 8) for n, t in keys}
+        rows = [dict(scene=dict(direct=True, failed=0), planes=[dict(
+            panel_crtc=7, crtc=7, plane=68, type="primary", stable=True, fb=10+n%2,
+            t_ns=t, rotation_mask=8, buffer=[1920, 1080], source_xywh=[0, 0, 1920, 1080],
+            origin=[0, 0], destination=[1080, 1920], fourcc="XR24",
+        )]) for n, t in keys[3:6]]
+        phase = dict(window_ns=[keys[0][1], keys[15][1]], presented=16, zero=16,
+                     longest_zero=16, hardware=16, timed_out=0, _feedback=keys[:16])
+        report = dict(hz=60, buffer=[1920, 1080], wl_transform=0, streak_frames=15,
+                      phases=dict.fromkeys(scan["PHASES"], phase))
+        trial = dict(scope="panel", report=report,
+                     observations=dict.fromkeys(scan["PHASES"], rows))
+
+        def verdict():
+            return scan["evidence"](trial, flips)["physical"]["full"]["verdict"]
+
+        self.assertEqual(verdict(), "primary-consistent")
+        phase["_feedback"] = [[None, keys[0][1]], *keys[1:16]]
+        self.assertEqual(verdict(), "trace-incomplete")
+        phase["_feedback"] = keys[:16]
+        phase.update(submitted=17, discarded=1)
+        self.assertEqual(verdict(), "insufficient")
+        phase.update(submitted=16, discarded=0)
+        phase["_feedback"] = keys[:15] + keys[16:]
+        self.assertNotEqual(verdict(), "primary-consistent")
+
     def test_phase_separation(self):
         report = self.measure(sample())
         full, menu, resumed = report["phases"].values()
@@ -808,6 +907,158 @@ width: 1080 px, height: 1920 px, refresh: 120.000 Hz,
                         bundle["add"](dest, {}, (p, "0" * 64), "Aurora", "", True)
                     with self.assertRaises(ValueError):
                         bundle["add"](dest, {}, (p, expected), "Aurora", "", True)
+
+
+class PanelGeometryRegression(unittest.TestCase):
+    """Synthetic snapshots from both buffer orientations."""
+
+    @staticmethod
+    def row(pre=False):
+        buffer = [1080, 1920] if pre else [1920, 1080]
+        return dict(
+            crtc=7, panel_crtc=7, plane=68, type="primary", stable=True,
+            fb=11, t_ns=16_666_000, buffer=buffer, source_xywh=[0., 0., *buffer],
+            origin=[0, 0], destination=[1080, 1920], fourcc="XR24",
+            rotation_mask=1 if pre else 8,
+        )
+
+    @staticmethod
+    def sample(row, transform=0, *others):
+        return scan["panel_sample"](
+            [row, *others], row["buffer"], transform, [1, 20_000_000]
+        )
+
+    def test_panel_geometry_routes_and_other_crtc(self):
+        for pre, transform, mask in ((False, 0, 8), (False, 0, 2),
+                                     (True, 1, 1), (True, 3, 1)):
+            row = dict(self.row(pre), rotation_mask=mask)
+            external = dict(row, crtc=8, plane=69, fb=12)
+            with self.subTest(transform=transform, mask=mask):
+                kind, tag = self.sample(row, transform, external)
+                self.assertEqual(kind, "pre-rotated-primary" if pre else "rotated-primary")
+                self.assertEqual(tag, (7, 68, mask, "XR24", None, 11))
+                self.assertIsNone(self.sample(external, transform)[1])
+                self.assertIsNone(self.sample(row, 0 if pre else 1)[1])
+                for change in (dict(origin=[1, 0]), dict(destination=[1920, 1080]),
+                               dict(source_xywh=[0.125, 0, *row["buffer"]]),
+                               dict(rotation_mask=8 if pre else 1)):
+                    self.assertIsNone(self.sample(dict(row, **change), transform)[1])
+
+    def test_panel_rejects_impossible_identity_or_geometry(self):
+        row = self.row()
+        for change in (dict(crtc=True, panel_crtc=1), dict(plane=0),
+                       dict(fb=-1), dict(stable="false"), dict(origin=[False, 0]),
+                       dict(source_xywh=[False, 0, 1920, 1080])):
+            with self.subTest(change=change):
+                self.assertIsNone(self.sample(dict(row, **change))[1])
+        with self.subTest(transform=False):
+            self.assertIsNone(self.sample(row, False)[1])
+        with self.subTest(rotation_mask=True):
+            self.assertIsNone(self.sample(dict(self.row(True), rotation_mask=True), 1)[1])
+        with self.subTest(duplicate_plane_across_outputs=True):
+            self.assertIsNone(self.sample(row, 0, dict(row, crtc=8))[1])
+
+    def test_panel_missing_geometry_cannot_identify_primary(self):
+        for key in ("plane", "type", "t_ns", "source_xywh", "destination", "rotation_mask"):
+            with self.subTest(key=key):
+                row = self.row()
+                del row[key]
+                self.assertIsNone(self.sample(row)[1])
+
+    def aligned_trial(self, pre):
+        row = self.row(pre)
+        keys = [[n, n * 16_666_000] for n in range(1, 17)]
+        flips = {(7, n, t): (68, 10 + n % 2, 0 if pre else 8) for n, t in keys}
+        records = [dict(scene=None, planes=[dict(row, fb=10 + n % 2, t_ns=t)])
+                   for n, t in keys[:3]]
+        phase = dict(window_ns=[keys[0][1], keys[-1][1]], zero=16, presented=16,
+                     longest_zero=16, hardware=16, timed_out=0, _feedback=keys)
+        report = dict(hz=60, size=[1920, 1080], buffer=row["buffer"],
+                      wl_transform=1 if pre else 0, streak_frames=15,
+                      phases=dict.fromkeys(scan["PHASES"], phase))
+        return dict(scope="panel", pre_rotate=pre, report=report,
+                    observations=dict.fromkeys(scan["PHASES"], records)), flips
+
+    def test_explicit_pre_rotation_must_match_measured_route(self):
+        for pre in (False, True):
+            trial, flips = self.aligned_trial(pre)
+            for trace in (None, flips):
+                with self.subTest(pre=pre, trace=trace is not None):
+                    trial["pre_rotate"] = pre
+                    evidence = scan["evidence"](trial, trace)["physical"]["full"]
+                    self.assertEqual(evidence["verdict"], "primary-consistent")
+                    trial["pre_rotate"] = not pre
+                    evidence = scan["evidence"](trial, trace)["physical"]["full"]
+                    self.assertNotEqual(evidence["verdict"], "primary-consistent")
+
+    def test_chronological_panel_observations_required(self):
+        for order in ((0, 1, 0), (1, 0, 2), (0, 0, 1)):
+            trial, flips = self.aligned_trial(False)
+            rows = trial["observations"]["full"]
+            trial["observations"]["full"] = [rows[i] for i in order]
+            for trace in (None, flips):
+                with self.subTest(order=order, trace=trace is not None):
+                    evidence = scan["evidence"](trial, trace)["physical"]["full"]
+                    self.assertNotEqual(evidence["verdict"], "primary-consistent")
+
+    def test_wrong_output_cannot_supply_panel_flip_or_geometry(self):
+        for pre in (False, True):
+            trial, flips = self.aligned_trial(pre)
+            wrong = {(8, n, t): tag for (_, n, t), tag in flips.items()}
+            with self.subTest(pre=pre, wrong="flip"):
+                stage = scan["evidence"](trial, wrong)["physical"]["full"]
+                self.assertNotEqual(stage["verdict"], "primary-consistent")
+            for record in trial["observations"]["full"]:
+                primary = record["planes"][0]
+                record["planes"].append(dict(primary, crtc=8, plane=69))
+                primary["destination"] = [1080, 1919]
+            with self.subTest(pre=pre, wrong="geometry"):
+                stage = scan["evidence"](trial, flips)["physical"]["full"]
+                self.assertNotEqual(stage["verdict"], "primary-consistent")
+
+    @mock.patch.object(time, "CLOCK_MONOTONIC", 1, create=True)
+    def test_menu_cycle_needs_independent_feedback_in_each_phase(self):
+        for pre in (False, True):
+            with self.subTest(pre=pre):
+                data = sample()
+                data.update(buffer=self.row(pre)["buffer"], wl_transform=1 if pre else 0)
+                data["columns"].append("sequence")
+                for n, row in enumerate(data["frames"], 1):
+                    row.append(n)
+                    row[0] -= row[0] % 1000
+                    row[1:6] = ["presented", row[0]+2_000_000, 2_000_000, 16_666_667, row[5] or 7]
+                edges = [1_000_000_000, 1_050_000_000, 2_600_000_000, 3_000_000_000]
+                report = scan["summarize"](data, edges, collect_keys=True)
+                self.assertIs(report["zero_copy_interruption"], True)
+                observations, flips = {}, {}
+                for name, phase in report["phases"].items():
+                    direct = name != "menu"
+                    plane = self.row(pre or not direct)
+                    keys = phase["_feedback"]
+                    for n, stamp in keys:
+                        flips[7, n, stamp] = (68, 10+n%2, 8 if direct and not pre else 0)
+                    observations[name] = [
+                        dict(scene=dict(direct=direct),
+                             planes=[dict(plane, t_ns=stamp, fb=10+n%2)])
+                        for n, stamp in keys[:3]
+                    ]
+                trial = dict(scope="panel", report=report, pre_rotate=pre,
+                             observations=observations)
+
+                def verdicts():
+                    stages = scan["evidence"](trial, flips)["physical"]
+                    return [stages[name]["verdict"] for name in scan["PHASES"]]
+
+                self.assertEqual(verdicts(), ["primary-consistent", "no-zero-copy",
+                                              "primary-consistent"])
+                n, stamp = report["phases"]["resumed"]["_feedback"][-1]
+                flips[8, n, stamp] = flips.pop((7, n, stamp))
+                self.assertEqual(verdicts()[-1], "trace-incomplete")
+                flips[7, n, stamp] = flips.pop((8, n, stamp))
+                for row in data["frames"]:
+                    row[5] = 7
+                trial["report"] = scan["summarize"](data, edges, collect_keys=True)
+                self.assertEqual(verdicts(), ["no-zero-copy"] * 3)
 
 
 class Bundle(unittest.TestCase):

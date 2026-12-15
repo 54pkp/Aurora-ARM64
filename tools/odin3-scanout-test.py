@@ -166,11 +166,11 @@ def release_metrics(log, sent, observed):
 
 def summarize(data, edges, *, collect_keys=False, control=False):
     require(
-        data.get("ok") and data["fullscreen"] and data["size"] == [1920, 1080],
+        data.get("ok") is True and data["fullscreen"] is True and data["size"] == [1920, 1080],
         "not native fullscreen",
     )
     require(
-        data["clock_id"] == time.CLOCK_MONOTONIC,
+        type(data["clock_id"]) is int and data["clock_id"] == time.CLOCK_MONOTONIC,
         "need monotonic presentation timestamps",
     )
     cols = data["columns"]
@@ -181,19 +181,43 @@ def summarize(data, edges, *, collect_keys=False, control=False):
     )
     rows = [{k: r[i] for i, k in enumerate(cols)} for r in data["frames"]]
     require(
-        len(rows) == data["measured"]["submitted"] and rows, "incomplete measurements"
+        type(data["measured"]["submitted"]) is int
+        and len(rows) == data["measured"]["submitted"] and rows, "incomplete measurements"
     )
     require(data["hz"] in (60, 120), "unsupported submission rate")
+    require(all(type(r["submit_ns"]) is int and r["submit_ns"] >= 0 for r in rows), "invalid submission time")
     require(all(a["submit_ns"] < b["submit_ns"] for a, b in zip(rows, rows[1:])),
             "nonmonotonic submission clock")
     require(all(r["state"] in ("presented", "discarded", "timeout") for r in rows),
             "invalid feedback state")
     displayed = [r for r in rows if r["state"] == "presented"]
-    require(all(r["present_ns"] >= r["submit_ns"]
+    require(all(type(r["present_ns"]) is int and type(r["submit_to_present_ns"]) is int
+                and r["present_ns"] >= r["submit_ns"]
                 and r["submit_to_present_ns"] == r["present_ns"] - r["submit_ns"]
                 for r in displayed), "invalid presentation delay")
     require(all(a["present_ns"] < b["present_ns"] for a, b in zip(displayed, displayed[1:])),
             "nonmonotonic display clock")
+    # Cross-check the probe's measured counters and interval chain. The first
+    # measured presentation has no predecessor; discards do not reset it.
+    require(all(type(r.get("flags")) is int and 0 <= r["flags"] < 2**32
+                for r in displayed), "invalid presentation flags")
+    counts = {
+        "presented": len(displayed),
+        "discarded": sum(r["state"] == "discarded" for r in rows),
+        "timed_out": sum(r["state"] == "timeout" for r in rows),
+    }
+    for key, bit in (("vsync", 1), ("hw_clock", 2), ("hw_completion", 4), ("zero_copy", ZERO_COPY)):
+        counts[key] = sum(bool(r["flags"] & bit) for r in displayed)
+    require(all(type(data["measured"].get(k, n)) is int and data["measured"].get(k, n) == n
+                for k, n in counts.items()),
+            "inconsistent measured feedback")
+    if "interval_ns" in cols:
+        previous = None
+        for row in displayed:
+            expected = None if previous is None else row["present_ns"] - previous
+            require(type(row["interval_ns"]) is type(expected) and row["interval_ns"] == expected,
+                    "broken presentation interval chain")
+            previous = row["present_ns"]
     slots = "slot" in cols
     if slots:
         require(all(type(r["slot"]) is int and r["slot"] >= 0 for r in rows)
@@ -1533,12 +1557,19 @@ def trace_summary(log):
 
 def panel_sample(rows, buffer, transform, window):
     """Classify one KMS observation, without attributing an FB to a process."""
+    # A DRM plane cannot be attached to two outputs in one snapshot.
+    if (type(transform) is not int
+            or any(type(p.get(k)) is not int or not 0 < p[k] < 2**32
+                   for p in rows for k in ("panel_crtc", "crtc", "plane"))
+            or len({p["plane"] for p in rows}) != len(rows)):
+        return "unknown", None
     controllers = {p.get("panel_crtc") for p in rows}
     if len(controllers) != 1 or not all(controllers):
         return "unknown", None
     attached = [p for p in rows if p.get("crtc") in controllers]
     if not attached or not all(
-        r.get("stable") and window[0] <= r["t_ns"] <= window[1] for r in attached
+        r.get("stable") is True and type(r.get("t_ns")) is int
+        and window[0] <= r["t_ns"] <= window[1] and "type" in r for r in attached
     ):
         return "unknown", None
     if any(p["type"] == "overlay" for p in attached):
@@ -1553,7 +1584,11 @@ def panel_sample(rows, buffer, transform, window):
     p = primary[0]
     if p.get("alpha") not in (None, 65535):
         return "blended", None
-    if not p.get("buffer") or not p.get("fourcc") or not p.get("fb"):
+    if (not p.get("buffer") or not p.get("fourcc")
+            or type(p.get("fb")) is not int or not 0 < p["fb"] < 2**32
+            or type(p.get("rotation_mask")) is not int
+            or any(not isinstance(p.get(k), list) or any(type(v) not in (int, float) for v in p[k])
+                   for k in ("source_xywh", "origin", "destination"))):
         return "unknown", None
     if (
         p["buffer"] != buffer
@@ -1628,6 +1663,8 @@ def join_flips(records, feedback, flips, hz):
     seen_seq = set()
     seen_time = set()
     for seq, at in feedback:
+        if type(seq) is not int or type(at) is not int:
+            return {"state": "incomplete"}
         key = (crtc, seq, at)
         if (seq in seen_seq or at in seen_time or by_seq[seq] > 1 or by_time[at] > 1
                 or (key in flips and flips[key] is None)):
@@ -1640,6 +1677,7 @@ def join_flips(records, feedback, flips, hz):
     buffers = {fb for _, _, fb, _ in frames}
     rotations = {req for *_, req in frames}
     snapshots = 0
+    last_stamp = 0
     if len(ids) == 1:
         (plane,) = ids
         matched = {f[0]: f for f in frames}
@@ -1651,10 +1689,14 @@ def join_flips(records, feedback, flips, hz):
                 and p.get("plane") == plane
                 and p.get("type") == "primary"
             ]
-            if len(selected) != 1 or not selected[0].get("stable"):
+            if (len(selected) != 1 or selected[0].get("stable") is not True
+                    or type(selected[0].get("t_ns")) is not int):
                 continue
             p = selected[0]
             stamp = p["t_ns"]
+            if stamp <= last_stamp:
+                continue
+            last_stamp = stamp
             pos = bisect_right(times, stamp)
             prev = matched.get(times[pos - 1]) if pos else None
             nxt = matched.get(times[pos]) if pos < len(times) else None
@@ -1669,7 +1711,10 @@ def join_flips(records, feedback, flips, hz):
                 )
             ):
                 snapshots += 1
-    if (duplicate or len(ids) > 1 or len(rotations) > 1
+    # DRM vblank counters may skip or wrap, but cannot run backwards.
+    backwards = any(not 0 < ((b[0] - a[0]) & 0xffffffff) < 2**31
+                    for a, b in zip(feedback, feedback[1:]))
+    if (duplicate or backwards or len(ids) > 1 or len(rotations) > 1
             or any(b[0] <= a[0] for a, b in zip(frames, frames[1:]))):
         state = "conflicting"
     elif len(frames) != len(feedback) or len(records) < 3 or len(buffers) < 2:
@@ -1711,11 +1756,18 @@ def evidence(result, flips=None):
         types = [kind for kind, _ in samples]
         signatures = [tag[:-1] for _, tag in samples if tag is not None]
         fbs = {tag[-1] for _, tag in samples if tag is not None}
+        stamps = [p["t_ns"] for rec in records for p in rec["planes"]
+                  if p.get("type") == "primary" and p.get("crtc") == p.get("panel_crtc")
+                  and "t_ns" in p]
         consistent = (
             len(samples) >= 3
             and len(signatures) == len(samples)
             and len(set(signatures)) == 1
             and len(fbs) >= 2
+            and len(stamps) == len(samples)
+            and all(a < b for a, b in zip(stamps, stamps[1:]))
+            and ("pre_rotate" not in result
+                 or result["pre_rotate"] is (types[0] == "pre-rotated-primary"))
         )
         decisions = [x["scene"]["direct"] for x in records if x["scene"] is not None]
         if not phase["zero"]:
@@ -1737,14 +1789,20 @@ def evidence(result, flips=None):
             and phase["longest_zero"] >= report["streak_frames"]
             and phase["hardware"] == phase["presented"]
             and not phase["timed_out"]
+            and not phase.get("discarded", 0)
+            and phase.get("submitted", phase["presented"]) == phase["presented"]
         ):
             verdict = "primary-consistent"
         else:
             verdict = "insufficient"
         trace = None
         if flips is not None:
-            trace = join_flips(records, phase.get("_feedback", []), flips, report["hz"])
-            if trace["state"] == "aligned" and trace["expected"] != phase["presented"]:
+            keys = phase.get("_feedback", [])
+            trace = join_flips(records, keys, flips, report["hz"])
+            if trace["state"] == "aligned" and (
+                trace["expected"] != phase["presented"]
+                or [keys[0][1], keys[-1][1]] != phase["window_ns"]
+            ):
                 trace["state"] = "incomplete"
             if verdict == "primary-consistent" and trace["state"] != "aligned":
                 verdict = "trace-" + trace["state"]
