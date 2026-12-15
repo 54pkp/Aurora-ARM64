@@ -20,6 +20,25 @@ fn missing_library(path: Option<&std::path::Path>, libraries: &[std::path::PathB
     !libraries.iter().any(|lib| path.parent().is_some_and(|dir| dir == lib.join("steamapps/common")))
 }
 
+// An unreadable manifest may hide the original installation even when its
+// library is still mounted. A failed scan is not evidence of an empty slot.
+fn checked_choice(
+    choice: Choice,
+    destination: Option<&std::path::Path>,
+    libraries: &[std::path::PathBuf],
+    incomplete: &[std::path::PathBuf],
+) -> Choice {
+    if missing_library(destination, libraries) {
+        return Choice::CheckLocation;
+    }
+    if choice == Choice::InstallOptions && destination.is_some_and(|dest| {
+        incomplete.iter().any(|lib| dest.parent().is_some_and(|p| p == lib.join("steamapps/common")))
+    }) {
+        return Choice::CheckLocation;
+    }
+    choice
+}
+
 fn choose(
     id: AppId,
     games: &[InstalledGame],
@@ -113,11 +132,12 @@ pub(super) fn show(
     let left = f.view.left() + f.pad;
     // A stale installed row may survive removal of its library. Don't
     // queue the update just because the directory strings still match.
-    let action = if missing_library(failed.and_then(|d| d.install_dir.as_deref()), &f.app.local.libraries) {
-        Choice::CheckLocation
-    } else {
-        action
-    };
+    let action = checked_choice(
+        action,
+        failed.and_then(|d| d.install_dir.as_deref()),
+        &f.app.local.libraries,
+        &f.app.local.incomplete_scans,
+    );
     let label = match action {
         Choice::InstallOptions => t!("Choose installation options again"),
         Choice::CheckLocation => {
@@ -213,6 +233,28 @@ mod tests {
             state: InstallState::Installed,
         }
     }
+    #[test]
+    fn failed_scan_does_not_offer_a_fresh_install_on_another_drive() {
+        let old = sample();
+        let internal = old.library.with_file_name("internal");
+        let libraries = [internal.clone(), old.library.clone()];
+        let dest = Some(old.install_dir.as_path());
+        let route = |rows: &[InstalledGame], incomplete: &[std::path::PathBuf]| {
+            let action = choose(17, rows, Some(dest), false, false).unwrap();
+            checked_choice(action, dest, &libraries, incomplete)
+        };
+        let partial = std::slice::from_ref(&old.library);
+        assert_eq!(route(&[], partial), Choice::CheckLocation);
+        assert_eq!(route(&[], &[internal]), Choice::InstallOptions);
+        assert_eq!(route(&[], &[]), Choice::InstallOptions);
+        // A different corrupt manifest does not invalidate a known row.
+        assert_eq!(route(&[sample()], partial), Choice::Update);
+        let mut replacement = sample();
+        replacement.library = libraries[0].clone();
+        replacement.install_dir = replacement.library.join("steamapps/common/item");
+        assert_eq!(route(&[replacement], &[]), Choice::CheckLocation);
+    }
+
     #[test]
     fn held_or_busy_wins() {
         assert_eq!(choose(17, &[sample()], Some(None), true, true), None);

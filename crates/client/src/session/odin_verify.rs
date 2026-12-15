@@ -1,0 +1,287 @@
+//! Verification never starts a repair. Keep the installed copy and
+//! cancellation decision attached until the session consumes the result.
+use crate::{Event, Sink};
+use local::manage::{Progress, VerifyReport};
+use local::odin_storage::{GameTarget, LibraryId, StorageError};
+use model::{AppId, InstalledGame};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
+
+// Tokio may poll the worker before an already queued CancelVerify. Inspect
+// only the commands waiting at delivery. Leave their order and metadata
+// untouched, and never apply a later check's cancellation to this one.
+pub(super) fn cancel_waiting(cmds: &mut super::Cmds, login: u64, app: AppId) -> bool {
+    for _ in 0..cmds.rx.len() {
+        let Ok(item) = cmds.rx.try_recv() else { break };
+        cmds.deferred.push_back(item);
+    }
+    cmds.deferred.iter().filter(|item| item.issued > login).find_map(|item| {
+        match &item.command {
+            crate::Command::CancelVerify { app_id } if *app_id == app => Some(true),
+            crate::Command::VerifyGame { game, .. } if game.app_id == app => Some(false),
+            _ => None,
+        }
+    }).unwrap_or(false)
+}
+
+// Queue order is preserved for all runnable titles. A check never races
+// the updater for the same title, including automatic updates.
+pub(super) fn next_ready<T>(
+    queue: &mut std::collections::VecDeque<T>, mut busy: impl FnMut(&T) -> bool,
+) -> Option<T> {
+    let index = queue.iter().position(|item| !busy(item))?;
+    queue.remove(index)
+}
+
+// Cancellation can arrive after hashing, while the receipt waits in vf_rx.
+// Do not leave a list of repair candidates on a cancelled or partial result.
+pub(super) fn finish(progress: &Progress, mut report: VerifyReport, updating: bool) -> VerifyReport {
+    if report.cancelled || progress.cancel.load(Ordering::Acquire) {
+        report = VerifyReport::default();
+        report.cancelled = true;
+    } else if updating
+        || local::odin_verify::classify(&report) == local::odin_verify::Outcome::Incomplete
+        || progress.done_bytes.load(Ordering::Relaxed) != progress.total_bytes.load(Ordering::Relaxed)
+    {
+        return VerifyReport::default();
+    }
+    report
+}
+
+// Worker completion is observed directly. A failed blocking task cannot
+// strand the app in Verifying, and logout closes the per-session receiver.
+pub(super) fn start(
+    game: InstalledGame,
+    steam_root: PathBuf,
+    selection: Result<LibraryId, StorageError>,
+    progress: Arc<Progress>,
+    sink: Sink,
+    tx: UnboundedSender<(AppId, VerifyReport)>,
+) {
+    let app_id = game.app_id;
+    tokio::spawn(async move {
+        if tx.is_closed() {
+            return;
+        }
+        let worker = progress.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            verify(&steam_root, &game, &worker, selection).unwrap_or_default()
+        });
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    progress.cancel.store(true, Ordering::Release);
+                    break;
+                }
+                result = &mut task => {
+                    let _ = tx.send((app_id, result.unwrap_or_default()));
+                    break;
+                }
+                _ = tick.tick() => {
+                    sink(Event::Download(model::DownloadStatus {
+                        app_id,
+                        phase: model::DownloadPhase::Verifying,
+                        disk_done: progress.done_bytes.load(Ordering::Relaxed),
+                        disk_total: progress.total_bytes.load(Ordering::Relaxed),
+                        ..Default::default()
+                    }));
+                }
+            }
+        }
+    });
+}
+
+// The installed-depot reader deliberately skips unreadable rows for
+// browsing. Verification must not call the remaining subset "all files".
+fn single<'a>(obj: &'a vdf::Obj, key: &str) -> Option<&'a vdf::Value> {
+    let mut matches = obj.iter().filter(|(name, _)| name.eq_ignore_ascii_case(key));
+    let (_, value) = matches.next()?;
+    matches.next().is_none().then_some(value)
+}
+
+fn check_list(text: &str, app: AppId, folder: &str, updated: Option<u64>) -> Option<()> {
+    let doc = vdf::parse(text).ok()?;
+    let state = single(&doc, "AppState")?.as_obj()?;
+    if app == 0 || single(state, "appid")?.as_str()?.trim().parse::<AppId>().ok()? != app
+        || single(state, "installdir")?.as_str()? != folder
+    {
+        return None;
+    }
+    let last = if state.get("LastUpdated").is_some() {
+        Some(single(state, "LastUpdated")?.as_str()?.trim().parse::<u64>().ok()?).filter(|v| *v > 0)
+    } else {
+        None
+    };
+    if last != updated {
+        return None;
+    }
+    let depots = single(state, "InstalledDepots")?.as_obj()?;
+    let mut seen = std::collections::HashSet::new();
+    for (key, entry) in depots.iter() {
+        let id = key.parse::<u32>().ok()?;
+        let manifest = single(entry.as_obj()?, "manifest")?.as_str()?.trim().parse::<u64>().ok()?;
+        if id == 0 || manifest == 0 || !seen.insert(id) {
+            return None;
+        }
+    }
+    (!seen.is_empty()).then_some(())
+}
+
+// A replacement directory can have the same name and identical ACF bytes.
+// Pin the specific copy for the check, including on an offline login.
+fn verify(
+    root: &Path,
+    game: &InstalledGame,
+    progress: &Progress,
+    selection: Result<LibraryId, StorageError>,
+) -> Option<VerifyReport> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let id = selection.ok()?;
+    if progress.cancel.load(Ordering::Acquire) { return None; }
+    let folder = game.install_dir.file_name()?.to_str()?;
+    let library = local::odin_storage::recheck(&game.library, Some(&id)).ok()?;
+    let original = library.check_game(folder, GameTarget::Existing).ok()??;
+    let stamp = |m: std::fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+    let before = stamp(original.metadata().ok()?);
+    let acf = format!("/proc/self/fd/{}/appmanifest_{}.acf", library.steamapps().as_raw_fd(), game.app_id);
+    let expected = std::fs::symlink_metadata(&acf).ok()?;
+    if !expected.is_file() { return None; }
+    let mut file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&acf).ok()?;
+    let meta = file.metadata().ok()?;
+    let acf_stamp = stamp(expected);
+    if !meta.is_file() || stamp(meta) != acf_stamp {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    check_list(&text, game.app_id, folder, game.last_updated)?;
+    drop(text);
+
+    let report = local::manage::verify_selected(root, game, progress, Ok(id.clone()));
+    if report.cancelled {
+        return Some(report);
+    }
+    let live = local::odin_storage::recheck(&game.library, Some(&id)).ok()?;
+    let current = live.check_game(folder, GameTarget::Existing).ok()??;
+    if before != stamp(current.metadata().ok()?)
+        || acf_stamp != stamp(std::fs::symlink_metadata(&acf).ok()?)
+    {
+        return None;
+    }
+    Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use local::odin_verify::{Outcome, classify};
+
+    #[test]
+    fn verify_cancellation_already_enqueued_is_seen_without_reordering() {
+        use super::super::{CloudInbox, Cmds, Queued};
+        use crate::Command;
+        let cloud = CloudInbox::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cmds = Cmds { rx, cloud: cloud.clone(), auto_downloads: true, deferred: Default::default() };
+        let cancel = |app_id| Queued::new(Command::CancelVerify { app_id }, &cloud);
+        cmds.deferred.push_back(cancel(7));
+        let login = crate::download::held::ticket();
+        assert!(tx.send(cancel(9)).is_ok());
+        assert!(!cancel_waiting(&mut cmds, login, 7));
+        assert!(tx.send(cancel(7)).is_ok());
+        assert!(cancel_waiting(&mut cmds, login, 7));
+        assert!(cancel_waiting(&mut cmds, login, 9));
+        assert_eq!(cmds.deferred.len(), 3);
+        assert!(cmds.deferred[0].issued < login);
+        assert!(cmds.deferred[1].issued < cmds.deferred[2].issued);
+    }
+
+    #[test]
+    fn verify_never_dispatches_a_writer_for_the_active_check() {
+        let mut queue = std::collections::VecDeque::from([7, 9, 8]);
+        assert_eq!(next_ready(&mut queue, |id| *id != 9), Some(9));
+        assert_eq!(next_ready(&mut queue, |_| true), None);
+        assert_eq!(next_ready(&mut queue, |_| false), Some(7));
+        assert_eq!(next_ready(&mut queue, |_| false), Some(8));
+    }
+
+    #[test]
+    fn verify_partial_review_is_discarded_but_complete_review_survives() {
+        let p = Progress::default();
+        let mut report = VerifyReport::default();
+        report.files = 1;
+        report.missing.push("content".into());
+        assert_eq!(classify(&finish(&p, report.clone(), false)), Outcome::NeedsReview(1));
+        report.unchecked_depots.push(3);
+        let incomplete = finish(&p, report, false);
+        assert!(incomplete.missing.is_empty());
+        assert_eq!(classify(&incomplete), Outcome::Incomplete);
+    }
+
+    #[test]
+    fn verify_cancel_in_delivery_gap_discards_success_and_repair_results() {
+        for missing in [false, true] {
+            let p = Progress::default();
+            let mut report = VerifyReport::default();
+            report.files = 1;
+            if missing {
+                report.missing.push("content".into());
+            } else {
+                report.ok = 1;
+            }
+            p.cancel.store(true, Ordering::Release);
+            let result = finish(&p, report, false);
+            assert_eq!(classify(&result), Outcome::Cancelled);
+            assert!(result.missing.is_empty() && result.ok == 0);
+        }
+    }
+
+    #[test]
+    fn verify_incomplete_io_never_offers_repair() {
+        let p = Progress::default();
+        p.total_bytes.store(9, Ordering::Relaxed);
+        p.done_bytes.store(8, Ordering::Relaxed);
+        let mut report = VerifyReport::default();
+        report.files = 1;
+        report.ok = 1;
+        assert_eq!(classify(&finish(&p, report, false)), Outcome::Incomplete);
+    }
+
+    #[test]
+    fn verify_old_check_is_obsolete_if_an_update_started_before_delivery() {
+        let p = Progress::default();
+        let mut report = VerifyReport::default();
+        report.files = 1;
+        report.missing.push("blob".into());
+        let result = finish(&p, report, true);
+        assert_eq!(classify(&result), Outcome::Incomplete);
+        assert!(result.missing.is_empty());
+    }
+
+    #[test]
+    fn verify_all_installed_depots_must_be_identifiable() {
+        let check = |rows| {
+            let text = format!(r#""AppState" {{ "appid" "42" "installdir" "slot" "LastUpdated" "9"
+                "InstalledDepots" {{ "15" {{ "manifest" "500" }} {rows} }} }}"#);
+            check_list(&text, 42, "slot", Some(9)).is_some()
+        };
+        assert!(check(r#""16" { "manifest" "18446744073709551615" }"#));
+        for row in [
+            r#""16" { "size" "12" }"#,
+            r#""16" { "manifest" "0" }"#,
+            r#""015" { "manifest" "501" }"#,
+            r#""16" { "manifest" "502" "Manifest" "503" }"#,
+        ] {
+            assert!(!check(row));
+        }
+    }
+}

@@ -29,6 +29,8 @@ use wishlist_sync::Action as WishAction;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_stop;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_verify;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 type StopScope = odin_stop::Scope;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 type StopScope = ();
@@ -1917,6 +1919,7 @@ async fn online(
                     if st.running.contains_key(&app_id) {
                         sink(Event::VerifyFinished { app_id, result: Err("Close the game before verifying its files.".into()) });
                     } else if st.verifying.contains_key(&app_id)
+                        || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && st.queue.iter().any(|q| q.app_id == app_id))
                         || st.active.as_ref().is_some_and(|(a, _)| *a == app_id)
                         || storage_busy(storage, app_id)
                     {
@@ -1924,40 +1927,42 @@ async fn online(
                     } else {
                         let progress = std::sync::Arc::new(local::manage::Progress::default());
                         st.verifying.insert(app_id, progress.clone());
-                        // The check runs on a blocking thread; this task shows its
-                        // progress on the Downloads page twice a second and then
-                        // reports the result, so no progress arrives after it.
-                        let (p2, sink2, tx) = (progress.clone(), sink.clone(), vf_tx.clone());
-                        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
-                        let result2 = result.clone();
-                        tokio::spawn(async move {
-                            loop {
-                                if let Some(report) = result2.lock().unwrap().take() {
-                                    let _ = tx.send((app_id, report));
-                                    break;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        odin_verify::start(game, steam_root, selection, progress, sink.clone(), vf_tx.clone());
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        {
+                            // The check runs on a blocking thread; this task shows its
+                            // progress on the Downloads page twice a second and then
+                            // reports the result, so no progress arrives after it.
+                            let (p2, sink2, tx) = (progress.clone(), sink.clone(), vf_tx.clone());
+                            let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+                            let result2 = result.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    if let Some(report) = result2.lock().unwrap().take() {
+                                        let _ = tx.send((app_id, report));
+                                        break;
+                                    }
+                                    sink2(Event::Download(model::DownloadStatus {
+                                        app_id,
+                                        phase: model::DownloadPhase::Verifying,
+                                        disk_done: p2.done_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                                        disk_total: p2.total_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                                        ..Default::default()
+                                    }));
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
                                 }
-                                sink2(Event::Download(model::DownloadStatus {
-                                    app_id,
-                                    phase: model::DownloadPhase::Verifying,
-                                    disk_done: p2.done_bytes.load(std::sync::atomic::Ordering::Relaxed),
-                                    disk_total: p2.total_bytes.load(std::sync::atomic::Ordering::Relaxed),
-                                    ..Default::default()
-                                }));
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                            }
-                        });
-                        tokio::task::spawn_blocking(move || {
-                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                            let report = local::manage::verify_selected(&steam_root, &game, &progress, selection);
-                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                            let report = local::manage::verify(&steam_root, &game, &progress);
-                            *result.lock().unwrap() = Some(report);
-                        });
+                            });
+                            tokio::task::spawn_blocking(move || {
+                                let report = local::manage::verify(&steam_root, &game, &progress);
+                                *result.lock().unwrap() = Some(report);
+                            });
+                        }
                     }
                 }
                 Some(Command::CancelVerify { app_id }) => {
                     if let Some(p) = st.verifying.get(&app_id) {
-                        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        p.cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 Some(Command::Launch { app_id, install_dir, args }) => {
@@ -3170,8 +3175,23 @@ async fn online(
                 }
             }
             Some((app_id, report)) = vf_rx.recv() => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let report = {
+                    let Some(progress) = st.verifying.remove(&app_id) else { continue };
+                    if odin_verify::cancel_waiting(cmds, download_login, app_id) {
+                        progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let updating = st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
+                        || st.queue.iter().any(|req| req.app_id == app_id);
+                    odin_verify::finish(&progress, report, updating)
+                };
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 st.verifying.remove(&app_id);
                 sink(Event::VerifyFinished { app_id, result: Ok(report) });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if st.queue.iter().any(|req| req.app_id == app_id) {
+                    st.pump(sink, &dl_tx);
+                }
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink),
             Some((app_id, update)) = exit_rx.recv() => {
@@ -3903,8 +3923,9 @@ impl Online {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (req, app) = loop {
-            let Some(mut req) = self.queue.pop_front() else {
-                sink(Event::DownloadQueue(Vec::new()));
+            let checks = &self.verifying;
+            let Some(mut req) = odin_verify::next_ready(&mut self.queue, |req| checks.contains_key(&req.app_id)) else {
+                sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
                 return;
             };
             let reason = if let Some(app) = self.apps.get(&req.app_id) {

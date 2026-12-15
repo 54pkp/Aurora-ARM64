@@ -235,19 +235,63 @@ pub fn verify_selected(
     result
 }
 
+// InstalledDepots can include retained DLC as well as this install's
+// depots. Its order cannot prove which differing payload won an overlap.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn verification_targets(files: &mut Vec<FileEntry>) -> bool {
+    if files.iter().any(|f| f.sha1.len() != 20) {
+        return false;
+    }
+    let key = |f: &FileEntry| f.path.replace('\\', "/").to_lowercase();
+    files.sort_by_cached_key(key);
+    let mut ambiguous = false;
+    files.dedup_by(|a, b| {
+        if key(a) != key(b) {
+            return false;
+        }
+        ambiguous |= a.path != b.path || a.size != b.size || a.sha1 != b.sha1;
+        true
+    });
+    !ambiguous
+}
+
+#[test]
+fn verification_targets_require_unambiguous_overlaps() {
+    let entry = |path: &str, size, hash| FileEntry { path: path.into(), size, sha1: vec![hash; 20] };
+    let first = entry("game/blob", 3, 1);
+    let mut identical = vec![first.clone(), entry("game/extra", 1, 2), first.clone()];
+    assert!(verification_targets(&mut identical));
+    assert_eq!(identical.len(), 2);
+    for conflict in [entry("game/blob", 3, 2), entry("game/blob", 4, 1), entry("GAME\\Blob", 3, 1)] {
+        assert!(!verification_targets(&mut vec![first.clone(), conflict]));
+    }
+}
+
 /// Hash every file of every installed depot and compare with the manifests.
 pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> VerifyReport {
     let mut report = VerifyReport::default();
     let mut work: Vec<FileEntry> = Vec::new();
     for d in installed_depots(game) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if progress.cancel.load(Ordering::Acquire) {
+            report.cancelled = true;
+            return report;
+        }
         let path = steam_root.join("depotcache").join(format!("{}_{}.manifest", d.depot, d.manifest));
         match fs::read(&path).map_err(|e| e.to_string()).and_then(|b| read_manifest_for(&b, Some((d.depot, d.manifest)))) {
             Ok(Some(files)) => work.extend(files),
             Ok(None) | Err(_) => report.unchecked_depots.push(d.depot),
         }
     }
-    work.sort_by(|a, b| a.path.cmp(&b.path));
-    work.dedup_by(|a, b| a.path == b.path);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !verification_targets(&mut work) {
+        return report;
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        work.sort_by(|a, b| a.path.cmp(&b.path));
+        work.dedup_by(|a, b| a.path == b.path);
+    }
     let Some(total) = work.iter().try_fold(0u64, |n, f| n.checked_add(f.size)) else { return report };
     progress.total_bytes.store(total, Ordering::Relaxed);
     report.files = work.len();
