@@ -282,7 +282,11 @@ pub enum Command {
     LoadSteamCollections,
     /// Write library collections to Steam: `save` are created or replaced
     /// (by Steam id), `delete` removed.
-    SaveSteamCollections { save: Vec<(String, collections::Entry)>, delete: Vec<String> },
+    SaveSteamCollections {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        owner: SteamId,
+        save: Vec<(String, collections::Entry)>, delete: Vec<String>,
+    },
     /// Comments on a profile (newest first), from `start`.
     LoadComments { steam_id: SteamId, start: u32 },
     /// A profile's showcases (favorite game, group, artwork…). `language` is Steam's name.
@@ -531,7 +535,7 @@ impl std::fmt::Debug for Command {
             Command::SetProfileTheme(t) => f.debug_tuple("SetProfileTheme").field(t).finish(),
             Command::LoadLocations { country, state } => f.debug_struct("LoadLocations").field("country", country).field("state", state).finish(),
             Command::LoadSteamCollections => f.write_str("LoadSteamCollections"),
-            Command::SaveSteamCollections { save, delete } => f.debug_struct("SaveSteamCollections").field("save", save).field("delete", delete).finish(),
+            Command::SaveSteamCollections { .. } => f.write_str("SaveSteamCollections"),
             Command::LoadComments { steam_id, start } => f.debug_struct("LoadComments").field("steam_id", steam_id).field("start", start).finish(),
             Command::LoadShowcases { steam_id, language } => f.debug_struct("LoadShowcases").field("steam_id", steam_id).field("language", language).finish(),
             Command::LoadProfilePage { steam_id, language } => f.debug_struct("LoadProfilePage").field("steam_id", steam_id).field("language", language).finish(),

@@ -82,6 +82,8 @@ fn account_event(event: &Event) -> bool {
             | StoreError(_)
             | Cart(_)
             | CartStatus(_)
+            | SteamCollections(_)
+            | SteamCollectionsSaved { .. }
             | StoreRecommendations(_)
             | InputConfigInspected { .. }
             | ControllerLayouts { .. }
@@ -294,6 +296,8 @@ mod tests {
         let old = generation.events.clone();
         drop(generation);
         let next = LoginEvents::new(&out);
+        old(Event::SteamCollections(Ok(Vec::new())));
+        old(Event::SteamCollectionsSaved { save: vec![], delete: vec![], result: Ok(()) });
         old(Event::Download(Default::default()));
         old(Event::DownloadQueue(vec![17]));
         old(Event::DownloadFinished { app_id: 17, result: Ok(String::new()) });

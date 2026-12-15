@@ -8,6 +8,9 @@ use super::{Entry, entries};
 mod news;
 #[path = "library_props.rs"]
 mod props;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "library_archive.rs"]
+pub(crate) mod archive;
 use client::Command;
 use egui::containers::menu::SubMenu;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -245,6 +248,12 @@ struct Saved {
     /// Collections as Steam last had them, for the account they belong to:
     /// the base of the three-way merge at sign-in.
     collections_base: Option<(u64, client::collections::Collections)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_owner: Option<SteamId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    parked_collections: BTreeMap<SteamId, archive::Profile>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    device_collections: archive::Device,
     /// Linux: start every game through the official Steam client.
     through_steam: bool,
     /// Kept across restarts so a shortcut still appears if the app was
@@ -296,6 +305,8 @@ enum CollectionsView {
     Overview,
     /// Managing one collection (index into `Library::collections`), with drag-and-drop.
     Detail(usize),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Device(Option<usize>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -402,6 +413,14 @@ pub struct Library {
     dragging_game: Option<(AppId, String)>,
     /// See `Saved::collections_base`.
     collections_base: Option<(u64, client::collections::Collections)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_owner: Option<SteamId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    parked_collections: BTreeMap<SteamId, archive::Profile>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    device_collections: archive::Device,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_demo: bool,
     /// Signed-in account (collections belong to it).
     account: Option<u64>,
     /// Steam's collections were read this session, so changes can go up.
@@ -520,6 +539,11 @@ impl Extension for Library {
             self.cloud_delete = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.reports.clear();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                self.switch_collections(None);
+                self.account = None;
+            }
         }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
@@ -580,10 +604,17 @@ impl Extension for Library {
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    self.switch_collections((ctx.state.account != "demo").then_some(*steam_id));
+                    self.collection_demo = ctx.state.account == "demo";
+                }
                 self.account = Some(*steam_id);
                 self.collections_loaded = false;
                 self.send_cloud_settings(ctx);
-                ctx.send(Command::LoadSteamCollections);
+                if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
+                    ctx.send(Command::LoadSteamCollections);
+                }
                 // Account-wide play history, for "Recent games".
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
@@ -635,6 +666,9 @@ impl Extension for Library {
                 let args = self.launch_args_for(*app_id);
                 self.launch_or_notice(ctx, *app_id, g.install_dir, args);
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::SteamCollections(_) | client::Event::SteamCollectionsSaved { .. }
+                if !self.active_collection_account(ctx.state) => {}
             client::Event::SteamCollections(Ok(list)) => self.merge_steam_collections(list),
             client::Event::SteamCollectionsSaved { save, delete, result } => {
                 self.collections_saving = false;
@@ -740,6 +774,8 @@ impl Extension for Library {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| match (self.collections_view, self.custom_selected, self.selected) {
                 (Some(CollectionsView::Overview), _, _) => self.collections_overview(ui, &t, ctx),
                 (Some(CollectionsView::Detail(i)), _, _) => self.collection_detail(i, ui, &t, ctx),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                (Some(CollectionsView::Device(group)), _, _) => self.device_page(ui, &t, ctx, group),
                 (None, Some(i), _) => self.custom_page(i, ui, &t, ctx),
                 (None, None, Some(id)) => self.game_page(id, ui, &t, ctx),
                 (None, None, None) if self.news_view => self.news_feed_page(ui, &t, ctx),
@@ -819,7 +855,7 @@ impl Extension for Library {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved {
+        let saved = Saved {
             tile: self.tile,
             games: self.games.clone(),
             favorites: self.favorites.clone(),
@@ -830,10 +866,23 @@ impl Extension for Library {
             collapsed_groups: self.collapsed_groups.clone(),
             recent_order: self.recent_order,
             collections_base: self.collections_base.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            collection_owner: self.collection_owner,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            parked_collections: self.parked_collections.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            device_collections: self.device_collections.clone(),
             through_steam: self.through_steam,
             pending_shortcuts: self.shortcut_after_install.clone(),
-        })
-        .ok()
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let saved = if self.collection_demo {
+            Saved {
+                favorites: Default::default(), hidden: Default::default(), collections: vec![],
+                collections_base: None, collection_owner: None, ..saved
+            }
+        } else { saved };
+        serde_json::to_string(&saved).ok()
     }
 
     fn tick(&mut self, ctx: &mut Ctx) {
@@ -869,6 +918,8 @@ impl Extension for Library {
         self.collapsed_groups = saved.collapsed_groups;
         self.recent_order = saved.recent_order;
         self.collections_base = saved.collections_base;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.restore_collection_profiles(saved.collection_owner, saved.parked_collections, saved.device_collections);
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
@@ -1012,14 +1063,25 @@ impl Library {
         if self.collections_retry.is_some_and(|at| std::time::Instant::now() < at) {
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.active_collection_account(ctx.state) || self.collections_base.as_ref().map(|b| b.0) != Some(ctx.state.steam_id)
+            || matches!(self.collections_view, Some(CollectionsView::Device(_))) {
+            return;
+        }
         let local = self.collections_local();
         let Some((_, base)) = &self.collections_base else { return };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let local = archive::account_delta_source(local, base);
         let (save, delete) = client::collections::diff(base, &local);
         if save.is_empty() && delete.is_empty() {
             return;
         }
         self.collections_saving = true;
-        ctx.send(Command::SaveSteamCollections { save, delete });
+        ctx.send(Command::SaveSteamCollections {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            owner: ctx.state.steam_id,
+            save, delete,
+        });
     }
 
     /// Name a new collection, or rename one.
@@ -2337,6 +2399,15 @@ impl Library {
             ui.add_space(24.0);
             w::centered(ui, 1400.0, 28.0, |ui| {
                 ui.label(w::text_semibold(t!("Your collections").to_uppercase(), 14.0, t.text_dim));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.device_groups(ctx.state).is_some() {
+                    ui.add_space(12.0);
+                    if w::button(ui, t, Some(icons::TAG), t!("Collections on this device"), w::Kind::Secondary, w::Size::Md).clicked() {
+                        self.collections_view = Some(CollectionsView::Device(None));
+                        self.dragging_game = None;
+                        return;
+                    }
+                }
                 ui.add_space(16.0);
                 let (card_w, card_h, gap) = (196.0_f32, 236.0_f32, 18.0_f32);
                 let avail = ui.available_width();
@@ -5244,6 +5315,8 @@ impl crate::theme_renderer::LibraryHost for Library {
         match (self.collections_view, self.custom_selected, self.selected) {
             (Some(CollectionsView::Overview), _, _) => self.collections_overview(ui, t, ctx),
             (Some(CollectionsView::Detail(i)), _, _) => self.collection_detail(i, ui, t, ctx),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            (Some(CollectionsView::Device(group)), _, _) => self.device_page(ui, t, ctx, group),
             (None, Some(i), _) => self.custom_page(i, ui, t, ctx),
             (None, None, Some(id)) => self.game_page(id, ui, t, ctx),
             (None, None, None) if self.news_view => self.news_feed_page(ui, t, ctx),
@@ -6389,9 +6462,13 @@ mod themed_library_tests {
         assert!(lib.collapsed_groups.contains(&key));
 
         // Collapse state survives save/load.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { lib.collection_owner = Some(7); }
         let saved = lib.save().expect("save");
         let mut restored = Library::default();
         restored.load(&saved);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        restored.switch_collections(Some(7));
         assert!(restored.collapsed_groups.contains(&key));
 
         // Deleting a collection removes its collapse entry and keeps Filter::Collection aligned.

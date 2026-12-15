@@ -86,6 +86,8 @@ pub(crate) enum Page {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LocalCollections(SteamId, AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    DeviceCollections(SteamId, Option<usize>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Workshop(SteamId, AppId, Option<u64>),
     LanguageUpdate(game_language::Update),
     Controller(AppId),

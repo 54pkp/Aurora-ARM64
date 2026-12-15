@@ -52,6 +52,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Workshop(owner, app, selected) => workshop::page(bp, ui, f, top, owner, app, selected),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(owner, id) => super::collections::page(bp, ui, f, top, owner, id),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::DeviceCollections(owner, group) => super::collections::device_page(bp, ui, f, top, owner, group),
         Page::LanguageUpdate(update) => super::game_language::confirm(bp, ui, f, top, update),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
         Page::Notifications => notifications(bp, ui, f, top),
@@ -1117,6 +1119,12 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         if place_chip(bp, ui, f, chip_id, *icon, label, if on { Kind::Primary } else { Kind::Secondary }, &mut x, &mut y) {
             bp.library_filter = Some(value.clone());
         }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo && with_library(f.app, f.actions, |lib, ctx| lib.device_groups(ctx.state).is_some()).unwrap_or(false)
+        && place_chip(bp, ui, f, Id::unique("bp-device-collections"), Some(icons::TAG), t!("Collections on this device"), Kind::Secondary, &mut x, &mut y) {
+        bp.open(Page::DeviceCollections(f.app.state.steam_id, None), f.now);
+        return y - top + 100.0 * s;
     }
     if pages > 1 {
         let label = format!("{} · {}/{}", t!("Collections"), view.collection_page + 1, pages);

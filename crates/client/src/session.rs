@@ -69,7 +69,7 @@ impl Queued {
             _ => 0,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let issued = if download_action(&command) {
+        let issued = if download_action(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
             crate::download::held::ticket()
         } else if matches!(command, Command::StopGame { .. }) { odin_stop::order() } else { 0 };
         Self {
@@ -889,6 +889,8 @@ struct Online {
     refresh_token: String,
     /// Short-lived web token for steamcommunity.com (memory only).
     web: crate::market::WebCache,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_epoch: Option<(u64, login_events::LoginEvents)>,
     cart: cart_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
@@ -1048,6 +1050,8 @@ async fn online(
         concurrency: 16,
         refresh_token: account.refresh_token.clone(),
         web: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
         cart: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
@@ -1833,6 +1837,12 @@ async fn online(
                     sink(Event::Locations { country, state, result });
                 }),
                 Some(Command::LoadSteamCollections) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let Some((epoch, events)) = &st.collection_epoch else { continue };
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if issued <= *epoch || st.link != Link::Online { continue; }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let sink = &events.events;
                     let (conn, sink) = (conn.clone(), sink.clone());
                     tokio::spawn(async move {
                         let req = proto::webui::CCloudConfigStoreDownloadRequest { versions: vec![proto::webui::CCloudConfigStoreNamespaceVersion { enamespace: Some(1), version: Some(0) }] };
@@ -1844,7 +1854,17 @@ async fn online(
                         sink(Event::SteamCollections(result));
                     });
                 }
-                Some(Command::SaveSteamCollections { save, delete }) => {
+                Some(Command::SaveSteamCollections {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    owner,
+                    save, delete,
+                }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let Some((epoch, events)) = &st.collection_epoch else { continue };
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if issued <= *epoch || owner == 0 || owner != st.me || st.link != Link::Online { continue; }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let sink = &events.events;
                     let (conn, sink) = (conn.clone(), sink.clone());
                     tokio::spawn(async move {
                         let result = crate::collections::save(&conn, &save, &delete).await;
@@ -4963,6 +4983,8 @@ impl Online {
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.collection_epoch = None; }
         self.cart = Default::default();
         self.wishlist = Default::default();
         self.auto_cloud.disconnect();
@@ -5018,6 +5040,8 @@ impl Online {
         self.auto_cloud.reconnect();
         self.cloud_reviews.clear();
         self.set_link(Link::Online, sink);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         self.connected(sink);
         if self.auto_paused {
