@@ -227,7 +227,11 @@ jobs:
             selection_uses_available_branch manifest_reference_matches_both only_confirmed_key_denials \
             invalid_depot_references_never_become_base_content download_commands_are_bound \
             verification_requires_the_installed_depot stage_names_must_be_exclusively_created incomplete_stream_never_counts \
-            manage::tests::backup_ restore_supports_standard_steam_backup_layouts rejects_dotdot_and_symlinks_in_move
+            manage::tests::backup_ restore_supports_standard_steam_backup_layouts rejects_dotdot_and_symlinks_in_move \
+            restore_rollback_leaves restore_confirmation_follows restore_other_owner_and_unreadable_rows \
+            shortcut_prefix_choice odin_native:: market_quote inventory_write cached_balance_cannot_authorize \
+            a_listing_receipt_never_decrements unknown_currency_switch_and_late_quote rates_require_exact_item \
+            workshop_commands_and_replies workshop_details_must_belong pending_saves_retire
           cargo test --release --locked -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_
           cargo test --release --locked -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
             login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
@@ -237,7 +241,11 @@ jobs:
             check_requires_start_and_valid_list delete_all_must_still_match_the_list automatic_update_priority_ \
             failed_start_and_retired_permissions family_reconnect_requires family_roles_and_guard family_switch_clears \
             login_errors_keep_runtime_values account_history_and_pending_time local_history_needs_the_selected \
-            browser_handoff_rejects_invalid play_policy_tracks_late_workers rejected_preferred_copy_keeps_selection
+            browser_handoff_rejects_invalid play_policy_tracks_late_workers rejected_preferred_copy_keeps_selection \
+            receipts_are_exact cancellation_needs_the_same_kind unknown_cannot_look_like_dollars exact_review_only_once \
+            revisions_disarm reject_ambiguous_manual_prices show_actual_attainable_unit_price \
+            local_failures_keep_their_reason only_a_known_plan official_request_never_inherits \
+            pending_cloud_notices pending_cloud_exit pending_saves_survive
           cargo test --release --locked -p plugins --lib -- failed_initialization_discards_uncommitted_work
           cargo test --release --locked -p video --lib -- broadcast_eof_distinguishes checks_probe_exit empty_decode_cannot_loop requires_media_segments
           cargo test --release --locked -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format
