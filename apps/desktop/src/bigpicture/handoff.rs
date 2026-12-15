@@ -1,0 +1,210 @@
+//! A switch to the official client always needs a fresh action on this notice.
+//! Keep the controller out of the shared, next-frame Tab/Enter injection queue.
+use super::{BigPicture, Dir, Press};
+use egui::{Color32, Context, Event, Key, ModalResponse, PointerButton, Response};
+use std::time::{Duration, Instant};
+
+const TAP: Duration = Duration::from_millis(650);
+
+#[derive(Default)]
+pub(crate) struct Input {
+    back: bool,
+    next: Option<bool>,
+    down: Option<Button>,
+    up: Option<Button>,
+    tap: Option<Instant>,
+    ambiguous: bool,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Button {
+    Pad,
+    Key(Key),
+    Pointer,
+}
+
+impl Input {
+    fn press(&mut self, button: Button) {
+        self.ambiguous |= self.down.replace(button).is_some();
+    }
+
+    pub(crate) fn take(bp: &mut BigPicture) -> Self {
+        let mut input = Self::default();
+        let tap = bp.handoff_tap.take();
+        if bp.active {
+            bp.modal_keys.clear();
+            bp.pointer_hint = None;
+            input.tap = tap;
+            for press in bp.queued.drain(..) {
+                match press {
+                    Press::B => input.back = true,
+                    Press::A => input.press(Button::Pad),
+                    Press::Move(dir) => input.next = Some(matches!(dir, Dir::Down | Dir::Right)),
+                    _ => input.ambiguous = true,
+                }
+            }
+        }
+        input
+    }
+
+    fn keys(&mut self, open: &Response, selected: bool) {
+        open.ctx.input(|i| {
+            for event in &i.events {
+                match *event {
+                    Event::Key { key: Key::Escape, pressed: true, .. } => self.back = true,
+                    // Native arrows, Tab and action keys have a physical key.
+                    // BigPicture::feed_input injects synthetic keys without one.
+                    Event::Key { key, physical_key: Some(_), pressed, repeat, modifiers } => match key {
+                        Key::Enter | Key::Space if repeat || modifiers.any() => self.ambiguous = true,
+                        Key::Enter | Key::Space if pressed => self.press(Button::Key(key)),
+                        Key::Enter | Key::Space => self.up = Some(Button::Key(key)),
+                        Key::Tab if pressed => self.next = Some(!selected),
+                        Key::ArrowUp | Key::ArrowLeft if pressed => self.next = Some(false),
+                        Key::ArrowDown | Key::ArrowRight if pressed => self.next = Some(true),
+                        _ => {}
+                    },
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                        if !pressed {
+                            self.up = Some(Button::Pointer);
+                        } else if open.rect.contains(pos) {
+                            self.press(Button::Pointer);
+                        } else {
+                            self.ambiguous = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if self.tap.is_some() {
+            self.ambiguous |= self.up.replace(Button::Pad).is_some();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Consent {
+    shown: Option<u64>,
+    selected: Option<Instant>,
+    held: Option<(Button, f64)>,
+}
+
+pub(crate) fn focused(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.raw.focused && i.viewport().focused != Some(false) && i.viewport().minimized != Some(true)
+            && !i.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
+    })
+}
+
+impl Consent {
+    pub(crate) fn decide(
+        &mut self,
+        mut input: Input,
+        modal: &ModalResponse<(Response, Response)>,
+        accent: Color32,
+    ) -> Option<bool> {
+        let (cancel, open) = &modal.inner;
+        let ctx = &open.ctx;
+        input.keys(open, self.selected.is_some());
+        let close = modal.should_close();
+        if input.back || close || cancel.clicked_by(PointerButton::Primary) {
+            return Some(false);
+        }
+        if !focused(ctx) || !modal.is_top_modal || modal.any_popup_open {
+            *self = Self::default();
+            return None;
+        }
+        let frame = ctx.cumulative_frame_nr();
+        let ready = *self.shown.get_or_insert(frame) < frame;
+        let first_pass = ctx.current_pass_index() == 0;
+        let lost = self.selected.is_some() && !open.has_focus() && input.next.is_none();
+        if lost {
+            self.selected = None;
+        } else if ready && first_pass && let Some(next) = input.next {
+            self.selected = next.then(Instant::now);
+        }
+        let button = if self.selected.is_some() { open } else { cancel };
+        if first_pass && (!ready || lost || input.next.is_some()) {
+            button.request_focus();
+        }
+        ctx.layer_painter(button.layer_id).rect_stroke(
+            button.rect.expand(3.), 6., egui::Stroke::new(2., accent), egui::StrokeKind::Outside,
+        );
+        if !first_pass {
+            return None;
+        }
+        if !ready || lost || input.next.is_some() || input.ambiguous {
+            self.held = None;
+            return None;
+        }
+        let now = ctx.input(|i| i.time);
+        if let Some(down) = input.down {
+            if down != Button::Pointer && self.selected.is_none() {
+                return Some(false);
+            }
+            self.held = Some((down, now));
+        }
+        let up = input.up?;
+        let (down, at) = self.held.take()?;
+        if up != down || !(0.0..TAP.as_secs_f64()).contains(&(now - at)) {
+            return None;
+        }
+        let approve = match up {
+            Button::Pad => input.tap.zip(self.selected).is_some_and(|(start, choice)| start > choice && start.elapsed() < TAP),
+            Button::Key(_) => self.selected.is_some(),
+            Button::Pointer => open.clicked_by(PointerButton::Primary),
+        };
+        approve.then_some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &Context, gate: &mut Consent, mut input: Input, raw: egui::RawInput) -> Option<bool> {
+        let mut decision = None;
+        ctx.run_ui(raw, |_| {
+            let modal = egui::Modal::new(egui::Id::unique("switch")).show(ctx, |ui| (ui.button("cancel"), ui.button("open")));
+            decision = decision.or_else(|| gate.decide(std::mem::take(&mut input), &modal, Color32::WHITE));
+        }).textures_delta.clear();
+        decision
+    }
+
+    fn shown() -> (Context, Consent) {
+        let ctx = Context::default();
+        let mut gate = Consent::default();
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut gate, Input::default(), Default::default()), None);
+        }
+        (ctx, gate)
+    }
+
+    #[test]
+    fn a_defaults_to_cancel_and_a_separate_tap_can_choose_steam() {
+        let (ctx, mut gate) = shown();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.queued.push(Press::A);
+        assert_eq!(frame(&ctx, &mut gate, Input::take(&mut bp), Default::default()), Some(false));
+        let (ctx, mut gate) = shown();
+        bp.queued.push(Press::Move(Dir::Right));
+        assert_eq!(frame(&ctx, &mut gate, Input::take(&mut bp), Default::default()), None);
+        let start = Instant::now();
+        bp.queued.push(Press::A);
+        assert_eq!(frame(&ctx, &mut gate, Input::take(&mut bp), Default::default()), None);
+        bp.handoff_tap = Some(start);
+        assert_eq!(frame(&ctx, &mut gate, Input::take(&mut bp), Default::default()), Some(true));
+    }
+
+    #[test]
+    fn same_batch_focus_loss_and_b_never_accept_a_switch() {
+        let (ctx, mut gate) = shown();
+        let tap = || Input { down: Some(Button::Pad), tap: Some(Instant::now()), ..Default::default() };
+        assert_eq!(frame(&ctx, &mut gate, Input { next: Some(true), ..tap() }, Default::default()), None);
+        let raw = egui::RawInput { events: vec![Event::WindowFocused(false), Event::WindowFocused(true)], ..Default::default() };
+        assert_eq!(frame(&ctx, &mut gate, tap(), raw), None);
+        assert!(gate.selected.is_none());
+        assert_eq!(frame(&ctx, &mut gate, Input { back: true, ..tap() }, Default::default()), Some(false));
+    }
+}

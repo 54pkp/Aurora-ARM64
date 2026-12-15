@@ -9,6 +9,7 @@
 
 mod chat_drafts;
 mod focus;
+pub(crate) mod handoff;
 pub(crate) mod game_language;
 mod input;
 pub mod login;
@@ -266,6 +267,7 @@ pub struct BigPicture {
     last_tuned: Option<(bool, u8, u8)>,
     /// Controller presses waiting for the next frame.
     pub(crate) queued: Vec<Press>,
+    handoff_tap: Option<std::time::Instant>,
     pointer_hint: Option<Press>,
     pub(crate) pads: usize,
     pub(crate) device: Device,
@@ -821,7 +823,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 let open = if signed_in { bp.osk_open() } else { app.login.bp_osk_open };
                 bp.osk.update_touchpads(pads, focused && bp.active && open);
             }
-            PadEvent::ConfirmDown(down) => {
+            PadEvent::ConfirmDown(down, tap) => {
+                bp.handoff_tap = tap;
                 bp.osk.set_confirm_down(down);
             }
             PadEvent::Press(press) if signed_in || bp.active => {

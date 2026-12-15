@@ -114,6 +114,7 @@ impl super::BigPicture {
         self.drafts.cancel_confirmation();
         self.chat_nudge = 0.0;
         self.modal_keys.clear();
+        self.handoff_tap = None;
         self.pointer_hint = None;
         self.wheel = 0.0;
         self.shot_wheel = 0.0;
@@ -184,7 +185,8 @@ pub enum PadEvent {
     /// Live touchpad contacts (`[left, right]` on dual-pad devices such as Steam Deck).
     Touchpads([client::TouchpadFinger; 2]),
     /// Whether the confirm button (A, or B when swapped) is currently held down.
-    ConfirmDown(bool),
+    /// A genuine release carries its physical press time, never a Guide chord or unplug.
+    ConfirmDown(bool, Option<Instant>),
     /// How many controllers are connected now.
     Connected(usize),
 }
@@ -514,6 +516,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut connected: Option<usize> = None;
     let mut last_touchpads = [client::TouchpadFinger::default(); 2];
     let mut last_confirm_down = false;
+    let mut confirm_start = None;
     let mut presses = Vec::new();
     loop {
         // Block until a sample arrives or an actual repeat is due.
@@ -533,6 +536,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 connected = None;
                 last_touchpads = Default::default();
                 last_confirm_down = false;
+                confirm_start = None;
             }
             // SDL sends changes only. Remember the last raw state even while
             // paused, never assume the first frame after wake is a baseline.
@@ -577,6 +581,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 loop {
                     if connected != Some(frame.connected) {
                         connected = Some(frame.connected);
+                        confirm_start = None;
                         if !send(PadEvent::Connected(frame.connected)) {
                             return;
                         }
@@ -623,7 +628,17 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let confirm_down = frame.pads.iter().any(|p| p.buttons & confirm_bit != 0 && p.buttons & BTN_GUIDE == 0);
                     if confirm_down != last_confirm_down {
                         last_confirm_down = confirm_down;
-                        if !send(PadEvent::ConfirmDown(confirm_down)) {
+                        // A lost device or a Guide chord is not a release.
+                        let tap = if confirm_down {
+                            confirm_start = frame.pads.iter().find(|p| p.buttons & confirm_bit != 0 && p.buttons & BTN_GUIDE == 0)
+                                .map(|p| (p.id, Instant::now()));
+                            None
+                        } else {
+                            confirm_start.take().and_then(|(id, at)| {
+                                frame.pads.iter().any(|p| p.id == id && p.buttons & (confirm_bit | BTN_GUIDE) == 0).then_some(at)
+                            })
+                        };
+                        if !send(PadEvent::ConfirmDown(confirm_down, tap)) {
                             return;
                         }
                     }

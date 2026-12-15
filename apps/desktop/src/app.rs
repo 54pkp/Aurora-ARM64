@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use ui::Theme;
+use crate::bigpicture::handoff;
 
 /// Shared theme manager state between `SteamApp` and `Settings → Appearance`.
 pub struct ThemeState {
@@ -220,6 +221,8 @@ pub struct Toast {
 }
 
 struct SteamHandoffNotice {
+    owner: model::SteamId,
+    consent: handoff::Consent,
     app_id: model::AppId,
     request_id: u64,
     reason: String,
@@ -633,6 +636,7 @@ impl SteamApp {
             self.state.apply(&e);
             match &e {
                 Event::LoggedIn { account, .. } => {
+                    self.cancel_steam_handoffs();
                     if !self.demo {
                         self.prefs.auto_login = Some(account.clone());
                     }
@@ -640,7 +644,7 @@ impl SteamApp {
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
-                    self.steam_handoffs.clear();
+                    self.cancel_steam_handoffs();
                     if !self.bigpicture.system.is_steam_deck() {
                         self.bigpicture.leave(ctx);
                     }
@@ -677,6 +681,7 @@ impl SteamApp {
                 }
                 Event::SteamHandoffRequested { app_id, request_id, reason, by_preference } => {
                     self.steam_handoffs.push_back(SteamHandoffNotice {
+                        owner: self.state.steam_id, consent: Default::default(),
                         app_id: *app_id, request_id: *request_id, reason: reason.clone(), by_preference: *by_preference,
                     });
                 }
@@ -1053,10 +1058,16 @@ impl SteamApp {
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
     }
 
-    fn steam_handoff_notice(&mut self, ctx: &egui::Context) {
+    fn cancel_steam_handoffs(&mut self) {
+        while let Some(notice) = self.steam_handoffs.pop_front() {
+            self.resolve_steam_handoff(notice, false);
+        }
+    }
+
+    fn steam_handoff_notice(&mut self, ctx: &egui::Context, input: handoff::Input) {
         use i18n::t;
         use ui::widgets as w;
-        let Some(notice) = self.steam_handoffs.front() else { return };
+        let Some(notice) = self.steam_handoffs.front_mut() else { return };
         let SteamHandoffNotice { app_id, request_id, .. } = *notice;
         let title = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
             .unwrap_or_else(|| t!("App {id}", id = app_id));
@@ -1070,9 +1081,7 @@ impl SteamApp {
             t!("{game} uses {system}. Its current launch method requires the official Steam client.", game = title, system = notice.reason)
         };
         let theme = &self.prefs.theme;
-        let mut allow = false;
-        let mut cancel = false;
-        let modal = w::modal(ctx, egui::Id::new(("confirm-steam-handoff", request_id))).show(ctx, |ui| {
+        let modal = w::modal(ctx, egui::Id::unique(("confirm-steam-handoff", request_id))).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(w::text_bold(t!("Open the official Steam client?"), 20.0, theme.text));
             ui.add_space(10.0);
@@ -1080,14 +1089,21 @@ impl SteamApp {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let back = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
-                w::autofocus(&back, true);
-                cancel = back.clicked();
-                allow = w::button(ui, theme, None, t!("Open Steam this time"), w::Kind::Primary, w::Size::Md).clicked();
-            });
+                let open = w::button(ui, theme, None, t!("Open Steam this time"), w::Kind::Primary, w::Size::Md);
+                (back, open)
+            }).inner
         });
-        if !allow && !cancel && !modal.should_close() { return; }
-        self.steam_handoffs.pop_front();
-        let allow = allow && !cancel;
+        let Some(allow) = notice.consent.decide(input, &modal, theme.accent) else { return };
+        let notice = self.steam_handoffs.pop_front().unwrap();
+        self.resolve_steam_handoff(notice, allow);
+        ctx.request_repaint();
+    }
+
+    fn resolve_steam_handoff(&mut self, notice: SteamHandoffNotice, allow: bool) {
+        let allow = allow && !self.exiting && self.state.phase == Phase::LoggedIn && notice.owner == self.state.steam_id;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let allow = allow && !self.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending());
+        let SteamHandoffNotice { app_id, request_id, .. } = notice;
         if !allow && self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
             self.launch_popup = None;
         }
@@ -1443,6 +1459,7 @@ impl SteamApp {
         let Some(monitor) = &mut self.resume else { return false };
         let Some(action) = monitor.take_action() else { return monitor.preparing() };
         self.bigpicture.invalidate_input(ctx, action.preparing());
+        self.cancel_steam_handoffs();
         self.autoscroll.stop();
         self.discard_resume_input = true;
         ctx.input_mut(|i| {
@@ -1482,6 +1499,13 @@ impl eframe::App for SteamApp {
             return;
         }
         self.handle_links(ctx, frame, &mut actions);
+        if let Some(notice) = self.steam_handoffs.front_mut() {
+            if self.state.phase != Phase::LoggedIn || notice.owner != self.state.steam_id {
+                self.cancel_steam_handoffs();
+            } else if self.hidden || !frame.is_window_attached() || !handoff::focused(ctx) {
+                notice.consent = Default::default();
+            }
+        }
         if (!self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty())
             && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
             self.show_window(ctx, frame, None);
@@ -1699,6 +1723,14 @@ impl eframe::App for SteamApp {
         let launch_dialog = signed_in_now && self.registry.with_ext::<crate::builtin::library::Library, _>(
             "library", env, |lib, _| lib.launch_dialog_pending(),
         ).unwrap_or(false);
+        let handoff = self.steam_handoffs.front_mut().and_then(|notice| {
+            if signed_in_now && !self.exiting && !self.confirm_exit && !launch_dialog && self.anti_cheat_notices.is_empty() {
+                Some(handoff::Input::take(&mut self.bigpicture))
+            } else {
+                notice.consent = Default::default();
+                None
+            }
+        });
         let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty();
         self.bigpicture.launch_dialog = launch_dialog;
         let big_picture = self.bigpicture.active;
@@ -1960,9 +1992,9 @@ impl eframe::App for SteamApp {
         };
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
-            if self.anti_cheat_notices.is_empty() {
-                self.steam_handoff_notice(&ctx);
-            } else {
+            if let Some(input) = handoff {
+                self.steam_handoff_notice(&ctx, input);
+            } else if !self.anti_cheat_notices.is_empty() {
                 self.anti_cheat_notice(&ctx);
             }
         }
