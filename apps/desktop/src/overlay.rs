@@ -513,6 +513,15 @@ impl Overlay {
         }
     }
 
+    fn take_hotkey(&self) -> bool {
+        self.pressed.swap(false, Ordering::Relaxed)
+            && self.registered
+            && self.enabled
+            && !self.suspended
+            && self.game.is_some()
+            && self.ingame.is_none()
+    }
+
     pub fn toggle(&mut self) {
         if self.open {
             self.close();
@@ -536,6 +545,12 @@ impl Overlay {
     }
 
     fn close(&mut self) {
+        if !self.open {
+            return;
+        }
+        if let Some(session) = &self.ingame {
+            release_overlay_focus(&session.ctx, true);
+        }
         self.open = false;
         self.hypr_placed = false;
         let suspended = std::mem::take(&mut self.suspended);
@@ -1092,6 +1107,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         // Overlay turned off for this game: don't open.
         Some(true) if !enabled => s.set_open(false),
         Some(open) => {
+            if !open && app.overlay.open {
+                release_overlay_focus(&s.ctx, true);
+            }
             app.overlay.open = open;
             // No window to focus: the game keeps focus.
             app.overlay.focused = true;
@@ -1312,7 +1330,10 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
         app.overlay.sync_hotkey(dir, ctx, &app._rt);
     }
-    if app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
+    // The deferred viewport may already have handled this edge. Never
+    // consume a second unregistered press after polling popups.
+    let toggled = app.overlay.take_hotkey();
+    if toggled {
         app.overlay.toggle();
         repaint_fallback(ctx);
     }
@@ -1330,15 +1351,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         repaint_fallback(ctx);
     }
     if app.overlay.ingame.is_none() {
-        if let Some((id, _)) = app.overlay.game {
-            let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
-            app.overlay.sync_hotkey(dir, ctx, &app._rt);
-            let toggled = if app.overlay.pressed.swap(false, Ordering::Relaxed) {
-                app.overlay.toggle();
-                true
-            } else {
-                false
-            };
+        if app.overlay.game.is_some() {
             let want_fallback_ui = app.overlay.open || (app.overlay.any_pinned() && app.overlay.game_front);
             if want_fallback_ui != app.overlay.fallback_vp_active
                 || !app.overlay.pending.is_empty()
@@ -1441,12 +1454,14 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         ctx.show_viewport_deferred(viewport, builder, move |ui, _class| {
             let app = unsafe { &mut *ptr.get() };
             if app.overlay.suspended || app.overlay.lost_window_focus(ui.ctx()) {
+                release_overlay_focus(ui.ctx(), false);
                 app.overlay.pressed.store(false, Ordering::Relaxed);
                 return;
             }
             let was_open = app.overlay.open;
             // Shift+Tab while the overlay is in front closes it right here.
-            if was_open && app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
+            if was_open && app.overlay.take_hotkey() {
+                release_overlay_focus(ui.ctx(), false);
                 app.overlay.toggle();
             }
             let active = app.overlay.open;
@@ -1570,21 +1585,96 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!active));
             app.overlay.passthrough = Some(!active);
         }
-        // Take keyboard and mouse focus so input goes to the overlay, not the game.
-        if opened_now {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-            app.overlay.focused = true;
-        }
         if content(app, ui, &t, actions, active, None) {
             app.overlay.close();
+        }
+        // As in the deferred viewport, never enqueue Focus after a same-pass
+        // close has already handed focus back to the game.
+        if opened_now && app.overlay.open {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            app.overlay.focused = true;
         }
     });
 }
 
 /// The overlay itself: the dimmed game, the top bar and the windows. Shared
 /// by the window overlay and the in-game one. Returns true to close.
+fn release_overlay_focus(ctx: &egui::Context, renderer: bool) {
+    // stop_text_input targets this viewport. Popup::close_all, however,
+    // clears ALL viewports and is safe only in the renderer's own Context.
+    if renderer {
+        egui::Popup::close_all(ctx);
+    }
+    ctx.memory_mut(|m| m.stop_text_input());
+}
+
+fn take_overlay_back(ctx: &egui::Context, nested: bool) -> bool {
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) && !nested
+}
+
+fn discard_passive_keys(events: &mut Vec<egui::Event>) {
+    events.retain(|e| !matches!(e,
+        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
+    ));
+}
+
+// Map back events already delivered to this viewport. Never treat the
+// printable B key as a controller action (chat and link editors use it).
+fn prepare_overlay_return(events: &mut Vec<egui::Event>, local_shift_tab: bool, close: bool) -> bool {
+    let mut back = false;
+    let mut toggle = false;
+    events.retain_mut(|event| {
+        let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
+        match *key {
+            Key::Tab if modifiers.shift_only() => {
+                // The registered hotkey or renderer owns this same edge.
+                toggle |= !*repeat;
+                false
+            }
+            Key::Escape | Key::BrowserBack if modifiers.is_none() => {
+                if *repeat || back {
+                    return false;
+                }
+                back = true;
+                *key = Key::Escape;
+                true
+            }
+            _ => true,
+        }
+    });
+    // Both chat and the link editor accept lost_focus + Enter. A cancellation
+    // in the same input batch must not submit the draft in either order.
+    if toggle || close {
+        // A mapped shortcut can produce both back and toggle in one batch.
+        // Only the explicit overlay close may act, not a nested dialog too.
+        events.retain(|event| !matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, .. }));
+    }
+    if back || toggle || close {
+        events.retain(|event| !matches!(event,
+            egui::Event::Key { key: Key::Enter, pressed: true, .. }
+            | egui::Event::Key { key: Key::Tab, pressed: true, modifiers: egui::Modifiers { ctrl: true, .. }, .. }
+        ));
+    }
+    close || (toggle && local_shift_tab)
+}
+
 fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool, capture: Option<AppId>) -> bool {
     let first_action = actions.len();
+    let ctx = ui.ctx().clone();
+    // Popups may observe Escape without consuming it. Remember their state
+    // before drawing, as the menu may already be gone by the end of the pass.
+    let popup = active && egui::Popup::is_any_open(&ctx);
+    let nested = popup || ctx.memory(|m| m.top_modal_layer().is_some()) || app.overlay.group_ui.modal.is_some();
+    let dedicated = capture.is_some() || ctx.viewport_id() == overlay_viewport();
+    if !active && dedicated {
+        // A final input batch can arrive with Opened(false). Pinned panels
+        // still draw, but a stale Enter must not send a chat on focus loss.
+        ctx.input_mut(|i| discard_passive_keys(&mut i.events));
+    }
+    let exit = active && ctx.input_mut(|input| {
+        let close = input.viewport().close_requested();
+        prepare_overlay_return(&mut input.events, capture.is_none() && !app.overlay.registered, close)
+    });
     // Dim the game, like Steam does (nothing but pinned windows when closed).
     let fill = if active { Color32::from_black_alpha(150) } else { Color32::TRANSPARENT };
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
@@ -1592,7 +1682,6 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
             top_strip(app, ui, t);
         }
     });
-    let ctx = ui.ctx().clone();
     fps_hud(app, &ctx, t);
     let popups = app.refresh_popups();
     toasts_hud(app, &ctx, t);
@@ -1608,8 +1697,17 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
-    crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
-    crate::builtin::chat_render::show_lightbox(&ctx, t);
+    if popup && !egui::Popup::is_any_open(&ctx) {
+        // The menu just closed on Escape without consuming the key. Do
+        // not let the same edge also close a chat modal or image preview.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    }
+    // A pinned chat may still be painted while the game owns input.
+    // Keep its draft, but never draw an interactive dialog over the game.
+    if active && app.overlay.open {
+        crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
+        crate::builtin::chat_render::show_lightbox(&ctx, t);
+    }
     if active && ctx.embed_viewports() {
         software_cursor(&ctx);
     }
@@ -1634,8 +1732,13 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     app.route_overlay_actions(routed, actions);
     // The clock and session time.
     ctx.request_repaint_after(std::time::Duration::from_secs(1));
-    // Give dialogs the first opportunity to consume Escape.
-    active && ui.input(|i| i.key_pressed(Key::Escape) || (i.modifiers.shift && i.key_pressed(Key::Tab)) || i.viewport().close_requested())
+    // Chat previews and dialogs get the first opportunity to consume back.
+    let back = active && take_overlay_back(&ctx, nested);
+    let close = active && app.overlay.open && (exit || back);
+    if active && (close || !app.overlay.open) && dedicated {
+        release_overlay_focus(&ctx, capture.is_some());
+    }
+    close
 }
 
 /// Local time as HH:MM.
@@ -1792,7 +1895,51 @@ fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, action
     });
 }
 
+// Closing a background tab must not move focus. Closing the active one
+// selects its right neighbor, or the preceding one at the end of the row.
+fn close_page_tab(pages: &mut Vec<PageTab>, selected: &mut Option<u64>, id: u64) {
+    let Some(index) = pages.iter().position(|tab| tab.id == id) else { return };
+    pages.remove(index);
+    if *selected == Some(id) {
+        *selected = pages.get(index).or_else(|| pages.last()).map(|tab| tab.id);
+    }
+}
+
+// Ctrl+Shift+Tab is a page shortcut, not the overlay toggle. Handle it
+// only for the frontmost pages window, never while editing or in a modal.
+fn page_cycle(events: &mut Vec<egui::Event>) -> Option<bool> {
+    let mut backwards = None;
+    events.retain(|event| {
+        let egui::Event::Key { key: Key::Tab, pressed: true, modifiers, repeat, .. } = event else { return true };
+        if !modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+            return true;
+        }
+        if !*repeat && backwards.is_none() {
+            backwards = Some(modifiers.shift);
+        }
+        false
+    });
+    backwards
+}
+
+fn neighboring_page(pages: &[PageTab], active: u64, backwards: bool) -> Option<u64> {
+    let index = pages.iter().position(|tab| tab.id == active)?;
+    let step = if backwards { pages.len() - 1 } else { 1 };
+    Some(pages[(index + step) % pages.len()].id)
+}
+
 fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
+    if app.overlay.open && app.overlay.pages.len() > 1
+        && ui.ctx().top_layer_id() == Some(ui.layer_id())
+        && !ui.ctx().text_edit_focused()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && app.overlay.group_ui.modal.is_none()
+        && let Some(id) = app.overlay.tab
+        && let Some(backwards) = ui.input_mut(|input| page_cycle(&mut input.events))
+    {
+        app.overlay.tab = neighboring_page(&app.overlay.pages, id, backwards).or(Some(id));
+    }
     let specs = app.registry.pages();
     egui::Frame::new()
         .fill(t.chrome)
@@ -1827,14 +1974,15 @@ fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Ve
                         ui.push_id(id, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
-                                if w::nav_tab(ui, t, &title, selected, 32.0).clicked() {
+                                let tab = w::nav_tab(ui, t, &title, selected, 32.0);
+                                if selected && app.overlay.registry_page != Some(id) {
+                                    tab.scroll_to_me(Some(Align::Center));
+                                }
+                                if tab.clicked() {
                                     app.overlay.tab = Some(id);
                                 }
                                 if w::icon_button_sized(ui, t, icons::X, t!("Close tab"), false, 0, 24.0).clicked() {
-                                    app.overlay.pages.retain(|tab| tab.id != id);
-                                    if selected {
-                                        app.overlay.tab = app.overlay.pages.last().map(|tab| tab.id);
-                                    }
+                                    close_page_tab(&mut app.overlay.pages, &mut app.overlay.tab, id);
                                 }
                             });
                         });
@@ -2650,4 +2798,129 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                 ui.add_space(6.0);
             }
         });
+}
+
+#[cfg(test)]
+mod overlay_return_tests {
+    use super::*;
+
+    fn key(key: Key, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat,
+            modifiers: if key == Key::Tab { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+        }
+    }
+
+    #[test]
+    fn back_prevents_chat_and_page_submit_in_either_order() {
+        for order in [[Key::Enter, Key::Escape], [Key::BrowserBack, Key::Enter]] {
+            let mut events = order.map(|k| key(k, false)).to_vec();
+            assert!(!prepare_overlay_return(&mut events, true, false));
+            assert!(matches!(events.as_slice(), [egui::Event::Key { key: Key::Escape, .. }]));
+        }
+        let mut text = vec![key(Key::B, false), key(Key::Enter, false)];
+        assert!(!prepare_overlay_return(&mut text, true, false));
+        assert_eq!(text.len(), 2);
+    }
+
+    #[test]
+    fn shift_tab_has_one_owner_and_repeat_is_not_back() {
+        for local in [true, false] {
+            let mut events = vec![key(Key::Tab, false)];
+            assert_eq!(prepare_overlay_return(&mut events, local, false), local);
+            assert!(events.is_empty());
+            events.extend([key(Key::Escape, false), key(Key::Tab, false), key(Key::Enter, false)]);
+            assert_eq!(prepare_overlay_return(&mut events, local, false), local);
+            assert!(events.is_empty());
+        }
+        let mut events = vec![key(Key::Escape, true), key(Key::Tab, true)];
+        assert!(!prepare_overlay_return(&mut events, true, false));
+        assert!(events.is_empty());
+        events.extend([key(Key::BrowserBack, false), key(Key::Escape, false)]);
+        assert!(!prepare_overlay_return(&mut events, true, false));
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn returning_to_game_drops_editor_focus_and_popup() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let id = egui::Id::unique("overlay-draft");
+            ui.memory_mut(|m| m.request_focus(id));
+            egui::Popup::open_id(ui.ctx(), id);
+            release_overlay_focus(ui.ctx(), false);
+            assert!(!ui.memory(|m| m.has_focus(id)));
+            assert!(egui::Popup::is_any_open(ui.ctx()));
+            release_overlay_focus(ui.ctx(), true);
+            assert!(!egui::Popup::is_any_open(ui.ctx()));
+        });
+    }
+
+    #[test]
+    fn page_close_keeps_background_selection_and_picks_neighbor() {
+        let mut pages = (1..=5).map(|id| PageTab { id, page: String::new(), arg: None }).collect();
+        let mut selected = Some(2);
+        for (close, expected) in [
+            (1, Some(2)), (2, Some(3)), (2, Some(3)), (3, Some(4)), (4, Some(5)), (5, None),
+        ] {
+            close_page_tab(&mut pages, &mut selected, close);
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn previous_page_does_not_toggle_and_yields_to_back() {
+        let pages = [3, 8, 10].map(|id| PageTab { id, page: String::new(), arg: None });
+        assert_eq!(neighboring_page(&pages, 3, true), Some(10));
+        assert_eq!(neighboring_page(&pages, 10, false), Some(3));
+        assert_eq!(neighboring_page(&[], 3, true), None);
+        let mut previous = key(Key::Tab, false);
+        if let egui::Event::Key { modifiers, .. } = &mut previous {
+            modifiers.ctrl = true;
+            modifiers.command = true;
+        }
+        let mut events = vec![previous.clone()];
+        assert!(!prepare_overlay_return(&mut events, true, false));
+        assert_eq!(page_cycle(&mut events), Some(true));
+        assert_eq!(page_cycle(&mut events), None);
+        let mut events = vec![previous, key(Key::Escape, false)];
+        assert!(!prepare_overlay_return(&mut events, true, false));
+        assert_eq!(page_cycle(&mut events), None);
+    }
+
+    #[test]
+    fn pinned_chat_ignores_final_submit_but_preserves_releases() {
+        let mut release = key(Key::Enter, false);
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        let mut events = vec![
+            key(Key::Enter, false), egui::Event::Text("fixture".into()),
+            egui::Event::Paste("fixture".into()), release, egui::Event::WindowFocused(false),
+        ];
+        discard_passive_keys(&mut events);
+        assert!(matches!(events.as_slice(), [
+            egui::Event::Key { pressed: false, .. }, egui::Event::WindowFocused(false),
+        ]));
+    }
+
+    #[test]
+    fn nested_back_is_consumed_once_before_overlay_exit() {
+        for (nested, child_consumed, close) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                events: vec![key(Key::BrowserBack, false), key(Key::Escape, false)],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                ui.input_mut(|i| prepare_overlay_return(&mut i.events, true, false));
+                if child_consumed {
+                    assert!(ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)));
+                }
+                assert_eq!(take_overlay_back(ui.ctx(), nested), close);
+                assert!(!take_overlay_back(ui.ctx(), false));
+            });
+        }
+    }
 }
