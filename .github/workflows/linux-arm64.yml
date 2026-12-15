@@ -44,6 +44,7 @@ jobs:
           python3 -I -B tools/odin3-core-coverage.py --check
           python3 -I -B tools/test_odin3_core_results.py
           python3 -I -B tools/test_odin3_test_target.py
+          python3 -I -B tools/test_odin3_guest_pair.py
           python3 -I -B tools/test_odin3_package_guide.py
           python3 -B tools/test_odin3_hdr_report.py
           python3 tools/test_odin3_scanout.py
@@ -268,11 +269,17 @@ jobs:
             upload_cannot_outgrow colliding_destinations_stop later_invalid_slot_blocks ordinary_upload_updates \
             interrupted_upload_requires partial_local_scan_cannot equal_cloud_and_replacement_card \
             changed_uncontested_slot same_path_on_replaced_volume feed:: server_updates_preserve \
-            shortcuts::tests:: steam_settings::tests::)
+            shortcuts::tests:: steam_settings::tests:: \
+            deleted_documents_slot known_documents_slot canonical_root_does_not_fold windows_cloud_keys_match \
+            deleted_slot_without_snapshot empty_queue_proof launch::odin_binding::tests:: launch::odin_wrapper::tests:: \
+            regions::tests:: localized_tool_labels_do_not_override manifest::audit::tests:: \
+            selected_copy_tests:: launch_cancellation_never_stops_another_game tracks_game_launching_and_playing_transitions \
+            launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
+            same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run)
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
-          checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_
+          checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_ ifaces::html_tests::
           checked aurora -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
             login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
             cloud_ownership layout_requests_and_editor_do_not_cross_login local_reset_only_invalidates \
@@ -300,7 +307,14 @@ jobs:
             linux_preview_distinguishes move_does_not_substitute_remaining_copy small_window_keeps_the_suggestion_list \
             group_chat::tests:: chat_render::tests:: image_preview_stays_in_its_viewport \
             reading_older_messages invite_lookup_never_polls group_invite_expiration member_search_cannot group_history_distinguishes \
-            active_payout_needs_complete news_reader_tracks_page_changes discovery_indices_agree
+            active_payout_needs_complete news_reader_tracks_page_changes discovery_indices_agree \
+            failed_delete_check_retires rename_is_not_blocked restore_waits_for_the_matching_game_only \
+            hub::achievements::tests:: overlay::achievement_notifications::tests:: returning_to_editor_needs_new_sale_review \
+            partial_fill_or_replacement_invalidates_cancel_review history_weights_do_not_invent_sales \
+            store_chart_handles_clock_rollback exact_partner_number_cannot_match_another_display_name \
+            family_preference_disconnect game_page_requests_family rejected_preferred_copy offline_once_ overlay_return_tests \
+            overlay_primary_button_does_not_stop_or_replace_the_current_game family_copy_ a_mismatched_layout_receipt \
+            keeping_the_current_layout_only_retires_the_displayed_request
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
