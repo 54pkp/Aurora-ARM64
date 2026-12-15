@@ -21,6 +21,50 @@ for ns in Gtk-4.0 WebKit-6.0 JavaScriptCore-6.0; do
         echo "Missing: $ns"
     fi
 done
+# Checking only gi.require_version misses dependencies of WebKit itself.
+# Resolve missing type libraries from Fedora during image assembly, before
+# booting the disconnected guest. Never consult the host's Python or profiles.
+probe_gi() {
+    setpriv --reuid 12121 --regid 12121 --clear-groups \
+        env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C GTK_A11Y=none \
+        /usr/bin/python3 -I -B - <<'PY'
+import gi
+import re
+import sys
+try:
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import GLib, Gtk, WebKit
+    assert Gtk.Window and WebKit.NetworkSession and WebKit.WebView
+except (ImportError, ValueError) as exc:
+    reason = str(exc)
+    missing = re.search(r"typelib file for namespace [^\w]([A-Za-z][A-Za-z0-9_]{0,48})[^\w], "
+                        r"version [^\w]([0-9]{1,2}[.][0-9]{1,2})[^\w] not found", reason, re.I)
+    if missing:
+        print(f"/usr/lib64/girepository-1.0/{missing[1]}-{missing[2]}.typelib")
+    elif "cairo" in reason.lower():
+        print("python3-gobject")
+    else:
+        print("Unresolved GI import:", type(exc).__name__,
+              [s for s in ("library", "typelib", "not found", "symbol", "WebKit", "Gtk", "Soup",
+                           "cairo", "Gst", "namespace", "version") if s in reason], file=sys.stderr)
+        raise SystemExit(2)
+PY
+}
+for attempt in 1 2 3 4 5; do
+    dep="$(probe_gi)"
+    if [[ -z "$dep" ]]; then break; fi
+    [[ "$dep" =~ ^/usr/lib64/girepository-1\.0/[a-zA-Z][a-zA-Z0-9_]*-[0-9]+\.[0-9]+\.typelib$ ||
+       "$dep" == python3-gobject ]]
+    echo "Required GI dependency: $dep"
+    dnf install -y --setopt=install_weak_deps=false --setopt=tsflags=nodocs "$dep"
+    rpm -q --whatprovides "$dep"
+done
+if [[ -n "$dep" ]]; then
+    dep="$(probe_gi)"
+    test -z "$dep"
+fi
+echo 'GTK and WebKit imported together'
 mkdir /vm
 mapfile -t kernels < <(rpm -ql kernel-core | grep '/vmlinuz$')
 test "${#kernels[@]}" -eq 1
