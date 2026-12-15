@@ -1,7 +1,8 @@
 //! The page can request a method on its own plugin, never select a Loader
 //! path, an identity or an authorization. Keep its lifetime tied to the tab.
 use super::super::{
-    bundle,
+    bundle::{self, Bundle},
+    grants,
     inventory::Plugin,
     loader::{
         self,
@@ -12,9 +13,13 @@ use super::super::{
 use super::{Action, Notice, Review};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::{Future, poll_fn},
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -24,6 +29,7 @@ use tokio::{
 };
 const REVIEW: Duration = Duration::from_secs(17);
 const PENDING: usize = 16;
+const DENIED_LIMIT: usize = 64;
 // Each additional question needs time on the one trusted input surface.
 // Bound the whole queue even under constant arrivals. The JS watchdog leaves
 // another 18 seconds to dispatch, run a 10 second Loader operation and reply.
@@ -31,6 +37,8 @@ const REVIEW_STEP: Duration = Duration::from_secs(5);
 const REVIEW_MAX: Duration = Duration::from_secs(92);
 const ENTRY_MAX: Duration = Duration::from_secs(110);
 const MAX_ID: u64 = (1 << 53) - 1;
+
+type CallFuture<'a> = Pin<Box<dyn Future<Output = (u64, Result<Value, loader::Failure>)> + Send + 'a>>;
 
 pub(super) struct Client {
     pub events: mpsc::Sender<Notice>,
@@ -61,6 +69,7 @@ struct Request {
 }
 struct Wait {
     until: Instant,
+    persistent: bool,
     req: Request,
 }
 #[derive(Default)]
@@ -68,6 +77,9 @@ struct Queue {
     last_id: u64,
     confirmed: u64,
     pending: BTreeMap<u64, Wait>,
+    // Requests explicitly denied in this open view. K06: the same method and
+    // exact arguments must not re-open a sheet until the plugin is reopened.
+    denied: VecDeque<(String, Vec<Value>)>,
 }
 impl Queue {
     fn id(&mut self, msg: &Value) -> R<u64> {
@@ -78,11 +90,47 @@ impl Queue {
         self.last_id = id;
         Ok(id)
     }
+    // Confirmations are numbered when the user decides, not when the Loader
+    // call starts, so dispatch order can be enforced by the caller.
+    fn next_approval(&mut self) -> (u64, Approval) {
+        self.confirmed += 1;
+        let seq = self.confirmed;
+        (seq, Approval::Confirmed(seq))
+    }
+    fn is_denied(&self, method: &str, args: &[Value]) -> bool {
+        self.denied.iter().any(|(m, a)| m == method && a.as_slice() == args)
+    }
+    fn deny(&mut self, method: &str, args: &[Value]) -> Vec<u64> {
+        if !self.is_denied(method, args) {
+            if self.denied.len() >= DENIED_LIMIT {
+                self.denied.pop_front();
+            }
+            self.denied.push_back((method.to_owned(), args.to_vec()));
+        }
+        let duplicates: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, w)| w.req.method == method && w.req.args.as_slice() == args)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &duplicates {
+            self.pending.remove(id);
+        }
+        duplicates
+    }
+    #[cfg(test)]
     fn ask(&mut self, req: Request, now: Instant) -> Option<Review> {
-        if self.pending.len() >= PENDING {
+        self.ask_with(req, now, false)
+    }
+    #[cfg(test)]
+    fn ask_with(&mut self, req: Request, now: Instant, persistent: bool) -> Option<Review> {
+        let pretty = reviewable(&req.args)?;
+        self.ask_checked(req, pretty, now, persistent)
+    }
+    fn ask_checked(&mut self, req: Request, pretty: String, now: Instant, persistent: bool) -> Option<Review> {
+        if self.pending.len() >= PENDING || self.is_denied(&req.method, &req.args) {
             return None;
         }
-        let pretty = reviewable(&req.args)?;
         let until = match self.pending.last_key_value() {
             None => now + REVIEW,
             Some((_, prior)) => (now + REVIEW).max(prior.until + REVIEW_STEP).min(now + REVIEW_MAX),
@@ -92,8 +140,9 @@ impl Queue {
             method: req.method.clone(),
             args: pretty,
             until,
+            persistent,
         };
-        self.pending.insert(req.id, Wait { req, until });
+        self.pending.insert(req.id, Wait { until, persistent, req });
         Some(review)
     }
     fn cancel(&mut self, msg: &Value) -> R<u64> {
@@ -106,11 +155,109 @@ impl Queue {
     }
     fn decide(&mut self, id: u64, allow: bool, now: Instant) -> Option<(Request, Option<Approval>)> {
         let wait = self.pending.remove(&id)?;
-        let approval = (allow && now < wait.until).then(|| {
-            self.confirmed += 1;
-            Approval::Confirmed(self.confirmed)
-        });
+        let approval = (allow && now < wait.until).then(|| self.next_approval().1);
         Some((wait.req, approval))
+    }
+    fn take_remember(&mut self, id: u64, now: Instant) -> Option<(Request, Option<(Instant, bool)>)> {
+        let wait = self.pending.remove(&id)?;
+        let fresh = (now < wait.until).then_some((wait.until, wait.persistent));
+        Some((wait.req, fresh))
+    }
+}
+
+// Confirmation tokens are also dispatch tickets. A token is reserved when the
+// user decides, but the Loader call starts only in token order, so a slow
+// "Always allow" save can never let a later approval overtake an earlier one.
+enum ApprovalSlot {
+    Pending,
+    Ready(Request, Approval),
+    Failed,
+}
+
+struct Approvals {
+    slots: BTreeMap<u64, ApprovalSlot>,
+    by_id: BTreeMap<u64, u64>,
+    next: u64,
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            next: 1,
+        }
+    }
+}
+
+impl Approvals {
+    fn reserve(&mut self, id: u64, seq: u64) {
+        debug_assert!(seq >= self.next && !self.slots.contains_key(&seq));
+        self.slots.insert(seq, ApprovalSlot::Pending);
+        self.by_id.insert(id, seq);
+    }
+    fn start(&mut self, id: u64, seq: u64, req: Request, approval: Approval) {
+        debug_assert!(seq >= self.next && !self.slots.contains_key(&seq));
+        self.slots.insert(seq, ApprovalSlot::Ready(req, approval));
+        self.by_id.insert(id, seq);
+    }
+    fn complete(&mut self, seq: u64, req: Request, approval: Approval) {
+        if matches!(self.slots.get(&seq), Some(ApprovalSlot::Pending)) {
+            self.slots.insert(seq, ApprovalSlot::Ready(req, approval));
+        }
+    }
+    // A token that was reserved but can never run must still occupy its slot
+    // so the dispatch barrier advances past it.
+    fn skip(&mut self, seq: u64) {
+        self.slots.insert(seq, ApprovalSlot::Failed);
+    }
+    fn cancel_id(&mut self, id: u64) -> bool {
+        let Some(seq) = self.by_id.remove(&id) else {
+            return false;
+        };
+        if !matches!(self.slots.get(&seq), Some(ApprovalSlot::Failed)) {
+            self.slots.insert(seq, ApprovalSlot::Failed);
+        }
+        true
+    }
+    fn cancel_matching(&mut self, method: &str, args: &[Value]) -> Vec<u64> {
+        let found: Vec<(u64, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(seq, slot)| match slot {
+                ApprovalSlot::Ready(req, _) if req.method == method && req.args.as_slice() == args => {
+                    Some((*seq, req.id))
+                }
+                _ => None,
+            })
+            .collect();
+        for (seq, id) in &found {
+            self.slots.insert(*seq, ApprovalSlot::Failed);
+            self.by_id.remove(id);
+        }
+        found.into_iter().map(|(_, id)| id).collect()
+    }
+    fn take_ready(&mut self) -> Option<(Request, Approval)> {
+        loop {
+            match self.slots.get(&self.next) {
+                None | Some(ApprovalSlot::Pending) => return None,
+                Some(ApprovalSlot::Failed) => {
+                    self.slots.remove(&self.next);
+                    self.next += 1;
+                }
+                Some(ApprovalSlot::Ready(..)) => {
+                    let slot = self.slots.remove(&self.next).expect("approval slot exists");
+                    self.next += 1;
+                    if let ApprovalSlot::Ready(req, approval) = slot {
+                        self.by_id.remove(&req.id);
+                        return Some((req, approval));
+                    }
+                }
+            }
+        }
+    }
+    fn pending_len(&self) -> usize {
+        self.slots.values().filter(|slot| !matches!(slot, ApprovalSlot::Failed)).count()
     }
 }
 
@@ -145,7 +292,7 @@ async fn reply(tx: &mpsc::Sender<Value>, id: u64, result: Result<Value, &'static
 // Keep the actual futures, not spawned tasks. Dropping one closes its
 // oneshot receiver immediately. The Loader worker skips queued calls with
 // closed receivers and checks again before sending a validated request.
-async fn completed<F: Future>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -> (u64, F::Output) {
+async fn completed<F: Future + ?Sized>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -> (u64, F::Output) {
     poll_fn(|cx| {
         for (&id, future) in calls.iter_mut() {
             if let Poll::Ready(answer) = future.as_mut().poll(cx) {
@@ -157,8 +304,9 @@ async fn completed<F: Future>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -> (u64, F
     .await
 }
 
-async fn rpc(session: &Session, req: Request, approval: Approval) -> Result<Value, loader::Failure> {
-    session.call(&req.method, req.args, approval).await
+fn rpc<'a>(session: &'a Session, req: Request, approval: Approval) -> CallFuture<'a> {
+    let id = req.id;
+    Box::pin(async move { (id, session.call(&req.method, req.args, approval).await) })
 }
 
 async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Failure> {
@@ -166,6 +314,244 @@ async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Fail
         None => std::future::pending().await,
         Some(s) => s.next_event().await,
     }
+}
+
+#[derive(Clone)]
+struct GrantState {
+    bundle: Arc<Bundle>,
+    fingerprint: String,
+    scope: grants::Scope,
+}
+
+struct ViewGen {
+    current: Arc<AtomicU64>,
+}
+
+impl ViewGen {
+    fn new() -> Self {
+        Self {
+            current: Arc::new(AtomicU64::new(1)),
+        }
+    }
+    fn active(&self) -> u64 {
+        self.current.load(Ordering::Acquire)
+    }
+    fn advance(&self) {
+        self.current.fetch_add(1, Ordering::AcqRel);
+    }
+    fn shared(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.current)
+    }
+}
+
+impl Drop for ViewGen {
+    fn drop(&mut self) {
+        self.advance();
+    }
+}
+
+// A permanent save is only valid while its review window, its view
+// generation, the host side of the channel and an explicit cancel flag all
+// still agree. Every check happens under the same lock that commits the file.
+#[derive(Clone)]
+struct SaveToken {
+    until: Instant,
+    events: mpsc::Sender<Notice>,
+    generation: Arc<AtomicU64>,
+    expected_gen: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SaveToken {
+    fn is_valid(&self) -> bool {
+        self.is_valid_at(Instant::now())
+    }
+
+    fn is_valid_at(&self, now: Instant) -> bool {
+        now < self.until
+            && !self.events.is_closed()
+            && self.generation.load(Ordering::Acquire) == self.expected_gen
+            && !self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+enum CheckOutcome {
+    Allowed,
+    Ask,
+    Invalidated,
+}
+
+enum SaveOutcome {
+    Saved { created: bool },
+    Failed,
+    Invalidated,
+    Revoked,
+    Stale,
+}
+
+enum GrantOp {
+    Check {
+        req: Request,
+        pretty: String,
+        generation: u64,
+        outcome: CheckOutcome,
+    },
+    Save {
+        req: Request,
+        deadline: Instant,
+        generation: u64,
+        outcome: SaveOutcome,
+        grant: GrantState,
+        seq: u64,
+        approval: Approval,
+    },
+}
+
+// Runs off the UI thread: recompute the verified content fingerprint and look
+// up an exact saved record. The page never supplies the fingerprint or owner.
+#[allow(clippy::too_many_arguments)]
+fn check_grant(
+    grant: GrantState,
+    req: Request,
+    pretty: String,
+    expected_gen: u64,
+    cancelled: Arc<AtomicBool>,
+    events: mpsc::Sender<Notice>,
+    generation: Arc<AtomicU64>,
+) -> Pin<Box<dyn Future<Output = GrantOp> + Send>> {
+    let mut guard = CancelOnDrop::new(Arc::clone(&cancelled));
+    Box::pin(async move {
+        let method = req.method.clone();
+        let args = req.args.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            if events.is_closed()
+                || cancelled.load(Ordering::Acquire)
+                || generation.load(Ordering::Acquire) != expected_gen
+            {
+                CheckOutcome::Ask
+            } else if grant.bundle.grant_fingerprint().as_deref() != Some(grant.fingerprint.as_str()) {
+                CheckOutcome::Invalidated
+            } else if grant.scope.allowed(&method, &args) {
+                CheckOutcome::Allowed
+            } else {
+                CheckOutcome::Ask
+            }
+        })
+        .await
+        .unwrap_or(CheckOutcome::Invalidated);
+        guard.disarm();
+        GrantOp::Check {
+            req,
+            pretty,
+            generation: expected_gen,
+            outcome,
+        }
+    })
+}
+
+// Runs off the UI thread: verify the fingerprint, capture the revocation epoch
+// the user approved against, and commit only if the token is still valid at
+// the final check immediately before the atomic rename.
+#[allow(clippy::too_many_arguments)]
+fn save_grant(
+    grant: GrantState,
+    req: Request,
+    approval: Approval,
+    seq: u64,
+    token: SaveToken,
+    basis: u64,
+    deadline: Instant,
+) -> Pin<Box<dyn Future<Output = GrantOp> + Send>> {
+    let mut guard = CancelOnDrop::new(Arc::clone(&token.cancelled));
+    let expected_gen = token.expected_gen;
+    let rollback = grant.clone();
+    Box::pin(async move {
+        let method = req.method.clone();
+        let args = req.args.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            if !token.is_valid() {
+                return SaveOutcome::Revoked;
+            }
+            if grant.bundle.grant_fingerprint().as_deref() != Some(grant.fingerprint.as_str()) {
+                return SaveOutcome::Invalidated;
+            }
+            if !token.is_valid() {
+                return SaveOutcome::Revoked;
+            }
+            match grant.scope.remember(&method, &args, basis, || token.is_valid()) {
+                Ok(grants::Saved::Added) => {
+                    // A close/revoke can race the last check before rename.
+                    // If the view or deadline went away after the commit, undo
+                    // the record so nothing survives an invalidated approval.
+                    if token.is_valid() {
+                        SaveOutcome::Saved { created: true }
+                    } else {
+                        let _ = grant.scope.revoke_method(&method, &args);
+                        SaveOutcome::Revoked
+                    }
+                }
+                Ok(grants::Saved::Existing) => {
+                    if token.is_valid() {
+                        SaveOutcome::Saved { created: false }
+                    } else {
+                        SaveOutcome::Revoked
+                    }
+                }
+                Err(grants::RememberError::Stale) => SaveOutcome::Stale,
+                Err(grants::RememberError::Failed) => {
+                    if !token.is_valid() {
+                        SaveOutcome::Revoked
+                    } else {
+                        SaveOutcome::Failed
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(SaveOutcome::Failed);
+        guard.disarm();
+        GrantOp::Save {
+            req,
+            deadline,
+            generation: expected_gen,
+            outcome,
+            grant: rollback,
+            seq,
+            approval,
+        }
+    })
+}
+
+// Roll back a record this approval created when the Loader call cannot run.
+async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> bool {
+    let grant = grant.clone();
+    let method = method.to_owned();
+    let args = args.to_vec();
+    tokio::task::spawn_blocking(move || grant.scope.revoke_method(&method, &args))
+        .await
+        .unwrap_or(false)
 }
 
 pub(super) async fn run(
@@ -176,9 +562,11 @@ pub(super) async fn run(
     size: [u32; 2],
     mut actions: mpsc::Receiver<Action>,
     client: &Client,
+    owner: Option<u64>,
 ) -> R<()> {
+    let owner = owner.filter(|&id| id != 0 && !fixture);
     let copy = plugin.clone();
-    let (mut bundle, mut info) = tokio::task::spawn_blocking(move || {
+    let (mut bundle, mut info, grant) = tokio::task::spawn_blocking(move || {
         if !fixture {
             services::extend(&mut info);
             if let Some(view) = preview {
@@ -186,7 +574,15 @@ pub(super) async fn run(
             }
         }
         let source = bundle::load(&copy).map_err(|_| Fault::Source)?;
-        Ok::<_, Fault>((source, info))
+        // Verify the host's own content fingerprint and native plugin identity
+        // before offering or replaying any permanent permission. The page's
+        // claims about its name, version or permissions are never consulted.
+        let grant = owner.and_then(|owner| {
+            let fingerprint = source.grant_fingerprint()?;
+            let scope = grants::scope(owner, &copy, &fingerprint)?;
+            Some((fingerprint, scope))
+        });
+        Ok::<_, Fault>((source, info, grant))
     })
     .await
     .map_err(|_| Fault::Source)??;
@@ -213,6 +609,11 @@ pub(super) async fn run(
     info["readOnly"] = Value::Bool(plugin.name == "Odin3 NPU Power");
     let mut data = info.clone();
     data["source"] = Value::String(std::mem::take(&mut bundle.source));
+    let grants = grant.map(|(fingerprint, scope)| GrantState {
+        bundle: Arc::new(bundle),
+        fingerprint,
+        scope,
+    });
     let mut boot = json!({"action":"boot","width":size[0],"height":size[1],"data":null});
     boot["data"] = data;
     let (write, reader) = mpsc::channel(32);
@@ -224,7 +625,7 @@ pub(super) async fn run(
     let result = tokio::select! {
         biased;
         _=client.events.closed()=>Ok(()),
-        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive)=>result,
+        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive, grants)=>result,
     };
     drop(write);
     drop(receive);
@@ -238,15 +639,22 @@ pub(super) async fn run(
     result
 }
 
-async fn serve(
-    session: Option<&Session>,
+async fn serve<'a>(
+    session: Option<&'a Session>,
     info: &Value,
     client: &Client,
     actions: &mut mpsc::Receiver<Action>,
     write: &mpsc::Sender<Value>,
     receive: &mut mpsc::Receiver<renderer::Event>,
+    mut grants: Option<GrantState>,
 ) -> R<()> {
-    let mut calls = BTreeMap::new();
+    let view_gen = ViewGen::new();
+    let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
+    let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut next_call = 0_u64;
+    let mut approvals = Approvals::default();
+    let mut grant_ops: BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>> = BTreeMap::new();
+    let mut grant_meta: BTreeMap<u64, (String, Vec<Value>, Arc<AtomicBool>)> = BTreeMap::new();
     let mut requests = Queue::default();
     let mut start = Instant::now() + renderer::mount_timeout();
     let mut entry_waited = false;
@@ -257,6 +665,18 @@ async fn serve(
         if client.events.is_closed() {
             return Ok(());
         }
+        // Dispatch confirmed approvals strictly in decision order. A later
+        // approval waits while an earlier one is still saving, never overtakes it.
+        if let Some(s) = session {
+            while calls.len() < PENDING {
+                let Some((req, approval)) = approvals.take_ready() else {
+                    break;
+                };
+                next_call += 1;
+                call_ids.insert(req.id, next_call);
+                calls.insert(next_call, rpc(s, req, approval));
+            }
+        }
         let first = requests.pending.first_key_value().map(|(id, w)| (*id, w.until));
         let deadline = first.map_or(start, |(_, d)| d);
         // Process a cancellation already in the bounded renderer queue before
@@ -264,7 +684,7 @@ async fn serve(
         let can_dispatch = receive.is_empty();
         tokio::select! {
             _=client.events.closed()=>return Ok(()),
-            _=sleep_until(start.into()), if !mounted||!painted =>return Err(Fault::Renderer),
+            _=sleep_until(start.into()), if !mounted||!painted=>return Err(Fault::Renderer),
             _=sleep_until(deadline.into()), if first.is_some()=>{
                 if let Some((id,_))=first{
                     requests.pending.remove(&id);
@@ -278,11 +698,112 @@ async fn serve(
                     Some(Action::Page(value))=>send(write,value).await?,
                     Some(Action::Decide(id,allow))=>{
                         if client.events.is_closed(){return Ok(())}
-                        if let Some((req,approval))=requests.decide(id,allow,Instant::now()){
-                            match (session,approval){
-                                (Some(s),Some(a)) if calls.len()<PENDING=>{calls.insert(id,Box::pin(rpc(s,req,a)));},
-                                _=>reply(write,id,Err("Not approved")).await?,
+                        if allow {
+                            if let Some((req,approval))=requests.decide(id,true,Instant::now()){
+                                if let Some(a @ Approval::Confirmed(seq))=approval{
+                                    if session.is_some(){
+                                        approvals.start(req.id,seq,req,a);
+                                    }else{
+                                        approvals.skip(seq);
+                                        reply(write,id,Err("Not approved")).await?;
+                                    }
+                                }else{
+                                    reply(write,id,Err("Not approved")).await?;
+                                }
                             }
+                        } else if let Some((req,_))=requests.decide(id,false,Instant::now()){
+                            // Explicit denial suppresses identical requests in this
+                            // view and cancels anything identical still waiting to
+                            // dispatch (queued approvals, grant checks, saves).
+                            let duplicates=requests.deny(&req.method,&req.args);
+                            let mut reply_ids=approvals.cancel_matching(&req.method,&req.args);
+                            let op_keys: Vec<u64>=grant_meta
+                                .iter()
+                                .filter(|(_,(m,a,_))| m==&req.method && a.as_slice()==req.args.as_slice())
+                                .map(|(&op_id,_)| op_id)
+                                .collect();
+                            for op_id in op_keys{
+                                if let Some((_,_,cancelled))=grant_meta.remove(&op_id){
+                                    cancelled.store(true,Ordering::Release);
+                                }
+                                grant_ops.remove(&op_id);
+                                approvals.cancel_id(op_id);
+                                if !reply_ids.contains(&op_id){reply_ids.push(op_id);}
+                            }
+                            reply_ids.sort_unstable();
+                            reply_ids.dedup();
+                            // A concurrent Always allow for the same request may
+                            // already have committed. Explicit denial must win, so
+                            // commit the cleanup revocation before acknowledging
+                            // the denial; a save still in flight has already been
+                            // cancelled and cannot recreate the record afterwards.
+                            if let Some(grant)=grants.clone(){
+                                let (method,args)=(req.method.clone(),req.args.clone());
+                                let _=revoke_saved(&grant,&method,&args).await;
+                            }
+                            reply(write,id,Err("Not approved")).await?;
+                            for rid in reply_ids{
+                                if rid!=id{reply(write,rid,Err("Not approved")).await?;}
+                            }
+                            for dup_id in duplicates{
+                                client.post(Notice::Expired(dup_id))?;
+                                reply(write,dup_id,Err("Not approved")).await?;
+                            }
+                        }
+                    }
+                    Some(Action::Remember(id))=>{
+                        if client.events.is_closed(){return Ok(())}
+                        if let Some((req,fresh))=requests.take_remember(id,Instant::now()){
+                            let Some((deadline,persistent))=fresh else{
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            };
+                            if !persistent{
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            }
+                            let Some(grant)=grants.clone() else{
+                                client.post(Notice::SaveFailed)?;
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            };
+                            let Some(s)=session else{
+                                client.post(Notice::SaveFailed)?;
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            };
+                            if s.access(&req.method,&req.args)!=Access::Confirm
+                                || reviewable(&req.args).is_none()
+                                || requests.is_denied(&req.method,&req.args)
+                                || !grant.scope.bindable(&req.method,&req.args)
+                            {
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            }
+                            if calls.len()+approvals.pending_len()>=PENDING{
+                                reply(write,id,Err("Too many outstanding calls")).await?;
+                                continue;
+                            }
+                            // Freeze the revocation epoch the user is approving
+                            // against. A revoke that commits while this save is
+                            // hashing makes the save fail instead of resurrecting.
+                            let Some(basis)=grant.scope.epoch() else{
+                                client.post(Notice::SaveFailed)?;
+                                reply(write,id,Err("Not approved")).await?;
+                                continue;
+                            };
+                            let (seq,approval)=requests.next_approval();
+                            approvals.reserve(id,seq);
+                            let cancelled=Arc::new(AtomicBool::new(false));
+                            let token=SaveToken{
+                                until:deadline,
+                                events:client.events.clone(),
+                                generation:view_gen.shared(),
+                                expected_gen:view_gen.active(),
+                                cancelled:Arc::clone(&cancelled),
+                            };
+                            grant_meta.insert(id,(req.method.clone(),req.args.clone(),cancelled));
+                            grant_ops.insert(id,save_grant(grant,req,approval,seq,token,basis,deadline));
                         }
                     }
                 }
@@ -291,8 +812,99 @@ async fn serve(
                 let event=event.map_err(Fault::Loader)?;
                 send(write,json!({"action":"emit","data":event})).await?;
             }
-            (id,answer)=completed(&mut calls), if can_dispatch && !calls.is_empty()=>{
-                calls.remove(&id);
+            (id,op)=completed(&mut grant_ops), if can_dispatch && !grant_ops.is_empty()=>{
+                grant_ops.remove(&id);
+                grant_meta.remove(&id);
+                if client.events.is_closed(){
+                    if let GrantOp::Save{outcome:SaveOutcome::Saved{created:true},grant,req,..}=&op{
+                        let _=revoke_saved(grant,&req.method,&req.args).await;
+                    }
+                    return Ok(());
+                }
+                match op{
+                    GrantOp::Check{req,pretty,generation,outcome}=>{
+                        let request_id=req.id;
+                        if requests.is_denied(&req.method,&req.args){
+                            reply(write,request_id,Err("Not approved")).await?;
+                            continue;
+                        }
+                        if matches!(outcome,CheckOutcome::Invalidated)&&grants.take().is_some(){
+                            view_gen.advance();
+                        }
+                        let fresh_gen=grants.is_some()&&generation==view_gen.active();
+                        match outcome{
+                            CheckOutcome::Allowed if fresh_gen=>match session{
+                                Some(s) if s.access(&req.method,&req.args)==Access::Confirm=>{
+                                    if calls.len()+approvals.pending_len()>=PENDING{
+                                        reply(write,request_id,Err("Too many outstanding calls")).await?;
+                                    }else{
+                                        let (seq,approval)=requests.next_approval();
+                                        approvals.start(request_id,seq,req,approval);
+                                    }
+                                }
+                                _=>reply(write,request_id,Err("Not approved")).await?,
+                            },
+                            CheckOutcome::Allowed|CheckOutcome::Ask|CheckOutcome::Invalidated=>{
+                                let persistent=fresh_gen;
+                                if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),persistent){
+                                    // An async plugin may await a reviewed call in its entry point.
+                                    // Allow a single extension, bounded by the JS RPC deadline.
+                                    if !mounted && !entry_waited {
+                                        start=Instant::now()+ENTRY_MAX;
+                                        entry_waited=true;
+                                    }
+                                    client.post(Notice::Ask(review))?;
+                                }else{
+                                    reply(write,request_id,Err("Cannot review this request")).await?;
+                                }
+                            }
+                        }
+                    }
+                    GrantOp::Save{req,deadline,generation,outcome,grant,seq,approval}=>{
+                        let request_id=req.id;
+                        if matches!(outcome,SaveOutcome::Invalidated)&&grants.take().is_some(){
+                            view_gen.advance();
+                        }
+                        let fresh_gen=grants.is_some()&&generation==view_gen.active();
+                        match outcome{
+                            SaveOutcome::Saved{created}=>{
+                                let expired=Instant::now()>=deadline;
+                                let denied=requests.is_denied(&req.method,&req.args);
+                                let session_ok=session.is_some_and(|s| s.access(&req.method,&req.args)==Access::Confirm);
+                                if !fresh_gen||expired||denied||!session_ok{
+                                    // Nothing may survive an approval that can no
+                                    // longer run. Only undo a record we created.
+                                    if created{
+                                        let _=revoke_saved(&grant,&req.method,&req.args).await;
+                                    }
+                                    approvals.cancel_id(request_id);
+                                    if !denied&&!client.events.is_closed(){
+                                        let _=client.post(Notice::SaveFailed);
+                                    }
+                                    reply(write,request_id,Err("Not approved")).await?;
+                                }else{
+                                    approvals.complete(seq,req,approval);
+                                }
+                            }
+                            SaveOutcome::Failed|SaveOutcome::Stale|SaveOutcome::Invalidated=>{
+                                approvals.cancel_id(request_id);
+                                client.post(Notice::SaveFailed)?;
+                                reply(write,request_id,Err("Not approved")).await?;
+                            }
+                            SaveOutcome::Revoked=>{
+                                approvals.cancel_id(request_id);
+                                if fresh_gen&&!client.events.is_closed(){
+                                    let _=client.post(Notice::SaveFailed);
+                                }
+                                reply(write,request_id,Err("Not approved")).await?;
+                            }
+                        }
+                    }
+                }
+            }
+            (seq,(id,answer))=completed(&mut calls), if can_dispatch && !calls.is_empty()=>{
+                calls.remove(&seq);
+                call_ids.remove(&id);
                 let result=match answer{
                     Ok(v)=>Ok(v),
                     Err(loader::Failure::Timeout)=>Err("Plugin timed out. Check the result before retrying."),
@@ -327,7 +939,12 @@ async fn serve(
                     Some("keyboard")=>client.post(Notice::Keyboard(msg))?,
                     Some("cancel")=>{
                         let id=requests.cancel(&msg)?;
-                        calls.remove(&id);
+                        if let Some(seq)=call_ids.remove(&id){calls.remove(&seq);}
+                        if let Some((_,_,cancelled))=grant_meta.remove(&id){
+                            cancelled.store(true,Ordering::Release);
+                        }
+                        grant_ops.remove(&id);
+                        approvals.cancel_id(id);
                         client.post(Notice::Expired(id))?;
                     }
                     Some("service")=>{
@@ -352,9 +969,38 @@ async fn serve(
                         let req=Request{id,method,args};
                         match s.access(&req.method,&req.args){
                             Access::Denied=>reply(write,id,Err("Permission denied")).await?,
-                            Access::ReadOnly=>{calls.insert(id,Box::pin(rpc(s,req,Approval::Automatic)));},
+                            Access::ReadOnly=>{
+                                next_call+=1;
+                                call_ids.insert(id,next_call);
+                                calls.insert(next_call,rpc(s,req,Approval::Automatic));
+                            },
                             Access::Confirm=>{
-                                if let Some(review)=requests.ask(req,Instant::now()){
+                                if requests.is_denied(&req.method,&req.args){
+                                    reply(write,id,Err("Not approved")).await?;
+                                    continue;
+                                }
+                                let Some(pretty)=reviewable(&req.args) else{
+                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    continue;
+                                };
+                                if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
+                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    continue;
+                                }
+                                let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
+                                if let Some(grant)=grantable{
+                                    let cancelled=Arc::new(AtomicBool::new(false));
+                                    grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
+                                    grant_ops.insert(id,check_grant(
+                                        grant,
+                                        req,
+                                        pretty,
+                                        view_gen.active(),
+                                        cancelled,
+                                        client.events.clone(),
+                                        view_gen.shared(),
+                                    ));
+                                }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false){
                                     // An async plugin may await a reviewed call in its entry point.
                                     // Allow a single extension, bounded by the JS RPC deadline.
                                     if !mounted && !entry_waited {
@@ -362,7 +1008,7 @@ async fn serve(
                                         entry_waited=true;
                                     }
                                     client.post(Notice::Ask(review))?;
-                                } else {
+                                }else{
                                     reply(write,id,Err("Cannot review this request")).await?;
                                 }
                             }
@@ -490,5 +1136,219 @@ mod tests {
         assert!(reviewable(&[json!("x".repeat(512))]).is_none());
         assert!(reviewable(&[json!("\u{202e}ok")]).is_none());
         assert_eq!(reviewable(&[json!("画面")]).unwrap(), r#"["画面"]"#);
+    }
+
+    #[test]
+    fn repeat_denial_suppresses_duplicates_and_resets_on_new_queue() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let make = |id, method: &str, arg: i32| Request {
+            id,
+            method: method.into(),
+            args: vec![json!(arg)],
+        };
+        assert!(q.ask(make(1, "poll", 1), now).is_some());
+        assert!(q.ask(make(2, "poll", 1), now).is_some());
+        assert!(q.ask(make(3, "poll", 2), now).is_some());
+        assert!(q.ask(make(4, "other", 1), now).is_some());
+        assert!(q.ask(make(5, "poll", 1), now).is_some());
+
+        let (denied_req, approval) = q.decide(1, false, now).unwrap();
+        assert!(approval.is_none());
+        assert_eq!(q.deny(&denied_req.method, &denied_req.args), vec![2, 5]);
+        assert!(q.is_denied("poll", &[json!(1)]));
+        assert!(q.decide(2, true, now).is_none());
+        assert!(q.decide(5, true, now).is_none());
+        assert!(q.ask(make(6, "poll", 1), now).is_none());
+
+        // Different args or method remain reviewable and approvable.
+        assert!(q.decide(3, true, now).unwrap().1.is_some());
+        assert!(q.decide(4, true, now).unwrap().1.is_some());
+        assert!(q.ask(make(7, "poll", 2), now).is_some());
+        assert!(q.ask(make(8, "other", 1), now).is_some());
+
+        // Fresh reopen (new Queue) resets denials; only then is the same request
+        // reviewable again, and it still requires an explicit approval.
+        let mut reopened = Queue::default();
+        assert!(!reopened.is_denied("poll", &[json!(1)]));
+        assert!(reopened.ask(make(1, "poll", 1), now).is_some());
+    }
+
+    #[test]
+    fn repeat_denial_table_is_bounded() {
+        let mut q = Queue::default();
+        for i in 0..(DENIED_LIMIT + 5) {
+            assert!(q.deny("poll", &[json!(i)]).is_empty());
+        }
+        assert_eq!(q.denied.len(), DENIED_LIMIT);
+        assert!(!q.is_denied("poll", &[json!(0)]));
+        assert!(!q.is_denied("poll", &[json!(4)]));
+        assert!(q.is_denied("poll", &[json!(5)]));
+        assert!(q.is_denied("poll", &[json!(DENIED_LIMIT + 4)]));
+    }
+
+    #[test]
+    fn approval_sequence_is_shared_by_remember_once_and_replay() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+
+        // Saved-grant replay consumes sequence 1.
+        let (seq, approval) = q.next_approval();
+        assert_eq!(seq, 1);
+        assert!(matches!(approval, Approval::Confirmed(1)));
+
+        // One-shot approval consumes sequence 2.
+        let one_shot = q.ask_with(req(1), now, false).unwrap();
+        assert!(!one_shot.persistent);
+        assert!(matches!(q.decide(1, true, now).unwrap().1, Some(Approval::Confirmed(2))));
+
+        // Rememberable review returns a fresh deadline and persistent=true; the
+        // caller reserves sequence 3 when the user clicks Always allow.
+        let review = q.ask_with(req(2), now, true).unwrap();
+        assert!(review.persistent);
+        let (_, fresh) = q.take_remember(2, now).unwrap();
+        assert_eq!(fresh, Some((review.until, true)));
+        let (seq, approval) = q.next_approval();
+        assert_eq!(seq, 3);
+        assert!(matches!(approval, Approval::Confirmed(3)));
+        assert!(q.take_remember(2, now).is_none());
+
+        // Expired remember request is rejected; non-persistent review reports persistent=false.
+        let expired = q.ask_with(req(3), now, true).unwrap();
+        assert_eq!(q.take_remember(3, expired.until).unwrap().1, None);
+        let non_persistent = q.ask_with(req(4), now, false).unwrap();
+        assert_eq!(q.take_remember(4, now).unwrap().1, Some((non_persistent.until, false)));
+    }
+
+    #[test]
+    fn approvals_dispatch_in_approval_order_even_when_saves_finish_out_of_order() {
+        let mut a = Approvals::default();
+        // Review #1 (Always allow, seq 1) is still saving; review #2 (Allow once,
+        // seq 2) is already approved; review #3 (Always allow, seq 3) is saving.
+        a.reserve(11, 1);
+        a.start(21, 2, req(21), Approval::Confirmed(2));
+        a.reserve(31, 3);
+        // Nothing may overtake the pending first approval.
+        assert!(a.take_ready().is_none());
+
+        // #1 commits after #2 was approved; dispatch order is still 1, 2.
+        a.complete(1, req(11), Approval::Confirmed(1));
+        let (first, approval) = a.take_ready().unwrap();
+        assert_eq!(first.id, 11);
+        assert!(matches!(approval, Approval::Confirmed(1)));
+        let (second, _) = a.take_ready().unwrap();
+        assert_eq!(second.id, 21);
+        // #3 was cancelled while still saving: it is skipped, never dispatched.
+        a.cancel_id(31);
+        assert!(a.take_ready().is_none());
+        assert_eq!(a.pending_len(), 0);
+
+        // Out-of-order save completions still respect the barrier.
+        let mut b = Approvals::default();
+        b.reserve(10, 1);
+        b.reserve(20, 2);
+        b.complete(2, req(20), Approval::Confirmed(2));
+        assert!(b.take_ready().is_none());
+        b.complete(1, req(10), Approval::Confirmed(1));
+        assert_eq!(b.take_ready().unwrap().0.id, 10);
+        assert_eq!(b.take_ready().unwrap().0.id, 20);
+    }
+
+    #[test]
+    fn denying_identical_request_cancels_waiting_approvals_only() {
+        let mut a = Approvals::default();
+        a.reserve(1, 1);
+        a.start(
+            2,
+            2,
+            Request {
+                id: 2,
+                method: "set_x".into(),
+                args: vec![json!(1)],
+            },
+            Approval::Confirmed(2),
+        );
+        a.start(
+            3,
+            3,
+            Request {
+                id: 3,
+                method: "set_y".into(),
+                args: vec![json!(1)],
+            },
+            Approval::Confirmed(3),
+        );
+        assert_eq!(a.cancel_matching("set_x", &[json!(1)]), vec![2]);
+        a.complete(1, req(1), Approval::Confirmed(1));
+        // The matching approval is gone; the unrelated one still dispatches.
+        assert_eq!(a.take_ready().unwrap().0.id, 1);
+        assert_eq!(a.take_ready().unwrap().0.id, 3);
+    }
+
+    #[test]
+    fn save_token_revokes_on_deadline_close_generation_and_drop() {
+        let now = Instant::now();
+        let until = now + REVIEW;
+        let view_gen = ViewGen::new();
+        let (tx, rx) = mpsc::channel::<Notice>(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let token = SaveToken {
+            until,
+            events: tx.clone(),
+            generation: view_gen.shared(),
+            expected_gen: view_gen.active(),
+            cancelled: Arc::clone(&cancelled),
+        };
+        assert!(token.is_valid_at(now));
+        assert!(token.is_valid_at(until - Duration::from_nanos(1)));
+        assert!(!token.is_valid_at(until));
+
+        // Disarmed guard does not revoke; armed guard revokes on drop.
+        {
+            let mut guard = CancelOnDrop::new(Arc::clone(&cancelled));
+            guard.disarm();
+        }
+        assert!(token.is_valid_at(now));
+        {
+            let _guard = CancelOnDrop::new(Arc::clone(&cancelled));
+        }
+        assert!(!token.is_valid_at(now));
+
+        // Generation advance and ViewGen drop revoke pending tokens.
+        let fresh_cancel = Arc::new(AtomicBool::new(false));
+        let token2 = SaveToken {
+            until,
+            events: tx.clone(),
+            generation: view_gen.shared(),
+            expected_gen: view_gen.active(),
+            cancelled: Arc::clone(&fresh_cancel),
+        };
+        assert!(token2.is_valid_at(now));
+        view_gen.advance();
+        assert!(!token2.is_valid_at(now));
+
+        let token3 = SaveToken {
+            until,
+            events: tx.clone(),
+            generation: view_gen.shared(),
+            expected_gen: view_gen.active(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(token3.is_valid_at(now));
+        drop(view_gen);
+        assert!(!token3.is_valid_at(now));
+
+        // Closing the Notice receiver revokes even if generation and cancel flag are untouched.
+        let view_gen2 = ViewGen::new();
+        let token4 = SaveToken {
+            until,
+            events: tx,
+            generation: view_gen2.shared(),
+            expected_gen: view_gen2.active(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(token4.is_valid_at(now));
+        drop(rx);
+        assert!(!token4.is_valid_at(now));
     }
 }

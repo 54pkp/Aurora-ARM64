@@ -4,6 +4,7 @@
 mod bundle;
 mod collection_preview;
 mod context;
+mod grants;
 mod host;
 mod inventory;
 mod loader;

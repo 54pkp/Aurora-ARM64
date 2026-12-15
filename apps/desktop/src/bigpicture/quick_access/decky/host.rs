@@ -20,17 +20,20 @@ use ui::{Theme, icons, widgets as w};
 enum Action {
     Page(Value),
     Decide(u64, bool),
+    Remember(u64),
 }
 struct Review {
     id: u64,
     method: String,
     args: String,
     until: Instant,
+    persistent: bool,
 }
 enum Notice {
     Ask(Review),
     Expired(u64),
     Warning(bool),
+    SaveFailed,
     Keyboard(Value),
     Back,
     Failure(Fault),
@@ -46,6 +49,7 @@ pub(super) struct Host {
     size: [u32; 2],
     socket_warning: bool,
     warning: bool,
+    save_failed: bool,
     read_only: bool,
     fixture: bool,
     language: String,
@@ -95,6 +99,11 @@ fn local_preview(
     }
     super::collection_preview::Preview::for_view(owner, Some(approved_owner), name)
 }
+
+fn grant_owner(owner: u64, logged_in: bool, isolated: bool) -> Option<u64> {
+    (!isolated && logged_in && owner != 0).then_some(owner)
+}
+
 impl Host {
     pub(super) fn start(
         f: &mut Frame<'_>,
@@ -104,13 +113,10 @@ impl Host {
         fixture: bool,
         disclosure: Option<(u64, &str, &str)>,
     ) -> Self {
-        let preview = local_preview(
-            plugin,
-            f.app.state.steam_id,
-            f.app.state.phase == client::state::Phase::LoggedIn,
-            fixture || f.app.demo,
-            disclosure,
-        );
+        let logged_in = f.app.state.phase == client::state::Phase::LoggedIn;
+        let isolated = fixture || f.app.demo;
+        let owner = grant_owner(f.app.state.steam_id, logged_in, isolated);
+        let preview = local_preview(plugin, f.app.state.steam_id, logged_in, isolated, disclosure);
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
         let read_only = plugin.name == "Odin3 NPU Power";
         let language = info["language"].as_str().unwrap_or_default().to_owned();
@@ -124,7 +130,7 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         f.app._rt.spawn(async move {
-            if let Err(fault) = runtime::run(plugin, info, preview, fixture, size, recv, &client).await {
+            if let Err(fault) = runtime::run(plugin, info, preview, fixture, size, recv, &client, owner).await {
                 let _ = client.post(Notice::Failure(fault));
             }
             client.ctx.request_repaint();
@@ -140,6 +146,7 @@ impl Host {
             size,
             socket_warning: false,
             warning: false,
+            save_failed: false,
             read_only,
             fixture,
             language,
@@ -180,6 +187,19 @@ impl Host {
     fn decide(&mut self, allow: bool) {
         if let Some(r) = self.reviews.pop_front() {
             self.send(Action::Decide(r.id, allow && r.until > Instant::now()));
+        }
+        self.gesture = None;
+    }
+    // "Always allow" is only offered for a review the runtime marked as
+    // bindable. Re-check the local deadline and fall back to a plain denial
+    // (never a silent one-shot approval) if the sheet has already expired.
+    fn remember(&mut self) {
+        if let Some(r) = self.reviews.pop_front() {
+            if r.persistent && r.until > Instant::now() {
+                self.send(Action::Remember(r.id));
+            } else {
+                self.send(Action::Decide(r.id, false));
+            }
         }
         self.gesture = None;
     }
@@ -295,6 +315,7 @@ impl Host {
                     self.socket_warning |= socket;
                     self.warning = true;
                 }
+                Notice::SaveFailed => self.save_failed = true,
                 Notice::Keyboard(v) => self.keyboard_request(v),
             }
         }
@@ -369,18 +390,31 @@ impl Host {
     }
 
     fn review(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
-        let review = self.reviews.front()?;
+        self.review_sheet(
+            rows,
+            &plugin.name,
+            plugin.version.as_deref().unwrap_or(""),
+            plugin.root,
+        )
+    }
+
+    // The sheet is the only trusted place where a permanent permission can be
+    // created. It shows the full method and arguments, keeps Deny as the
+    // default focus, and never activates on a held/repeated Enter or Space.
+    fn review_sheet(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
+        let (id, until, persistent, text) = {
+            let review = self.reviews.front()?;
+            (review.id, review.until, review.persistent, format!("{}\n{}", review.method, review.args))
+        };
         rows.heading(t!("Plugin request"));
-        rows.note(&t!(
-            "{name} · {version}",
-            name = &plugin.name,
-            version = plugin.version.as_deref().unwrap_or("")
-        ));
-        if plugin.root {
+        rows.note(&t!("{name} · {version}", name = name, version = version));
+        if self.save_failed {
+            rows.note(t!("Could not save permanent permission. The request was not run."));
+        }
+        if root {
             rows.note(t!("This plugin requests root access."));
         }
         rows.note(t!("This method may change settings. Check the method and its arguments."));
-        let text = format!("{}\n{}", review.method, review.args);
         let msg = paint::wrapped(
             rows.ui.painter(),
             pos2(rows.span.min + rows.s * 4., rows.y),
@@ -391,19 +425,64 @@ impl Host {
             usize::MAX,
         );
         rows.y = msg.bottom() + 16. * rows.s;
-        let can_approve = Instant::now() < review.until && self.failure.is_none();
+        let repeated = rows.ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Space,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            })
+        });
+        let can_approve = Instant::now() < until && self.failure.is_none();
+        let ready = can_approve && self.focused_review == Some(id);
+        let can_activate = rows.active && !repeated;
         let declined = rows.button(qa_id("decky-deny"), icons::BACK, t!("Deny"), "", false);
-        let allow = can_approve
-            && self.focused_review == Some(review.id)
-            && rows.button(qa_id("decky-allow").with(review.id), icons::CHECK, t!("Allow once"), "", true);
-        if declined || allow {
-            self.decide(!declined && allow);
+        let allow = ready
+            && rows.button(
+                qa_id("decky-allow").with(id),
+                icons::CHECK,
+                t!("Allow once"),
+                if persistent { t!("One time") } else { "" },
+                !persistent,
+            )
+            && can_activate;
+        let remember = if persistent && ready {
+            rows.note(if root {
+                t!("Always allow saves permanent root permission for this plugin version, method, and exact arguments.")
+            } else {
+                t!("Always allow saves permanent permission for this plugin version, method, and exact arguments.")
+            });
+            let value = if root { t!("Root") } else { t!("Permanent") };
+            let hit = rows.button(
+                qa_id("decky-remember").with(id),
+                icons::CHECK,
+                t!("Always allow"),
+                value,
+                true,
+            ) && can_activate;
+            rows.note(t!("You can revoke saved permissions anytime in Manage plugins."));
+            hit
+        } else {
+            false
+        };
+        if declined || allow || remember {
+            if declined {
+                self.decide(false);
+            } else if allow {
+                self.decide(true);
+            } else {
+                self.remember();
+            }
             rows.ui.ctx().request_repaint();
             return None;
         }
         rows.ui.ctx().request_repaint_after(
-            review
-                .until
+            until
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(50)),
         );
@@ -428,6 +507,9 @@ impl Host {
                 Fault::Loader(failure) => error_text(failure),
             });
             return None;
+        }
+        if self.save_failed {
+            rows.note(t!("Could not save permanent permission. The request was not run."));
         }
         if self.socket_warning {
             rows.note(t!("This plugin needs a separate connection. Its backend is unavailable."));
@@ -475,6 +557,7 @@ mod tests {
             size: [400, 320],
             socket_warning: false,
             warning: false,
+            save_failed: false,
             read_only: false,
             fixture: true,
             language: "schinese".into(),
@@ -506,6 +589,7 @@ mod tests {
                 method: "test".into(),
                 args: "[]".into(),
                 until: Instant::now() + Duration::from_secs(30),
+                persistent: true,
             };
             assert!(events.try_send(Notice::Ask(review)).is_ok());
             assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-deny"))));
@@ -543,7 +627,8 @@ mod tests {
                         id,
                         method: "test".into(),
                         args: "[]".into(),
-                        until: Instant::now() + Duration::from_secs(5)
+                        until: Instant::now() + Duration::from_secs(5),
+                        persistent: true,
                     }))
                     .is_ok()
             );
@@ -684,5 +769,264 @@ mod tests {
         assert_eq!(draw_size(596., 694.), [596, 694]);
         assert_eq!(draw_size(144., 0.), [325, 200]);
         assert_eq!(draw_size(1200., 2000.), [768, 1120]);
+    }
+
+    #[test]
+    fn grant_owner_requires_logged_in_nonzero_and_non_isolated() {
+        assert_eq!(grant_owner(7, true, false), Some(7));
+        assert_eq!(grant_owner(0, true, false), None);
+        assert_eq!(grant_owner(7, false, false), None);
+        assert_eq!(grant_owner(7, true, true), None);
+    }
+
+    #[test]
+    fn save_failed_is_a_note_not_a_host_failure() {
+        let (mut h, events, _input) = harness();
+        let ctx = egui::Context::default();
+        assert!(
+            events
+                .try_send(Notice::Ask(Review {
+                    id: 1,
+                    method: "set_fan".into(),
+                    args: "[50]".into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: true,
+                }))
+                .is_ok()
+        );
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert!(events.try_send(Notice::SaveFailed).is_ok());
+        assert!(h.update(&ctx).is_none());
+        assert!(h.save_failed && h.failure.is_none());
+        // A failed save must never approve or deny the pending request silently.
+        assert_eq!(h.reviews.len(), 1);
+        assert_eq!(h.focused_review, Some(1));
+    }
+
+    #[test]
+    fn plugin_failure_discards_pending_reviews_and_invalidates_inflight_saves() {
+        // A loader failure (for example the plugin being unloaded while the
+        // view is open) must drop every pending request rather than leave a
+        // sheet that can still approve something for a dead plugin.
+        let (mut h, events, _input) = harness();
+        let ctx = egui::Context::default();
+        for id in 1..=3 {
+            assert!(
+                events
+                    .try_send(Notice::Ask(Review {
+                        id,
+                        method: "set_fan".into(),
+                        args: "[50]".into(),
+                        until: Instant::now() + Duration::from_secs(30),
+                        persistent: true,
+                    }))
+                    .is_ok()
+            );
+        }
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(h.reviews.len(), 3);
+        assert!(events.try_send(Notice::Failure(Fault::Renderer)).is_ok());
+        assert!(h.update(&ctx).is_none());
+        assert!(h.failure.is_some());
+        assert!(h.reviews.is_empty());
+        assert!(events.is_closed());
+        // No consent can be emitted after the failure.
+        assert!(!h.input(Press::B));
+        assert!(!h.input(Press::A));
+    }
+
+    #[test]
+    fn persistent_review_scrolls_third_choice_into_view_blocks_repeat_and_emits_remember() {
+        use crate::bigpicture::focus::{Focus, Place, Scroller};
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(17.5), w::font_medium(17.5), w::font_semibold(20.5), w::font_bold(24.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let (mut h, events, mut input) = harness();
+        let long_args = format!(r#"["{}"]"#, "x".repeat(480));
+        for id in 1..=2 {
+            assert!(
+                events
+                    .try_send(Notice::Ask(Review {
+                        id,
+                        method: "set_power_profile".into(),
+                        args: long_args.clone(),
+                        until: Instant::now() + Duration::from_secs(30),
+                        persistent: true,
+                    }))
+                    .is_ok()
+            );
+        }
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+
+        let viewport = Rect::from_min_size(pos2(0., 0.), vec2(500., 300.));
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id("decky-deny"));
+        let mut scroll = Scroller::default();
+        let draw = |h: &mut Host,
+                    focus: &mut Focus,
+                    scroll: &mut Scroller,
+                    dir: Option<Dir>,
+                    press: bool,
+                    extra: Vec<egui::Event>| {
+            let mut height = 0.0_f32;
+            let raw = egui::RawInput {
+                screen_rect: Some(viewport),
+                events: extra,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                focus.begin_drawer(ui, dir, press, |_| false, false);
+                let top = viewport.top() - scroll.pos;
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &Theme::default(),
+                    focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(20.),
+                    y: top + 16.,
+                    s: 1.,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                h.review_sheet(&mut rows, "PowerTools", "1.4.0", true);
+                height = rows.y - top;
+                let deny = qa_id("decky-deny");
+                focus.end(&[deny], deny);
+            })
+            .textures_delta
+            .clear();
+            scroll.follow_drawer(focus, viewport, false);
+            scroll.clamp(height, viewport.height());
+            scroll.pos = scroll.target;
+            height
+        };
+
+        let height = draw(&mut h, &mut focus, &mut scroll, None, false, vec![]);
+        assert!(height > viewport.height());
+        assert_eq!(focus.current, Some(qa_id("decky-deny")));
+
+        draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
+        assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
+
+        draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
+        assert_eq!(focus.current, Some(qa_id("decky-remember").with(1_u64)));
+        assert!(scroll.pos > 0.0);
+
+        // Redraw at the scrolled position and verify the third choice is inside
+        // the viewport and key-repeat Enter does not approve.
+        let repeat_enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut h, &mut focus, &mut scroll, None, true, vec![repeat_enter]);
+        let (rect, _) = focus.focused().unwrap();
+        assert!(viewport.contains_rect(rect));
+        assert!(input.try_recv().is_err());
+
+        // A clean press activates Always allow -> Action::Remember(1).
+        draw(&mut h, &mut focus, &mut scroll, None, true, vec![]);
+        assert!(matches!(input.try_recv(), Ok(Action::Remember(1))));
+        assert!(input.try_recv().is_err());
+
+        // A queued second review blocks same-batch input and resets focus to Deny.
+        assert!(h.input(Press::A));
+        assert!(input.try_recv().is_err());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(h.focused_review, Some(2));
+    }
+
+    #[test]
+    fn non_persistent_expired_and_save_failed_behave_safely() {
+        use crate::bigpicture::focus::{Focus, Place};
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(17.5), w::font_medium(17.5), w::font_semibold(20.5), w::font_bold(24.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        // Non-persistent review hides Always allow and remember() falls back to Deny.
+        let (mut h, events, mut input) = harness();
+        assert!(
+            events
+                .try_send(Notice::Ask(Review {
+                    id: 1,
+                    method: "set_fan".into(),
+                    args: "[50]".into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: false,
+                }))
+                .is_ok()
+        );
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        let viewport = Rect::from_min_size(pos2(0., 0.), vec2(500., 600.));
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id("decky-deny"));
+        let step = |h: &mut Host, focus: &mut Focus, dir: Option<Dir>| {
+            let mut end_y = 0.0_f32;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, dir, false, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &Theme::default(),
+                    focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(20.),
+                    y: 16.,
+                    s: 1.,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                h.review_sheet(&mut rows, "FanControl", "1.0.0", false);
+                end_y = rows.y;
+                let deny = qa_id("decky-deny");
+                focus.end(&[deny], deny);
+            })
+            .textures_delta
+            .clear();
+            end_y
+        };
+        let y_before_save_failed = step(&mut h, &mut focus, None);
+        step(&mut h, &mut focus, Some(Dir::Down));
+        assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
+        step(&mut h, &mut focus, Some(Dir::Down));
+        assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
+
+        // Notice::SaveFailed marks save_failed without failing the host and renders a visible note.
+        assert!(events.try_send(Notice::SaveFailed).is_ok());
+        assert!(h.update(&ctx).is_none());
+        assert!(h.save_failed && h.failure.is_none());
+        let y_after_save_failed = step(&mut h, &mut focus, None);
+        assert!(y_after_save_failed > y_before_save_failed);
+
+        // Even if called directly, remember() on non-persistent or expired reviews sends Deny.
+        h.remember();
+        assert!(matches!(input.try_recv(), Ok(Action::Decide(1, false))));
+
+        assert!(
+            events
+                .try_send(Notice::Ask(Review {
+                    id: 2,
+                    method: "set_fan".into(),
+                    args: "[60]".into(),
+                    until: Instant::now() - Duration::from_secs(1),
+                    persistent: true,
+                }))
+                .is_ok()
+        );
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        h.remember();
+        assert!(matches!(input.try_recv(), Ok(Action::Decide(2, false))));
     }
 }

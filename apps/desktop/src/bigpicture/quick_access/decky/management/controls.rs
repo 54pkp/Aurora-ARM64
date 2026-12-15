@@ -3,10 +3,14 @@ use super::super::{
     inventory::{Plugin, displayable},
     paint,
 };
-use super::{CANCEL, Catalog, DrawerRows, Failure, Notice, Plan, Review, manage, qa_id};
+use super::{
+    CANCEL, Catalog, DrawerRows, Failure, GRANTS_BTN, GrantItem, GrantNotice, GrantReview, Notice,
+    Plan, Review, manage, qa_id,
+};
 use egui::{Align2, Id, pos2};
 use i18n::t;
 use manage::{Action, Entry};
+use sha2::{Digest, Sha256};
 use std::time::Instant;
 use ui::{icons, widgets as w};
 
@@ -19,7 +23,13 @@ pub(super) enum Choice {
 pub(super) enum Intent {
     Select(Selection),
     Refresh,
+    Grants,
     Review(Choice),
+}
+
+pub(super) enum GrantIntent {
+    Refresh,
+    Review(usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +41,18 @@ pub(super) enum Decision {
 
 pub(super) fn selected_id(entry: &Entry) -> Id {
     qa_id("decky-manage-item").with((&entry.name, &entry.version))
+}
+
+pub(super) fn grant_id(id: &str) -> Id {
+    qa_id("decky-manage-grant").with(id)
+}
+
+pub(super) fn short_hash(id: &str) -> String {
+    if id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return id[..8].to_ascii_lowercase();
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +115,7 @@ pub(super) fn list(
     notice: Notice,
     refresh_error: Option<Failure>,
     catalog: Option<&Catalog>,
+    show_grants: bool,
 ) -> Option<Intent> {
     rows.heading(t!("Manage plugins"));
     if let Some(text) = message(notice) {
@@ -110,6 +133,9 @@ pub(super) fn list(
         .unwrap_or_default();
     if rows.button(qa_id("decky-manage-refresh"), icons::REFRESH, t!("Refresh"), &version, false) {
         return Some(Intent::Refresh);
+    }
+    if show_grants && rows.button(qa_id(GRANTS_BTN), icons::GEAR, t!("Saved permissions"), "", false) {
+        return Some(Intent::Grants);
     }
     let catalog = catalog?;
     if let Some(record) = catalog.local.version.as_deref().filter(|v| displayable(v)) {
@@ -507,6 +533,139 @@ impl Review {
             "",
             self.choice.lifecycle(),
         );
+        if declined {
+            return Decision::Cancel;
+        }
+        if confirmed
+            && first < frame
+            && ctx.current_pass_index() == 0
+            && !rows.focus.moved
+            && !rows.focus.by_pointer
+            && rows.focus.current == Some(self.confirm_id)
+            && Instant::now() < self.until
+        {
+            return Decision::Confirm;
+        }
+        ctx.request_repaint_after(self.until.saturating_duration_since(now));
+        Decision::Wait
+    }
+}
+
+fn grant_message(notice: GrantNotice) -> Option<&'static str> {
+    Some(match notice {
+        GrantNotice::Expired => t!("Refresh to check saved permissions again."),
+        GrantNotice::Revoked => t!("Saved permission revoked."),
+        GrantNotice::RevokedUnverified => t!("Saved permission revoked. Refresh to check the list."),
+        GrantNotice::RevokeFailed => t!("Could not revoke the saved permission. Refresh and try again."),
+        GrantNotice::ReadFailed => t!("Could not load saved permissions. Refresh to try again."),
+        GrantNotice::Unknown => t!("The permission change may have taken effect. Refresh before trying again."),
+        GrantNotice::Start | GrantNotice::Ready => return None,
+    })
+}
+
+pub(super) fn grants_list(
+    rows: &mut DrawerRows<'_>,
+    notice: GrantNotice,
+    refresh_error: bool,
+    entries: Option<&[GrantItem]>,
+) -> Option<GrantIntent> {
+    rows.heading(t!("Saved permissions"));
+    if let Some(text) = grant_message(notice) {
+        rows.note(text);
+    }
+    if refresh_error {
+        rows.note(t!("Could not load saved permissions. Refresh to try again."));
+    }
+    let count = entries
+        .map(|list| t!("{n} saved", n = list.len()))
+        .unwrap_or_default();
+    if rows.button(
+        qa_id("decky-manage-grants-refresh"),
+        icons::REFRESH,
+        t!("Refresh"),
+        &count,
+        false,
+    ) {
+        return Some(GrantIntent::Refresh);
+    }
+    let entries = entries?;
+    rows.note(t!(
+        "Revoking removes a saved permission only. Plugin files are not deleted."
+    ));
+    if entries.is_empty() {
+        rows.note(t!("No saved permissions for this account."));
+        return None;
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let icon = if entry.root { icons::POWER } else { icons::CHECK };
+        let version = if displayable(&entry.version) {
+            entry.version.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let method = if displayable(&entry.method) {
+            entry.method.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let hash = short_hash(&entry.id);
+        let scope = if entry.root { t!("Root access") } else { t!("Standard") };
+        let detail = t!(
+            "{version} · {method} · #{hash}",
+            version = version,
+            method = method,
+            hash = hash
+        );
+        if summary(rows, grant_id(&entry.id), icon, &entry.name, scope, &detail) {
+            return Some(GrantIntent::Review(index));
+        }
+    }
+    None
+}
+
+impl GrantReview {
+    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, catalog: Option<&Catalog>) -> Decision {
+        let now = Instant::now();
+        let cancel = qa_id(CANCEL);
+        let current = rows.focus.current;
+        if now >= self.until || (current != Some(cancel) && current != Some(self.confirm_id)) {
+            return Decision::Cancel;
+        }
+        rows.heading(t!("Revoke saved permission"));
+        let name = if displayable(&self.entry.name) {
+            self.entry.name.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let version = if displayable(&self.entry.version) {
+            self.entry.version.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let method = if displayable(&self.entry.method) {
+            self.entry.method.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let hash = short_hash(&self.entry.id);
+        let identity = t!("{name} · {version}", name = name, version = version);
+        detail_text(rows, &identity);
+        let scope = t!("Method {method} · #{hash}", method = method, hash = hash);
+        detail_text(rows, &scope);
+        if self.entry.root {
+            rows.note(t!("This plugin requests root access."));
+        }
+        if catalog.is_some_and(|c| c.complete() && !c.local.plugins.iter().any(|p| p.name == self.entry.name)) {
+            rows.note(t!("This plugin is not currently installed."));
+        }
+        rows.note(t!(
+            "Revoking removes a saved permission only. Plugin files are not deleted."
+        ));
+        let ctx = rows.ui.ctx().clone();
+        let frame = ctx.cumulative_frame_nr();
+        let first = *self.shown_at.get_or_insert(frame);
+        let declined = rows.button(cancel, icons::BACK, t!("Cancel"), "", false);
+        let confirmed = rows.button(self.confirm_id, icons::STOP, t!("Revoke permission"), "", true);
         if declined {
             return Decision::Cancel;
         }

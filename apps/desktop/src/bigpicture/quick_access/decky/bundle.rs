@@ -18,11 +18,18 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_SOURCE: u64 = 8 * 1024 * 1024;
 const MAX_RESOURCE: u64 = 8 * 1024 * 1024;
 const MAX_RESOURCES: usize = 512;
+const MAX_GRANT_DEPTH: usize = 16;
+const MAX_GRANT_DIRS: usize = 256;
+const MAX_GRANT_ENTRIES: usize = 4096;
+const MAX_GRANT_FILES: usize = 1024;
+const MAX_GRANT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GRANT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MANIFEST: &str = "plugin.json";
 const PACKAGE: &str = "package.json";
 const ENTRY: &str = "index.js";
@@ -64,6 +71,22 @@ pub(super) struct Bundle {
     pub sha256: String,
     installation: Installation,
     resources: Mutex<HashMap<String, (Key, [u8; 32])>>,
+    grant: Mutex<GrantState>,
+}
+
+#[derive(Default)]
+enum GrantState {
+    #[default]
+    Uncomputed,
+    Valid(GrantCache),
+    Invalid,
+}
+
+struct GrantCache {
+    fingerprint: String,
+    scanned_at: Option<(i64, i64)>,
+    dirs: Vec<(Vec<OsString>, Key)>,
+    files: Vec<(Vec<OsString>, Key, [u8; 32])>,
 }
 
 // Diagnostics never print source code, resource bytes or the home directory.
@@ -112,6 +135,7 @@ fn load_in(home: &Path, plugin: &Plugin) -> Result<Bundle, Issue> {
         sha256,
         installation,
         resources: Mutex::default(),
+        grant: Mutex::default(),
     })
 }
 
@@ -155,6 +179,330 @@ impl Bundle {
         }
         Ok(Resource { bytes, mime })
     }
+
+    /// Stable 64-char lowercase SHA-256 hex binding the verified installed code
+    /// (manifest, package, loaded dist/index.js, backend main.py, and packaged
+    /// code). Re-checks bindings on later calls; any failure returns None so
+    /// persistent grants are disabled while one-shot approval still works.
+    pub fn grant_fingerprint(&self) -> Option<String> {
+        let mut state = self.grant.lock().ok()?;
+        match &mut *state {
+            GrantState::Invalid => None,
+            GrantState::Valid(cache) => match self.revalidate_grant(cache) {
+                Ok(()) => Some(cache.fingerprint.clone()),
+                Err(_) => {
+                    *state = GrantState::Invalid;
+                    None
+                }
+            },
+            GrantState::Uncomputed => match self.compute_grant() {
+                Ok(cache) => {
+                    let fp = cache.fingerprint.clone();
+                    *state = GrantState::Valid(cache);
+                    Some(fp)
+                }
+                Err(_) => {
+                    *state = GrantState::Invalid;
+                    None
+                }
+            },
+        }
+    }
+
+    fn compute_grant(&self) -> Result<GrantCache, Issue> {
+        let scanned_at = now_unix();
+        let entry_sha = decode_hex_sha256(&self.sha256).ok_or(Issue::Invalid(ENTRY))?;
+        let root = self.installation.open_verified()?;
+        if root.manifest.hash_file(MAX_METADATA)?.0 != self.installation.manifest_sha256
+            || root.package.hash_file(MAX_METADATA)?.0 != self.installation.package_sha256
+            || root.entry.hash_file(MAX_SOURCE)?.0 != entry_sha
+        {
+            return Err(Issue::Changed);
+        }
+
+        let core_bytes = root
+            .manifest
+            .key
+            .len
+            .saturating_add(root.package.key.len)
+            .saturating_add(root.entry.key.len);
+        if core_bytes > MAX_GRANT_TOTAL_BYTES {
+            return Err(Issue::Oversized("grant"));
+        }
+
+        let mut scan = GrantScan {
+            dirs: vec![(Vec::new(), root.folder.key)],
+            files: Vec::new(),
+            entries: 0,
+            total_bytes: core_bytes,
+            seen_core: 0,
+            manifest_key: root.manifest.key,
+            manifest_sha: self.installation.manifest_sha256,
+            package_key: root.package.key,
+            package_sha: self.installation.package_sha256,
+            entry_key: root.entry.key,
+            entry_sha,
+        };
+        let mut path = Vec::new();
+        scan.walk(&root.folder, &mut path, false, 0)?;
+        if scan.seen_core != 3 {
+            return Err(Issue::Changed);
+        }
+
+        scan.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut hasher = Sha256::new();
+        hasher.update(b"decky-grant-v1\0");
+        let mut files = Vec::with_capacity(scan.files.len());
+        for (rel_bytes, parts, key, digest) in scan.files {
+            hasher.update((rel_bytes.len() as u64).to_le_bytes());
+            hasher.update(&rel_bytes);
+            hasher.update(b"\0");
+            hasher.update(digest);
+            files.push((parts, key, digest));
+        }
+
+        // Revalidate root and every scanned directory and file key before
+        // returning so an in-place write to an already scanned module cannot evade check.
+        let after = self.installation.open_verified()?;
+        verify_keys(&after.folder, &scan.dirs, &files)?;
+
+        Ok(GrantCache {
+            fingerprint: format!("{:x}", hasher.finalize()),
+            scanned_at,
+            dirs: scan.dirs,
+            files,
+        })
+    }
+
+    fn revalidate_grant(&self, cache: &mut GrantCache) -> Result<(), Issue> {
+        let recheck_start = now_unix();
+        let entry_sha = decode_hex_sha256(&self.sha256).ok_or(Issue::Invalid(ENTRY))?;
+        let root = self.installation.open_verified()?;
+        let mut any_dir_racy = false;
+        for (parts, expected_key) in &cache.dirs {
+            let key = if parts.is_empty() {
+                root.folder.key
+            } else {
+                open_dir_rel(&root.folder, parts)?.key
+            };
+            if key != *expected_key {
+                return Err(Issue::Changed);
+            }
+            if is_racy(key, cache.scanned_at) {
+                any_dir_racy = true;
+            }
+        }
+        if any_dir_racy {
+            let fresh = self.compute_grant()?;
+            if fresh.fingerprint != cache.fingerprint {
+                return Err(Issue::Changed);
+            }
+            *cache = fresh;
+            return Ok(());
+        }
+        let mut any_file_racy = false;
+        if is_racy(root.entry.key, cache.scanned_at) {
+            if root.entry.hash_file(MAX_SOURCE)?.0 != entry_sha {
+                return Err(Issue::Changed);
+            }
+            any_file_racy = true;
+        }
+        for (parts, expected_key, expected_digest) in &cache.files {
+            let node = open_file_rel(&root.folder, parts)?;
+            if node.key != *expected_key {
+                return Err(Issue::Changed);
+            }
+            if is_racy(node.key, cache.scanned_at) {
+                if node.hash_file(MAX_GRANT_FILE_BYTES)?.0 != *expected_digest {
+                    return Err(Issue::Changed);
+                }
+                any_file_racy = true;
+            }
+        }
+        if any_file_racy {
+            let after = self.installation.open_verified()?;
+            verify_keys(&after.folder, &cache.dirs, &cache.files)?;
+            cache.scanned_at = recheck_start;
+        }
+        Ok(())
+    }
+}
+
+struct GrantScan {
+    dirs: Vec<(Vec<OsString>, Key)>,
+    files: Vec<(Vec<u8>, Vec<OsString>, Key, [u8; 32])>,
+    entries: usize,
+    total_bytes: u64,
+    seen_core: u8,
+    manifest_key: Key,
+    manifest_sha: [u8; 32],
+    package_key: Key,
+    package_sha: [u8; 32],
+    entry_key: Key,
+    entry_sha: [u8; 32],
+}
+
+impl GrantScan {
+    fn walk(&mut self, dir: &Node, prefix: &mut Vec<OsString>, in_dist: bool, depth: usize) -> Result<(), Issue> {
+        if depth > MAX_GRANT_DEPTH {
+            return Err(Issue::ScanLimit);
+        }
+        let mut names = Vec::new();
+        for item in fs::read_dir(dir.handle()).map_err(|e| io_issue("grant", e))? {
+            self.entries += 1;
+            if self.entries > MAX_GRANT_ENTRIES {
+                return Err(Issue::ScanLimit);
+            }
+            let item = item.map_err(|e| io_issue("grant", e))?;
+            let ft = item.file_type().map_err(|e| io_issue("grant", e))?;
+            names.push((item.file_name(), ft));
+        }
+        names.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        for (name, ft) in names {
+            let raw = name.as_bytes();
+            if ft.is_symlink() {
+                return Err(Issue::Unsafe("grant"));
+            }
+            if ft.is_dir() {
+                // Only exempt genuine Python bytecode cache directories; never
+                // skip arbitrary subtrees like settings/data/runtime that may hold code.
+                if raw == b"__pycache__" {
+                    continue;
+                }
+                if self.dirs.len() >= MAX_GRANT_DIRS {
+                    return Err(Issue::ScanLimit);
+                }
+                let child = dir.dir(&name, "grant directory")?;
+                let child_in_dist = in_dist || (depth == 0 && raw == b"dist");
+                prefix.push(name);
+                self.dirs.push((prefix.clone(), child.key));
+                self.walk(&child, prefix, child_in_dist, depth + 1)?;
+                prefix.pop();
+            } else if ft.is_file() {
+                if self.files.len() >= MAX_GRANT_FILES {
+                    return Err(Issue::ScanLimit);
+                }
+                let node = dir.child(&name, "grant file", false)?;
+                let (key, digest) = if depth == 0 && raw == MANIFEST.as_bytes() {
+                    if node.key != self.manifest_key {
+                        return Err(Issue::Changed);
+                    }
+                    self.seen_core += 1;
+                    (node.key, self.manifest_sha)
+                } else if depth == 0 && raw == PACKAGE.as_bytes() {
+                    if node.key != self.package_key {
+                        return Err(Issue::Changed);
+                    }
+                    self.seen_core += 1;
+                    (node.key, self.package_sha)
+                } else if depth == 1 && in_dist && raw == ENTRY.as_bytes() {
+                    if node.key != self.entry_key {
+                        return Err(Issue::Changed);
+                    }
+                    self.seen_core += 1;
+                    (node.key, self.entry_sha)
+                } else {
+                    let remaining = MAX_GRANT_TOTAL_BYTES.saturating_sub(self.total_bytes);
+                    let (digest, len) = node.hash_file(MAX_GRANT_FILE_BYTES.min(remaining))?;
+                    self.total_bytes = self.total_bytes.saturating_add(len);
+                    (node.key, digest)
+                };
+                prefix.push(name);
+                let rel_bytes = join_rel_bytes(prefix);
+                self.files.push((rel_bytes, prefix.clone(), key, digest));
+                prefix.pop();
+            } else {
+                return Err(Issue::Unsafe("grant"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_keys(
+    folder: &Node,
+    dirs: &[(Vec<OsString>, Key)],
+    files: &[(Vec<OsString>, Key, [u8; 32])],
+) -> Result<(), Issue> {
+    for (parts, expected_key) in dirs {
+        let key = if parts.is_empty() {
+            folder.key
+        } else {
+            open_dir_rel(folder, parts)?.key
+        };
+        if key != *expected_key {
+            return Err(Issue::Changed);
+        }
+    }
+    for (parts, expected_key, _) in files {
+        if open_file_rel(folder, parts)?.key != *expected_key {
+            return Err(Issue::Changed);
+        }
+    }
+    Ok(())
+}
+
+fn decode_hex_sha256(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+fn now_unix() -> Option<(i64, i64)> {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some((d.as_secs() as i64, d.subsec_nanos() as i64))
+}
+
+fn is_racy(key: Key, scanned_at: Option<(i64, i64)>) -> bool {
+    let Some((now_s, _)) = scanned_at else {
+        return true;
+    };
+    let recent = |ts: (i64, i64)| ts.0 >= now_s.saturating_sub(2);
+    recent(key.modified) || recent(key.changed)
+}
+
+fn join_rel_bytes(parts: &[OsString]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
+fn open_dir_rel(root: &Node, parts: &[OsString]) -> Result<Node, Issue> {
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(Issue::Invalid("grant"));
+    };
+    let mut cur = root.dir(first, "grant directory")?;
+    for part in rest {
+        cur = cur.dir(part, "grant directory")?;
+    }
+    Ok(cur)
+}
+
+fn open_file_rel(root: &Node, parts: &[OsString]) -> Result<Node, Issue> {
+    let Some((last, dirs)) = parts.split_last() else {
+        return Err(Issue::Invalid("grant"));
+    };
+    if dirs.is_empty() {
+        return root.child(last, "grant file", false);
+    }
+    let dir = open_dir_rel(root, dirs)?;
+    dir.child(last, "grant file", false)
 }
 
 fn resource_type(path: &str) -> Result<&'static str, Issue> {
@@ -307,6 +655,39 @@ impl Node {
         }
         Ok(bytes)
     }
+
+    fn hash_file(&self, limit: u64) -> Result<([u8; 32], u64), Issue> {
+        if self.key.len > limit {
+            return Err(Issue::Oversized(self.label));
+        }
+        let mut data = File::open(self.handle()).map_err(|e| io_issue(self.label, e))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = data.read(&mut buf).map_err(|e| io_issue(self.label, e))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > limit {
+                return Err(Issue::Oversized(self.label));
+            }
+            hasher.update(&buf[..n]);
+        }
+        let current = data.metadata().map_err(|e| io_issue(self.label, e))?;
+        if current.nlink() != 1 || total != self.key.len || Key::from(&current) != self.key {
+            return Err(Issue::Changed);
+        }
+        Ok((<[u8; 32]>::from(hasher.finalize()), total))
+    }
+}
+
+struct VerifiedRoot {
+    folder: Node,
+    manifest: Node,
+    package: Node,
+    entry: Node,
 }
 
 #[derive(PartialEq, Eq)]
@@ -315,27 +696,33 @@ struct Installation {
     // Always obtained from read_dir, never the inventory or the web view.
     leaf: OsString,
     keys: [Key; 6],
+    manifest_sha256: [u8; 32],
+    package_sha256: [u8; 32],
 }
 
 impl Installation {
+    fn open_verified(&self) -> Result<VerifiedRoot, Issue> {
+        let plugins = Node::plugins(&self.home)?;
+        let folder = plugins.dir(&self.leaf, "directory")?;
+        let manifest = folder.file(MANIFEST)?;
+        let package = folder.file(PACKAGE)?;
+        let dist = folder.dir("dist", "dist")?;
+        let entry = dist.file(ENTRY)?;
+        if self.keys != [plugins.key, folder.key, manifest.key, package.key, dist.key, entry.key] {
+            return Err(Issue::Changed);
+        }
+        Ok(VerifiedRoot {
+            folder,
+            manifest,
+            package,
+            entry,
+        })
+    }
+
     // Serving an asset must not rescan the plugin catalogue or accidentally
     // combine the old module with a newly installed version.
     fn resource(&self, path: &str) -> Result<Node, Issue> {
-        let plugins = Node::plugins(&self.home)?;
-        let folder = plugins.dir(&self.leaf, "directory")?;
-        let mut dist = folder.dir("dist", "dist")?;
-        if self.keys
-            != [
-                plugins.key,
-                folder.key,
-                folder.file(MANIFEST)?.key,
-                folder.file(PACKAGE)?.key,
-                dist.key,
-                dist.file(ENTRY)?.key,
-            ]
-        {
-            return Err(Issue::Changed);
-        }
+        let mut dist = self.open_verified()?.folder.dir("dist", "dist")?;
         let mut parts = path.rsplitn(2, '/');
         let name = parts.next().ok_or(Issue::ResourcePath)?;
         if let Some(prefix) = parts.next() {
@@ -386,7 +773,8 @@ fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue>
     }
     let (leaf, folder, manifest, bytes) = found.ok_or(Issue::Missing("manifest name"))?;
     let package = folder.file(PACKAGE)?;
-    let plugin = Plugin::parse(&bytes, Some(&package.read(MAX_METADATA)?)).ok_or(Issue::Invalid(MANIFEST))?;
+    let package_bytes = package.read(MAX_METADATA)?;
+    let plugin = Plugin::parse(&bytes, Some(&package_bytes)).ok_or(Issue::Invalid(MANIFEST))?;
     if plugin.version.is_none() {
         return Err(Issue::Invalid(PACKAGE));
     }
@@ -403,6 +791,8 @@ fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue>
         home: home.to_owned(),
         leaf,
         keys: [plugins.key, folder.key, manifest, package.key, dist.key, entry.key],
+        manifest_sha256: <[u8; 32]>::from(Sha256::digest(&bytes)),
+        package_sha256: <[u8; 32]>::from(Sha256::digest(&package_bytes)),
     };
     Ok((installation, entry))
 }
@@ -636,5 +1026,206 @@ mod tests {
             fs::create_dir(f.folder.with_file_name(format!("d-{i}"))).unwrap();
         }
         assert_eq!(f.load().err(), Some(Issue::ScanLimit));
+    }
+
+    #[test]
+    fn grant_fingerprint_is_stable_across_copies_taken_source_and_pycache() {
+        let f = Fixture::new();
+        fs::write(f.folder.join("main.py"), b"class Plugin:\n    pass\n").unwrap();
+        fs::create_dir_all(f.folder.join("py_modules")).unwrap();
+        fs::write(f.folder.join("py_modules/helper.py"), b"VALUE = 1\n").unwrap();
+        let mut b = f.load().unwrap();
+        let fp = b.grant_fingerprint().unwrap();
+        assert_eq!(fp.len(), 64);
+        assert!(fp.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        // Source is moved out before serving; fingerprint must still work via bundle.sha256.
+        let _taken = std::mem::take(&mut b.source);
+        assert!(b.source.is_empty());
+        assert_eq!(b.grant_fingerprint().as_deref(), Some(fp.as_str()));
+
+        // Independent home, renamed plugin directory, fresh inodes/timestamps, plus __pycache__.
+        let other_home = tempfile::tempdir().unwrap();
+        let other_folder = other_home.path().join("homebrew/plugins/renamed-copy");
+        fs::create_dir_all(other_folder.join("dist/assets")).unwrap();
+        fs::create_dir_all(other_folder.join("py_modules/__pycache__")).unwrap();
+        fs::create_dir_all(other_folder.join("__pycache__")).unwrap();
+        fs::write(other_folder.join(MANIFEST), DESCRIPTION).unwrap();
+        fs::write(other_folder.join(PACKAGE), VERSION).unwrap();
+        fs::write(other_folder.join("dist/index.js"), FRONTEND).unwrap();
+        fs::write(other_folder.join("dist/assets/part.mjs"), b"export default 1").unwrap();
+        fs::write(other_folder.join("main.py"), b"class Plugin:\n    pass\n").unwrap();
+        fs::write(other_folder.join("py_modules/helper.py"), b"VALUE = 1\n").unwrap();
+        fs::write(other_folder.join("__pycache__/main.cpython-312.pyc"), b"bytecode").unwrap();
+        fs::write(other_folder.join("py_modules/__pycache__/helper.pyc"), b"bytecode2").unwrap();
+
+        let b2 = load_in(other_home.path(), &f.plugin).unwrap();
+        assert_eq!(b2.grant_fingerprint().as_deref(), Some(fp.as_str()));
+    }
+
+    #[test]
+    fn grant_fingerprint_binds_named_subtrees_and_standalone_pyc() {
+        for rel in ["runtime/hook.py", "data/helper.py", "settings/mod.py", "standalone.pyc"] {
+            let f = Fixture::new();
+            let full = f.folder.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, b"code_v1").unwrap();
+            let b = f.load().unwrap();
+            let fp1 = b.grant_fingerprint().unwrap();
+            // Same-length in-place mutation inside named subtree or standalone .pyc must invalidate.
+            fs::write(&full, b"code_v2").unwrap();
+            assert_eq!(b.grant_fingerprint(), None, "{rel}");
+            let fp2 = f.load().unwrap().grant_fingerprint().unwrap();
+            assert_ne!(fp1, fp2, "{rel}");
+        }
+    }
+
+    #[test]
+    fn grant_fingerprint_advances_scanned_at_and_revalidates_scanned_keys() {
+        let f = Fixture::new();
+        fs::write(f.folder.join("main.py"), b"VALUE = 1\n").unwrap();
+        let b = f.load().unwrap();
+        let fp = b.grant_fingerprint().unwrap();
+
+        // Simulate an older scanned_at timestamp; recheck must advance scanned_at.
+        {
+            let mut state = b.grant.lock().unwrap();
+            let GrantState::Valid(cache) = &mut *state else { panic!() };
+            cache.scanned_at = Some((0, 0));
+        }
+        assert_eq!(b.grant_fingerprint().as_deref(), Some(fp.as_str()));
+        {
+            let state = b.grant.lock().unwrap();
+            let GrantState::Valid(cache) = &*state else { panic!() };
+            assert!(cache.scanned_at.is_some_and(|(secs, _)| secs > 0));
+            // Verify verify_keys catches an in-place change to an already scanned module.
+            let root = b.installation.open_verified().unwrap();
+            assert!(verify_keys(&root.folder, &cache.dirs, &cache.files).is_ok());
+            fs::write(f.folder.join("main.py"), b"VALUE = 222\n").unwrap();
+            assert_eq!(verify_keys(&root.folder, &cache.dirs, &cache.files), Err(Issue::Changed));
+        }
+
+        let key = Key { dev: 1, ino: 1, len: 10, modified: (1000, 0), changed: (1000, 0) };
+        assert!(is_racy(key, None));
+        assert!(is_racy(key, Some((1000, 0))));
+        assert!(is_racy(key, Some((1002, 0))));
+        assert!(!is_racy(key, Some((1003, 0))));
+    }
+
+    #[test]
+    fn grant_fingerprint_invalidates_on_in_place_and_replacement_changes() {
+        for item in [MANIFEST, PACKAGE, "dist/index.js"] {
+            let f = Fixture::new();
+            let b = f.load().unwrap();
+            let original = f.folder.join(item);
+            let replacement = f.home.path().join("replacement");
+            fs::copy(&original, &replacement).unwrap();
+            fs::rename(replacement, &original).unwrap();
+            assert_eq!(b.grant_fingerprint(), None, "rename {item}");
+        }
+
+        // Same-length in-place mutation of core files before first fingerprint call.
+        {
+            let f = Fixture::new();
+            let b = f.load().unwrap();
+            let mutated = FRONTEND.replacen("alert('hi')", "alert('no')", 1);
+            assert_eq!(mutated.len(), FRONTEND.len());
+            fs::write(f.folder.join("dist/index.js"), &mutated).unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
+
+        // Same-length in-place mutation of backend main.py after initial fingerprint.
+        {
+            let f = Fixture::new();
+            fs::write(f.folder.join("main.py"), b"def run(): return 1\n").unwrap();
+            let b = f.load().unwrap();
+            let fp1 = b.grant_fingerprint().unwrap();
+            fs::write(f.folder.join("main.py"), b"def run(): return 2\n").unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+            let fp2 = f.load().unwrap().grant_fingerprint().unwrap();
+            assert_ne!(fp1, fp2);
+        }
+
+        // Same-length in-place mutation of nested dist asset and newly added backend module.
+        {
+            let f = Fixture::new();
+            let b = f.load().unwrap();
+            let fp1 = b.grant_fingerprint().unwrap();
+            fs::write(f.folder.join("dist/assets/part.mjs"), b"export default 2").unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+            let fp2 = f.load().unwrap().grant_fingerprint().unwrap();
+            assert_ne!(fp1, fp2);
+
+            let b2 = f.load().unwrap();
+            assert_eq!(b2.grant_fingerprint().as_deref(), Some(fp2.as_str()));
+            fs::create_dir_all(f.folder.join("py_modules")).unwrap();
+            fs::write(f.folder.join("py_modules/extra.py"), b"X = 1\n").unwrap();
+            assert_eq!(b2.grant_fingerprint(), None);
+            let fp3 = f.load().unwrap().grant_fingerprint().unwrap();
+            assert_ne!(fp2, fp3);
+        }
+    }
+
+    #[test]
+    fn grant_fingerprint_rejects_unsafe_entries_while_preserving_oneshot_load() {
+        // Symlinked main.py disables persistent grants only; load() still succeeds.
+        {
+            let f = Fixture::new();
+            let target = f.home.path().join("outside.py");
+            fs::write(&target, b"print(1)\n").unwrap();
+            symlink(&target, f.folder.join("main.py")).unwrap();
+            let b = f.load().unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
+
+        // Symlinked packaged directory disables persistent grants only.
+        {
+            let f = Fixture::new();
+            let target = f.home.path().join("outside_dir");
+            fs::create_dir(&target).unwrap();
+            symlink(&target, f.folder.join("py_modules")).unwrap();
+            let b = f.load().unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
+
+        // Hardlinked backend file disables persistent grants only.
+        {
+            let f = Fixture::new();
+            fs::write(f.folder.join("main.py"), b"print(1)\n").unwrap();
+            fs::hard_link(f.folder.join("main.py"), f.home.path().join("hard.py")).unwrap();
+            let b = f.load().unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
+
+        // FIFO backend file disables persistent grants only.
+        {
+            let f = Fixture::new();
+            let fifo = f.folder.join("main.py");
+            let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: live test-owned path, NUL terminated for libc.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let b = f.load().unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
+
+        // Oversized packaged file disables persistent grants only.
+        {
+            let f = Fixture::new();
+            File::create(f.folder.join("main.py"))
+                .unwrap()
+                .set_len(MAX_GRANT_FILE_BYTES + 1)
+                .unwrap();
+            let b = f.load().unwrap();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
+
+        // Corrupted bundle.sha256 fails closed.
+        {
+            let f = Fixture::new();
+            let mut b = f.load().unwrap();
+            b.sha256 = "not-a-sha256".into();
+            assert_eq!(b.grant_fingerprint(), None);
+        }
     }
 }
