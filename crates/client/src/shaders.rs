@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// default, like Steam.
 static PRECOMPILE: AtomicBool = AtomicBool::new(true);
 
+const ARM_HOST: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
 pub fn set_precompile(on: bool) {
     PRECOMPILE.store(on, Ordering::Relaxed);
 }
@@ -32,7 +34,32 @@ pub fn precompile() -> bool {
 /// `<library>/steamapps/shadercache/<app>` for a game installed in
 /// `<library>/steamapps/common/<dir>`.
 pub fn cache_dir(install_dir: &Path, app_id: model::AppId) -> Option<PathBuf> {
-    let steamapps = install_dir.parent()?.parent()?;
+    if !ARM_HOST {
+        let steamapps = install_dir.parent()?.parent()?;
+        return Some(steamapps.join("shadercache").join(app_id.to_string()));
+    }
+    arm_cache_dir(install_dir, app_id)
+}
+
+fn arm_cache_dir(install_dir: &Path, app_id: model::AppId) -> Option<PathBuf> {
+    // Match the single install folder accepted by local's manifest reader.
+    // Never derive a writable cache from an arbitrary pair of parents.
+    if app_id == 0
+        || !install_dir.is_absolute()
+        || install_dir.components().any(|part| part == std::path::Component::ParentDir)
+        || !local::is_valid_folder_name(install_dir.file_name()?.to_str()?)
+    {
+        return None;
+    }
+    let common = install_dir.parent()?;
+    let steamapps = common.parent()?;
+    // env_vars uses display strings, so avoid lossy aliases for library paths.
+    steamapps.to_str()?;
+    if !common.file_name()?.to_str()?.eq_ignore_ascii_case("common")
+        || !steamapps.file_name()?.to_str()?.eq_ignore_ascii_case("steamapps")
+    {
+        return None;
+    }
     Some(steamapps.join("shadercache").join(app_id.to_string()))
 }
 
@@ -57,6 +84,22 @@ fn env_vars(cache: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
+// The two Mesa names are aliases. Supplying a default for the other
+// spelling can silently redirect an explicitly configured cache.
+fn arm_defaults(cache: &Path, set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    let mesa = set("MESA_SHADER_CACHE_DIR") || set("MESA_GLSL_CACHE_DIR");
+    let mut vars = env_vars(cache);
+    vars.retain(|&(key, _)| match key {
+        "MESA_SHADER_CACHE_DIR" | "MESA_GLSL_CACHE_DIR" => !mesa,
+        _ => !set(key),
+    });
+    vars
+}
+
+fn arm_env(cache: &Path) -> Vec<(&'static str, String)> {
+    arm_defaults(cache, |key| std::env::var_os(key).is_some())
+}
+
 /// Point a game at its shader cache, like Steam does. Variables the player
 /// set themselves are kept.
 pub fn apply_env(cmd: &mut Command, install_dir: &Path, app_id: model::AppId) {
@@ -64,6 +107,10 @@ pub fn apply_env(cmd: &mut Command, install_dir: &Path, app_id: model::AppId) {
     // The NVIDIA driver only writes into folders that exist.
     let _ = std::fs::create_dir_all(cache.join("nvidiav1"));
     let _ = std::fs::create_dir_all(cache.join("DXVK_state_cache"));
+    if ARM_HOST {
+        cmd.envs(arm_env(&cache));
+        return;
+    }
     for (k, v) in env_vars(&cache) {
         if std::env::var_os(k).is_none() {
             cmd.env(k, v);
@@ -96,7 +143,7 @@ fn databases(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// What the compiled cache depends on: the databases, the driver and
 /// Valve's replayer. A change in any of them means compiling again.
-fn stamp(dbs: &[PathBuf], replayer: &Path) -> String {
+fn stamp(dbs: &[PathBuf], replayer: &Path, cache: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let meta = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
@@ -105,6 +152,16 @@ fn stamp(dbs: &[PathBuf], replayer: &Path) -> String {
         meta(p).hash(&mut h);
     }
     driver().hash(&mut h);
+    if ARM_HOST {
+        // A previous replay into a different cache cannot satisfy this launch.
+        for key in env_vars(cache).into_iter().map(|(k, _)| k).chain([
+            "MESA_SHADER_CACHE_DISABLE", "MESA_GLSL_CACHE_DISABLE", "DXVK_STATE_CACHE",
+        ]) {
+            if let Some(value) = std::env::var_os(key) {
+                (key, value).hash(&mut h);
+            }
+        }
+    }
     format!("{:016x}", h.finish())
 }
 
@@ -134,9 +191,41 @@ fn done_file(app_id: model::AppId) -> PathBuf {
     crate::store::config_dir().join("shaders").join(format!("{app_id}.done"))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn arm64_replayer(header: &[u8], mode: u32) -> bool {
+    // Check the host tool, not the game's architecture. This does not
+    // certify dependencies or Vulkan support.
+    mode & 0o111 != 0
+        && header.len() >= 64
+        && &header[..7] == b"\x7fELF\x02\x01\x01"
+        && matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3)
+        && header[18..20] == 183u16.to_le_bytes()
+        && header[24..32] != [0; 8]
+        && header[52..54] == 64u16.to_le_bytes()
+}
+
 fn replayer() -> Option<PathBuf> {
-    let runtime = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { "steamrtarm64" } else { "ubuntu12_64" };
-    Some(local::find_steam_root()?.join(runtime).join("fossilize_replay")).filter(|p| p.is_file())
+    let runtime = if ARM_HOST { "steamrtarm64" } else { "ubuntu12_64" };
+    let path = local::find_steam_root()?.join(runtime).join("fossilize_replay");
+    if !path.is_file() {
+        return None;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut file = std::fs::File::open(&path).ok()?;
+        let mode = file.metadata().ok()?.permissions().mode();
+        let mut header = [0; 64];
+        file.read_exact(&mut header).ok()?;
+        if !arm64_replayer(&header, mode) {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 /// The game's shaders, if there are some to compile before it starts.
@@ -145,13 +234,16 @@ pub fn pending(install_dir: &Path, app_id: model::AppId) -> Option<Pending> {
         return None;
     }
     let cache = cache_dir(install_dir, app_id)?;
+    // On ARM64 missing native tools are common. Avoid scanning the library
+    // in that case. Other hosts keep their original lazy tool lookup.
+    let tool = if ARM_HOST { Some(replayer()?) } else { None };
     let mut dbs = Vec::new();
     databases(&cache.join("fozpipelinesv6"), &mut dbs);
     if dbs.is_empty() {
         return None;
     }
     dbs.sort();
-    let stamp = stamp(&dbs, &replayer()?);
+    let stamp = stamp(&dbs, &tool.or_else(replayer)?, &cache);
     if std::fs::read_to_string(done_file(app_id)).is_ok_and(|s| s.trim() == stamp) {
         return None;
     }
@@ -169,13 +261,26 @@ fn overall(line: &str) -> Option<(u32, u32)> {
 /// (without remembering it as done) when `cancel` is set. Pipelines already
 /// in the driver's cache go fast, so a skipped run picks up where it was.
 pub fn compile(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u32)) -> Result<(), String> {
-    let replayer = replayer().ok_or("Steam's fossilize_replay is missing")?;
+    // A queued job may have been skipped or disabled before it started.
+    if ARM_HOST && (cancel.load(Ordering::Relaxed) || !precompile()) {
+        return Ok(());
+    }
+    let replayer = replayer().ok_or(if ARM_HOST {
+        "Steam's fossilize_replay is missing or incompatible"
+    } else {
+        "Steam's fossilize_replay is missing"
+    })?;
     let _ = std::fs::create_dir_all(p.cache.join("nvidiav1"));
     // Leave a core for the rest of the desktop.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1));
     let mut cmd = Command::new(&replayer);
     cmd.arg("--progress").arg("--num-threads").arg(threads.to_string()).args(&p.dbs);
-    cmd.envs(env_vars(&p.cache)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let vars = if ARM_HOST {
+        arm_env(&p.cache)
+    } else {
+        env_vars(&p.cache)
+    };
+    cmd.envs(vars).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
@@ -228,6 +333,54 @@ mod tests {
     fn reads_fossilize_progress() {
         assert_eq!(overall("Fossilize INFO:    Overall 120 / 4096"), Some((120, 4096)));
         assert_eq!(overall("Fossilize INFO:    Compile graphics 186 / 207, skipped 21"), None);
+    }
+
+    #[test]
+    fn shader_cache_requires_the_library_and_app() {
+        let game = Path::new("/other/SteamApps/common/Game");
+        assert_eq!(arm_cache_dir(game, 42).unwrap(), Path::new("/other/SteamApps/shadercache/42"));
+        assert_ne!(arm_cache_dir(game, 42), arm_cache_dir(game, 43));
+        assert_ne!(arm_cache_dir(game, 42), arm_cache_dir(Path::new("/lib/steamapps/common/Game"), 42));
+        assert_eq!(arm_cache_dir(game, 0), None);
+        for bad in [
+            "relative/steamapps/common/Game", "/tmp/common/Game", "/lib/steamapps/downloading/Game",
+            "/lib/steamapps/common", "/lib/steamapps/common/Game/bin", "/lib/../steamapps/common/Game",
+        ] {
+            assert_eq!(arm_cache_dir(Path::new(bad), 42), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn arm_cache_preserves_inherited_directories_for_game_and_replay() {
+        let cache = Path::new("/other/steamapps/shadercache/42");
+        assert_eq!(arm_defaults(cache, |_| false), env_vars(cache));
+        for alias in ["MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR"] {
+            let vars = arm_defaults(cache, |k| k == alias || k == "MESA_DISK_CACHE_SINGLE_FILE");
+            assert!(!vars.iter().any(|(k, _)| matches!(*k,
+                "MESA_SHADER_CACHE_DIR" | "MESA_GLSL_CACHE_DIR" | "MESA_DISK_CACHE_SINGLE_FILE")));
+            assert!(vars.iter().any(|(k, _)| *k == "DXVK_STATE_CACHE_PATH"));
+        }
+        assert!(arm_defaults(cache, |_| true).is_empty());
+    }
+
+    #[test]
+    fn shader_replay_requires_a_native_arm64_header() {
+        let mut hdr = [0; 64];
+        hdr[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        hdr[16] = 3;
+        hdr[18] = 183;
+        hdr[25] = 1;
+        hdr[52] = 64;
+        assert!(arm64_replayer(&hdr, 0o755));
+        hdr[16] = 2;
+        assert!(arm64_replayer(&hdr, 0o500));
+        assert!(!arm64_replayer(&hdr[..63], 0o755));
+        assert!(!arm64_replayer(&hdr, 0o644));
+        for (offset, value) in [(0, 0), (4, 1), (5, 2), (6, 0), (16, 1), (18, 62), (18, 3), (25, 0), (52, 0)] {
+            let mut bad = hdr;
+            bad[offset] = value;
+            assert!(!arm64_replayer(&bad, 0o755), "offset {offset}");
+        }
     }
 
     #[test]

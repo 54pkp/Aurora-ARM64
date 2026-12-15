@@ -59,17 +59,28 @@ fn guid(line: &str) -> Option<String> {
     let mut id = id.to_ascii_lowercase();
     // SDL stores a nonzero CRC in bytes 2..4, little-endian. Mappings
     // exported with those bytes zero can carry the same CRC as metadata.
-    if &id[4..8] == "0000" {
-        let mut tags = fields.filter_map(|f| f.strip_prefix("crc:"));
-        if let Some(hex) = tags.next() {
-            if tags.next().is_some() || hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let crc = u16::from_str_radix(hex, 16).ok()?;
-            id.replace_range(4..8, &format!("{:04x}", crc.swap_bytes()));
+    let mut tags = fields.filter_map(|f| {
+        let (name, value) = f.split_once(':')?;
+        name.eq_ignore_ascii_case("crc").then_some(value)
+    });
+    if let Some(hex) = tags.next() {
+        if tags.next().is_some() || hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
+        let crc = u16::from_str_radix(hex, 16).ok()?;
+        let embedded = format!("{:04x}", crc.swap_bytes());
+        if &id[4..8] != "0000" && id[4..8] != embedded {
+            return None;
+        }
+        id.replace_range(4..8, &embedded);
     }
     Some(id)
+}
+
+// Projection and the final merge must agree about every inherited
+// record. Skipping an ambiguous key could append a second mapping for it.
+fn inherited_guids(existing: &str) -> Option<BTreeSet<String>> {
+    existing.lines().map(str::trim).filter(|s| !s.is_empty()).map(guid).collect()
 }
 
 /// A parseable inherited database protects its own devices. A different
@@ -81,8 +92,7 @@ pub(super) fn may_project(
 ) -> bool {
     let Some(value) = inherited else { return true };
     let Some(existing) = value.to_str() else { return false };
-    let Some(protected) = existing.lines().map(str::trim).filter(|s| !s.is_empty())
-        .map(guid).collect::<Option<BTreeSet<_>>>() else { return false };
+    let Some(protected) = inherited_guids(existing) else { return false };
     if protected.is_empty() || summary.sdl_mapping_families.len() != summary.sdl_mappings.len() {
         return false;
     }
@@ -98,7 +108,7 @@ pub(super) fn may_project(
 /// intact and append only other detected devices to this child environment.
 pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<String> {
     let existing = inherited.to_str()?;
-    let mut protected: BTreeSet<_> = existing.lines().filter_map(|line| guid(line.trim())).collect();
+    let mut protected = inherited_guids(existing)?;
     // Projection may have rolled back to the raw inventory. Do not give
     // whichever of two conflicting records happened to come last priority.
     let mut seen = BTreeMap::new();
@@ -414,5 +424,41 @@ mod tests {
         let cfg = FamilyToggles { generic: false, ..Default::default() };
         apply(&mut summary, 0, &cfg, || Some(doc));
         assert_eq!(summary.sdl_mappings, [a.replace("a:b1,b:b0", "b:b1,a:b0"), b]);
+    }
+
+    #[test]
+    fn ambiguous_inherited_identity_never_gets_a_second_mapping() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily};
+        let id = LINE.replacen("03000000", "03003412", 1);
+        for custom in [
+            format!("{LINE}crc:1234,crc:4321,"),
+            format!("{id}crc:4321,"),
+            format!("{id}crc:1234,CRC:1234,"),
+            format!("{id}crc:zzzz,"),
+        ] {
+            let mut summary = ConnectedPadSummary {
+                sdl_mappings: vec![LINE.into(), LINE.replacen("0300", "0400", 1)],
+                sdl_mapping_families: vec![Some(ControllerFamily::Xbox); 2],
+                ..Default::default()
+            };
+            assert!(!may_project(Some(custom.as_ref()), &mut summary));
+            assert_eq!(merge(custom.as_ref(), &summary.sdl_mappings), None);
+        }
+    }
+
+    #[test]
+    fn crc_alias_keeps_the_users_binding_after_a_device_change() {
+        let embedded = LINE.replacen("03000000", "03003412", 1);
+        let custom = format!("{}CRC:1234,", LINE.replace("a:b1", "a:b7"));
+        assert_eq!(guid(&custom), guid(&embedded));
+        assert_eq!(guid(&format!("{embedded}crc:1234,")), guid(&embedded));
+        assert_eq!(merge(custom.as_ref(), &[embedded.clone()]), None);
+        let replacement = embedded.replacen("3412", "7856", 1);
+        for inventory in [
+            vec![embedded.clone(), replacement.clone()],
+            vec![replacement.clone(), embedded],
+        ] {
+            assert_eq!(merge(custom.as_ref(), &inventory), Some(format!("{custom}\n{replacement}")));
+        }
     }
 }
