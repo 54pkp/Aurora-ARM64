@@ -27,7 +27,7 @@ pub(crate) enum View {
     Output { frames: u8, confirmed: u8 },
 }
 
-fn parse(data: &Value, virtual_output: bool) -> Option<View> {
+fn powered_output(data: &Value, virtual_output: bool) -> Option<&Value> {
     let name = if virtual_output { "HEADLESS-1" } else { "DSI-1" };
     // Check identity before filtering lifecycle flags. A stale duplicate
     // or an unknown power state cannot confirm either presentation path.
@@ -36,6 +36,23 @@ fn parse(data: &Value, virtual_output: bool) -> Option<View> {
     if matches.next().is_some() || single["active"] != true || single["power"] != true {
         return None;
     }
+    Some(single)
+}
+
+// Sway reports mode refresh in mHz. Neither logical dimensions nor the
+// buffer transform identifies the mode, and this snapshot has no FPS clock.
+fn panel_hz(data: &Value) -> Option<String> {
+    let mode = powered_output(data, false)?.get("current_mode")?;
+    let mhz = i32::try_from(mode.get("refresh")?.as_u64()?).ok()?;
+    if mhz == 0 {
+        return None;
+    }
+    let rate = format!("{}.{:03}", mhz / 1000, mhz % 1000);
+    Some(format!("{} Hz", rate.trim_end_matches('0').trim_end_matches('.')))
+}
+
+fn parse(data: &Value, virtual_output: bool) -> Option<View> {
+    let single = powered_output(data, virtual_output)?;
     let r: Record = serde_json::from_value(single.get("aurora_before_menu")?.clone()).ok()?;
     if r.version != 1 || r.frames > 120 || r.direct > r.frames || r.hardware > r.frames || r.zero_copy > r.direct.min(r.hardware)
     {
@@ -94,6 +111,17 @@ impl Request {
         Some(Self { socket, pid, demo })
     }
     pub(crate) async fn read(self) -> Option<View> {
+        parse(&self.outputs().await?, self.demo)
+    }
+
+    pub(crate) async fn read_panel_hz(self) -> Option<String> {
+        if self.demo {
+            return None;
+        }
+        panel_hz(&self.outputs().await?)
+    }
+
+    async fn outputs(&self) -> Option<Value> {
         timeout(Duration::from_millis(400), async {
             let mut socket = UnixStream::connect(&self.socket).await.ok()?;
             let peer = socket.peer_cred().ok()?;
@@ -101,8 +129,7 @@ impl Request {
             if peer.pid() != Some(self.pid) || peer.uid() != unsafe { libc::geteuid() } {
                 return None;
             }
-            let outputs = ipc::outputs(&mut socket).await.ok()?;
-            parse(&outputs, self.demo)
+            ipc::outputs(&mut socket).await.ok()
         })
         .await
         .ok()
@@ -114,6 +141,27 @@ impl Request {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn panel_mode_uses_only_powered_dsi_current_refresh() {
+        let mut p = json!({"name":"DSI-1","active":true,"power":true,
+            "modes":[{"refresh":120000}],"current_mode":{"refresh":59940}});
+        let other = json!({"name":"DP-1","active":true,"power":true,"current_mode":{"refresh":144000}});
+        assert_eq!(panel_hz(&json!([other, p])).as_deref(), Some("59.94 Hz"));
+        assert_eq!(panel_hz(&json!([other])), None);
+        assert_eq!(panel_hz(&json!([p, p])), None);
+        for (rate, label) in [(120000, "120 Hz"), (119881, "119.881 Hz"), (60001, "60.001 Hz")] {
+            p["current_mode"]["refresh"] = json!(rate);
+            assert_eq!(panel_hz(&json!([p])).as_deref(), Some(label));
+        }
+        for invalid in [json!(0), json!(-1), json!(2147483648_u64), json!("60000"), json!(true), json!(null)] {
+            p["current_mode"]["refresh"] = invalid;
+            assert_eq!(panel_hz(&json!([p])), None);
+        }
+        assert!(p.as_object_mut().unwrap().remove("current_mode").is_some());
+        assert_eq!(panel_hz(&json!([p])), None);
+    }
+
     #[test]
     fn require_one_explicitly_powered_output() {
         let panel = json!({"name":"DSI-1","active":true,"power":true,"aurora_before_menu":{

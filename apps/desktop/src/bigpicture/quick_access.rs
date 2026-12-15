@@ -125,6 +125,8 @@ pub struct QuickAccess {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     color: color::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    panel_rate: PanelRate,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     controls: host_controls::Panel,
     opened: f64,
     closing: Option<f64>,
@@ -164,6 +166,8 @@ impl QuickAccess {
             decky: decky::Panel::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color: color::Panel::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            panel_rate: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             controls: host_controls::Panel::default(),
             opened: now,
@@ -469,6 +473,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     #[cfg(target_os = "linux")]
     let mut decky_nav = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if drawer.section != Section::Performance || close || drawer.closing.is_some() {
+        drawer.panel_rate = None;
+    }
     close |= match drawer.section {
         Section::System => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -479,6 +487,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !close && decky::dedicated_session() {
                 drawer.color.before(&mut rows, f);
+                if !f.app.demo && drawer.closing.is_none() {
+                    panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
+                }
             }
             performance_rows(&mut rows, bp, f, step)
         }
@@ -904,6 +915,43 @@ fn level(
     }
     let pct = (i32::from(current.unwrap_or(0)) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
     Some(pct).filter(|pct| Some(*pct) != current)
+}
+
+// Only an explicit activation reads GET_OUTPUTS. A late reply owns the
+// previous slot, so it cannot overwrite another visit to the drawer.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type PanelRate = Option<std::sync::Arc<std::sync::OnceLock<Option<String>>>>;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn panel_rate_row(rows: &mut DrawerRows<'_>, slot: &mut PanelRate, frame: &Frame<'_>) {
+    use crate::odin_sway::feedback::Request;
+    use std::sync::{Arc, OnceLock};
+
+    let value = match slot.as_ref() {
+        None => "—",
+        Some(cell) => match cell.get() {
+            None => "…",
+            Some(None) => t!("Unavailable"),
+            Some(Some(hz)) => hz.as_str(),
+        },
+    };
+    if rows.button(qa_id("panel-mode"), icons::MONITOR, t!("Check panel refresh rate"), value, false)
+        && rows.active && slot.as_ref().is_none_or(|cell| cell.get().is_some())
+    {
+        let reply = Arc::new(OnceLock::new());
+        *slot = Some(reply.clone());
+        let ctx = rows.ui.ctx().clone();
+        frame.app._rt.spawn(async move {
+            let rate = match Request::detect(false) {
+                Some(request) => request.read_panel_hz().await,
+                None => None,
+            };
+            let _ = reply.set(rate);
+            ctx.request_repaint();
+        });
+        rows.ui.ctx().request_repaint();
+    }
+    rows.note(t!("Last mode reading in Hz. Game FPS may differ."));
 }
 
 fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, step: Step) -> bool {

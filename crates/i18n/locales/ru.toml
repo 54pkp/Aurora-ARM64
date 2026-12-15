@@ -3323,3 +3323,6 @@
 "This changes list visibility only." = "Изменится только видимость в списке."
 "Hide chat previews" = "Скрывать предпросмотр чата"
 "Hide names and messages in pop-ups. Notification history stays visible." = "Скрывать имена и текст сообщений во всплывающих уведомлениях чата. В истории уведомлений подробности остаются видны."
+"Check panel refresh rate" = "Проверить частоту экрана"
+"Unavailable" = "Недоступно"
+"Last mode reading in Hz. Game FPS may differ." = "Последнее значение частоты экрана в Гц. Частота кадров игры может отличаться."

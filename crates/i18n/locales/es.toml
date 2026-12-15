@@ -3214,3 +3214,6 @@
 "This changes list visibility only." = "Solo cambia la visibilidad en la lista."
 "Hide chat previews" = "Ocultar vistas previas del chat"
 "Hide names and messages in pop-ups. Notification history stays visible." = "Oculta los nombres y mensajes en los avisos del chat. El historial de notificaciones sigue mostrando los detalles."
+"Check panel refresh rate" = "Consultar frecuencia del panel"
+"Unavailable" = "No disponible"
+"Last mode reading in Hz. Game FPS may differ." = "Última lectura del modo de pantalla en Hz. Los FPS del juego pueden variar."

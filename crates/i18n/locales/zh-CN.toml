@@ -3184,3 +3184,6 @@
 "This changes list visibility only." = "只更改插件在列表中的显示状态。"
 "Hide chat previews" = "隐藏聊天预览"
 "Hide names and messages in pop-ups. Notification history stays visible." = "在聊天弹窗中隐藏名称和消息内容。通知历史仍会显示详情。"
+"Check panel refresh rate" = "读取内屏刷新率"
+"Unavailable" = "不可用"
+"Last mode reading in Hz. Game FPS may differ." = "上次读取的内屏模式刷新率（Hz）可能与游戏帧率不同。"
