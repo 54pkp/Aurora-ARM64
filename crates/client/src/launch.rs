@@ -1582,6 +1582,7 @@ fn signed_in() -> bool {
     steam_running() && win::reg_dword(ACTIVE, "ActiveUser").map_or(!cfg!(windows), |u| u != 0)
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn app_running(app_id: AppId) -> bool {
     win::reg_dword(&format!("Software\\Valve\\Steam\\Apps\\{app_id}"), "Running").unwrap_or(0) == 1 || win::steam_launch_running(app_id)
 }
@@ -1599,6 +1600,41 @@ fn wait_until_every(limit: Duration, poll: Duration, mut f: impl FnMut() -> bool
 
 fn wait_until(limit: Duration, f: impl FnMut() -> bool) -> bool {
     wait_until_every(limit, Duration::from_millis(150), f)
+}
+
+// The client may outlive the request. Acknowledge spawn immediately and
+// reap only this child, even if the caller times out or returns early.
+// Start the waiter first so a thread creation failure leaves no child.
+#[cfg(unix)]
+fn spawn_steam_waiter(mut cmd: Command) -> std::io::Result<std::thread::JoinHandle<Option<std::process::ExitStatus>>> {
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    let waiter = std::thread::Builder::new().name("steam-reap".into()).spawn(move || {
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = send.send(Err(error));
+                return None;
+            }
+        };
+        let _ = send.send(Ok(()));
+        child.wait().inspect_err(|e| tracing::warn!("could not reap Steam request: {e}")).ok()
+    })?;
+    recv.recv().map_err(|_| std::io::Error::other("Steam launcher stopped before reporting startup"))??;
+    Ok(waiter)
+}
+
+fn send_steam_request(mut cmd: Command) -> std::io::Result<()> {
+    quiet(&mut cmd);
+    #[cfg(unix)]
+    return spawn_steam_waiter(cmd).map(drop);
+    #[cfg(not(unix))]
+    cmd.spawn().map(drop)
+}
+
+fn shutdown_steam(exe: &Path) -> std::io::Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("-shutdown");
+    send_steam_request(cmd)
 }
 
 /// Run a game through the official client (started with `-silent` if it
@@ -1627,12 +1663,15 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     if ours {
         start_steam(&exe, steam_id, offline)?;
     }
+    // Never acquire shutdown rights later from a replacement client.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let owner = if ours { steam_watch::client() } else { None };
     if !wait_until(Duration::from_secs(20), signed_in) && win::reg_dword(ACTIVE, "ActiveUser").unwrap_or(0) == 0 {
         // Waiting at the account picker or the sign-in window: nobody is
         // signed in, so restarting it signed in to this account loses nothing.
         if remembered_account(steam_id).is_some() {
             tracing::info!("Steam is waiting for an account; restarting it signed in to this one");
-            quiet(Command::new(&exe).arg("-shutdown")).spawn().map_err(|e| format!("Couldn't restart Steam: {e}"))?;
+            shutdown_steam(&exe).map_err(|e| format!("Couldn't restart Steam: {e}"))?;
             wait_until(Duration::from_secs(60), || !steam_running());
             start_steam(&exe, steam_id, offline)?;
         }
@@ -1649,31 +1688,39 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     }
     let mut cmd = Command::new(&exe);
     cmd.arg("-applaunch").arg(app_id.to_string()).args(&opts.args).args(&connect);
-    quiet(&mut cmd).spawn().map_err(|e| format!("Couldn't ask Steam to start the game: {e}"))?;
-    // Steam may update the game first; give it a while.
-    if !wait_until(Duration::from_secs(600), || app_running(app_id)) {
-        return Err("Steam didn't start the game. Check the Steam window for a message.".into());
-    }
-    started();
-    while app_running(app_id) {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    if ours {
+    send_steam_request(cmd).map_err(|e| format!("Couldn't ask Steam to start the game: {e}"))?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let should_close = steam_watch::follow(app_id, owner, started)? && ours;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let should_close = {
+        // Steam may update the game first; give it a while.
+        if !wait_until(Duration::from_secs(600), || app_running(app_id)) {
+            return Err("Steam didn't start the game. Check the Steam window for a message.".into());
+        }
+        started();
+        while app_running(app_id) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        ours
+    };
+    if should_close {
         tracing::info!("the game closed; shutting down the Steam client started for it");
-        let _ = quiet(Command::new(&exe).arg("-shutdown")).spawn();
+        let _ = shutdown_steam(&exe);
     }
     Ok(())
 }
 
 fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {
     match auto_login(steam_id, offline) {
-        Some(account) => tracing::info!("starting the official Steam client in the background, signed in as {account}"),
+        Some(_) => tracing::info!("starting the official Steam client in the background with the remembered account"),
         None => tracing::info!("starting the official Steam client in the background (it doesn't remember this account)"),
     }
     // Only there for the game (anti-cheat, Steam DRM): no windows, and its
     // web layer kept small (about 500 MB in all with Teardown running).
     let lean = ["-silent", "-nofriendsui", "-nochatui", "-cef-single-process", "-cef-disable-gpu", "-cef-disable-gpu-compositing"];
-    quiet(Command::new(exe).args(lean)).spawn().map_err(|e| format!("Couldn't start Steam: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(lean);
+    send_steam_request(cmd).map_err(|e| format!("Couldn't start Steam: {e}"))?;
     if !wait_until(Duration::from_secs(90), steam_running) {
         return Err("Steam didn't start. Open Steam yourself, then press Play again.".into());
     }
@@ -3095,6 +3142,8 @@ mod odin_wrapper;
 mod odin_binding;
 #[cfg(not(windows))]
 mod odin_launch;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod steam_watch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_native;
 
@@ -3890,7 +3939,6 @@ mod win {
 /// here) and the running client in `~/.steam/steam.pid`.
 #[cfg(not(windows))]
 mod win {
-    use model::AppId;
     use std::path::{Path, PathBuf};
 
     pub fn dot_steam() -> Option<PathBuf> {
@@ -3929,6 +3977,10 @@ mod win {
         pid != 0 && Path::new(&format!("/proc/{pid}")).exists()
     }
     pub fn is_steam_process(pid: u32) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if super::steam_watch::live_start(pid).is_none() {
+            return false;
+        }
         is_alive(pid) && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "steam")
     }
     /// The pid the running client wrote to `~/.steam/steam.pid`.
@@ -3941,7 +3993,8 @@ mod win {
     }
 
     /// Steam starts every game as `reaper SteamLaunch AppId=<id> -- ...`.
-    pub fn steam_launch_running(app_id: AppId) -> bool {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    pub fn steam_launch_running(app_id: model::AppId) -> bool {
         let want = format!("AppId={app_id}");
         pids().any(|pid| {
             let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
@@ -4376,6 +4429,45 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(while_running, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
         assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steam_request_waiters_collect_only_their_own_children() {
+        // No client, account, or system-wide wait. A nonzero exit is
+        // distinct from failure to spawn. The unrelated child's status
+        // must remain available to its original owner.
+        let mut other = Command::new("/bin/false").spawn().unwrap();
+        let requests = ["/bin/true", "/bin/false", "/bin/true"]
+            .map(|path| spawn_steam_waiter(Command::new(path)).unwrap());
+        assert_eq!(requests.map(|worker| worker.join().unwrap().unwrap().success()), [true, false, true]);
+        assert!(!other.wait().unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steam_request_acknowledges_spawn_before_the_client_exits() {
+        // The child cannot finish until we close its input. Always release
+        // it, even if a regression made acknowledgment wait for exit.
+        let (input, gate) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdin(std::os::fd::OwnedFd::from(input)).stdout(std::process::Stdio::null());
+        let (send, recv) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let _ = send.send(spawn_steam_waiter(cmd));
+        });
+        let request = recv.recv_timeout(Duration::from_secs(5));
+        drop(gate);
+        caller.join().unwrap();
+        let worker = request.unwrap().unwrap();
+        assert!(worker.join().unwrap().unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steam_request_reports_spawn_failure_to_the_caller() {
+        let err = send_steam_request(Command::new("/dev/null")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// A launcher that starts the game in the background and exits.
