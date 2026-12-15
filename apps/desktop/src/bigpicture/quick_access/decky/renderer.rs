@@ -198,9 +198,10 @@ mod linux {
         time::{Instant, timeout, timeout_at},
     };
 
-    // A module may await a backend request during boot (JS timeout: 30s).
-    // After the first frame there is no idle timeout or periodic wakeup.
-    const STARTUP: Duration = Duration::from_secs(40);
+    // Outer safety net for host/runtime.rs: the first native prompt can
+    // arrive up to 12 s into boot, then extend the entry deadline once by
+    // 110 s. Quiet boots still fail at 12 s in the host, partial packets at IO.
+    const STARTUP: Duration = Duration::from_secs(125);
     const IO: Duration = Duration::from_secs(5);
     // Leave the host time to observe forcible cleanup within its 3 s wait.
     const GRACE: Duration = Duration::from_secs(2);

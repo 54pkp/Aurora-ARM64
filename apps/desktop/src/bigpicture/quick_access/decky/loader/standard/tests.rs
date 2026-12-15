@@ -401,6 +401,36 @@ async fn timed_out_write_disconnects_and_does_not_replay() {
 }
 
 #[tokio::test]
+async fn a_waiting_view_never_drains_an_event_after_revocation() {
+    let (commands, _calls) = mpsc::channel(1);
+    let (tx, events) = mpsc::channel(1);
+    let session = Session {
+        identity: Arc::new(identity()),
+        reads: &[],
+        last_confirmation: AtomicU64::new(0),
+        commands,
+        events: Mutex::new(events),
+        worker: tokio::spawn(async {}),
+    };
+    let waiting = session.next_event();
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("no event yet"),
+        _ = std::future::ready(()) => {}
+    }
+    // The worker queues progress then observes an unload before the view
+    // can be scheduled again. A closed sender invalidates the whole backlog.
+    tx.try_send(Event {
+        name: "progress".into(),
+        args: vec![json!(42)],
+    })
+    .unwrap();
+    drop(tx);
+    assert!(matches!(waiting.await, Err(Failure::Interrupted)));
+}
+
+#[tokio::test]
 async fn event_backlog_is_bounded_and_does_not_leak_after_disconnect() {
     run(async {
         let (session, mut peer) = pair().await;

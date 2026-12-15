@@ -1018,7 +1018,7 @@ const hostScript = new Script(buildSync({
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function routePanel(t, factory) {
+async function routePanel(t, factory, {failed = false} = {}) {
   const {env, document, host} = createDOM();
   const packets = [];
   let notify;
@@ -1045,10 +1045,13 @@ async function routePanel(t, factory) {
   await bridge.boot({name: "fixture", source: "", language: "schinese"});
   await settle();
   const sent = type => packets.filter(packet => packet.type === type);
-  assert.deepEqual(sent("error"), []);
-  assert.equal(sent("mounted").length, 1);
+  if (!failed) {
+    assert.deepEqual(sent("error"), []);
+    assert.equal(sent("mounted").length, 1);
+  }
   return {
     bridge, document, sent, router: env.Router, routes: env.DeckyPluginLoader.routerHook,
+    connect: () => env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(2, "fixture"),
     active: () => document.querySelector("[data-decky-focus]"),
     exits: () => packets.map(p => p.type).filter(type => type === "close" || type === "back"),
     tap(node) { document.elementFromPoint = () => node; bridge.pointer({kind: "tap", x: 5, y: 5}); },
@@ -1203,4 +1206,59 @@ test("host routes: B cancels a queued side-menu close even if a popup consumes B
   router.GoBack();
   await settle();
   assert.deepEqual(exits(), ["back"]);
+});
+
+test("host lifecycle: re-registering an event listener waits for the next dispatch", async t => {
+  const {bridge, connect, sent} = await routePanel(t, (h, ui) => ({content: h(ui.DialogButton, null, "测试")}));
+  const api = connect();
+  const seen = [];
+  const second = id => seen.push("b" + id);
+  const first = id => {
+    seen.push("a" + id);
+    if (id === 1) {
+      api.removeEventListener("changed", second);
+      api.addEventListener("changed", second);
+      api.removeEventListener("changed", first);
+      api.addEventListener("changed", first);
+    }
+  };
+  api.addEventListener("changed", first);
+  api.addEventListener("changed", second);
+  bridge.emit({name: "changed", args: [1]});
+  assert.deepEqual(seen, ["a1"]);
+  bridge.emit({name: "changed", args: [2]});
+  assert.deepEqual(seen, ["a1", "b2", "a2"]);
+  api.addEventListener("changed", async () => { throw new Error("fixture"); });
+  bridge.emit({name: "changed", args: [3]});
+  await settle();
+  assert.equal(sent("warning").filter(p => p.message === "fixture").length, 1);
+});
+
+test("host lifecycle: disposal during an event revokes queued and late UI actions", async t => {
+  const {bridge, connect, sent, exits} = await routePanel(t, (h, ui) => ({content: h(ui.DialogButton, null, "返回")}));
+  let count = 0;
+  const api = connect();
+  api.addEventListener("close", () => bridge.dispose());
+  api.addEventListener("close", () => count++);
+  bridge.emit({name: "close", args: []});
+  bridge.emit({name: "close", args: []});
+  bridge.key("back");
+  bridge.dispose();
+  await settle();
+  assert.equal(count, 0);
+  assert.equal(sent("disposed").length, 1);
+  assert.deepEqual(exits(), []);
+});
+
+test("host lifecycle: an initial React failure is never reported as a successful mount", async t => {
+  const {bridge, sent, exits} = await routePanel(t, h => ({
+    content: h(function Broken() { throw new Error("broken fixture"); }),
+  }), {failed: true});
+  bridge.key("back");
+  bridge.visible(true);
+  await settle();
+  assert.equal(sent("error").length, 1);
+  assert.equal(sent("mounted").length, 0);
+  assert.equal(sent("dirty").length, 0);
+  assert.deepEqual(exits(), []);
 });

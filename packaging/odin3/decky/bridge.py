@@ -198,8 +198,10 @@ def main():
                 started = True
                 evaluate("boot", boot)
                 boot.clear()
-                if buf:
-                    receive(None, None)
+                # The first read may contain both boot and dispose. Do not
+                # let stdin EOF preempt the JS cleanup acknowledgement.
+                if buf and not receive(None, None):
+                    return
                 GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, receive)
             elif kind == "dirty":
                 schedule()

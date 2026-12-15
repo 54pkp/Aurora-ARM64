@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 # Only the reviewed package launcher may run outside its own sandbox.
 PIN = {
     "start-host": "a0b13e3d2a74955124d906c4fe346a937cf0d04955588f243af4358dac78dae8",
-    "bridge.py": "9dff4349bfbba53327da9705864e86b0f525f4b8aaddd26398569832c4082fa7",
+    "bridge.py": "943ac85c26686175590e82a646b1bed109245440ce607d8c235fde93e8e18651",
 }
 PROBE_SHA256 = "c623f4676e574d1d9308ad1b8d09152f5b6fc9cfe549ec7449cc66da0ccf5195"
 MAX_LINE = 192 * 1024 * 12 + 1

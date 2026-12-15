@@ -17,29 +17,50 @@ const send=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.string
 const rpc=requests(send), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
-let dirty=false,ready=false;
+let dirty=false,ready=false,failed=false;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
   dirty=true;
   // A virtual display does not continuously acknowledge animation frames.
   // Queue once per mutation batch. GTK coalesces changed pages before painting.
-  queueMicrotask(()=>{dirty=false; if(alive)send({type:"dirty"})});
+  queueMicrotask(()=>{dirty=false; if(alive&&ready)send({type:"dirty"})});
 };
 function fault(error,kind="error"){
-  if(!alive)return;
+  if(!alive||failed)return;
+  if(kind==="error"){
+    // React can catch an initial render error and still return from flushSync.
+    // A failed instance is terminal. Only a fresh WebView may try again.
+    failed=true;ready=false;
+    rpc.dispose();
+    listeners.clear();
+  }
   const message=String(error?.message??error??"").slice(0,200);
   send({type:kind,message});
 }
 const call=(method,...args)=>request(method,args);
 const on=(name,cb)=>{
-  if(!listeners.has(name))listeners.set(name,new Set());
-  listeners.get(name).add(cb);
+  if(!alive||failed)return cb;
+  if(!listeners.has(name))listeners.set(name,new Map());
+  const group=listeners.get(name);
+  if(!group.has(cb))group.set(cb,{});
   return cb;
 };
-const off=(name,cb)=>listeners.get(name)?.delete(cb);
+const off=(name,cb)=>{
+  const group=listeners.get(name);
+  const removed=group?.delete(cb);
+  if(group?.size===0)listeners.delete(name);
+  return removed;
+};
 function emit({name,args}){
-  for(const cb of listeners.get(name)??[]){
-    try{cb(...args)}catch(e){fault(e,"warning")}
+  const group=listeners.get(name);
+  if(!alive||failed||!group)return;
+  // New registrations wait for the next event. A listener may remove and
+  // re-add itself or another listener while this dispatch is in progress.
+  for(const [cb,registration] of [...group]){
+    if(!alive||failed||listeners.get(name)!==group)break;
+    if(group.get(cb)!==registration)continue;
+    try{Promise.resolve(cb(...args)).catch(e=>fault(e,"warning"))}
+    catch(e){fault(e,"warning")}
   }
 }
 function toasts({title,body}={}){
@@ -174,6 +195,7 @@ async function boot(data){
   plugin=instance;
   if(!plugin || !("content" in plugin))throw new Error("No Decky panel");
   render();
+  if(!alive||failed)return;
   ready=true;
   observer=new MutationObserver(records=>{recoverRouteFocus(records);changed()});
   observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
@@ -199,10 +221,12 @@ function dispose(){
 }
 window.AuroraDecky=Object.freeze({
   boot:data=>boot(data).catch(e=>fault(e)),
-  reply,emit,pointer,dispose,update:data=>services?.update(data),
-  key(k){if(k==="back")back();else move(k);changed()},
-  visible:visible=>{if(!visible)cancelWebKeyboard();setView(visible)},
-  input:data=>finishWebKeyboard(data,change)
+  reply,emit,dispose,
+  update(data){if(alive&&!failed)services?.update(data)},
+  pointer(data){if(alive&&!failed&&ready)pointer(data)},
+  key(k){if(!alive||failed||!ready)return;if(k==="back")back();else move(k);changed()},
+  visible(visible){if(!alive||failed)return;if(!visible)cancelWebKeyboard();setView(visible)},
+  input(data){if(alive&&!failed&&ready)finishWebKeyboard(data,change)}
 });
 window.addEventListener("error",e=>fault(e.error??e.message,"warning"));
 window.addEventListener("unhandledrejection",e=>fault(e.reason,"warning"));

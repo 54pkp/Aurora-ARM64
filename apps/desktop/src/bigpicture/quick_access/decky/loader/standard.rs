@@ -205,7 +205,13 @@ impl Session {
         if events.is_closed() {
             return Err(Failure::Interrupted);
         }
-        events.recv().await.ok_or(Failure::Interrupted)
+        // recv can still drain a buffered event if the sender closed while
+        // this task was asleep. Never deliver it to an invalidated view.
+        let event = events.recv().await.ok_or(Failure::Interrupted)?;
+        if events.is_closed() {
+            return Err(Failure::Interrupted);
+        }
+        Ok(event)
     }
 
     pub(in super::super) async fn close(mut self) {
@@ -310,6 +316,8 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                 }
             }
         }
+        // Invalidate queued events before waiting for the close handshake.
+        drop(wire.events);
         let _ = timeout(CLOSE_TIME, wire.socket.close(None)).await;
     };
     let worker = tokio::spawn(task.with_subscriber(tracing::subscriber::NoSubscriber::default()));
