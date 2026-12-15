@@ -443,7 +443,7 @@ impl BigPicture {
         self.menu = None;
         self.system.refresh_now(Some(ctx));
         if let Some(qa) = &mut self.quick_access {
-            qa.section = section;
+            qa.select(section);
         } else {
             self.quick_access = Some(quick_access::QuickAccess::new(now, section));
         }
@@ -763,6 +763,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
     bp.playback = Playback::resolve(app.state.playing, &shortcuts);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;
     if !app.demo && (!focused || playing || !signed_in) {
         bp.settings.stop_input_test();
@@ -823,12 +825,17 @@ pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool) -> f32 {
 }
 
 pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    app.bigpicture.guard_decky(false, &app.state);
     login::show(app, ui);
 }
 
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut bp = std::mem::take(&mut app.bigpicture);
+    // The launcher drains account events again between App::logic and App::ui.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    bp.guard_launcher(ui.ctx(), true, &app.state);
     bp.frame(app, ui, actions);
     if !bp.active {
         if bp.embedded.take().is_some() {

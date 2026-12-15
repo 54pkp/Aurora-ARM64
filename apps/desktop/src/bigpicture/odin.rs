@@ -144,6 +144,8 @@ struct Drawer {
     keys: Vec<Press>,
     pending_since: Option<Instant>,
     sheet: Box<BigPicture>,
+    keyboard_focus: Option<bool>,
+    keyboard_owner: Option<(model::SteamId, bool)>,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
     started: Instant,
@@ -217,6 +219,8 @@ impl Drawer {
             pending_since: None,
             editor: keyboard.map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
+            keyboard_focus: None,
+            keyboard_owner: keyboard.map(|_| (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn)),
             ime: Default::default(),
             started,
             last_label: None,
@@ -251,6 +255,19 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
+                Ok(Message::KeyboardFocus(focus)) => {
+                    // The game text editor intentionally leaves focus with
+                    // the game and uses text-input-v3 activation instead.
+                    if !self.closing && self.editor.is_none() {
+                        self.keyboard_focus = focus;
+                        if focus != Some(true) && self.sheet.guard_decky(false, &app.state) {
+                            self.keys.clear();
+                            self.events.clear();
+                            self.pending_since = None;
+                        }
+                        self.dirty = true;
+                    }
+                }
                 Ok(Message::Input(e)) => {
                     if !self.closing {
                         self.events.push(e);
@@ -269,12 +286,25 @@ impl Drawer {
         actions: &mut Vec<Action>,
         probe: bool,
     ) -> bool {
+        // An account change invalidates a game keyboard even while awaiting
+        // EGL or a text commit. Ordinary menus retain their own focus.
+        let owner = (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn);
+        if self.keyboard_owner.is_some_and(|previous| previous != owner) {
+            self.keyboard_owner = None;
+            self.close(None);
+        }
         let was_mapped = self.mapped;
         if !self.receive(main, app) {
             return false;
         }
         if self.closing {
             return true;
+        }
+        if self.sheet.quick_access.is_some() && self.sheet.guard_decky(self.keyboard_focus != Some(false), &app.state) {
+            self.keys.clear();
+            self.events.clear();
+            self.pending_since = None;
+            self.dirty = true;
         }
         // A missed frame slot must not replay a burst of confirmations.
         // Keep the first-map allowance separate from normal interaction.

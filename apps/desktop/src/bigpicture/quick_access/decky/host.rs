@@ -440,6 +440,51 @@ mod tests {
         (host, sender, input)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn consent_is_revoked_without_a_draw_and_cannot_activate_the_picker() {
+        use crate::bigpicture::{BigPicture, quick_access::{QuickAccess, Section, SECTIONS}};
+        let ctx = egui::Context::default();
+        let tick = |bp: &mut BigPicture, state: &client::State, focused| {
+            let raw = egui::RawInput { focused, ..Default::default() };
+            let _ = ctx.run_logic(&raw, |ctx| bp.guard_launcher(ctx, true, state));
+        };
+        for (focused, account) in [(false, 7), (true, 8)] {
+            let mut state = client::State::default();
+            state.phase = client::state::Phase::LoggedIn;
+            state.steam_id = 7;
+            let (mut host, events, actions) = harness();
+            let review = Review {
+                id: 1,
+                method: "test".into(),
+                args: "[]".into(),
+                until: Instant::now() + Duration::from_secs(30),
+            };
+            assert!(events.try_send(Notice::Ask(review)).is_ok());
+            assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+
+            let mut bp = BigPicture::default();
+            let qa = bp.quick_access.insert(QuickAccess::new(0., Section::System));
+            qa.tabs = SECTIONS;
+            qa.select(Section::Decky);
+            qa.decky.navigate(Navigation::Open(0), &mut qa.sections[Section::Decky.index()]);
+            qa.decky.bound = Some((bp.playback, None, state.steam_id, true));
+            qa.decky.host = Some(host);
+            tick(&mut bp, &state, true);
+            let qa = bp.quick_access.as_mut().unwrap();
+            qa.input(&[(Press::A, false)], 1.);
+            assert!(qa.pending.press && !events.is_closed());
+
+            state.steam_id = account;
+            tick(&mut bp, &state, focused);
+            assert!(events.is_closed() && actions.is_closed() && actions.is_empty());
+            let qa = bp.quick_access.as_mut().unwrap();
+            assert!(qa.decky.detail.is_none() && !qa.pending.press);
+            qa.input(&[(Press::A, false)], 2.);
+            assert!(!qa.pending.press && qa.closing.is_none());
+        }
+    }
+
     #[test]
     fn reject_then_accept_does_not_approve_the_next_request() {
         let (mut h, events, mut input) = harness();

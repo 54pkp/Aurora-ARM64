@@ -91,6 +91,7 @@ struct SectionState {
 struct PendingInput {
     dir: Option<Dir>,
     press: bool,
+    block_activate: bool,
     stick: f32,
 }
 
@@ -124,6 +125,8 @@ pub struct QuickAccess {
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
+    // Block the return frame, including pointer clicks on the underlying list.
+    protect_decky: bool,
     stop: StopConfirmation,
 }
 
@@ -144,6 +147,7 @@ impl QuickAccess {
             opened: now,
             closing: None,
             pending: PendingInput::default(),
+            protect_decky: false,
             stop: StopConfirmation::default(),
         }
     }
@@ -192,7 +196,29 @@ impl QuickAccess {
         self.decky.sample_label().unwrap_or("decky")
     }
 
-    fn select(&mut self, section: Section) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn guard_decky(
+        &mut self,
+        focused: bool,
+        target: super::Playback,
+        detail: Option<u32>,
+        state: &client::State,
+    ) -> bool {
+        let detached = self.decky.detach_if_stale(focused, target, detail, state);
+        if !focused || detached {
+            self.protect_decky = true;
+            self.stop.0 = None;
+        }
+        if detached {
+            self.pending = PendingInput::default();
+            let page = &mut self.sections[self.section.index()];
+            *page = SectionState::default();
+            page.focus.current = Some(qa_id("decky-refresh"));
+        }
+        detached
+    }
+
+    pub(super) fn select(&mut self, section: Section) {
         if self.section != section {
             #[cfg(target_os = "linux")]
             if self.section == Section::Decky {
@@ -200,6 +226,7 @@ impl QuickAccess {
                 self.decky.cancel();
             }
             self.section = section;
+            self.protect_decky = false;
             self.pending = PendingInput::default();
             self.stop.0 = None;
         }
@@ -223,6 +250,12 @@ impl QuickAccess {
         if self.closing.is_some() {
             return;
         }
+        if self.protect_decky {
+            if presses.iter().any(|(p, _)| matches!(p, Press::B | Press::QuickAccess)) {
+                self.close(now);
+            }
+            return;
+        }
         for (p, _) in presses {
             #[cfg(target_os="linux")]
             if self.section==Section::Decky && self.decky.input(*p){
@@ -236,13 +269,14 @@ impl QuickAccess {
                     self.step_section(if *d == Dir::Left { -1 } else { 1 }, false);
                 }
                 Press::Move(d) => self.pending.dir = Some(*d),
-                Press::A => self.pending.press = true,
+                Press::A => self.pending.press = !self.pending.block_activate,
                 Press::Scroll(delta) => self.pending.stick += f32::from(*delta),
                 Press::Lb => self.step_section(-1, true),
                 Press::Rb => self.step_section(1, true),
                 #[cfg(target_os = "linux")]
                 Press::B if self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
-                    self.pending = PendingInput::default();
+                    // The game drawer dispatches each button independently.
+                    self.pending = PendingInput { block_activate: true, ..Default::default() };
                     return;
                 }
                 Press::B | Press::QuickAccess => {
@@ -291,11 +325,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let editing=drawer.decky.editing();
     #[cfg(not(target_os="linux"))]
     let editing=false;
-    if outside && !editing && drawer.closing.is_none() {
+    if outside && !drawer.protect_decky && !editing && drawer.closing.is_none() {
         drawer.close(now);
         ui.ctx().request_repaint();
     }
-    let active = !editing && drawer.closing.is_none();
+    let active = !std::mem::take(&mut drawer.protect_decky) && !editing && drawer.closing.is_none();
     let pad = (32.0 * s).min(width * 0.1);
     let span = Rangef::new(panel.left() + pad, panel.right() - pad);
     let tabs = Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s));
@@ -1073,6 +1107,9 @@ mod tests {
         assert_eq!(state.scroll.pos, 0.0);
         drawer.input(&[(Press::B, false), (Press::A, false)], 2.0);
         assert!(drawer.closing.is_none());
+        assert!(!drawer.pending.press);
+        // The game layer can dispatch A separately before the same paint.
+        drawer.input(&[(Press::A, false)], 2.0);
         assert!(!drawer.pending.press);
         let state = &drawer.sections[Section::Decky.index()];
         assert_eq!(state.focus.current, Some(plugin));

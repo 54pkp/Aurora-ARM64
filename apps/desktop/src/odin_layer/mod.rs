@@ -58,6 +58,8 @@ pub(crate) enum Message {
     Configure([u32; 2]),
     Ready,
     Input(egui::Event),
+    /// None restores virtual controller focus when there is no keyboard.
+    KeyboardFocus(Option<bool>),
     Text(text::Status),
     NotInserted,
     Closed,

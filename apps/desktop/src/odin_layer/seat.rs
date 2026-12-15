@@ -15,6 +15,7 @@ pub(super) fn bind(globals: &GlobalList, q: &QueueHandle<State>) -> Option<wl_se
 #[derive(Default)]
 pub(super) struct Input {
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_focus: Option<bool>,
     pointer: Option<wl_pointer::WlPointer>,
     touch: Option<wl_touch::WlTouch>,
     position: Option<Pos2>,
@@ -54,6 +55,13 @@ impl State {
     fn input(&self, event: Event) {
         self.send(Message::Input(event))
     }
+    fn keyboard_focus(&mut self, next: Option<bool>) {
+        if self.seat.keyboard_focus == next || (next == Some(false) && self.seat.keyboard_focus != Some(true)) {
+            return;
+        }
+        self.seat.keyboard_focus = next;
+        self.send(Message::KeyboardFocus(next));
+    }
     fn cancel_touch(&mut self) {
         if self.seat.finger.take().is_some() {
             self.input(Event::PointerGone);
@@ -75,6 +83,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         if caps.contains(Caps::Keyboard) {
             s.seat.keyboard.get_or_insert_with(|| seat.get_keyboard(q, ()));
         } else if let Some(obj) = s.seat.keyboard.take() {
+            s.keyboard_focus(None);
             obj.release();
         }
         if caps.contains(Caps::Pointer) {
@@ -96,12 +105,22 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(
         s: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // One surface per connection. Pointer Leave, touch Up and output
+        // migration are not keyboard focus changes. Ignore a retired seat.
+        if s.seat.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
+        match event {
+            wl_keyboard::Event::Enter { .. } => return s.keyboard_focus(Some(true)),
+            wl_keyboard::Event::Leave { .. } => return s.keyboard_focus(Some(false)),
+            _ => {}
+        }
         if let wl_keyboard::Event::Key {
             key,
             state: WEnum::Value(status),

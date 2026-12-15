@@ -77,6 +77,36 @@ impl super::BigPicture {
         }
     }
 
+    // The launcher and the in-game layer have independent focus owners.
+    // Never drain the SDL queue here: Guide must still wake a hidden launcher.
+    pub(super) fn guard_launcher(&mut self, ctx: &egui::Context, visible: bool, state: &client::State) {
+        if self.quick_access.as_ref().is_some_and(|qa| qa.section == super::quick_access::Section::Decky) {
+            let focused = visible && ctx.input(|i| {
+                i.raw.focused
+                    && i.viewport().focused != Some(false)
+                    && i.viewport().minimized != Some(true)
+                    && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
+            self.guard_decky(focused, state);
+        }
+    }
+
+    pub(super) fn guard_decky(&mut self, focused: bool, state: &client::State) -> bool {
+        let Some(qa) = self.quick_access.as_mut().filter(|qa| qa.section == super::quick_access::Section::Decky) else {
+            return false;
+        };
+        let detail = match self.stack.last() {
+            Some(super::Page::Game(id) | super::Page::GameManage(id)) => Some(*id),
+            _ => None,
+        };
+        let detached = qa.guard_decky(focused, self.playback, detail, state);
+        if detached {
+            self.queued.clear();
+            self.pointer_hint = None;
+        }
+        detached
+    }
+
     fn discard_root_input(&mut self) {
         drop(self.quick_access.take());
         self.menu = None;

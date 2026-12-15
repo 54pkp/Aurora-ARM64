@@ -67,6 +67,28 @@ impl Panel {
         }
     }
 
+    /// Revoke nested state even without a drawable frame. Returning to the
+    /// picker is deliberate: simply dropping the host reopens the same detail.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn detach_if_stale(
+        &mut self,
+        focused: bool,
+        target: crate::bigpicture::Playback,
+        detail: Option<u32>,
+        state: &client::State,
+    ) -> bool {
+        let current = (target, detail, state.steam_id, state.phase == client::state::Phase::LoggedIn);
+        if focused && self.bound.is_none_or(|previous| previous == current) {
+            return false;
+        }
+        if self.detail.is_none() && self.host.is_none() && !self.management.is_open() {
+            return false;
+        }
+        self.cancel();
+        self.detail = None;
+        true
+    }
+
     fn start(&mut self, f: &Frame<'_>, ctx: egui::Context) {
         if self.pending.is_some() || !dedicated_session() {
             return;
@@ -219,10 +241,12 @@ impl Panel {
             && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), "", false)
             && !returning
         {
+            self.bound = Some(current);
             return Some(Navigation::Manage);
         }
         for (i, plugin) in installed.plugins.iter().enumerate() {
             if plugin_row(rows, plugin) && !returning {
+                self.bound = Some(current);
                 return Some(Navigation::Open(i));
             }
         }
