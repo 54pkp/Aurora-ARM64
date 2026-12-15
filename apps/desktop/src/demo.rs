@@ -388,6 +388,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             .collect();
         prices.push(Event::MarketPrice {
             app_id: 570,
+            full: true,
             hash_name: name.to_string(),
             result: Ok(MarketPrice {
                 lowest: Some(model::format_money(*cents as i64, 1)),

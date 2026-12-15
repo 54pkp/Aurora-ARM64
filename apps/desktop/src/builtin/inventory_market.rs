@@ -1,7 +1,6 @@
 //! The item panel's market side: prices, order book, price history, selling,
 //! gifting to a friend, and your own listings. Selling goes through Steam's
-//! market with your signed-in session; Steam then asks you to confirm each
-//! listing in the Steam Mobile app, the same as on its website.
+//! market with your signed-in session. Further confirmation is not guaranteed.
 
 use ui::widgets::EditMenu;
 use super::{Inventory, hex, wallet_currency};
@@ -9,11 +8,34 @@ use client::Command;
 use egui::{Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
-use model::{AppId, InventoryItem, ListingStatus, MarketPrice, art, fees, format_money};
+use model::{AppId, InventoryItem, ListingStatus, MarketPrice, SteamId, art, fees, format_money};
+use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PriceCacheView {
+    /// Missing from cache (initial load or LRU-evicted) or cached in a different wallet currency.
+    MissingOrStaleCurrency,
+    /// Cached error from an earlier attempt.
+    Error,
+    /// Cached `Ok` in the active wallet currency.
+    MatchingCurrency,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SellState {
+    /// Verified against the signed-in account's loaded inventory.
+    Ready,
+    /// Inventory is reloading/evicted; keep dialog visible but block submission.
+    WaitingInventory,
+    /// Owner, currency, or item is no longer valid; dialog must close.
+    Stale,
+}
 
 /// "Put up for sale" dialog.
 pub struct SellDialog {
+    edit_id: u64,
+    owner: SteamId,
     app: AppId,
     context: u64,
     asset: u64,
@@ -24,19 +46,197 @@ pub struct SellDialog {
     amount: u64,
     /// What the buyer pays, as typed.
     pays: String,
+    currency: i32,
     game_fee: f64,
+    hash: String,
+    rules: fees::Rules,
+    review: Option<(SaleReview, u64)>,
+    sending: bool,
+}
+
+impl SellDialog {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        owner: SteamId,
+        app: AppId,
+        context: u64,
+        asset: u64,
+        name: String,
+        icon: String,
+        name_color: Option<String>,
+        max_amount: u64,
+        pays: u64,
+        currency: i32,
+        game_fee: f64,
+        hash: String,
+        rules: fees::Rules,
+    ) -> Self {
+        Self {
+            edit_id: super::draft_id(),
+            owner,
+            app,
+            context,
+            asset,
+            name,
+            icon,
+            name_color,
+            max_amount: max_amount.max(1),
+            amount: 1,
+            pays: if pays == 0 { String::new() } else { format!("{}.{:02}", pays / 100, pays % 100) },
+            currency,
+            game_fee,
+            hash,
+            rules,
+            review: None,
+            sending: false,
+        }
+    }
+
+    pub(super) fn asset(&self) -> u64 {
+        self.asset
+    }
+
+    pub(super) fn is_sending(&self) -> bool {
+        self.sending
+    }
+
+    pub(super) fn reconcile(&mut self, me: SteamId, currency: i32, inv_state: Option<Result<&[super::ItemSnapshot], ()>>) -> SellState {
+        if me == 0 || self.owner != me || self.currency != currency {
+            return SellState::Stale;
+        }
+        if self.sending {
+            return SellState::Ready;
+        }
+        match inv_state {
+            None => SellState::WaitingInventory,
+            Some(Err(())) => SellState::Stale,
+            Some(Ok(items)) => {
+                let Some(found) = items.iter().find(|i| i.asset_id == self.asset && i.context_id == self.context && i.marketable && i.amount > 0) else {
+                    return SellState::Stale;
+                };
+                self.max_amount = found.amount.max(1);
+                self.amount = self.amount.clamp(1, self.max_amount);
+                SellState::Ready
+            }
+        }
+    }
+
+}
+
+// Keep the exact minor units. The store formatter rounds some currencies.
+fn precise(units: u64, currency: i32) -> String {
+    format!(
+        "{} {}.{:02}",
+        model::currency(currency).0,
+        units / 100,
+        units % 100
+    )
+}
+
+fn usable_rules(rules: &fees::Rules, game: f64) -> bool {
+    (0.0..=1.0).contains(&rules.percent)
+        && (0.0..=1.0).contains(&game)
+        && rules.minimum <= u32::MAX as u64
+        && rules.base <= u32::MAX as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SaleReview {
+    owner: SteamId,
+    app: AppId,
+    context: u64,
+    asset: u64,
+    currency: i32,
+    amount: u64,
+    pays: u64,
+    receive: u64,
+}
+
+impl SaleReview {
+    fn checked(self, available: u64) -> Option<Self> {
+        if self.owner == 0
+            || self.app == 0
+            || self.context == 0
+            || self.asset == 0
+            || self.amount == 0
+            || self.amount > available
+            || self.receive == 0
+            || self.receive > self.pays
+            || self.pays.checked_mul(self.amount)? > i64::MAX as u64
+            || model::currency(self.currency).0.is_empty()
+        {
+            return None;
+        }
+        Some(self)
+    }
+}
+
+// Consent is consumed once, only after a separate review frame.
+fn consent(
+    review: &mut Option<(SaleReview, u64)>,
+    current: Option<SaleReview>,
+    frame: u64,
+    clicked: bool,
+    cancel: bool,
+) -> Option<SaleReview> {
+    if cancel
+        || current.is_none()
+        || review
+            .as_ref()
+            .is_some_and(|(old, _)| Some(*old) != current)
+    {
+        *review = None;
+        return None;
+    }
+    if !clicked {
+        return None;
+    }
+    match *review {
+        Some((_, at)) if frame > at => review.take().map(|(sale, _)| sale),
+        Some(_) => None,
+        None => {
+            *review = Some((current?, frame));
+            None
+        }
+    }
+}
+
+// Bound the work even for extreme pasted amounts. Use the same forward fee
+// calculation as Steam's preview and show the attainable price, not a fee gap.
+fn amounts(limit: u64, game: f64, rules: &fees::Rules) -> Option<(u64, u64)> {
+    if !usable_rules(rules, game) || limit == 0 || limit > (1u64 << 53) - 1 {
+        return None;
+    }
+    let mut low = 0;
+    let mut high = limit;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fees::buyer_pays(mid, game, rules) <= limit {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    (low > 0).then(|| (fees::buyer_pays(low, game, rules), low))
 }
 
 fn money(cents: u64, currency: i32) -> String {
-    format_money(cents as i64, currency)
+    if model::currency(currency).0.is_empty() { return t!("Unknown").to_string(); }
+    format_money(cents.min(i64::MAX as u64) as i64, currency)
 }
 
-/// "12,50" / "12.5" / "12" -> cents.
+// Never strip a foreign currency symbol or guess a thousands separator.
 fn parse_amount(s: &str) -> Option<u64> {
-    let s = s.trim().replace(' ', "").replace(',', ".");
-    let s: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
-    let v: f64 = s.parse().ok()?;
-    (v > 0.0).then(|| (v * 100.0).round() as u64)
+    let mut parts = s.trim().split(['.', ',']);
+    let whole = parts.next()?;
+    let frac = parts.next().unwrap_or("");
+    if parts.next().is_some() || frac.len() > 2 || (whole.is_empty() && frac.is_empty())
+        || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let units = if whole.is_empty() { 0 } else { whole.parse::<u64>().ok()? };
+    let cents = if frac.is_empty() { 0 } else { frac.parse::<u64>().ok()? * if frac.len() == 1 { 10 } else { 1 } };
+    units.checked_mul(100)?.checked_add(cents).filter(|&v| v > 0 && v < 1u64 << 53)
 }
 
 impl Inventory {
@@ -78,7 +278,7 @@ impl Inventory {
             // A trading card: its whole set, and which cards this inventory has.
             if let Some((game, foil)) = item.card_set {
                 ui.add_space(10.0);
-                let owner = self.owner.unwrap_or(ctx.state.steam_id);
+                let owner = self.resolved_owner(ctx.state.steam_id);
                 let hint = if mine { t!("Every card of this game, and which ones you have") } else { t!("Every card of this game, and which ones they have") };
                 if w::button(ui, t, Some(icons::MEDAL), t!("See set"), w::Kind::Secondary, w::Size::Sm).on_hover_text(hint).clicked() {
                     ctx.navigate("profile", Some(format!("{owner}/cards/{game}{}", if foil { "/foil" } else { "" })));
@@ -101,18 +301,26 @@ impl Inventory {
             if item.tradable {
                 ui.add_space(12.0);
                 w::caption(ui, t, t!("Trade"));
+                let trade_busy = self.writes_locked() || self.sell.is_some() || ctx.state.inventory_access.is_none() || !ctx.state.online();
                 if mine {
                     ui.add(egui::Label::new(w::text(t!("Offer it to a friend, or to anyone with their trade URL, alone or for some of their items."), 12.5, t.text_dim)).wrap());
                     ui.add_space(4.0);
-                    if w::button(ui, t, Some(icons::SWAP), t!("Trade…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.trade = Some(super::trade::TradeDialog::give(item, app));
-                    }
-                } else if let Some(owner) = self.owner {
-                    ui.add(egui::Label::new(w::text(t!("Ask for it in a trade, for some of your items or as a gift."), 12.5, t.text_dim)).wrap());
-                    ui.add_space(4.0);
-                    if w::button(ui, t, Some(icons::SWAP), t!("Ask for it in a trade…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        let name = ctx.state.personas.get(&owner).map(|p| p.name.clone()).unwrap_or_else(|| owner.to_string());
-                        self.trade = Some(super::trade::TradeDialog::take(item, app, owner, name));
+                    ui.add_enabled_ui(!trade_busy, |ui| {
+                        if w::button(ui, t, Some(icons::SWAP), t!("Trade…"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            self.open_trade_give(ctx.state.steam_id, item, app);
+                        }
+                    });
+                } else if ctx.state.steam_id != 0 {
+                    let owner = self.resolved_owner(ctx.state.steam_id);
+                    if owner != 0 && owner != ctx.state.steam_id {
+                        ui.add(egui::Label::new(w::text(t!("Ask for it in a trade, for some of your items or as a gift."), 12.5, t.text_dim)).wrap());
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(!trade_busy, |ui| {
+                            if w::button(ui, t, Some(icons::SWAP), t!("Ask for it in a trade…"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                let name = ctx.state.personas.get(&owner).map(|p| p.name.clone()).unwrap_or_else(|| owner.to_string());
+                                self.open_trade_take(ctx.state.steam_id, item, app, owner, name);
+                            }
+                        });
                     }
                 }
             }
@@ -142,10 +350,16 @@ impl Inventory {
                 });
             }
             ui.add_space(12.0);
+            let owner = self.resolved_owner(ctx.state.steam_id);
             ui.horizontal_wrapped(|ui| {
                 for (label, link) in &item.actions {
-                    if !label.is_empty() && !link.is_empty() && w::button(ui, t, Some(icons::EXTERNAL), label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                        crate::links::open_http(link);
+                    if !label.is_empty()
+                        && super::validate_external_url(link).is_some()
+                        && w::button(ui, t, Some(icons::EXTERNAL), label, w::Kind::Ghost, w::Size::Sm)
+                            .on_hover_text(t!("Opens in your browser"))
+                            .clicked()
+                    {
+                        self.request_external_handoff(owner, Some(item.asset_id), label.clone(), link);
                     }
                 }
                 if w::button(ui, t, Some(icons::COPY), t!("Copy item ID"), w::Kind::Ghost, w::Size::Sm).clicked() {
@@ -156,16 +370,56 @@ impl Inventory {
         });
     }
 
+    /// Decide whether selecting an item should trigger a `full: true` market
+    /// price fetch: fetches on initial load, LRU eviction, or stale wallet
+    /// currency, and upgrades a `full: false` overview entry once without
+    /// duplicating in-flight requests or auto-retrying errors.
+    pub(super) fn should_fetch_full_price(&mut self, key: &(AppId, String), view: PriceCacheView) -> bool {
+        if self.full_in_flight.contains(key) {
+            return false;
+        }
+        match view {
+            PriceCacheView::MissingOrStaleCurrency => {
+                self.full_asked.insert(key.clone());
+                self.full_in_flight.insert(key.clone());
+                true
+            }
+            PriceCacheView::MatchingCurrency => {
+                if self.full_asked.insert(key.clone()) {
+                    self.full_in_flight.insert(key.clone());
+                    true
+                } else {
+                    false
+                }
+            }
+            PriceCacheView::Error => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn market_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, item: &InventoryItem, count: u64, app: AppId, mine: bool) {
-        let currency = wallet_currency(ctx);
+        let Some(currency) = wallet_currency(ctx) else { return };
         let key = (app, item.market_hash_name.clone());
-        if self.full_asked.insert(key.clone()) {
+        let cached = ctx.state.market_prices.get(&key);
+        let view = match cached {
+            None => PriceCacheView::MissingOrStaleCurrency,
+            Some(Err(_)) => PriceCacheView::Error,
+            Some(Ok(p)) if p.currency != currency => PriceCacheView::MissingOrStaleCurrency,
+            Some(Ok(_)) => PriceCacheView::MatchingCurrency,
+        };
+        if self.should_fetch_full_price(&key, view) {
             ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
         }
         w::caption(ui, t, t!("Community Market"));
-        let price = match ctx.state.market_prices.get(&key) {
+        let price = match cached {
             None => {
+                for wd in [160.0, 220.0, 120.0] {
+                    let (r, _) = ui.allocate_exact_size(vec2(wd, 14.0), Sense::hover());
+                    w::skeleton(ui, t, r, CornerRadius::same(4));
+                }
+                return;
+            }
+            Some(Ok(p)) if p.currency != currency => {
                 for wd in [160.0, 220.0, 120.0] {
                     let (r, _) = ui.allocate_exact_size(vec2(wd, 14.0), Sense::hover());
                     w::skeleton(ui, t, r, CornerRadius::same(4));
@@ -174,10 +428,23 @@ impl Inventory {
             }
             Some(Err(e)) => {
                 ui.label(w::text(i18n::tr_dyn(e), 12.5, t.text_faint));
-                if ui.link(w::text(t!("Try again"), 12.5, t.accent)).clicked() {
-                    self.full_asked.remove(&key);
+                let retrying = self.full_in_flight.contains(&key);
+                ui.add_enabled_ui(!retrying, |ui| {
+                    if ui.link(w::text(t!("Try again"), 12.5, t.accent)).clicked() && self.full_in_flight.insert(key.clone()) {
+                        ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
+                    }
+                });
+                if market_link(ui, t) {
+                    let owner = self.resolved_owner(ctx.state.steam_id);
+                    self.request_external_handoff(owner, Some(item.asset_id), item.name.clone(), &client::market::listing_url(app, &item.market_hash_name));
                 }
-                market_link(ui, t, app, &item.market_hash_name);
+                return;
+            }
+            Some(Ok(p)) if self.full_in_flight.contains(&key) && p.lowest.is_none() && p.lowest_sell.is_none() && p.median.is_none() && p.volume.is_none() => {
+                for wd in [160.0, 220.0, 120.0] {
+                    let (r, _) = ui.allocate_exact_size(vec2(wd, 14.0), Sense::hover());
+                    w::skeleton(ui, t, r, CornerRadius::same(4));
+                }
                 return;
             }
             Some(Ok(p)) => p.clone(),
@@ -218,63 +485,130 @@ impl Inventory {
             ladders(ui, t, &price, currency);
         }
 
-        let rules = price.fee_rules.unwrap_or(ctx.state.fee_rules);
-        let game_fee = item.market_fee.unwrap_or(rules.game_default);
-        if mine {
+        let rules = ctx.state.market_fee_rules(app, &item.market_hash_name)
+            .filter(|r| usable_rules(r, item.market_fee.unwrap_or(r.game_default)));
+        if mine && rules.is_none() {
+            ui.label(w::text(t!("Market fees unavailable. Selling is disabled."), 12.5, t.away));
+        }
+        if mine && let Some(rules) = rules {
+            let game_fee = item.market_fee.unwrap_or(rules.game_default);
             ui.add_space(10.0);
             let min_pay = fees::buyer_pays(1, game_fee, &rules);
             // Steam extensions' two shortcuts: undercut the cheapest listing by
             // one unit, or sell straight to the highest buy order.
-            let quick = price.lowest_sell.or_else(|| price.lowest.as_deref().and_then(model::parse_money)).map(|l| l.saturating_sub(1).max(min_pay));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if let Some(q) = quick {
-                    let r = w::button(ui, t, Some(icons::LIGHTNING), &t!("Quick sell · {price}", price = money(q, currency)), w::Kind::Primary, w::Size::Sm)
-                        .on_hover_text(t!("List it just below the cheapest listing, so it sells first."));
-                    if r.clicked() {
-                        self.open_sell(item, count, app, game_fee, q, currency);
+            let quick = price.lowest_sell.filter(|&v| v > min_pay).map(|v| v - 1);
+            let sell_busy = self.writes_locked() || self.trade.is_some() || self.sell.is_some()
+                || ctx.state.inventory_access.is_none() || !ctx.state.online();
+            ui.add_enabled_ui(!sell_busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if let Some(q) = quick {
+                        let r = w::button(ui, t, Some(icons::LIGHTNING), &t!("Quick sell · {price}", price = money(q, currency)), w::Kind::Primary, w::Size::Sm)
+                            .on_hover_text(t!("List it just below the cheapest listing, so it sells first."));
+                        if r.clicked() {
+                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, q, currency);
+                        }
                     }
-                }
-                if let Some(b) = price.highest_buy.filter(|b| *b >= min_pay) {
-                    let r = w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = money(b, currency)), w::Kind::Secondary, w::Size::Sm)
-                        .on_hover_text(t!("List it at the highest buy order, so it sells right away."));
-                    if r.clicked() {
-                        self.open_sell(item, count, app, game_fee, b, currency);
+                    if let Some(b) = price.highest_buy.filter(|b| *b >= min_pay) {
+                        let r = w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = money(b, currency)), w::Kind::Secondary, w::Size::Sm)
+                            .on_hover_text(t!("List it at the highest buy order, so it sells right away."));
+                        if r.clicked() {
+                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, b, currency);
+                        }
                     }
-                }
-                if w::button(ui, t, Some(icons::TAG), t!("Sell…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    self.open_sell(item, count, app, game_fee, quick.unwrap_or(min_pay), currency);
-                }
+                    if w::button(ui, t, Some(icons::TAG), t!("Sell…"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, 0, currency);
+                    }
+                });
             });
         }
         ui.add_space(4.0);
-        market_link(ui, t, app, &item.market_hash_name);
+        if market_link(ui, t) {
+            let owner = self.resolved_owner(ctx.state.steam_id);
+            self.request_external_handoff(owner, Some(item.asset_id), item.name.clone(), &client::market::listing_url(app, &item.market_hash_name));
+        }
     }
 
-    fn open_sell(&mut self, item: &InventoryItem, count: u64, app: AppId, game_fee: f64, pays: u64, currency: i32) {
-        let _ = currency;
-        self.sell = Some(SellDialog {
+    #[allow(clippy::too_many_arguments)]
+    fn open_sell(&mut self, owner: SteamId, item: &InventoryItem, count: u64, app: AppId, rules: fees::Rules, game_fee: f64, pays: u64, currency: i32) {
+        if owner == 0 || item.asset_id == 0 || app == 0 || item.context_id == 0 || !item.marketable || item.amount == 0 || self.writes_locked() || self.trade.is_some() {
+            return;
+        }
+        self.external_handoff = None;
+        self.confirm_cancel = None;
+        self.sell = Some(SellDialog::new(
+            owner,
             app,
-            context: item.context_id,
-            asset: item.asset_id,
-            name: item.name.clone(),
-            icon: item.icon.clone(),
-            name_color: item.name_color.clone(),
+            item.context_id,
+            item.asset_id,
+            item.name.clone(),
+            item.icon.clone(),
+            item.name_color.clone(),
             // Grouped tiles stand for several assets; sell from this stack only.
-            max_amount: item.amount.max(1).min(count.max(1)),
-            amount: 1,
-            pays: format!("{:.2}", pays as f64 / 100.0),
+            item.amount.max(1).min(count.max(1)),
+            pays,
+            currency,
             game_fee,
-        });
+            item.market_hash_name.clone(),
+            rules,
+        ));
+    }
+
+    pub(super) fn item_listed(&mut self, ctx: &mut Ctx, app_id: AppId, context_id: u64, result: &Result<bool, String>) {
+        match result {
+            Ok(true) => ctx.toast(t!("Steam requires confirmation. Check your Steam app or email.")),
+            Ok(false) => ctx.toast(t!("Listing submitted. Check its status in My listings.")),
+            Err(_) => self.unknown_result(),
+        }
+        // Never decrement the cache in response to a receipt. Refresh only
+        // the confirmed account and inventory slot, once per in-flight action.
+        let steam_id = ctx.state.steam_id;
+        self.requested.insert((steam_id, app_id, context_id));
+        ctx.send(Command::LoadInventory { steam_id, app_id, context_id, language: i18n::language().steam_name().to_string() });
+        ctx.send(Command::LoadMyListings);
     }
 
     pub(super) fn sell_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let Some(d) = &mut self.sell else { return };
-        let currency = wallet_currency(ctx);
-        let rules = ctx.state.fee_rules;
+        let already_in_flight = self.writes_locked();
+        let Some(d) = self.sell.as_mut() else { return };
+        let me = ctx.state.steam_id;
+        let key = (d.app, d.hash.clone());
+        let currency = d.currency;
+        let rules = d.rules;
+        let valid_quote = wallet_currency(ctx) == Some(currency)
+            && ctx.state.inventory_access.is_some() && ctx.state.online()
+            && ctx.state.market_prices.get(&key).is_some_and(|r| r.as_ref().is_ok_and(|p| p.currency == currency))
+            && ctx.state.market_fee_rules(d.app, &d.hash) == Some(rules);
+        if !valid_quote {
+            self.sell = None;
+            ctx.toast(t!("Sale details changed. Review the item and price again."));
+            return;
+        }
+        let snaps: Option<Result<Vec<super::ItemSnapshot>, ()>> = ctx.state.inventories.get(&(d.owner, d.app, d.context)).map(|inv| {
+            if inv.error.is_some() || !inv.items.iter().any(|item| {
+                item.asset_id == d.asset && item.context_id == d.context && item.name == d.name
+                    && item.market_hash_name == d.hash && item.market_fee.unwrap_or(rules.game_default) == d.game_fee
+                    && item.marketable && item.amount >= d.amount
+                    && (d.review.is_none() || item.amount == d.max_amount)
+            }) {
+                Err(())
+            } else {
+                Ok(inv.items.iter().map(super::ItemSnapshot::from_item).collect())
+            }
+        });
+        let inv_ref = snaps.as_ref().map(|r| r.as_deref().map_err(|_| ()));
+        let state = d.reconcile(me, currency, inv_ref);
+        if state == SellState::Stale {
+            ctx.toast(t!("Sale details changed. Review the item and price again."));
+            self.sell = None;
+            return;
+        }
+        let sending = d.sending;
         let mut close = false;
-        let mut send = None;
-        ui::widgets::modal(ui.ctx(), egui::Id::unique("sell-item")).show(ui.ctx(), |ui| {
+        let reviewing = d.review.is_some();
+        let mut clicked = false;
+        let mut current = None;
+        let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("sell-item", d.edit_id, reviewing))).show(ui.ctx(), |ui| {
             ui.set_width(420.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
@@ -286,21 +620,28 @@ impl Inventory {
                 });
             });
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(w::text(t!("Buyer pays"), 13.5, t.text_dim));
-                ui.add(egui::TextEdit::singleline(&mut d.pays).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu();
-                ui.label(w::text(model::currency(currency).0, 12.5, t.text_faint));
-            });
-            if d.max_amount > 1 {
+            ui.label(w::text(format!("{} / {} / #{}", d.app, d.context, d.asset), 13.0, t.text_dim));
+            ui.add_enabled_ui(!sending && !reviewing, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(w::text(t!("Quantity"), 13.5, t.text_dim));
-                    ui.add(egui::DragValue::new(&mut d.amount).range(1..=d.max_amount));
-                    ui.label(w::text(t!("of {n}", n = d.max_amount), 12.5, t.text_faint));
+                    ui.label(w::text(t!("Maximum buyer price"), 13.5, t.text_dim));
+                    ui.add(egui::TextEdit::singleline(&mut d.pays).id_salt(("sell-price", d.edit_id)).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu();
+                    ui.label(w::text(model::currency(currency).0, 12.5, t.text_faint));
                 });
+                if d.max_amount > 1 {
+                    ui.horizontal(|ui| {
+                        ui.label(w::text(t!("Quantity"), 13.5, t.text_dim));
+                        ui.add(egui::DragValue::new(&mut d.amount).range(1..=d.max_amount));
+                        ui.label(w::text(t!("of {n}", n = d.max_amount), 12.5, t.text_faint));
+                    });
+                }
+            });
+            let parsed_pays = parse_amount(&d.pays);
+            let (pays, receive) = parsed_pays.and_then(|limit| amounts(limit, d.game_fee, &rules)).unwrap_or_default();
+            if ctx.state.inventory_access.is_some() && state == SellState::Ready && !sending && !already_in_flight {
+                current = SaleReview { owner: me, app: d.app, context: d.context, asset: d.asset, currency, amount: d.amount, pays, receive }
+                    .checked(d.max_amount);
             }
-            let pays = parse_amount(&d.pays).unwrap_or(0);
-            let receive = fees::you_receive(pays, d.game_fee, &rules);
-            let (steam_fee, game_fee) = fees::split(receive, d.game_fee, &rules);
+            let (steam_fee, game_fee) = if receive == 0 { (0, 0) } else { fees::split(receive, d.game_fee, &rules) };
             ui.add_space(8.0);
             egui::Frame::new().fill(t.raised).corner_radius(t.corner_small()).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -312,36 +653,52 @@ impl Inventory {
                         });
                     });
                 };
-                row(ui, t!("Steam fee"), money(steam_fee, currency), false);
-                row(ui, t!("Game fee"), money(game_fee, currency), false);
-                let each = if d.amount > 1 { format!("  ×{}", d.amount) } else { String::new() };
-                row(ui, t!("You receive"), format!("{}{each}", money(receive, currency)), true);
+                row(ui, t!("Quantity"), d.amount.to_string(), false);
+                row(ui, t!("Buyer pays"), precise(pays, currency), true);
+                row(ui, t!("Steam fee"), precise(steam_fee, currency), false);
+                row(ui, t!("Game fee"), precise(game_fee, currency), false);
+                row(ui, t!("You receive"), precise(receive, currency), true);
+                if let Some(sale) = current {
+                    row(ui, t!("Total received"), precise(sale.receive * sale.amount, currency), true);
+                }
             });
-            let valid = receive > 0;
-            if !valid && pays > 0 {
+            if state == SellState::WaitingInventory {
+                ui.label(w::text(t!("Waiting for inventory to load…"), 12.5, t.text_faint));
+            } else if !sending && !d.pays.trim().is_empty() && (parsed_pays.is_none() || (receive > 0 && current.is_none())) {
+                ui.label(w::text(t!("Enter a valid price."), 12.5, t.danger));
+            } else if parsed_pays.is_some() && receive == 0 {
                 ui.label(w::text(t!("That's below the lowest price Steam allows."), 12.5, t.danger));
             }
             ui.add_space(6.0);
-            ui.add(egui::Label::new(w::text(t!("Steam will ask you to confirm the listing in the Steam Mobile app. Money from sales goes to your Steam Wallet."), 12.0, t.text_faint)).wrap());
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(valid, |ui| {
-                    if w::button(ui, t, Some(icons::TAG), t!("Put up for sale"), w::Kind::Primary, w::Size::Md).clicked() {
-                        send = Some(Command::SellItem { app_id: d.app, context_id: d.context, asset_id: d.asset, amount: d.amount, receive });
-                    }
+            ui.add(egui::Label::new(w::text(t!("Steam may not ask for another confirmation. Check the details before submitting."), 13.0, t.away)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                close = !sending && w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
+                let label = if sending { t!("Listing your item…") } else if reviewing { t!("Confirm sale") } else { t!("Review sale") };
+                ui.add_enabled_ui(current.is_some(), |ui| {
+                    clicked = w::button(ui, t, Some(icons::TAG), label, w::Kind::Primary, w::Size::Md).clicked();
                 });
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                    close = true;
-                }
             });
         });
-        if let Some(cmd) = send {
+        let cancel = close || modal.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused));
+        if !sending && cancel {
+            self.sell = None;
+        } else if let Some(sale) = consent(&mut d.review, current, ui.ctx().cumulative_frame_nr(), clicked, cancel)
+            && let Some(ticket) = ctx.state.inventory_access.clone()
+        {
+            d.sending = true;
+            let cmd = Command::SellItem { ticket, currency: sale.currency, app_id: sale.app, context_id: sale.context,
+                asset_id: sale.asset, amount: sale.amount, receive: sale.receive };
+            self.pending_sell = Some((d.app, d.context, d.asset, Instant::now()));
             ctx.send(cmd);
             ctx.toast(t!("Listing your item…"));
-            close = true;
         }
-        if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.sell = None;
+    }
+
+    pub(super) fn reconcile_listings(&mut self, listing_ids: &[u64], order_ids: &[u64]) {
+        match self.confirm_cancel {
+            Some(super::PendingCancel::Listing(id)) if !listing_ids.contains(&id) => self.confirm_cancel = None,
+            Some(super::PendingCancel::BuyOrder(id)) if !order_ids.contains(&id) => self.confirm_cancel = None,
+            _ => {}
         }
     }
 
@@ -356,21 +713,38 @@ impl Inventory {
                 return;
             }
             Some(Err(e)) => {
+                self.confirm_cancel = None;
                 w::empty(ui, t, icons::WARNING, t!("Couldn't load your listings"), &i18n::tr_dyn(e));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked()
+                        && self.request_listings_refresh(Instant::now())
+                    {
+                        ctx.send(Command::LoadMyListings);
+                    }
+                });
                 return;
             }
             Some(Ok(d)) => d.clone(),
         };
+        let listing_ids: Vec<u64> = data.listings.iter().map(|l| l.listing_id).collect();
+        let order_ids: Vec<u64> = data.buy_orders.iter().map(|o| o.order_id).collect();
+        self.reconcile_listings(&listing_ids, &order_ids);
+        let owner = self.resolved_owner(ctx.state.steam_id);
         ui.horizontal(|ui| {
-            let total: u64 = data.listings.iter().filter(|l| l.status == ListingStatus::Active).map(|l| l.you_receive * l.amount).sum();
-            let currency = data.listings.first().map(|l| l.currency).unwrap_or_else(|| wallet_currency(ctx));
-            ui.label(w::text(t!("You'll receive {total} if everything sells", total = money(total, currency)), 13.0, t.text_dim));
+            let total: u64 = data.listings.iter().filter(|l| l.status == ListingStatus::Active).fold(0u64, |acc, l| acc.saturating_add(l.you_receive.saturating_mul(l.amount)));
+            if let Some(currency) = wallet_currency(ctx)
+                && data.listings.iter().filter(|l| l.status == ListingStatus::Active).all(|l| l.currency == currency) {
+                ui.label(w::text(t!("You'll receive {total} if everything sells", total = money(total, currency)), 13.0, t.text_dim));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked()
+                    && self.request_listings_refresh(Instant::now())
+                {
                     ctx.send(Command::LoadMyListings);
                 }
                 if w::button(ui, t, Some(icons::EXTERNAL), t!("Market history"), w::Kind::Ghost, w::Size::Sm).on_hover_text(t!("Opens in your browser")).clicked() {
-                    crate::links::open_http("https://steamcommunity.com/market/#myhistory");
+                    self.request_external_handoff(owner, None, t!("Market history"), "https://steamcommunity.com/market/#myhistory");
                 }
             });
         });
@@ -381,7 +755,7 @@ impl Inventory {
         }
         egui::ScrollArea::vertical().id_salt("my-listings").auto_shrink([false, false]).show(ui, |ui| {
             let groups = [
-                (ListingStatus::NeedsConfirmation, t!("Waiting for confirmation"), t!("Confirm these in the Steam Mobile app to put them on sale.")),
+                (ListingStatus::NeedsConfirmation, t!("Waiting for confirmation"), t!("Steam requires confirmation. Check your Steam app or email.")),
                 (ListingStatus::Active, t!("On sale"), ""),
                 (ListingStatus::OnHold, t!("On hold"), t!("Steam is holding these for a few days before they go on sale.")),
             ];
@@ -397,9 +771,26 @@ impl Inventory {
                 ui.add_space(4.0);
                 for l in rows {
                     let sub = if l.created > 0 { format!("{} · {}", l.game, ui::ago(l.created)) } else { l.game.clone() };
+                    let id = l.listing_id;
+                    let busy = id == 0 || self.writes_locked() || ctx.state.inventory_access.is_none() || !ctx.state.online();
+                    let armed = self.confirm_cancel == Some(super::PendingCancel::Listing(id));
+                    let mut arm = false;
+                    let mut disarm = false;
+                    let mut confirm = false;
                     row(ui, t, &l.icon, &l.name, l.name_color.as_deref(), &sub, |ui| {
-                        if w::button(ui, t, Some(icons::X), t!("Remove"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                            ctx.send(Command::CancelListing { listing_id: l.listing_id });
+                        if armed && !busy {
+                            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                disarm = true;
+                            }
+                            if w::button(ui, t, Some(icons::X), t!("Confirm"), w::Kind::Primary, w::Size::Sm).clicked() {
+                                confirm = true;
+                            }
+                        } else {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if w::button(ui, t, Some(icons::X), t!("Remove"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                    arm = true;
+                                }
+                            });
                         }
                         ui.vertical(|ui| {
                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
@@ -408,6 +799,19 @@ impl Inventory {
                             });
                         });
                     });
+                    if busy || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)) {
+                        self.confirm_cancel = None;
+                    } else if arm {
+                        if self.arm_cancel(super::PendingCancel::Listing(id)) {
+                            self.cancel_frame = ui.ctx().cumulative_frame_nr();
+                        }
+                    } else if disarm {
+                        self.confirm_cancel = None;
+                    } else if confirm && self.cancel_frame < ui.ctx().cumulative_frame_nr()
+                        && let Some(ticket) = ctx.state.inventory_access.clone()
+                        && self.confirm_armed_cancel(super::PendingCancel::Listing(id), Instant::now()) {
+                        ctx.send(Command::CancelListing { ticket, listing_id: id });
+                    }
                 }
                 ui.add_space(14.0);
             }
@@ -416,12 +820,42 @@ impl Inventory {
                 ui.add_space(4.0);
                 for o in &data.buy_orders {
                     let sub = t!("{left} of {n} left", left = o.remaining, n = o.quantity);
+                    let id = o.order_id;
+                    let busy = id == 0 || self.writes_locked() || ctx.state.inventory_access.is_none() || !ctx.state.online();
+                    let armed = self.confirm_cancel == Some(super::PendingCancel::BuyOrder(id));
+                    let mut arm = false;
+                    let mut disarm = false;
+                    let mut confirm = false;
                     row(ui, t, &o.icon, &o.name, None, &sub, |ui| {
-                        if w::button(ui, t, Some(icons::X), t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                            ctx.send(Command::CancelBuyOrder { order_id: o.order_id });
+                        if armed && !busy {
+                            if w::button(ui, t, None, t!("Keep"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                disarm = true;
+                            }
+                            if w::button(ui, t, Some(icons::X), t!("Confirm"), w::Kind::Primary, w::Size::Sm).clicked() {
+                                confirm = true;
+                            }
+                        } else {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if w::button(ui, t, Some(icons::X), t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                    arm = true;
+                                }
+                            });
                         }
                         ui.label(w::text_bold(money(o.price, o.currency), 14.0, t.text));
                     });
+                    if busy || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)) {
+                        self.confirm_cancel = None;
+                    } else if arm {
+                        if self.arm_cancel(super::PendingCancel::BuyOrder(id)) {
+                            self.cancel_frame = ui.ctx().cumulative_frame_nr();
+                        }
+                    } else if disarm {
+                        self.confirm_cancel = None;
+                    } else if confirm && self.cancel_frame < ui.ctx().cumulative_frame_nr()
+                        && let Some(ticket) = ctx.state.inventory_access.clone()
+                        && self.confirm_armed_cancel(super::PendingCancel::BuyOrder(id), Instant::now()) {
+                        ctx.send(Command::CancelBuyOrder { ticket, order_id: id });
+                    }
                 }
             }
         });
@@ -448,10 +882,10 @@ fn row(ui: &mut Ui, t: &Theme, icon: &str, name: &str, color: Option<&str>, sub:
     ui.add_space(6.0);
 }
 
-fn market_link(ui: &mut Ui, t: &Theme, app: AppId, hash: &str) {
-    if ui.link(w::text(format!("{}  {}", icons::EXTERNAL, t!("Open the market page")), 12.5, t.accent)).on_hover_text(t!("Opens in your browser")).clicked() {
-        crate::links::open_http(&client::market::listing_url(app, hash));
-    }
+fn market_link(ui: &mut Ui, t: &Theme) -> bool {
+    ui.link(w::text(format!("{}  {}", icons::EXTERNAL, t!("Open the market page")), 12.5, t.accent))
+        .on_hover_text(t!("Opens in your browser"))
+        .clicked()
 }
 
 /// Average sale price over time, with a range switch. Steam reports recent
@@ -471,22 +905,28 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     });
     ui.data_mut(|d| d.insert_temp(id, days));
 
-    let last = p.history.last().map(|h| h.0).unwrap_or(0);
+    let last = p.history.iter().map(|h| h.0).max().unwrap_or(0);
     let bucket: u64 = if days > 0 && days <= 7 { 6 * 3600 } else { 86_400 };
-    // (bucket start, weighted average price, units sold)
-    let mut points: Vec<(u64, f64, u32)> = Vec::new();
-    for h in p.history.iter().filter(|h| days == 0 || h.0 + days * 86_400 >= last) {
+    // (bucket start -> (weighted average price, units sold)), ordered by timestamp.
+    let mut buckets: std::collections::BTreeMap<u64, (f64, u32)> = std::collections::BTreeMap::new();
+    for h in p
+        .history
+        .iter()
+        .filter(|h| h.1.is_finite() && h.1 >= 0.0 && h.1 <= 1e12 && (days == 0 || h.0.saturating_add(days.saturating_mul(86_400)) >= last))
+    {
         let key = h.0 / bucket * bucket;
         let weight = h.2.max(1) as f64;
-        match points.last_mut() {
-            Some(pt) if pt.0 == key => {
-                let total = pt.2.max(1) as f64;
-                pt.1 = (pt.1 * total + h.1 * weight) / (total + weight);
-                pt.2 += h.2.max(1);
-            }
-            _ => points.push((key, h.1, h.2.max(1))),
-        }
+        buckets
+            .entry(key)
+            .and_modify(|pt| {
+                let total = pt.1.max(1) as f64;
+                let sum = total + weight;
+                pt.0 = pt.0 * (total / sum) + h.1 * (weight / sum);
+                pt.1 = pt.1.saturating_add(h.2.max(1));
+            })
+            .or_insert((h.1, h.2.max(1)));
     }
+    let points: Vec<(u64, f64, u32)> = buckets.into_iter().map(|(k, (avg, cnt))| (k, avg, cnt)).collect();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, t.corner_small(), t.raised);
@@ -501,7 +941,8 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     let bottom = sorted[0];
     let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
     let span = (top - bottom).max(mean * 0.12).max(0.01);
-    let (lo, hi) = ((bottom - span * 0.15).max(0.0), top + span * 0.15);
+    let lo = (bottom - span * 0.15).max(0.0);
+    let hi = (top + span * 0.15).max(lo + 0.01);
     let inner = Rect::from_min_max(rect.min + vec2(8.0, 20.0), rect.max - vec2(8.0, 18.0));
     let (t0, t1) = (points[0].0 as f64, points[points.len() - 1].0 as f64);
     let at = |h: &(u64, f64, u32)| {
@@ -521,7 +962,12 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     painter.text(rect.left_top() + vec2(8.0, 4.0), Align2::LEFT_TOP, cents(hi), w::font(10.5), t.text_faint);
     painter.text(rect.left_bottom() + vec2(8.0, -4.0), Align2::LEFT_BOTTOM, cents(lo), w::font(10.5), t.text_faint);
     if let Some(pos) = resp.hover_pos() {
-        let i = line.iter().enumerate().min_by(|a, b| (a.1.x - pos.x).abs().partial_cmp(&(b.1.x - pos.x).abs()).unwrap()).map(|x| x.0).unwrap_or(0);
+        let i = line
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1.x - pos.x).abs().partial_cmp(&(b.1.x - pos.x).abs()).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|x| x.0)
+            .unwrap_or(0);
         let h = points[i];
         painter.vline(line[i].x, inner.y_range(), Stroke::new(1.0, t.text_faint.gamma_multiply(0.5)));
         painter.circle_filled(line[i], 4.0, t.accent);
@@ -549,6 +995,116 @@ fn ladders(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
             let y = rect.top() + line * (i as f32 + 1.5);
             painter.text(pos2(left, y), Align2::LEFT_CENTER, money(*price, currency), w::font(12.0), color);
             painter.text(pos2(right, y), Align2::RIGHT_CENTER, n.to_string(), w::font(12.0), t.text_faint);
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    fn sample() -> SaleReview {
+        SaleReview {
+            owner: 7,
+            app: 12,
+            context: 2,
+            asset: 4,
+            currency: 23,
+            amount: 3,
+            pays: 115,
+            receive: 100,
+        }
+    }
+    #[test]
+    fn unknown_cannot_look_like_dollars() {
+        for currency in [0, -1, 99999] {
+            assert_eq!(money(101, currency), t!("Unknown"));
+            assert!(
+                SaleReview {
+                    currency,
+                    ..sample()
+                }
+                .checked(3)
+                .is_none()
+            );
+        }
+        assert_eq!(precise(101, 23), "CNY 1.01");
+        assert_eq!(precise(101, 8), "JPY 1.01");
+    }
+    #[test]
+    fn exact_review_only_once() {
+        let mut v = None;
+        let s = sample().checked(3);
+        assert!(consent(&mut v, s, 10, true, false).is_none());
+        assert!(consent(&mut v, s, 10, true, false).is_none());
+        assert_eq!(consent(&mut v, s, 11, true, false), s);
+        assert!(v.is_none());
+        assert!(consent(&mut v, s, 12, true, false).is_none());
+        assert!(consent(&mut v, s, 13, true, true).is_none());
+        assert!(v.is_none());
+    }
+    #[test]
+    fn revisions_disarm() {
+        let s = sample();
+        for changed in [
+            None,
+            Some(SaleReview { owner: 8, ..s }),
+            Some(SaleReview { app: 13, ..s }),
+            Some(SaleReview { context: 3, ..s }),
+            Some(SaleReview { asset: 5, ..s }),
+            Some(SaleReview { amount: 1, ..s }),
+            Some(SaleReview { currency: 8, ..s }),
+            Some(SaleReview { pays: 112, ..s }),
+            Some(SaleReview { receive: 98, ..s }),
+        ] {
+            let mut v = Some((s, 1));
+            assert!(consent(&mut v, changed, 2, true, false).is_none());
+            assert!(v.is_none());
+            assert!(consent(&mut v, Some(s), 3, true, false).is_none());
+        }
+        assert!(s.checked(2).is_none());
+        assert!(
+            SaleReview {
+                amount: u64::MAX,
+                ..s
+            }
+            .checked(u64::MAX)
+            .is_none()
+        );
+    }
+    #[test]
+    fn reject_ambiguous_manual_prices() {
+        for s in [
+            "$1.23",
+            "¥1",
+            "1 2.34",
+            "1,234",
+            "-1",
+            "1.005",
+            "NaN",
+            "0",
+            "18446744073709551615",
+        ] {
+            assert_eq!(parse_amount(s), None);
+        }
+        assert_eq!(parse_amount("12,3"), Some(1230));
+        assert_eq!(parse_amount("12.03"), Some(1203));
+    }
+    #[test]
+    fn show_actual_attainable_unit_price() {
+        let r = fees::Rules {
+            minimum: 1,
+            percent: 0.05,
+            base: 0,
+            game_default: 0.10,
+        };
+        assert!(amounts(2, 0.1, &r).is_none());
+        assert!(amounts(100, f64::NAN, &r).is_none());
+        assert!(amounts(u64::MAX, 0.1, &r).is_none());
+        assert_eq!(amounts(115, 0.1, &r), Some((115, 100)));
+        for limit in 3..5000 {
+            let (pays, receive) = amounts(limit, 0.1, &r).unwrap();
+            assert_eq!(pays, fees::buyer_pays(receive, 0.1, &r));
+            assert!(pays <= limit && fees::buyer_pays(receive + 1, 0.1, &r) > limit);
         }
     }
 }

@@ -30,6 +30,8 @@ pub struct State {
     pub wallet: Option<(i64, i32)>,
     /// Wallet money not released yet (recent Market sales, refunds), in cents.
     pub wallet_pending: i64,
+    /// Confirmed on this connection. A retained balance is not a fresh quote.
+    pub quote_currency: Option<i32>,
     pub profiles: crate::read_cache::ReadCache<SteamId, ProfileInfo, 64>,
     /// Loaded inventories by (account, app, context).
     pub inventories: crate::read_cache::ReadCache<(SteamId, AppId, u64), model::Inventory, 32>,
@@ -86,7 +88,7 @@ pub struct State {
     /// Sequence number and outcome of the most recent family management action.
     pub family_action: Option<(u64, Result<model::FamilyActionDone, String>)>,
     pub support_messages: HashMap<String, Result<Vec<model::SupportMessage>, String>>,
-    /// Market fee rules for your wallet currency (USD-style until Steam says).
+    /// Legacy wallet rules. For a listing use market_fee_rules(app_id, hash_name).
     pub fee_rules: model::fees::Rules,
     /// Games with inventories, by account.
     pub inventory_apps: HashMap<SteamId, Result<Vec<model::InventoryApp>, String>>,
@@ -116,6 +118,7 @@ pub struct State {
     pub wishlist_status: crate::WishlistStatus,
     pub cart: Option<Vec<model::CartLine>>,
     pub cart_status: crate::CartStatus,
+    pub inventory_access: Option<std::sync::Arc<()>>,
     pub license_count: usize,
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
@@ -224,6 +227,8 @@ impl State {
             }
             Event::GuardCodeRejected(msg) => self.guard_error = Some(msg.clone()),
             Event::LoginCancelled => {
+                self.inventory_access = None;
+                self.retire_wallet();
                 self.phase = Phase::LoggedOut;
                 self.guard_error = None;
                 self.last_error = None;
@@ -232,6 +237,8 @@ impl State {
                 *self = State { last_error: Some(msg.clone()), ..Default::default() };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.inventory_access = None;
+                self.retire_quotes();
                 self.wishlist_status = Default::default();
                 self.retire_cart();
                 if (self.account == "demo") != (account == "demo") {
@@ -291,8 +298,17 @@ impl State {
             }
             Event::Level(l) => self.level = Some(*l),
             Event::Wallet { balance, currency, pending } => {
-                self.wallet = Some((*balance, *currency));
-                self.wallet_pending = *pending;
+                if self.phase != Phase::LoggedIn || self.steam_id == 0 || !self.online() {
+                    return;
+                }
+                if *currency <= 0 || self.wallet.map(|(_, c)| c) != Some(*currency) {
+                    self.retire_wallet();
+                }
+                if *currency > 0 {
+                    self.wallet = Some((*balance, *currency));
+                    self.wallet_pending = *pending;
+                    self.quote_currency = Some(*currency);
+                }
             }
             Event::Profile(p) => {
                 self.profiles.insert(p.steam_id, p.clone());
@@ -300,19 +316,29 @@ impl State {
             Event::Inventory(inv) => {
                 self.inventories.insert((inv.steam_id, inv.app_id, inv.context_id), inv.clone());
             }
-            Event::MarketPrice { app_id, hash_name, result } => {
-                // Keep order-book numbers from an earlier full load.
+            Event::MarketPrice { app_id, hash_name, full, result } => {
+                let Some(currency) = self.market_currency() else { return };
+                let key = (*app_id, hash_name.clone());
                 let mut result = result.clone();
-                if let (Ok(new), Some(Ok(old))) = (&mut result, self.market_prices.get(&(*app_id, hash_name.clone()))) {
-                    new.lowest_sell = new.lowest_sell.or(old.lowest_sell);
-                    new.highest_buy = new.highest_buy.or(old.highest_buy);
-                    new.sell_count = new.sell_count.or(old.sell_count);
-                    new.buy_count = new.buy_count.or(old.buy_count);
+                if let Ok(price) = &mut result {
+                    if price.currency != currency {
+                        return;
+                    }
+                    // A late overview has no order book or fee data. Preserve
+                    // details only from this exact quote. A new full response,
+                    // even one lacking a field, replaces all prior details.
+                    if !*full {
+                        let summary = (price.lowest.take(), price.median.take(), price.volume);
+                        *price = match self.market_prices.get(&key) {
+                            Some(Ok(old)) if old.currency == currency => old.clone(),
+                            _ => model::MarketPrice { currency, ..Default::default() },
+                        };
+                        (price.lowest, price.median, price.volume) = summary;
+                    }
+                } else if !*full && matches!(self.market_prices.get(&key), Some(Ok(old)) if old.currency == currency) {
+                    return;
                 }
-                if let Ok(Some(r)) = result.as_ref().map(|p| p.fee_rules) {
-                    self.fee_rules = r;
-                }
-                self.market_prices.insert((*app_id, hash_name.clone()), result);
+                self.market_prices.insert(key, result);
             }
             Event::MyListings(r) => self.my_listings = Some(r.clone()),
             Event::ProfileEdit(r) => self.profile_edit = Some(r.clone()),
@@ -470,7 +496,11 @@ impl State {
             Event::SupportTicket { id, result } => {
                 self.support_messages.insert(id.clone(), result.clone());
             }
-            Event::FeeRules(r) => self.fee_rules = *r,
+            Event::FeeRules(r) => {
+                if self.market_currency().is_some() {
+                    self.fee_rules = *r;
+                }
+            }
             Event::ListingCancelled { listing_id, result: Ok(()) } => {
                 if let Some(Ok(l)) = &mut self.my_listings {
                     l.listings.retain(|x| x.listing_id != *listing_id);
@@ -481,12 +511,8 @@ impl State {
                     l.buy_orders.retain(|x| x.order_id != *order_id);
                 }
             }
-            Event::ItemListed { asset_id, result: Ok(_) } => {
-                // The item leaves the inventory once listed.
-                for inv in self.inventories.values_mut() {
-                    inv.items.retain(|i| i.asset_id != *asset_id);
-                }
-            }
+            // A listing can be awaiting confirmation or already reflected in
+            // a newer inventory read. The UI requests a fresh snapshot once.
             Event::ItemListed { .. } | Event::ListingCancelled { .. } | Event::BuyOrderCancelled { .. } => {}
             Event::InventoryApps { steam_id, result } => {
                 self.inventory_apps.insert(*steam_id, result.clone());
@@ -835,6 +861,7 @@ impl State {
             Event::GameConnect { app_id, connect } if self.playing == Some(*app_id) => self.game_connect = connect.clone(),
             Event::GameLobby { .. } | Event::GameConnect { .. } => {}
             Event::LoggedOut { reason } => {
+                self.inventory_access = None;
                 *self = State { last_error: Some(reason.clone()), ..Default::default() };
             }
             Event::ChatAttachmentFailed(_) => {}
@@ -917,6 +944,11 @@ impl State {
                     self.cart_status = Default::default();
                 }
             }
+            Event::InventoryAccess { owner, key } => {
+                if self.phase == Phase::LoggedIn && self.online() && *owner == self.steam_id && *owner != 0 && self.account != "demo" {
+                    self.inventory_access = Some(key.clone());
+                }
+            }
             Event::CartStatus(status) => {
                 if self.phase == Phase::LoggedIn && self.steam_id != 0 && self.online() {
                     self.cart_status = status.clone();
@@ -933,6 +965,8 @@ impl State {
             Event::Link(l) => {
                 self.link = *l;
                 if !self.online() {
+                    self.inventory_access = None;
+                    self.retire_quotes();
                     self.wishlist_status = Default::default();
                     self.retire_cart();
                 }
@@ -966,6 +1000,35 @@ impl State {
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
+    }
+
+    fn retire_wallet(&mut self) {
+        self.wallet = None;
+        self.wallet_pending = 0;
+        self.retire_quotes();
+    }
+
+    fn retire_quotes(&mut self) {
+        self.quote_currency = None;
+        self.fee_rules = Default::default();
+        self.market_prices.clear();
+    }
+
+    /// Never let the price formatter substitute USD for an unknown currency.
+    pub fn market_currency(&self) -> Option<i32> {
+        if self.phase != Phase::LoggedIn || self.steam_id == 0 || !self.online() {
+            return None;
+        }
+        self.quote_currency.filter(|c| crate::market::known_currency(*c) && self.wallet.map(|w| w.1) == Some(*c))
+    }
+
+    /// Rates are evidence for this item's quote only. A different page or
+    /// legacy default cannot fill in a missing rate for a listing.
+    pub fn market_fee_rules(&self, app_id: AppId, hash_name: &str) -> Option<model::fees::Rules> {
+        let currency = self.market_currency()?;
+        let quote = self.market_prices.get(&(app_id, hash_name.to_owned()))?.as_ref().ok()?;
+        if quote.currency != currency { return None; }
+        quote.fee_rules
     }
 
     fn live_wishlist(&self) -> bool {
@@ -1035,10 +1098,7 @@ impl State {
         self.country.clear();
         self.level = None;
         self.email = None;
-        self.wallet = None;
-        self.wallet_pending = 0;
-        self.fee_rules = Default::default();
-        self.market_prices.clear();
+        self.retire_wallet();
         self.my_listings = None;
         self.profile_edit = None;
         self.inventories.clear();
@@ -1266,6 +1326,123 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
                     ch.unread_muted = old.unread_muted;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inventory_write_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cached_balance_cannot_authorize_market_after_reconnect() {
+        let mut s = State::default();
+        let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        s.apply(&login);
+        s.apply(&Event::InventoryAccess { owner: 8, key: Arc::new(()) });
+        assert!(s.inventory_access.is_none());
+        s.apply(&Event::InventoryAccess { owner: 7, key: Arc::new(()) });
+        assert!(s.inventory_access.is_some());
+        s.apply(&Event::Wallet { balance: 12, currency: 23, pending: 1 });
+        s.apply(&Event::Link(crate::Link::Offline));
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&login);
+        assert_eq!(s.wallet, Some((12, 23)));
+        assert_eq!(s.wallet_pending, 1);
+        assert!(s.inventory_access.is_none());
+        assert!(s.market_currency().is_none());
+        s.apply(&Event::Wallet { balance: 12, currency: 23, pending: 1 });
+        assert_eq!(s.market_currency(), Some(23));
+        s.apply(&Event::LoggedIn { steam_id: 8, account: "demo".into() });
+        s.apply(&Event::InventoryAccess { owner: 8, key: Arc::new(()) });
+        assert!(s.wallet.is_none() && s.inventory_access.is_none());
+    }
+
+    #[test]
+    fn a_listing_receipt_never_decrements_a_newer_snapshot() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        let targets = [(7, 2, 3), (8, 2, 3), (7, 4, 3), (7, 2, 6)];
+        for (steam_id, app_id, context_id) in targets {
+            s.apply(&Event::Inventory(model::Inventory {
+                steam_id, app_id, context_id, total: 1,
+                items: vec![model::InventoryItem { asset_id: 5, context_id, amount: 8, ..Default::default() }],
+                ..Default::default()
+            }));
+        }
+        for result in [Ok(true), Ok(false), Ok(false), Err("fixture".into())] {
+            s.apply(&Event::ItemListed { app_id: 2, context_id: 3, asset_id: 5, result });
+        }
+        for key in targets {
+            assert_eq!(s.inventories.get(&key).unwrap().items[0].amount, 8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod market_quote_tests {
+    use super::*;
+
+    fn login(id: u64) -> Event {
+        Event::LoggedIn { steam_id: id, account: "fixture".into() }
+    }
+
+    fn wallet(currency: i32) -> Event {
+        Event::Wallet { currency, balance: 0, pending: 0 }
+    }
+
+    fn price(currency: i32, full: bool, book: Option<u64>) -> Event {
+        Event::MarketPrice {
+            app_id: 1, hash_name: "a".into(), full,
+            result: Ok(model::MarketPrice {
+                currency, lowest_sell: book, highest_buy: book, buy_count: book, sell_count: book,
+                fee_rules: book.map(|minimum| model::fees::Rules { minimum, ..Default::default() }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn unknown_currency_switch_and_late_quote_never_relabel_a_book() {
+        let mut s = State::default();
+        s.apply(&login(7));
+        let key = (1, String::from("a"));
+        for c in [0, -1, 999] {
+            s.apply(&wallet(c));
+            s.apply(&price(c, true, Some(11)));
+            assert_eq!(s.market_currency(), None);
+            assert!(s.market_prices.get(&key).is_none());
+        }
+        s.apply(&wallet(1));
+        s.apply(&price(1, true, Some(101)));
+        s.apply(&wallet(23));
+        s.apply(&price(23, false, None));
+        s.apply(&price(1, true, Some(102)));
+        let p = s.market_prices.get(&key).unwrap().as_ref().unwrap();
+        assert_eq!((p.currency, p.lowest_sell, p.highest_buy, p.sell_count, p.buy_count), (23, None, None, None, None));
+        assert!(s.market_fee_rules(1, "a").is_none());
+    }
+
+    #[test]
+    fn rates_require_exact_item_and_active_wallet() {
+        let mut s = State::default();
+        s.apply(&login(7));
+        s.apply(&wallet(23));
+        s.apply(&price(23, true, Some(11)));
+        s.apply(&price(23, false, None));
+        s.apply(&wallet(23));
+        assert_eq!(s.market_fee_rules(1, "a").unwrap().minimum, 11);
+        assert!(s.market_fee_rules(2, "a").is_none());
+        assert!(s.market_fee_rules(1, "b").is_none());
+        s.apply(&price(23, true, None));
+        assert!(s.market_fee_rules(1, "a").is_none());
+        for boundary in [login(7), login(8), Event::Link(crate::Link::Offline)] {
+            s.apply(&wallet(23));
+            s.apply(&price(23, true, Some(15)));
+            s.apply(&boundary);
+            assert!(s.market_currency().is_none());
+            assert!(s.market_fee_rules(1, "a").is_none());
         }
     }
 }

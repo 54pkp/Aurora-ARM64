@@ -31,13 +31,22 @@ pub type WebCache = Arc<tokio::sync::Mutex<Option<(Arc<Web>, Instant)>>>;
 const COMMUNITY: &str = "https://steamcommunity.com";
 const STEAM_WEB_HOSTS: [&str; 3] = ["steamcommunity.com", "store.steampowered.com", "help.steampowered.com"];
 
+fn cached_web_valid(w: &Web, me: SteamId, elapsed: Duration) -> bool {
+    me != 0 && w.me == me && elapsed < Duration::from_secs(20 * 60)
+}
+
 /// The signed-in web session, made on first use and renewed every 20 minutes.
 pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache) -> Result<Arc<Web>, String> {
     let mut slot = cache.lock().await;
+    if me == 0 || refresh.is_empty() {
+        *slot = None;
+        return Err("Steam didn't give a web sign-in".into());
+    }
     if let Some((w, at)) = slot.as_ref() {
-        if at.elapsed() < Duration::from_secs(20 * 60) {
+        if cached_web_valid(w, me, at.elapsed()) {
             return Ok(w.clone());
         }
+        *slot = None;
     }
     let req = CAuthenticationAccessTokenGenerateForAppRequest { refresh_token: Some(refresh.to_string()), steamid: Some(me), ..Default::default() };
     let r: CAuthenticationAccessTokenGenerateForAppResponse =
@@ -168,6 +177,11 @@ fn new_session_id() -> String {
 /// Every game with items in an account's inventory, read from the
 /// `g_rgAppContextData` list that Steam's inventory page is built from.
 pub async fn inventory_apps(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec<model::InventoryApp>, String>, Option<model::fees::Rules>) {
+    let (apps, fees) = inventory_apps_with_wallet(web, steam_id).await;
+    (apps, fees.map(|(_, rules)| rules))
+}
+
+pub(crate) async fn inventory_apps_with_wallet(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec<model::InventoryApp>, String>, Option<(i32, model::fees::Rules)>) {
     let url = format!("{COMMUNITY}/profiles/{steam_id}/inventory/");
     let resp = match web {
         Some(w) => w.http.get(&url).send().await,
@@ -178,25 +192,49 @@ pub async fn inventory_apps(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec
         Err(e) => Err(e.to_string()),
     };
     match body {
-        Ok(b) => (parse_app_contexts(&b), wallet_rules(&b)),
+        Ok(b) => (parse_app_contexts(&b), wallet_rates(&b).filter(|_| web.is_some_and(|w| w.me == steam_id && steam_id != 0))),
         Err(e) => (Err(e), None),
     }
 }
 
 /// Fee rules for the signed-in wallet, from a page's `g_rgWalletInfo`.
 pub fn wallet_rules(body: &str) -> Option<model::fees::Rules> {
-    let at = body.find("g_rgWalletInfo")?;
-    let rest = &body[at..];
-    let start = rest.find('{')?;
-    let v: Value = serde_json::Deserializer::from_str(&rest[start..]).into_iter::<Value>().next()?.ok()?;
-    let f = |k: &str| v.get(k).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok()));
-    let d = model::fees::Rules::default();
-    Some(model::fees::Rules {
-        minimum: f("wallet_fee_minimum").map(|x| x as u64).unwrap_or(d.minimum).max(1),
-        percent: f("wallet_fee_percent").unwrap_or(d.percent),
-        base: f("wallet_fee_base").map(|x| x as u64).unwrap_or(d.base),
-        game_default: f("wallet_publisher_fee_percent_default").unwrap_or(d.game_default),
-    })
+    wallet_rates(body).map(|(_, r)| r)
+}
+
+pub(crate) fn known_currency(code: i32) -> bool {
+    code > 0 && !model::currency(code).0.is_empty()
+}
+
+fn code(v: &Value) -> Option<i32> {
+    match v {
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        _ => i32::try_from(v.as_u64()?).ok(),
+    }
+}
+
+fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
+    let raw = body.split_once("g_rgWalletInfo")?.1.trim_start().strip_prefix('=')?.trim_start();
+    let v = serde_json::Deserializer::from_str(raw).into_iter::<Value>().next()?.ok()?;
+    let currency = code(v.get("wallet_currency")?).filter(|c| known_currency(*c))?;
+    let rate = |k: &str| {
+        let x = v.get(k)?;
+        x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok()).filter(|v| (0.0..=1.0).contains(v))
+    };
+    let units = |k: &str| u64::try_from(code(v.get(k)?)?).ok();
+    Some((currency, model::fees::Rules {
+        minimum: units("wallet_fee_minimum")?,
+        percent: rate("wallet_fee_percent")?,
+        base: units("wallet_fee_base")?,
+        game_default: rate("wallet_publisher_fee_percent_default")?,
+    }))
+}
+
+// The overview and histogram are requested in a specific currency. Ignore
+// replies that explicitly contradict it, including malformed currency tags.
+fn matches_request(v: &Value, currency: i32) -> bool {
+    ["currency", "eCurrency", "ecurrency"].iter()
+        .all(|k| v.get(*k).is_none_or(|v| code(v) == Some(currency)))
 }
 
 pub fn parse_app_contexts(body: &str) -> Result<Vec<model::InventoryApp>, String> {
@@ -255,7 +293,7 @@ pub fn listing_url(app: AppId, hash_name: &str) -> String {
 #[derive(Default)]
 struct Page {
     name_id: Option<u64>,
-    rules: Option<model::fees::Rules>,
+    rules: Option<(i32, model::fees::Rules)>,
     book: Option<Value>,
     history: Option<Value>,
 }
@@ -272,7 +310,7 @@ async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str) -> Pa
             let rest = &body[at + "Market_LoadOrderSpread(".len()..];
             rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
         }),
-        rules: wallet_rules(&body),
+        rules: wallet_rates(&body),
         // Current market pages embed their data as an escaped JSON string.
         book: embedded(&body, r#"{\"amtMaxBuyOrder\""#),
         history: embedded(&body, r#"{\"ecurrency\":"#).filter(|v| v.get("prices").is_some()),
@@ -311,9 +349,11 @@ fn ladder(v: Option<&Value>) -> Vec<(u64, u64)> {
 }
 
 pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32, country: &str, full: bool) -> Result<model::MarketPrice, String> {
+    if !known_currency(currency) {
+        return Err("Wallet currency unavailable.".into());
+    }
     let fallback = crate::http();
     let http = web.map(|w| &w.http).unwrap_or(&fallback);
-    let currency = if currency > 0 { currency } else { 1 };
     let mut out = model::MarketPrice { currency, ..Default::default() };
     let r = http
         .get(format!("{COMMUNITY}/market/priceoverview/"))
@@ -325,7 +365,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         return Err("Steam is limiting price requests. Try again in a minute.".into());
     }
     let v: Value = r.json().await.unwrap_or(Value::Null);
-    if v.get("success").and_then(|s| s.as_bool()) == Some(true) {
+    if matches_request(&v, currency) && v.get("success").and_then(|s| s.as_bool()) == Some(true) {
         out.lowest = v.get("lowest_price").and_then(|s| s.as_str()).map(String::from);
         out.median = v.get("median_price").and_then(|s| s.as_str()).map(String::from);
         out.volume = v.get("volume").and_then(num);
@@ -334,11 +374,10 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         return Ok(out);
     }
     let page = listing_page(http, app, hash_name).await;
-    out.fee_rules = page.rules;
+    out.fee_rules = page.rules.filter(|(c, _)| *c == currency && web.is_some()).map(|(_, rules)| rules);
     if let Some(book) = &page.book {
-        let book_currency = book.get("eCurrency").and_then(num).map(|c| c as i32);
-        // Only use the embedded book if it's in your wallet currency.
-        if book_currency.is_none_or(|c| c == currency) {
+        // The embedded page was fetched without a currency parameter.
+        if book.get("eCurrency").and_then(code) == Some(currency) {
             out.highest_buy = book.get("amtMaxBuyOrder").and_then(num);
             out.lowest_sell = book.get("amtMinSellOrder").and_then(num);
             out.buy_count = book.get("cBuyOrders").and_then(num);
@@ -348,8 +387,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         }
     }
     if let Some(h) = &page.history {
-        let same = h.get("ecurrency").and_then(num).map(|c| c as i32).is_none_or(|c| c == currency);
-        if same {
+        if h.get("ecurrency").and_then(code) == Some(currency) {
             out.history = h
                 .get("prices")
                 .and_then(|p| p.as_array())
@@ -378,10 +416,12 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
                 .json()
                 .await
                 .unwrap_or(Value::Null);
-            out.highest_buy = h.get("highest_buy_order").and_then(num);
-            out.lowest_sell = h.get("lowest_sell_order").and_then(num);
-            out.buy_count = h.get("buy_order_count").and_then(num);
-            out.sell_count = h.get("sell_order_count").and_then(num);
+            if matches_request(&h, currency) {
+                out.highest_buy = h.get("highest_buy_order").and_then(num);
+                out.lowest_sell = h.get("lowest_sell_order").and_then(num);
+                out.buy_count = h.get("buy_order_count").and_then(num);
+                out.sell_count = h.get("sell_order_count").and_then(num);
+            }
         }
     }
     if out.lowest.is_none() && out.lowest_sell.is_none() && out.volume.is_none() {
@@ -553,7 +593,7 @@ fn listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListing> 
         name_color: Some(str_of(a, "name_color")).filter(|c| !c.is_empty()),
         you_receive: receive,
         buyer_pays: receive + fee,
-        currency: x.get("currencyid").and_then(num).map(|c| (c as i32) - 2000).unwrap_or(1),
+        currency: x.get("currencyid").and_then(code).and_then(|c| c.checked_sub(2000)).filter(|c| *c > 0).unwrap_or(0),
         amount: a.get("amount").and_then(num).unwrap_or(1).max(1),
         created: x.get("time_created").and_then(num).unwrap_or(0),
         status,
@@ -569,7 +609,7 @@ fn buy_order(x: &Value) -> Option<model::BuyOrder> {
         name: d.map(|d| str_of(d, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| str_of(x, "hash_name")),
         icon: d.map(|d| str_of(d, "icon_url")).unwrap_or_default(),
         price: x.get("price").and_then(num).unwrap_or(0),
-        currency: x.get("wallet_currency").and_then(num).unwrap_or(1) as i32,
+        currency: x.get("wallet_currency").and_then(code).filter(|c| *c > 0).unwrap_or(0),
         quantity: x.get("quantity").and_then(num).unwrap_or(0),
         remaining: x.get("quantity_remaining").and_then(num).unwrap_or(0),
         market_hash_name: str_of(x, "hash_name"),
@@ -578,6 +618,22 @@ fn buy_order(x: &Value) -> Option<model::BuyOrder> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn market_quote_wallet_metadata_requires_currency_and_complete_rates() {
+        let raw = r#"var g_rgWalletInfo = {"wallet_currency":"23","wallet_fee_minimum":1,"wallet_fee_base":0,"wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.10"};"#;
+        assert_eq!(super::wallet_rates(raw).unwrap().0, 23);
+        for broken in ["wallet_currency", "wallet_fee_base", "wallet_fee_percent"] {
+            assert!(super::wallet_rates(&raw.replace(broken, "absent")).is_none());
+        }
+        assert!(super::wallet_rates(&raw.replace("0.05", "NaN")).is_none());
+        assert!(super::wallet_rates("g_rgWalletInfo = null; const more = {};").is_none());
+        assert!(!super::matches_request(&serde_json::json!({"eCurrency":1}), 23));
+        assert!(!super::matches_request(&serde_json::json!({"currency":4294967319u64}), 23));
+        assert!(super::matches_request(&serde_json::json!({"ecurrency":"23"}), 23));
+        let x = serde_json::json!({"listingid":1, "asset":{}, "buy_orderid":2});
+        assert_eq!(super::buy_order(&x).unwrap().currency, 0);
+    }
+
     #[test]
     fn reads_trade_offer_results() {
         let ok = super::trade_result(&serde_json::json!({"tradeofferid": "123456", "needs_mobile_confirmation": true})).unwrap();

@@ -19,6 +19,7 @@ mod cloud_policy;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 mod cart_scope;
+mod inventory_scope;
 mod wishlist_sync;
 use wishlist_sync::Action as WishAction;
 
@@ -1012,6 +1013,7 @@ struct Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_since: u64,
     cart: cart_scope::Scope,
+    inventory_writes: inventory_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
     ipc: crate::ipc::Server,
@@ -1031,6 +1033,8 @@ struct Online {
     country: String,
     /// The wallet's Steam currency code, once known (prices and cart country).
     wallet_currency: Option<i32>,
+    /// Reject delayed prices, errors and rates after a currency change or reconnect.
+    quote_events: Option<login_events::LoginEvents>,
     /// Auth session tickets for games with our steamclient.
     auth: crate::ipc::SharedAuth,
     /// Online, offline mode or reconnecting.
@@ -1178,6 +1182,7 @@ async fn online(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
         cart: Default::default(),
+        inventory_writes: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
         launch_tokens: HashMap::new(),
@@ -1189,6 +1194,7 @@ async fn online(
         drm_relaunch: Default::default(),
         country: String::new(),
         wallet_currency: None,
+        quote_events: None,
         auth: crate::ipc::Auth::new(info.public_ip),
         link: if offline_start { Link::Offline } else { Link::Online },
         generation: 0,
@@ -1481,6 +1487,7 @@ async fn online(
         let mut cloud_review = None;
         tokio::select! {
             result = st.cart.next() => st.cart.finish(result, sink),
+            () = st.inventory_writes.next() => st.inventory_writes.ready(st.me, sink),
             result = st.wishlist.next() => st.wishlist.finish(result, sink),
             p = events.recv() => match p {
                 Some(p) => {
@@ -1543,6 +1550,7 @@ async fn online(
                         st.set_link(Link::Offline, sink);
                     }
                 }
+                Some(ref cmd) if st.inventory_writes.rejects(cmd, st.link, st.wallet_currency) => continue,
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
                     let _ = set_persona(&conn, s);
@@ -1899,8 +1907,8 @@ async fn online(
                 }
                 Some(Command::LoadInventory { steam_id, app_id, context_id, language }) => st.load_inventory(steam_id, app_id, context_id, language, sink),
                 Some(Command::LoadInventoryApps { steam_id }) => st.load_inventory_apps(steam_id, sink),
-                Some(Command::MarketPrice { app_id, hash_name, currency, country, full }) => st.market_price(app_id, hash_name, currency, country, full, sink),
-                Some(Command::SellItem { app_id, context_id, asset_id, amount, receive }) => st.sell_item(app_id, context_id, asset_id, amount, receive, sink),
+                Some(Command::MarketPrice { app_id, hash_name, currency, country, full }) => st.market_price(app_id, hash_name, currency, country, full),
+                Some(Command::SellItem { ticket: _, currency: _, app_id, context_id, asset_id, amount, receive }) => st.sell_item(app_id, context_id, asset_id, amount, receive, sink),
                 Some(Command::LoadMyListings) => st.my_listings(sink),
                 Some(Command::LoadProfileEdit { language }) => {
                     let conn = st.conn.clone();
@@ -2232,7 +2240,7 @@ async fn online(
                         sink(Event::StoreRecommendations(crate::store_recs::load(&conn, &language).await));
                     });
                 }
-                Some(Command::SendTradeOffer { partner, token, message, give, take }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::SendTradeOffer { ticket: _, partner, token, message, give, take }) => st.with_inventory(false, sink, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => crate::market::send_trade_offer(&w, partner, token.as_deref(), &message, &give, &take).await,
                         Err(e) => Err(e),
@@ -2375,8 +2383,8 @@ async fn online(
                     sink(Event::LicenseList(result));
                 }),
                 Some(Command::LoadSupportTicket { id, url }) => st.support_ticket(id, url, sink),
-                Some(Command::CancelListing { listing_id }) => st.cancel_listing(listing_id, sink),
-                Some(Command::CancelBuyOrder { order_id }) => st.cancel_buy_order(order_id, sink),
+                Some(Command::CancelListing { ticket: _, listing_id }) => st.cancel_listing(listing_id, sink),
+                Some(Command::CancelBuyOrder { ticket: _, order_id }) => st.cancel_buy_order(order_id, sink),
                 Some(Command::LoadPlayerGames { steam_id, language }) => st.load_player_games(steam_id, language, sink),
                 Some(Command::LoadAchievementProgress { app_ids }) => st.load_achievement_progress(app_ids, sink),
                 Some(Command::LoadAchievements { app_id, language }) => {
@@ -3265,11 +3273,22 @@ impl Online {
             }
             emsg::CLIENT_WALLET_INFO_UPDATE => {
                 let w: CMsgClientWalletInfoUpdate = p.body()?;
-                if w.has_wallet() {
+                let currency = (w.has_wallet() && w.currency() > 0).then_some(w.currency());
+                let changed = currency != self.wallet_currency;
+                if changed {
+                    self.wallet_currency = currency;
+                    self.quote_events = currency.filter(|c| crate::market::known_currency(*c))
+                        .map(|_| login_events::LoginEvents::new(sink));
+                }
+                if let Some(currency) = currency {
                     let balance = w.balance64.unwrap_or(w.balance() as i64);
                     let pending = w.balance64_delayed.unwrap_or(w.balance_delayed() as i64);
-                    self.wallet_currency = Some(w.currency());
-                    sink(Event::Wallet { balance, currency: w.currency(), pending });
+                    sink(Event::Wallet { balance, currency, pending });
+                } else {
+                    sink(Event::Wallet { balance: 0, currency: 0, pending: 0 });
+                }
+                if changed {
+                    self.inventory_writes.wallet_changed(self.me, sink);
                 }
             }
             emsg::CLIENT_LOGGED_OFF => {
@@ -3950,11 +3969,34 @@ impl Online {
         });
     }
 
+    fn with_inventory<F, Fut>(&mut self, sale: bool, sink: &Sink, f: F)
+    where
+        F: FnOnce(Result<std::sync::Arc<crate::market::Web>, String>, Sink) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (conn, sink, me, refresh, cache) = (self.conn.clone(), sink.clone(), self.me, self.refresh_token.clone(), self.web.clone());
+        let wallet = self.inventory_writes.wallet();
+        self.inventory_writes.start(async move {
+            let web = crate::market::web(&conn, me, &refresh, &cache).await;
+            let web = web.and_then(|w| {
+                if me != 0 && w.me == me && (!sale || wallet.upgrade().is_some()) {
+                    Ok(w)
+                } else {
+                    Err("Inventory session changed.".into())
+                }
+            });
+            f(web, sink).await;
+        });
+    }
+
     fn load_inventory_apps(&self, steam_id: SteamId, sink: &Sink) {
+        let fees = self.quote_events.as_ref().map(|q| (self.wallet_currency, q.events.clone()));
         self.with_web(sink, move |web, sink| async move {
-            let (result, rules) = crate::market::inventory_apps(web.as_deref().ok(), steam_id).await;
-            if let Some(rules) = rules {
-                sink(Event::FeeRules(rules));
+            let (result, rules) = crate::market::inventory_apps_with_wallet(web.as_deref().ok(), steam_id).await;
+            if let (Some((Some(expected), out)), Some((found, rules))) = (fees, rules) {
+                if expected == found {
+                    out(Event::FeeRules(rules));
+                }
             }
             if let Err(e) = &result {
                 tracing::info!("inventory list for {steam_id}: {e}");
@@ -3963,20 +4005,24 @@ impl Online {
         });
     }
 
-    fn market_price(&self, app_id: AppId, hash_name: String, currency: i32, country: String, full: bool, sink: &Sink) {
-        self.with_web(sink, move |web, sink| async move {
+    fn market_price(&self, app_id: AppId, hash_name: String, currency: i32, country: String, full: bool) {
+        let Some(scope) = &self.quote_events else { return };
+        if self.link != Link::Online || self.wallet_currency != Some(currency) {
+            return;
+        }
+        self.with_web(&scope.events, move |web, sink| async move {
             let result = crate::market::price(web.as_deref().ok(), app_id, &hash_name, currency, &country, full).await;
-            sink(Event::MarketPrice { app_id, hash_name, result });
+            sink(Event::MarketPrice { app_id, hash_name, full, result });
         });
     }
 
-    fn sell_item(&self, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64, sink: &Sink) {
-        self.with_web(sink, move |web, sink| async move {
+    fn sell_item(&mut self, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64, sink: &Sink) {
+        self.with_inventory(true, sink, move |web, sink| async move {
             let result = match web {
                 Ok(w) => crate::market::sell(&w, app_id, context_id, asset_id, amount, receive).await,
                 Err(e) => Err(e),
             };
-            sink(Event::ItemListed { asset_id, result });
+            sink(Event::ItemListed { app_id, context_id, asset_id, result });
         });
     }
 
@@ -4057,8 +4103,8 @@ impl Online {
         });
     }
 
-    fn cancel_listing(&self, listing_id: u64, sink: &Sink) {
-        self.with_web(sink, move |web, sink| async move {
+    fn cancel_listing(&mut self, listing_id: u64, sink: &Sink) {
+        self.with_inventory(false, sink, move |web, sink| async move {
             let result = match web {
                 Ok(w) => crate::market::cancel_listing(&w, listing_id).await,
                 Err(e) => Err(e),
@@ -4067,8 +4113,8 @@ impl Online {
         });
     }
 
-    fn cancel_buy_order(&self, order_id: u64, sink: &Sink) {
-        self.with_web(sink, move |web, sink| async move {
+    fn cancel_buy_order(&mut self, order_id: u64, sink: &Sink) {
+        self.with_inventory(false, sink, move |web, sink| async move {
             let result = match web {
                 Ok(w) => crate::market::cancel_buy_order(&w, order_id).await,
                 Err(e) => Err(e),
@@ -5163,10 +5209,13 @@ impl Online {
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+        self.quote_events = None;
+        self.wallet_currency = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
         self.family_events = login_events::LoginEvents::new(sink);
         self.cart = Default::default();
+        self.inventory_writes = Default::default();
         self.wishlist = Default::default();
         self.auto_cloud.disconnect();
         self.cloud_reviews.clear();
@@ -5241,6 +5290,7 @@ impl Online {
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
         self.cart.connected(sink);
+        self.inventory_writes.ready(self.me, sink);
         self.wishlist.connected(sink);
         let _ = set_persona(&self.conn, self.persona_state);
         if let Some(app) = self.playing {

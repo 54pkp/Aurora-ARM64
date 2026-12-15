@@ -252,15 +252,15 @@ pub enum Command {
     /// inventory: cards, backgrounds, emoticons). `language` is Steam's name.
     LoadInventory { steam_id: SteamId, app_id: AppId, context_id: u64, language: String },
     /// Send a trade offer (`token` from the partner's trade URL, for non-friends).
-    SendTradeOffer { partner: SteamId, token: Option<String>, message: String, give: Vec<model::TradeAsset>, take: Vec<model::TradeAsset> },
+    SendTradeOffer { ticket: Arc<()>, partner: SteamId, token: Option<String>, message: String, give: Vec<model::TradeAsset>, take: Vec<model::TradeAsset> },
     /// Find every game that has items in an account's inventory.
     LoadInventoryApps { steam_id: SteamId },
     /// Community Market price of an item in your wallet currency. `full` also
     /// reads the order book (highest buy order, cheapest listing in cents).
     MarketPrice { app_id: AppId, hash_name: String, currency: i32, country: String, full: bool },
     /// List an item on the Community Market. `receive` is what you get, in cents.
-    /// Steam then asks for confirmation in the Steam Mobile app.
-    SellItem { app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64 },
+    /// The request may take effect without a further confirmation prompt.
+    SellItem { ticket: Arc<()>, currency: i32, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64 },
     LoadMyListings,
     /// Your profile's editable details, privacy, owned items, themes, and featured badge.
     LoadProfileEdit { language: String },
@@ -363,8 +363,8 @@ pub enum Command {
     DeleteFamily { family_id: u64, language: String },
     /// Play `lender`'s copy of a family-shared game.
     SetPreferredLender { request_id: u64, family_id: u64, app_id: AppId, lender: SteamId },
-    CancelListing { listing_id: u64 },
-    CancelBuyOrder { order_id: u64 },
+    CancelListing { ticket: Arc<()>, listing_id: u64 },
+    CancelBuyOrder { ticket: Arc<()>, order_id: u64 },
     /// Fetch the games on someone's profile with their playtime.
     LoadPlayerGames { steam_id: SteamId, language: String },
     /// Your achievement progress (unlocked / total) for these games.
@@ -532,10 +532,10 @@ impl std::fmt::Debug for Command {
             Command::SearchGroupMembers { group_id, query } => f.debug_struct("SearchGroupMembers").field("group_id", group_id).field("query", query).finish(),
             Command::LoadProfile { steam_id } => f.debug_struct("LoadProfile").field("steam_id", steam_id).finish(),
             Command::LoadInventory { steam_id, app_id, context_id, language } => f.debug_struct("LoadInventory").field("steam_id", steam_id).field("app_id", app_id).field("context_id", context_id).field("language", language).finish(),
-            Command::SendTradeOffer { partner, token, message, give, take } => f.debug_struct("SendTradeOffer").field("partner", partner).field("token", &token.as_ref().map(|_| "[REDACTED]")).field("message", message).field("give", give).field("take", take).finish(),
+            Command::SendTradeOffer { .. } => f.write_str("SendTradeOffer([REDACTED])"),
             Command::LoadInventoryApps { steam_id } => f.debug_struct("LoadInventoryApps").field("steam_id", steam_id).finish(),
             Command::MarketPrice { app_id, hash_name, currency, country, full } => f.debug_struct("MarketPrice").field("app_id", app_id).field("hash_name", hash_name).field("currency", currency).field("country", country).field("full", full).finish(),
-            Command::SellItem { app_id, context_id, asset_id, amount, receive } => f.debug_struct("SellItem").field("app_id", app_id).field("context_id", context_id).field("asset_id", asset_id).field("amount", amount).field("receive", receive).finish(),
+            Command::SellItem { .. } => f.write_str("SellItem([REDACTED])"),
             Command::LoadMyListings => f.write_str("LoadMyListings"),
             Command::LoadProfileEdit { language } => f.debug_struct("LoadProfileEdit").field("language", language).finish(),
             Command::SaveProfileInfo(_) => f.write_str("SaveProfileInfo"),
@@ -597,8 +597,8 @@ impl std::fmt::Debug for Command {
             Command::SetPreferredLender { request_id, family_id, app_id, lender } => {
                 f.debug_struct("SetPreferredLender").field("request_id", request_id).field("family_id", family_id).field("app_id", app_id).field("lender", lender).finish()
             }
-            Command::CancelListing { listing_id } => f.debug_struct("CancelListing").field("listing_id", listing_id).finish(),
-            Command::CancelBuyOrder { order_id } => f.debug_struct("CancelBuyOrder").field("order_id", order_id).finish(),
+            Command::CancelListing { .. } => f.write_str("CancelListing([REDACTED])"),
+            Command::CancelBuyOrder { .. } => f.write_str("CancelBuyOrder([REDACTED])"),
             Command::LoadPlayerGames { steam_id, language } => f.debug_struct("LoadPlayerGames").field("steam_id", steam_id).field("language", language).finish(),
             Command::LoadAchievementProgress { app_ids } => f.debug_struct("LoadAchievementProgress").field("app_ids", app_ids).finish(),
             Command::LoadAchievements { app_id, language } => f.debug_struct("LoadAchievements").field("app_id", app_id).field("language", language).finish(),
@@ -754,9 +754,9 @@ pub enum Event {
     /// Your account's email address (shown in Settings → Account).
     Email { address: String, validated: bool },
     Inventory(model::Inventory),
-    MarketPrice { app_id: AppId, hash_name: String, result: Result<model::MarketPrice, String> },
-    /// Result of [`Command::SellItem`]: `Ok(true)` = needs confirming on your phone.
-    ItemListed { asset_id: u64, result: Result<bool, String> },
+    MarketPrice { app_id: AppId, hash_name: String, full: bool, result: Result<model::MarketPrice, String> },
+    /// A listing receipt is not an inventory snapshot. Ok(true) requires a further confirmation.
+    ItemListed { app_id: AppId, context_id: u64, asset_id: u64, result: Result<bool, String> },
     MyListings(Result<model::MyListings, String>),
     ProfileEdit(Result<model::ProfileEdit, String>),
     ProfileSaved { what: model::ProfileSave, result: Result<(), String> },
@@ -872,6 +872,7 @@ pub enum Event {
     WishlistChanging { app_id: AppId, add: bool },
     Cart(Vec<model::CartLine>),
     CartStatus(CartStatus),
+    InventoryAccess { owner: SteamId, key: Arc<()> },
     /// A store action failed (cart, wishlist).
     StoreError(String),
     /// A message the client doesn't handle yet; useful for extension authors.

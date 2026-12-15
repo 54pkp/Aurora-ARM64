@@ -119,6 +119,11 @@ fn account_event(event: &Event) -> bool {
             | ProfileSaved { .. }
             | SupportTickets(_)
             | SupportTicket { .. }
+            | TradeOfferSent { .. }
+            | ItemListed { .. }
+            | ListingCancelled { .. }
+            | BuyOrderCancelled { .. }
+            | InventoryAccess { .. }
             | Inventory(_)
             | InventoryApps { .. }
             | MyListings(_)
@@ -176,6 +181,21 @@ mod tests {
     fn recorder() -> (Sink, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         (Arc::new(move |e| tx.send(e).unwrap()), rx)
+    }
+
+    #[test]
+    fn market_quote_epoch_drops_stale_errors_and_fees_even_if_currency_returns() {
+        let (out, rx) = recorder();
+        let old = LoginEvents::new(&out).events.clone();
+        let fresh = LoginEvents::new(&out);
+        let response = || Event::MarketPrice {
+            app_id: 1, hash_name: "a".into(), full: true, result: Err("fixture".into()),
+        };
+        old(response());
+        old(Event::FeeRules(Default::default()));
+        assert!(rx.try_recv().is_err());
+        (fresh.events)(response());
+        assert!(matches!(rx.try_recv(), Ok(Event::MarketPrice { result: Err(_), .. })));
     }
 
     #[test]
