@@ -1,6 +1,8 @@
 //! Big Picture's pages. Each lays itself out in screen coordinates from the
 //! top of its scrolled content and returns how tall it is.
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod broadcasts;
 pub(super) mod library_search;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod controller_layout;
@@ -85,6 +87,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Support(owner, app) => support::page(bp, ui, f, top, owner, app),
         Page::Group(id) => group_page(bp, ui, f, top, id),
         Page::Chat(id) => chat_page(bp, ui, f, top, id),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::Broadcasts(owner, watch) => broadcasts::page(bp, ui, f, top, owner, watch),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),

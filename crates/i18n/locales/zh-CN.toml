@@ -3559,3 +3559,6 @@
 "The launch options changed. Review them again before applying." = "启动选项已变化，请重新核对后再应用。"
 "Apply saves this choice for this game. Cancel keeps the previous setting." = "“应用”会为本游戏保存此选择。“取消”会保留原设置。"
 "Proton manages Wine for Windows games. Select a tool to review it. Automatic clears this game’s override and may use the global setting." = "Proton 为 Windows 游戏管理 Wine。选择工具可先查看详情。“自动”会清除本游戏的指定工具，并可能沿用全局设置。"
+"Play / pause" = "播放或暂停"
+"Mute / unmute" = "静音或取消静音"
+"Couldn't load broadcasts" = "无法加载直播列表"

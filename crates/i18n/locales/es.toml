@@ -3589,3 +3589,6 @@
 "The launch options changed. Review them again before applying." = "Las opciones de inicio han cambiado. Revísalas antes de aplicar los cambios."
 "Apply saves this choice for this game. Cancel keeps the previous setting." = "Aplicar guarda la opción para este juego. Cancelar mantiene el ajuste anterior."
 "Proton manages Wine for Windows games. Select a tool to review it. Automatic clears this game’s override and may use the global setting." = "Proton gestiona Wine para los juegos de Windows. Selecciona una herramienta para revisarla. El modo automático elimina la selección del juego y puede usar la configuración global."
+"Play / pause" = "Reproducir o pausar"
+"Mute / unmute" = "Silenciar o activar sonido"
+"Couldn't load broadcasts" = "No se pudieron cargar las retransmisiones"

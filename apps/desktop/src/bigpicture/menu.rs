@@ -483,6 +483,13 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
     {
         action = Some(MenuAction::Page(Page::Profile(state.steam_id)));
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if state.online() && state.playing.is_none()
+        && let Some(owner) = super::identity::viewer(state)
+        && rows.button(menu_id("broadcasts"), icons::MONITOR, t!("Broadcasts"), t!("Community"), false)
+    {
+        action = Some(MenuAction::Page(Page::Broadcasts(owner, None)));
+    }
     if rows.button(menu_id("quick-access"), icons::SLIDERS, t!("Quick Access"), "", false) {
         action = Some(MenuAction::QuickAccess);
     }

@@ -167,6 +167,8 @@ pub struct CommunityHome {
     /// Active in-app Steam Broadcast player modal.
     broadcast: Option<BroadcastModal>,
     broadcast_drawn: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pad_broadcast: Option<(model::SteamId, u64)>,
 }
 
 struct BroadcastLoad {
@@ -331,6 +333,8 @@ impl CommunityHome {
     }
 
     pub(crate) fn close_broadcast(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.pad_broadcast = None; }
         self.broadcast_drawn = false;
         self.broadcast = None;
     }
@@ -386,6 +390,51 @@ impl CommunityHome {
             post::Click::Profile(id) => ctx.navigate("profile", Some(id.to_string())),
             post::Click::News(app) => ctx.navigate("hub", Some(format!("{app}/news"))),
         }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl CommunityHome {
+    pub(crate) fn pad_feed(&mut self, ctx: &mut Ctx, query: ExploreQuery) {
+        self.send(ctx, format!("explore:{}", query.key()), || Command::Hub(Request::Explore(query)));
+    }
+
+    pub(crate) fn pad_open(&mut self, owner: model::SteamId, id: u64) -> bool {
+        // The controller path never falls back to the external browser.
+        if self.rt.is_none() || owner == 0 || id == 0 {
+            return false;
+        }
+        self.open_broadcast(id, format!("https://steamcommunity.com/broadcast/watch/{id}"));
+        self.pad_broadcast = Some((owner, id));
+        self.broadcast_drawn = true;
+        true
+    }
+
+    pub(crate) fn pad_show(&mut self, ui: &mut Ui, theme: &Theme, key: (model::SteamId, u64), pause: bool, mute: bool, retry: bool) -> bool {
+        if self.pad_broadcast != Some(key) || !self.broadcast.as_ref().is_some_and(|m| m.steam_id == key.1) {
+            return false;
+        }
+        if broadcast_hidden(ui.ctx()) {
+            self.close_broadcast();
+            return false;
+        }
+        if !ui.is_enabled() {
+            // Let the drawer own input and paint over the player.
+            self.broadcast_drawn = true;
+            return true;
+        }
+        if let Some(BroadcastModal { state: BroadcastState::Playing { player, .. }, .. }) = &self.broadcast
+            && player.has_frame() && !player.ended()
+        {
+            if pause {
+                player.toggle_pause();
+            }
+            if mute {
+                player.toggle_mute();
+            }
+        }
+        self.draw_broadcast(ui, theme, Some(retry));
+        self.broadcast.is_some()
     }
 }
 
@@ -449,6 +498,13 @@ impl Extension for CommunityHome {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.pad_broadcast.is_some()
+            && (matches!(event, Event::LoggedIn { .. } | Event::LoginCancelled)
+                || matches!(event, Event::Link(link) if !matches!(link, client::Link::Online)))
+        {
+            self.close_broadcast();
+        }
         if viewer_changed(&mut self.owner, event) {
             // TextEdit keeps undo and focus by widget ID beyond the String lifetime.
             *self = Self {
@@ -482,6 +538,10 @@ impl Extension for CommunityHome {
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.pad_broadcast.is_some() {
+            self.close_broadcast();
+        }
         let t = ctx.theme.clone();
         if self.days == 0 {
             self.days = FIRST_DAYS;
@@ -520,6 +580,11 @@ pub(crate) fn broadcast_hidden(ctx: &egui::Context) -> bool {
 
 impl CommunityHome {
     fn broadcast_modal(&mut self, ui: &mut Ui, t: &Theme) {
+        self.draw_broadcast(ui, t, None);
+    }
+
+    fn draw_broadcast(&mut self, ui: &mut Ui, t: &Theme, pad_retry: Option<bool>) {
+        let desktop = pad_retry.is_none();
         if self.broadcast.is_some() && broadcast_hidden(ui.ctx()) {
             self.close_broadcast();
             return;
@@ -572,6 +637,7 @@ impl CommunityHome {
                         w::pill(ui, &pill_label, pill_fg, pill_bg);
                         if can_retry {
                             ui.push_id(("broadcast-retry", modal.steam_id), |ui| {
+                                if !desktop { ui.label(w::text("Y", 14.0, t.text_dim)); }
                                 retry = w::button(ui, t, None, t!("Retry"), w::Kind::Primary, w::Size::Sm).clicked();
                             });
                         }
@@ -579,6 +645,7 @@ impl CommunityHome {
                             && player.audio_failed() && !player.ended()
                         {
                             ui.push_id(("broadcast-sound", modal.steam_id), |ui| {
+                                if !desktop { ui.label(w::text("Y", 14.0, t.text_dim)); }
                                 if w::button(ui, t, None, t!("Retry audio"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                     retry_audio = true;
                                 }
@@ -588,7 +655,7 @@ impl CommunityHome {
                             if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
                                 close = true;
                             }
-                            if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                            if desktop && w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                 external = true;
                             }
                             // Reserve the controls before truncating a long stream title.
@@ -631,7 +698,7 @@ impl CommunityHome {
                                 ui.painter().image(tex, rect, uv, Color32::WHITE);
                                 if accepting && !player.ended() && !retry && !retry_audio
                                     && (resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                                        || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.events.iter().any(|event| {
+                                        || (desktop && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.events.iter().any(|event| {
                                             matches!(event, egui::Event::Key { key: egui::Key::Space, pressed: true,
                                                 repeat: false, modifiers, .. } if modifiers.is_none())
                                         }))))
@@ -727,7 +794,7 @@ impl CommunityHome {
                                     ui.add_space(40.0);
                                     w::empty(ui, t, icons::WARNING, t!("Couldn't play broadcast"), err);
                                     ui.add_space(10.0);
-                                    if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Primary, w::Size::Md).clicked() {
+                                    if desktop && w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Primary, w::Size::Md).clicked() {
                                         external = true;
                                     }
                                 });
@@ -748,11 +815,17 @@ impl CommunityHome {
         }
         // Closing wins over a ready metadata reply in the same frame. Never
         // start a decoder (or a retry) on the way out.
-        if external {
+        if desktop && external {
             let page_url = modal.page_url.clone();
             self.close_broadcast();
             crate::links::open_page(ui.ctx(), &page_url);
             return;
+        }
+        // The pad uses the same retry gates as the visible buttons. Close always wins.
+        if pad_retry == Some(true) && !retry && !retry_audio {
+            retry = can_retry;
+            retry_audio = !retry && matches!(&modal.state, BroadcastState::Playing { player, .. }
+                if player.audio_failed() && !player.ended());
         }
         if retry_audio && let BroadcastState::Playing { player, .. } = &modal.state {
             player.retry_audio();

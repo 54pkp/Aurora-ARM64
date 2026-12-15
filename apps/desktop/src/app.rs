@@ -1882,8 +1882,10 @@ impl eframe::App for SteamApp {
         self.handle_tray(ctx, frame, &mut actions);
         // A minimized Wayland window may receive no further paints. A
         // temporary focus change alone says nothing about visibility.
-        if self.prefs.page == crate::builtin::community_home::PAGE
-            && (self.exiting || self.hidden || self.bigpicture.active || !frame.is_window_attached()
+        let watching = self.bigpicture.watching_broadcast();
+        if (self.prefs.page == crate::builtin::community_home::PAGE || watching)
+            && (self.exiting || self.hidden || !frame.is_window_attached()
+                || (self.bigpicture.active && !watching)
                 || crate::builtin::community_home::broadcast_hidden(ctx))
         {
             self.close_community_broadcast();

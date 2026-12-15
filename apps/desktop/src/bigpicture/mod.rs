@@ -126,6 +126,8 @@ pub(crate) enum Page {
     Group(GroupChatId),
     Chat(ChatTarget),
     Support(SteamId, Option<AppId>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Broadcasts(SteamId, Option<u64>),
     Embedded(String, Option<String>),
     /// A store trailer, playing over the page.
     Video(AppId, usize),
@@ -341,6 +343,8 @@ pub struct BigPicture {
     pub(crate) profile: profile::ProfileState,
     /// A trailer was playing (stopped when its page closes).
     video_on: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    broadcast_press: bool,
     // Search (on-screen keyboard).
     query: String,
     query_changed: f64,
@@ -741,6 +745,15 @@ impl BigPicture {
             }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+
+    /// The desktop can still be parked on Community underneath this page.
+    pub(crate) fn watching_broadcast(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.active && matches!(self.stack.last(), Some(Page::Broadcasts(_, Some(_)))) {
+            return true;
+        }
+        false
     }
 
     /// Running in a window (`--bigpicture=window`), not full screen.
@@ -1551,6 +1564,16 @@ impl BigPicture {
             (x, y, lt, rt) = (false, false, false, false);
             stick_scroll = 0.0;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let watching = self.watching_broadcast();
+            self.broadcast_press = watching && press;
+            if watching {
+                // The Community player owns A. Do not activate the tab bar behind it.
+                press = false;
+                dir = None;
+            }
+        }
         // A trailer: A pauses, left/right move 10 seconds.
         if let Page::Video(..) = self.page() {
             let seconds = match dir {
@@ -2158,6 +2181,13 @@ impl BigPicture {
         };
         let mut hints = vec![(Press::A, t!("Select").into()), (Press::B, back.into())];
         if !drawer_open {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if matches!(self.page(), Page::Broadcasts(_, Some(_))) {
+                hints[0].1 = t!("Play / pause").into();
+                hints.push((Press::X, t!("Mute / unmute").into()));
+            } else if matches!(self.page(), Page::Broadcasts(_, None)) && f.app.state.online() {
+                hints.push((Press::Y, t!("Refresh").into()));
+            }
             if let Some(x) = screens::x_hint(self) {
                 hints.push((Press::X, x));
             }

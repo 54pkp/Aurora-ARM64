@@ -3698,3 +3698,6 @@
 "The launch options changed. Review them again before applying." = "Параметры запуска изменились. Проверьте их перед применением."
 "Apply saves this choice for this game. Cancel keeps the previous setting." = "«Применить» сохранит выбор для этой игры. «Отмена» оставит прежние настройки."
 "Proton manages Wine for Windows games. Select a tool to review it. Automatic clears this game’s override and may use the global setting." = "Proton управляет Wine для игр Windows. Выберите инструмент для проверки. Автоматический режим сбрасывает выбор для этой игры и может использовать общие настройки."
+"Play / pause" = "Воспроизвести или приостановить"
+"Mute / unmute" = "Выключить или включить звук"
+"Couldn't load broadcasts" = "Не удалось загрузить трансляции"
