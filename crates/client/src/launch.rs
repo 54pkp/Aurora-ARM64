@@ -121,6 +121,10 @@ fn checked_mode_with_host(
     if steam_drm {
         return Ok(LaunchMode::OfficialSteam { anti_cheat: STEAM_DRM.into() });
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !force_official && let Ok(p) = &plan && !p.uses_proton() {
+        odin_native::check(&p.exe(install_dir))?;
+    }
     #[cfg(not(windows))]
     {
         if force_official {
@@ -795,6 +799,14 @@ pub fn non_steam_compat_data(exe: &str, steam_app_id: Option<u32>) -> Option<Pat
         let _ = (exe, steam_app_id);
         None
     }
+}
+
+/// Informational only. Do not select or create a prefix on the user's behalf.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn previous_shortcut_prefix(exe: &str, id: u32) -> bool {
+    let Some(root) = local::find_steam_root().filter(|p| p.is_absolute()) else { return false };
+    let Some(dirs) = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust") else { return false };
+    linux::previous_shortcut_prefix(Path::new(exe.trim().trim_matches('"')), &root, dirs.data_dir(), id)
 }
 
 /// The finished game command: the player's variables and wrapper
@@ -2975,6 +2987,8 @@ mod odin_wrapper;
 mod odin_binding;
 #[cfg(not(windows))]
 mod odin_launch;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_native;
 
 #[cfg(not(windows))]
 mod linux {
@@ -3169,6 +3183,33 @@ mod linux {
             }
         }
         (fnv_id, aurora_dir)
+    }
+
+    // Only inspect Wine layout metadata. An empty compatdata directory can be
+    // left behind by a failed launch. Never enumerate user profiles or saves.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn previous_shortcut_prefix(exe: &Path, steam: &Path, data: &Path, id: u32) -> bool {
+        fn populated(dir: &Path) -> bool {
+            let pfx = dir.join("pfx");
+            pfx.join("drive_c").is_dir() && ["system.reg", "user.reg"].iter().any(|file| {
+                std::fs::symlink_metadata(pfx.join(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+        }
+        if id == 0 || !exe.is_absolute() || !exe.is_file() || !is_windows_program(exe) {
+            return false;
+        }
+        let (_, target) = resolve_non_steam_compat(exe, steam, data, Some(id));
+        if populated(&target) {
+            return false;
+        }
+        let (_, legacy) = resolve_non_steam_compat(exe, steam, data, None);
+        let old = steam.join("steamapps/compatdata").join(id.to_string());
+        [legacy, old].iter().any(|dir| {
+            dir != &target
+                && [dir.clone(), dir.join("pfx"), dir.join("pfx/drive_c")].iter()
+                    .all(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
+                && populated(dir)
+        })
     }
 
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
@@ -3412,6 +3453,8 @@ mod linux {
             let id = app.app_id.to_string();
             let mut cmd = match &self.tool {
                 None => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    super::odin_native::check(&exe)?;
                     // Installed before Aurora kept the files' executable flag
                     // ("Permission denied"): fix it, like Steam would have set it.
                     make_executable(&exe);
@@ -4275,6 +4318,43 @@ mod tests {
         assert_eq!(upper.env, vec![("WINEDLLOVERRIDES".into(), "dinput8=n,b;dbghelp=n,b".into())]);
         assert!(upper.wrapper.is_empty());
         assert_eq!(upper.args, words(&["-novid"]));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn shortcut_prefix_choice_only_for_populated_old_windows_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam = tmp.path().join("steam");
+        let data = tmp.path().join("data");
+        let exe = tmp.path().join("游戏 A/game.exe");
+        let other = tmp.path().join("游戏 B/game.exe");
+        let native = tmp.path().join("花生");
+        for path in [&exe, &other, &native] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"placeholder").unwrap();
+        }
+        let ask = |path: &Path, id| linux::previous_shortcut_prefix(path, &steam, &data, id);
+        let old = steam.join("steamapps/compatdata/42/pfx");
+        let legacy = linux::resolve_non_steam_compat(&exe, &steam, &data, None).1.join("pfx");
+        let new = data.join("compatdata/shortcuts/42/pfx");
+        assert!(!ask(&exe, 42));
+        assert!(!new.exists());
+        std::fs::create_dir_all(old.join("drive_c")).unwrap();
+        std::fs::write(old.join("system.reg"), b"").unwrap();
+        assert!(!ask(&exe, 42));
+        std::fs::write(old.join("system.reg"), b"x").unwrap();
+        assert!(ask(&exe, 42));
+        assert!(!ask(&exe, 43));
+        assert!(!ask(&native, 42));
+        std::fs::create_dir_all(legacy.join("drive_c")).unwrap();
+        std::fs::write(legacy.join("user.reg"), b"x").unwrap();
+        assert!(ask(&exe, 43));
+        assert!(!ask(&other, 43));
+        assert!(!ask(&exe, 0));
+        std::fs::create_dir_all(new.join("drive_c")).unwrap();
+        assert!(ask(&exe, 42));
+        std::fs::write(new.join("system.reg"), b"x").unwrap();
+        assert!(!ask(&exe, 42));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

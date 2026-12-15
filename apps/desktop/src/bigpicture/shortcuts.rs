@@ -245,7 +245,7 @@ pub(super) fn games(
             }
         } else if clicked && !row.running {
             with_library(f.app, f.actions, |lib, ctx| {
-                if let Err(error) = lib.launch_shortcut(row.key, ui.ctx()) {
+                if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
                     ctx.toast(error);
                 }
             });

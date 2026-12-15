@@ -4,6 +4,8 @@ use ui::widgets::EditMenu;
 use i18n::t;
 use super::{Entry, entries};
 
+#[path = "library_launch_hint.rs"]
+pub(crate) mod launch_hint;
 #[path = "library_news.rs"]
 mod news;
 #[path = "cloud_browser.rs"]
@@ -167,6 +169,10 @@ struct CustomGame {
     // Older entries and automatically backfilled IDs have no such proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visible_import_owner: Option<SteamId>,
+    // Also cover explicitly selected hidden/unnamed entries and local renames.
+    // This is not permission to share a title with plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_owner: Option<SteamId>,
 }
 
 impl CustomGame {
@@ -372,6 +378,7 @@ pub struct Library {
     /// Index into `custom` when a non-Steam game is open.
     custom_selected: Option<usize>,
     adding: Option<CustomGame>,
+    prefix_choice: Option<(SteamId, egui::Id)>,
     /// Steam's non-Steam games being picked for import (shortcut, ticked).
     importing: Option<(SteamId, Vec<(local::shortcuts::Shortcut, bool)>)>,
     selected: Option<AppId>,
@@ -2366,6 +2373,7 @@ impl Library {
                 args: s.launch_options,
                 start_dir: s.start_dir,
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
+                prefix_owner: self.account.filter(|&owner| client::STANDALONE_ARM && owner != 0 && s.app_id != 0 && (s.hidden || s.name.trim().is_empty())),
                 visible_import_owner: self.account.filter(|&owner| owner != 0 && !s.hidden && !s.name.trim().is_empty()),
             });
         }
@@ -2744,6 +2752,7 @@ impl Library {
     }
 
     fn cancel_shortcut_dialogs(&mut self) {
+        self.prefix_choice = None;
         self.adding = None;
         self.editing_shortcut = None;
         self.importing = None;
@@ -2770,6 +2779,9 @@ impl Library {
             }
             // A locally entered name has never been approved for plugin metadata.
             if previous.name != game.name {
+                if client::STANDALONE_ARM && previous.steam_app_id.is_some() {
+                    game.prefix_owner = previous.prefix_owner.or(previous.visible_import_owner);
+                }
                 game.visible_import_owner = None;
             }
             *previous = game;
@@ -2826,7 +2838,71 @@ impl Library {
         launches
     }
 
-    pub(crate) fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context) -> Result<(), String> {
+    fn prefix_entry(&self, key: egui::Id, owner: SteamId) -> Option<(&str, u32)> {
+        if owner == 0 || self.account != Some(owner) {
+            return None;
+        }
+        let game = self.custom.iter().find(|g| g.key() == key)?;
+        if game.prefix_owner.or(game.visible_import_owner) != Some(owner) {
+            return None;
+        }
+        Some((&game.exe, game.steam_app_id.filter(|&id| id != 0)?))
+    }
+
+    pub(crate) fn request_shortcut(&mut self, key: egui::Id, ctx: &egui::Context, _cx: &Ctx) -> Result<(), String> {
+        if self.prefix_choice.is_some() {
+            return Ok(());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.can_import_shortcuts(_cx)
+            && let Some((exe, id)) = self.prefix_entry(key, _cx.state.steam_id)
+            && client::previous_shortcut_prefix(exe, id)
+        {
+            self.prefix_choice = Some((_cx.state.steam_id, key));
+            ctx.request_repaint();
+            return Ok(());
+        }
+        self.launch_shortcut(key, ctx)
+    }
+
+    fn take_prefix_choice(&mut self, owner: SteamId, proceed: bool) -> Option<egui::Id> {
+        let (expected, key) = self.prefix_choice.take()?;
+        (proceed && expected == owner && self.prefix_entry(key, owner).is_some()).then_some(key)
+    }
+
+    fn prefix_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let Some((owner, key)) = self.prefix_choice else { return };
+        if !self.can_import_shortcuts(ctx) || owner != ctx.state.steam_id || self.prefix_entry(key, owner).is_none() {
+            self.prefix_choice = None;
+            return;
+        }
+        let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut proceed = false;
+        let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("shortcut-prefix", key))).show(ui.ctx(), |ui| {
+            ui.set_width(440.0);
+            ui.label(w::text_bold(t!("Start in a new environment?"), 19.0, t.text));
+            ui.add(egui::Label::new(w::text(t!("An older compatibility folder was found. Its files will stay where they are. Aurora will use a separate environment without importing any saves."), 14.0, t.text_dim)).wrap());
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let back = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Lg);
+                let start = w::button(ui, t, None, t!("Start separately"), w::Kind::Play, w::Size::Lg);
+                if !back.has_focus() && !start.has_focus() {
+                    back.request_focus();
+                }
+                cancel |= back.clicked();
+                proceed = start.clicked();
+            });
+        });
+        cancel |= modal.should_close();
+        if (cancel || proceed)
+            && let Some(key) = self.take_prefix_choice(ctx.state.steam_id, proceed && !cancel)
+            && let Err(error) = self.launch_shortcut(key, ui.ctx())
+        {
+            ctx.toast(error);
+        }
+    }
+
+    fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context) -> Result<(), String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let game = self.custom.iter().find(|g| g.key() == key).ok_or_else(|| t!("No matching games").to_string())?;
@@ -2878,7 +2954,7 @@ impl Library {
                 let running = self.running_shortcuts.lock().unwrap().contains_key(&g.key());
                 let label = if running { t!("Running") } else { t!("Play") };
                 if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
-                    && !running && let Err(e) = self.launch_shortcut(g.key(), ui.ctx())
+                    && !running && let Err(e) = self.request_shortcut(g.key(), ui.ctx(), ctx)
                 {
                     ctx.toast(e);
                 }
@@ -3064,6 +3140,7 @@ impl Library {
                 ui.painter().text(logo.left_bottom(), Align2::LEFT_BOTTOM, &name, w::font_bold(40.0), Color32::WHITE);
             }
 
+            let mut preview = None;
             // Play bar.
             egui::Frame::new().fill(t.chrome).corner_radius(t.corner()).inner_margin(Margin::symmetric(20, 14)).outer_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3158,13 +3235,11 @@ impl Library {
                             if owned.is_some() && mode.is_none() {
                                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                             }
-                            if let Some(mode) = mode {
+                            if client::STANDALONE_ARM && owned.is_some() {
+                                preview = Some(launch_hint::preview(mode.as_ref()));
+                            } else if let Some(mode) = mode {
                                 let (mode, why) = match mode {
                                     client::LaunchMode::Aurora => (t!("Aurora"), t!("Achievements, cloud saves and friends work through Aurora.").to_string()),
-                                    client::LaunchMode::OfficialSteam { anti_cheat } if client::STANDALONE_ARM => (
-                                        t!("Ask before opening Steam"),
-                                        t!("Required for {name}. Aurora asks each time before opening the official Steam client.", name = anti_cheat),
-                                    ),
                                     client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
                                     client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),
@@ -3198,6 +3273,12 @@ impl Library {
                 });
             });
             ui.add_space(10.0);
+            if let Some(text) = preview {
+                egui::Frame::new().outer_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
+                    ui.add(egui::Label::new(w::text(format!("{} · {}", t!("Launch preview"), text), 14.0, t.text_dim)).wrap());
+                });
+                ui.add_space(8.0);
+            }
             self.family_line(ui, t, ctx, id);
 
             // Link row (like Steam's under the play bar).
@@ -4218,7 +4299,7 @@ impl Library {
 
     /// Hidden from the library by the user.
     pub(crate) fn launch_dialog_pending(&self) -> bool {
-        self.cloud_hold.is_some() || matches!(self.dialog, Some(Dialog::DrmNotice { .. }))
+        self.prefix_choice.is_some() || self.cloud_hold.is_some() || matches!(self.dialog, Some(Dialog::DrmNotice { .. }))
     }
 
     /// Questions the library may need answered whatever page is open (a
@@ -4229,6 +4310,7 @@ impl Library {
         let t = ctx.theme.clone();
         self.cloud_conflict_dialog(ui, &t, ctx);
         self.drm_notice(ui, &t, ctx);
+        self.prefix_dialog(ui, &t, ctx);
     }
 
     /// Is a newer build of the installed version out? (Cached: it reads the
@@ -4268,7 +4350,10 @@ impl Library {
     /// Start a game, or — the first time a Steam-DRM game is launched — show
     /// the one-time notice about the background Steam instance first.
     fn launch_or_notice(&mut self, ctx: &mut Ctx, id: AppId, install_dir: PathBuf, args: client::LaunchArgs) {
-        let is_drm = ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| is_steam_drm(&client::launch_mode_cached(o, &install_dir)));
+        // ARM confirms the current route in the session. A cold synchronous
+        // lookup here would block Play just to discard the legacy notice.
+        let is_drm = !client::STANDALONE_ARM
+            && ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| is_steam_drm(&client::launch_mode_cached(o, &install_dir)));
         // ARM has a per-launch handoff dialog instead of a remembered blanket approval.
         let acked = client::STANDALONE_ARM || self.flags.as_ref().is_some_and(|f| f.lock().unwrap().drm_host_ack);
         if is_drm && !acked {
@@ -6188,6 +6273,52 @@ mod themed_library_tests {
         }
         library.hidden.insert(43);
         assert!(!library.empty_user_launch_options(43));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn shortcut_prefix_choice_explicit_picks_keep_metadata_private() {
+        let mut lib = Library::default();
+        lib.account = Some(42);
+        let pick = |id, hidden| local::shortcuts::Shortcut {
+            name: "Shared".into(), exe: "/games/shared.exe".into(), app_id: id, hidden,
+            ..Default::default()
+        };
+        assert_eq!(lib.import_shortcuts(vec![]), 0);
+        assert_eq!(lib.import_shortcuts(vec![pick(21, false), pick(22, true)]), 2);
+        assert_eq!(lib.custom[1].visible_import_owner, None);
+        assert_eq!(lib.prefix_entry(lib.custom[1].key(), 42).unwrap().1, 22);
+        lib.account = Some(7);
+        assert_eq!(lib.import_shortcuts(vec![pick(22, false)]), 0);
+        assert!(lib.prefix_entry(lib.custom[1].key(), 7).is_none());
+    }
+
+    #[test]
+    fn shortcut_prefix_choice_is_bound_to_the_selected_entry_and_session() {
+        let mut lib = Library::default();
+        lib.account = Some(42);
+        lib.custom.push(CustomGame { exe: "/games/a.exe".into(), steam_app_id: Some(100), ..Default::default() });
+        let key = lib.custom[0].key();
+        assert!(lib.prefix_entry(key, 42).is_none());
+        lib.custom[0].visible_import_owner = Some(42);
+        assert_eq!(lib.prefix_entry(key, 42), Some(("/games/a.exe", 100)));
+        lib.prefix_choice = Some((42, key));
+        assert!(lib.launch_dialog_pending());
+        assert_eq!(lib.take_prefix_choice(42, false), None);
+        assert!(!lib.launch_dialog_pending());
+        lib.prefix_choice = Some((42, key));
+        assert_eq!(lib.take_prefix_choice(7, true), None);
+        lib.prefix_choice = Some((42, key));
+        lib.cancel_shortcut_dialogs();
+        assert_eq!(lib.take_prefix_choice(42, true), None);
+        lib.custom[0].visible_import_owner = None;
+        lib.custom[0].prefix_owner = Some(42);
+        lib.prefix_choice = Some((42, key));
+        assert_eq!(lib.take_prefix_choice(42, true), Some(key));
+        assert_eq!(lib.take_prefix_choice(42, true), None);
+        lib.prefix_choice = Some((42, key));
+        lib.custom[0].args = "--changed".into();
+        assert_eq!(lib.take_prefix_choice(42, true), None);
     }
 
     #[test]

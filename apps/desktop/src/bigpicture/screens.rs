@@ -1563,6 +1563,18 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
     y += 72.0 * s + 44.0 * s;
 
+    if client::STANDALONE_ARM && !f.app.demo
+        && let Some(game) = &installed
+        && let Some(app) = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).filter(|app| !app.is_dlc())
+    {
+        // The same installation as Library::run_main_action. Never wait for a filesystem scan here.
+        let mode = client::launch_mode_peek(app, &game.install_dir);
+        let hint = crate::builtin::library::launch_hint::preview(mode.as_ref());
+        let text = format!("{} · {}", t!("Launch preview"), hint);
+        let note = paint::wrapped(ui.painter(), pos2(left, y), &text, w::font(20.0 * s), f.t.text_dim, right - left, usize::MAX);
+        y = note.bottom() + 18.0 * s;
+    }
+
     // Facts.
     let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, id, installed.as_ref());
     let mut facts: Vec<(String, String)> = Vec::new();

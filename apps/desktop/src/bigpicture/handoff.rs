@@ -25,7 +25,13 @@ enum Button {
 
 impl Input {
     fn press(&mut self, button: Button) {
-        self.ambiguous |= self.down.replace(button).is_some();
+        // Input is reduced to one press and one release per frame. Never
+        // pair a release left over from an earlier press with a later down.
+        self.ambiguous |= self.down.replace(button).is_some() || self.up.is_some();
+    }
+
+    fn release(&mut self, button: Button) {
+        self.ambiguous |= self.up.replace(button).is_some();
     }
 
     pub(crate) fn take(bp: &mut BigPicture) -> Self {
@@ -57,7 +63,7 @@ impl Input {
                     Event::Key { key, physical_key: Some(_), pressed, repeat, modifiers } => match key {
                         Key::Enter | Key::Space if repeat || modifiers.any() => self.ambiguous = true,
                         Key::Enter | Key::Space if pressed => self.press(Button::Key(key)),
-                        Key::Enter | Key::Space => self.up = Some(Button::Key(key)),
+                        Key::Enter | Key::Space => self.release(Button::Key(key)),
                         Key::Tab if pressed => self.next = Some(!selected),
                         Key::ArrowUp | Key::ArrowLeft if pressed => self.next = Some(false),
                         Key::ArrowDown | Key::ArrowRight if pressed => self.next = Some(true),
@@ -65,7 +71,7 @@ impl Input {
                     },
                     Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
                         if !pressed {
-                            self.up = Some(Button::Pointer);
+                            self.release(Button::Pointer);
                         } else if open.rect.contains(pos) {
                             self.press(Button::Pointer);
                         } else {
@@ -77,7 +83,7 @@ impl Input {
             }
         });
         if self.tap.is_some() {
-            self.ambiguous |= self.up.replace(Button::Pad).is_some();
+            self.release(Button::Pad);
         }
     }
 }
@@ -195,6 +201,24 @@ mod tests {
         assert_eq!(frame(&ctx, &mut gate, Input::take(&mut bp), Default::default()), None);
         bp.handoff_tap = Some(start);
         assert_eq!(frame(&ctx, &mut gate, Input::take(&mut bp), Default::default()), Some(true));
+    }
+
+    #[test]
+    fn out_of_order_and_duplicate_releases_do_not_authorize_steam() {
+        let key = |key, pressed| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default(),
+        };
+        for events in [
+            vec![key(Key::Enter, false), key(Key::Enter, true)],
+            vec![key(Key::Enter, true), key(Key::Space, false), key(Key::Enter, false)],
+        ] {
+            let (ctx, mut gate) = shown();
+            let select = Input { next: Some(true), ..Default::default() };
+            assert_eq!(frame(&ctx, &mut gate, select, Default::default()), None);
+            assert!(gate.selected.is_some());
+            assert_ne!(frame(&ctx, &mut gate, Input::default(), egui::RawInput { events, ..Default::default() }), Some(true));
+            assert!(gate.held.is_none());
+        }
     }
 
     #[test]
