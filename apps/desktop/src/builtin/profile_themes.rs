@@ -156,7 +156,10 @@ impl Glow {
         let t = (p.distance(self.center) / self.radius.max(1.0)).clamp(0.0, 1.0);
         let f = ((t - self.start) / (1.0 - self.start).max(0.001)).clamp(0.0, 1.0);
         let [r0, g0, b0, a0] = self.from.to_srgba_unmultiplied();
-        let [r1, g1, b1, _] = self.to.to_srgba_unmultiplied();
+        let [r1, g1, b1, a1] = self.to.to_srgba_unmultiplied();
+        // Premultiplied Color32 stores alpha == 0 as RGB (0, 0, 0); keep the source hue
+        // when fading to transparent instead of darkening through black.
+        let (r1, g1, b1) = if a1 == 0 { (r0, g0, b0) } else { (r1, g1, b1) };
         let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
         Color32::from_rgba_unmultiplied(lerp(r0, r1), lerp(g0, g1), lerp(b0, b1), (a0 as f32 * (1.0 - f)).round() as u8)
     }
@@ -242,21 +245,52 @@ impl SteamTheme {
     }
 
     fn picker_glows(&self, box_: egui::Rect, size: f32) -> ([Glow; 2], Color32) {
-        let k = box_.width() / size;
-        let at = |x: f32, y: f32| box_.min + egui::vec2(x, y) * k;
-        let left = Glow { center: at(11.0, 126.0), radius: 187.0 * k, start: 0.0, from: self.left, to: self.background_left };
-        let right = Glow { center: at(385.0, 148.0), radius: 320.0 * k, start: 0.349, from: self.right, to: self.background_right };
+        let kx = box_.width() / size;
+        // On compact / short preview rects, scale vertical placement into the available height
+        // so both glow centers stay inside the box instead of clipping off the bottom edge.
+        let ky = kx.min(box_.height() / 200.0);
+        let k_rad = (kx * ky).sqrt();
+        let at = |x: f32, y: f32| box_.min + egui::vec2(x * kx, y * ky);
+        let left = Glow { center: at(11.0, 126.0), radius: 187.0 * k_rad, start: 0.0, from: self.left, to: self.background_left };
+        let right = Glow { center: at(385.0, 148.0), radius: 320.0 * k_rad, start: 0.349, from: self.right, to: self.background_right };
         ([left, right], self.background.gamma_multiply(0.23))
     }
 
+    fn swatch_glows(&self, box_: egui::Rect) -> ([Glow; 2], Color32) {
+        let (mut glows, tint) = self.picker_glows(box_, 382.0);
+        // Fully transparent overlay themes (e.g. SteamDeck, Steam3000) carry their visual identity
+        // in showcase/button accents; use them as fallback swatch glows instead of solid black.
+        if self.left.a() == 0 && self.right.a() == 0 && self.background.a() == 0 {
+            let left = if self.showcase_header_left.a() > 0 { self.showcase_header_left } else { self.button };
+            let right = if self.showcase_header.a() > 0 { self.showcase_header } else { left };
+            glows[0].from = left;
+            glows[0].to = Color32::TRANSPARENT;
+            glows[1].from = right;
+            glows[1].to = Color32::TRANSPARENT;
+        }
+        (glows, tint)
+    }
+
     pub(crate) fn swatch_shape(&self, center: egui::Pos2, radius: f32) -> egui::Shape {
+        if !center.x.is_finite() || !center.y.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return egui::Shape::Noop;
+        }
         let box_ = egui::Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0));
-        let (glows, tint) = self.picker_glows(box_, 382.0);
+        let (glows, tint) = self.swatch_glows(box_);
         let base = blend(self.swatch, tint);
         egui::Shape::mesh(circle_mesh(center, radius, base, &glows))
     }
 
     pub(crate) fn preview_overlay(&self, rect: egui::Rect) -> egui::Shape {
+        if !rect.min.x.is_finite()
+            || !rect.min.y.is_finite()
+            || !rect.max.x.is_finite()
+            || !rect.max.y.is_finite()
+            || rect.width() <= 0.0
+            || rect.height() <= 0.0
+        {
+            return egui::Shape::Noop;
+        }
         let (glows, tint) = self.picker_glows(rect, 401.0);
         egui::Shape::mesh(rect_mesh(rect, tint, &glows))
     }
@@ -282,8 +316,9 @@ pub(crate) fn name(id: &str, title: &str) -> String {
     if let Some(n) = known {
         return n.to_string();
     }
+    let title = title.trim();
     if !title.is_empty() && !title.starts_with('#') {
-        return title.to_string();
+        return title.split_whitespace().collect::<Vec<_>>().join(" ");
     }
     let mut out = String::new();
     for (i, ch) in id.chars().enumerate() {
@@ -318,5 +353,51 @@ mod tests {
         assert!(clear.panel_fill().a() >= 150);
         assert_eq!(game.button, Color32::from_rgb(43, 52, 68));
         assert!(super::from_vars(&[]).is_none());
+    }
+
+    #[test]
+    fn compact_theme_previews_keep_transparent_overlays_and_distinct_swatches() {
+        use egui::{Color32, Pos2, Rect, vec2};
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(401.0, 64.0));
+        let mut accents = Vec::new();
+        for id in ["SteamDeck", "Steam3000"] {
+            let theme = super::get(id).unwrap();
+            let (overlay, tint) = theme.picker_glows(rect, 401.0);
+            assert_eq!(tint.a(), 0);
+            for glow in overlay {
+                assert_eq!(glow.from.a(), 0);
+                assert!(rect.contains(glow.center));
+            }
+            let (swatch, _) = theme.swatch_glows(rect);
+            assert_ne!(swatch[1].from, Color32::TRANSPARENT);
+            accents.push(swatch[1].from);
+        }
+        assert_ne!(accents[0], accents[1]);
+        assert_eq!(super::name("GoldBurgundy", "  #ProfileTheme_GoldBurgundy  "), "Gold Burgundy");
+        assert_eq!(super::name("Custom", " 暖色\n主题  "), "暖色 主题");
+    }
+
+    #[test]
+    fn transparent_glow_endpoint_preserves_hue_instead_of_darkening_to_black() {
+        use egui::{Color32, Pos2};
+
+        let glow = super::Glow {
+            center: Pos2::ZERO,
+            radius: 100.0,
+            start: 0.0,
+            from: Color32::from_rgba_unmultiplied(252, 197, 16, 200),
+            to: Color32::from_rgba_unmultiplied(252, 197, 16, 0),
+        };
+        let mid = glow.at(Pos2::new(50.0, 0.0)).to_srgba_unmultiplied();
+        assert_eq!(mid[3], 100);
+        assert!(mid[0] >= 245 && mid[1] >= 190 && mid[2] <= 24, "unexpected dark shift: {mid:?}");
+
+        // Non-transparent endpoints still interpolate RGB hue normally.
+        let hue_shift = super::Glow {
+            to: Color32::from_rgba_unmultiplied(10, 20, 240, 100),
+            ..glow
+        };
+        let shifted = hue_shift.at(Pos2::new(50.0, 0.0)).to_srgba_unmultiplied();
+        assert!(shifted[2] > 100 && shifted[0] < 150, "expected hue shift: {shifted:?}");
     }
 }

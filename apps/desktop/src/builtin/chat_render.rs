@@ -93,19 +93,45 @@ pub fn copy_text(text: &str, media: &[ChatMedia]) -> String {
     }
 }
 
+fn clean_inline_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            space = !out.is_empty();
+        } else if !ch.is_control() && ch != '\u{feff}' {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Compact preview string for toast notifications or friend sidebar summaries.
 pub fn toast_preview(text: &str, media: &[ChatMedia]) -> String {
-    if !text.trim().is_empty() {
-        return text.to_string();
+    let compact = clean_inline_label(text);
+    if !compact.is_empty() {
+        return compact;
     }
-    match media.first() {
-        Some(m) => match m.kind {
+    for m in media {
+        if links::validate_http_url(&m.url).is_none() {
+            continue;
+        }
+        return match m.kind {
             ChatMediaKind::Image => t!("[Image]").to_string(),
             ChatMediaKind::Video => t!("[Video]").to_string(),
-            ChatMediaKind::Link => m.label.clone().unwrap_or_else(|| m.url.clone()),
-        },
-        None => String::new(),
+            ChatMediaKind::Link => m
+                .label
+                .as_deref()
+                .map(clean_inline_label)
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| m.url.clone()),
+        };
     }
+    String::new()
 }
 
 /// Collect up to 4 unique validated `http(s)://` URLs referenced by a message.
@@ -322,19 +348,21 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
                     media_context_menu(r, &m.url);
                 } else {
                     let host = model::chat::url_host(&m.url).unwrap_or("external");
+                    let card_max_w = ui.available_width().clamp(1.0, 320.0);
                     egui::Frame::new()
                         .fill(t.surface)
                         .stroke(Stroke::new(1.0, t.border))
                         .corner_radius(t.corner_small())
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
-                            ui.set_max_width(320.0);
-                            ui.horizontal(|ui| {
+                            ui.set_max_width((card_max_w - 22.0).max(1.0));
+                            ui.horizontal_top(|ui| {
                                 ui.label(w::text(icons::IMAGE, 16.0, t.text_dim));
                                 ui.vertical(|ui| {
+                                    ui.set_max_width(ui.available_width().max(1.0));
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.add(egui::Label::new(w::text_medium(host, 13.0, t.text)).truncate());
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         if w::button(ui, t, None, t!("Load image"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                             ui.ctx().data_mut(|d| {
                                                 let mut set = d.get_temp::<HashSet<String>>(revealed_id()).unwrap_or_default();
@@ -386,7 +414,7 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
                 }
             }
             ChatMediaKind::Link => {
-                if let Some(label) = m.label.as_deref().filter(|l| !l.trim().is_empty()) {
+                if let Some(label) = m.label.as_deref().map(clean_inline_label).filter(|l| !l.is_empty()) {
                     if !text.contains(&m.url) {
                         ui.add_space(3.0);
                         let chip = ui
@@ -416,6 +444,14 @@ pub(super) fn lightbox_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).flatten().is_some()
 }
 
+fn lightbox_card_size(screen: egui::Vec2) -> egui::Vec2 {
+    let margin_x = if screen.x < 520.0 { 24.0 } else { 64.0 };
+    let margin_y = if screen.y < 360.0 { 24.0 } else { 64.0 };
+    let card_w = (screen.x - margin_x).min(1100.0).max(screen.x.min(280.0)).max(1.0);
+    let card_h = (screen.y - margin_y).min(860.0).max(screen.y.min(220.0)).max(1.0);
+    vec2(card_w, card_h)
+}
+
 /// Render the active chat image lightbox, if one was opened in this viewport context.
 pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     let id = lightbox_id(ctx.viewport_id());
@@ -441,13 +477,9 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
             let bg = ui.allocate_rect(screen, Sense::click());
             ui.painter()
                 .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(210));
-            if bg.clicked() {
-                close = true;
-            }
 
-            let card_w = (screen.width() - 64.0).clamp(280.0, 1100.0);
-            let card_h = (screen.height() - 64.0).clamp(220.0, 860.0);
-            let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+            let card_size = lightbox_card_size(screen.size());
+            let card_rect = Rect::from_center_size(screen.center(), card_size);
             let card_resp = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
                     egui::Frame::new()
@@ -456,32 +488,44 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
                         .corner_radius(t.corner())
                         .inner_margin(Margin::same(14))
                         .show(ui, |ui| {
-                            ui.set_width(card_w - 28.0);
-                            ui.horizontal(|ui| {
-                                if let Some(label) = &lb.label {
-                                    ui.add(egui::Label::new(w::text_semibold(label, 14.0, t.text)).truncate());
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(w::text_medium(short_url_label(&lb.url), 13.5, t.text_dim))
-                                            .truncate(),
-                                    );
+                            let inner_w = (card_size.x - 30.0).max(1.0);
+                            ui.set_width(inner_w);
+                            let draw_title = |ui: &mut Ui| {
+                                let title = match lb.label.as_deref().map(clean_inline_label).filter(|s| !s.is_empty()) {
+                                    Some(label) => w::text_semibold(label, 14.0, t.text),
+                                    None => w::text_medium(short_url_label(&lb.url), 13.5, t.text_dim),
+                                };
+                                ui.add(egui::Label::new(title).truncate());
+                            };
+                            let mut actions = |ui: &mut Ui| {
+                                if w::button(ui, t, Some(icons::X), t!("Close"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    close = true;
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if w::button(ui, t, Some(icons::X), t!("Close"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        close = true;
-                                    }
-                                    if w::button(ui, t, Some(icons::COPY), t!("Copy link"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        ui.ctx().copy_text(lb.url.clone());
-                                    }
-                                    if w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                        links::open_http(&lb.url);
-                                    }
+                                if w::button(ui, t, Some(icons::COPY), t!("Copy link"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    ui.ctx().copy_text(lb.url.clone());
+                                }
+                                if w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Primary, w::Size::Sm).clicked() {
+                                    links::open_http(&lb.url);
+                                }
+                            };
+                            if inner_w < 540.0 {
+                                draw_title(ui);
+                                ui.horizontal_wrapped(actions);
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        actions(ui);
+                                        ui.with_layout(Layout::left_to_right(Align::Center), draw_title);
+                                    });
                                 });
-                            });
+                            }
                             ui.add_space(10.0);
-                            let avail = vec2(ui.available_width(), (card_h - 84.0).max(120.0));
+                            let img_h = (card_rect.bottom() - 15.0 - ui.cursor().top()).max(1.0);
+                            let avail = vec2(ui.available_width().max(1.0), img_h);
                             let (img_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
-                            if !w::paint_contain_animated(ui, img_rect, &lb.url, Align2::CENTER_CENTER, IMAGE_PREVIEW_FPS) {
+                            if !w::paint_contain_animated(ui, img_rect, &lb.url, Align2::CENTER_CENTER, IMAGE_PREVIEW_FPS)
+                                && avail.x >= 32.0 && avail.y >= 32.0
+                            {
                                 ui.put(
                                     Rect::from_center_size(img_rect.center(), vec2(32.0, 32.0)),
                                     egui::Spinner::new().size(28.0).color(t.accent),
@@ -491,8 +535,8 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
                 })
                 .response;
 
-            if card_resp.hovered() || card_resp.clicked() {
-                close = false;
+            if bg.clicked() && !card_resp.contains_pointer() {
+                close = true;
             }
         });
 
@@ -641,5 +685,23 @@ mod tests {
             show_lightbox(ui.ctx(), &t);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn compact_chat_preview_keeps_clipboard_and_invites_separate() {
+        let original = "  你好\r\n\tHello\u{feff}\0  👋  ";
+        assert_eq!(toast_preview(original, &[]), "你好 Hello 👋");
+        assert_eq!(copy_text(original, &[]), original);
+        let invite = "出发 steam://run/7//+connect;参数,more 晚安";
+        assert_eq!(replace_game_links(invite, "卡片").as_deref(), Some("出发 卡片 晚安"));
+    }
+
+    #[test]
+    fn compact_chat_image_card_fits_viewport() {
+        for screen in [vec2(230.0, 170.0), vec2(384.0, 260.0), vec2(1920.0, 1080.0)] {
+            let card = lightbox_card_size(screen);
+            assert!(card.x > 0.0 && card.y > 0.0 && card.x <= screen.x && card.y <= screen.y);
+        }
+        assert_eq!(lightbox_card_size(vec2(800.0, 600.0)), vec2(736.0, 536.0));
     }
 }

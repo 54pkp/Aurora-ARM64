@@ -30,8 +30,8 @@ fn entry(id: u64, app: u32, title: &str, pic: String, creator: u64, up: u32, dow
         subscriptions: 12_000 + id * 37,
         favorited: 900 + id * 3,
         views: 40_000 + id * 11,
-        created: now - 86_400 * (30 + id % 200),
-        updated: now - 86_400 * (id % 9 + 1),
+        created: now.saturating_sub(86_400 * (30 + id % 200)),
+        updated: now.saturating_sub(86_400 * (id % 9 + 1)),
         votes_up: up,
         votes_down: down,
         comments: (id % 40) as u32,
@@ -41,6 +41,10 @@ fn entry(id: u64, app: u32, title: &str, pic: String, creator: u64, up: u32, dow
 
 pub fn events() -> Vec<Event> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    events_at(now)
+}
+
+fn events_at(now: u64) -> Vec<Event> {
     let lang = i18n::language().steam_name().to_string();
     let l = ListState::default();
     let friend = |i: u64| BASE + 100 + i;
@@ -108,8 +112,8 @@ pub fn events() -> Vec<Event> {
             previews: vec![Preview { url: Some(art::hero(STARDEW)), youtube: None }, Preview { url: Some(art::header(STARDEW)), youtube: None }, Preview { url: Some(art::capsule(STARDEW)), youtube: None }],
             required,
             change_notes: vec![
-                ChangeNote { time: now - 86_400 * 2, text: "Added winter wallpapers.\nFixed a rug that floated above the floor.".into() },
-                ChangeNote { time: now - 86_400 * 40, text: "First release.".into() },
+                ChangeNote { time: now.saturating_sub(86_400 * 2), text: "Added winter wallpapers.\nFixed a rug that floated above the floor.".into() },
+                ChangeNote { time: now.saturating_sub(86_400 * 40), text: "First release.".into() },
             ],
             change_total: 2,
             lifetime_subscriptions: 61_200,
@@ -139,7 +143,7 @@ pub fn events() -> Vec<Event> {
         title: (*title).into(),
         author: (*author).into(),
         replies: *replies,
-        last_post: now - 600 * (i as u64 * 7 + 1),
+        last_post: now.saturating_sub(600 * (i as u64 * 7 + 1)),
         pinned: *pinned,
         locked: *locked,
         preview: "Short preview of the first post…".into(),
@@ -147,7 +151,7 @@ pub fn events() -> Vec<Event> {
     })
     .collect();
     out.push(Event::Hub(Response::Topics { key: client::hub::topics_key(HADES, "", 1), result: Ok(TopicPage { forum: "General Discussions".into(), total: 247, page_size: 15, topics, forums }) }));
-    let post = |who: u64, name: &str, ago: u64, html: &str| Post { id: ago, author: friend(who), name: name.into(), avatar: None, time: now - ago, html: html.into() };
+    let post = |who: u64, name: &str, ago: u64, html: &str| Post { id: ago, author: friend(who), name: name.into(), avatar: None, time: now.saturating_sub(ago), html: html.into() };
     out.push(Event::Hub(Response::Thread {
         key: client::hub::thread_key(THREAD, 1),
         result: Ok(Thread {
@@ -169,8 +173,8 @@ pub fn events() -> Vec<Event> {
     out.push(Event::Hub(Response::News {
         app_id: HADES,
         result: Ok(vec![
-            News { id: "n1".into(), title: "Patch notes: quality of life update".into(), url: String::new(), author: "Dev team".into(), contents: format!("[img]{}[/img]\nThis update makes the codex easier to search and fixes a crash when quitting during a boss fight.\n[list][*]Faster loading between rooms[*]New controller glyphs[/list]", art::hero(HADES)), feed: "Community Announcements".into(), time: now - 86_400 * 3, external: false },
-            News { id: "n2".into(), title: "Soundtrack now on streaming services".into(), url: String::new(), author: String::new(), contents: "The full soundtrack is out now.".into(), feed: "Community Announcements".into(), time: now - 86_400 * 30, external: false },
+            News { id: "n1".into(), title: "Patch notes: quality of life update".into(), url: String::new(), author: "Dev team".into(), contents: format!("[img]{}[/img]\nThis update makes the codex easier to search and fixes a crash when quitting during a boss fight.\n[list][*]Faster loading between rooms[*]New controller glyphs[/list]", art::hero(HADES)), feed: "Community Announcements".into(), time: now.saturating_sub(86_400 * 3), external: false },
+            News { id: "n2".into(), title: "Soundtrack now on streaming services".into(), url: String::new(), author: String::new(), contents: "The full soundtrack is out now.".into(), feed: "Community Announcements".into(), time: now.saturating_sub(86_400 * 30), external: false },
         ]),
     }));
 
@@ -179,10 +183,42 @@ pub fn events() -> Vec<Event> {
         language: lang.clone(),
         steam_id: friend(0),
         app_id: HADES,
-        result: Ok([("Escaped Tartarus", true, now - 86_400 * 20), ("Is There No Escape?", true, now - 86_400 * 9), ("Friends Forever", true, now - 86_400 * 2), ("Secret", false, 0)]
+        result: Ok([("Escaped Tartarus", true, now.saturating_sub(86_400 * 20)), ("Is There No Escape?", true, now.saturating_sub(86_400 * 9)), ("Friends Forever", true, now.saturating_sub(86_400 * 2)), ("Secret", false, 0)]
             .into_iter()
             .map(|(name, unlocked, time)| model::Achievement { name: name.into(), unlocked, unlock_time: time, ..Default::default() })
             .collect()),
     }));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_events_never_underflow_on_unset_clock_and_preserve_identities() {
+        let zero = events_at(0);
+        assert!(zero.iter().any(|e| matches!(
+            e,
+            Event::Hub(Response::Item { file_id: 1001, result: Ok(item), .. })
+                if item.entry.created == 0 && item.entry.updated == 0 && item.change_notes.iter().all(|note| note.time == 0)
+        )));
+        let realistic = events_at(1_735_689_600);
+        assert_eq!(zero.len(), realistic.len());
+        assert!(realistic.iter().any(|e| matches!(
+            e,
+            Event::Hub(Response::Item { file_id: 1001, result: Ok(item), .. })
+                if item.entry.app_id == STARDEW && item.required.len() == 2
+        )));
+        assert!(realistic.iter().any(|e| matches!(
+            e,
+            Event::Hub(Response::Item { file_id: 2001, result: Ok(item), .. })
+                if item.entry.app_id == HADES && item.file_type == 9
+        )));
+        assert!(realistic.iter().any(|e| matches!(
+            e,
+            Event::Hub(Response::Topics { result: Ok(page), .. })
+                if page.topics.iter().any(|t| t.url == THREAD)
+        )));
+    }
 }

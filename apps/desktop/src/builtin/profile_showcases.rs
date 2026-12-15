@@ -17,6 +17,49 @@ pub(super) fn follow(ctx: &mut Ctx, url: Option<String>) {
     }
 }
 
+const COMPACT_STACK_W: f32 = 440.0;
+const PROGRESS_STACK_W: f32 = 520.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridLayout {
+    cols: usize,
+    cell_w: f32,
+}
+
+fn responsive_grid(avail: f32, max_cols: usize, min_cell_w: f32, gap: f32) -> GridLayout {
+    let avail = avail.max(0.0);
+    let mut cols = max_cols.max(1);
+    while cols > 1 {
+        let cell = (avail - gap * (cols - 1) as f32) / cols as f32;
+        if cell >= min_cell_w {
+            return GridLayout { cols, cell_w: cell.floor().max(1.0) };
+        }
+        cols -= 1;
+    }
+    GridLayout { cols: 1, cell_w: avail.floor().max(1.0) }
+}
+
+fn stat_spacing(avail: f32, desktop_gap: f32) -> egui::Vec2 {
+    let x = if avail < COMPACT_STACK_W {
+        desktop_gap.min(20.0)
+    } else {
+        desktop_gap
+    };
+    vec2(x, 10.0)
+}
+
+fn header_size_for_width(avail: f32, max_w: f32) -> egui::Vec2 {
+    let w = avail.clamp(1.0, max_w);
+    vec2(w, (w * 69.0 / 184.0).round().max(1.0))
+}
+
+// Called after the trophy has taken its actual width. When icons share
+// the row reserve six cells, the five inner gaps and the gap after the bar.
+fn progress_bar_width(remaining: f32, stacked: bool) -> f32 {
+    let reserve = if stacked { 0.0 } else { 6.0 * 36.0 + 5.0 * 6.0 + 20.0 };
+    (remaining - reserve).clamp(1.0, 340.0)
+}
+
 fn title_of(s: &Showcase) -> String {
     match s.kind {
         kind::RARE_ACHIEVEMENTS => t!("Rarest Achievement Showcase").to_string(),
@@ -71,7 +114,7 @@ impl Profile {
             _ => None,
         };
         let (mut nth_completionist, mut nth_workshop, mut nth_awards, mut nth_collector, mut nth_guide) = (0, 0, 0, 0, 0);
-        for s in &list {
+        for (list_idx, s) in list.iter().enumerate() {
             let from_page = match s.kind {
                 kind::COMPLETIONIST => {
                     nth_completionist += 1;
@@ -98,20 +141,22 @@ impl Profile {
             if from_page.is_none() && !self.has_content(ctx, id, s) {
                 continue;
             }
-            panel(ui, t, |ui| {
-                // Steam shows artwork on its own, without a title bar.
-                if !matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK) {
-                    super::section_title(ui, t, &title_of(s));
-                    ui.add_space(8.0);
-                }
-                match from_page {
-                    Some(PageShowcase::Completionist(c)) => completionist(ui, t, ctx, c),
-                    Some(PageShowcase::Workshop(w)) => my_workshop(ui, t, ctx, w),
-                    Some(PageShowcase::Awards(a)) => awards(ui, t, ctx, a),
-                    Some(PageShowcase::Collector(c)) => collector(ui, t, ctx, c),
-                    Some(PageShowcase::Guide(g)) => guide(ui, t, ctx, g),
-                    None => self.showcase_body(ui, t, ctx, id, s),
-                }
+            ui.push_id(("profile-showcase", id, list_idx, s.kind), |ui| {
+                panel(ui, t, |ui| {
+                    // Steam shows artwork on its own, without a title bar.
+                    if !matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK) {
+                        super::section_title(ui, t, &title_of(s));
+                        ui.add_space(8.0);
+                    }
+                    match from_page {
+                        Some(PageShowcase::Completionist(c)) => completionist(ui, t, ctx, c),
+                        Some(PageShowcase::Workshop(w)) => my_workshop(ui, t, ctx, w),
+                        Some(PageShowcase::Awards(a)) => awards(ui, t, ctx, a),
+                        Some(PageShowcase::Collector(c)) => collector(ui, t, ctx, c),
+                        Some(PageShowcase::Guide(g)) => guide(ui, t, ctx, g),
+                        None => self.showcase_body(ui, t, ctx, id, s),
+                    }
+                });
             });
             ui.add_space(4.0);
         }
@@ -293,10 +338,11 @@ fn collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, collector: &model::PageColle
     ui.add_space(12.0);
     ui.label(w::text(t!("Featured Games"), 13.0, t.text_dim));
     ui.add_space(4.0);
-    let width = ((ui.available_width() - 18.0) / 4.0).max(40.0);
+    let grid = responsive_grid(ui.available_width(), 4, 110.0, 6.0);
+    let card_size = vec2(grid.cell_w, (grid.cell_w * 69.0 / 184.0).round().max(1.0));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for app in &collector.games { game_header(ui, t, ctx, *app, vec2(width, width * 69.0 / 184.0)); }
+        for app in &collector.games { game_header(ui, t, ctx, *app, card_size); }
     });
 }
 
@@ -324,12 +370,12 @@ const RIBBON: Color32 = Color32::from_rgb(76, 160, 240);
 fn completionist(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, c: &model::PageCompletionist) {
     const GAP: f32 = 8.0;
     const BAR_H: f32 = 44.0;
-    let width = ui.available_width();
-    let each = ((width - GAP) / 2.0).floor();
+    let grid = responsive_grid(ui.available_width(), 2, 220.0, GAP);
+    let each = grid.cell_w;
     // Steam's header pictures are 460×215.
     let pic_h = (each * 215.0 / 460.0).round();
     let mut open = None;
-    for row in c.games.chunks(2) {
+    for row in c.games.chunks(grid.cols) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for g in row {
@@ -341,12 +387,18 @@ fn completionist(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, c: &model::PageCompletio
                 let p = ui.painter();
                 p.text(pos2(bar.left() + 18.0, bar.center().y), Align2::CENTER_CENTER, icons::MEDAL, w::font(24.0), RIBBON);
                 let right = bar.right() - 8.0;
-                if g.rare.is_empty() {
-                    p.text(pos2(right, bar.center().y), Align2::RIGHT_CENTER, &g.achievements, w::font_bold(14.0), Color32::WHITE);
+                let label = Rect::from_min_max(pos2((bar.left() + 34.0).min(right), bar.top()), pos2(right, bar.bottom()));
+                let p = p.with_clip_rect(label);
+                let clipped = if g.rare.is_empty() {
+                    p.text(pos2(right, bar.center().y), Align2::RIGHT_CENTER, &g.achievements, w::font_bold(14.0), Color32::WHITE).width() > label.width()
                 } else {
-                    p.text(pos2(right, bar.center().y + 1.0), Align2::RIGHT_BOTTOM, &g.achievements, w::font_bold(14.0), Color32::WHITE);
-                    p.text(pos2(right, bar.center().y + 2.0), Align2::RIGHT_TOP, &g.rare, w::font_bold(10.5), t.text_dim);
-                }
+                    let main = p.text(pos2(right, bar.center().y + 1.0), Align2::RIGHT_BOTTOM, &g.achievements, w::font_bold(14.0), Color32::WHITE);
+                    let rare = p.text(pos2(right, bar.center().y + 2.0), Align2::RIGHT_TOP, &g.rare, w::font_bold(10.5), t.text_dim);
+                    main.width().max(rare.width()) > label.width()
+                };
+                let resp = if clipped {
+                    resp.on_hover_text(format!("{}\n{}", g.achievements, g.rare).trim_end())
+                } else { resp };
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     open = Some(g.url.clone());
                 }
@@ -415,11 +467,16 @@ fn my_workshop(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, ws: &model::PageWorkshop) 
 /// A stats row from Steam's page; stats with a link open it.
 fn page_stats(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, list: &[model::PageStat]) {
     let mut open = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 48.0;
-        for s in list {
+    let avail = ui.available_width();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = stat_spacing(avail, 48.0);
+        for (i, s) in list.iter().enumerate() {
             let r = ui.scope(|ui| stat(ui, t, &s.value, &s.label, t.text)).response;
-            let mut resp = ui.interact(r.rect, ui.id().with(("page_stat", &s.label)), if s.url.is_empty() { Sense::hover() } else { Sense::click() });
+            let mut resp = ui.interact(
+                r.rect,
+                ui.id().with(("page_stat", i, &s.label)),
+                if s.url.is_empty() { Sense::hover() } else { Sense::click() },
+            );
             if !s.tooltip.is_empty() {
                 resp = resp.on_hover_text(&s.tooltip);
             }
@@ -462,15 +519,23 @@ fn game_header(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, size: egui::Ve
 }
 
 fn favorite_game(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, app: AppId, game: Option<&ShowcaseGame>) {
-    ui.horizontal(|ui| {
-        game_header(ui, t, ctx, app, vec2(184.0, 69.0));
-        ui.add_space(8.0);
-        ui.label(w::text(game_name(ctx, id, app), 22.0, t.text));
-    });
+    let avail = ui.available_width();
+    let title = game_name(ctx, id, app);
+    if avail < COMPACT_STACK_W {
+        game_header(ui, t, ctx, app, header_size_for_width(avail, 184.0));
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(w::text(title, 20.0, t.text)).wrap());
+    } else {
+        ui.horizontal(|ui| {
+            game_header(ui, t, ctx, app, vec2(184.0, 69.0));
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(w::text(title, 22.0, t.text)).wrap());
+        });
+    }
     ui.add_space(10.0);
     let minutes = ctx.state.player_games.get(&id).and_then(|g| g.as_ref().ok()).and_then(|g| g.iter().find(|x| x.app_id == app)).map(|g| g.playtime_minutes);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 40.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = stat_spacing(avail, 40.0);
         if let Some(m) = minutes {
             stat(ui, t, &format!("{:.1}", m as f64 / 60.0), t!("Hours played"), t.text);
         }
@@ -486,22 +551,35 @@ fn favorite_game(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, app: AppId,
 
 /// "12 / 20 Achievements", rare count, progress bar and the rarest icons.
 fn game_progress_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &ShowcaseGame) {
-    ui.horizontal(|ui| {
-        ui.label(w::text(icons::TROPHY, 22.0, t.accent));
+    let avail = ui.available_width();
+    let stacked = avail < PROGRESS_STACK_W;
+    let paint_bar = |ui: &mut Ui| {
+        let bar_w = progress_bar_width(ui.available_width(), stacked);
         ui.vertical(|ui| {
+            ui.set_width(bar_w);
             ui.spacing_mut().item_spacing.y = 4.0;
-            let bar_w = (ui.available_width() - 6.0 * 44.0).clamp(160.0, 340.0);
-            ui.allocate_ui_with_layout(vec2(bar_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.label(w::text(t!("{n} / {total} Achievements", n = g.unlocked, total = g.total), 13.0, t.text));
-                if g.rare > 0 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if stacked || bar_w < 260.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 2.0);
+                    ui.label(w::text(t!("{n} / {total} Achievements", n = g.unlocked, total = g.total), 13.0, t.text));
+                    if g.rare > 0 {
                         ui.label(w::text(t!("{n} Rare", n = g.rare), 12.5, t.away));
-                    });
-                }
-            });
+                    }
+                });
+            } else {
+                ui.allocate_ui_with_layout(vec2(bar_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(w::text(t!("{n} / {total} Achievements", n = g.unlocked, total = g.total), 13.0, t.text));
+                    if g.rare > 0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(w::text(t!("{n} Rare", n = g.rare), 12.5, t.away));
+                        });
+                    }
+                });
+            }
             w::progress(ui, t, g.unlocked as f32 / g.total.max(1) as f32, bar_w);
         });
-        ui.add_space(8.0);
+    };
+    let mut paint_icons = |ui: &mut Ui| {
         for a in g.recent.iter().take(5) {
             if achievement_icon(ui, t, a, 36.0) {
                 ctx.navigate("achievements", Some(g.app_id.to_string()));
@@ -513,7 +591,28 @@ fn game_progress_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &ShowcaseGame) {
             ui.painter().rect_filled(r, t.corner_small(), t.raised);
             ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("+{more}"), w::font_semibold(12.5), t.text);
         }
-    });
+    };
+    if stacked {
+        ui.horizontal_top(|ui| {
+            ui.label(w::text(icons::TROPHY, 22.0, t.accent));
+            paint_bar(ui);
+        });
+        if !g.recent.is_empty() || g.unlocked > 0 {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                paint_icons(ui);
+            });
+        }
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(w::text(icons::TROPHY, 22.0, t.accent));
+            paint_bar(ui);
+            ui.add_space(8.0);
+            paint_icons(ui);
+        });
+    }
 }
 
 fn achievement_icon(ui: &mut Ui, t: &Theme, a: &ShowcaseAchievement, size: f32) -> bool {
@@ -620,18 +719,24 @@ fn files(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, s: &Showcase) {
             open = Some(f.id);
         }
     };
-    let n = list.len().clamp(1, 4) as f32;
-    let each = (width - 8.0 * (n - 1.0)) / n;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for f in list.iter().take(4) {
-            ui.vertical(|ui| {
-                ui.set_width(each);
-                tile(ui, f, vec2(each, each * 9.0 / 16.0));
-                ui.add(egui::Label::new(w::text(&f.title, 13.0, t.text)).truncate());
-            });
-        }
-    });
+    let shown = &list[..list.len().min(4)];
+    let grid = responsive_grid(width, shown.len(), 130.0, 8.0);
+    let each = grid.cell_w;
+    for (row_idx, chunk) in shown.chunks(grid.cols).enumerate() {
+        let base_idx = row_idx * grid.cols;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (col_idx, &f) in chunk.iter().enumerate() {
+                ui.push_id(("showcase-file", base_idx + col_idx, f.id), |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(each);
+                        tile(ui, f, vec2(each, (each * 9.0 / 16.0).round().max(1.0)));
+                        ui.add(egui::Label::new(w::text(&f.title, 13.0, t.text)).truncate());
+                    });
+                });
+            }
+        });
+    }
     if let Some(file) = open {
         ctx.navigate("workshop_item", Some(file.to_string()));
     }
@@ -702,5 +807,48 @@ fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
         let text: String = r.text.chars().take(600).collect();
         let url = ui::steam_text::show(ui, t, &text, ui::steam_text::Mode::Markup, 13.5, t.text);
         follow(ctx, url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_showcase_grids_fit_the_profile_column_and_keep_desktop_columns() {
+        for (slots, min_width, gap) in [(2, 220.0, 8.0), (4, 110.0, 6.0), (4, 130.0, 8.0)] {
+            for avail in [164.0_f32, 180.0, 240.0, 319.5, 360.0, 447.5, 448.0, 560.0, 680.0] {
+                let grid = responsive_grid(avail, slots, min_width, gap);
+                assert!((1..=slots).contains(&grid.cols));
+                let total = grid.cell_w * grid.cols as f32 + gap * (grid.cols - 1) as f32;
+                assert!(grid.cell_w >= 1.0 && total <= avail);
+                if grid.cols > 1 {
+                    assert!(grid.cell_w >= min_width);
+                }
+                if avail >= 560.0 {
+                    assert_eq!(grid.cols, slots);
+                }
+            }
+        }
+        assert_eq!(responsive_grid(447.5, 2, 220.0, 8.0).cols, 1);
+        assert_eq!(responsive_grid(448.0, 2, 220.0, 8.0).cols, 2);
+        assert_eq!(responsive_grid(680.0, 2, 220.0, 8.0).cell_w, 336.0);
+        assert_eq!(responsive_grid(320.0, 1, 130.0, 8.0).cell_w, 320.0);
+        assert_eq!(responsive_grid(0.0, 0, 130.0, 8.0).cols, 1);
+    }
+
+    #[test]
+    fn compact_achievement_bar_reserves_space_for_the_actual_icon_row() {
+        for panel in [164.0_f32, 180.0, 240.0, 360.0, 519.5, 520.0, 560.0, 680.0] {
+            let left = panel - 32.0;
+            let stacked = panel < PROGRESS_STACK_W;
+            let bar = progress_bar_width(left, stacked);
+            let icons = if stacked { 0.0 } else { 6.0 * 36.0 + 5.0 * 6.0 + 20.0 };
+            assert!(bar > 0.0 && bar <= 340.0 && bar + icons <= left);
+            assert!(header_size_for_width(panel, 184.0).x <= panel);
+        }
+        assert_eq!(progress_bar_width(648.0, false), 340.0);
+        assert_eq!(stat_spacing(680.0, 48.0).x, 48.0);
+        assert_eq!(stat_spacing(240.0, 48.0).x, 20.0);
     }
 }
