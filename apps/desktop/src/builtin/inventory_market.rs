@@ -32,6 +32,27 @@ pub(super) enum SellState {
     Stale,
 }
 
+// Keep a shortcut tied to the side of the order book the user actually saw.
+// Manual input is independent of subsequent quote changes.
+#[derive(Clone, Copy)]
+enum Prefill {
+    BelowAsk(u64),
+    HighestBid(u64),
+}
+
+impl Prefill {
+    fn value(self) -> u64 {
+        match self { Self::BelowAsk(v) | Self::HighestBid(v) => v }
+    }
+
+    fn matches(self, price: &MarketPrice) -> bool {
+        match self {
+            Self::BelowAsk(v) => price.lowest_sell.and_then(|ask| ask.checked_sub(1)) == Some(v),
+            Self::HighestBid(v) => price.highest_buy == Some(v),
+        }
+    }
+}
+
 /// "Put up for sale" dialog.
 pub struct SellDialog {
     edit_id: u64,
@@ -46,6 +67,7 @@ pub struct SellDialog {
     amount: u64,
     /// What the buyer pays, as typed.
     pays: String,
+    prefill: Option<Prefill>,
     currency: i32,
     game_fee: f64,
     hash: String,
@@ -82,6 +104,7 @@ impl SellDialog {
             name_color,
             max_amount: max_amount.max(1),
             amount: 1,
+            prefill: None,
             pays: if pays == 0 { String::new() } else { format!("{}.{:02}", pays / 100, pays % 100) },
             currency,
             game_fee,
@@ -223,6 +246,45 @@ fn amounts(limit: u64, game: f64, rules: &fees::Rules) -> Option<(u64, u64)> {
 fn money(cents: u64, currency: i32) -> String {
     if model::currency(currency).0.is_empty() { return t!("Unknown").to_string(); }
     format_money(cents.min(i64::MAX as u64) as i64, currency)
+}
+
+// Missing proceeds decode as zero. A partial sum is not the expected payout.
+fn active_payout(rows: &[model::MyListing], currency: i32) -> Option<u64> {
+    let mut total = 0u64;
+    for row in rows.iter().filter(|l| l.status == ListingStatus::Active) {
+        if row.currency != currency || row.you_receive == 0 || row.amount == 0 {
+            return None;
+        }
+        total = total.checked_add(row.you_receive.checked_mul(row.amount)?)?;
+    }
+    (total != 0 && total <= i64::MAX as u64).then_some(total)
+}
+
+// The decoder uses zero for omitted fields. Do not present those as free
+// orders or report a filled order when the remaining quantity is absent.
+fn order_labels(o: &model::BuyOrder) -> (String, String) {
+    let amount = if o.remaining > 0 && o.remaining <= o.quantity {
+        t!("{left} of {n} left", left = o.remaining, n = o.quantity)
+    } else {
+        t!("Unknown").to_owned()
+    };
+    let price = if o.price == 0 || o.price > i64::MAX as u64 {
+        t!("Unknown").to_owned()
+    } else {
+        money(o.price, o.currency)
+    };
+    (amount, price)
+}
+
+// The order book may contain only one of the two fields.
+fn buy_summary(highest: Option<u64>, count: Option<u64>, currency: i32) -> Option<String> {
+    match (highest, count) {
+        (Some(price), Some(n @ 1..)) => Some(t!("Highest buy order: {price} ({n} requests)", price = money(price, currency), n = n)),
+        (Some(price), _) => Some(t!("Highest buy order: {price}", price = money(price, currency))),
+        (None, Some(0)) => Some(t!("No buy orders right now").to_owned()),
+        (None, Some(n)) => Some(t!("Buy orders: {n}", n = n)),
+        (None, None) => None,
+    }
 }
 
 // Never strip a foreign currency symbol or guess a thousands separator.
@@ -456,7 +518,7 @@ impl Inventory {
         });
         let mut facts = Vec::new();
         if let Some(m) = &price.median {
-            facts.push(t!("average {price}", price = m).to_string());
+            facts.push(t!("Median price: {price}", price = m));
         }
         if let Some(v) = price.volume {
             facts.push(t!("{n} sold in 24 hours", n = v).to_string());
@@ -467,14 +529,8 @@ impl Inventory {
         if !facts.is_empty() {
             ui.label(w::text(facts.join(" · "), 12.5, t.text_dim));
         }
-        match (price.highest_buy, price.buy_count) {
-            (Some(b), n) => {
-                ui.label(w::text(t!("Highest buy order: {price} ({n} requests)", price = money(b, currency), n = n.unwrap_or(0)), 12.5, t.text_dim));
-            }
-            (None, Some(_)) => {
-                ui.label(w::text(t!("No buy orders right now"), 12.5, t.text_faint));
-            }
-            _ => {}
+        if let Some(summary) = buy_summary(price.highest_buy, price.buy_count, currency) {
+            ui.label(w::text(summary, 12.5, t.text_dim));
         }
         if !price.history.is_empty() {
             ui.add_space(8.0);
@@ -506,18 +562,18 @@ impl Inventory {
                         let r = w::button(ui, t, Some(icons::LIGHTNING), &t!("Quick sell · {price}", price = money(q, currency)), w::Kind::Primary, w::Size::Sm)
                             .on_hover_text(t!("List it just below the cheapest listing, so it sells first."));
                         if r.clicked() {
-                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, q, currency);
+                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, Some(Prefill::BelowAsk(q)), currency);
                         }
                     }
                     if let Some(b) = price.highest_buy.filter(|b| *b >= min_pay) {
                         let r = w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = money(b, currency)), w::Kind::Secondary, w::Size::Sm)
                             .on_hover_text(t!("List it at the highest buy order, so it sells right away."));
                         if r.clicked() {
-                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, b, currency);
+                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, Some(Prefill::HighestBid(b)), currency);
                         }
                     }
                     if w::button(ui, t, Some(icons::TAG), t!("Sell…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, 0, currency);
+                        self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, None, currency);
                     }
                 });
             });
@@ -530,13 +586,13 @@ impl Inventory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_sell(&mut self, owner: SteamId, item: &InventoryItem, count: u64, app: AppId, rules: fees::Rules, game_fee: f64, pays: u64, currency: i32) {
+    fn open_sell(&mut self, owner: SteamId, item: &InventoryItem, count: u64, app: AppId, rules: fees::Rules, game_fee: f64, prefill: Option<Prefill>, currency: i32) {
         if owner == 0 || item.asset_id == 0 || app == 0 || item.context_id == 0 || !item.marketable || item.amount == 0 || self.writes_locked() || self.trade.is_some() {
             return;
         }
         self.external_handoff = None;
         self.confirm_cancel = None;
-        self.sell = Some(SellDialog::new(
+        let mut dialog = SellDialog::new(
             owner,
             app,
             item.context_id,
@@ -546,12 +602,14 @@ impl Inventory {
             item.name_color.clone(),
             // Grouped tiles stand for several assets; sell from this stack only.
             item.amount.max(1).min(count.max(1)),
-            pays,
+            prefill.map_or(0, Prefill::value),
             currency,
             game_fee,
             item.market_hash_name.clone(),
             rules,
-        ));
+        );
+        dialog.prefill = prefill;
+        self.sell = Some(dialog);
     }
 
     pub(super) fn item_listed(&mut self, ctx: &mut Ctx, app_id: AppId, context_id: u64, result: &Result<bool, String>) {
@@ -577,7 +635,9 @@ impl Inventory {
         let rules = d.rules;
         let valid_quote = wallet_currency(ctx) == Some(currency)
             && ctx.state.inventory_access.is_some() && ctx.state.online()
-            && ctx.state.market_prices.get(&key).is_some_and(|r| r.as_ref().is_ok_and(|p| p.currency == currency))
+            && ctx.state.market_prices.get(&key).is_some_and(|r| r.as_ref().is_ok_and(|p| {
+                p.currency == currency && (d.sending || d.prefill.is_none_or(|basis| basis.matches(p)))
+            }))
             && ctx.state.market_fee_rules(d.app, &d.hash) == Some(rules);
         if !valid_quote {
             self.sell = None;
@@ -624,7 +684,9 @@ impl Inventory {
             ui.add_enabled_ui(!sending && !reviewing, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(w::text(t!("Maximum buyer price"), 13.5, t.text_dim));
-                    ui.add(egui::TextEdit::singleline(&mut d.pays).id_salt(("sell-price", d.edit_id)).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu();
+                    if ui.add(egui::TextEdit::singleline(&mut d.pays).id_salt(("sell-price", d.edit_id)).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu().changed() {
+                        d.prefill = None;
+                    }
                     ui.label(w::text(model::currency(currency).0, 12.5, t.text_faint));
                 });
                 if d.max_amount > 1 {
@@ -732,9 +794,8 @@ impl Inventory {
         self.reconcile_listings(&listing_ids, &order_ids);
         let owner = self.resolved_owner(ctx.state.steam_id);
         ui.horizontal(|ui| {
-            let total: u64 = data.listings.iter().filter(|l| l.status == ListingStatus::Active).fold(0u64, |acc, l| acc.saturating_add(l.you_receive.saturating_mul(l.amount)));
             if let Some(currency) = wallet_currency(ctx)
-                && data.listings.iter().filter(|l| l.status == ListingStatus::Active).all(|l| l.currency == currency) {
+                && let Some(total) = active_payout(&data.listings, currency) {
                 ui.label(w::text(t!("You'll receive {total} if everything sells", total = money(total, currency)), 13.0, t.text_dim));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -794,8 +855,14 @@ impl Inventory {
                         }
                         ui.vertical(|ui| {
                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                                ui.label(w::text_bold(money(l.buyer_pays, l.currency), 14.0, t.text));
-                                ui.label(w::text(t!("you get {price}", price = money(l.you_receive, l.currency)), 12.0, t.text_dim));
+                                if l.you_receive == 0 {
+                                    ui.label(w::text(t!("Unknown"), 14.0, t.text_dim));
+                                } else {
+                                    let unit = money(l.buyer_pays, l.currency);
+                                    let label = if l.amount > 1 { format!("{} × {unit}", l.amount) } else { unit };
+                                    ui.label(w::text_bold(label, 14.0, t.text));
+                                    ui.label(w::text(t!("you get {price}", price = money(l.you_receive, l.currency)), 12.0, t.text_dim));
+                                }
                             });
                         });
                     });
@@ -819,7 +886,7 @@ impl Inventory {
                 ui.label(w::text_bold(format!("{} ({})", t!("Buy orders"), data.buy_orders.len()), 15.0, t.text));
                 ui.add_space(4.0);
                 for o in &data.buy_orders {
-                    let sub = t!("{left} of {n} left", left = o.remaining, n = o.quantity);
+                    let (sub, price) = order_labels(o);
                     let id = o.order_id;
                     let busy = id == 0 || self.writes_locked() || ctx.state.inventory_access.is_none() || !ctx.state.online();
                     let armed = self.confirm_cancel == Some(super::PendingCancel::BuyOrder(id));
@@ -841,7 +908,7 @@ impl Inventory {
                                 }
                             });
                         }
-                        ui.label(w::text_bold(money(o.price, o.currency), 14.0, t.text));
+                        ui.label(w::text_bold(price, 14.0, t.text));
                     });
                     if busy || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)) {
                         self.confirm_cancel = None;
@@ -1002,6 +1069,30 @@ fn ladders(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
 #[cfg(test)]
 mod write_tests {
     use super::*;
+    #[test]
+    fn shortcut_invalidates_only_on_its_own_quote_change() {
+        let mut book = MarketPrice { lowest_sell: Some(101), highest_buy: Some(100), ..Default::default() };
+        let quick = Prefill::BelowAsk(100);
+        let bid = Prefill::HighestBid(100);
+        assert!(quick.matches(&book) && bid.matches(&book));
+        book.highest_buy = Some(98);
+        assert!(quick.matches(&book) && !bid.matches(&book));
+        book.lowest_sell = None;
+        assert!(!quick.matches(&book));
+    }
+
+    #[test]
+    fn active_payout_needs_complete_same_currency_rows() {
+        let mut row = model::MyListing { currency: 23, amount: 3, you_receive: 15, ..Default::default() };
+        assert_eq!(active_payout(&[row.clone()], 23), Some(45));
+        assert_eq!(active_payout(&[row.clone()], 1), None);
+        row.status = ListingStatus::OnHold;
+        assert_eq!(active_payout(&[row.clone()], 23), None);
+        row.status = ListingStatus::Active;
+        row.you_receive = 0;
+        assert_eq!(active_payout(&[row], 23), None);
+    }
+
     fn sample() -> SaleReview {
         SaleReview {
             owner: 7,

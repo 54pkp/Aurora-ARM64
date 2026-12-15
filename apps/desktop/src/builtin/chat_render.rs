@@ -18,8 +18,16 @@ struct ChatLightbox {
     label: Option<String>,
 }
 
-fn lightbox_id() -> egui::Id {
-    egui::Id::unique("aurora_chat_image_lightbox")
+// egui records Debug representations of ID inputs in debug builds.
+// Keep private invite codes and launch arguments out of that global cache.
+pub(crate) fn invite_tag(value: &str) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static HASHER: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    HASHER.hash_one(value)
+}
+
+fn lightbox_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("aurora_chat_image_lightbox", viewport))
 }
 
 fn revealed_id() -> egui::Id {
@@ -29,8 +37,10 @@ fn revealed_id() -> egui::Id {
 pub(crate) fn clear_account_ui(ctx: &egui::Context) {
     egui::Popup::close_all(ctx);
     ctx.data_mut(|data| {
-        data.remove::<Option<ChatLightbox>>(lightbox_id());
+        // The main and detached Friends windows share an egui context.
+        data.remove_by_type::<Option<ChatLightbox>>();
         data.remove::<HashSet<String>>(revealed_id());
+        data.remove_by_type::<super::group_chat::PendingInvite>();
         // Attachments and pickers have one temporary key per scope and recipient.
         // TextEdit stores undo history separately from the draft string.
         data.remove_by_type::<egui::text_edit::TextEditState>();
@@ -104,7 +114,8 @@ pub fn collect_urls(text: &str, media: &[ChatMedia]) -> Vec<String> {
 }
 
 fn open_lightbox(ctx: &egui::Context, url: String, label: Option<String>) {
-    ctx.data_mut(|d| d.insert_temp(lightbox_id(), Some(ChatLightbox { url, label })));
+    let id = lightbox_id(ctx.viewport_id());
+    ctx.data_mut(|d| d.insert_temp(id, Some(ChatLightbox { url, label })));
 }
 
 fn media_context_menu(resp: egui::Response, url: &str) {
@@ -369,20 +380,21 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
 
 /// Render the active chat image lightbox, if one was opened in this viewport context.
 pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
+    let id = lightbox_id(ctx.viewport_id());
     let Some(lb) = ctx
-        .data(|d| d.get_temp::<Option<ChatLightbox>>(lightbox_id()))
+        .data(|d| d.get_temp::<Option<ChatLightbox>>(id))
         .flatten()
     else {
         return;
     };
     if links::validate_http_url(&lb.url).is_none() || ctx.input(|i| i.key_pressed(Key::Escape)) {
-        ctx.data_mut(|d| d.insert_temp(lightbox_id(), Option::<ChatLightbox>::None));
+        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
         return;
     }
 
     let screen = ctx.content_rect();
     let mut close = false;
-    egui::Area::new(egui::Id::unique("aurora_chat_image_lightbox_area"))
+    egui::Area::new(id.with("area"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -445,13 +457,28 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
         });
 
     if close {
-        ctx.data_mut(|d| d.insert_temp(lightbox_id(), Option::<ChatLightbox>::None));
+        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_preview_stays_in_its_viewport_and_clears_on_account_change() {
+        let ctx = egui::Context::default();
+        let root = lightbox_id(egui::ViewportId::ROOT);
+        let friends = lightbox_id(egui::ViewportId::from_hash_of("friends-window"));
+        let sample = ChatLightbox { url: "fixture".into(), label: None };
+        ctx.data_mut(|d| d.insert_temp(friends, Some(sample.clone())));
+        assert!(ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(root)).is_none());
+        ctx.data_mut(|d| d.insert_temp(root, Some(sample)));
+        clear_account_ui(&ctx);
+        for id in [root, friends] {
+            assert!(ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).is_none());
+        }
+    }
 
     #[test]
     fn copy_and_preview_fall_back_to_media() {

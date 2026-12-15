@@ -296,6 +296,42 @@ mod tests {
     }
 
     #[test]
+    fn closed_queue_preserves_exact_multiline_drafts_without_replay() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let closed = client::Client::from_sender(tx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let connected = client::Client::from_sender(tx);
+        let mut drafts = Drafts::default();
+        drafts.bind(1);
+        let samples = [(Friend(2), "  私聊🌙\n第二行  "), (Group(2, 3), "群聊\n🙂 ")];
+        for (target, text) in samples {
+            drafts.select(Some(target));
+            drafts.text = text.into();
+            drafts.render_connected(target, true);
+            drafts.request(target);
+            assert!(!drafts.queue_send(1, target, true, false, &closed));
+            assert_eq!(drafts.text, text);
+            drafts.select(None);
+        }
+        for (target, text) in samples {
+            drafts.select(Some(target));
+            drafts.render_connected(target, false);
+            drafts.render_connected(target, true);
+            assert!(!drafts.queue_send(1, target, true, false, &connected));
+            assert_eq!(drafts.text, text);
+            drafts.select(None);
+        }
+        assert!(drafts.bind(9));
+        for (target, _) in samples {
+            drafts.select(Some(target));
+            assert!(drafts.text.is_empty());
+            assert!(!drafts.queue_send(9, target, true, false, &connected));
+        }
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn valid_explicit_submit_only_once() {
         let mut d = ready();
         assert!(!d.bind(1));

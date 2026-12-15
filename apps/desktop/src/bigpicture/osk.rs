@@ -125,13 +125,19 @@ impl OskState {
         self.ignore_pointer_release = true;
     }
 
-    fn reset_edit_state(&mut self) {
+    // Cancel the pending spelling, keeping the committed selection intact.
+    // A latched Shift would make the next letter bypass pinyin entirely.
+    fn cancel_preedit(&mut self) {
         self.discard_presses();
         self.pinyin.clear();
-        self.selected_all = false;
         self.ctrl = false;
         self.alt = false;
         self.shift = false;
+    }
+
+    fn reset_edit_state(&mut self) {
+        self.cancel_preedit();
+        self.selected_all = false;
     }
 
     pub(super) fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
@@ -1012,6 +1018,8 @@ fn key_legends<'a>(base: &'a str, shifted: &'a str, shift: bool, caps: bool) -> 
 
 fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAction>) {
     if let Some(word) = state.pinyin.commit(index) {
+        // The same slot may now show a different word for the remaining syllables.
+        state.discard_presses();
         // A direct candidate tap bypasses compose's shortcut handling.
         state.ctrl = false;
         state.alt = false;
@@ -1046,18 +1054,23 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
             state.pinyin.push(c);
         }
         Backspace if pending => { state.pinyin.backspace(); }
-        CaretLeft | PageUp if pending => { state.pinyin.prev_page(); }
-        CaretRight | PageDown if pending => { state.pinyin.next_page(); }
+        CaretLeft | PageUp if pending => {
+            if state.pinyin.prev_page() {
+                state.discard_presses();
+            }
+        }
+        CaretRight | PageDown if pending => {
+            if state.pinyin.next_page() {
+                state.discard_presses();
+            }
+        }
         Char(' ') | Submit if pending => commit_candidate(state, 0, out),
         // A number selects only a visible candidate. Missing slots are
         // literal digits, just like 0 and 6..9 below.
         Char(c @ '1'..='5') if pending && (c as usize - '1' as usize) < state.pinyin.candidates().len() => {
             commit_candidate(state, (c as u8 - b'1') as usize, out);
         }
-        Escape | Hide if pending => {
-            state.discard_presses();
-            state.pinyin.clear();
-        }
+        Escape | Hide if pending => state.cancel_preedit(),
         Char(c) if pending => {
             while !state.pinyin.is_empty() {
                 commit_candidate(state, 0, out);
@@ -1098,17 +1111,16 @@ pub fn draw_overlay(
     }
     if input.back {
         if !state.pinyin.is_empty() {
-            state.ctrl = false;
-            state.alt = false;
-            state.discard_presses();
-            state.pinyin.clear();
+            state.cancel_preedit();
             ui.ctx().request_repaint();
             return Vec::new();
         }
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
-    let shortcut = if input.rt {
+    // Game and Web drafts can receive X and RT in the same frame.
+    // Finish the correction instead of submitting the unedited name.
+    let shortcut = if input.rt && !(state.local_draft && input.x) {
         Some(OverlayAction::Submit)
     } else if input.x {
         Some(OverlayAction::Backspace)
@@ -1149,6 +1161,20 @@ pub fn draw_overlay(
         .inner
 }
 
+// Controller shortcuts and touch releases can reach the same frame.
+// Let the user review a changed local draft before accepting it.
+fn prioritize_draft_edit(shortcut: &mut Option<OverlayAction>, operations: &mut Vec<(Id, KeyOp)>) {
+    use OverlayAction::{Backspace, Char, ForwardDelete, Submit};
+    let editing = matches!(shortcut, Some(Backspace | Char(_)))
+        || operations.iter().any(|(_, op)| matches!(op, KeyOp::Action(Backspace | ForwardDelete | Char(_))));
+    if editing {
+        if *shortcut == Some(Submit) {
+            *shortcut = None;
+        }
+        operations.retain(|(_, op)| !matches!(op, KeyOp::Action(Submit)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
     state: &mut OskState,
@@ -1164,7 +1190,7 @@ fn draw_panel(
     now: f64,
     go_label: &str,
     input: OskInput,
-    shortcut: Option<OverlayAction>,
+    mut shortcut: Option<OverlayAction>,
 ) -> Vec<OverlayAction> {
     let grid_w = (panel.width() - (28.0 * s).clamp(16.0, 48.0))
         .min(1680.0 * s)
@@ -1683,7 +1709,16 @@ fn draw_panel(
         }
     }
 
-    state.focus.end(&[home_id], home_id);
+    // A shorter final page can remove the highlighted slot. Stay in the
+    // candidate row so the next A does not append the home letter instead.
+    let count = state.pinyin.candidates().len();
+    let candidate = |i: usize| Id::unique(("bp-osk-pinyin", i));
+    let fallback = if count > 0 && (count + 2..=6).any(|i| state.focus.current == Some(candidate(i))) {
+        candidate(count + 1)
+    } else {
+        home_id
+    };
+    state.focus.end(&[fallback, home_id], home_id);
     state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
 
     let mut actions = Vec::new();
@@ -1696,6 +1731,9 @@ fn draw_panel(
         state.discard_presses();
         ui.ctx().request_repaint();
         return actions;
+    }
+    if draft && !composing {
+        prioritize_draft_edit(&mut shortcut, &mut operations);
     }
     if let Some(action) = shortcut {
         compose(state, action, &mut actions);
@@ -2113,6 +2151,20 @@ mod tests {
     }
 
     #[test]
+    fn controller_and_touch_edits_cannot_also_accept_a_local_draft() {
+        use OverlayAction::{Backspace, Char, Submit};
+        let key = Id::unique("edit");
+        let mut x = Some(Backspace);
+        let mut touch = vec![(key, KeyOp::Action(Submit))];
+        prioritize_draft_edit(&mut x, &mut touch);
+        assert!(touch.is_empty() && x == Some(Backspace));
+        let mut rt = Some(Submit);
+        touch.push((key, KeyOp::Action(Char('a'))));
+        prioritize_draft_edit(&mut rt, &mut touch);
+        assert!(rt.is_none() && matches!(touch[0].1, KeyOp::Action(Char('a'))));
+    }
+
+    #[test]
     fn picking_or_erasing_preedit_cannot_also_send() {
         let send = Id::unique(("bp-osk-k", 2usize, 12usize));
         let (actions, state) = chord("nihao", send, OskInput { y: true, ..Default::default() });
@@ -2130,6 +2182,27 @@ mod tests {
         let (actions, state) = chord("nihao", cancel, rt);
         assert!(actions.is_empty() && !state.composing());
         assert_eq!(chord("", cancel, rt).0, [OverlayAction::Hide]);
+    }
+
+    #[test]
+    fn changing_candidate_slots_retires_earlier_pointer_and_pad_holds() {
+        let mut state = OskState::default();
+        preedit(&mut state, "nihaoyouxi");
+        let mut actions = Vec::new();
+        for action in [OverlayAction::PageDown, OverlayAction::PageUp] {
+            held_keys(&mut state);
+            state.ignore_pointer_release = false;
+            compose(&mut state, action, &mut actions);
+            assert!(state.ignore_pointer_release && state.pointer_hold.is_none());
+            assert!(state.pad_holds.iter().all(Option::is_none));
+        }
+        assert!(actions.is_empty());
+        let slot = state.pinyin.candidates().iter().position(|&s| s == "你好").unwrap();
+        held_keys(&mut state);
+        state.ignore_pointer_release = false;
+        commit_candidate(&mut state, slot, &mut actions);
+        assert_eq!(state.pinyin.preedit(), "youxi");
+        assert!(state.ignore_pointer_release && state.confirm_hold.is_none());
     }
 
     #[test]
@@ -2186,8 +2259,11 @@ mod tests {
         let back = OskInput { back: true, ..Default::default() };
         state.ctrl = true;
         state.alt = true;
+        state.shift = true;
+        state.selected_all = true;
         assert!(draw(&mut state, back, 1.1).is_empty());
-        assert!(!state.ctrl && !state.alt);
+        assert!(!state.ctrl && !state.alt && !state.shift);
+        assert!(state.selected_all);
         assert_no_pending_input(&state);
         state.set_confirm_down(false);
         assert!(draw(&mut state, OskInput::default(), 1.2).is_empty());

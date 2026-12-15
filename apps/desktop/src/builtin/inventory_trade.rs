@@ -49,6 +49,8 @@ struct Review {
     partner: SteamId,
     give: BTreeSet<u64>,
     take: BTreeSet<u64>,
+    outgoing: Vec<String>,
+    incoming: Vec<String>,
     message: String,
 }
 
@@ -96,6 +98,11 @@ impl TradeDialog {
             take.clear();
         }
         Self { edit_id: super::draft_id(), review: None, owner, app, context, partner, give, take, search: String::new(), url: String::new(), url_error: false, message: String::new(), sending: false }
+    }
+
+    fn item_labels(&self, ctx: &Ctx, owner: SteamId, picked: &BTreeSet<u64>) -> Vec<String> {
+        let items = ctx.state.inventories.get(&(owner, self.app, self.context)).map(|inv| inv.items.as_slice()).unwrap_or_default();
+        review_lines(picked, self.context, items)
     }
 
     pub(super) fn is_sending(&self) -> bool {
@@ -272,6 +279,7 @@ impl Inventory {
             load(*p, d.app, d.context, requested, ctx);
         }
         let mut close = false;
+        let mut edit_offer = false;
         let mut confirm = false;
         let sending_before = d.sending;
         let partner_side = partner_snaps.as_ref().map(SideSnap::as_side).unwrap_or(SideInventory::Loading);
@@ -279,6 +287,14 @@ impl Inventory {
             || d.give != r.give || d.take != r.take || d.message != r.message)
             || !d.can_send(me, my_snaps.as_side(), partner_side) {
             d.review = None;
+        }
+        // IDs alone do not prove the displayed names survived a metadata refresh.
+        if d.review.as_ref().is_some_and(|r| {
+            r.outgoing != d.item_labels(ctx, me, &r.give) || r.incoming != d.item_labels(ctx, r.partner, &r.take)
+        }) {
+            d.review = None;
+            ctx.toast(t!("Trade items changed. Review the offer again."));
+            return;
         }
         let mut retry_who: Option<SteamId> = None;
         let width = (ui.ctx().content_rect().width() - 80.0).clamp(360.0, 760.0);
@@ -309,13 +325,12 @@ impl Inventory {
                     ui.label(w::text(t!("You will receive no items in return."), 13.0, t.danger));
                 }
                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                    for (who, picked, label) in [
-                        (me, &review.give, t!("You give ({n})", n = review.give.len())),
-                        (partner, &review.take, t!("You ask for ({n})", n = review.take.len())),
+                    for (rows, label) in [
+                        (&review.outgoing, t!("You give ({n})", n = review.give.len())),
+                        (&review.incoming, t!("You ask for ({n})", n = review.take.len())),
                     ] {
                         ui.label(w::text_semibold(label, 13.0, t.text));
-                        let items = ctx.state.inventories.get(&(who, d.app, d.context)).map(|inv| inv.items.as_slice()).unwrap_or_default();
-                        for line in review_lines(picked, d.context, items) {
+                        for line in rows {
                             ui.label(w::text(line, 13.0, t.text_dim));
                         }
                     }
@@ -325,6 +340,7 @@ impl Inventory {
                     if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                         close = true;
                     }
+                    edit_offer = w::button(ui, t, None, t!("Edit offer"), w::Kind::Secondary, w::Size::Md).clicked();
                     confirm = w::button(ui, t, Some(icons::SWAP), t!("Send trade offer"), w::Kind::Primary, w::Size::Md).clicked();
                 });
                 return;
@@ -373,7 +389,12 @@ impl Inventory {
                     && d.can_send(me, my_snaps.as_side(), partner_side);
                 let label = if sending { t!("Sending…") } else { t!("Review trade offer") };
                 if ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SWAP), label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
-                    d.review = Some(Review { frame: ui.ctx().cumulative_frame_nr(), partner, give: d.give.clone(), take: d.take.clone(), message: d.message.clone() });
+                    d.review = Some(Review {
+                        frame: ui.ctx().cumulative_frame_nr(), partner, give: d.give.clone(), take: d.take.clone(),
+                        outgoing: d.item_labels(ctx, me, &d.give),
+                        incoming: d.item_labels(ctx, partner, &d.take),
+                        message: d.message.clone(),
+                    });
                 }
             });
         });
@@ -384,6 +405,9 @@ impl Inventory {
         }
         if !sending_before && (close || modal.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused))) {
             self.trade = None;
+        } else if edit_offer && !sending_before {
+            // Return to this draft without retaining its approval.
+            d.review = None;
         } else if confirm && ctx.state.online() && d.review.take().is_some_and(|r| r.frame < ui.ctx().cumulative_frame_nr())
             && let Some(ticket) = ctx.state.inventory_access.clone()
             && let Some((partner, token, message, give, take)) = d.begin_send(me, my_snaps.as_side(), partner_side, already_in_flight)

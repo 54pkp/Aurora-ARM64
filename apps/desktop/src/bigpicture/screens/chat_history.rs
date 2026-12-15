@@ -61,6 +61,11 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     96.0 * s
 }
 
+// An empty cached page is not evidence of an empty room if its summary has advanced.
+fn group_history_current(last: Option<u64>, summary: u32) -> bool {
+    last.unwrap_or_default() >= u64::from(summary)
+}
+
 pub(super) fn header(
     bp: &mut super::BigPicture,
     ui: &super::Ui,
@@ -77,7 +82,11 @@ pub(super) fn header(
         state.online() && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0;
     let cached = match target {
         ChatTarget::Friend(id) => state.chats.contains_key(&id),
-        ChatTarget::Group(group, room) => state.group_messages.contains_key(&(group, room)),
+        ChatTarget::Group(group, room) => state.group_messages.get(&(group, room)).is_some_and(|messages| {
+            state.chat_groups.get(&group).and_then(|g| g.channel(room)).is_some_and(|ch| {
+                group_history_current(messages.last().map(|m| m.time), ch.time_last_message)
+            })
+        }),
     };
     let key = Id::unique(("bp-chat-history-request", bp.in_game()));
     let now = Instant::now();
@@ -147,6 +156,14 @@ pub(super) fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_summary_keeps_history_retry_available() {
+        assert!(group_history_current(None, 0));
+        assert!(!group_history_current(None, 9));
+        assert!(!group_history_current(Some(8), 9));
+        assert!(group_history_current(Some(9), 9));
+    }
 
     #[test]
     fn group_retry_targets_only_the_current_channel() {

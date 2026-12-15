@@ -326,6 +326,10 @@ impl WebInput {
         }
         for &action in actions {
             if action == Submit {
+                // A rejected word must not turn the next RT into a stale replacement.
+                if draft.too_long {
+                    return None;
+                }
                 let draft = self.draft.take()?;
                 let end = osk::char_to_byte(&draft.value, draft.osk.caret);
                 return Some(WebCommit {
@@ -539,6 +543,8 @@ mod tests {
         let at = Instant::now();
         assert!(editor.apply(Some(1), &[Char('游'), Char('戏'), Char('库')], at).is_none());
         assert_eq!(editor.draft.as_ref().unwrap().value, "A😀中");
+        assert!(editor.apply(Some(1), &[Submit], at).is_none());
+        assert!(editor.is_open());
         let done = editor.apply(Some(1), &[Char('𠮷'), Submit], at).unwrap();
         assert_eq!((done.focus, done.value.as_str(), done.caret), (1, "A𠮷中", 3));
         assert!(editor.apply(Some(1), &[Submit], at).is_none());
@@ -648,6 +654,16 @@ mod tests {
     }
 
     #[test]
+    fn backspace_prevents_same_frame_draft_submission() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        pad.press(Press::A); // consumed on open
+        assert!(pad.frame(&[Press::Rt, Press::X], true).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "A中");
+        assert_eq!(pad.frame(&[Press::Rt], true).unwrap().value, "A中");
+    }
+
+    #[test]
     fn idle_keyboard_schedules_only_the_expiry_after_animation() {
         let mut pad = Pad::default();
         assert!(pad.editor.open(1, &request()));
@@ -658,6 +674,24 @@ mod tests {
         pad.editor.draft.as_mut().unwrap().expires = Instant::now();
         assert!(pad.frame(&[Press::Rt], true).is_none());
         assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn shorter_candidate_page_keeps_the_controller_on_a_word() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &request()));
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        pad.press(Press::A);
+        pad.type_letters("fa");
+        pad.press(Press::Rb);
+        assert!(pad.frame(&[], true).is_none());
+        pad.editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-pinyin", 6usize)));
+        pad.press(Press::Rb);
+        assert!(pad.frame(&[], true).is_none());
+        let current = pad.editor.draft.as_ref().unwrap().osk.focus.current;
+        assert_eq!(current, Some(Id::unique(("bp-osk-pinyin", 4usize))));
+        pad.press(Press::A);
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "A法案中");
     }
 
     #[test]

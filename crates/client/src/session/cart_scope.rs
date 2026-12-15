@@ -8,6 +8,8 @@ pub(super) type Reply = Result<Vec<model::CartLine>, ()>;
 #[derive(Default)]
 pub(super) struct Scope {
     status: Status,
+    // A read failure cannot settle a previous edit whose outcome is unknown.
+    checking_edit: bool,
     pub(super) pending: Option<Pin<Box<dyn Future<Output = Reply> + Send>>>,
 }
 
@@ -31,6 +33,7 @@ impl Scope {
         if link != Link::Online || self.pending.is_some() || !Arc::ptr_eq(ticket, current) {
             return false;
         }
+        self.checking_edit = matches!(self.status, Status::Unconfirmed(_));
         self.publish(if edit { Status::Updating } else { Status::Loading }, sink);
         true
     }
@@ -53,7 +56,7 @@ impl Scope {
                 sink(Event::Cart(lines));
                 Status::Ready(ticket)
             }
-            Err(()) if matches!(self.status, Status::Updating) => Status::Unconfirmed(ticket),
+            Err(()) if self.checking_edit || matches!(self.status, Status::Updating) => Status::Unconfirmed(ticket),
             Err(()) => Status::Failed(ticket),
         };
         self.publish(next, sink);
@@ -65,6 +68,25 @@ mod tests {
     use super::*;
     use super::super::login_events::LoginEvents;
     use crate::{Command, State};
+
+    #[test]
+    fn failed_reload_preserves_unconfirmed_edit_and_rejects_old_tickets() {
+        let sink: Sink = Arc::new(|_| {});
+        let old = Arc::new(());
+        let mut scope = Scope { status: Status::Ready(old.clone()), ..Default::default() };
+        assert!(scope.begin(Link::Online, &old, true, &sink));
+        scope.finish(Err(()), &sink);
+        let Status::Unconfirmed(read) = scope.status.clone() else { panic!() };
+        assert!(scope.begin(Link::Online, &read, false, &sink));
+        scope.finish(Err(()), &sink);
+        let Status::Unconfirmed(retry) = scope.status.clone() else { panic!() };
+        assert!(!scope.begin(Link::Online, &old, true, &sink));
+        assert!(!scope.begin(Link::Online, &read, false, &sink));
+        assert!(scope.begin(Link::Online, &retry, false, &sink));
+        scope.finish(Ok(vec![]), &sink);
+        let Status::Ready(fresh) = scope.status.clone() else { panic!() };
+        assert!(!Arc::ptr_eq(&fresh, &old));
+    }
 
     #[test]
     fn disconnected_cart_is_redacted_and_old_edits_cannot_follow_the_user() {

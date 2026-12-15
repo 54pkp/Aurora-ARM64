@@ -44,7 +44,8 @@ pub struct GroupUiState {
     loaded_groups: HashMap<GroupChatId, std::time::Instant>,
     pub loaded_channels: HashMap<(GroupChatId, ChatRoomId), std::time::Instant>,
     pub modal: Option<GroupModal>,
-    last_search: HashMap<GroupChatId, String>,
+    member_scope: Option<(SteamId, GroupChatId)>,
+    last_search: Option<String>,
 }
 
 impl Default for GroupUiState {
@@ -57,12 +58,21 @@ impl Default for GroupUiState {
             loaded_groups: HashMap::new(),
             loaded_channels: HashMap::new(),
             modal: None,
-            last_search: HashMap::new(),
+            member_scope: None,
+            last_search: None,
         }
     }
 }
 
 impl GroupUiState {
+    fn bind_member_filter(&mut self, owner: SteamId, group: GroupChatId) {
+        if self.member_scope != Some((owner, group)) {
+            self.member_scope = Some((owner, group));
+            self.member_filter.clear();
+            self.last_search = None;
+        }
+    }
+
     pub fn open_create(&mut self) {
         self.modal = Some(GroupModal::CreateGroup { name: String::new(), filter: String::new(), selected: HashSet::new() });
     }
@@ -294,9 +304,6 @@ pub fn group_view(
         ui_state.loaded_channels.insert(channel, std::time::Instant::now());
         client.send(Command::LoadGroupHistory { group_id, chat_id: active_chat_id, before: None });
     }
-    if g.channel(active_chat_id).is_some_and(|ch| ch.has_unread()) {
-        actions.push(Action::MarkGroupRead { group_id, chat_id: active_chat_id });
-    }
 
     let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
     let total_h = height.max(80.0);
@@ -410,8 +417,9 @@ fn message_feed(
     in_overlay: bool,
 ) {
     let empty = Vec::new();
-    let msgs = state.group_messages.get(&(g.id, chat_id)).unwrap_or(&empty);
-    let composer_id = ui.scope_id().with(("gc-composer", g.id, chat_id));
+    let history = state.group_messages.get(&(g.id, chat_id));
+    let msgs = history.unwrap_or(&empty);
+    let composer_id = ui.scope_id().with(("gc-composer", state.steam_id, g.id, chat_id));
     let composer_h = ui.data(|d| d.get_temp::<f32>(composer_id)).unwrap_or(46.0);
     let gap = 8.0;
     let spacing = ui.spacing().item_spacing.y;
@@ -420,14 +428,16 @@ fn message_feed(
     ui.allocate_ui_with_layout(vec2(ui.available_width(), list_h), Layout::top_down(Align::Min), |ui| {
         ui.set_min_height(list_h);
         ui.set_max_height(list_h);
-        egui::ScrollArea::vertical()
-            .id_salt(("gc-msgs", g.id, chat_id))
+        let feed = egui::ScrollArea::vertical()
+            .id_salt(("gc-msgs", state.steam_id, g.id, chat_id))
             .max_height(list_h)
             .min_scrolled_height(list_h)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                if state.group_more_history.get(&(g.id, chat_id)) == Some(&true) {
+                if state.online() && ui_state.chat_id == Some(chat_id)
+                    && state.group_more_history.get(&(g.id, chat_id)) == Some(&true)
+                {
                     if let Some(oldest) = msgs.first() {
                         ui.horizontal(|ui| {
                             if ui.link(w::text(t!("Load older messages"), 12.5, t.accent)).clicked() {
@@ -442,19 +452,20 @@ fn message_feed(
                     }
                 }
                 if msgs.is_empty() {
-                    w::empty(ui, t, icons::CHAT, t!("No messages yet"), t!("Start the conversation!"));
+                    let (title, hint) = empty_feed_labels(state.link, history.is_some());
+                    w::empty(ui, t, icons::CHAT, title, hint);
                 }
                 let mut last: Option<(SteamId, u64)> = None;
                 for m in msgs {
-                    if let Some(srv) = &m.server_msg {
-                        ui.add_space(4.0);
-                        ui.label(w::text(format!("{} · {}", server_message_text(state, m.from, srv), format_time(m.time)), 12.0, t.text_faint).italics());
-                        last = None;
-                        continue;
-                    }
                     if m.deleted {
                         ui.add_space(4.0);
                         ui.label(w::text(t!("(message deleted)"), 12.5, t.text_faint).italics());
+                        last = None;
+                        continue;
+                    }
+                    if let Some(srv) = &m.server_msg {
+                        ui.add_space(4.0);
+                        ui.label(w::text(format!("{} · {}", server_message_text(state, m.from, srv), format_time(m.time)), 12.0, t.text_faint).italics());
                         last = None;
                         continue;
                     }
@@ -489,6 +500,21 @@ fn message_feed(
                     last = Some((m.from, m.time));
                 }
             });
+        // mark_group_read acknowledges the channel summary as well as the local tail.
+        let visible = feed.inner_rect.intersect(ui.clip_rect());
+        if state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn
+            && ui_state.chat_id == Some(chat_id)
+            && ui.is_rect_visible(visible)
+            && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
+            && let Some(ch) = g.channel(chat_id)
+            && ch.has_unread()
+            && let Some(last) = msgs.last()
+            && last.group_id == g.id && last.chat_id == chat_id
+            && group_tail_readable(last.time, ch.time_last_message,
+                feed.content_size.y - feed.state.clamped_offset().y - (visible.bottom() - feed.inner_rect.top()))
+        {
+            actions.push(Action::MarkGroupRead { group_id: g.id, chat_id });
+        }
     });
 
     ui.add_space(gap);
@@ -553,6 +579,19 @@ fn message_feed(
         ui.data_mut(|d| d.insert_temp(composer_id, measured));
         ui.ctx().request_repaint();
     }
+}
+
+fn empty_feed_labels(link: client::Link, cached: bool) -> (&'static str, &'static str) {
+    match link {
+        client::Link::Offline => (t!("You're offline"), ""),
+        client::Link::Reconnecting { .. } => (t!("Reconnecting…"), ""),
+        client::Link::Online if !cached => (t!("Still waiting for chat history"), ""),
+        client::Link::Online => (t!("No messages yet"), t!("Start the conversation!")),
+    }
+}
+
+const fn group_tail_readable(last: u64, summary: u32, remaining: f32) -> bool {
+    last >= summary as u64 && remaining <= 1.0
 }
 
 fn mention_suggestions(ui: &mut Ui, t: &Theme, state: &State, g: &ChatGroup, can_mention_all: bool, input: &mut String) {
@@ -690,6 +729,30 @@ fn group_message_body(
     resp.context_menu(populate_menu);
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PendingInvite(std::time::Instant);
+
+#[derive(Debug, PartialEq, Eq)]
+enum InviteLookup {
+    Offline,
+    Load,
+    Wait(std::time::Duration),
+    Retry,
+}
+
+fn invite_lookup(online: bool, pending: Option<PendingInvite>, now: std::time::Instant) -> InviteLookup {
+    if !online {
+        return InviteLookup::Offline;
+    }
+    let Some(PendingInvite(start)) = pending else { return InviteLookup::Load };
+    let delay = std::time::Duration::from_secs(30).saturating_sub(now.saturating_duration_since(start));
+    if delay.is_zero() { InviteLookup::Retry } else { InviteLookup::Wait(delay) }
+}
+
+const fn invite_expired(expires: u32, now: u64) -> bool {
+    expires != 0 && now >= expires as u64
+}
+
 /// Inline group chat invite card shared by 1:1 chat and group chat messages.
 pub fn invite_card(
     ui: &mut Ui,
@@ -701,13 +764,12 @@ pub fn invite_card(
     out_action: &mut Option<Action>,
 ) {
     let key = inv.key();
-    let ask_id = egui::Id::unique(("gc-inv-asked", &key));
-    let asked = ui.ctx().data(|d| d.get_temp::<bool>(ask_id)).unwrap_or(false);
-    if !state.group_invite_previews.contains_key(&key) && !asked {
-        ui.ctx().data_mut(|d| d.insert_temp(ask_id, true));
-        client.send(Command::ResolveGroupInvite { invite: inv.clone() });
-    }
+    let ask_id = egui::Id::unique(("gc-inv-asked", state.steam_id, super::chat_render::invite_tag(&key)));
     let preview = state.group_invite_previews.get(&key);
+    let online = state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn;
+    if preview.is_some() || !online {
+        ui.ctx().data_mut(|d| d.remove::<PendingInvite>(ask_id));
+    }
     let width = ui.available_width().min(360.0);
     egui::Frame::new()
         .fill(t.raised)
@@ -720,6 +782,21 @@ pub fn invite_card(
             ui.label(w::text_bold(head, 10.5, t.text_faint));
             match preview {
                 None => {
+                    let now = std::time::Instant::now();
+                    let pending = ui.ctx().data(|d| d.get_temp::<PendingInvite>(ask_id));
+                    match invite_lookup(online, pending, now) {
+                        InviteLookup::Offline => {
+                            ui.label(w::text(t!("You're offline"), 13.0, t.text_dim));
+                            return;
+                        }
+                        InviteLookup::Wait(delay) => ui.ctx().request_repaint_after(delay),
+                        InviteLookup::Retry if !ui.link(t!("Retry")).clicked() => return,
+                        InviteLookup::Load | InviteLookup::Retry => {
+                            ui.ctx().data_mut(|d| d.insert_temp(ask_id, PendingInvite(now)));
+                            client.send(Command::ResolveGroupInvite { invite: inv.clone() });
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+                        }
+                    }
                     ui.label(w::text(t!("Loading invite…"), 13.0, t.text_dim));
                 }
                 Some(Err(e)) => {
@@ -740,6 +817,13 @@ pub fn invite_card(
                                 if w::button(ui, t, Some(icons::CHAT), t!("Open group"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                     *out_action = Some(Action::OpenGroupChat { group_id: info.group_id, chat_id: (info.chat_id != 0).then_some(info.chat_id) });
                                 }
+                            } else if !online {
+                                ui.label(w::text(t!("You're offline"), 12.0, t.text_dim));
+                            } else if info.expires != 0 && std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .is_ok_and(|now| invite_expired(info.expires, now.as_secs()))
+                            {
+                                ui.label(w::text(t!("Group invite expired"), 12.0, t.text_dim));
                             } else if w::button(ui, t, Some(icons::USER_PLUS), t!("Join group"), w::Kind::Primary, w::Size::Sm).clicked() {
                                 let code = match inv {
                                     GroupInviteRef::Link { code } => Some(code.clone()),
@@ -770,16 +854,29 @@ fn member_list(
     actions: &mut Vec<Action>,
     height: f32,
 ) {
-    w::search_sized(ui, t, &mut ui_state.member_filter, t!("Search members"), ui.available_width(), 28.0);
+    // A query written in another group is not consent to search this one.
+    ui_state.bind_member_filter(state.steam_id, g.id);
+    let edited = ui.push_id(("gc-member-query", state.steam_id, g.id), |ui| {
+        w::search_sized(ui, t, &mut ui_state.member_filter, t!("Search members"), ui.available_width(), 28.0)
+    }).inner.changed();
     ui.add_space(6.0);
     let q = ui_state.member_filter.trim().to_lowercase();
-    if g.virtualized_members && !q.is_empty() && ui_state.last_search.get(&g.id).map(|s| s.as_str()) != Some(&q) {
-        ui_state.last_search.insert(g.id, q.clone());
+    let remote = g.virtualized_members && !q.is_empty() && state.steam_id != 0
+        && state.online() && state.phase == client::state::Phase::LoggedIn;
+    if !remote {
+        ui_state.last_search = None;
+    } else if ui_state.last_search.as_deref() != Some(q.as_str()) && edited {
+        ui_state.last_search = Some(q.clone());
         client.send(Command::SearchGroupMembers { group_id: g.id, query: q.clone() });
     }
     let scroll_h = (height - 40.0).max(40.0);
-    egui::ScrollArea::vertical().id_salt(("gc-members", g.id)).max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
-        if g.virtualized_members && !q.is_empty() {
+    egui::ScrollArea::vertical().id_salt(("gc-members", state.steam_id, g.id)).max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
+        // Continue local filtering after reconnect until the user explicitly resumes.
+        if remote && ui_state.last_search.is_none() && ui.link(t!("Search")).clicked() {
+            ui_state.last_search = Some(q.clone());
+            client.send(Command::SearchGroupMembers { group_id: g.id, query: q.clone() });
+        }
+        if remote && ui_state.last_search.as_deref() == Some(q.as_str()) {
             let results = state.group_member_search.get(&g.id).cloned().unwrap_or_default();
             for p in results {
                 member_row(ui, t, state, g, None, &p, perms, ui_state, actions);
@@ -813,7 +910,7 @@ fn member_list(
             }
             ui.add_space(6.0);
         }
-        if g.virtualized_members {
+        if g.virtualized_members && state.online() {
             ui.label(w::text(t!("Showing {n} members · search for more", n = g.members.len()), 11.5, t.text_faint));
         }
     });
@@ -1227,6 +1324,55 @@ mod tests {
     struct NoSend;
     impl Sender for NoSend {
         fn send(&self, _: Command) {}
+    }
+
+    #[test]
+    fn reading_older_messages_does_not_acknowledge_the_unseen_tail() {
+        assert!(!group_tail_readable(8, 9, 0.0));
+        assert!(!group_tail_readable(9, 9, 50.0));
+        assert!(group_tail_readable(9, 9, 0.0));
+        assert!(group_tail_readable(9, 9, -20.0));
+    }
+
+    #[test]
+    fn invite_lookup_never_polls_or_consumes_offline_open() {
+        let start = std::time::Instant::now();
+        let pending = Some(PendingInvite(start));
+        assert_eq!(invite_lookup(false, None, start), InviteLookup::Offline);
+        assert_eq!(invite_lookup(true, None, start), InviteLookup::Load);
+        assert_eq!(invite_lookup(true, pending, start), InviteLookup::Wait(std::time::Duration::from_secs(30)));
+        assert_eq!(invite_lookup(true, pending, start + std::time::Duration::from_secs(30)), InviteLookup::Retry);
+    }
+
+    #[test]
+    fn group_invite_expiration_respects_unset_deadline() {
+        assert!(!invite_expired(0, 200));
+        assert!(!invite_expired(200, 199));
+        assert!(invite_expired(200, 200));
+        assert!(invite_expired(200, 201));
+    }
+
+    #[test]
+    fn member_search_cannot_follow_a_group_or_owner_switch() {
+        let mut ui = GroupUiState::default();
+        for (owner, group) in [(1, 42), (1, 43), (2, 43)] {
+            ui.bind_member_filter(owner, group);
+            assert!(ui.member_filter.is_empty() && ui.last_search.is_none());
+            ui.member_filter = "玩家".into();
+            ui.last_search = Some("玩家".into());
+            ui.bind_member_filter(owner, group);
+            assert_eq!(ui.member_filter, "玩家");
+            assert_eq!(ui.last_search.as_deref(), Some("玩家"));
+        }
+    }
+
+    #[test]
+    fn group_history_distinguishes_missing_offline_and_empty() {
+        use client::Link;
+        assert_eq!(empty_feed_labels(Link::Online, false).0, t!("Still waiting for chat history"));
+        assert_eq!(empty_feed_labels(Link::Online, true).0, t!("No messages yet"));
+        assert_eq!(empty_feed_labels(Link::Offline, true).0, t!("You're offline"));
+        assert_eq!(empty_feed_labels(Link::Reconnecting { attempt: 1, retry_in: 4 }, false).0, t!("Reconnecting…"));
     }
 
     #[test]

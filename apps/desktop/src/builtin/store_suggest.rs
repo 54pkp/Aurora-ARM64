@@ -102,7 +102,7 @@ impl Suggest {
 
 impl Store {
     // None means pending. Errors stay terminal until the query changes.
-    fn suggestions_for(&mut self, q: &str, now: f64) -> Option<Result<Vec<Item>, ()>> {
+    fn suggestions_for(&mut self, q: &str, now: f64) -> Option<Result<(Vec<Item>, bool), ()>> {
         if self.suggest.prepare(q, now, true) {
             let (api, qq) = (self.api.clone(), q.to_owned());
             self.suggest.slot = Some(self.fetch(async move { api.search(&qq).await }));
@@ -120,6 +120,7 @@ impl Store {
         };
         let mut shown = Vec::new();
         let mut checked = 0;
+        let mut filtered = false;
         for item in items {
             let id = item.app_id;
             if id == 0 {
@@ -139,6 +140,7 @@ impl Store {
                 allowed
             };
             if allowed == Some(false) {
+                filtered = true;
                 continue;
             }
             if allowed == Some(true) {
@@ -157,7 +159,7 @@ impl Store {
                 Some(Err(()))
             };
         }
-        Some(Ok(shown))
+        Some(Ok((shown, filtered)))
     }
 
     pub(super) fn search_box(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, width: f32) {
@@ -230,7 +232,7 @@ impl Store {
         let (items, status) = match answer {
             None => (Vec::new(), t!("Searching…")),
             Some(Err(())) => (Vec::new(), t!("Search failed")),
-            Some(Ok(rows)) => (rows, t!("No games match.")),
+            Some(Ok((rows, filtered))) => (rows, if filtered { t!("Matching games are hidden by your content preferences.") } else { t!("No games match.") }),
         };
         let drift = self.suggest.rows_changed(items.iter().map(|item| item.app_id));
         if !changed && !drift {
@@ -248,7 +250,8 @@ impl Store {
         let pick = if enter {
             Some(self.suggest.sel.unwrap_or(items.len()))
         } else {
-            let (clicked, pressed) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, status, &mut self.suggest.sel);
+            let (clicked, pressed) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, status, &mut self.suggest.sel,
+                down || up || drift);
             self.suggest
                 .pointer_pick(clicked, pressed, ui.input(|i| i.pointer.primary_pressed()), !drift && !changed)
         };
@@ -273,18 +276,29 @@ pub(crate) fn prev_row(sel: Option<usize>) -> Option<usize> {
     sel.and_then(|i| i.checked_sub(1))
 }
 
-/// The dropdown under the Store search box (`anchor`): one row per game, then
+// Reserve the frame, screen inset and gap. On a scaled handheld display the
+// eight results plus the final search row may be taller than the viewport.
+fn suggestion_room(above: f32, below: f32) -> (bool, f32) {
+    let up = below < 160.0 && above > below;
+    let room = if up { above } else { below };
+    (up, (room - 28.0).max(1.0))
+}
+
+/// The dropdown by the Store search box (`anchor`): one row per game, then
 /// "See all results for …". Kept inside the window. Returns a clicked row and
 /// the pressed row so a release cannot activate a replacement suggestion.
-fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, items: &[Item], status: &str, sel: &mut Option<usize>) -> (Option<usize>, Option<usize>) {
+fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, items: &[Item], status: &str, sel: &mut Option<usize>, reveal: bool) -> (Option<usize>, Option<usize>) {
     let screen = ctx.content_rect();
-    let width = anchor.width().max(380.0).min((screen.width() - 16.0).max(200.0));
-    let x = anchor.left().min(screen.right() - width - 8.0).max(screen.left() + 8.0);
+    let (above, height) = suggestion_room(anchor.top() - screen.top(), screen.bottom() - anchor.bottom());
+    let width = anchor.width().max(380.0).min((screen.width() - 30.0).max(160.0));
+    let x = anchor.left().min(screen.right() - width - 22.0).max(screen.left() + 8.0);
+    let target = reveal.then_some(sel.unwrap_or(0));
     let mut clicked = None;
     let mut pressed = None;
     egui::Area::new(egui::Id::unique("store-suggestions"))
         .order(egui::Order::Foreground)
-        .fixed_pos(pos2(x, anchor.bottom() + 6.0))
+        .pivot(if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP })
+        .fixed_pos(pos2(x, if above { anchor.top() - 6.0 } else { anchor.bottom() + 6.0 }))
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(t.surface)
@@ -294,33 +308,39 @@ fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, i
                 .shadow(egui::Shadow { offset: [0, 6], blur: 16, spread: 0, color: egui::Color32::from_black_alpha(90) })
                 .show(ui, |ui| {
                     ui.set_width(width);
-                    w::menu_spacing(ui);
-                    if items.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(w::text(status, 12.5, t.text_faint));
-                        });
-                        ui.add_space(4.0);
-                    }
-                    for (i, item) in items.iter().enumerate() {
-                        let r = suggestion_row(ui, t, item, *sel == Some(i));
+                    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height.min(48.0)).auto_shrink([false, true]).show(ui, |ui| {
+                        w::menu_spacing(ui);
+                        if items.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.label(w::text(status, 12.5, t.text_faint));
+                            });
+                            ui.add_space(4.0);
+                        }
+                        for (i, item) in items.iter().enumerate() {
+                            let r = suggestion_row(ui, t, item, *sel == Some(i));
+                            if target == Some(i) { r.scroll_to_me(None); }
+                            if r.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                                *sel = Some(i);
+                            }
+                            if r.is_pointer_button_down_on() { pressed = Some(i); }
+                            if r.clicked() {
+                                clicked = Some(i);
+                            }
+                        }
+                        let all = items.len();
+                        let label = t!("See all results for “{q}”", q = query);
+                        let fits = ui.painter().layout_no_wrap(label.clone(), w::font_medium(13.5), t.text).size().x + 52.0 <= ui.available_width();
+                        let r = w::menu_row(ui, t, icons::SEARCH, if fits { &label } else { t!("See all results") }, *sel == Some(all));
+                        if target == Some(all) { r.scroll_to_me(None); }
                         if r.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
-                            *sel = Some(i);
+                            *sel = Some(all);
                         }
-                        if r.is_pointer_button_down_on() { pressed = Some(i); }
+                        if r.is_pointer_button_down_on() { pressed = Some(all); }
                         if r.clicked() {
-                            clicked = Some(i);
+                            clicked = Some(all);
                         }
-                    }
-                    let all = items.len();
-                    let r = w::menu_row(ui, t, icons::SEARCH, &t!("See all results for “{q}”", q = query), *sel == Some(all));
-                    if r.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
-                        *sel = Some(all);
-                    }
-                    if r.is_pointer_button_down_on() { pressed = Some(all); }
-                    if r.clicked() {
-                        clicked = Some(all);
-                    }
+                    });
                 });
         });
     (clicked, pressed)
@@ -382,6 +402,14 @@ mod tests {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    #[test]
+    fn small_window_keeps_the_suggestion_list_scrollable() {
+        let (above, h) = suggestion_room(32.0, 280.0);
+        assert!(!above && h + 28.0 <= 280.0 && h < 8.0 * 48.0);
+        let (above, h) = suggestion_room(256.0, 64.0);
+        assert!(above && h + 28.0 <= 256.0 && h >= 48.0);
+    }
+
     #[test]
     fn old_slot_does_not_revive_after_refining_or_returning() {
         let mut s = Suggest::default();

@@ -11,6 +11,8 @@ struct Card {
     app: AppId,
     time: u64,
     ordinal: u32,
+    // Direct invites can target different lobbies in the same second.
+    destination: u64,
     friend: bool,
 }
 
@@ -22,7 +24,19 @@ fn caption(state: &client::State, app: AppId) -> String {
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
     let Some(invite) = invite.filter(|inv| inv.app_id != 0) else { return text.to_owned() };
     let label = caption(state, invite.app_id);
-    if text.trim().is_empty() || text.contains("steam://run/") {
+    if text.contains("steam://run/") {
+        // Keep the surrounding message, but never display launch arguments.
+        let mut body = String::new();
+        let mut rest = text;
+        let mut caption = Some(label.as_str());
+        while let Some((before, link)) = rest.split_once("steam://run/") {
+            body.push_str(before);
+            body.push_str(caption.take().unwrap_or_default());
+            rest = &link[link.find(char::is_whitespace).unwrap_or(link.len())..];
+        }
+        body.push_str(rest);
+        body
+    } else if text.trim().is_empty() {
         label
     } else {
         format!("{text}\n{label}")
@@ -45,7 +59,10 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
             (m.from, m.time, 0, m.invite.as_ref()?)
         }
         ChatTarget::Group(group, room) => {
+            let channel = state.chat_groups.get(&group)?.channel(room)?;
             let m = state.group_messages.get(&(group, room))?.last()?;
+            // A newer channel summary means this cached invite is no longer the tail.
+            if m.time < u64::from(channel.time_last_message) { return None; }
             if m.deleted || m.server_msg.is_some() || (m.group_id, m.chat_id) != (group, room) { return None; }
             (m.from, m.time, m.ordinal, m.invite.as_ref()?)
         }
@@ -57,7 +74,8 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
                 && !matches!(p.state, PersonaState::Offline | PersonaState::Invisible)
                 && !invite.connect.is_empty() && p.join_args().as_deref() == Some(invite.connect.as_str())
         });
-    Some(Card { from, app: invite.app_id, time, ordinal, friend })
+    let destination = crate::builtin::chat_render::invite_tag(&invite.connect);
+    Some(Card { from, app: invite.app_id, time, ordinal, destination, friend })
 }
 
 // Between the input and history so a single Up reaches the row even in a long chat.
@@ -90,6 +108,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invite_keeps_multiline_context_without_launch_arguments() {
+        let state = client::State::default();
+        let invite = GameInvite { app_id: 42, connect: "+connect_lobby 5".into() };
+        let text = format!("等我一下🙂\n{}\n第二行", invite.link());
+        assert_eq!(body(&state, &text, Some(&invite)), format!("等我一下🙂\n{}\n第二行", caption(&state, 42)));
+    }
+
+    #[test]
     fn direct_invite_is_scoped_to_the_sender_and_current_game() {
         let mut state = client::State::default();
         state.phase = client::state::Phase::LoggedIn;
@@ -106,13 +132,22 @@ mod tests {
             invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
             group_invite: None, media: vec![],
         });
-        assert!(latest(&state, target).unwrap().friend);
+        let first = latest(&state, target).unwrap();
+        assert!(first.friend);
         state.personas.get_mut(&2).unwrap().lobby = Some(6);
         assert!(!latest(&state, target).unwrap().friend);
+        // A replacement with the same sender, app, second and action must not inherit focus.
+        let mut next = state.chats.get(&2).unwrap()[0].clone();
+        next.invite.as_mut().unwrap().connect = "+connect_lobby 6".into();
+        state.chats.get_or_default(2).push(next);
+        let second = latest(&state, target).unwrap();
+        assert!(second.friend);
+        let key = |card| Id::unique(("bp-invite", state.steam_id, target, card));
+        assert_ne!(key(first), key(second));
         state.link = client::Link::Offline;
         assert!(latest(&state, target).is_none());
         state.link = client::Link::Online;
-        state.chats.get_or_default(2)[0].from = 1;
+        state.chats.get_or_default(2).last_mut().unwrap().from = 1;
         assert!(latest(&state, target).is_none());
     }
 
@@ -124,6 +159,21 @@ mod tests {
             group_invite: None, deleted: false, server_msg: None,
             reactions: vec![], mentioned_me: false, media: vec![],
         };
+        assert!(visible(&m));
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel {
+                id: 4, time_last_message: 9, ..Default::default()
+            }], ..Default::default()
+        });
+        state.group_messages.get_or_default((3, 4)).push(m.clone());
+        let target = ChatTarget::Group(3, 4);
+        assert!(latest(&state, target).is_some());
+        state.chat_groups.get_mut(&3).unwrap().rooms[0].time_last_message = 10;
+        assert!(latest(&state, target).is_none());
         assert!(visible(&m));
         m.deleted = true;
         assert!(!visible(&m));

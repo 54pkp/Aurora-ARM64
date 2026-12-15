@@ -19,6 +19,7 @@ pub(super) struct Editor {
     since: Option<f64>,
     closed: bool,
     submit: bool,
+    too_long: bool,
     // Only advanced by the fixed demo destination in a virtual session.
     exercise: Option<u8>,
     budget: u8,
@@ -33,10 +34,26 @@ impl Editor {
             since: None,
             closed: false,
             submit: false,
+            too_long: false,
             exercise: None,
             budget: 0,
         }
     }
+    fn discard_draft(&mut self) {
+        self.draft = String::new();
+        self.osk = OskState::game_draft();
+        self.osk.discard_presses();
+        self.too_long = false;
+        self.submit = false;
+        self.exercise = None;
+        self.budget = 0;
+    }
+
+    fn cancel(&mut self) {
+        self.discard_draft();
+        self.closed = true;
+    }
+
     pub(super) fn change(&mut self, status: Status) {
         if self.status == status {
             return;
@@ -45,10 +62,7 @@ impl Editor {
         if self.status == Status::Active && status != Status::Active {
             // The new field must not see the previous field's draft, even
             // momentarily, and must not inherit a pending button release.
-            self.draft.clear();
-            self.osk.reset_focus();
-            self.submit = false;
-            self.exercise = None;
+            self.discard_draft();
         }
         self.status = status;
         self.closed |= status == Status::Lost;
@@ -79,6 +93,37 @@ impl Editor {
         } else {
             None
         }
+    }
+
+    fn apply_actions(&mut self, actions: &[osk::OverlayAction]) -> bool {
+        use osk::OverlayAction::Char;
+        const MAX_CHARS: usize = 1000;
+        // A selected word arrives as a run of characters. Never insert a prefix.
+        if !actions.is_empty() && actions.iter().all(|a| matches!(a, Char(_))) {
+            let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+            if used + actions.len() > MAX_CHARS {
+                self.too_long = true;
+                return true;
+            }
+        }
+        let mut repaint = false;
+        for &action in actions {
+            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(MAX_CHARS), false);
+            if result.hide {
+                self.cancel();
+                break;
+            }
+            if result.changed {
+                self.too_long = false;
+                repaint = true;
+            }
+            if result.submitted && !self.too_long && !self.draft.is_empty() {
+                self.submit = true;
+                self.closed = true;
+                break;
+            }
+        }
+        repaint
     }
 
     pub(super) fn preview(&mut self, finish: bool) {
@@ -140,7 +185,8 @@ impl Editor {
                     .iter()
                     .any(|k| matches!(k, Press::B | Press::ToggleOsk | Press::Guide | Press::QuickAccess))
             {
-                self.closed = true;
+                keys.clear();
+                self.cancel();
                 return;
             }
             keys.clear();
@@ -180,7 +226,7 @@ impl Editor {
         let mut input = OskInput::default();
         for press in keys.drain(..) {
             if matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
-                self.closed = true;
+                self.cancel();
                 return;
             }
             input.handle_press(press, false);
@@ -195,7 +241,7 @@ impl Editor {
             p,
             pos2(box_.left() + 30.0 * s, box_.center().y),
             Align2::LEFT_CENTER,
-            t!("Game keyboard"),
+            if self.too_long { t!("Text too long") } else { t!("Game keyboard") },
             w::font_semibold(24.0 * s),
             t.text,
             box_.width() * 0.30,
@@ -217,20 +263,9 @@ impl Editor {
             self.osk.caret,
             self.osk.selected_all,
         );
-        for action in osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input) {
-            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(1000), false);
-            if result.hide {
-                self.closed = true;
-                break;
-            }
-            if result.submitted && !self.draft.is_empty() {
-                self.submit = true;
-                self.closed = true;
-                break;
-            }
-            if result.changed {
-                ui.ctx().request_repaint();
-            }
+        let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
+        if self.apply_actions(&actions) {
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -238,6 +273,36 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_word_limit_rejects_partial_name_and_allows_correction() {
+        use osk::OverlayAction::{Backspace, Char, Submit};
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.draft = "甲".repeat(999);
+        e.osk.caret = 999;
+        let word = [Char('你'), Char('好')];
+        assert!(e.apply_actions(&word));
+        assert!(e.too_long && e.draft.chars().count() == 999);
+        e.apply_actions(&[Submit]);
+        assert!(!e.closed && e.take_submission().is_none());
+        e.apply_actions(&[Backspace]);
+        e.apply_actions(&word);
+        e.apply_actions(&[Submit]);
+        assert!(e.take_submission().unwrap().ends_with("你好"));
+    }
+
+    #[test]
+    fn cancelling_game_name_drops_draft_before_the_layer_retires() {
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.draft = "玩家".into();
+        e.osk.caret = 2;
+        e.apply_actions(&[osk::OverlayAction::Hide]);
+        assert!(e.closed && e.draft.is_empty() && e.take_submission().is_none());
+        assert_eq!(e.osk.caret, 0);
+    }
+
     #[test]
     fn draft_is_never_replayed_on_field_change_or_after_delivery() {
         for state in [Status::Protected, Status::Busy, Status::Lost, Status::Unsupported] {

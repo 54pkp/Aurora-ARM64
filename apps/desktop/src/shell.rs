@@ -496,7 +496,7 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
                                 app.friends_window.group_ui.chat_id = default_ch;
                                 if let Some(cid) = default_ch {
                                     app.client.send(Command::LoadGroupHistory { group_id: gid, chat_id: cid, before: None });
-                                    actions.push(Action::MarkGroupRead { group_id: gid, chat_id: cid });
+                                    // The focused feed acknowledges only after the latest message is visible.
                                 }
                             }
                         }

@@ -130,10 +130,22 @@ impl Store {
                     Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
                     Some(Ok(result)) => {
                         let (items, total) = result.as_ref();
+                        let page_has_rows = !items.is_empty();
                         let owned = |id: &AppId| self.owned.contains(id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
                         ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
                         ui.add_space(8.0);
+                        if items.is_empty() {
+                            let message = if page_has_rows {
+                                t!("You own all games on this page. Turn off “Hide games I own” to see them.")
+                            } else if *total == 0 {
+                                t!("Try changing or clearing your filters.")
+                            } else {
+                                t!("No results on this page.")
+                            };
+                            ui.add(egui::Label::new(w::text(message, 14.0, t.text_dim)).wrap());
+                            ui.add_space(8.0);
+                        }
                         for it in &items {
                             if self.result_row(ui, t, ctx, it, None) {
                                 self.open(View::App(it.app_id));
@@ -817,8 +829,7 @@ impl Store {
     }
 
     pub(crate) fn cart_label(line: &model::CartLine, titles: &std::collections::HashMap<u32, String>) -> String {
-        let name = titles.get(&line.package_id).filter(|n| !n.is_empty()).cloned()
-            .unwrap_or_else(|| if line.package_id == 0 { t!("Cart item").to_string() } else { t!("Package {id}", id = line.package_id) });
+        let name = package_title(line.package_id, titles.get(&line.package_id).map(String::as_str));
         if line.is_gift { format!("{name} · {}", t!("This is a gift")) } else { name }
     }
 
@@ -881,6 +892,7 @@ impl Store {
         let mut acts = Vec::new();
         for l in &lines {
             let (name, art, app) = names.iter().find(|n| n.0 == l.package_id).map(|n| (n.1.clone(), n.2.clone(), n.3)).unwrap_or_else(|| (String::new(), String::new(), 0));
+            let name = package_title(l.package_id, Some(&name));
             let owned = app != 0 && self.owned.contains(&app);
             let same: Vec<model::CartLine> = lines.iter().filter(|x| x.package_id == l.package_id).cloned().collect();
             if let Some(a) = cart_row(ui, t, ctx, l, &same, &name, &art, None, owned) {
@@ -967,7 +979,7 @@ impl Store {
         }
         let mut close = false;
         let mut acts = Vec::new();
-        ui::widgets::modal(ui.ctx(), egui::Id::unique("cart-popup")).show(ui.ctx(), |ui| {
+        let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("cart-popup", ctx.state.steam_id, pop.package))).show(ui.ctx(), |ui| {
             ui.set_width(620.0);
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("In cart"), 20.0, t.text));
@@ -1000,7 +1012,7 @@ impl Store {
                 });
             });
         });
-        if close {
+        if close || modal.should_close() {
             self.cart_popup = None;
         } else if let Some(a) = acts.into_iter().next() {
             self.cart_act(ctx, a, pop.app, pop.package, &pop.name);
@@ -1041,7 +1053,7 @@ impl Store {
         let Some(g) = &mut self.gift else { return };
         let mut close = false;
         let mut send = None;
-        ui::widgets::modal(ui.ctx(), egui::Id::unique(("gift", g.package))).show(ui.ctx(), |ui| {
+        let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("gift", ctx.state.steam_id, g.package, g.line))).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(w::text_bold(t!("Buy {name} as a gift", name = g.name), 19.0, t.text));
             ui.label(w::text(t!("Pick a friend. The gift goes into your cart and is delivered after checkout."), 13.0, t.text_dim));
@@ -1069,7 +1081,7 @@ impl Store {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         // A friend Steam hasn't sent a name for yet shows their SteamID.
                         let unnamed = p.name.is_empty() || p.name.chars().all(|c| c.is_ascii_digit());
-                        let name = if unnamed { t!("Friend {id}", id = p.steam_id) } else { p.name.clone() };
+                        let name = gift_recipient(p.steam_id, &p.name);
                         ui.add(egui::Label::new(w::text_medium(name, 14.0, if unnamed { t.text_dim } else { t.text })).truncate());
                         ui.add(egui::Label::new(w::text(crate::shell::status_text(ctx.state, p), 12.0, crate::shell::status_color(t, p))).truncate());
                     });
@@ -1084,7 +1096,7 @@ impl Store {
             ui.add_space(8.0);
             // Can Steam deliver it to them? (Regional price rule.)
             if let Some(to) = g.to {
-                let name = ctx.state.persona(to).name;
+                let name = gift_recipient(to, &ctx.state.persona(to).name);
                 let line = match g.checks.get(&to).and_then(snapshot) {
                     None => (icons::CLOCK, t!("Checking whether Steam allows this gift in {name}'s region…", name = name), t.text_dim),
                     Some(Err(_)) => (icons::INFO, t!("Couldn't check {name}'s region. Steam decides at checkout.", name = name), t.text_dim),
@@ -1107,6 +1119,8 @@ impl Store {
                 }
             });
         });
+        // Dismissing the top modal wins over any row action from this frame.
+        close |= modal.should_close();
         if !close && let Some((package, to)) = send && let Some(ticket) = self.begin_cart_edit(ctx) {
             match self.gift.as_ref().and_then(|g| g.line) {
                 Some(line) => ctx.send(Command::CartModify { line_item_id: line, gift: true, gift_to: Some(to), ticket }),
@@ -1212,6 +1226,16 @@ fn chart(ui: &mut Ui, t: &Theme, pts: &[(u64, f64)], currency: &str) {
     let _ = Color32::TRANSPARENT;
 }
 
+// The persona can be absent or share a display name with another friend.
+fn gift_recipient(id: SteamId, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name == id.to_string() {
+        t!("Friend {id}", id = id)
+    } else {
+        format!("{name} (#{id})")
+    }
+}
+
 /// The region check, in words: (icon, text, color).
 fn gift_line(t: &Theme, c: &store::gift::GiftCheck, name: &str) -> (&'static str, String, egui::Color32) {
     use store::gift::Verdict;
@@ -1239,6 +1263,14 @@ pub struct CartPopup {
     /// (price, original price, discount %) as shown on the game page.
     pub price: Option<(String, Option<String>, u8)>,
     pub owned: bool,
+}
+
+fn package_title(id: u32, title: Option<&str>) -> String {
+    match title.map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ if id != 0 => t!("Package {id}", id = id),
+        _ => t!("Cart item").to_owned(),
+    }
 }
 
 // A second explicit press must refer to the same live cart. A cancel,
@@ -1324,7 +1356,8 @@ fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[mode
                     ui.horizontal(|ui| {
                         match to {
                             Some(id) => {
-                                ui.label(w::text(format!("{}  {}", icons::USER, t!("For {name}", name = ctx.state.persona(id).name)), 12.5, t.accent));
+                                let name = gift_recipient(id, &ctx.state.persona(id).name);
+                                ui.add(egui::Label::new(w::text(format!("{}  {}", icons::USER, t!("For {name}", name = name)), 12.5, t.accent)).wrap());
                                 if ui.link(w::text(t!("Change"), 12.5, t.text_dim)).clicked() {
                                     act = Some(CartAct::ChooseFriend(l.line_item_id));
                                 }

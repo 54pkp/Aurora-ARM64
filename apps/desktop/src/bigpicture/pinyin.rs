@@ -164,7 +164,22 @@ impl Pinyin {
         let mut code = String::with_capacity(self.raw.len() + 1);
         code.push('~'); // separate index for initials and incomplete input
         let mut ends = [0; MAX_INPUT + 1];
-        for (i, b) in self.raw.bytes().enumerate() {
+        // The keyboard advertises v = ü. After j/q/x/y the dictionary uses
+        // u instead. Keep the typed spelling for display, deletion and fallback.
+        let normalized: String;
+        let raw = if self.raw.contains('v') {
+            normalized = self.raw.char_indices().map(|(i, c)| {
+                if c == 'v' && i > 0 && matches!(self.raw.as_bytes()[i - 1], b'j' | b'q' | b'x' | b'y') {
+                    'u'
+                } else {
+                    c
+                }
+            }).collect();
+            normalized.as_str()
+        } else {
+            self.raw.as_str()
+        };
+        for (i, b) in raw.bytes().enumerate() {
             if b != b'\'' {
                 code.push(b as char);
             }
@@ -180,7 +195,7 @@ impl Pinyin {
                 if n + 1 == code.len() { initials.take() } else { None }
             });
             let Some(matches) = matches else { continue };
-            let spelling = self.raw[..end].trim_end_matches('\'');
+            let spelling = raw[..end].trim_end_matches('\'');
             for word in matches.split_ascii_whitespace() {
                 if (spelling.len() == n || matches_syllables(spelling, word)) && !self.words.contains(&word) {
                     self.words.push(word);
@@ -198,18 +213,17 @@ impl Pinyin {
                 }
             }
         }
-        self.prefer_complete_tail();
+        self.prefer_complete_tail(&code[1..]);
     }
 
     // Keep all alternatives and their offsets together. Move only the
     // longest prefix group whose remainder can still be typed in full.
-    fn prefer_complete_tail(&mut self) {
+    fn prefer_complete_tail(&mut self, spelling: &str) {
         let Some(&first) = self.consumed.first() else { return };
-        if first as usize == self.raw.len() || self.consumed.last() == Some(&first) {
-            return;
-        }
-        // The user has explicitly chosen syllable boundaries.
-        if self.raw.contains('\'') {
+        // Only the first unseparated group is ambiguous. A later separator
+        // must not undo its segmentation (youxinicheng + 'xiugai).
+        let len = self.raw.find('\'').unwrap_or(self.raw.len());
+        if first as usize >= len || self.consumed.last() == Some(&first) {
             return;
         }
 
@@ -217,7 +231,6 @@ impl Pinyin {
         // ordinary vowel-bearing readings here: accepting standalone "ng"
         // would wrongly justify splitting gengxin as g + e + ng + xin.
         let mut complete = [false; MAX_INPUT + 1];
-        let len = self.raw.len();
         complete[len] = true;
         let shortest = *self.consumed.last().unwrap() as usize;
         for i in (shortest..len).rev() {
@@ -225,7 +238,7 @@ impl Pinyin {
                 if !complete[j] {
                     return false;
                 }
-                let part = &self.raw[i..j];
+                let part = &spelling[i..j];
                 part.bytes().any(|b| b"aeiouv".contains(&b)) && lookup(part).is_some()
             });
             if i == first as usize && complete[i] {
@@ -266,6 +279,21 @@ mod tests {
             assert_eq!(ime.commit(0), Some(text), "{code}");
             assert!(ime.is_empty());
         }
+    }
+
+    #[test]
+    fn keyboard_v_uses_standard_umlaut_spellings_without_rewriting_preedit() {
+        for (raw, word) in [("jvese", "角色"), ("qvyv", "区域"), ("xve'xi", "学习"), ("yinyve", "音乐")] {
+            let mut ime = compose(raw);
+            assert_eq!(ime.preedit(), raw);
+            assert_eq!(ime.commit(0), Some(word), "{raw}");
+            assert!(ime.is_empty());
+        }
+        let mut ime = compose("xvehuanv");
+        assert_eq!(ime.commit(0), Some("雪花"));
+        assert_eq!(ime.preedit(), "nv");
+        assert_eq!(ime.commit(0), Some("女"));
+        assert_eq!(compose("lvxing").commit(0), Some("旅行"));
     }
 
     #[test]
@@ -403,6 +431,17 @@ mod tests {
         }
         assert_eq!(ime.commit(index % PAGE_SIZE), Some("有心"));
         assert_eq!(ime.preedit(), "icheng");
+    }
+
+    #[test]
+    fn later_separator_preserves_the_first_complete_phrase() {
+        let mut ime = compose("youxinicheng'xiugai");
+        assert_eq!(ime.commit(0), Some("游戏"));
+        assert_eq!(ime.preedit(), "nicheng'xiugai");
+        assert_eq!(ime.commit(0), Some("昵称"));
+        assert_eq!(ime.commit(0), Some("修改"));
+        assert!(ime.is_empty());
+        assert_eq!(compose("youxin'icheng").commit(0), Some("有心"));
     }
 
     #[test]
