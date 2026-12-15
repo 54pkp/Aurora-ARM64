@@ -3101,3 +3101,5 @@
 "Required for {name}. Aurora asks each time before opening the official Steam client." = "Requis pour {name}. Aurora demande toujours votre accord avant d’ouvrir le client Steam officiel."
 "Cannot safely identify this game for closing. Exit from inside the game." = "Impossible d’identifier le jeu à fermer avec certitude. Quittez-le depuis son menu."
 "Could not close the verified game processes. Exit from inside the game." = "Impossible de fermer les processus vérifiés du jeu. Quittez-le depuis son menu."
+"On (global sync off)" = "Oui (synchronisation globale désactivée)"
+"Automatic Steam Cloud sync is off in Settings." = "La synchronisation automatique du Steam Cloud est désactivée dans les paramètres."

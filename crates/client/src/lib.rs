@@ -138,6 +138,9 @@ pub enum Command {
     SkipShaderCompile { app_id: AppId },
     /// Where Steam keeps `userdata`, and games with Steam Cloud turned off.
     CloudSettings { steam_root: Option<PathBuf>, disabled: Vec<AppId> },
+    /// Complete settings for the current account. Global off applies to future
+    /// library entries too and never discards per-title exclusions.
+    CloudPreferences { account: SteamId, steam_root: Option<PathBuf>, enabled: bool, disabled: Vec<AppId> },
     /// Sync a game's saves now. Conflicts listed in `keep_local` are uploaded,
     /// in `keep_cloud` downloaded. `then_launch` starts the game afterwards.
     CloudSync { app_id: AppId, install_dir: PathBuf, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String>, then_launch: Option<LaunchArgs> },
@@ -421,6 +424,7 @@ impl std::fmt::Debug for Command {
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::ResolveSteamHandoff { app_id, request_id, allow } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
             Command::SkipShaderCompile { app_id } => f.debug_struct("SkipShaderCompile").field("app_id", app_id).finish(),
+            Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),

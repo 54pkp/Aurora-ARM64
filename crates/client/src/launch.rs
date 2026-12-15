@@ -506,15 +506,24 @@ pub struct LaunchArgs {
     /// Per-game Steam Input override (`0` = default, `1` = enable, `2` = disable).
     #[serde(default)]
     pub controller: u8,
+    /// Explicit conflict-dialog choice for this launch only. Never load this
+    /// from disk, links, or saved launch arguments.
+    #[serde(skip)]
+    pub(crate) skip_cloud_upload: bool,
 }
 
 impl LaunchArgs {
+    pub fn without_automatic_cloud(mut self) -> Self {
+        self.skip_cloud_upload = true;
+        self
+    }
+
     pub fn user(user: impl Into<String>) -> Self {
-        Self { user: user.into(), connect: String::new(), controller: 0 }
+        Self { user: user.into(), ..Self::default() }
     }
 
     pub fn connect(connect: impl Into<String>) -> Self {
-        Self { user: String::new(), connect: connect.into(), controller: 0 }
+        Self { connect: connect.into(), ..Self::default() }
     }
 
     pub fn with_controller(mut self, controller: u8) -> Self {
@@ -4460,7 +4469,7 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             "-mono-assembly-path=/tmp/evil".into(),
             "+exec autoexec.cfg".into(),
         ] {
-            let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), controller: 0 };
+            let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), ..LaunchArgs::default() };
             assert!(spawn(&test_app, &dir, &args, None).is_err(), "spawn must fail closed for {payload}");
             assert!(spawn_with_steamclient(&test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false).is_err());
             assert!(run_through_steam(480, &args, 1, false, || {}).unwrap_err().contains("refusing launch"));
@@ -4481,7 +4490,7 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         let ok_args = LaunchArgs {
             user,
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
-            controller: 0,
+            ..LaunchArgs::default()
         };
         let mut child = spawn(&test_app, &dir, &ok_args, None).unwrap();
         assert!(child.wait().unwrap().success());

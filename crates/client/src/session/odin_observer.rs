@@ -136,7 +136,7 @@ impl Probe {
         serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
     }
 
-    fn windows(&mut self, scope: Scope) -> Option<Windows> {
+    fn windows(&mut self, scope: Scope, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>) -> Option<Windows> {
         if scope == Scope::Empty && !self.views.known() {
             return Some(Windows::Empty);
         }
@@ -161,14 +161,22 @@ impl Probe {
                 return false;
             };
             path.metadata().is_ok_and(|m| m.uid() == self.uid)
-                && owned_path(&raw, &self.unit).is_some_and(|p| Path::new("/sys/fs/cgroup").join(p) == self.dir)
+                && group(pid, &raw, &self.unit).as_deref() == Some(self.dir.as_path())
                 && !["conhost.exe", "wineconsole.exe", "wineboot.exe", "systemd-run"]
                     .iter()
                     .any(|s| name.trim_end().eq_ignore_ascii_case(s))
         }))
     }
 
-    pub(super) fn wait(mut self, mut child: Child, stop: &AtomicBool, tx: &LaunchTx) {
+    pub(super) fn wait(self, child: Child, stop: &AtomicBool, tx: &LaunchTx) {
+        self.wait_with(child, stop, tx, |_, raw, unit| {
+            owned_path(raw, unit).map(|p| Path::new("/sys/fs/cgroup").join(p))
+        });
+    }
+
+    // Only the procfs-to-cgroup mapping for a window is substituted in
+    // tests. The process, IPC credentials, pinned identity and FIFO are real.
+    fn wait_with(mut self, mut child: Child, stop: &AtomicBool, tx: &LaunchTx, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
         let start = Instant::now();
         let mut state = State::default();
         let mut warned = false;
@@ -208,7 +216,7 @@ impl Probe {
                 // Once confirmed the kernel owns liveness. Do not query
                 // Sway every second while a detached game is running.
                 Scope::Active if state.started() && !just_exited => Windows::Other,
-                _ => self.windows(scope).unwrap_or(Windows::Unknown),
+                _ => self.windows(scope, &group).unwrap_or(Windows::Unknown),
             };
             // Sway may respond after the launching scope has disappeared or
             // been replaced. Never confirm a different incarnation.
@@ -265,3 +273,6 @@ impl Probe {
         }
     }
 }
+
+#[cfg(test)]
+mod integration;

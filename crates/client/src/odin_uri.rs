@@ -3,7 +3,9 @@
 //! decision. A home override, portal, D-Bus service or direct exec can bypass it.
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 

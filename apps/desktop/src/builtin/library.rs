@@ -558,6 +558,8 @@ impl Extension for Library {
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
             client::Event::LoggedOut { .. } => {
+                self.cloud_hold = None;
+                self.cloud_checked.clear();
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
@@ -618,7 +620,9 @@ impl Extension for Library {
             client::Event::CloudReport { report, held_launch } => {
                 let name = ctx.state.app_name(report.app_id).unwrap_or_default().to_string();
                 if let Some(args) = held_launch {
-                    self.cloud_hold = Some(CloudHold { app: report.app_id, args: args.clone(), report: report.clone() });
+                    if self.cloud_enabled(report.app_id) {
+                        self.cloud_hold = Some(CloudHold { app: report.app_id, args: args.clone(), report: report.clone() });
+                    }
                 } else if report.uploaded > 0 {
                     ctx.toast(t!("{name}: saves uploaded to Steam Cloud", name = name));
                 } else if report.downloaded > 0 {
@@ -847,16 +851,22 @@ impl Library {
 
     /// Tell the client where Steam's `userdata` is and which games have
     /// Steam Cloud turned off.
-    pub(super) fn send_cloud_settings(&self, ctx: &Ctx) {
-        // Settings → Cloud can turn it off for every game.
-        let all_off = self.flags.as_ref().is_some_and(|f| !f.lock().unwrap().cloud);
-        let disabled = if all_off {
-            ctx.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default()
-        } else {
-            self.games.iter().filter(|(_, s)| s.cloud_off).map(|(id, _)| *id).collect()
-        };
-        let root = Some(ctx.local.steam_root.clone()).filter(|p| !p.as_os_str().is_empty());
-        ctx.send(Command::CloudSettings { steam_root: root, disabled });
+    pub(crate) fn send_cloud_settings(&mut self, ctx: &Ctx) {
+        let enabled = self.cloud_global();
+        let disabled = self.games.iter().filter(|(_, s)| s.cloud_off).map(|(id, _)| *id).collect();
+        let steam_root = Some(ctx.local.steam_root.clone()).filter(|p| !p.as_os_str().is_empty());
+        if self.cloud_hold.as_ref().is_some_and(|hold| !self.cloud_enabled(hold.app)) {
+            self.cloud_hold = None;
+        }
+        ctx.send(Command::CloudPreferences { account: ctx.state.steam_id, steam_root, enabled, disabled });
+    }
+
+    fn cloud_global(&self) -> bool {
+        self.flags.as_ref().is_none_or(|flags| flags.lock().is_ok_and(|f| f.cloud))
+    }
+
+    fn cloud_enabled(&self, id: AppId) -> bool {
+        self.cloud_global() && !self.games.get(&id).is_some_and(|s| s.cloud_off)
     }
 
     /// Favorites, Hidden and the collections as Steam ids → contents. Gives
@@ -1065,7 +1075,7 @@ impl Library {
         match choice {
             1 => ctx.send(Command::CloudSync { app_id: app, install_dir: dir, mode: client::cloud::Mode::Sync, keep_local: vec![], keep_cloud: names, then_launch: Some(hold.args) }),
             2 => ctx.send(Command::CloudSync { app_id: app, install_dir: dir, mode: client::cloud::Mode::Sync, keep_local: names, keep_cloud: vec![], then_launch: Some(hold.args) }),
-            3 => ctx.send(Command::LaunchWithoutCloud { app_id: app, install_dir: dir, args: hold.args }),
+            3 => ctx.send(Command::LaunchWithoutCloud { app_id: app, install_dir: dir, args: hold.args.without_automatic_cloud() }),
             _ => {}
         }
     }
@@ -2905,7 +2915,9 @@ impl Library {
                         let more = w::icon_button(ui, t, icons::DOTS, t!("Manage"), false, 0);
                         egui::Popup::menu(&more).width(240.0).show(|ui| self.manage_menu(ui, t, ctx, id, installed.as_ref()));
                         ctx.game_actions(id, ui);
-                        crate::offline_ui::cloud_pending(ui, t, ctx.state, id);
+                        if self.cloud_enabled(id) && owned.as_ref().is_some_and(|game| game.cloud.is_some()) {
+                            crate::offline_ui::cloud_pending(ui, t, ctx.state, id);
+                        }
                     });
                 });
             });

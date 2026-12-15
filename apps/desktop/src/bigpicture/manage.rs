@@ -243,7 +243,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
+        let global_on = f.app.prefs.cloud;
+        let cloud_on = !snap.cloud_off;
         if let Some(g) = &installed
+            && global_on && cloud_on
             && !f.app.demo
             && f.app.state.online()
             && !bp.manage.cloud_checked
@@ -262,7 +265,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         }
         let report = f.app.state.cloud.get(&id).cloned();
         let syncing = f.app.state.cloud_syncing.contains(&id);
-        let cloud_on = !snap.cloud_off;
         if compact_row(
             bp,
             ui,
@@ -271,7 +273,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
             icons::CLOUD_CHECK,
             t!("Keep saves in sync with Steam Cloud"),
-            if cloud_on { t!("On") } else { t!("Off") },
+            if !cloud_on { t!("Off") } else if !global_on { t!("On (global sync off)") } else { t!("On") },
         )
         .activated
         {
@@ -281,7 +283,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
 
         let quota = report.as_ref().map(|r| r.quota_bytes).filter(|q| *q > 0).unwrap_or(cloud_cfg.quota);
         let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "—".into());
-        let summary = if let Some(r) = &report {
+        let summary = if !global_on {
+            t!("Automatic Steam Cloud sync is off in Settings.").to_string()
+        } else if let Some(r) = &report {
             if !r.conflicts.is_empty() {
                 t!("{n} files changed both here and in the cloud", n = r.conflicts.len())
             } else {

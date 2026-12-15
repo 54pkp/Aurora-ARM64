@@ -203,7 +203,8 @@ impl Library {
         let Some(cfg) = owned.and_then(|o| o.cloud.clone()) else { return };
         // Usage comes from a look-only check, once per window.
         if let Some(g) = installed {
-            if !ctx.state.cloud.contains_key(&app) && !ctx.state.cloud_syncing.contains(&app) && self.cloud_checked.insert(app) {
+            if self.cloud_enabled(app) && ctx.state.online() && !ctx.state.cloud.contains_key(&app)
+                && !ctx.state.cloud_syncing.contains(&app) && self.cloud_checked.insert(app) {
                 ctx.send(Command::CloudSync { app_id: app, install_dir: g.install_dir.clone(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             }
         }
@@ -211,7 +212,12 @@ impl Library {
         let syncing = ctx.state.cloud_syncing.contains(&app);
         let mut changed = false;
         ui.label(w::text_semibold(t!("Cloud saves"), 16.0, t.text));
-        ui.label(w::text(t!("Steam Cloud keeps your game data the same on every PC."), 12.5, t.text_dim));
+        let description = if self.cloud_global() {
+            t!("Steam Cloud keeps your game data the same on every PC.")
+        } else {
+            t!("Automatic Steam Cloud sync is off in Settings.")
+        };
+        ui.label(w::text(description, 12.5, t.text_dim));
         ui.add_space(6.0);
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());

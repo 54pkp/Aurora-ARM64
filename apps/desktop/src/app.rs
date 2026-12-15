@@ -1637,7 +1637,15 @@ impl eframe::App for SteamApp {
             }
             if self.prefs.cloud != f.cloud {
                 self.prefs.cloud = f.cloud;
-                self.client.send(Command::CloudSettings { steam_root: Some(self.local.steam_root.clone()), disabled: if f.cloud { vec![] } else { self.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default() } });
+                // The library owns the per-game switches. Re-enabling the
+                // global option must not erase individual opt-outs.
+                let env = Env {
+                    state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                    zoom: self.prefs.zoom, client: &self.client, actions: &mut actions,
+                };
+                self.registry.with_ext::<crate::builtin::library::Library, _>(
+                    "library", env, |lib, cx| lib.send_cloud_settings(cx),
+                );
             }
         }
         self.sync_client_preferences(false);
