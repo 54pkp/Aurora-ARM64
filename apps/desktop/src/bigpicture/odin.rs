@@ -283,6 +283,10 @@ impl Drawer {
                 Ok(Message::Text(status)) => {
                     if let Some(editor) = &mut self.editor {
                         editor.change(status);
+                        // A suspended output may never grant another frame to retire the keyboard.
+                        if status == odin_layer::text::Status::Lost {
+                            self.close(None);
+                        }
                         self.dirty = true;
                     }
                 }
