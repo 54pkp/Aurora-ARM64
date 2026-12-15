@@ -128,6 +128,27 @@ def panel_probe():
 
 
 class PanelComparison(unittest.TestCase):
+    def test_legacy_outside_loss_is_inferred_but_peak_is_unknown(self):
+        result = compare([json.loads(PANEL.read_bytes())])
+        trial, = [r for r in rows(result) if r["phases"]["resumed"]["submitted"] == 214
+                  and r["phases"]["resumed"]["presented"] == 213]
+        p = trial["pacing"]
+        self.assertEqual(trial["phases"]["resumed"]["discarded"], 1)
+        self.assertEqual((p["discarded_outside_stable"], p["timed_out_outside_stable"]), (5, 0))
+        self.assertEqual(p["outside_losses_derived_runs"], 1)
+        self.assertIsNone(p["long"])
+        self.assertIsNone(p["max_interval_ms"])
+        self.assertIn("5/0（推算）", render(result))
+
+    def test_raw_timing_is_panel_only_and_sanitized(self):
+        mode = dict(width=1080, height=1920, htotal=1250, vtotal=2000,
+                    clock_khz=300410, refresh_mhz=120164)
+        raw = panel_probe()
+        raw["panel_timing"] = dict(mode, time_ns="private-marker")
+        self.assertEqual(compare([raw])["groups"][0]["conditions"]["panel_timing"], mode)
+        with self.assertRaises(ValueError):
+            compare([dict(virtual_probe(), panel_timing=mode)])
+
     def test_failed_trial_is_not_a_compositor_score(self):
         result = compare([json.loads(PANEL.read_bytes())])
         scores = rows(result)
@@ -531,6 +552,84 @@ class SyntheticComparison(unittest.TestCase):
                     planes_columns=["id", "format", "kms_rotation", "modifier", "width",
                                     "height", "dst_width", "dst_height"],
                     comparison=PROTOCOL.copy(), runs=[trial])
+
+    def test_distinguish_unresolved_and_reported_losses(self):
+        doc = self.panel()
+        r = doc["runs"][0]
+        r["totals"].update(submitted=182, timed_out=1, discarded=1)
+        r["phases"]["resumed"]["submitted"] += 1
+        p = rows(compare([doc]))[0]["pacing"]
+        self.assertEqual(p["losses_outside_stable"], 1)
+        self.assertIsNone(p["discarded_outside_stable"])
+        self.assertIsNone(p["timed_out_outside_stable"])
+        r["pacing"] = dict(discarded_outside_stable=0, timed_out_outside_stable=1)
+        row = rows(compare([doc]))[0]
+        self.assertEqual(row["phases"]["resumed"]["discarded"], 1)
+        self.assertEqual(row["pacing"]["outside_losses_derived_runs"], 0)
+        r["phases"]["resumed"]["timed_out"] = 1
+        with self.assertRaises(ValueError):
+            compare([doc])
+
+    def test_inflight_is_not_post_close_submission(self):
+        doc = self.panel()
+        r = doc["runs"][0]
+        r.update(first_zero_by_present_after_close_ms=0, first_inflight_zero_after_close_ms=0,
+                 zero_copy_interruption=True, hz=120)
+        row = rows(compare([doc]))[0]
+        self.assertEqual(row["first_inflight_zero_after_close_ms"], 0)
+        self.assertIsNone(row["first_zero_after_close_ms"])
+        self.assertEqual(row["zero_copy_interruption_runs"], 1)
+        r.update(first_zero_after_close_ms=5, sustained_zero_after_close_ms=9,
+                 paced_zero_after_close_ms=14)
+        row = rows(compare([doc]))[0]
+        self.assertEqual(row["paced_zero_after_close_ms"], 14)
+        self.assertEqual(row["recovered_runs"], 1)
+        for key, bad in (("first_inflight_zero_after_close_ms", 1),
+                         ("paced_zero_after_close_ms", 8), ("zero_copy_interruption", False),
+                         ("hz", 60)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare([dict(doc, runs=[dict(r, **{key: bad})])])
+
+    def test_whole_pacing_requires_whole_evidence(self):
+        doc = self.panel()
+        r = doc["runs"][0]
+        for p in r["phases"].values():
+            p.update(max_interval_ms=11, discarded=0, timed_out=0)
+        r["pacing"] = dict(intervals=179, long=1, long_outside_stable=1, max_interval_ms=20,
+                           interval_ms=[8, 9, 11], long_events=[{"present_ns": "private-marker"}])
+        result = compare([doc])
+        p = rows(result)[0]["pacing"]
+        self.assertEqual((p["long"], p["long_outside_stable"], p["max_interval_ms"]), (1, 1, 20))
+        self.assertNotIn("private-marker", json.dumps(result) + render(result))
+        for bad in (dict(max_interval_ms=10), dict(long_outside_stable=0),
+                    dict(intervals=180), dict(long=True), dict(discarded_outside_stable=1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                compare([dict(doc, runs=[dict(r, pacing={**r["pacing"], **bad})])])
+        doc["runs"].append(dict(r, pacing={"long": 0}))
+        p = rows(compare([doc]))[0]["pacing"]
+        self.assertIsNone(p["max_interval_ms"])
+        self.assertEqual((p["interval_ms_runs"], p["long"]), (1, 1))
+        doc["runs"][1]["pacing"] = {}
+        self.assertIsNone(rows(compare([doc]))[0]["pacing"]["long"])
+
+    def test_panel_timing_groups_and_validates_clocks(self):
+        mode = dict(width=1080, height=1920, htotal=1250, vtotal=2000,
+                    clock_khz=300410, refresh_mhz=120164)
+        doc = self.panel()
+        r = doc["runs"][0]
+        exact = dict(mode, clock_khz=300000, refresh_mhz=120000)
+        doc["runs"].extend(dict(r, panel_timing=m) for m in (mode, mode, exact))
+        result = compare([doc])
+        self.assertEqual([item["runs"] for item in rows(result)], [1, 2, 1])
+        self.assertNotIn("panel_timing", result["groups"][0]["conditions"])
+        self.assertIn("120.164 Hz", render(result))
+        for bad in (dict(width=1920), dict(height=1080), dict(htotal=1079), dict(vtotal=1919),
+                    dict(refresh_mhz=120163), dict(clock_khz=True), dict(clock_khz=0),
+                    dict(clock_khz=301250, refresh_mhz=120500), dict(clock_khz=300410.0)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                compare([dict(doc, runs=[dict(r, panel_timing={**mode, **bad})])])
+        with self.assertRaises(ValueError):
+            compare([dict(doc, runs=[dict(r, panel_timing={})])])
 
     def test_virtual_feedback_is_not_panel_latency(self):
         kwin = self.egl(name="kwin", interval=[16.667]*3, reported_ns=[16666666])

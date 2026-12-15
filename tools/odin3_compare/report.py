@@ -30,6 +30,11 @@ def conditions(c):
               f"每轮提交 {c['submitted']}", f"输出变换 {fmt(c['output_transform'])}",
               f"缓冲变换 {fmt(c['wl_transform'])}"]
     fields.append(f"标称输出周期 {fmt(1000 / c['output_hz'])} ms")
+    if c["scope"] == "panel":
+        mode = c.get("panel_timing")
+        fields.append(f"KMS 活动模式 {mode['refresh_mhz'] / 1000:.3f} Hz，"
+                      f"{mode['clock_khz']} kHz，时序总计 {mode['htotal']}×{mode['vtotal']}"
+                      if mode else "KMS 活动模式未记录")
     if c["fps"]:
         fields.append(f"长间隔阈值 > {fmt(1500 / c['fps'])} ms")
     if c["buffer"]:
@@ -58,6 +63,31 @@ def phase_values(r, key, index=None):
     return " / ".join(fmt(v if index is None or v is None else v[index]) for v in values)
 
 
+def transitions(lines, rows):
+    def split(d, t, derived):
+        return f"{fmt(d)}/{fmt(t)}" + ("（推算）" if derived and d is not None else "")
+
+    records = []
+    for r in rows:
+        p = r["pacing"]
+        losses = " · ".join(split(s["discarded"], s["timed_out"], s["losses_derived_runs"])
+                            for s in (r["phases"][key] for key in STAGES))
+        outside = split(p["discarded_outside_stable"], p["timed_out_outside_stable"],
+                        p["outside_losses_derived_runs"])
+        tails = " / ".join(fmt(v) for v in p["interval_ms"][1:])
+        records.append([name(r), losses, p["losses_outside_stable"], outside,
+                        f"{tails}（{p['interval_ms_runs']}/{r['runs']}）",
+                        fmt(p["long"]), fmt(p["long_outside_stable"]),
+                        fmt(p["max_interval_ms"]), phase_values(r, "max_interval_ms")])
+    table(lines, ["后端", "三段丢弃/超时", "段外未呈现", "段外丢弃/超时",
+                  "整轮 P95/P99 ms（有效轮）", "整轮长间隔", "段外及跨界长间隔", "整轮最大间隔 ms", "三段最大间隔 ms"], records)
+
+
+def close_time(row, key):
+    value, valid = row[key], row[key + "_runs"]
+    return fmt(value) + (f"（{valid}/{row['runs']}）" if 0 < valid < row["runs"] else "")
+
+
 def metrics(lines, rows, c):
     if c["workload"] == "demo":
         table(lines, ["后端", "通过/轮", "公布协议", "启动 ms（有效轮）", "PSS MiB（有效轮）"],
@@ -70,7 +100,9 @@ def metrics(lines, rows, c):
         labels = ["后端", "轮", "零拷贝/呈现（三段）"]
         if panel:
             labels += ["主平面一致轮（三段）", "同平面恢复轮", "普通横屏方向已核轮", "翻页匹配帧"]
-        labels += ["首帧/持续恢复 ms"]
+        if c["workload"] == "guide":
+            labels += ["按呈现首帧/其中在途 ms", "按新提交首帧/持续 ms", "按节拍持续 ms",
+                       "菜单中断/全零拷贝/未知轮"]
         records = []
         for r in rows:
             phases = [r["phases"][s] for s in STAGES]
@@ -80,10 +112,18 @@ def metrics(lines, rows, c):
                 values += [phase_values(r, "consistent_runs"), r["recovered_runs"],
                            fmt(r["landscape_consistent_runs"]),
                            sum(p["aligned_frames"] for p in phases) if c["trace"] != "off" else "—"]
-            values += [fmt(r["first_zero_after_close_ms"]) + " / "
-                       + fmt(r["sustained_zero_after_close_ms"])]
+            if c["workload"] == "guide":
+                interrupted = r["zero_copy_interruption_runs"]
+                kept = r["menu_all_zero_copy_runs"]
+                values += [close_time(r, "first_zero_by_present_after_close_ms") + " / "
+                           + close_time(r, "first_inflight_zero_after_close_ms"),
+                           close_time(r, "first_zero_after_close_ms") + " / "
+                           + close_time(r, "sustained_zero_after_close_ms"),
+                           close_time(r, "paced_zero_after_close_ms"),
+                           f"{interrupted}/{kept}/{r['runs'] - interrupted - kept}"]
             records.append(values)
         table(lines, labels, records)
+        transitions(lines, rows)
     table(lines, ["后端", "阶段呈现数", "间隔有效轮", "间隔 P95 ms", "间隔 P99 ms",
                   "单轮最高 P99 ms", "长间隔数"],
           [(name(r), phase_values(r, "presented"), phase_values(r, "interval_ms_runs"),
@@ -134,7 +174,13 @@ def render(result):
              "P95、P99 取各有效轮分位数的中位数。单轮最高 P99 也可能漏掉少量长帧，不能当作最长间隔。"
              "长间隔数累计各轮超过 1.5 个应用周期的次数。",
              "标称输出周期按目标刷新率换算，协议刷新周期由后端反馈。提交到呈现从交换缓冲前算至呈现。"
-             "恢复从检测到菜单关闭算至首个或持续零拷贝序列起点。破折号表示缺失或不适用。", ""]
+             "破折号表示缺失或不适用。", ""]
+    if any(g["conditions"]["workload"] in ("guide", "control") for g in result["groups"]):
+        lines += ["丢弃/超时标注推算时，至少一轮由计数守恒得到。段外按提交划分。整轮间隔还包含跨界间隔，"
+                  "不能直接归因于菜单。整轮长间隔取各轮总和，最大间隔取各轮最大值，缺轮不合计。",
+                  "零拷贝时间从检测到菜单关闭算起，取各项有效轮中位数，括号标注部分覆盖。在途帧在关闭前开始交换、关闭后呈现。"
+                  "新提交只取关闭后开始交换的帧。持续值为连续序列起点，按节拍还要求时隙连续且无长间隔。"
+                  "菜单未证实中断时，不能把这些时间当作恢复耗时。", ""]
     for f in result["failures"]:
         lines.append(f"- 批次 {f['source']} 的 {f['compositor']} 失败，退出码 {f['exit_code']}，未计分。")
     lines.extend("- " + w + "。" for w in result["warnings"])

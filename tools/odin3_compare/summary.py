@@ -3,7 +3,7 @@
 import json
 from statistics import median
 
-from .inputs import count, metric, require, unpack
+from .inputs import count, flag, metric, require, unpack
 
 
 def validate_counts(total, phases):
@@ -20,7 +20,7 @@ def validate_counts(total, phases):
                 and count(p["long"]) <= max(shown - 1, 0), "阶段计数越界")
         require(count(p.get("longest_zero", 0)) <= p["zero"]
                 and count(p.get("hardware", 0)) <= shown, "硬件或连续帧计数越界")
-        if "timed_out" in p:
+        if "timed_out" in p and "discarded" in p:
             require(shown + count(p["timed_out"]) + count(p["discarded"]) == p["submitted"],
                     "阶段反馈不守恒")
     for key in ("discarded", "timed_out"):
@@ -91,6 +91,92 @@ def consistent(run, p):
                 and (rotation == 1 if c["wl_transform"] else rotation in (2, 8)))
 
 
+def transition_counts(run):
+    """Solve the four disjoint loss buckets before aggregating rounds."""
+    total = run["totals"]
+    phases = list(run["phases"].values())
+    src = run["pacing"]
+    losses = [p["submitted"] - p["presented"] for p in phases]
+    outside = total["discarded"] + total["timed_out"] - sum(losses)
+    other = {"losses": outside, "losses_derived": src.get("outside_losses_derived", False)}
+    for key in ("discarded", "timed_out"):
+        if key + "_outside_stable" in src:
+            other[key] = src[key + "_outside_stable"]
+
+    remaining = [total["discarded"], total["timed_out"]]
+    unknown = []
+    for p, loss in zip(phases + [other], losses + [outside]):
+        p["losses_derived"] = flag(p.get("losses_derived", False))
+        if "discarded" not in p and "timed_out" not in p:
+            unknown.append((p, loss))
+            continue
+        if "discarded" not in p or "timed_out" not in p:
+            p["losses_derived"] = True
+            missing = "discarded" if "discarded" not in p else "timed_out"
+            p[missing] = loss - count(p.get("discarded", p.get("timed_out")))
+        d, t = count(p["discarded"]), count(p["timed_out"])
+        require(d + t == loss, "未呈现计数不守恒")
+        remaining[0] -= d
+        remaining[1] -= t
+    d, t = remaining
+    require(min(d, t) >= 0, "分段丢弃或超时超过整轮")
+    for p, loss in unknown:
+        low, high = max(0, loss - t), min(loss, d)
+        if low == high:
+            p.update(discarded=low, timed_out=loss - low, losses_derived=True)
+        else:
+            p.update(discarded=None, timed_out=None, losses_derived=False)
+
+    n = max(0, total["presented"] - 1)
+    require(count(src.get("intervals", n)) == n, "整轮间隔数与呈现数不符")
+    if "long" in src:
+        extra = count(src["long"]) - sum(p["long"] for p in phases)
+        capacity = n - sum(max(0, p["presented"] - 1) for p in phases)
+        require(0 <= extra <= capacity and count(src.get("long_outside_stable", extra)) == extra,
+                "整轮与稳定段长间隔数矛盾")
+        other.update(long=src["long"], long_outside_stable=extra)
+    else:
+        require("long_outside_stable" not in src, "缺少整轮长间隔计数")
+    q = src.get("interval_ms")
+    if q is not None:
+        require(n and isinstance(q, list) and len(q) == 3 and all(metric(v) is not None for v in q)
+                and q == sorted(q), "整轮间隔分位数错误")
+    other["interval_ms"] = q
+    peak = metric(src.get("max_interval_ms"))
+    if peak is not None:
+        require(n and all(peak >= (p.get("max_interval_ms") or p["interval_ms"][-1] or 0)
+                          for p in phases), "整轮峰值小于稳定段间隔或缺少呈现")
+        require(q is None or peak >= q[-1], "整轮峰值小于整轮 P99")
+    other["max_interval_ms"] = peak
+    run["pacing"] = other
+
+
+def summarize_counts(parts):
+    # No partial sum or partial maximum masquerading as a complete set of runs.
+    result = {"losses_derived_runs": sum(p["losses_derived"] for p in parts)}
+    for key in ("discarded", "timed_out", "max_interval_ms"):
+        values = [p.get(key) for p in parts]
+        combine = max if key == "max_interval_ms" else sum
+        result[key] = None if None in values else combine(values)
+    return result
+
+
+def pacing_summary(runs):
+    parts = [r["pacing"] for r in runs]
+    stats = summarize_counts(parts)
+    quantiles = [p["interval_ms"] for p in parts if p["interval_ms"] is not None]
+    result = dict(interval_ms=[middle(col) for col in zip(*quantiles)] or [None] * 3,
+                  interval_ms_runs=len(quantiles),
+                  losses_outside_stable=sum(p["losses"] for p in parts),
+                  discarded_outside_stable=stats["discarded"],
+                  timed_out_outside_stable=stats["timed_out"],
+                  outside_losses_derived_runs=stats["losses_derived_runs"],
+                  max_interval_ms=stats["max_interval_ms"])
+    for key in ("long", "long_outside_stable"):
+        result[key] = sum(p[key] for p in parts) if all(key in p for p in parts) else None
+    return result
+
+
 def inspect(run):
     c, warnings = run["conditions"], run["warnings"]
     unknown = []
@@ -117,11 +203,14 @@ def inspect(run):
     if c["warmup"] == 0:
         warnings.append("未预热，可能包含首帧开销")
     if c["workload"] == "guide":
+        if not total["zero_copy"]:
+            run["first_inflight_zero_after_close_ms"] = None
+            run["first_zero_by_present_after_close_ms"] = None
         if run["first_zero_after_close_ms"] is not None and not total["zero_copy"]:
             run["first_zero_after_close_ms"] = None
             warnings.append("无零拷贝帧，排除首帧恢复时间")
         if steady is not None and total["zero_copy"] < run["streak"]:
-            run["sustained_zero_after_close_ms"] = None
+            run["sustained_zero_after_close_ms"] = run["paced_zero_after_close_ms"] = None
             warnings.append("连续帧数量不足，排除持续恢复时间")
     if total["timed_out"] or total["missed_slots"]:
         warnings.append("有反馈超时或错过提交时隙")
@@ -164,6 +253,12 @@ def inspect(run):
             else:
                 require(len(series) == 3 and all(metric(x) is not None for x in series)
                         and sorted(series) == series, "分位数应依次为 P50、P95、P99")
+        peak = metric(p.get("max_interval_ms"))
+        if peak is not None:
+            require(p["presented"] >= 2 and peak >= (p["interval_ms"][-1] or 0),
+                    "阶段峰值小于 P99 或缺少呈现")
+    if "pacing" in run:
+        transition_counts(run)
     if c["scope"] == "panel":
         ids = {plane[0] for p in run["phases"].values() for plane in p.get("planes", [])}
         crtcs = {v for p in run["phases"].values() for v in p.get("panel_crtcs", ())}
@@ -181,6 +276,8 @@ def middle(values):
 
 def phase_summary(phases):
     result = {k: sum(p[k] for p in phases) for k in ("submitted", "presented", "zero", "long")}
+    if "losses_derived" in phases[0]:
+        result.update(summarize_counts(phases))
     result["consistent_runs"] = sum(p["consistent"] for p in phases)
     result["trace_runs"] = sum("flips" in p for p in phases)
     result["aligned_frames"] = sum(p["presented"] for p in phases if aligned(p))
@@ -216,13 +313,17 @@ def aggregate(runs):
     row["phases"] = {k: phase_summary([r["phases"][k] for r in runs])
                      for k in first["phases"]}
     for k in ("cpu", "opening_ms", "teardown_ms", "first_zero_after_close_ms",
-              "sustained_zero_after_close_ms"):
+              "sustained_zero_after_close_ms", "first_zero_by_present_after_close_ms",
+              "first_inflight_zero_after_close_ms", "paced_zero_after_close_ms"):
         if k in first:
             row[k] = middle(r[k] for r in runs)
             row[k + "_runs"] = sum(r[k] is not None for r in runs)
     if row["cpu_runs"] < len(runs):
         warnings.append("CPU 采样不全")
     if "resumed" in row["phases"]:
+        row["pacing"] = pacing_summary(runs)
+        row["zero_copy_interruption_runs"] = sum(r["zero_copy_interruption"] is True for r in runs)
+        row["menu_all_zero_copy_runs"] = sum(r["zero_copy_interruption"] is False for r in runs)
         row["recovered_runs"] = sum(r["phases"]["full"]["consistent"]
                                     and r["phases"]["menu"]["presented"] > 0
                                     and len(r["phases"]["menu"].get("planes", [])) == 1

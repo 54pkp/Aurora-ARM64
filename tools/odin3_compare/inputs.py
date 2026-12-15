@@ -89,6 +89,9 @@ def scanout(raw):
                pss_kib=pss, cpu_one_core_pct=cpu,
                atomic_failures=raw.get("log_counts", {}).get("atomic commit failed"),
                software=raw.get("log_counts", {}).get("llvmpipe", 0))
+    require("panel_timing" not in report, "活动模式应来自内屏记录")
+    if "panel_timing" in raw:
+        row["panel_timing"] = raw["panel_timing"]
     if scope == "virtual" and "output" in raw:
         mode = raw["output"]
         require([mode["width"], mode["height"]] == [1080, 1920]
@@ -189,7 +192,7 @@ def timed(row, scope, *sources):
                 and s.get("rgb_bits", row["rgb_bits"]) == row["rgb_bits"]
                 and s.get("alpha_bits", row.get("alpha_bits")) == row.get("alpha_bits"),
                 "缓冲尺寸、位深或预旋转声明矛盾")
-    fps = declaration("fps", *options)
+    fps = declaration("fps", *options, {"fps": row.get("hz")})
     warmup = declaration("warmup", *options)
     instant = None if control else declaration("instant", *options)
     transform = declaration("output_transform", *options)
@@ -214,6 +217,17 @@ def timed(row, scope, *sources):
                       warmup=warmup, submitted=count(row["totals"]["submitted"], True),
                       buffer=row["buffer"], wl_transform=wl, output_transform=transform,
                       rgb_bits=bits, alpha_bits=alpha, instant=instant, trace=trace)
+    if "panel_timing" in row:
+        src = row["panel_timing"]
+        require(scope == "panel" and isinstance(src, dict), "需要实体内屏活动模式")
+        mode = {k: count(src[k], True) for k in
+                ("width", "height", "refresh_mhz", "clock_khz", "htotal", "vtotal")}
+        h, v = mode["htotal"], mode["vtotal"]
+        require((mode["width"], mode["height"]) == (1080, 1920) and h >= 1080 and v >= 1920
+                and abs(mode["refresh_mhz"] - conditions["output_hz"] * 1000) < 500
+                and mode["refresh_mhz"] == (mode["clock_khz"] * 1000000 // h + v // 2) // v,
+                "内屏活动模式与目标或像素时钟不符")
+        conditions["panel_timing"] = mode
     pss = row.get("pss_kib")
     if pss is not None:
         require(isinstance(pss, list) and len(pss) == 3, "PSS 需要三个采样位置")
@@ -236,10 +250,33 @@ def timed(row, scope, *sources):
     sustained = run["sustained_zero_after_close_ms"]
     require(sustained is None or (first is not None and first <= sustained),
             "持续恢复不能早于首帧恢复")
+    run["pacing"] = row.get("pacing", {})
+    require(isinstance(run["pacing"], dict), "整轮间隔记录无效")
+    by_present = "first_zero_by_present_after_close_ms"
+    inflight = "first_inflight_zero_after_close_ms"
+    paced = "paced_zero_after_close_ms"
+    for key in (by_present, inflight, paced):
+        run[key] = None if control else metric(row.get(key))
+    interruption = None if control else row.get("zero_copy_interruption")
+    if interruption is not None:
+        full, menu = phases["full"], phases["menu"]
+        require(full["zero"] == full["submitted"] > 0 and menu["presented"] == menu["submitted"] > 0
+                and menu["zero"] == (0 if flag(interruption) else menu["presented"]),
+                "菜单零拷贝中断标记与阶段计数不符")
+    run["zero_copy_interruption"] = interruption
+    if not control and by_present in row and first is not None:
+        require(run[by_present] is not None and run[by_present] <= first, "首个呈现时间矛盾")
+    if not control and inflight in row:
+        prior = run[inflight]
+        require(by_present in row and run[by_present] == (first if prior is None else prior),
+                "在途零拷贝与首个呈现时间不符")
+    require(run[paced] is None or (sustained is not None and sustained <= run[paced]),
+            "连续按节拍恢复不能早于持续恢复")
     return run
 
 
 def matrix(row, archive=None):
+    require("panel_timing" not in row, "虚拟矩阵不能带内屏活动模式")
     run = candidate(row["name"], row.get("lab", "stock"))
     demo = "ready_ui_ms" in row
     extra = row.get("comparison", {})
