@@ -81,14 +81,24 @@ fn message(notice: Notice) -> Option<&'static str> {
         Notice::Failed(Failure::Rejected | Failure::Unavailable | Failure::Invalid | Failure::Version) => {
             t!("The plugin or its settings could not be verified. Refresh the list.")
         }
+        // The management page discards local entries on a failed read.
+        Notice::Failed(Failure::NoLoader | Failure::Unreachable) => t!("Decky Loader is unavailable. Refresh to reconnect."),
         Notice::Failed(error) => error_text(error),
         _ => return None,
     })
 }
 
-pub(super) fn list(rows: &mut DrawerRows<'_>, notice: Notice, catalog: Option<&Catalog>) -> Option<Intent> {
+pub(super) fn list(
+    rows: &mut DrawerRows<'_>,
+    notice: Notice,
+    refresh_error: Option<Failure>,
+    catalog: Option<&Catalog>,
+) -> Option<Intent> {
     rows.heading(t!("Manage plugins"));
     if let Some(text) = message(notice) {
+        rows.note(text);
+    }
+    if let Some(text) = refresh_error.and_then(|error| message(Notice::Failed(error))) {
         rows.note(text);
     }
     let version = catalog

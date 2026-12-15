@@ -82,3 +82,46 @@ async fn queued_reload_requires_manual_refresh_after_return() {
     assert_eq!(page.notice, Notice::Queued);
     assert!(page.catalog.is_none() && page.pending.is_none());
 }
+
+#[tokio::test]
+async fn failed_refresh_keeps_uncertain_change_across_reentry() {
+    for notice in [Notice::Queued, Notice::Unknown] {
+        for disconnect in [false, true] {
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            page.open(&mut section);
+            page.notice = notice;
+            let (read, sender) = job(false);
+            page.pending = Some(read);
+            if !disconnect {
+                assert!(sender.send(Err(Failure::Timeout)).is_ok());
+            }
+            drop(sender);
+            assert!(page.collect());
+            assert_eq!(page.notice, notice);
+            assert!(page.back(&mut section));
+            page.open(&mut section);
+            assert_eq!(page.notice, notice);
+            assert!(page.pending.is_none() && page.catalog.is_none() && page.review.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_refresh_cannot_erase_an_uncertain_change() {
+    for notice in [Notice::Queued, Notice::Unknown] {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.notice = notice;
+        let (read, sender) = job(false);
+        page.pending = Some(read);
+        page.blur();
+        assert!(sender.send(Err(Failure::Timeout)).is_err());
+        assert_eq!(page.notice, notice);
+        page.close();
+        page.open(&mut section);
+        assert_eq!(page.notice, notice);
+        assert!(page.pending.is_none() && page.catalog.is_none() && page.review.is_none());
+    }
+}

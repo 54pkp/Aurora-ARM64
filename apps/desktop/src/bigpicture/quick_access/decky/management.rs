@@ -67,8 +67,25 @@ pub(super) struct Management {
     review: Option<Review>,
     pending: Option<Pending>,
     notice: Notice,
+    refresh_error: Option<Failure>,
+    moved_row: Option<Id>,
     suppress: bool,
     returned: bool,
+}
+
+// A timed-out blocking scan can outlive its caller. Keep the permit inside
+// the worker so repeated Refresh presses cannot pile up more scans.
+async fn scan_local() -> Result<Inventory, Failure> {
+    static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = SCAN.try_acquire().map_err(|_| Failure::Busy)?;
+    let scan = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        Inventory::scan()
+    });
+    tokio::time::timeout(Duration::from_secs(5), scan)
+        .await
+        .map_err(|_| Failure::Interrupted)?
+        .map_err(|_| Failure::Interrupted)
 }
 
 fn available() -> bool {
@@ -142,7 +159,7 @@ impl Management {
     pub(super) fn blur(&mut self) {
         self.review = None;
         self.suppress = true;
-        if self.pending.as_ref().is_some_and(|p| !p.writing) {
+        if self.pending.as_ref().is_some_and(|p| !p.writing) && !matches!(self.notice, Notice::Unknown | Notice::Queued) {
             self.notice = Notice::Expired;
         }
         self.abort();
@@ -171,6 +188,7 @@ impl Management {
     }
 
     fn abort(&mut self) {
+        self.moved_row = None;
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
             if pending.writing {
@@ -210,6 +228,7 @@ impl Management {
         self.review = None;
         self.selected = None;
         let writing = plan.is_some();
+        self.refresh_error = None;
         // A second A press from the confirmation frame must not activate
         // the newly focused Back button and abort the in-flight change.
         self.suppress = true;
@@ -229,17 +248,13 @@ impl Management {
                         Outcome::Queued => return Ok(Reply::Queued),
                     };
                     // Reuse the existing Loader readback. Refresh local metadata only.
-                    let local = tokio::task::spawn_blocking(Inventory::scan)
-                        .await
-                        .unwrap_or_else(|_| Inventory {
-                            unavailable: true,
-                            ..Default::default()
-                        });
+                    let local = scan_local().await.unwrap_or_else(|_| Inventory {
+                        unavailable: true,
+                        ..Default::default()
+                    });
                     return Ok(Reply::Read(Catalog { local, state }));
                 }
-                let local = tokio::task::spawn_blocking(Inventory::scan)
-                    .await
-                    .map_err(|_| Failure::Session)?;
+                let local = scan_local().await?;
                 let state = manage::inspect().await?;
                 Ok(Reply::Read(Catalog { local, state }))
             }
@@ -268,6 +283,11 @@ impl Management {
             }
             Ok(Reply::Unknown) => Notice::Unknown,
             Ok(Reply::Queued) => Notice::Queued,
+            // A failed manual refresh tells us nothing about a previous write.
+            Err(error) if !writing && matches!(self.notice, Notice::Unknown | Notice::Queued) => {
+                self.refresh_error = Some(error);
+                self.notice
+            }
             Err(error) => Notice::Failed(error),
         };
         if !matches!(self.notice, Notice::Ready | Notice::Verified) {
@@ -308,6 +328,17 @@ impl Management {
             self.suppress = true;
             return Some(Navigation::Focus(BACK));
         }
+        if self.pending.is_none()
+            && let Some(id) = self.moved_row.take()
+            && self.notice == Notice::Verified
+            && self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.state.plugins().iter().any(|p| controls::selected_id(p) == id))
+        {
+            // Resolve the moved row against the new snapshot, never the old index.
+            rows.focus.current = Some(id);
+        }
         if self.notice == Notice::Start && self.pending.is_none() {
             self.launch(f, ctx.clone(), None);
         }
@@ -321,8 +352,14 @@ impl Management {
                     Some(Navigation::Focus(BACK))
                 }
                 controls::Decision::Confirm => {
-                    let plan = self.review.take()?.plan;
-                    self.launch(f, ctx, Some(plan));
+                    let review = self.review.take()?;
+                    if matches!(
+                        review.choice,
+                        Choice::Plugin(manage::Action::MoveUp | manage::Action::MoveDown)
+                    ) {
+                        self.moved_row = self.selected?.id(self.catalog.as_ref()?);
+                    }
+                    self.launch(f, ctx, Some(review.plan));
                     Some(Navigation::Focus(BACK))
                 }
             };
@@ -353,7 +390,7 @@ impl Management {
         let intent = if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
             catalog.details(rows, index)
         } else {
-            controls::list(rows, self.notice, self.catalog.as_ref())
+            controls::list(rows, self.notice, self.refresh_error, self.catalog.as_ref())
         };
         if blocked {
             return None;
