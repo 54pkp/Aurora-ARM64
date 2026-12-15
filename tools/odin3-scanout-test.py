@@ -346,6 +346,48 @@ def summarize(data, edges, *, collect_keys=False, control=False):
     return result
 
 
+MENU_LOG_LIMIT = 512 * 1024
+GUIDE_PRESENT = re.compile(r"^aurora-layer-present: guide ([0-9]{1,20})\n", re.M)
+
+
+def menu_text(log, cursor):
+    # Stderr also contains launcher/driver diagnostics before Guide. Use only
+    # this timed window. Never silently truncate a missing presentation.
+    raw = os.pread(log.fileno(), MENU_LOG_LIMIT + 1, cursor)
+    require(len(raw) <= MENU_LOG_LIMIT, "timed menu log exceeded budget")
+    return raw.decode("utf8", "replace")
+
+
+def first_guide(trace, start, now):
+    match = GUIDE_PRESENT.search(trace)
+    if not match:
+        return None
+    at = int(match[1])
+    require(start <= at <= now, "invalid Guide presentation clock")
+    return at
+
+
+def menu_progress(trace, skipped, detailed):
+    # These are diagnostics, not alternate success conditions. Never return
+    # arbitrary labels, error text, filenames, addresses or input.
+    return {
+        "detailed": detailed,
+        "startup_over_budget": skipped >= MENU_LOG_LIMIT,
+        "would_truncate": skipped + len(trace.encode("utf8")) > MENU_LOG_LIMIT,
+        "ui": len(re.findall(r"^aurora-layer-ui: guide [0-9]{1,20}\n", trace, re.M)),
+        "present": len(GUIDE_PRESENT.findall(trace)),
+        "layer_error": trace.count("aurora-layer: "),
+        "closed": trace.count("aurora-layer-probe: closed\n"),
+        "steps": {
+            name: trace.count("aurora-layer-step: " + name + "\n")
+            for name in (
+                "ack", "configure", "ready", "renderer", "sent_frame",
+                "skip", "paint", "swap", "frame_done", "close", "key_limit", "map_limit",
+            )
+        },
+    }
+
+
 def ready(check, seconds=3):
     until = time.monotonic() + seconds
     while time.monotonic() < until:
@@ -1069,6 +1111,8 @@ def client(args):
         game_log = stack.enter_context(tempfile.TemporaryFile())
         out = stack.enter_context(tempfile.TemporaryFile())
         scope = {"AURORA_DECKY_FIXTURE": "1"} if args.decky else {}
+        if args.menu_trace:
+            scope["AURORA_LAYER_TRACE"] = "1"
         if args.text or args.before_menu:
             sockets = [p for p in RUNTIME.glob("sway-ipc.*.sock") if p.is_socket()]
             require(len(sockets) == 1, "private Sway IPC required")
@@ -1094,9 +1138,6 @@ def client(args):
                 stderr=log,
             )
         )
-
-        def text():
-            return os.pread(log.fileno(), 512 * 1024, 0).decode("utf8", "replace")
 
         def menu_ready():
             require(app.poll() is None, "demo exited")
@@ -1145,16 +1186,27 @@ def client(args):
         time.sleep(0.96)
         phase("full")
         time.sleep(0.66)
+        # A control still checks the complete log for unexpected layers.
+        cursor = 0 if args.control else os.fstat(log.fileno()).st_size
+
+        def text():
+            return menu_text(log, cursor)
+
         start = time.monotonic_ns()
         if not args.control:
             pad.send(b"guide")
 
         def first_menu():
             healthy()
-            match = re.search(r"aurora-layer-present: guide (\d+)", text())
-            return int(match[1]) if match else None
+            return first_guide(text(), start, time.monotonic_ns())
 
-        opened = ready(first_menu, 1) if not args.control else start
+        try:
+            opened = ready(first_menu, 1) if not args.control else start
+        except RuntimeError:
+            with contextlib.suppress(RuntimeError, OSError):
+                failure = menu_progress(text(), cursor, args.menu_trace)
+                print(json.dumps({"guide_wait_failed": failure}), file=sys.stderr, flush=True)
+            raise
         time.sleep(0.58)
         phase("menu")
         time.sleep(0.74)
@@ -1198,13 +1250,16 @@ def client(args):
         # The probe already asks wp_presentation for feedback on the layer.
         # Keep timestamps only, never introduce extra wakeups or scene damage.
         stamps = [
-            int(t) for t in re.findall(r"aurora-layer-present: guide (\d+)", text())
+            int(t) for t in GUIDE_PRESENT.findall(text())
         ]
         require(
             (not stamps) if args.control else stamps and stamps[0] == opened,
             "unexpected Guide presentation",
         )
         result["guide_present_ns"] = stamps
+        if args.menu_trace:
+            # Keep this diagnostic run separate from uninstrumented timings.
+            result["guide_trace"] = menu_progress(text(), cursor, True)
         result["release"] = release_metrics(text(), close_sent, closed)
         if args.control:
             require(result["release"] is None, "unexpected control layer release")
@@ -1402,6 +1457,7 @@ def switches(args):
         [args.compositor, "--hz", str(args.hz)]
         + (["--pre-rotate"] if args.pre_rotate else [])
         + (["--rgba8"] if args.rgba8 else [])
+        + (["--menu-trace"] if args.menu_trace else [])
         + (["--jay-sha256", args.jay_sha256] if args.jay_sha256 else [])
         + ["--lab", args.lab]
         + (["--stress"] if args.stress else [])
@@ -1471,11 +1527,54 @@ def panel_rate(root, hz):
     return rates.pop()
 
 
-def active_panel_mode(root):
+class PanelNotReady(RuntimeError):
+    """A missing live read may be transient only before the timed trial."""
+
+
+def active_panel_mode(root, timeout=2):
     result = subprocess.run([root / "odin3-planes", "--panel-modes"],
-                            capture_output=True, timeout=2, check=True)
+                            capture_output=True, timeout=timeout, check=False)
+    # Never relay the helper's raw stderr. An existing binary reports no
+    # details for missing plane resources or a disconnected/invalid CRTC.
+    if result.returncode == 1:
+        if result.stderr.startswith(b"open DRM:"):
+            raise RuntimeError("panel DRM open failed")
+        if result.stderr.startswith(b"Requires a running DRM session and atomic properties."):
+            raise PanelNotReady("panel DRM master or atomic properties unavailable")
+        if not result.stderr:
+            raise PanelNotReady("panel resources or active timing unavailable")
+    require(result.returncode == 0, "panel timing helper rejected probe")
     require(0 < len(result.stdout) <= 65536, "panel timing unavailable")
     return observed_mode(json.loads(result.stdout))
+
+
+def initial_panel_mode(root, hz, server):
+    # A successful Wayland round trip does not guarantee that the first
+    # atomic commit has completed. Require two matching live readings.
+    end = time.monotonic() + 2
+    previous = None
+    reason = "panel timing not stable"
+    for attempt in range(16):
+        if attempt:
+            if end - time.monotonic() <= 0.075:
+                break
+            time.sleep(0.075)
+        require(server.poll() is None, "compositor exited before panel measurement")
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            current = active_panel_mode(root, timeout=left)
+        except PanelNotReady as error:
+            previous, reason = None, str(error)
+            continue
+        if abs(current["refresh_mhz"] - hz * 1000) >= 500:
+            previous, reason = None, "panel did not select the requested refresh rate"
+            continue
+        if current == previous:
+            return verify_panel_mode(previous, current, hz)
+        previous, reason = current, "panel timing not stable"
+    raise RuntimeError(reason)
 
 
 def verify_panel_mode(before, after, hz):
@@ -1623,7 +1722,27 @@ def jay_child(parent, pid, proc_root=Path("/proc")):
     )
 
 
-def verified_socket(runtime, proc, *, jay=False):
+def sync_display(peer, deadline):
+    # wl_display.sync(new_id=2) and wl_callback.done, before binding any
+    # globals. A listening socket alone does not imply a running event loop.
+    def limit():
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "display startup deadline reached")
+        peer.settimeout(remaining)
+
+    limit()
+    peer.sendall(struct.pack("=III", 1, 12 << 16, 2))
+    reply = bytearray()
+    while len(reply) < 12:
+        limit()
+        data = peer.recv(12 - len(reply))
+        require(data, "display closed during startup sync")
+        reply.extend(data)
+    require(struct.unpack_from("=II", reply) == (2, 12 << 16),
+            "unexpected display startup acknowledgement")
+
+
+def verified_socket(runtime, proc, *, jay=False, sync_deadline=None):
     require(proc.poll() is None, "compositor exited")
     for p in runtime.glob("wayland-*"):
         # Jay also creates a private .jay control socket.
@@ -1648,6 +1767,8 @@ def verified_socket(runtime, proc, *, jay=False):
                 and (jay_child(proc.pid, pid) if jay else pid == proc.pid),
                 "unexpected compositor owner",
             )
+            if sync_deadline is not None:
+                sync_display(peer, sync_deadline)
             return (p, pid) if jay else p
     return None
 
@@ -1998,14 +2119,19 @@ def execute(args):
             with running(launch, env=server_env, stderr=log, stdout=log) as server:
                 jay = args.compositor == "jay-virtual"
 
-                def display_ready():
-                    return verified_socket(runtime, server, jay=jay)
+                kwin_panel = args.panel and args.compositor == "kwin"
+                # The round trip shares the original socket readiness budget.
+                display_budget = 7
+                sync_deadline = time.monotonic() + display_budget if kwin_panel else None
 
-                connection = ready(display_ready, 7)
+                def display_ready():
+                    return verified_socket(runtime, server, jay=jay, sync_deadline=sync_deadline)
+
+                connection = ready(display_ready, display_budget)
                 display, render_pid = connection if jay else (connection, server.pid)
                 time.sleep(0.4)
                 if args.panel:
-                    before_mode = active_panel_mode(root)
+                    before_mode = initial_panel_mode(root, args.hz, server) if kwin_panel else active_panel_mode(root)
                     verify_panel_mode(before_mode, before_mode, args.hz)
                     cmd = sandbox(root, args, display)
                 else:
@@ -2213,6 +2339,10 @@ def main():
     p.add_argument("--hz", type=int, choices=[60, 120], default=120)
     p.add_argument("--pre-rotate", action="store_true")
     p.add_argument(
+        "--menu-trace", action="store_true",
+        help="trace the timed synthetic Guide layer, for diagnostics only",
+    )
+    p.add_argument(
         "--rgba8",
         action="store_true",
         help="require RGBA8888 rather than the first EGL config",
@@ -2375,6 +2505,7 @@ def main():
         "page captures require virtual Sway",
     )
     args.stress |= args.pages
+    require(not (args.menu_trace and (args.stress or args.control)), "menu trace requires a timed Guide")
     require(not (args.rgba8 and args.stress), "RGBA trials require timed presentation")
     require(not (args.panel and args.stress), "stress trials must be virtual")
     if args.compositor == "jay-virtual":

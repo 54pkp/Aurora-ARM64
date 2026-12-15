@@ -57,6 +57,40 @@ def sample():
 
 
 class Trial(unittest.TestCase):
+    def test_guide_window_after_noisy_startup_requires_full_feedback(self):
+        limit = scan["MENU_LOG_LIMIT"]
+        startup = b"x" * limit + b"\n"
+        frame = b"aurora-layer-ui: guide 110\naurora-layer-present: guide 120\n"
+        log = mock.Mock()
+        raw = startup + frame
+        read = lambda fd, length, offset: raw[offset:offset + length]
+        with mock.patch.object(os, "pread", read, create=True):
+            with self.assertRaisesRegex(RuntimeError, "exceeded budget"):
+                scan["menu_text"](log, 0)
+            text = scan["menu_text"](log, len(startup))
+        first = scan["first_guide"]
+        self.assertEqual(first(text, 100, 128), 120)
+        self.assertIsNone(first(text.rstrip(), 100, 128))
+        for start, now in ((121, 125), (99, 119)):
+            with self.assertRaisesRegex(RuntimeError, "presentation clock"):
+                first(text, start, now)
+
+    def test_guide_wait_does_not_promote_ui_or_swap_or_leak_diagnostics(self):
+        trace = (
+            "aurora-layer-ui: guide 110\naurora-layer-step: ack\n"
+            "aurora-layer-step: swap\naurora-layer: /private/marker\n"
+            "aurora-layer-step: untrusted_label\naurora-layer-present: quick 140\n"
+        )
+        report = scan["menu_progress"](trace, 0, True)
+        self.assertEqual(report["ui"], 1)
+        self.assertEqual(report["present"], 0)
+        self.assertEqual(report["steps"]["ack"], 1)
+        self.assertEqual(report["steps"]["swap"], 1)
+        self.assertEqual(report["layer_error"], 1)
+        self.assertNotIn("private", json.dumps(report))
+        self.assertNotIn("untrusted_label", json.dumps(report))
+        self.assertIsNone(scan["first_guide"](trace, 100, 160))
+
     def test_idle_percent_and_thread_lifetimes(self):
         old = (
             {"time_ns": 100, "ticks": 123},
@@ -844,6 +878,81 @@ width: 1080 px, height: 1920 px, refresh: 120.000 Hz,
             for hz in (60, 120):
                 with self.assertRaises(RuntimeError):
                     scan["panel_rate"](root, hz)
+
+    def test_panel_display_sync_waits_for_the_authenticated_compositor(self):
+        peer = mock.Mock()
+        pack = scan["struct"].pack
+        reply = pack("=III", 2, 12 << 16, 77)
+        peer.recv.side_effect = [reply[:5], reply[5:]]
+        scan["sync_display"](peer, time.monotonic() + 7)
+        peer.sendall.assert_called_once_with(pack("=III", 1, 12 << 16, 2))
+        for bad in (b"", pack("=III", 1, 12 << 16, 2)):
+            peer.recv.side_effect = [bad]
+            with self.assertRaises(RuntimeError):
+                scan["sync_display"](peer, time.monotonic() + 7)
+
+    def test_panel_display_sync_and_mode_probes_use_existing_deadlines(self):
+        peer = mock.Mock()
+        peer.recv.return_value = b"x"
+        with mock.patch.object(time, "monotonic", side_effect=[6, 6.5, 7]):
+            with self.assertRaisesRegex(RuntimeError, "startup deadline"):
+                scan["sync_display"](peer, 7)
+        self.assertEqual(peer.settimeout.call_args_list, [mock.call(1), mock.call(0.5)])
+        server = mock.Mock()
+        server.poll.return_value = None
+        with mock.patch.object(time, "monotonic", side_effect=[0, 0.5, 1.99]), \
+             mock.patch.object(time, "sleep") as sleep, \
+             mock.patch.object(scan["subprocess"], "run") as helper:
+            helper.return_value = mock.Mock(returncode=1, stderr=b"", stdout=b"")
+            with self.assertRaisesRegex(RuntimeError, "active timing unavailable"):
+                scan["initial_panel_mode"](Path("synthetic"), 120, server)
+            sleep.assert_not_called()
+            self.assertEqual(helper.call_count, 1)
+            self.assertEqual(helper.call_args.kwargs["timeout"], 1.5)
+
+    def test_panel_start_requires_two_fresh_matching_modes_and_strict_end(self):
+        mode = dict(width=1080, height=1920, htotal=1200, vtotal=2000,
+                    clock_khz=288384, refresh_mhz=120160)
+        other = dict(mode, clock_khz=288000, refresh_mhz=120000)
+        low = dict(mode, clock_khz=144192, refresh_mhz=60080)
+        record = lambda active: mock.Mock(returncode=0, stderr=b"", stdout=json.dumps(
+            dict(active=active, advertised=[mode, other, low])).encode())
+        unavailable = mock.Mock(returncode=1, stderr=b"", stdout=b"")
+        server = mock.Mock()
+        server.poll.return_value = None
+        root = Path("synthetic")
+        with mock.patch.object(scan["time"], "sleep"), mock.patch.object(
+            scan["subprocess"], "run",
+            side_effect=[unavailable, record(low), record(mode), unavailable,
+                         record(other), record(mode), record(mode), unavailable],
+        ) as probe:
+            self.assertEqual(scan["initial_panel_mode"](root, 120, server), mode)
+            self.assertEqual(probe.call_count, 7)
+            with self.assertRaises(scan["PanelNotReady"]):
+                scan["active_panel_mode"](root)
+            self.assertEqual(probe.call_count, 8)
+
+    def test_panel_start_does_not_ignore_denial_bad_data_or_exit(self):
+        server = mock.Mock()
+        server.poll.return_value = None
+        with mock.patch.object(scan["time"], "sleep"), mock.patch.object(scan["subprocess"], "run") as probe:
+            for code, stderr, out, attempts in [
+                (1, b"open DRM: private text", b"", 1),
+                (2, b"private text", b"", 1),
+                (1, b"", b"", 16),
+                (0, b"", b"{}", 1),
+            ]:
+                probe.reset_mock()
+                probe.return_value = mock.Mock(returncode=code, stderr=stderr, stdout=out)
+                with self.assertRaises((RuntimeError, KeyError)) as error:
+                    scan["initial_panel_mode"](Path("synthetic"), 120, server)
+                self.assertNotIn("private text", str(error.exception))
+                self.assertEqual(probe.call_count, attempts)
+            probe.reset_mock()
+            server.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "compositor exited"):
+                scan["initial_panel_mode"](Path("synthetic"), 120, server)
+            probe.assert_not_called()
 
     def test_kwin_preserves_desktop_timing_and_requests_a_native_rate(self):
         original = {"connectorName": "DSI-1", "transform": "Rotated270", "highDynamicRange": True,
