@@ -579,6 +579,9 @@ impl BigPicture {
     }
 
     pub(crate) fn close_osk(&mut self) -> bool {
+        if self.osk_open() {
+            self.osk.reset_focus();
+        }
         let page = self.page();
         if page == Page::Search && self.search_osk_open {
             self.search_osk_open = false;

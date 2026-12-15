@@ -416,6 +416,36 @@ def lsfg_fixture():
     return check
 
 
+def check_keyboard_privacy(home, log):
+    # Only the private fixture home and stderr, never the user's real profile
+    # or screenshot artifacts. Match plain and JSON-escaped sample data.
+    markers = ("nihao", "youxiku", "你好游戏库", "你好实")
+    patterns = [
+        v.encode()
+        for word in markers
+        for v in (word, json.dumps(word, ensure_ascii=True)[1:-1])
+    ]
+
+    def check(raw):
+        require(
+            not any(s in raw.lower() for s in patterns),
+            "keyboard sample in log or profile",
+        )
+
+    check(log)
+    files = 0
+    for path in home.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as f:
+            tail = b""
+            while block := f.read(65536):
+                check(tail + block)
+                tail = block[-64:]
+        files += 1
+    return files
+
+
 def stress_trial(args, app, pad, log, out, game_log, env):
     """Hold one real opaque EGL surface over the demo, with no render loop."""
     server = int(os.environ["AURORA_STRESS_COMPOSITOR"])
@@ -457,7 +487,7 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 return int(at[1])
 
         try:
-            at = ready(matched, 5.5 if not key else 1.5)
+            at = ready(matched, 5.5 if not key or key == b"ime" else 1.5)
         except RuntimeError as error:
             trace = os.pread(log.fileno(), 2**18, cursor)
             labels = re.findall(rb"aurora-layer-probe: ([a-z-]+)", trace)
@@ -516,6 +546,37 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                 ],
             ]
             check = None
+            if args.pinyin:
+                routes = [
+                    [
+                        (b"guide", "guide"),
+                        (b"home", "home"),
+                        (b"next", "library"),
+                        *(
+                            (b"ime", "ime-" + stage)
+                            for stage in (
+                                "open",
+                                "word",
+                                "commit",
+                                "first",
+                                "next",
+                                "prev",
+                                "return",
+                                "choice",
+                                "erase",
+                                "edit",
+                                "short",
+                                "cancel",
+                                "phrase",
+                                "enter",
+                                "hide",
+                                "reopen",
+                                "done",
+                            )
+                        ),
+                        (b"guide", "closed"),
+                    ]
+                ]
             if args.language:
                 # Only the demo title is reachable. The Rust side checks
                 # both current page and focused ID before each activation.
@@ -541,6 +602,15 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                                 "ru",
                                 "es",
                                 "de",
+                                "nl",
+                                "sp",
+                                "pl",
+                                "tr",
+                                "br",
+                                "it",
+                                "pt",
+                                "ar",
+                                "uk",
                                 "info",
                             )
                         ),
@@ -595,7 +665,18 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                     if (
                         args.screens
                         and index == 0
-                        and (not args.language or step in (5, 10, 17, 19, 23))
+                        and (
+                            not args.language
+                            or label
+                            in (
+                                "lang-open",
+                                "lang-selected",
+                                "lang-info",
+                                "lang-default",
+                                "lang-uk",
+                            )
+                        )
+                        and (not args.pinyin or step in (4, 7, 10, 14, 15, 18))
                     ):
                         subprocess.run(
                             [
@@ -610,6 +691,14 @@ def stress_trial(args, app, pad, log, out, game_log, env):
                         )
                 ready(released, 1)
                 result["cycles"].append(inspect_process(app.pid)[0])
+            if args.pinyin:
+                require(
+                    os.environ.get("HOME") == "/tmp/home", "private keyboard test only"
+                )
+                result["profile_files_checked"] = check_keyboard_privacy(
+                    Path("/tmp/home"),
+                    os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0),
+                )
             if check:
                 check()
                 result["fixtures_unchanged"] = True
@@ -682,6 +771,7 @@ def client(args):
                     AURORA_LSFG_FIXTURE=str(int(args.lsfg)),
                     AURORA_COLOR_FIXTURE=str(int(args.color)),
                     AURORA_LANGUAGE_FIXTURE=str(int(args.language)),
+                    AURORA_PINYIN_FIXTURE=str(int(args.pinyin)),
                 ),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -996,6 +1086,7 @@ def switches(args):
         + (["--lsfg"] if args.lsfg else [])
         + (["--color"] if args.color else [])
         + (["--language"] if args.language else [])
+        + (["--pinyin"] if args.pinyin else [])
         + (["--flips"] if args.flips else [])
         + (["--virtual-hz", str(args.virtual_hz)] if args.virtual_hz else [])
         + (["--control"] if args.control else [])
@@ -1661,6 +1752,11 @@ def main():
         help="verify the native plugin panel with virtual data",
     )
     p.add_argument(
+        "--pinyin",
+        action="store_true",
+        help="type through the controller keyboard in offline demo library search",
+    )
+    p.add_argument(
         "--language",
         action="store_true",
         help="test title language with a virtual, disposable demo library",
@@ -1692,6 +1788,12 @@ def main():
         ),
         "flip correlation needs an isolated Sway panel lab",
     )
+    if args.pinyin:
+        require(
+            not (args.panel or args.language or args.lsfg or args.color or args.flips),
+            "pinyin exercise is virtual only",
+        )
+        args.pages = True
     if args.language:
         require(
             not (args.panel or args.lsfg or args.color or args.flips),

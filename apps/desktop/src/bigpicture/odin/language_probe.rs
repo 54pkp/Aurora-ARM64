@@ -7,8 +7,28 @@ use std::path::Path;
 
 pub(crate) const APP: u32 = 999_908;
 pub(crate) const LANGUAGES: &[&str] = &[
-    "english", "japanese", "schinese", "tchinese", "koreana", "french", "russian", "latam", "german", "welsh", "irish",
-    "persian", "catalan",
+    "english",
+    "japanese",
+    "schinese",
+    "tchinese",
+    "koreana",
+    "french",
+    "russian",
+    "latam",
+    "german",
+    "dutch",
+    "spanish",
+    "polish",
+    "turkish",
+    "brazilian",
+    "italian",
+    "portuguese",
+    "arabic",
+    "ukrainian",
+    "welsh",
+    "irish",
+    "persian",
+    "catalan",
 ];
 
 pub(crate) fn enabled() -> bool {
@@ -56,7 +76,8 @@ pub(super) fn label(bp: &BigPicture, app: &mut SteamApp, actions: &mut Vec<Actio
                 return if selected.is_empty() { "lang-default" } else { "lang-clear" };
             }
             for (code, name) in LANGUAGES.iter().zip([
-                "lang-en", "lang-ja", "lang-zh", "lang-tw", "lang-ko", "lang-fr", "lang-ru", "lang-es", "lang-de",
+                "lang-en", "lang-ja", "lang-zh", "lang-tw", "lang-ko", "lang-fr", "lang-ru", "lang-es", "lang-de", "lang-nl",
+                "lang-sp", "lang-pl", "lang-tr", "lang-br", "lang-it", "lang-pt", "lang-ar", "lang-uk",
             ]) {
                 if current == Some(row(code)) {
                     return name;
@@ -94,7 +115,8 @@ pub(super) fn advance(d: &mut Drawer) {
             Page::GameLanguage(APP),
             Some(
                 "lang-default" | "lang-en" | "lang-ja" | "lang-selected" | "lang-tw" | "lang-ko" | "lang-fr" | "lang-ru"
-                | "lang-es" | "lang-de",
+                | "lang-es" | "lang-de" | "lang-nl" | "lang-sp" | "lang-pl" | "lang-tr" | "lang-br" | "lang-it" | "lang-pt"
+                | "lang-ar" | "lang-uk",
             ),
             _,
         ) => Press::Move(Dir::Down),

@@ -76,6 +76,22 @@ class Trial(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             scan["utilization"](new, old)
 
+    def test_keyboard_fixture_checks_only_the_disposable_home_and_stderr(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "preferences"
+            path.write_bytes(b"ok")
+            check = scan["check_keyboard_privacy"]
+            self.assertEqual(check(Path(root), b"ok"), 1)
+            with self.assertRaisesRegex(RuntimeError, "keyboard sample"):
+                check(Path(root), b"NIHAO")
+            for text in ["你好游戏库", r"\u4f60\u597d\u5b9e", "youxiku"]:
+                path.write_bytes(b"x" * 65534 + text.encode())
+                with self.assertRaisesRegex(RuntimeError, "keyboard sample"):
+                    check(Path(root), b"ok")
+
     def test_stress_not_on_panel(self):
         for option in (
             "--stress",
@@ -85,6 +101,7 @@ class Trial(unittest.TestCase):
             "--control",
             "--color",
             "--language",
+            "--pinyin",
             "--virtual-hz=60",
         ):
             with (

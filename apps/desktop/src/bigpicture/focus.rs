@@ -145,6 +145,26 @@ impl Focus {
         }
     }
 
+    /// Shortest series of actual D-pad moves in the isolated keyboard test.
+    /// Use the same neighbor rules as step() without forcing a focus change.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn demo_direction(&self, target: Id) -> Option<Dir> {
+        use std::collections::{HashSet, VecDeque};
+        let from = self.current?;
+        let mut seen = HashSet::from([from]);
+        let mut queue = VecDeque::from([(from, None)]);
+        while let Some((id, first)) = queue.pop_front() {
+            if id == target { return first; }
+            let rect = self.items.iter().find(|i| i.id == id)?.rect;
+            for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                if let Some(next) = nearest(&self.items, rect, dir) && seen.insert(next) {
+                    queue.push_back((next, first.or(Some(dir))));
+                }
+            }
+        }
+        None
+    }
+
     /// Register a focusable item. `clip` is the visible area (mouse only
     /// reaches what's visible; the D-pad reaches everything).
     pub fn item(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {

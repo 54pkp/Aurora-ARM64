@@ -24,6 +24,8 @@ pub(super) enum Key {
     R3,
     Start,
     Select,
+    // Internal chord only. Never accepted as an external D-Bus action.
+    Keyboard,
 }
 
 impl Key {
@@ -140,9 +142,9 @@ impl Gate {
             return Step::Ignore;
         }
         if self.held & Key::Guide.mask() != 0 {
-            if !self.guide_chord && key == Key::South {
+            if !self.guide_chord && matches!(key, Key::South | Key::West) {
                 self.guide_chord = true;
-                return self.send(Key::Quick, now);
+                return self.send(if key == Key::South { Key::Quick } else { Key::Keyboard }, now);
             }
             return Step::Ignore;
         }
@@ -262,6 +264,31 @@ mod tests {
         assert_eq!(gate.due(now + Duration::from_millis(850)), Step::Release);
         assert_eq!(gate.deadline(), None);
     }
+    #[test]
+    fn guide_x_is_one_keyboard_event_and_drains_both_orders_without_backspace() {
+        let t = Instant::now();
+        for (first, last) in [("ui_action", "ui_guide"), ("ui_guide", "ui_action")] {
+            let mut g = Gate::default();
+            assert_eq!(g.event("ui_action", 1.0, t), Step::Ignore);
+            assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+            assert_eq!(g.event("ui_action", 1.0, t), Step::Key(Key::Keyboard));
+            assert_eq!(g.event("ui_action", 1.0, t), Step::Ignore);
+            g.ack();
+            g.mapped();
+            assert_eq!(g.closed(t), Step::Ignore);
+            assert_eq!(g.event(first, 0.0, t), Step::Ignore);
+            assert_eq!(g.event(last, 0.0, t), Step::Release);
+            assert!(g.deadline().is_none());
+        }
+        let mut g = Gate::default();
+        open(&mut g, t);
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Ignore);
+        assert_eq!(g.event("ui_action", 1.0, t), Step::Key(Key::Keyboard));
+        assert_eq!(g.event("ui_action", 0.0, t), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(g.event("ui_action", 1.0, t), Step::Key(Key::West));
+    }
+
     #[test]
     fn guide_a_is_one_quick_without_confirm_or_second_guide() {
         let mut g = Gate::default();

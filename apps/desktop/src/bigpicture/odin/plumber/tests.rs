@@ -142,6 +142,12 @@ async fn session_routes_after_capture_and_restores_on_parent_disconnect() {
         assert_eq!(app.read_u8().await.unwrap(), Key::Guide as u8);
         assert_eq!(device.0.lock().unwrap().mode, ON);
         app.write_u8(MAPPED).await.unwrap();
+        signal(&server, "ui_guide", 1.0).await;
+        signal(&server, "ui_action", 1.0).await;
+        signal(&server, "ui_action", 0.0).await;
+        signal(&server, "ui_guide", 0.0).await;
+        assert_eq!(app.read_u8().await.unwrap(), Key::Keyboard as u8);
+        app.write_u8(ACK).await.unwrap();
         signal(&server, "ui_back", 1.0).await;
         assert_eq!(app.read_u8().await.unwrap(), Key::East as u8);
         app.write_u8(CLOSED).await.unwrap();

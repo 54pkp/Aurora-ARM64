@@ -135,6 +135,11 @@ impl OskState {
         focused
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn demo_composition(&self) -> Option<(&str, usize)> {
+        self.pinyin_enabled.then(|| (self.pinyin.preedit(), self.pinyin.page()))
+    }
+
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
         if allowed != self.chinese_layout {
             self.reset_edit_state();
@@ -316,6 +321,7 @@ pub struct OskInput {
     pub dir: Option<Dir>,
     pub confirm: bool,
     pub back: bool,
+    pub toggle: bool,
     pub x: bool,
     pub y: bool,
     pub lt: bool,
@@ -332,7 +338,8 @@ impl OskInput {
             Press::Move(dir) => self.dir = Some(dir),
             Press::A if from_keys => self.rt = true,
             Press::A => self.confirm = true,
-            Press::B | Press::ToggleOsk => self.back = true,
+            Press::B => self.back = true,
+            Press::ToggleOsk => self.toggle = true,
             Press::X => self.x = true,
             Press::Y => self.y = true,
             Press::Lt => self.lt = true,
@@ -1015,6 +1022,10 @@ pub fn draw_overlay(
     }
     if input.l3 {
         state.caps = !state.caps;
+    }
+    if input.toggle {
+        state.reset_focus();
+        return vec![OverlayAction::Hide];
     }
     if input.back {
         if !state.pinyin.is_empty() {
@@ -1934,6 +1945,12 @@ mod tests {
         assert!(draw(&mut state, OskInput::default(), 1.2).is_empty());
         assert_no_pending_input(&state);
         assert_eq!(draw(&mut state, back, 1.3), [OverlayAction::Hide]);
+        preedit(&mut state, "youxi");
+        held_keys(&mut state);
+        let mut toggle = OskInput::default();
+        toggle.handle_press(super::super::input::Press::ToggleOsk, false);
+        assert_eq!(draw(&mut state, toggle, 1.4), [OverlayAction::Hide]);
+        assert_no_pending_input(&state);
     }
 
     #[test]

@@ -182,6 +182,7 @@ fn decode(code: u8) -> Option<Press> {
         k if k == Key::R3 as u8 => Press::R3,
         k if k == Key::Start as u8 => Press::Start,
         k if k == Key::Select as u8 => Press::B,
+        k if k == Key::Keyboard as u8 => Press::ToggleOsk,
         _ => return None,
     };
     Some(button)
@@ -195,6 +196,7 @@ mod tests {
         assert_eq!(decode(Key::Guide as u8), Some(Press::Guide));
         assert_eq!(decode(Key::Quick as u8), Some(Press::QuickAccess));
         assert_eq!(decode(Key::R1 as u8), Some(Press::Rb));
+        assert_eq!(decode(Key::Keyboard as u8), Some(Press::ToggleOsk));
         assert_eq!(decode(plumber::CLOSED), None);
         assert_eq!(decode(u8::MAX), None);
     }

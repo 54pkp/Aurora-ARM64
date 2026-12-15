@@ -13,6 +13,7 @@ pub(crate) use bridge::guard;
 mod damage;
 mod gate;
 pub(crate) mod language_probe;
+mod pinyin_probe;
 mod plumber;
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ enum ProbeEvent {
     LsfgFixture,
     PanelInfo,
     Language(bool),
+    Pinyin,
     Preview(&'static str),
 }
 
@@ -59,6 +61,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
     {
         return None;
     }
+    let pinyin = env::var("AURORA_PINYIN_FIXTURE").as_deref() == Ok("1")
+        && env::var("HOME").as_deref() == Ok("/tmp/home") && !Path::new("/dev/dri/card1").exists();
     let language = language_probe::enabled();
     let fixture = env::var("AURORA_LSFG_FIXTURE").as_deref() == Ok("1") && env::var("HOME").as_deref() == Ok("/tmp/home");
     let panel = env::var("AURORA_COLOR_FIXTURE").as_deref() == Ok("1")
@@ -79,6 +83,8 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
                         b"sysmem" => "sysmem",
                         _ => "review",
                     })
+                } else if pinyin && &buf[..len] == b"ime" {
+                    ProbeEvent::Pinyin
                 } else if language && matches!(&buf[..len],b"lang" | b"lang-up") {
                     ProbeEvent::Language(&buf[..len] == b"lang-up")
                 } else if panel && &buf[..len] == b"panel" {
@@ -120,6 +126,7 @@ struct Drawer {
     keys: Vec<Press>,
     sheet: Box<BigPicture>,
     lsfg_fixture: bool,
+    ime: pinyin_probe::Trial,
     started: Instant,
     last_label: Option<&'static str>,
     damage: damage::Damage,
@@ -163,6 +170,7 @@ impl Drawer {
             keys: vec![press],
             sheet: Box::new(BigPicture::game_drawer()),
             lsfg_fixture: false,
+            ime: Default::default(),
             started,
             last_label: None,
             damage: damage::Damage::default(),
@@ -246,6 +254,9 @@ impl Drawer {
         } else {
             root.playback
         };
+        if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
+            self.keys.push(key);
+        }
         let mut transitioned = false;
         let mut out = self.ctx.run_ui(raw, |ui| {
             transitioned = false;
@@ -336,6 +347,7 @@ impl Drawer {
         } else if bp.surface == PictureSurface::Pages {
             Some(match bp.page() {
                 Page::Tab(Tab::Home) => "home",
+                Page::Tab(Tab::Library) if probe => self.ime.after_frame(bp),
                 Page::Tab(Tab::Library) => "library",
                 Page::Tab(Tab::Friends) => "people",
                 Page::Tab(Tab::Downloads) => "downloads",
@@ -347,6 +359,10 @@ impl Drawer {
         } else {
             None
         };
+        if probe && self.ime.running() {
+            self.dirty = true;
+            self.ctx.request_repaint();
+        }
         if probe && !transitioned && self.last_label != label {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             // SAFETY: the pointer refers to writable timespec storage.
@@ -473,6 +489,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         drawer.dirty = true;
                     }
                 }
+                ProbeEvent::Pinyin => {
+                    if let Some(drawer) = &mut state.drawer {
+                        pinyin_probe::Trial::start(drawer);
+                    }
+                }
                 ProbeEvent::Language(up) => {
                     if let Some(drawer) = &mut state.drawer {
                         if up { language_probe::previous(drawer); } else { language_probe::advance(drawer); }
@@ -553,6 +574,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             if !drawer.closing {
                 drawer.keys.push(key);
                 drawer.dirty = true;
+            }
+        } else if key == Press::ToggleOsk {
+            // No active text sink: return the held pad immediately. Never
+            // convert a missing target into a Guide press or a global paste.
+            if let Some(bridge) = &mut layer.controller {
+                bridge.notify(plumber::CLOSED);
             }
         } else if (probe || target != Playback::Idle) && matches!(key, Press::Guide | Press::QuickAccess) {
             match Drawer::open(main, app, key) {
