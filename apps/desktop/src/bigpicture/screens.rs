@@ -2082,7 +2082,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             }
             if hit.activated {
                 let row = model::Notification { kind, ..Default::default() };
-                crate::shell::open_notification(&f.app.state, &row, f.actions);
+                crate::shell::open_notification(ui.ctx(), &f.app.state, &row, f.actions);
             }
             y += 74.0 * s;
         }
@@ -2114,7 +2114,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
                 if !n.read && !f.app.demo {
                     if let Some(cmd) = f.app.state.notification_read(Some(n.id)) { f.app.client.send(cmd); }
                 }
-                crate::shell::open_notification(&f.app.state, n, f.actions);
+                crate::shell::open_notification(ui.ctx(), &f.app.state, n, f.actions);
             }
             y += 96.0 * s;
         }

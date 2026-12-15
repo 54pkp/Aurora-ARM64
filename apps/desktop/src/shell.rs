@@ -652,14 +652,22 @@ fn active_notification_target(state: &client::State, n: &model::Notification) ->
     NotificationTarget::None
 }
 
-/// Where clicking a notification takes you.
-pub(crate) fn open_notification(state: &client::State, n: &model::Notification, actions: &mut Vec<Action>) {
+/// Close the drawer only for a native action or an accepted handoff.
+pub(crate) fn open_notification(ctx: &egui::Context, state: &client::State, n: &model::Notification, actions: &mut Vec<Action>) -> bool {
+    dispatch_notification(state, n, actions, |url, ticket| crate::links::open_notification_page(ctx, url, ticket))
+}
+
+fn dispatch_notification(
+    state: &client::State, n: &model::Notification, actions: &mut Vec<Action>,
+    open: impl FnOnce(&str, &std::sync::Weak<()>) -> bool,
+) -> bool {
     match active_notification_target(state, n) {
-        NotificationTarget::Action(a) => actions.push(a),
-        NotificationTarget::Web(url) => {
-            crate::links::open_http(&url);
+        NotificationTarget::Action(a) => {
+            actions.push(a);
+            true
         }
-        NotificationTarget::None => {}
+        NotificationTarget::Web(url) => state.notification_access.as_ref().is_some_and(|ticket| open(&url, ticket)),
+        NotificationTarget::None => false,
     }
 }
 
@@ -735,7 +743,7 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
             for (icon, text, kind) in summary {
                 if ui.add(egui::Button::new(w::text_semibold(format!("{icon}  {text}"), 13.0, t.accent)).frame(false)).clicked() {
                     let row = model::Notification { kind, ..Default::default() };
-                    open_notification(&app.state, &row, actions);
+                    open_notification(ui.ctx(), &app.state, &row, actions);
                 }
             }
             ui.separator();
@@ -769,8 +777,9 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
                         if !n.read {
                             if let Some(cmd) = app.state.notification_read(Some(n.id)) { app.client.send(cmd); }
                         }
-                        open_notification(&app.state, n, actions);
-                        egui::Popup::close_all(ui.ctx());
+                        if open_notification(ui.ctx(), &app.state, n, actions) {
+                            egui::Popup::close_all(ui.ctx());
+                        }
                     }
                 }
             });
@@ -1741,13 +1750,36 @@ mod tests {
     }
 
     #[test]
+    fn notification_browser_only_closes_for_accepted_handoffs() {
+        let (state, live) = live_inbox();
+        let mut actions = Vec::new();
+        for kind in [2, 9, 29] {
+            let n = model::Notification { kind, ..Default::default() };
+            for accepted in [false, true] {
+                let mut calls = 0;
+                let close = dispatch_notification(&state, &n, &mut actions, |url, ticket| {
+                    calls += 1;
+                    assert!(url.starts_with("https://steamcommunity.com/"));
+                    assert!(ticket.ptr_eq(&std::sync::Arc::downgrade(&live)));
+                    accepted
+                });
+                assert_eq!((close, calls), (accepted, 1));
+            }
+        }
+        drop(live);
+        let stale = model::Notification { kind: 9, ..Default::default() };
+        assert!(!dispatch_notification(&state, &stale, &mut actions, |_, _| panic!("stale inbox")));
+        assert!(actions.is_empty());
+    }
+
+    #[test]
     fn family_notifications_route_natively_to_settings_family() {
         let (state, _live) = live_inbox();
         for kind in 15..=21 {
             let n = model::Notification { kind, ..Default::default() };
             assert_nav(notification_target(&state, &n), "settings", Some("family"));
             let mut actions = Vec::new();
-            open_notification(&state, &n, &mut actions);
+            assert!(dispatch_notification(&state, &n, &mut actions, |_, _| panic!("native action")));
             assert_eq!(actions.len(), 1);
             match &actions[0] {
                 Action::Navigate { page, arg } => {

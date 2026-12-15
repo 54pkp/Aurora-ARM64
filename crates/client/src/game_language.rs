@@ -118,15 +118,47 @@ pub fn choices(app: &OwnedApp) -> Vec<String> {
     list
 }
 
-fn related(lang: &str) -> Option<&'static str> {
+fn fallbacks(lang: &str) -> &'static [&'static str] {
     match lang {
-        "brazilian" => Some("portuguese"),
-        "portuguese" => Some("brazilian"),
-        "spanish" => Some("latam"),
-        "latam" => Some("spanish"),
-        "schinese" => Some("tchinese"),
-        "tchinese" => Some("schinese"),
-        _ => None,
+        "brazilian" => &["portuguese"],
+        "portuguese" => &["brazilian"],
+        "spanish" => &["latam"],
+        "latam" => &["spanish"],
+        "schinese" => &["tchinese"],
+        "tchinese" => &["schinese"],
+        "sc_schinese" | "sc-schinese" => &["schinese", "tchinese"],
+        "korean" => &["koreana"],
+        _ => {
+            let mut parts = lang.split(['-', '_']);
+            match parts.next().unwrap_or("") {
+                "zh" => {
+                    let (mut hant, mut hans, mut trad) = (false, false, false);
+                    for sub in parts {
+                        match sub {
+                            "hant" => hant = true,
+                            "hans" => hans = true,
+                            "tw" | "hk" | "mo" => trad = true,
+                            _ => {}
+                        }
+                    }
+                    if hant || (!hans && trad) {
+                        &["tchinese", "schinese"]
+                    } else {
+                        &["schinese", "tchinese"]
+                    }
+                }
+                "pt" => match parts.next() {
+                    Some("br") => &["brazilian", "portuguese"],
+                    _ => &["portuguese", "brazilian"],
+                },
+                "es" => match parts.next() {
+                    Some("419" | "mx" | "ar" | "cl" | "co" | "pe" | "latam") => &["latam", "spanish"],
+                    _ => &["spanish", "latam"],
+                },
+                "ko" => &["koreana"],
+                _ => &[],
+            }
+        }
     }
 }
 
@@ -141,8 +173,10 @@ pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, 
         if available.is_empty() || available.contains(&ui) {
             return ui;
         }
-        related(&ui)
-            .filter(|name| available.iter().any(|v| v == name))
+        fallbacks(&ui)
+            .iter()
+            .copied()
+            .find(|&name| available.iter().any(|v| v.as_str() == name))
             .or_else(|| available.iter().any(|v| v == "english").then_some("english"))
             .unwrap_or(&available[0])
             .to_owned()
@@ -263,5 +297,39 @@ mod tests {
         assert_eq!(choices(&app), ["german"]);
         app.supported_languages = vec!["japanese".into(), "english".into()];
         assert_eq!(choices(&app), ["japanese", "english"]);
+    }
+
+    #[test]
+    fn game_language_maps_chinese_and_regional_tags_without_overriding_choice() {
+        let both_zh = title(&["english", "schinese", "tchinese", "brazilian", "portuguese", "latam", "spanish", "koreana"]);
+        for (ui, expected) in [
+            ("sc_schinese", "schinese"),
+            ("zh-CN", "schinese"),
+            ("zh_SG", "schinese"),
+            ("zh-Hans-TW", "schinese"),
+            ("zh-TW", "tchinese"),
+            ("zh-HK", "tchinese"),
+            ("zh_MO", "tchinese"),
+            ("zh-Hant-CN", "tchinese"),
+            ("pt-BR", "brazilian"),
+            ("es-419", "latam"),
+            ("ko-KR", "koreana"),
+        ] {
+            let answer = resolve(Some(&both_zh), "", None, Some(ui));
+            assert_eq!(answer.current, expected, "{ui}");
+            assert!(!answer.available.iter().any(|v| v == &ui.to_ascii_lowercase()));
+        }
+        let only_tc = title(&["english", "tchinese"]);
+        assert_eq!(resolve(Some(&only_tc), "", None, Some("sc_schinese")).current, "tchinese");
+        assert_eq!(resolve(Some(&only_tc), "", None, Some("zh-CN")).current, "tchinese");
+        let only_sc = title(&["english", "schinese"]);
+        assert_eq!(resolve(Some(&only_sc), "", None, Some("zh-HK")).current, "schinese");
+        assert_eq!(resolve(Some(&only_sc), "tchinese", None, Some("zh-CN")).current, "tchinese");
+        assert_eq!(resolve(Some(&only_tc), "", Some("schinese"), Some("zh-TW")).current, "schinese");
+        let no_zh = title(&["english", "japanese"]);
+        assert_eq!(resolve(Some(&no_zh), "", None, Some("zh-TW")).current, "english");
+        assert_eq!(resolve(Some(&no_zh), "", None, Some("bad,zh-TW")).current, "english");
+        let no_en = title(&["koreana", "japanese"]);
+        assert_eq!(resolve(Some(&no_en), "", None, Some("zh-TW")).current, "koreana");
     }
 }

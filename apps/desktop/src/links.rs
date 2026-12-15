@@ -50,11 +50,11 @@ pub fn open_http(url: &str) -> bool {
 
 /// Explicit website buttons only. Keep the user's page open on handoff failure.
 pub fn open_page(ctx: &egui::Context, url: &str) {
-    handoff(ctx, url, false);
+    handoff(ctx, url, false, None);
 }
 
 pub fn open_support(ctx: &egui::Context, url: &str) {
-    handoff(ctx, url, true);
+    handoff(ctx, url, true, None);
 }
 
 fn page_url(raw: &str, support: bool) -> Option<reqwest::Url> {
@@ -68,9 +68,15 @@ fn page_url(raw: &str, support: bool) -> Option<reqwest::Url> {
     Some(parsed)
 }
 
-fn handoff(ctx: &egui::Context, raw: &str, support: bool) {
+/// True means the handoff was queued, not that a page loaded.
+pub(crate) fn open_notification_page(ctx: &egui::Context, url: &str, ticket: &std::sync::Weak<()>) -> bool {
+    ticket.strong_count() != 0 && handoff(ctx, url, false, Some(ticket.clone()))
+}
+
+fn handoff(ctx: &egui::Context, raw: &str, support: bool, ticket: Option<std::sync::Weak<()>>) -> bool {
     let Some(url) = page_url(raw, support) else {
-        return page_error(ctx, i18n::t!("This web link is invalid or not allowed."));
+        page_error(ctx, i18n::t!("This web link is invalid or not allowed."));
+        return false;
     };
     // A detached launch can succeed even if the desktop opener subsequently exits
     // with an error. Wait off the UI thread, with bounded outstanding launches.
@@ -83,17 +89,28 @@ fn handoff(ctx: &egui::Context, raw: &str, support: bool) {
         }
     }
     if BUSY.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err() {
-        return page_error(ctx, i18n::t!("The browser is still opening. Try again later."));
+        page_error(ctx, i18n::t!("The browser is still opening. Try again later."));
+        return false;
     }
     let permit = Permit;
     let notify = ctx.clone();
     let worker = std::thread::Builder::new().name("web-handoff".into()).spawn(move || {
         let _permit = permit;
-        if open::that(url.as_str()).is_err() {
-            page_error(&notify, i18n::t!("Couldn't open the browser. Check your default browser and try again."));
-        }
+        run_page_opener(&notify, ticket.as_ref(), || open::that(url.as_str()).is_ok());
     });
     if worker.is_err() {
+        page_error(ctx, i18n::t!("Couldn't open the browser. Check your default browser and try again."));
+        return false;
+    }
+    true
+}
+
+fn run_page_opener(ctx: &egui::Context, ticket: Option<&std::sync::Weak<()>>, open: impl FnOnce() -> bool) {
+    // Never keep an obsolete inbox alive while waiting for the worker.
+    if ticket.is_some_and(|t| t.strong_count() == 0) {
+        return;
+    }
+    if !open() {
         page_error(ctx, i18n::t!("Couldn't open the browser. Check your default browser and try again."));
     }
 }
@@ -1124,6 +1141,20 @@ mod tests {
         assert_eq!(in_app("steam://openurl/https://steamcommunity.com/profiles/76561197999984396"), expected);
         assert!(!is_aurora_link("steam://url/SteamIDPage/not-an-id"));
         assert!(!is_aurora_link("steam://openurl/https://example.org/"));
+    }
+
+    #[test]
+    fn notification_browser_reports_failure_once_and_skips_expired_work() {
+        let ctx = egui::Context::default();
+        let owner = std::sync::Arc::new(());
+        let ticket = std::sync::Arc::downgrade(&owner);
+        run_page_opener(&ctx, Some(&ticket), || false);
+        assert_eq!(take_page_error(&ctx), Some(i18n::t!("Couldn't open the browser. Check your default browser and try again.")));
+        assert_eq!(take_page_error(&ctx), None);
+        run_page_opener(&ctx, Some(&ticket), || true);
+        drop(owner);
+        run_page_opener(&ctx, Some(&ticket), || panic!("stale notification"));
+        assert_eq!(take_page_error(&ctx), None);
     }
 
     #[test]

@@ -1120,8 +1120,7 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
             for (key, icon, text, kind) in summary {
                 if rows.button(qa_id(key), icon, &text, icons::CARET_RIGHT, false) {
                     let row = model::Notification { kind, ..Default::default() };
-                    crate::shell::open_notification(&f.app.state, &row, f.actions);
-                    return true;
+                    return crate::shell::open_notification(rows.ui.ctx(), &f.app.state, &row, f.actions);
                 }
             }
         }
@@ -1168,16 +1167,11 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
                     if let Some(cmd) = f.app.state.notification_read(Some(n.id)) { f.app.client.send(cmd); }
                 }
                 let queued = f.actions.len();
-                crate::shell::open_notification(&f.app.state, n, f.actions);
+                navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, n, f.actions);
                 if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
                     f.actions.remove(queued);
                     bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
-                    navigated = true;
-                    continue;
                 }
-                // The shell opens gifts and trades in the browser without emitting an action.
-                let opens_browser = f.app.state.steam_id != 0 && matches!(n.kind, 2 | 9 | 29);
-                navigated = f.actions.len() > queued || opens_browser;
             }
         }
         navigated

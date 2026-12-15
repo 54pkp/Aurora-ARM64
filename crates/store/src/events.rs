@@ -122,13 +122,7 @@ impl StoreClient {
             .query(&[("appid", app.to_string()), ("count_before", "0".into()), ("count_after", count.to_string()), ("lang_list", lang.into())]);
         let resp: serde_json::Value = self.cached_json(req, std::time::Duration::from_secs(60 * 60)).await?;
         // One post at a time, so a single odd one can't empty the feed.
-        let events = resp.get("events").and_then(|e| e.as_array()).cloned().unwrap_or_default();
-        Ok(events
-            .into_iter()
-            .filter_map(|e| serde_json::from_value::<RawEvent>(e).ok())
-            .filter(|e| e.hidden == 0)
-            .map(|e| GameEvent::localized(e, index))
-            .collect())
+        Ok(parse_events(&resp, index))
     }
 
     /// Titles, previews and sizes for workshop items.
@@ -163,32 +157,56 @@ impl StoreClient {
     }
 }
 
+fn parse_events(resp: &serde_json::Value, language: usize) -> Vec<GameEvent> {
+    let Some(events) = resp.get("events").and_then(|e| e.as_array()) else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .filter_map(|e| serde_json::from_value::<RawEvent>(e.clone()).ok())
+        .filter(|e| e.hidden == 0)
+        .map(|e| GameEvent::localized(e, language))
+        .collect()
+}
+
 impl GameEvent {
     fn localized(e: RawEvent, language: usize) -> Self {
-        let clan = e.announcement_body.clanid;
+        let clan = if e.announcement_body.clanid != 0 { e.announcement_body.clanid } else { e.clanid };
         let json: RawEventJson = serde_json::from_str(&e.jsondata).unwrap_or_default();
         let image = |list: &[Option<String>]| {
-            event_image(list, language).map(|s| format!("{CLAN_IMAGES}/{clan}/{s}"))
+            if clan == 0 {
+                return None;
+            }
+            let file = event_image(list, language)?.trim().trim_start_matches('/');
+            (!file.is_empty()).then(|| format!("{CLAN_IMAGES}/{clan}/{file}"))
         };
         let body = parse_bbcode(&e.announcement_body.body);
+        let join_runs = |runs: &[(String, bool)]| runs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(" ");
         let summary = body
             .iter()
             .find_map(|b| match b {
-                Block::Paragraph(runs) => Some(runs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(" ")),
+                Block::Paragraph(runs) => Some(join_runs(runs)),
                 _ => None,
             })
+            .or_else(|| event_image(&json.localized_summary, language).or_else(|| event_image(&json.localized_subtitle, language)).map(|s| s.trim().to_string()))
+            .or_else(|| body.iter().find_map(|b| match b {
+                Block::Bullet(runs) => Some(join_runs(runs)),
+                Block::Heading(h) => Some(h.clone()),
+                _ => None,
+            }))
             .unwrap_or_default();
+        let headline = e.announcement_body.headline.trim();
         GameEvent {
             gid: e.gid,
-            title: if e.announcement_body.headline.is_empty() { e.event_name } else { e.announcement_body.headline },
+            title: if headline.is_empty() { e.event_name.trim().to_string() } else { headline.to_string() },
             kind: EventKind::from_id(e.event_type),
             time: e.rtime32_start_time,
             capsule: image(&json.localized_capsule_image),
             header: image(&json.localized_title_image),
             body,
             summary,
-            votes_up: e.votes_up as u32,
-            comments: e.comment_count as u32,
+            votes_up: e.votes_up.min(u32::MAX as u64) as u32,
+            comments: e.comment_count.min(u32::MAX as u64) as u32,
         }
     }
 }
@@ -318,25 +336,31 @@ fn int_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64
     Ok(v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0))
 }
 
+fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> std::result::Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct RawEvent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     gid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     event_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     event_type: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     rtime32_start_time: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     jsondata: String,
+    #[serde(default, deserialize_with = "int_or_str")]
+    clanid: u64,
     #[serde(default, deserialize_with = "int_or_str")]
     hidden: u64,
     #[serde(default, deserialize_with = "int_or_str")]
     votes_up: u64,
     #[serde(default, deserialize_with = "int_or_str")]
     comment_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     announcement_body: RawBody,
 }
 
@@ -345,18 +369,22 @@ struct RawBody {
     /// Steam sends this as a number or a string.
     #[serde(default, deserialize_with = "int_or_str")]
     clanid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     headline: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     body: String,
 }
 
 #[derive(Deserialize, Default)]
 struct RawEventJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     localized_capsule_image: Vec<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     localized_title_image: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "null_default")]
+    localized_summary: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "null_default")]
+    localized_subtitle: Vec<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -414,5 +442,38 @@ mod tests {
     fn rejects_non_http_bbcode_images_and_bad_youtube_ids() {
         let b = parse_bbcode(r#"[img]file://attacker/share/pwn.png[/img][img src="file:///etc/passwd"][/img][img]https://ok.example/a.png[/img][previewyoutube="bad&list=evil"][/previewyoutube]"#);
         assert_eq!(b, vec![Block::Image("https://ok.example/a.png".into())]);
+    }
+
+    #[test]
+    fn partial_and_localized_events_keep_images_titles_and_summaries() {
+        let payload = serde_json::json!({
+            "events": [
+                {
+                    "gid": "101",
+                    "event_name": " 春季更新 ",
+                    "event_type": 14,
+                    "rtime32_start_time": 1700000000u64,
+                    "clanid": "99",
+                    "jsondata": r#"{"localized_capsule_image":null,"localized_title_image":["en.png",null,null,null,null,null,"/zh.png"],"localized_summary":["EN",null,null,null,null,null," 简体摘要 "]}"#,
+                    "announcement_body": { "clanid": 0, "headline": "   ", "body": "[list][*]修复崩溃[/list]" }
+                },
+                {
+                    "gid": "102",
+                    "event_name": "Live Event",
+                    "event_type": 20,
+                    "jsondata": r#"{"localized_capsule_image":["cap.png"]}"#,
+                    "announcement_body": null
+                },
+                { "gid": "103", "hidden": 1, "event_name": "Hidden" }
+            ]
+        });
+        let list = parse_events(&payload, event_locale("schinese").0);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "春季更新");
+        assert_eq!(list[0].capsule, None);
+        assert_eq!(list[0].header.as_deref(), Some("https://clan.akamai.steamstatic.com/images/99/zh.png"));
+        assert_eq!(list[0].summary, "简体摘要");
+        assert_eq!(list[1].title, "Live Event");
+        assert_eq!(list[1].capsule, None);
     }
 }

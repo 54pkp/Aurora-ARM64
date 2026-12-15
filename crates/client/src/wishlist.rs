@@ -23,14 +23,27 @@ pub struct Ranked {
 
 /// Steam's order: by priority (unranked last), then oldest first, then by app.
 pub fn sort(items: &mut [Ranked]) {
-    items.sort_by_key(|i| (if i.priority == 0 { u32::MAX } else { i.priority }, i.added, i.app_id));
+    items.sort_by_key(|i| (i.priority == 0, i.priority, i.added, i.app_id));
+}
+
+/// For repeated app IDs in a merged list, retain the last entry in input order.
+fn dedup_last<T: Copy>(items: &[T], app_id: impl Fn(&T) -> AppId) -> Vec<T> {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for &item in items.iter().rev() {
+        if seen.insert(app_id(&item)) {
+            out.push(item);
+        }
+    }
+    out.reverse();
+    out
 }
 
 /// Move `app_id` to `to` (0-based, in rank order) and number the list 1, 2,
 /// 3…; returns the games whose priority changed, with their new one (the
 /// only ones Steam needs to hear about). Empty when nothing moves.
 pub fn move_updates(ranked: &[Ranked], app_id: AppId, to: usize) -> Vec<(AppId, u32)> {
-    let mut order = ranked.to_vec();
+    let mut order = dedup_last(ranked, |i| i.app_id);
     sort(&mut order);
     let Some(from) = order.iter().position(|i| i.app_id == app_id) else { return Vec::new() };
     let to = to.min(order.len() - 1);
@@ -44,7 +57,8 @@ pub fn move_updates(ranked: &[Ranked], app_id: AppId, to: usize) -> Vec<(AppId, 
 
 /// The request body Steam's page sends: `{"m":"Reorder","mp":[[{appid, priority}, …]]}`.
 pub fn reorder_body(updates: &[(AppId, u32)]) -> serde_json::Value {
-    let list: Vec<serde_json::Value> = updates.iter().map(|(app, priority)| json!({ "appid": app, "priority": priority })).collect();
+    let latest = dedup_last(updates, |u| u.0);
+    let list: Vec<serde_json::Value> = latest.iter().map(|(app, priority)| json!({ "appid": app, "priority": priority })).collect();
     json!({ "m": "Reorder", "mp": [list] })
 }
 
@@ -111,5 +125,23 @@ mod tests {
     fn body_matches_the_wishlist_page() {
         let body = reorder_body(&[(1245620, 1), (367520, 2)]);
         assert_eq!(body.to_string(), r#"{"m":"Reorder","mp":[[{"appid":1245620,"priority":1},{"appid":367520,"priority":2}]]}"#);
+    }
+
+    #[test]
+    fn stale_duplicates_and_max_priority_do_not_corrupt_order() {
+        // Ranked u32::MAX still orders ahead of unranked (priority 0).
+        let mut max_vs_unranked = vec![r(1, 0, 1), r(2, u32::MAX, 9)];
+        sort(&mut max_vs_unranked);
+        assert_eq!(max_vs_unranked.iter().map(|i| i.app_id).collect::<Vec<_>>(), [2, 1]);
+
+        // Stale entry (10 @ rank 1) superseded by newer entry (10 @ unranked) keeps latest only.
+        let merged = [r(10, 1, 5), r(20, 3, 6), r(10, 0, 5)];
+        assert_eq!(move_updates(&merged, 10, 0), [(10, 1), (20, 2)]);
+        assert_eq!(move_updates(&merged, 20, 1), [(10, 1), (20, 2)]);
+        assert!(move_updates(&merged, 10, 1).is_empty());
+
+        // Duplicate updates in one reorder payload collapse to the latest priority per app.
+        let body = reorder_body(&[(10, 1), (20, 2), (10, 3)]);
+        assert_eq!(body.to_string(), r#"{"m":"Reorder","mp":[[{"appid":20,"priority":2},{"appid":10,"priority":3}]]}"#);
     }
 }
