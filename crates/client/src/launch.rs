@@ -931,18 +931,24 @@ fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
+    let mut closed_quote = false;
     for c in s.chars() {
         match c {
-            '"' => quoted = !quoted,
+            '"' => {
+                // Keep explicitly empty AppInfo arguments in standalone game plans.
+                closed_quote |= quoted && STANDALONE_ARM;
+                quoted = !quoted;
+            }
             c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
+                if closed_quote || !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
+                    closed_quote = false;
                 }
             }
             c => cur.push(c),
         }
     }
-    if !cur.is_empty() {
+    if closed_quote || !cur.is_empty() {
         out.push(cur);
     }
     out
@@ -4290,6 +4296,25 @@ mod tests {
     #[test]
     fn splits_quoted_args() {
         assert_eq!(split_args(r#"-a "b c" d"#), vec!["-a", "b c", "d"]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn launch_host_policy_appinfo_keeps_empty_positions_before_user_args() {
+        for (os, executable) in [("linux", "Game"), ("windows", "Game.exe")] {
+            let option = model::LaunchOption {
+                executable: executable.into(),
+                os_list: os.into(),
+                arguments: r#"  ""  "two words" "" a""b "C:\A B" ""  "#.into(),
+                ..Default::default()
+            };
+            let mut argv = split_args(&option.arguments);
+            argv.extend(UserOptions::parse(r#"%command% -lang "zh CN""#).args);
+            assert_eq!(argv, ["", "two words", "", "ab", r"C:\A B", "", "-lang", "zh CN"]);
+        }
+        assert_eq!(split_args("\"\""), [""]);
+        assert!(split_args("   ").is_empty());
+        assert!(split_args("\"").is_empty());
     }
 
     fn words(v: &[&str]) -> Vec<String> {
