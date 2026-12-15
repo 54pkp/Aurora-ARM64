@@ -363,6 +363,23 @@ pub(crate) async fn run_tracked(
         }
     }
     installed.extend(kept.iter().copied());
+    // A recorded depot may not have a new job (missing metadata or key).
+    // Its old files still count as owned in BOTH cleanup paths.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let retained = {
+        let cache = req.steam_root.join("depotcache");
+        let names = retained_names(&kept, |depot, gid| {
+            let bytes = std::fs::read(cache.join(format!("{depot}_{gid}.manifest"))).ok()?;
+            depot::Manifest::parse(&bytes).ok()
+        });
+        protect_retained(&mut jobs, names.as_ref());
+        if names.is_none() {
+            tracing::warn!("retained depot ownership is unclear, skipping obsolete file removal");
+        }
+        names
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let retained = Some(HashSet::new());
     // A new install creates its folder; an update writes into the game's.
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let fresh = !dir.exists();
@@ -405,7 +422,7 @@ pub(crate) async fn run_tracked(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     remove_unfinished_from(&common, &dir, false);
     if !dropped.is_empty() {
-        remove_dropped(&req, &dir, &dropped, &manifests);
+        remove_dropped(&req, &dir, &dropped, &manifests, retained.as_ref());
     }
     // Leave the same records Steam does, so both clients agree.
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -422,11 +439,44 @@ pub(crate) async fn run_tracked(
     Ok(report)
 }
 
+fn depot_path(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn retained_names(
+    kept: &[(u32, u64, u64, Option<AppId>)],
+    mut cached: impl FnMut(u32, u64) -> Option<depot::Manifest>,
+) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    for &(depot, gid, _, _) in kept {
+        let manifest = cached(depot, gid)?;
+        if !matches_manifest(&manifest, depot, gid) || manifest.encrypted_names || manifest.files.is_empty() {
+            return None;
+        }
+        names.extend(manifest.files.iter().map(|f| depot_path(&f.name)));
+    }
+    Some(names)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn protect_retained(jobs: &mut [depot::DepotJob], retained: Option<&HashSet<String>>) {
+    if retained.is_some_and(|files| files.is_empty()) { return; }
+    for job in jobs {
+        let Some(old) = &mut job.old else { continue };
+        let current: HashSet<_> = job.manifest.files.iter().map(|f| depot_path(&f.name)).collect();
+        old.files.retain(|f| {
+            let key = depot_path(&f.name);
+            current.contains(&key) || retained.is_some_and(|owners| !owners.contains(&key))
+        });
+    }
+}
+
 /// Delete the files of depots that are no longer installed (a DLC turned
 /// off), except files another installed depot still has.
-fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept: &[depot::Manifest]) {
-    let norm = |s: &str| s.replace('\\', "/").to_lowercase();
-    let keep: HashSet<String> = kept.iter().flat_map(|m| m.files.iter().map(|f| norm(&f.name))).collect();
+fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept: &[depot::Manifest], retained: Option<&HashSet<String>>) {
+    let Some(retained) = retained else { return };
+    let keep: HashSet<String> = kept.iter().flat_map(|m| m.files.iter().map(|f| depot_path(&f.name))).collect();
     let cache = req.steam_root.join("depotcache");
     for (depot, gid) in dropped {
         let Some(m) = std::fs::read(cache.join(format!("{depot}_{gid}.manifest"))).ok()
@@ -437,7 +487,8 @@ fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept
         };
         let mut removed = 0;
         for f in m.files.iter().filter(|f| !f.directory) {
-            if keep.contains(&norm(&f.name)) {
+            let key = depot_path(&f.name);
+            if keep.contains(&key) || retained.contains(&key) {
                 continue;
             }
             if let Ok(path) = depot::install::resolve_inside(dir, &f.name)
@@ -613,6 +664,37 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_depots_protect_shared_files_and_unknown_owners() {
+        let manifest = |depot, gid, names: &[&str]| depot::Manifest {
+            depot, gid,
+            files: names.iter().map(|name| depot::manifest::FileEntry {
+                name: name.to_string(), size: 1, sha: vec![0; 20], chunks: vec![],
+                directory: false, executable: false, link: None,
+            }).collect(),
+            ..Default::default()
+        };
+        let old = || depot::DepotJob {
+            depot: 1, key: vec![], manifest: manifest(1, 2, &["keep"]),
+            old: Some(manifest(1, 1, &["keep", "A/shared", "obsolete"])),
+        };
+        let kept = [(2, 7, 0, None)];
+        let owners = retained_names(&kept, |d, g| Some(manifest(d, g, &["a\\SHARED"]))).unwrap();
+        let mut jobs = [old()];
+        protect_retained(&mut jobs, Some(&owners));
+        let names = |job: &depot::DepotJob| job.old.as_ref().unwrap().files.iter()
+            .map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&jobs[0]), ["keep", "obsolete"]);
+        assert!(retained_names(&kept, |_, _| None).is_none());
+        assert!(retained_names(&kept, |d, g| Some(manifest(d + 1, g, &["a"]))).is_none());
+        let mut jobs = [old()];
+        protect_retained(&mut jobs, None);
+        assert_eq!(names(&jobs[0]), ["keep"]);
+        let mut jobs = [old()];
+        protect_retained(&mut jobs, Some(&HashSet::new()));
+        assert_eq!(names(&jobs[0]), ["keep", "A/shared", "obsolete"]);
+    }
 
     #[test]
     fn manifest_reference_matches_both_ids_before_use() {
@@ -911,7 +993,12 @@ mod cancel_tests {
             add_dlc: vec![],
             platform: String::new(),
         };
-        remove_dropped(&req, &game, &[(77, 1)], &[]);
+        remove_dropped(&req, &game, &[(77, 1)], &[], None);
+        assert_eq!(std::fs::read(game.join("dlc.pak")).unwrap(), b"dlc");
+        let owners = HashSet::from([depot_path("DLC.PAK")]);
+        remove_dropped(&req, &game, &[(77, 1)], &[], Some(&owners));
+        assert_eq!(std::fs::read(game.join("dlc.pak")).unwrap(), b"dlc");
+        remove_dropped(&req, &game, &[(77, 1)], &[], Some(&HashSet::new()));
         assert!(victim.exists(), "remove_dropped deleted outside install dir!");
         assert!(!game.join("dlc.pak").exists());
 

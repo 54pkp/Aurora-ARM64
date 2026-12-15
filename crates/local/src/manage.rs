@@ -1440,6 +1440,36 @@ fn remove_moved_files(root: &Path, tree: &WalkedTree) -> Result<(), String> {
     fs::remove_dir(root).map_err(|e| format!("{MOVE_CHANGED} {e}"))
 }
 
+// A rename alone cannot prove that all files we started with are still
+// available. Verify both trees before retiring either source manifest.
+fn check_renamed_tree(root: &Path, expected: &WalkedTree) -> Result<(), String> {
+    let actual = walk_dir_no_symlinks(root)?;
+    if actual.dirs != expected.dirs || actual.files != expected.files {
+        return Err(MOVE_CHANGED.into());
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn check_move_mounts(game: &InstalledGame, dst_library: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = game.install_dir.file_name().ok_or(MOVE_CHANGED)?;
+    let table = fs::read("/proc/self/mountinfo").map_err(|_| MOVE_CHANGED)?;
+    for library in [&game.library as &Path, dst_library] {
+        let apps = library.canonicalize().map_err(|_| MOVE_CHANGED)?.join("steamapps");
+        let paths = [
+            apps.join("common").join(folder),
+            apps.join(format!("appmanifest_{}.acf", game.app_id)),
+            apps.join("workshop/content").join(game.app_id.to_string()),
+            apps.join(format!("workshop/appworkshop_{}.acf", game.app_id)),
+        ];
+        let entries = paths.each_ref().map(|p| p.as_os_str().as_bytes());
+        crate::odin_storage::check_move_paths(&table, apps.as_os_str().as_bytes(), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Move an installed game (plus its manifest and any workshop content) to `dst_library`.
 pub fn move_game(game: &InstalledGame, dst_library: &Path, progress: &Progress) -> Result<MoveReport, String> {
     move_game_impl(game, dst_library, progress, true)
@@ -1474,6 +1504,15 @@ fn move_between(
     game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool,
     anchors: Option<(&Path, &Path)>, check: impl Fn(MoveStep) -> Result<(), String>,
 ) -> Result<MoveReport, String> {
+    // Check before walking, then at every volume recheck, including the
+    // last one immediately before source cleanup.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let check = |step| {
+        check(step)?;
+        check_move_mounts(game, dst_library)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    check_move_mounts(game, dst_library)?;
     let mut src = validate_game_source(game)?;
     ensure_safe_input_path(dst_library, "destination library")?;
     let canon_dst_lib = ensure_real_dir(dst_library, "destination library")?;
@@ -1571,6 +1610,10 @@ fn move_between(
                     {
                         sync_move_directories(&src, &targets)?;
                         check(MoveStep::Renamed)?;
+                    }
+                    check_renamed_tree(&targets.dst_dir, &src.game_tree)?;
+                    if let Some((_, tree)) = &src.ws_content {
+                        check_renamed_tree(targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree)?;
                     }
                     parse_and_validate_acf(&targets.dst_manifest, Some(game.app_id))?;
                     check_move_manifests(&src, &targets)?;
@@ -2717,6 +2760,28 @@ mod tests {
             assert_eq!(fs::read(src.join("steamapps/workshop/content/620/9001/mod.pak")).unwrap(), b"workshop-payload");
             assert!(!dst.join(workshop).exists());
             assert!(!dst.join("steamapps/common/Synthetic").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn move_game_keeps_source_manifests_if_renamed_content_is_missing() {
+        for rel in ["common/Synthetic/readme.txt", "workshop/content/620/9001/mod.pak"] {
+            let root = temp_root("rename-incomplete");
+            let src = root.join("source");
+            let dst = root.join("destination");
+            fs::create_dir_all(&dst).unwrap();
+            let game = make_test_game(&src, 620, "Synthetic", "Synthetic", true);
+            let missing = dst.join("steamapps").join(rel);
+            let result = move_game_checked(&game, &dst, &Progress::default(), true, |step| {
+                if matches!(step, MoveStep::Renamed) && missing.exists() {
+                    fs::rename(&missing, root.join("moved-during-verification")).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err(), MOVE_CHANGED);
+            assert!(src.join("steamapps/appmanifest_620.acf").is_file());
+            assert!(src.join("steamapps/workshop/appworkshop_620.acf").is_file());
             fs::remove_dir_all(root).unwrap();
         }
     }

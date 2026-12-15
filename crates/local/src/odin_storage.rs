@@ -32,6 +32,8 @@ pub fn scanned_library(root: &Path) -> Result<LibraryId, StorageError> {
 
 #[cfg(any(target_os = "linux", test))]
 mod mount;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use mount::check_move_paths;
 
 #[cfg(test)]
 mod tests;

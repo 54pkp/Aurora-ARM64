@@ -53,6 +53,42 @@ fn writable(options: &[u8]) -> Result<(), StorageError> {
     if rw { Ok(()) } else { Err(IdentityUnknown) }
 }
 
+// realpath and st_dev do not identify a bind mount. Refuse a separate mount
+// under a moved tree or between steamapps and one of the affected entries.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn check_move_paths(table: &[u8], apps: &[u8], paths: &[&[u8]]) -> Result<(), StorageError> {
+    fn beneath(path: &[u8], root: &[u8]) -> bool {
+        path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with(b"/"))
+    }
+    let mut found = false;
+    for line in table.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+        let field = line.split(|&b| b == b' ').nth(4).ok_or(IdentityUnknown)?;
+        let at = unescape(field)?;
+        if beneath(&at, apps) && paths.iter().any(|p| beneath(&at, p) || beneath(p, &at)) {
+            return Err(StorageError::LibraryChanged);
+        }
+        found |= beneath(apps, &at) || at == b"/";
+    }
+    if found { Ok(()) } else { Err(IdentityUnknown) }
+}
+
+#[test]
+fn move_refuses_nested_mounts_without_rejecting_neighbours() {
+    let apps = b"/lib/steamapps";
+    let paths: &[&[u8]] = &[b"/lib/steamapps/common/A B", b"/lib/steamapps/workshop/content/7"];
+    let boundary = "1 1 0:2 / / rw - ext4 disk rw\n";
+    let check = |point: &str| {
+        let table = format!("{boundary}2 1 0:2 /saves {point} rw - ext4 disk rw\n");
+        check_move_paths(table.as_bytes(), apps, paths)
+    };
+    assert_eq!(check(r"/lib/steamapps/common/A\040B/saves"), Err(StorageError::LibraryChanged));
+    assert_eq!(check("/lib/steamapps/workshop"), Err(StorageError::LibraryChanged));
+    assert_eq!(check("/lib/steamapps/workshop/content/7"), Err(StorageError::LibraryChanged));
+    assert!(check(r"/lib/steamapps/common/A\040B2/saves").is_ok());
+    assert!(check("/lib/steamapps/workshop/content/70").is_ok());
+    assert_eq!(check_move_paths(b"", apps, paths), Err(IdentityUnknown));
+}
+
 /// A disconnected mount can still have open handles. Require its entry to
 /// remain visible, and check both the mount and the superblock flags.
 pub(super) fn mount_point(table: &[u8], id: u64) -> Result<Vec<u8>, StorageError> {
