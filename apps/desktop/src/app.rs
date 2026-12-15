@@ -633,6 +633,8 @@ impl SteamApp {
                 }
             }
             crate::offline_ui::on_event(self, &e, now);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.bigpicture.before_decky_event(&e, &self.state);
             self.state.apply(&e);
             match &e {
                 Event::LoggedIn { account, .. } => {

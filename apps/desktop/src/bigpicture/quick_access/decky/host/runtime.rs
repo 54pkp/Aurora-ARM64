@@ -197,7 +197,7 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             _=client.events.closed()=>return Ok(()),
-            ready=standard::open(&plugin)=>Some(ready.map_err(Fault::Loader)?),
+            ready=standard::open(&plugin, client.events.clone())=>Some(ready.map_err(Fault::Loader)?),
         }
     };
     if client.events.is_closed() {
@@ -330,6 +330,7 @@ async fn serve(
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
                         let result=services::answer(info,method,&msg["args"]).ok_or("Aurora service unavailable");
+                        if client.events.is_closed(){return Ok(())}
                         reply(write,id,result).await?;
                     }
                     Some("call")=>{

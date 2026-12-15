@@ -220,12 +220,14 @@ impl Drop for Session {
     }
 }
 
-pub(in super::super) async fn open(plugin: &Plugin) -> Result<Session, Failure> {
+// Each Host owns one fresh receiver. Its closure permanently revokes this
+// generation, even before the renderer task drops its pending RPC futures.
+pub(in super::super) async fn open<T: Send + 'static>(plugin: &Plugin, view: mpsc::Sender<T>) -> Result<Session, Failure> {
     let identity = Identity::from_plugin(plugin)?;
     let lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
     let opening = async {
         let socket = connect().await?;
-        start(identity, socket, lease, check_session).await
+        start(identity, socket, lease, check_session, async move { view.closed().await }).await
     };
     timeout(
         OPEN_TIME,
@@ -242,6 +244,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
     socket: Socket,
     lease: MutexGuard<'static, ()>,
     gate: fn() -> F,
+    revoked: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Session, Failure> {
     let identity = Arc::new(identity);
     let (commands, mut rx) = mpsc::channel::<Call>(8);
@@ -254,8 +257,10 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
     wire.verify().await?;
     let task = async move {
         let _lease = lease;
+        tokio::pin!(revoked);
         loop {
             tokio::select! {
+                _ = &mut revoked => break,
                 _ = wire.events.closed() => break,
                 frame = wire.socket.next() => {
                     if !matches!(timeout(CLOSE_TIME, wire.receive(frame, None)).await, Ok(Ok(None))) {
@@ -277,6 +282,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     };
                     let verified = tokio::select! {
                         biased;
+                        _ = &mut revoked => break,
                         _ = call.response.closed() => break,
                         result = timeout_at(call.deadline, check) => result.unwrap_or(Err(Failure::Timeout)),
                     };
@@ -292,6 +298,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     }
                     let result = tokio::select! {
                         biased;
+                        _ = &mut revoked => break,
                         _ = call.response.closed() => break,
                         result = timeout_at(call.deadline, wire.request(call.id, call.message)) => result.unwrap_or(Err(Failure::Timeout)),
                     };

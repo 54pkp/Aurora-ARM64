@@ -235,10 +235,22 @@ enum PictureSurface {
     Pages,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Default)]
+struct DeckyPending {
+    poll: bool,
+    apps: bool,
+    game: bool,
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     surface: PictureSurface,
     playback: Playback,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    decky_pending: DeckyPending,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    decky_launches: Vec<u64>,
     pub active: bool,
     pub(crate) deck_preview: bool,
     /// `--bigpicture=window`: stay in a window (previews, testing).
@@ -678,7 +690,82 @@ impl BigPicture {
         }
     }
 
+    // Compare each transition before State::apply. Two successive events can
+    // restore exactly the same account and AppID before the next poll.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn before_decky_event(&mut self, event: &client::Event, old: &client::State) {
+        use client::Event;
+        let changed = match event {
+            Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. } => {
+                self.decky_pending = DeckyPending::default();
+                true
+            }
+            Event::LoggedIn { steam_id, .. } => {
+                // A direct account switch can leave the old catalog and
+                // playing ID in State until their own replacement events.
+                if old.steam_id != 0 && old.steam_id != *steam_id {
+                    self.decky_pending.apps = old.apps.is_some();
+                    self.decky_pending.game = old.playing.is_some();
+                }
+                old.steam_id != *steam_id || old.phase != client::state::Phase::LoggedIn
+            }
+            Event::Apps(_) => std::mem::take(&mut self.decky_pending.apps),
+            Event::GameStarted { .. } => {
+                self.decky_pending.game = false;
+                true
+            }
+            Event::GameStopped { app_id } if old.playing == Some(*app_id) => {
+                self.decky_pending.game = false;
+                true
+            }
+            Event::Connecting | Event::QrChallenge { .. } | Event::GuardRequired { .. } => {
+                old.phase == client::state::Phase::LoggedIn
+            }
+            _ => false,
+        };
+        if changed {
+            self.decky_pending.poll = true;
+            self.revoke_decky_session();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn revoke_decky_session(&mut self) {
+        if let Some(qa) = &mut self.quick_access {
+            qa.revoke_decky();
+        }
+        self.odin.revoke_decky();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn refresh_decky_target(&mut self, target: Playback, shortcuts: &[crate::builtin::library::RunningShortcut]) {
+        let ids = shortcuts.iter().map(|s| s.launch_id);
+        // Playback::Multiple does not encode membership.
+        let replaced = !self.decky_launches.iter().copied().eq(ids.clone());
+        if replaced {
+            self.decky_launches.clear();
+            self.decky_launches.extend(ids);
+        }
+        if replaced || self.playback != target {
+            self.revoke_decky_session();
+        }
+        self.decky_pending.poll = false;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn check_decky_detail(&mut self) {
+        let detail = match self.stack.last() {
+            Some(Page::Game(id) | Page::GameManage(id)) => Some(*id),
+            _ => None,
+        };
+        if let Some(qa) = &mut self.quick_access {
+            qa.check_decky_detail(detail);
+        }
+    }
+
     fn arrive(&mut self, now: f64, slide: f32) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.check_decky_detail();
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         self.chat_for = None;
         self.chat_layout_cache = None;
@@ -807,7 +894,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
     bp.chat_input_blocked = !focused;
-    bp.playback = Playback::resolve(app.state.playing, &shortcuts);
+    let target = Playback::resolve(app.state.playing, &shortcuts);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    bp.refresh_decky_target(target, &shortcuts);
+    bp.playback = target;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;

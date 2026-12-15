@@ -29,6 +29,15 @@ pub(super) struct GameMenu {
 }
 
 impl GameMenu {
+    pub(super) fn revoke_decky(&mut self) {
+        if let Some(drawer) = &mut self.drawer
+            && let Some(qa) = &mut drawer.sheet.quick_access
+        {
+            qa.revoke_decky();
+            drawer.dirty = true;
+        }
+    }
+
     pub(super) fn close_for_account_change(&mut self) {
         if let Some(drawer) = &mut self.drawer {
             drawer.sheet.drafts = Default::default();
@@ -364,6 +373,7 @@ impl Drawer {
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
         bp.playback = root.playback;
+        bp.decky_pending = root.decky_pending;
         if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
             self.keys.push(key);
         }

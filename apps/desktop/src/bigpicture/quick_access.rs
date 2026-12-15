@@ -131,6 +131,22 @@ pub struct QuickAccess {
 }
 
 impl QuickAccess {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn check_decky_detail(&mut self, detail: Option<u32>) {
+        if self.decky.detail_changed(detail) {
+            self.revoke_decky();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn revoke_decky(&mut self) -> bool {
+        if self.section != Section::Decky || !self.decky.revoke_view(&mut self.sections[Section::Decky.index()]) {
+            return false;
+        }
+        self.protect_decky = true;
+        true
+    }
+
     pub fn new(now: f64, section: Section) -> Self {
         #[cfg(target_os = "linux")]
         let tabs = if decky::dedicated_session() { SECTIONS } else { &SECTIONS[..Section::Decky.index()] };
@@ -429,7 +445,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 Page::Game(id) | Page::GameManage(id) => Some(id),
                 _ => None,
             };
-            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail);
+            // A second event drain can run between poll() and rendering.
+            #[cfg(target_arch = "aarch64")]
+            let ready = {
+                if bp.decky_pending.poll {
+                    rows.ui.ctx().request_repaint();
+                }
+                !bp.decky_pending.poll && !bp.decky_pending.apps && !bp.decky_pending.game
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let ready = true;
+            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, ready);
             false
         }
     };

@@ -31,6 +31,8 @@ pub(super) struct Panel {
     detail: Option<(usize, SectionState)>,
     host: Option<host::Host>,
     fixture: bool,
+    #[cfg(target_arch = "aarch64")]
+    revoked: bool,
     bound: Option<(crate::bigpicture::Playback, Option<u32>, model::SteamId, bool)>,
 }
 
@@ -57,6 +59,26 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn detail_changed(&self, detail: Option<u32>) -> bool {
+        self.bound.is_some_and(|(_, previous, _, _)| previous != detail)
+    }
+
+    // Drop the entire renderer generation, including outstanding reviews.
+    // Returning to the picker requires a fresh, explicit user selection.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn revoke_view(&mut self, section: &mut SectionState) -> bool {
+        if self.management.is_open() {
+            self.cancel();
+            *section = SectionState::default();
+        } else if self.detail.is_none() || !self.back(section) {
+            return false;
+        }
+        // The next guard still owns cleanup of pending input in each layer.
+        self.revoked = true;
+        true
+    }
+
     pub(super) fn cancel(&mut self) {
         self.management.close();
         self.host = None;
@@ -78,11 +100,12 @@ impl Panel {
         state: &client::State,
     ) -> bool {
         let current = (target, detail, state.steam_id, state.phase == client::state::Phase::LoggedIn);
+        let revoked = std::mem::take(&mut self.revoked);
         if focused && self.bound.is_none_or(|previous| previous == current) {
-            return false;
+            return revoked;
         }
         if self.detail.is_none() && self.host.is_none() && !self.management.is_open() {
-            return false;
+            return revoked;
         }
         self.cancel();
         self.detail = None;
@@ -141,6 +164,7 @@ impl Panel {
         f: &mut Frame<'_>,
         target: crate::bigpicture::Playback,
         detail_game: Option<u32>,
+        context_ready: bool,
     ) -> Option<Navigation> {
         let current = (
             target,
@@ -164,6 +188,9 @@ impl Panel {
         self.collect();
         if self.snapshot.is_none() && self.pending.is_none() && rows.active {
             self.start(f, rows.ui.ctx().clone());
+        }
+        if !context_ready && self.detail.is_some() {
+            return Some(Navigation::Back);
         }
         if let Some((index, _)) = &self.detail {
             let snapshot = self.snapshot.as_ref()?;
@@ -243,6 +270,10 @@ impl Panel {
         {
             self.bound = Some(current);
             return Some(Navigation::Manage);
+        }
+        if !context_ready {
+            rows.note(t!("Loading…"));
+            return None;
         }
         for (i, plugin) in installed.plugins.iter().enumerate() {
             if plugin_row(rows, plugin) && !returning {

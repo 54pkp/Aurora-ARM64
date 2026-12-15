@@ -190,10 +190,14 @@ async fn sockets(list: Value) -> (Socket, Peer) {
 }
 
 async fn pair_with(plugin: Identity) -> (Session, Peer) {
+    pair_until(plugin, std::future::pending()).await
+}
+
+async fn pair_until(plugin: Identity, revoked: impl Future<Output = ()> + Send + 'static) -> (Session, Peer) {
     let lease = CONNECTION.lock().await;
     let list = json!([{"name":plugin.name,"version":plugin.version,"disabled":false,"load_type":1}]);
     let (socket, mut peer) = sockets(list).await;
-    let (session, ()) = tokio::join!(start(plugin, socket, lease, allow), peer.verify(json!([])));
+    let (session, ()) = tokio::join!(start(plugin, socket, lease, allow, revoked), peer.verify(json!([])));
     (session.unwrap(), peer)
 }
 
@@ -327,6 +331,25 @@ async fn known_side_effects_cannot_be_automatically_approved() {
             );
             tokio::join!(session.close(), peer.closed());
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_the_view_during_preflight_prevents_dispatch_even_with_a_live_caller() {
+    run(async {
+        let (view, owner) = mpsc::channel::<()>(1);
+        let (session, mut peer) = pair_until(identity(), async move { view.closed().await }).await;
+        let (result, ()) = tokio::join!(session.call("write", vec![], Approval::Confirmed(1)), async {
+            let check = peer.read().await;
+            let id = check["id"].as_u64().unwrap();
+            assert_eq!(check, inventory_call(id));
+            peer.answer(id, inventory()).await;
+            assert_eq!(peer.read().await["route"], "utilities/settings/get");
+            drop(owner);
+            peer.closed().await;
+        });
+        assert_eq!(result, Err(Failure::Interrupted));
     })
     .await;
 }

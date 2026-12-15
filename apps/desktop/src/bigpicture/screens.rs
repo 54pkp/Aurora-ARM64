@@ -2261,6 +2261,8 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     let s = f.s;
     if f.app.local.games.iter().any(|game| game.app_id == id) {
         *bp.stack.last_mut().expect("install page is stacked") = Page::Game(id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bp.check_decky_detail();
         return 0.0;
     }
     let Some(apps) = &f.app.state.apps else {
