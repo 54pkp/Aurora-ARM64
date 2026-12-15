@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate only the bounded acceptance summary in the Odin fork README."""
+"""Regenerate only the bounded acceptance summary in the English and Chinese READMEs."""
 
 import argparse
 import re
@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PLAN = ROOT / "docs/odin3-game-mode.zh-CN.md"
 README = ROOT / "README.md"
+README_ZH = ROOT / "README.zh-CN.md"
 BEGIN = "<!-- odin3-progress:begin -->"
 END = "<!-- odin3-progress:end -->"
 STATES = ("实机已验证", "开发中", "未测", "缺口", "明确不支持")
@@ -24,6 +25,19 @@ MODULES = {
     "D": "Decky Loader 与界面宿主",
     "P": "插件功能与跨插件配合",
 }
+EN_MODULES = {
+    "A": "Builds, sessions and rollback",
+    "W": "Wayland, direct scanout and HDR",
+    "C": "Accounts, offline mode and Chinese support",
+    "L": "Home, library and installation",
+    "G": "Game launch, overlay and cloud saves",
+    "I": "Controllers and in-game keyboard",
+    "S": "System controls, performance and suspend",
+    "N": "Store, social features and community",
+    "D": "Decky Loader and plugin UI host",
+    "P": "Plugin features and interoperability",
+}
+EN_STATES = dict(zip(STATES, ("Verified", "In development", "Untested", "Known gaps", "Unsupported")))
 
 
 def parse(source):
@@ -57,65 +71,93 @@ def parse(source):
     return counts
 
 
-def summary(source):
+def summary(source, locale="en"):
+    if locale not in ("en", "zh-CN"):
+        raise ValueError(f"Unsupported README language {locale}")
     groups = parse(source)
     total = sum((groups[key] for key in MODULES), Counter())
     size = sum(total.values())
     verified = total[STATES[0]]
     columns = STATES if total[STATES[-1]] else STATES[:-1]
-    lines = [
-        BEGIN,
-        "",
-        f"**整体验收进度为 {verified}/{size}（{verified / size:.1%}）。** "
-        f"另有 {total['开发中']} 项开发中，{total['未测']} 项待测，{total['缺口']} 项存在已知缺口。"
-        + (f"明确不支持的项目有 {total[STATES[-1]]} 项。" if total[STATES[-1]] else ""),
-        "",
-        "| 模块 | 合计 | " + " | ".join(columns) + " |",
-        "| --- |" + " ---: |" * (len(columns) + 1),
-    ]
+    baselines = sum(groups["B"].values())
+    if locale == "en":
+        intro = (
+            f"**{verified}/{size} acceptance checks passed ({verified / size:.1%}).** "
+            f"{total['开发中']} in development, {total['未测']} untested and "
+            f"{total['缺口']} with known gaps."
+        )
+        if total[STATES[-1]]:
+            intro += f" Unsupported items total {total[STATES[-1]]}."
+        labels = ["Module", "Total", *(EN_STATES[key] for key in columns)]
+        names = EN_MODULES
+        note = (
+            "Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) "
+            "has equal weight. A row counts only when all its checks pass, including "
+            "isolated device tests where specified. "
+            f"The {baselines} historical baselines and build records are excluded. "
+            "This percentage measures verification coverage. It cannot predict the "
+            "remaining work or the share of games that will run."
+        )
+    else:
+        intro = (
+            f"**整体验收进度为 {verified}/{size}（{verified / size:.1%}）。** "
+            f"另有 {total['开发中']} 项开发中，{total['未测']} 项待测，{total['缺口']} 项存在已知缺口。"
+        )
+        if total[STATES[-1]]:
+            intro += f"明确不支持的项目有 {total[STATES[-1]]} 项。"
+        labels = ["模块", "合计", *columns]
+        names = MODULES
+        note = (
+            "按[游戏模式验收清单](docs/odin3-game-mode.zh-CN.md)逐行等权统计。"
+            "只有整行通过才计入分子，含明确标注的掌机隔离测试。"
+            f"另列的 {baselines} 条历史基线与构建记录不参与计算。"
+            "该比例衡量验证覆盖率，无法推算剩余工时或可玩游戏比例。"
+        )
 
     def row(title, counts):
         numbers = [sum(counts.values()), *(counts[k] for k in columns)]
         return "| " + title + " | " + " | ".join(map(str, numbers)) + " |"
 
-    for module, title in MODULES.items():
-        lines.append(row(title, groups[module]))
-    lines.extend(
-        (
-            row("**合计**", total),
-            "",
-            (
-                "按[游戏模式验收清单](docs/odin3-game-mode.zh-CN.md)逐行等权统计。"
-                "只有整行通过才计入分子，含明确标注的掌机隔离测试。"
-                f"另列的 {sum(groups['B'].values())} 条历史基线与构建记录不参与计算。"
-                "该比例衡量验证覆盖率，无法推算剩余工时或可玩游戏比例。"
-            ),
-            "",
-            END,
-        )
-    )
+    lines = [
+        BEGIN,
+        "",
+        intro,
+        "",
+        "| " + " | ".join(labels) + " |",
+        "| --- |" + " ---: |" * (len(labels) - 1),
+    ]
+    lines.extend(row(names[key], groups[key]) for key in MODULES)
+    lines.extend((row(f"**{labels[1]}**", total), "", note, "", END))
     return "\n".join(lines)
 
 
-def render(original, source):
+def render(original, source, locale="en"):
     if original.count(BEGIN) != 1 or original.count(END) != 1:
         raise ValueError("Expected one README summary block")
     before, tail = original.split(BEGIN)
     _, after = tail.split(END)
-    return before + summary(source) + after
+    return before + summary(source, locale) + after
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail on a stale README")
+    parser.add_argument("--check", action="store_true", help="fail if either README is stale")
     args = parser.parse_args()
-    text = README.read_text(encoding="utf8")
-    refreshed = render(text, PLAN.read_text(encoding="utf8"))
-    if args.check and refreshed != text:
-        parser.error("README progress is stale. Run python tools/odin3-progress.py")
-    if not args.check and refreshed != text:
-        README.write_bytes(refreshed.encode("utf8"))
-    print(refreshed.split(BEGIN)[1].strip().splitlines()[0])
+    source = PLAN.read_text(encoding="utf8")
+    changes = {}
+    # Validate both blocks before modifying either file.
+    for locale, path in (("en", README), ("zh-CN", README_ZH)):
+        text = path.read_text(encoding="utf8")
+        refreshed = render(text, source, locale)
+        if refreshed != text:
+            changes[path] = refreshed
+        print(path.name, refreshed.split(BEGIN)[1].strip().splitlines()[0])
+    if args.check and changes:
+        stale = ", ".join(path.name for path in changes)
+        parser.error(f"Stale progress in {stale}. Run python tools/odin3-progress.py")
+    if not args.check:
+        for path, data in changes.items():
+            path.write_bytes(data.encode("utf8"))
 
 
 if __name__ == "__main__":

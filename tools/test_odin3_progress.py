@@ -4,7 +4,8 @@
 import re
 import runpy
 import unittest
-from contextlib import redirect_stderr
+import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,11 +27,11 @@ sample = (
 
 class Progress(unittest.TestCase):
     def test_only_current_items_count(self):
-        data = render(base, sample)
+        data = render(base, sample, "zh-CN")
         self.assertIn("1/10（10.0%）", data)
         self.assertIn("| **合计** | 10 | 1 | 0 | 9 | 0 |", data)
         self.assertIn("1 条历史", data)
-        self.assertEqual(data, render(data, sample))
+        self.assertEqual(data, render(data, sample, "zh-CN"))
         self.assertEqual(data.split(begin)[0], "引言\n")
         self.assertEqual(data.split(end)[1], "\n## Upstream\n")
 
@@ -43,7 +44,7 @@ class Progress(unittest.TestCase):
         self.assertEqual(groups["I"], {"未测": 1, "缺口": 1})
 
     def test_unsupported_is_never_a_pass(self):
-        data = render(base, sample + "\n| W02 | 明确不支持 | 示例 | 证据 |")
+        data = render(base, sample + "\n| W02 | 明确不支持 | 示例 | 证据 |", "zh-CN")
         self.assertIn("1/11（9.1%）", data)
         self.assertIn("| **合计** | 11 | 1 | 0 | 9 | 0 | 1 |", data)
         self.assertIn("明确不支持的项目有 1 项", data)
@@ -65,33 +66,90 @@ class Progress(unittest.TestCase):
             with self.assertRaises(ValueError):
                 render(block, sample)
 
-    def test_check_fails_without_writing(self):
+    def test_same_acceptance_totals_in_both_languages(self):
+        for extra in ("", "\n| W02 | 明确不支持 | 示例 | 证据 |"):
+            en = render(base, sample + extra)
+            zh = render(base, sample + extra, "zh-CN")
+            self.assertNotIn("合计", en)
+            self.assertIn("acceptance checks passed", en)
+            self.assertEqual(en, render(en, sample + extra))
+            self.assertEqual("Unsupported" in en, bool(extra))
+            def rows(text):
+                return [row.split("|")[2:] for row in text.splitlines()
+                        if row.startswith("| ") and re.search(r"\| [0-9]+ \|", row)]
+            self.assertEqual(len(rows(en)), len(progress["MODULES"]) + 1)
+            self.assertEqual(rows(en), rows(zh))
+        with self.assertRaises(ValueError):
+            render(base, sample, "unknown")
+
+    def test_check_fails_for_either_stale_file_and_never_writes(self):
         with TemporaryDirectory() as name:
-            readme = Path(name) / "README.md"
-            plan = Path(name) / "checklist.md"
-            readme.write_bytes(base.encode())
+            folder = Path(name)
+            plan = folder / "checklist.md"
             plan.write_bytes(sample.encode())
             main = progress["main"]
-            with (
-                patch.dict(main.__globals__, README=readme, PLAN=plan),
-                patch("sys.argv", ["progress", "--check"]),redirect_stderr(StringIO()),
-                self.assertRaises(SystemExit) as result,
-            ):
-                main()
-            self.assertEqual(result.exception.code, 2)
-            self.assertEqual(readme.read_bytes(), base.encode())
+            en, zh = folder / "README.md", folder / "README.zh-CN.md"
+            with patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan):
+                for stale in (en, zh):
+                    en.write_bytes(render(base, sample).encode())
+                    zh.write_bytes(render(base, sample, "zh-CN").encode())
+                    stale.write_bytes(base.encode())
+                    before = (en.read_bytes(), zh.read_bytes())
+                    with (self.subTest(stale=stale.name),
+                          patch("sys.argv", ["progress", "--check"]),
+                          redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err,
+                          self.assertRaises(SystemExit) as result):
+                        main()
+                    self.assertEqual(result.exception.code, 2)
+                    self.assertIn(stale.name, err.getvalue())
+                    self.assertEqual((en.read_bytes(), zh.read_bytes()), before)
+                    with patch("sys.argv", ["progress"]), redirect_stdout(StringIO()):
+                        main()
+                    self.assertEqual(en.read_bytes(), render(base, sample).encode())
+                    self.assertEqual(zh.read_bytes(), render(base, sample, "zh-CN").encode())
 
-    def test_odin_fork_links(self):
+    def test_missing_marker_does_not_cause_a_partial_update(self):
+        with TemporaryDirectory() as name:
+            folder = Path(name)
+            en, zh, plan = (folder / n for n in ("README.md", "README.zh-CN.md", "plan.md"))
+            en.write_bytes(base.encode())
+            zh.write_bytes(b"unmarked")
+            plan.write_bytes(sample.encode())
+            main = progress["main"]
+            with (patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan),
+                  patch("sys.argv", ["progress"]), redirect_stdout(StringIO()),
+                  self.assertRaises(ValueError)):
+                main()
+            self.assertEqual(en.read_bytes(), base.encode())
+            self.assertEqual(zh.read_bytes(), b"unmarked")
+
+    def test_readme_language_links_and_local_assets(self):
         root = progress["ROOT"]
-        fork = (
-            progress["README"]
-            .read_text(encoding="utf-8")
-            .split("## Upstream overview", 1)[0]
-        )
-        targets = re.findall(r"\]\(([^ )#]+)(?:#[^)]*)?\)", fork)
-        for target in targets:
-            if "://" not in target:
-                self.assertTrue((root / target).is_file(), target)
+        pages = [progress["README"], progress["README_ZH"]]
+        targets = []
+        for page, peer, caption in ((pages[0], pages[1], "简体中文"), (pages[1], pages[0], "English")):
+            text = page.read_text(encoding="utf-8")
+            header = text.split("\n# ", 1)[0]
+            self.assertIn(f'href="{peer.name}"', header)
+            self.assertIn(f'alt="{caption}"', header)
+            switch = re.search(r'src="(docs/media/readme-[^"]+\.svg)"', header)
+            self.assertIsNotNone(switch)
+            svg = ET.parse(root / switch[1]).getroot()
+            self.assertEqual(svg.tag, "{http://www.w3.org/2000/svg}svg")
+            self.assertIn(caption, "".join(svg.itertext()))
+            anchors = {re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+                       for title in re.findall(r"^#+ +(.+)$", text, re.MULTILINE)}
+            links = re.findall(r'(?:\]\(|(?:href|src)=")([^"\s)]+)', text)
+            self.assertGreater(len(links), 20)
+            for target in links:
+                if target.startswith("#"):
+                    self.assertIn(target[1:], anchors)
+                elif "://" not in target:
+                    path = target.partition("#")[0]
+                    self.assertTrue((root / path).is_file(), path)
+            targets.append(set(t for t in links if not t.startswith("#") and t != peer.name and t != switch[1]))
+        # Both languages should link to the same upstream sources and evidence.
+        self.assertEqual(targets[0], targets[1])
 
 
 if __name__ == "__main__":

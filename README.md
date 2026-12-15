@@ -1,79 +1,85 @@
 <p align="center">
-  <img src="docs/media/aurora-banner.png" alt="Aurora: your Steam library, none of the bloat" width="100%">
+  <img src="docs/media/aurora-banner.png" alt="Aurora for Odin 3" width="100%">
+</p>
+
+<p align="center">
+  <a href="README.zh-CN.md" title="Read this page in Simplified Chinese"><img src="docs/media/readme-zh-CN.svg" width="136" height="34" alt="简体中文"></a>
 </p>
 
 # Aurora · Odin 3 / Linux ARM64
 
-面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
+A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**开发预览 · 2026-12-15**　[开发分支](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [完整验收清单](docs/odin3-game-mode.zh-CN.md) · [试运行](#linux-arm64-fork) · [上游项目](#upstream-overview)
+**Development preview · 15 December 2026** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
-目前已在掌机上验证 ARM64 整包、原生 Wayland 界面、特定条件下的内屏直出和原装 Decky 插件界面。**尚未完成真实游戏从启动到退出的整轮验收**，建议保留原有的日常启动入口。当前构建不会自动打开官方 Steam 界面。
+The ARM64 package, native Wayland interface, internal display scanout under specific conditions and original Decky plugin interfaces have run on the handheld. **A full session with a real game still needs verification.** Keep your current launcher available. Aurora requires confirmation each time it needs to open the official Steam UI.
 
-## 整体进度
+<a name="整体进度"></a>
+
+## Overall progress
 
 <!-- odin3-progress:begin -->
 
-**整体验收进度为 12/118（10.2%）。** 另有 49 项开发中，38 项待测，19 项存在已知缺口。
+**12/118 acceptance checks passed (10.2%).** 51 in development, 36 untested and 19 with known gaps.
 
-| 模块 | 合计 | 实机已验证 | 开发中 | 未测 | 缺口 |
+| Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 构建、会话与回退 | 7 | 2 | 2 | 3 | 0 |
-| Wayland、直出与 HDR | 23 | 8 | 13 | 1 | 1 |
-| 账号、离线与中文 | 11 | 0 | 6 | 5 | 0 |
-| 首页、游戏库与安装 | 11 | 0 | 6 | 5 | 0 |
-| 游戏启动、叠加层与云存档 | 17 | 0 | 6 | 10 | 1 |
-| 手柄与游戏内键盘 | 5 | 0 | 3 | 2 | 0 |
-| 系统、性能与休眠 | 9 | 0 | 4 | 5 | 0 |
-| 商店、社交与社区 | 8 | 0 | 1 | 7 | 0 |
-| Decky Loader 与界面宿主 | 6 | 2 | 3 | 0 | 1 |
-| 插件功能与跨插件配合 | 21 | 0 | 5 | 0 | 16 |
-| **合计** | 118 | 12 | 49 | 38 | 19 |
+| Builds, sessions and rollback | 7 | 2 | 2 | 3 | 0 |
+| Wayland, direct scanout and HDR | 23 | 8 | 13 | 1 | 1 |
+| Accounts, offline mode and Chinese support | 11 | 0 | 7 | 4 | 0 |
+| Home, library and installation | 11 | 0 | 6 | 5 | 0 |
+| Game launch, overlay and cloud saves | 17 | 0 | 6 | 10 | 1 |
+| Controllers and in-game keyboard | 5 | 0 | 3 | 2 | 0 |
+| System controls, performance and suspend | 9 | 0 | 5 | 4 | 0 |
+| Store, social features and community | 8 | 0 | 1 | 7 | 0 |
+| Decky Loader and plugin UI host | 6 | 2 | 3 | 0 | 1 |
+| Plugin features and interoperability | 21 | 0 | 5 | 0 | 16 |
+| **Total** | 118 | 12 | 51 | 36 | 19 |
 
-按[游戏模式验收清单](docs/odin3-game-mode.zh-CN.md)逐行等权统计。只有整行通过才计入分子，含明确标注的掌机隔离测试。另列的 7 条历史基线与构建记录不参与计算。该比例衡量验证覆盖率，无法推算剩余工时或可玩游戏比例。
+Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
 <!-- odin3-progress:end -->
 
-## 各模块进展
+## Module status
 
-| 模块 | 已实现或已观察到的行为 | 下一项验收 |
+The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-arm64) targets Odin 3. The detailed test notes linked below are in Simplified Chinese.
+
+| Module | Current evidence | Next check |
 | --- | --- | --- |
-| [构建与会话](docs/odin3-wayland.zh-CN.md) | [`fe4ca41` ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/49455294103)通过，Rust 测试通过 443 项，跳过 2 项。[只读包检查](tools/odin3-bundle-check/README.zh-CN.md)已校验基础包与掌机整包，已演练空间不足 | 冷启动、升级失败回退、注销与会话恢复 |
-| [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
-| [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
-| [登录与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建完成手机扫码登录。简中界面、离线整词拼音、候选翻页和不记录输入的默认设置已接入 | 独立会话重新登录、切换账号、离线恢复和游戏命名框 |
-| [首页、库与安装](docs/odin3-library.zh-CN.md) | 支持中文、拼音及英文检索。安装时核对目标库和峰值空间，掉卡后保留受阻请求。非 Steam 快捷方式手选导入，不写回 Steam | SD 卡重挂载、双库下载续传、更新、移动和校验 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 已做启动命令检查、FEX 与 Proton 图形样例、[多窗口焦点修复](docs/odin3-window-focus.zh-CN.md)和[前缀清理](docs/odin3-prefix-helper.zh-CN.md)。私有 Sway 会话开始核对游戏窗口和进程归属 | 先测 SD 卡上的《VVVVVV》和机身的《TUNIC》，验证标题画面、手柄、快捷菜单、退出 |
-| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | SDL3 控制器测试页、组合键、[文本框输入](docs/odin3-web-input.zh-CN.md)和受保护字段拦截已有测试 | 实体按键、触控、震动、重连和游戏间输入交接 |
-| [系统与休眠](docs/odin3-resume.zh-CN.md) | 已接入 logind 休眠通知。模拟总线与手柄回放覆盖唤醒后首击、旧按键、手柄截取释放和键盘取消 | 睡眠前后核对焦点、手柄、音频和显示状态，测长时负载 |
-| [商店、社区与在线服务](docs/odin3-cloud-chat.zh-CN.md) | 聊天草稿分账号和会话暂存，拼音确认与发送分开。云同步区分全局、单游戏及本次游玩选择 | 验证联网与重连、云冲突、好友、商店、社区和成就 |
-| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 原装 `dist/index.js` 界面，通用管理页已接入排序、显隐、启停和重载，失焦时撤销待确认操作。掌机上合成插件的 30 次[授权和撤销测试](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭)通过 | 真实 Loader 管理与事件回读、安装升级和失败回滚 |
-| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 9/9 个原装前端用合成回复显示内容，包括 LSFG、Armada Control 和 Vela。NPU Power 保持只读 | 逐项核对真实设置读回、跨插件联动、Wine Cellar 的独立连接和 Vela 的分辨率数据 |
+| [Builds and sessions](docs/odin3-wayland.zh-CN.md) | [ARM64 build `13c7886`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49457078018) passed 475 Rust tests with 2 ignored. The [package checker](tools/odin3-bundle-check/README.zh-CN.md) validated the base and handheld archives and rejected both with no space available. | Cold boot, failed upgrade, rollback and logout |
+| [Direct scanout](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | In a Sway Vulkan hardware rotation test, the panel scanned out 149/149 frames directly before the menu opened, 0/105 while open and 213/213 after closing. | Repeat on KWin and compare game frame times and power on the physical display |
+| [Auto HDR and frame generation](docs/odin3-hdr.zh-CN.md) | Both Sway Vulkan and KWin advertised PQ input on virtual outputs. The plugin menu returned focus with LSFG and SGSR enabled together. | Verify panel color, generated frames and direct scanout in the same run |
+| [Sign-in and language](docs/odin3-keyboard-research.zh-CN.md) | An earlier build signed in by QR code. The Simplified Chinese UI includes offline Pinyin, phrase candidates and paging. Input history is off by default. | Account changes, offline recovery and in-game naming fields |
+| [Home, library and installs](docs/odin3-library.zh-CN.md) | Search uses Chinese, Pinyin and English. Downloads recheck the selected drive and peak space. Missing media leaves the job on hold. Shortcut import is opt-in and never writes back to Steam. | Remount an SD card, resume downloads in both libraries, update, move and verify files |
+| [Launching games](docs/odin3-launch-check.zh-CN.md) | Launch options, FEX and Proton graphics samples, [window focus](docs/odin3-window-focus.zh-CN.md) and [prefix cleanup](docs/odin3-prefix-helper.zh-CN.md) have test coverage. Sway checks window and process ownership. | Test *VVVVVV* on SD and *TUNIC* on internal storage through the title screen, controls, menu and exit |
+| [Controllers and input](docs/odin3-pad-progress.zh-CN.md) | SDL3 diagnostics, button combinations, [text input](docs/odin3-web-input.zh-CN.md) and protected fields have tests. | Physical buttons, touch, rumble, reconnect and input handoff |
+| [System controls and suspend](docs/odin3-resume.zh-CN.md) | Aurora listens to logind. Synthetic tests cover wake input, keyboard cancellation, audio and brightness readback. | Verify the controller, focus, audio and screen after suspend and under load |
+| [Online services](docs/odin3-cloud-chat.zh-CN.md) | Chat drafts are separate for each account and conversation. Picking a Pinyin candidate does not send the draft. Cloud sync respects global, per-game and one-session choices. | Reconnect, cloud conflicts, friends, store, community and achievements |
+| [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Aurora loads the original `dist/index.js`. The manager supports ordering, visibility, enabling, disabling and reloading. A synthetic plugin passed [30 confirmation and cancellation checks](docs/odin3-decky-host.zh-CN.md#请求超时与页面关闭) on the device. | Live Loader state, events, installation, updates and rollback |
+| [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | All 9 original frontends rendered with synthetic responses, including LSFG, Armada Control and Vela. NPU Power is read-only. | Verify live settings and interactions, Wine Cellar’s separate connection and Vela resolution data |
 
-进度表由 [`tools/odin3-progress.py`](tools/odin3-progress.py) 从验收清单生成。更新用例后运行 `python tools/odin3-progress.py`，用 `--check` 检查首页与清单是否一致。
+Run `python tools/odin3-progress.py` after editing the [checklist](docs/odin3-game-mode.zh-CN.md). Add `--check` to verify both README tables without modifying them.
 
 ## Linux ARM64 fork
 
-从[成功的构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml)下载 `Aurora-Linux-aarch64`。解开 GitHub 产物外层压缩包，在 Linux ARM64 上校验并以演示数据预览简中界面。
+Download `Aurora-Linux-aarch64` from a [successful ARM64 build](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) and extract the outer ZIP. On Linux ARM64, verify the archive and try the windowed demo with sample data.
 
 ```sh
 sha256sum -c Aurora-Linux-aarch64.tar.gz.sha256
 tar -xzf Aurora-Linux-aarch64.tar.gz
 cd Aurora-Linux-aarch64
-./aurora --separate --demo --no-local --no-auto-login --lang=zh-CN --steam-deck=window
+./aurora --separate --demo --no-local --no-auto-login --lang=en --steam-deck=window
 ```
 
 ### Odin 3 standalone session
 
-- 在现有桌面中可用 `./launch-aurora` 启动简中界面。独立会话、合成器与控制器守护的要求见[Wayland 部署说明](docs/odin3-wayland.zh-CN.md)。基础 CI 产物与测试使用的掌机整包分开提供依赖，构建不会改写默认会话。
-- 控制器使用系统 SDL3，只有独立实体会话才启用 InputPlumber 手柄守护。X11 需要 `libxkbcommon-x11.so.0`。游戏内网页助手使用 WebKitGTK 4.1 或 4.0。Decky 插件界面另用隔离的 GTK 4 与 WebKitGTK 6.0，[运行依赖](docs/odin3-decky-host.zh-CN.md)和[拼音许可](apps/desktop/src/bigpicture/pinyin/NOTICE.txt)可独立核对。
-- ARM64 构建不打包或自动查找 `steamhost`。Aurora 直接处理登录与游戏库。确有官方组件要求的游戏须说明原因，逐次确认后才能切换官方界面。详见[启动策略](docs/odin3-launch-research.zh-CN.md)。
-
-The Odin 3 ARM64 fork is a development preview. Use the ARM64 workflow above for builds. See the [handheld test plan](docs/odin3-game-mode.zh-CN.md) for device-specific results and open issues.
+- From an existing desktop, `./launch-aurora` starts the Simplified Chinese interface. See the [Wayland deployment guide](docs/odin3-wayland.zh-CN.md) for session, compositor and controller requirements. The base CI build and the handheld test bundle ship different dependencies. Building either leaves the default session unchanged.
+- Aurora uses system SDL3 and enables the InputPlumber controller guard only in a standalone physical session. X11 requires `libxkbcommon-x11.so.0`. The in-game web helper uses WebKitGTK 4.1 or 4.0. Decky runs separately in an isolated GTK 4 and WebKitGTK 6.0 host. See the [runtime notes](docs/odin3-decky-host.zh-CN.md) and [Pinyin licenses](apps/desktop/src/bigpicture/pinyin/NOTICE.txt).
+- The ARM64 package neither bundles nor automatically looks up `steamhost`. Aurora handles login and the library directly. When a game requires official components, Aurora explains why and asks before opening Steam. See the [launch policy](docs/odin3-launch-research.zh-CN.md).
 
 ## Upstream overview
 
-以下保留上游 Aurora 的桌面版说明、下载入口和基准。Odin 3 的可用功能、依赖与实测结果请以上方分支记录为准。
+The following sections describe upstream Aurora on desktop Linux and Windows. The download links and benchmarks apply to those desktop builds. For Odin 3, use the [ARM64 build instructions](#linux-arm64-fork) and [module status](#module-status) above.
 
 <p align="center">
   <a href="https://auroraclient.eu/"><b>Website</b></a> ·
@@ -149,19 +155,19 @@ client. Free, open source (MIT), and unofficial.
 ## FAQ
 
 ### Is Aurora safe to use with my Steam account?
-Yes. Aurora signs in directly to Valve using the same Steam authentication
+According to the upstream project, Aurora signs in directly to Valve using the same Steam authentication
 protocol as the official desktop client and the Steam Mobile app (password,
 Steam Guard, or QR code). Your credentials stay on your own PC in private
 user storage and are never sent anywhere except Steam. The entire codebase is
 MIT-licensed with **zero telemetry**—outside of Steam, Aurora only contacts
 GitHub for updates, an exchange-rate service when checking gift regions, and
 optionally IsThereAnyDeal if you supply your own API key. You can also test
-everything safely first with `aurora --demo` without signing in.
+the interface with `aurora --demo` without signing in.
 
 ### Will Aurora get me banned in VAC, Easy Anti-Cheat, or BattlEye games?
 Aurora does not modify games or inject into anti-cheat. By default on Linux,
 Aurora launches games through the windowless Steam host using Valve's own
-installed Steam engine; the first time you try an anti-cheat title on the
+installed Steam engine. The first time you try an anti-cheat title on the
 headless host, Aurora shows an explicit warning about potential launch
 failures, kicks, or bans. Valve's official Steam client remains available
 whenever you prefer to run anti-cheat titles through the standard Steam UI.
@@ -187,7 +193,9 @@ No. Ownership and DRM handling are strictly fail-closed: SteamStub DRM and
 native games authenticate through Valve's own engine on your signed-in Steam
 account.
 
-## Every game launches
+<a name="every-game-launches"></a>
+
+## How the desktop client launches games
 
 Aurora starts installed Steam games through the windowless Steam host by
 default when Aurora is online and the host is available. The host uses your
