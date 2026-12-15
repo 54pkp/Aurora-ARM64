@@ -1,7 +1,7 @@
 import * as React from "react";
 import {createPortal} from "react-dom";
 import {createRoot} from "react-dom/client";
-import {classes, readOnly, text, toast, visible} from "./runtime.js";
+import {classes, readOnly, useText, toast, visible} from "./runtime.js";
 import {enterLayer, focus} from "./focus.js";
 import {DialogButton, Field, Focusable, domProps} from "./controls.jsx";
 
@@ -32,14 +32,19 @@ function Layer({close, select, children}) {
   </Dialog.Provider>;
 }
 
+function PopupError({close}) {
+  const text = useText();
+  return <div role="alert">
+    {text("Unable to open this view")}
+    <DialogButton onClick={close}>{text("Cancel")}</DialogButton>
+  </div>;
+}
+
 class PopupBoundary extends React.Component {
   state = {failed: false};
   static getDerivedStateFromError() { return {failed: true}; }
   render() {
-    return this.state.failed ? <div role="alert">
-      {text("Unable to open this view")}
-      <DialogButton onClick={this.props.close}>{text("Cancel")}</DialogButton>
-    </div> : this.props.children;
+    return this.state.failed ? <PopupError close={this.props.close}/> : this.props.children;
   }
 }
 
@@ -124,6 +129,7 @@ export const DialogFooter = region("dfl-footer");
 export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCancelButtonText,
   bDestructiveWarning, bOKDisabled, bCancelDisabled, onOK, onCancel, closeModal, children, ...props}) {
   const dialog = React.useContext(Dialog);
+  const text = useText();
   const [pending, setPending] = React.useState(false);
   const busy = React.useRef(false);
   async function finish(callback) {
@@ -157,6 +163,7 @@ export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCanc
 
 export function Menu({label, cancelText, children}) {
   const dialog = React.useContext(Dialog);
+  const text = useText();
   return <div className="dfl-menu">
     {label && <DialogHeader>{label}</DialogHeader>}
     <div role="menu">{children}</div>
@@ -177,8 +184,9 @@ export function MenuItem({onSelected, onClick, tone, className, children, ...pro
 
 export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onChange, onMenuWillOpen,
   onMenuClosed, renderButtonValue, disabled, label, ...props}) {
+  const text = useText();
   const [open, setOpen] = React.useState(false);
-  const [waiting, setWaiting] = React.useState(false);
+  const [status, setStatus] = React.useState("No options");
   const options = Array.isArray(rgOptions) ? rgOptions.filter(item => item != null) : [];
   const blocked = disabled || !!props.hidden || [props["aria-disabled"], props["aria-hidden"]]
     .some(flag => flag === true || flag === "true");
@@ -211,7 +219,7 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     if (!session.current) return false;
     session.current = null;
     setOpen(false);
-    setWaiting(false);
+    setStatus("No options");
     onMenuClosed?.();
   }
   React.useLayoutEffect(() => {
@@ -223,10 +231,16 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     session.current = request;
     setOpen(true);
     if (!onMenuWillOpen) return;
-    setWaiting(true);
+    setStatus("Loading");
     try { await onMenuWillOpen(); }
-    catch { if (request === session.current) toast("Unable to open this view"); }
-    finally { if (request === session.current) setWaiting(false); }
+    catch {
+      if (request === session.current) {
+        setStatus("Unable to load options");
+        toast("Unable to load options");
+      }
+      return;
+    }
+    if (request === session.current) setStatus("No options");
   }
   // Reuse the DOM node for the same option, even during a pointer gesture.
   // Object-valued data is matched by reference without serializing it.
@@ -252,7 +266,7 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     </DialogButton>
     {open && !blocked && createPortal(<Layer close={close}>
       <Menu label={label}>
-        {!options.length && <div className="dfl-message">{text(waiting ? "Loading" : "No options")}</div>}
+        {!options.length && <div className="dfl-message">{text(status)}</div>}
         {options.map(item => {
           const preferred = item === (selected && !selected.disabled ? selected : first);
           return <MenuItem key={optionKey(item)} role="menuitemradio" aria-checked={item === selected}

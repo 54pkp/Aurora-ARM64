@@ -1615,6 +1615,146 @@ async function routePanel(t, factory, {failed = false, beforeBoot} = {}) {
   };
 }
 
+test("shared dropdown captions follow Steam names and regional language codes", t => {
+  for (const [language, select, empty, dismiss] of [
+    [undefined, "Select", "No options", "Cancel"],
+    ["schinese", "请选择", "暂无选项", "取消"],
+    ["zh_CN", "请选择", "暂无选项", "取消"],
+    ["zh-Hans-CN", "请选择", "暂无选项", "取消"],
+    ["es_MX", "Seleccionar", "Sin opciones", "Cancelar"],
+    ["fr_CA", "Sélectionner", "Aucune option", "Annuler"],
+    ["ru-RU", "Выбрать", "Нет вариантов", "Отмена"],
+  ]) {
+    const {api, h, mount, document, key, active, cancel} = setup(t, {language});
+    mount(h(api.Dropdown, {rgOptions: []}));
+    const opener = active();
+    assert.ok(opener.textContent.startsWith(select), String(language));
+    key("accept");
+    assert.equal(document.querySelector(".dfl-message").textContent, empty, String(language));
+    assert.equal(document.querySelector(".dfl-cancel").textContent, dismiss, String(language));
+    assert.equal(cancel(), true);
+    assert.ok(active() === opener);
+  }
+});
+
+test("invalid message overrides fall back without suppressing valid translations", t => {
+  for (const value of ["", "  ", false, 42, {}, [], null]) {
+    const {api, h, mount, document, key} = setup(t, {messages: {Select: value, Cancel: "返回上级"}});
+    mount(h(api.Dropdown, {renderButtonValue: caption => String(caption)}));
+    assert.ok(document.querySelector(".dfl-dropdown").textContent.startsWith("请选择"));
+    key("accept");
+    assert.equal(document.querySelector(".dfl-cancel").textContent, "返回上级");
+  }
+});
+
+test("shared translations leave plugin placeholders, cancel text and gamepad hints intact", t => {
+  const {api, h, mount, document} = setup(t, {messages: {Cancel: "返回上级", Select: "选择一项"}});
+  mount(h(api.PanelSection, null,
+    h(api.TextField, {placeholder: "Select"}),
+    h(api.Dropdown, {strDefaultLabel: "Select"}),
+    h(api.Field, {label: "Device", onOKActionDescription: "Select", onCancelActionDescription: "Cancel",
+      onSecondaryActionDescription: "Clear", onOptionsActionDescription: "Options"}),
+    h(api.ConfirmModal, {strCancelButtonText: "Cancel"})));
+  assert.equal(document.querySelector("input").getAttribute("placeholder"), "Select");
+  assert.ok(document.querySelector(".dfl-dropdown").textContent.startsWith("Select"));
+  assert.equal(document.querySelector(".dfl-hints").textContent.replace(/\s/g, ""), "ASelectBCancelXClearYOptions");
+  assert.equal(document.querySelector(".dfl-footer").textContent, "确定Cancel");
+});
+
+test("host locale: open menu and modal follow language updates without losing the selection", async t => {
+  const events = [];
+  const {bridge, document, active, sent, exits} = await routePanel(t, (h, ui) => ({
+    content: h(ui.DialogButton, {onClick: () => ui.showModal(h(ui.ConfirmModal, {
+      strTitle: "Plugin title", onOK: () => events.push("ok"),
+    }, h(ui.Dropdown, {
+      rgOptions: [{label: "Alpha", data: 1}, {label: "Beta", data: 2}],
+      onMenuClosed: () => events.push("closed"), onChange: item => events.push(item.data),
+    })))}, "Open"),
+  }));
+  const {LocalizationManager: locale, SteamClient} = document.defaultView;
+  const opener = active();
+  bridge.key("accept");
+  await settle();
+  const picker = active();
+  bridge.key("accept");
+  await settle();
+  const [first, second] = document.querySelectorAll("[role=menuitemradio]");
+  assert.ok(active() === first);
+  second.position = [0, 60];
+  bridge.key("down");
+  assert.ok(active() === second);
+  async function check(language, tag, select, ok, cancel) {
+    assert.equal(locale.GetLanguage(), language);
+    assert.equal(locale.m_strLanguage, language);
+    assert.equal(locale.m_rgLocalesToUse[0], tag);
+    assert.equal(await SteamClient.Settings.GetCurrentLanguage(), language);
+    assert.equal(document.querySelectorAll("[role=dialog]").length, 2);
+    assert.equal(document.querySelector(".dfl-header").textContent, "Plugin title");
+    assert.equal(document.querySelector(".dfl-footer").textContent, ok + cancel);
+    assert.equal(document.querySelector(".dfl-cancel").textContent, cancel);
+    assert.equal(picker.firstChild.textContent, select);
+    assert.equal(picker.getAttribute("aria-expanded"), "true");
+    assert.ok(active() === second && second.isConnected);
+    assert.equal(active().textContent, "Beta");
+    assert.deepEqual(events, []);
+  }
+  await check("schinese", "zh-CN", "请选择", "确定", "取消");
+  bridge.update({language: "french"});
+  await settle();
+  await check("french", "fr", "Sélectionner", "Valider", "Annuler");
+  bridge.update({language: "schinese"});
+  await settle();
+  await check("schinese", "zh-CN", "请选择", "确定", "取消");
+  bridge.key("accept");
+  await settle();
+  assert.deepEqual(events, ["closed", 2]);
+  assert.ok(active() === picker);
+  bridge.key("back");
+  await settle();
+  assert.ok(active() === opener);
+  assert.equal(sent("mounted").length, 1);
+  assert.deepEqual(sent("error"), []);
+  assert.deepEqual(exits(), []);
+});
+
+test("a failed dropdown differs from an empty result and never prints a rejection", async t => {
+  const {api, h, mount, document, key, cancel} = setup(t, {language: "ru"});
+  let attempts = 0;
+  mount(h(api.Dropdown, {onMenuWillOpen: async () => {
+    if (++attempts === 1) throw new Error("internal path");
+  }}));
+  key("accept");
+  await settle();
+  assert.equal(document.querySelector(".dfl-message").textContent, "Не удалось загрузить варианты");
+  assert.doesNotMatch(document.body.textContent, /internal path/);
+  assert.ok(cancel());
+  key("accept");
+  await settle();
+  assert.equal(document.querySelector(".dfl-message").textContent, "Нет вариантов");
+});
+
+test("host locale: clearing and replacing translations never remounts a field", async t => {
+  const {document, bridge} = await routePanel(t, (h, ui) => ({
+    content: h(ui.PanelSection, null, h(ui.Spinner), h(ui.TextField, {
+      defaultValue: "5", bShowClearAction: true, placeholder: "Plugin hint",
+    })),
+  }));
+  const input = document.querySelector("input");
+  for (const [patch, clear, loading] of [
+    [{messages: {Clear: "移除"}}, "移除", "加载中"],
+    [{language: "spanish"}, "Borrar", "Cargando"],
+    [{language: "russian"}, "Очистить", "Загрузка"],
+    [{language: null}, "Clear", "Loading"],
+  ]) {
+    bridge.update(patch);
+    await settle();
+    assert.ok(input === document.querySelector("input"));
+    assert.equal(input.getAttribute("placeholder"), "Plugin hint");
+    assert.equal(document.querySelector(".dfl-compact").getAttribute("aria-label"), clear);
+    assert.equal(document.querySelector("[role=status]").getAttribute("aria-label"), loading);
+  }
+});
+
 test("host routes: B dismisses the popup, retraces visits, then leaves the panel once", async t => {
   const {router, bridge, active, exits} = await routePanel(t, (h, ui, nav, routes) => {
     routes.addRoute("/settings", () => h(ui.DialogButton, null, "设置"));
@@ -1863,6 +2003,35 @@ test("host lifecycle: a late rejection after revocation stays in the retired Web
   assert.deepEqual(stale.exits(), []);
 });
 
+test("host visibility: delayed B cannot leave a hidden view or pop its route", async t => {
+  const {bridge, router, exits} = await routePanel(t, (h, ui, nav, routes) => {
+    routes.addRoute("/view", () => h(ui.DialogButton, null, "下一页"));
+    return {content: h(ui.DialogButton, null, "面板")};
+  });
+  bridge.visible(false);
+  bridge.key("back");
+  await settle();
+  assert.deepEqual(exits(), []);
+  bridge.visible(true);
+  router.Navigate("/view");
+  await settle();
+  bridge.visible(false);
+  bridge.key("back");
+  router.GoBack();
+  await settle();
+  assert.equal(router.currentPath, "/view");
+  assert.deepEqual(exits(), []);
+  bridge.visible(true);
+  await settle();
+  bridge.key("back");
+  await settle();
+  assert.equal(router.currentPath, null);
+  assert.deepEqual(exits(), []);
+  bridge.key("back");
+  await settle();
+  assert.deepEqual(exits(), ["back"]);
+});
+
 test("host lifecycle: repeated sessions isolate route, event and call registrations", async t => {
   let exits = 0, events = 0;
   for (let i = 0; i < 10; i++) {
@@ -1964,6 +2133,75 @@ test("host lifecycle: a late factory cannot mount or close and dismounts exactly
   assert.equal(panel.sent("disposed").length, 1);
   for (const type of ["mounted", "dirty", "error", "warning"]) assert.equal(panel.sent(type).length, 0);
   assert.deepEqual(panel.exits(), []);
+});
+
+test("host identity: an early release preserves the original drain receipt", async t => {
+  let exits = 0;
+  const {bridge, sent} = await routePanel(t, (h, ui) => ({
+    content: h(ui.TextField, {
+      type: "text", defaultValue: "x",
+      ref: el => { if (el) Object.assign(el, {selectionStart: 0, selectionEnd: 0, maxLength: 8, setSelectionRange() {}}); },
+    }),
+    onDismount() { exits++; },
+  }));
+  bridge.key("accept");
+  const id = sent("keyboard").at(-1).id;
+  bridge.update({accountScope: "synthetic", language: "french"});
+  await settle();
+  assert.equal(exits, 1);
+  assert.equal(sent("disposed").length, 0);
+  bridge.dispose();
+  bridge.dispose();
+  assert.deepEqual(sent("disposed"), [{type: "disposed", dismounted: true, revoked: id}]);
+  assert.equal(exits, 1);
+});
+
+test("host locale: a queued refresh preserves editing but identity loss revokes it once", async t => {
+  for (const [identity, deferred] of [
+    [{accountScope: "next"}, true], [{version: "2"}, false], [{name: "other"}, true],
+  ]) {
+    const edits = [];
+    let stops = 0;
+    const {bridge, active, document, sent} = await routePanel(t, (h, ui) => ({
+      content: h(ui.TextField, {
+        type: "text", defaultValue: "3", placeholder: "Plugin hint", bShowClearAction: true,
+        ref: el => { if (el) Object.assign(el, {selectionStart: 0, selectionEnd: 0, maxLength: 8, setSelectionRange() {}}); },
+        onChange: event => edits.push(event.target.value),
+      }),
+      onDismount() { stops++; },
+    }));
+    const input = document.querySelector("input");
+    assert.ok(active() === input);
+    bridge.key("accept");
+    const first = sent("keyboard").at(-1).id;
+    // This update may already be queued before the native editor becomes visible.
+    bridge.update({language: "french"});
+    await settle();
+    assert.equal(document.querySelector(".dfl-compact").getAttribute("aria-label"), "Effacer");
+    assert.equal(input.getAttribute("placeholder"), "Plugin hint");
+    assert.ok(input.isConnected && active() === input);
+    assert.equal(sent("keyboard").length, 1);
+    bridge.input({id: first, value: "4", caret: 1});
+    bridge.input({id: first, value: "9", caret: 1});
+    assert.deepEqual(edits, ["4"]);
+    bridge.key("accept");
+    const second = sent("keyboard").at(-1).id;
+    assert.notEqual(second, first);
+    bridge.input({id: first, value: "9", caret: 1});
+    bridge.update({...identity, language: "spanish"});
+    bridge.input({id: second, value: "9", caret: 1});
+    if (deferred) await settle();
+    bridge.dispose();
+    bridge.dispose();
+    await settle();
+    assert.deepEqual(edits, ["4"]);
+    assert.equal(sent("mounted").length, 1);
+    assert.equal(sent("error").length, 1);
+    assert.equal(stops, 1);
+    assert.deepEqual(sent("keyboard").filter(p => p.cancel), [{type: "keyboard", id: second, cancel: true}]);
+    assert.deepEqual(sent("disposed"), [{type: "disposed", dismounted: true, revoked: second}]);
+    assert.equal(sent("call").length + sent("service").length, 0);
+  }
 });
 
 test("host lifecycle: the drain receipt represents synchronous cleanup and a detached field only", async t => {

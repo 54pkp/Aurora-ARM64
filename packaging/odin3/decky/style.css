@@ -111,6 +111,10 @@
   text-align: start;
   gap: 10px;
 }
+/* A long label can shrink the control wrapper below the switch width. */
+:is(.plugin-content, .dfl-layer) :where(.dfl-field:not(.dfl-below) > .dfl-control:has(> .dfl-toggle)) {
+  flex-shrink: 0;
+}
 :is(.plugin-content, .dfl-layer) :where(.dfl-toggle) {
   display: flex;
   align-items: center;

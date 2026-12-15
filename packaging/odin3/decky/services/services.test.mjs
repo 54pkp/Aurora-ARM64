@@ -109,6 +109,25 @@ test("launch uses exact unsigned AppID and never dispatches arbitrary Steam URLs
   assert.doesNotMatch(JSON.stringify(notices), /private/);
 });
 
+test("service failures use interface captions without exposing method names in the toast", async t => {
+  const {services, notices, router, LocalizationManager} = setup(t);
+  for (const [language, steam, locale, message] of [
+    ["fr_CA", "french", "fr", "Impossible de terminer l’action dans Steam"],
+    ["ru-RU", "russian", "ru", "Не удалось выполнить действие в Steam"],
+    ["es_MX", "spanish", "es", "No se pudo completar la operación en Steam"],
+    ["zh_CN", "schinese", "zh-CN", "Steam 界面操作未完成"],
+  ]) {
+    services.update({language});
+    assert.equal(LocalizationManager.GetLanguage(), steam);
+    assert.equal(document.documentElement.lang, locale);
+    assert.throws(() => router.NavigateToExternalWeb("file:///private"), {message});
+    assert.deepEqual(notices.at(-1), {title: message});
+  }
+  services.update({readOnly: true, language: "french"});
+  assert.throws(() => router.NavigateToExternalWeb("file:///private"));
+  assert.deepEqual(notices.at(-1), {title: "Ce module est en lecture seule"});
+});
+
 test("unknown operations, sleep, external errors and read-only writes fail closed", async t => {
   const {Apps, services, router, calls, notices, SuspendResumeStore} = setup(t, {}, () => {
     throw Error("private");

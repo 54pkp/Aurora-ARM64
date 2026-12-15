@@ -69,7 +69,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
-          node --test services/services.test.mjs services/preview.test.mjs ui/ui.test.mjs keyboard.test.mjs \
+          node --test services/services.test.mjs services/preview.test.mjs ui/locale.test.mjs ui/ui.test.mjs keyboard.test.mjs \
             transport.test.mjs requests.test.mjs transport-lifecycle.test.mjs requests-lifecycle.test.mjs
           python3 -I -B test_bridge_lifecycle.py
           sh -n stage-host

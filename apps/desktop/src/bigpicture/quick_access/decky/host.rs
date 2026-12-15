@@ -48,6 +48,7 @@ pub(super) struct Host {
     warning: bool,
     read_only: bool,
     fixture: bool,
+    language: String,
     probe_changed: Option<bool>,
     editor: WebInput,
     keys: Vec<Press>,
@@ -112,6 +113,7 @@ impl Host {
         );
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
         let read_only = plugin.name == "Odin3 NPU Power";
+        let language = info["language"].as_str().unwrap_or_default().to_owned();
         let plugin = plugin.clone();
         let frames = Arc::new(Mutex::new(None));
         let (actions, recv) = mpsc::channel(40);
@@ -140,6 +142,7 @@ impl Host {
             warning: false,
             read_only,
             fixture,
+            language,
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -154,6 +157,17 @@ impl Host {
     }
     fn page(&mut self, action: &str, data: Value) {
         self.send(Action::Page(json!({"action":action,"data":data})));
+    }
+    fn sync_language(&mut self, language: &str) {
+        if self.fixture || self.language == language {
+            return;
+        }
+        // This is only a caption refresh. On backpressure retry on a later
+        // ordinary draw, without polling or treating a full queue as a fault.
+        let update = json!({"action":"update","data":{"language":language}});
+        if self.actions.try_send(Action::Page(update)).is_ok() {
+            language.clone_into(&mut self.language);
+        }
     }
     fn fail(&mut self, fault: Fault) {
         self.failure.get_or_insert(fault);
@@ -420,6 +434,9 @@ impl Host {
         } else if self.warning {
             rows.note(t!("Some plugin features are unavailable."));
         }
+        if rows.active && self.image.is_some() {
+            self.sync_language(i18n::language().steam_name());
+        }
         let Some(image) = &self.image else {
             rows.note(t!("Opening plugin…"));
             return None;
@@ -460,6 +477,7 @@ mod tests {
             warning: false,
             read_only: false,
             fixture: true,
+            language: "schinese".into(),
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -621,6 +639,33 @@ mod tests {
                 assert_eq!(v["data"]["kind"], kind);
             }
             assert!(input.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn locale_only_refresh_is_deduplicated_and_retries_after_backpressure() {
+        let (mut h, _events, mut input) = harness();
+        h.sync_language("english");
+        h.fixture = false;
+        h.sync_language("schinese");
+        assert!(input.try_recv().is_err());
+        for _ in 0..8 {
+            h.page("key", json!("back"));
+        }
+        h.sync_language("french");
+        assert!(h.failure.is_none());
+        assert_eq!(h.language, "schinese");
+        for _ in 0..8 {
+            assert!(input.try_recv().is_ok());
+        }
+        h.read_only = true;
+        for name in ["french", "english", "schinese"] {
+            h.sync_language(name);
+            h.sync_language(name);
+            let Ok(Action::Page(value)) = input.try_recv() else { panic!() };
+            assert_eq!(value, json!({"action":"update","data":{"language":name}}));
+            assert!(input.try_recv().is_err());
+            assert!(h.read_only);
         }
     }
 

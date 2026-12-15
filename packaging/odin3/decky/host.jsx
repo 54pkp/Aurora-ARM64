@@ -6,6 +6,7 @@ import * as ReactDOM from "react-dom";
 import {createRoot} from "react-dom/client";
 import {components, move, setView, change, focusFirst, pointer, back as closePopup} from "./ui.jsx";
 import {captureRouteFocus,prepareRouteFocus,recoverRouteFocus} from "./ui/focus.js";
+import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import {installTransport} from "./transport.js";
 import {requests} from "./requests.js";
@@ -123,7 +124,7 @@ function navigate(path){
   closing++;
   const destination=routes.get(matchRoute(path));
   if(path!=null && !destination){
-    toasts({title:"此页面需要更多 Steam 界面接口"});
+    toasts({title:text("This page needs additional Steam UI features")});
     return;
   }
   if(path==null)routeHistory.length=0;
@@ -174,7 +175,7 @@ class Boundary extends React.Component{
   state={error:false};
   static getDerivedStateFromError(){return {error:true}}
   componentDidCatch(e){fault(e)}
-  render(){return this.state.error?<div role="alert">插件界面暂时无法显示</div>:this.props.children}
+  render(){return this.state.error?<div role="alert">{text("Unable to display the plugin")}</div>:this.props.children}
 }
 function render(){
   const version=++renderVersion;
@@ -187,7 +188,9 @@ function render(){
   queueMicrotask(()=>{if(alive && version===renderVersion){focusFirst();changed()}});
 }
 function back(){
-  if(!alive)return;
+  // An inactive popup stack also returns false. A delayed B must not
+  // navigate the underlying route or request that the whole menu close.
+  if(!alive||!viewVisible)return;
   // A local B handler or topmost popup owns this press first. Cancel any
   // deferred menu close so the same press cannot also exit the host.
   services?.cancelPendingClose?.();
@@ -237,8 +240,10 @@ function dismount(instance){
   }catch{}
   return false;
 }
+// A terminal fault may already have unmounted the page before dispose.
+let releasedReceipt;
 function release(){
-  if(released)return;
+  if(released)return releasedReceipt;
   released=true;
   clearTimeout(toasts.timer);
   observer?.disconnect();
@@ -251,7 +256,8 @@ function release(){
   listeners.clear();routes.clear();routeHistory.length=0;prepareRouteFocus();
   if(url)URL.revokeObjectURL(url);
   observer=plugin=root=services=url=openRoute=null;
-  return {dismounted,revoked};
+  releasedReceipt={dismounted,revoked};
+  return releasedReceipt;
 }
 function dispose(){
   if(acknowledged)return;
@@ -272,6 +278,7 @@ window.AuroraDecky=Object.freeze({
       fault(new Error("Decky session changed"));
       return;
     }
+    updateLocale(data);
     services?.update(data);
   },
   pointer(data){if(alive&&!failed&&ready)pointer(data)},

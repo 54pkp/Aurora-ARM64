@@ -1,5 +1,5 @@
 import * as React from "react";
-import {classes, readOnly, text} from "./runtime.js";
+import {classes, readOnly, useText} from "./runtime.js";
 import {clearInput, focusWithin, padEvent, requestKeyboard, scheduleFocus, takeFocus} from "./focus.js";
 
 const directions = {up: "onMoveUp", down: "onMoveDown", left: "onMoveLeft", right: "onMoveRight"};
@@ -168,6 +168,7 @@ export function ToggleField({checked, onChange, disabled, label, description, ..
 export function TextField({value, defaultValue, label, description, type, bIsPassword, mustBeNumeric,
   mustBeURL, rangeMin, rangeMax, multiline, placeholder, disabled, readOnly: locked, className,
   onChange, onBlur, onFocus, onClick, maxLength, ref, bShowClearAction, ...props}) {
+  const text = useText();
   const input = React.useRef(null);
   React.useImperativeHandle(ref, () => input.current, [multiline, bIsPassword, type]);
   useFocusRecovery(props, disabled);
@@ -240,6 +241,7 @@ export function ProgressBarWithInfo({sOperationText, nProgress, indeterminate, .
   </Field>;
 }
 export function Spinner({className, ...props}) {
+  const text = useText();
   return <span aria-label={text("Loading")} role="status" {...domProps(props)}
     className={classes("dfl-spinner", className)}>⋯</span>;
 }

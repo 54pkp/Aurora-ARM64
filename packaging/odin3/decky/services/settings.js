@@ -1,3 +1,4 @@
+import {interfaceLanguage} from "../ui/locale.js";
 import {channel, requireId} from "./bridge.js";
 
 const locales = {
@@ -21,7 +22,8 @@ export function createSettings(bridge, apps) {
   const root = globalThis.document?.documentElement;
   const previousLang = root?.lang;
 
-  function setLanguage(name) {
+  function setLanguage(value) {
+    const name = interfaceLanguage(value);
     language = Object.hasOwn(locales, name) ? name : "english";
     tags = Object.freeze([locales[language]]);
     if (root) root.lang = tags[0];

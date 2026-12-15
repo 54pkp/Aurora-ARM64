@@ -1,8 +1,10 @@
+import {interfaceLanguage, translator} from "../ui/locale.js";
+
 // Only service methods chosen here and by the adapters reach the host.
 // Authorization, ownership and user confirmation belong in the native handler.
 export function createBridge({request, send, toasts, context}) {
   let live = true, epoch = 0, readOnly = context.readOnly === true;
-  let language = context.language, messages = context.messages;
+  let language = interfaceLanguage(context.language), messages = context.messages;
   const reported = new Set();
   const writes = new Map();
   function warn(message) {
@@ -27,11 +29,10 @@ export function createBridge({request, send, toasts, context}) {
   function failure(method) {
     // Raw host errors and URLs may contain private values.
     const key = readOnly ? "This plugin is read-only" : "Steam UI operation failed";
-    const title = messages?.[key] ?? (language === "schinese"
-      ? (readOnly ? "此插件处于只读模式" : "Steam 界面操作未完成") : key);
+    const title = translator(language, messages)(key);
     warn("SteamUI unavailable: " + method);
-    if (live) toasts?.({title, body: method});
-    return new Error(title + " (" + method + ")");
+    if (live) toasts?.({title});
+    return new Error(title);
   }
 
   function run(method, args, write, check) {
@@ -68,8 +69,8 @@ export function createBridge({request, send, toasts, context}) {
     get readOnly() { return readOnly; },
     restrict() { readOnly = true; },
     localize(data) {
-      if ("language" in data && language !== data.language) {
-        language = data.language;
+      if ("language" in data && language !== interfaceLanguage(data.language)) {
+        language = interfaceLanguage(data.language);
         messages = undefined;
       }
       if ("messages" in data) messages = data.messages;
