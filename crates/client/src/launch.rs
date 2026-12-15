@@ -39,6 +39,20 @@ pub(crate) fn mode_for_launch(app: &OwnedApp, install_dir: &Path, controller: u8
 }
 
 pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8, host_ready: bool) -> LaunchMode {
+    // The card has a descriptive fallback. The actual launch instead keeps
+    // errors separate from a valid game which needs no Steam features.
+    checked_mode_with_host(app, install_dir, controller, host_ready).unwrap_or_else(|reason| LaunchMode::NoSteam { reason })
+}
+
+pub(crate) fn checked_mode_for_launch(
+    app: &OwnedApp, install_dir: &Path, controller: u8, online: bool,
+) -> Result<LaunchMode, String> {
+    checked_mode_with_host(app, install_dir, controller, online && headless_host_available() && !official_steam_open())
+}
+
+fn checked_mode_with_host(
+    app: &OwnedApp, install_dir: &Path, controller: u8, host_ready: bool,
+) -> Result<LaunchMode, String> {
     // The Linux ARM64 package is a standalone client. Do not let an old
     // helper left next to an upgraded executable re-enable the Valve host.
     let host_ready = host_ready && !STANDALONE_ARM;
@@ -47,19 +61,29 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
     #[cfg(windows)]
     let force_official = false;
 
-    let executable = launch_exe(app, install_dir).filter(|path| path.is_file());
-    // A missing mount, tool or game file doesn't require the Steam UI.
-    // Keep the actual plan error and let spawn report it without a handoff.
+    // Resolve one plan per check so a disappearing mount or tool cannot
+    // change the result into an official-client handoff on the second read.
+    #[cfg(not(windows))]
+    let plan = linux::plan(app, install_dir);
+    #[cfg(not(windows))]
+    let executable = plan.as_ref().ok().map(|p| p.exe(install_dir)).filter(|path| path.is_file());
+    #[cfg(windows)]
+    let executable = executable(app, install_dir).filter(|path| path.is_file());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if executable.is_none() {
-        let reason = linux::plan(app, install_dir).err().unwrap_or_else(|| format!("{} isn't installed completely", app.name));
-        return LaunchMode::NoSteam { reason };
+        return Err(plan.err().unwrap_or_else(|| odin_launch::GAME_FILE.into()));
     }
     let use_host = host_ready && !force_official && executable.is_some();
-    let ac = anti_cheat(app, install_dir);
+    let ac = match inspect_anti_cheat(app, install_dir) {
+        Ok(result) => result,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Err(_) => return Err(odin_launch::LIBRARY.into()),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Err(_) => Some(UNKNOWN_ANTI_CHEAT.into()),
+    };
     if !use_host {
         if let Some(ac) = ac {
-            return LaunchMode::OfficialSteam { anti_cheat: ac };
+            return Ok(LaunchMode::OfficialSteam { anti_cheat: ac });
         }
     }
     let steam_drm = steam_drm_marked(app.app_id) || executable.is_some_and(|exe| has_steam_drm(&exe));
@@ -74,33 +98,34 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
         if !steam_drm && ac.is_none() && needs_aurora_input_route(app.app_id, controller) {
             #[cfg(windows)]
             if windows_mode(app, install_dir) == LaunchMode::Aurora {
-                return LaunchMode::Aurora;
+                return Ok(LaunchMode::Aurora);
             }
             #[cfg(not(windows))]
-            if let Ok(p) = linux::plan(app, install_dir)
-                && linux::client_dll(&p, install_dir).is_some()
+            if let Ok(p) = &plan
+                && linux::client_dll(p, install_dir).is_some()
             {
-                return LaunchMode::Aurora;
+                return Ok(LaunchMode::Aurora);
             }
         }
-        return LaunchMode::HeadlessHost { steam_drm };
+        return Ok(LaunchMode::HeadlessHost { steam_drm });
     }
     if steam_drm {
-        return LaunchMode::OfficialSteam { anti_cheat: STEAM_DRM.into() };
+        return Ok(LaunchMode::OfficialSteam { anti_cheat: STEAM_DRM.into() });
     }
     #[cfg(not(windows))]
     {
         if force_official {
-            return LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() };
+            return Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() });
         }
-        return match linux::plan(app, install_dir) {
-            Ok(p) if linux::client_dll(&p, install_dir).is_some() => LaunchMode::Aurora,
-            Ok(p) => LaunchMode::NoSteam { reason: p.describe() },
-            Err(_) => LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() },
+        return match plan {
+            Ok(p) if linux::client_dll(&p, install_dir).is_some() => Ok(LaunchMode::Aurora),
+            Ok(p) => Ok(LaunchMode::NoSteam { reason: p.describe() }),
+            Err(e) if STANDALONE_ARM => Err(e),
+            Err(_) => Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() }),
         };
     }
     #[cfg(windows)]
-    return windows_mode(app, install_dir);
+    return Ok(windows_mode(app, install_dir));
 }
 
 /// Whether this launch actively needs controller translation / Steam Input
@@ -253,22 +278,26 @@ const ANTI_CHEAT_MARKERS: &[(&str, &str)] = &[
 /// Steam category for "Valve Anti-Cheat enabled".
 const CATEGORY_VAC: u32 = 8;
 
+const UNKNOWN_ANTI_CHEAT: &str = "unknown (install folder unreadable)";
+
 /// The anti-cheat this game uses, if any. An unreadable install folder
 /// is treated conservatively as a possible anti-cheat install.
 pub fn anti_cheat(app: &OwnedApp, install_dir: &Path) -> Option<String> {
+    inspect_anti_cheat(app, install_dir).unwrap_or_else(|_| Some(UNKNOWN_ANTI_CHEAT.into()))
+}
+
+fn inspect_anti_cheat(app: &OwnedApp, install_dir: &Path) -> std::io::Result<Option<String>> {
     if app.categories.contains(&CATEGORY_VAC) {
-        return Some("Valve Anti-Cheat".into());
+        return Ok(Some("Valve Anti-Cheat".into()));
     }
     for opt in app.launch.iter().filter(|o| o.runs_on_this_os() || (cfg!(target_os = "linux") && o.os_list.split(',').any(|os| os.trim() == "windows"))) {
         let text = format!("{} {}", opt.executable, opt.arguments).to_lowercase();
         if let Some((_, name)) = ANTI_CHEAT_MARKERS.iter().find(|(m, _)| text.contains(m)) {
-            return Some(name.to_string());
+            return Ok(Some(name.to_string()));
         }
     }
-    if std::fs::read_dir(install_dir).is_err() {
-        return Some("unknown (install folder unreadable)".into());
-    }
-    scan_markers(install_dir, 3).map(String::from)
+    std::fs::read_dir(install_dir)?;
+    Ok(scan_markers(install_dir, 3).map(String::from))
 }
 
 fn scan_markers(dir: &Path, depth: u32) -> Option<&'static str> {
@@ -779,7 +808,7 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
     #[cfg(not(windows))]
     {
         let plan = linux::plan(app, install_dir)?;
-        let mut cmd = plan.command(app, install_dir);
+        let mut cmd = plan.command(app, install_dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         odin_display::apply(&mut cmd, app, install_dir, &plan, opts, _controller);
         cmd.args(&opts.args).args(connect);
@@ -2620,6 +2649,8 @@ static PREFER_OFFICIAL: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Linux: start every game through the official Steam client (for games
 /// that refuse to run without it). Off by default.
 pub fn set_prefer_official(on: bool) {
+    // Also guard non-UI callers which restore a legacy preference.
+    let on = on && !STANDALONE_ARM;
     if PREFER_OFFICIAL.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
         *MODE_CACHE.lock().unwrap() = None;
     }
@@ -2650,10 +2681,13 @@ pub(crate) fn needs_anti_cheat_warning(app: &OwnedApp, install_dir: &Path, mode:
 /// Linux: a Proton/compat tool (its internal name) the player chose in
 /// Aurora to run Windows games with, instead of Steam's pick.
 static PROTON_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
+static DEFAULT_PROTON_CACHE: Mutex<Option<(Instant, AppId, Option<String>)>> = Mutex::new(None);
 
 /// Force a specific Proton for every Proton launch; `None`/empty = automatic.
 pub fn set_proton_override(name: Option<String>) {
     *PROTON_OVERRIDE.lock().unwrap() = name.filter(|s| !s.is_empty());
+    *DEFAULT_PROTON_CACHE.lock().unwrap() = None;
+    *MODE_CACHE.lock().unwrap() = None;
     crate::preferences_changed();
 }
 
@@ -2718,8 +2752,7 @@ pub fn set_app_protons(map: std::collections::BTreeMap<AppId, String>) {
 /// choice, else Steam's (its mapping or default), else the best installed
 /// Proton. Display name, for "Default (…)".
 pub fn default_proton(app: AppId) -> Option<String> {
-    static CACHE: Mutex<Option<(Instant, AppId, Option<String>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = DEFAULT_PROTON_CACHE.lock().unwrap();
     if let Some((at, a, d)) = cache.as_ref() {
         if *a == app && at.elapsed() < Duration::from_secs(5) {
             return d.clone();
@@ -2732,6 +2765,11 @@ pub fn default_proton(app: AppId) -> Option<String> {
 
 fn default_proton_uncached(app: AppId) -> Option<String> {
     let root = local::find_steam_root()?;
+    // Keep the menu's default consistent with launch even if the selected
+    // tool was removed. A valid per-game pin can still override this choice.
+    if STANDALONE_ARM && let Some(name) = proton_override() {
+        return local::compat::named_tool(&root, &name).map(|t| t.display);
+    }
     let tools = local::compat::compat_tools(&root);
     proton_override()
         .and_then(|n| tools.iter().find(|t| t.name.eq_ignore_ascii_case(&n)).cloned())
@@ -2830,10 +2868,12 @@ mod colon;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin_display;
+#[cfg(not(windows))]
+mod odin_launch;
 
 #[cfg(not(windows))]
 mod linux {
-    use super::{normalize, split_args};
+    use super::{normalize, odin_launch, split_args};
     use local::compat::{self, CompatTool};
     use model::{LaunchOption, OwnedApp};
     use std::path::{Path, PathBuf};
@@ -2845,6 +2885,7 @@ mod linux {
         option: LaunchOption,
         tool: Option<CompatTool>,
         steam_root: Option<PathBuf>,
+        runtime: Option<PathBuf>,
     }
 
     /// Run a game's Linux build? Yes, unless the player forced a compatibility
@@ -2885,7 +2926,7 @@ mod linux {
     /// else (the Linux build is what runs without a choice here, the Windows
     /// build is installed too).
     pub fn native_build(app: &OwnedApp, install_dir: &Path) -> Option<(bool, bool)> {
-        let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
+        let installed = |o: &LaunchOption| installed(install_dir, o);
         let (native, windows) = builds(app, install_dir);
         let native = native.is_some_and(installed);
         let windows = windows.is_some_and(installed);
@@ -2897,37 +2938,66 @@ mod linux {
     }
 
     pub fn plan(app: &OwnedApp, install_dir: &Path) -> Result<Plan, String> {
-        let root = local::find_steam_root();
-        // The choice for this game here: the Linux build, Proton, or one
-        // Proton build (if that tool is still installed).
-        let choice = super::app_proton(app.app_id);
-        let want_native = choice.as_deref() == Some(super::NATIVE);
-        let own = choice
-            .clone()
-            .filter(|c| c != super::NATIVE && c != super::DEFAULT_PROTON)
-            .and_then(|name| root.as_deref().and_then(|r| compat::named_tool(r, &name)));
-        let forced = !want_native
-            && (choice.as_deref() == Some(super::DEFAULT_PROTON) || own.is_some() || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id)));
-        // A Linux build, unless the player forced a compatibility tool.
+        plan_at(app, install_dir, local::find_steam_root(), super::app_proton(app.app_id), super::proton_override())
+    }
+
+    fn installed(install_dir: &Path, opt: &LaunchOption) -> bool {
+        if super::STANDALONE_ARM {
+            return odin_launch::installed(install_dir, opt);
+        }
+        install_dir.join(normalize(&opt.executable)).is_file()
+    }
+
+    pub(super) fn plan_at(
+        app: &OwnedApp, install_dir: &Path, root: Option<PathBuf>, choice: Option<String>, global: Option<String>,
+    ) -> Result<Plan, String> {
+        if super::STANDALONE_ARM {
+            odin_launch::library(app.app_id, install_dir)?;
+        }
+        let choice = choice.as_deref().filter(|name| !name.is_empty());
+        let explicit = choice.filter(|&name| !matches!(name, super::NATIVE | super::DEFAULT_PROTON));
         let (native, windows) = builds(app, install_dir);
-        let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
-        if let Some(o) = native {
-            if use_native(forced, installed(o), windows.is_some_and(installed)) {
-                return Ok(Plan { option: o.clone(), tool: None, steam_root: root });
+        let native_installed = native.is_some_and(|o| installed(install_dir, o));
+        let windows_installed = windows.is_some_and(|o| installed(install_dir, o));
+        if super::STANDALONE_ARM {
+            odin_launch::validate_choice(choice, native_installed, windows_installed)?;
+        }
+        // On Odin an explicit choice is resolved once, below. Legacy desktop
+        // builds still ignore a missing preferred tool and use automatic mode.
+        let own = explicit.filter(|_| !super::STANDALONE_ARM)
+            .and_then(|name| root.as_deref().and_then(|r| compat::named_tool(r, name)));
+        let forced = choice != Some(super::NATIVE) && (
+            choice == Some(super::DEFAULT_PROTON) || own.is_some() || (super::STANDALONE_ARM && explicit.is_some())
+                || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id))
+        );
+        if let Some(o) = native
+            && use_native(forced, native_installed, windows_installed)
+        {
+            if super::STANDALONE_ARM {
+                odin_launch::validate(o, install_dir)?;
             }
+            return Ok(Plan { option: o.clone(), tool: None, steam_root: root, runtime: None });
+        }
+        if super::STANDALONE_ARM {
+            odin_launch::validate(windows.ok_or(odin_launch::NO_OPTION)?, install_dir)?;
         }
         let windows = windows.ok_or_else(|| format!("{} has no launch option for this system", app.name))?;
-        let root = root.ok_or("Steam Play needs a Steam install for Proton")?;
-        // The player's choice for this game wins, then their global choice in
-        // Aurora, then Steam's mapping, then the best installed Proton.
-        let tool = own
-            .or_else(|| super::proton_override().and_then(|name| compat::named_tool(&root, &name)))
-            .or_else(|| compat::tool_for(&root, app.app_id))
-            .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
+        let root = root.ok_or(if super::STANDALONE_ARM { odin_launch::ROOT } else { "Steam Play needs a Steam install for Proton" })?;
+        let tool = if super::STANDALONE_ARM {
+            odin_launch::tool(explicit, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, app.app_id))?
+        } else {
+            own.or_else(|| global.and_then(|name| compat::named_tool(&root, &name)))
+                .or_else(|| compat::tool_for(&root, app.app_id))
+                .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
+        };
         if !install_dir.join(normalize(&windows.executable)).exists() {
             return Err(format!("{} isn't installed completely", app.name));
         }
-        Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root) })
+        let runtime = runtime_for(&tool, &root)?;
+        if super::STANDALONE_ARM {
+            odin_launch::prefix(install_dir, app.app_id)?;
+        }
+        Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root), runtime })
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
@@ -2964,13 +3034,18 @@ mod linux {
             let aurora_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
             let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
-            let tool = super::proton_override()
-                .and_then(|name| compat::named_tool(&root, &name))
-                .or_else(|| compat::tool_for(&root, id))
-                .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
+            let global = super::proton_override();
+            let tool = if super::STANDALONE_ARM {
+                odin_launch::tool(None, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, id))?
+            } else {
+                global.and_then(|name| compat::named_tool(&root, &name))
+                    .or_else(|| compat::tool_for(&root, id))
+                    .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
+            };
+            let runtime = runtime_for(&tool, &root)?;
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
-            let mut c = proton_base(&tool, &root);
+            let mut c = proton_base(&tool, runtime.as_deref());
             c.arg("waitforexitandrun").arg(exe).args(args);
             c.env("STEAM_COMPAT_DATA_PATH", &data)
                 .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
@@ -3001,10 +3076,18 @@ mod linux {
         }
     }
 
-    /// `proton`, inside the Steam Linux Runtime container when the tool
-    /// asks for one (how Steam runs it); the verb and program come after.
-    fn proton_base(tool: &CompatTool, root: &Path) -> Command {
-        let runtime = tool.runtime_app.and_then(|rt| compat::app_dir(root, rt)).map(|d| d.join("_v2-entry-point")).filter(|p| p.is_file());
+    fn runtime_for(tool: &CompatTool, root: &Path) -> Result<Option<PathBuf>, String> {
+        let Some(id) = tool.runtime_app.filter(|&id| id != 0) else { return Ok(None) };
+        let entry = compat::app_dir(root, id).map(|d| d.join("_v2-entry-point")).filter(|p| p.is_file());
+        if super::STANDALONE_ARM && entry.is_none() {
+            return Err(odin_launch::RUNTIME.into());
+        }
+        Ok(entry)
+    }
+
+    /// A tool with no runtime declaration runs directly. Keep the runtime
+    /// chosen by the plan even when the library detaches before spawn.
+    fn proton_base(tool: &CompatTool, runtime: Option<&Path>) -> Command {
         match runtime {
             Some(entry) => {
                 let mut c = Command::new(entry);
@@ -3037,7 +3120,8 @@ mod linux {
             runtime_app: Some(4185400),
         };
         // Inspect the command only. No executable or real prefix is needed.
-        let cmd = proton_base(&tool, &root);
+        let runtime = runtime_for(&tool, &root).unwrap();
+        let cmd = proton_base(&tool, runtime.as_deref());
         assert_eq!(cmd.get_program(), apps.join("common/SteamLinuxRuntime_4-arm64/_v2-entry-point").as_os_str());
         assert_eq!(cmd.get_args().last(), Some(tool.script().as_os_str()));
         assert!(!apps.join("compatdata").exists());
@@ -3115,15 +3199,34 @@ mod linux {
             self.tool.is_some()
         }
 
+        /// A pending installer can outlive a removable library or runtime.
+        /// Re-check before the first write and never change the selected tool.
+        fn prepare_prefix(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<PathBuf, String> {
+            if super::STANDALONE_ARM {
+                odin_launch::validate(&self.option, install_dir)?;
+                if !tool.script().is_file() {
+                    return Err(odin_launch::MISSING_TOOL.into());
+                }
+                if self.runtime.as_ref().is_some_and(|entry| !entry.is_file()) {
+                    return Err(odin_launch::RUNTIME.into());
+                }
+                let data = odin_launch::prefix(install_dir, app.app_id)?;
+                std::fs::create_dir_all(&data).map_err(|_| odin_launch::PREFIX)?;
+                return Ok(data);
+            }
+            let data = compat::compat_data(install_dir, app.app_id).unwrap_or_else(|| install_dir.join("compatdata"));
+            let _ = std::fs::create_dir_all(&data);
+            Ok(data)
+        }
+
         /// `program args…` inside the game's Proton prefix (install scripts:
         /// redistributables, anti-cheat setup, `reg import`). `None` for a
         /// native game.
         pub fn in_prefix(&self, app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Option<Command> {
             let tool = self.tool.as_ref()?;
             let root = self.steam_root.clone().unwrap_or_default();
-            let data = compat::compat_data(install_dir, app.app_id).unwrap_or_else(|| install_dir.join("compatdata"));
-            let _ = std::fs::create_dir_all(&data);
-            let mut cmd = proton_base(tool, &root);
+            let data = self.prepare_prefix(tool, app, install_dir).ok()?;
+            let mut cmd = proton_base(tool, self.runtime.as_deref());
             cmd.arg("waitforexitandrun").arg(program).args(args);
             let library = install_dir.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
             cmd.env("STEAM_COMPAT_DATA_PATH", &data)
@@ -3152,7 +3255,7 @@ mod linux {
             }
         }
 
-        pub fn command(&self, app: &OwnedApp, install_dir: &Path) -> Command {
+        pub fn command(&self, app: &OwnedApp, install_dir: &Path) -> Result<Command, String> {
             use std::os::unix::process::CommandExt;
             let o = &self.option;
             let exe = install_dir.join(normalize(&o.executable));
@@ -3167,7 +3270,7 @@ mod linux {
                     c.args(split_args(&o.arguments));
                     c
                 }
-                Some(tool) => self.proton(tool, app, install_dir, &exe),
+                Some(tool) => self.proton(tool, app, install_dir, &exe)?,
             };
             tracing::info!("launching {} ({}) {}", app.name, exe.display(), self.describe());
             cmd.current_dir(cwd).env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
@@ -3175,16 +3278,15 @@ mod linux {
             crate::shaders::apply_env(&mut cmd, install_dir, app.app_id);
             // Its own process group, so stopping the game stops everything it started.
             cmd.process_group(0);
-            cmd
+            Ok(cmd)
         }
 
         /// `proton waitforexitandrun <exe>`, inside the Steam Linux Runtime
         /// container when the tool asks for one (how Steam runs it).
-        fn proton(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path, exe: &Path) -> Command {
+        fn proton(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path, exe: &Path) -> Result<Command, String> {
             let root = self.steam_root.clone().unwrap_or_default();
-            let data = compat::compat_data(install_dir, app.app_id).unwrap_or_else(|| install_dir.join("compatdata"));
-            let _ = std::fs::create_dir_all(&data);
-            let mut cmd = proton_base(tool, &root);
+            let data = self.prepare_prefix(tool, app, install_dir)?;
+            let mut cmd = proton_base(tool, self.runtime.as_deref());
             cmd.arg("waitforexitandrun").arg(exe).args(split_args(&self.option.arguments));
             let library = install_dir.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
             cmd.env("STEAM_COMPAT_DATA_PATH", &data)
@@ -3192,7 +3294,7 @@ mod linux {
                 .env("STEAM_COMPAT_INSTALL_PATH", install_dir)
                 .env("STEAM_COMPAT_LIBRARY_PATHS", &library)
                 .env("STEAM_COMPAT_APP_ID", app.app_id.to_string());
-            cmd
+            Ok(cmd)
         }
     }
 }

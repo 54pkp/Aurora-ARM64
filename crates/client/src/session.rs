@@ -807,7 +807,13 @@ async fn online(
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
             let app = st.apps.get(&app_id);
-            let mode = app.map(|app| st.game_launch_mode(app, &install_dir, args.controller));
+            let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, args.controller)).transpose() {
+                Ok(mode) => mode,
+                Err(e) => {
+                    sink(Event::Error(e));
+                    continue;
+                }
+            };
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
             } else if !st.running.contains_key(&app_id)
@@ -909,7 +915,13 @@ async fn online(
                 sink(Event::Error(e));
             } else {
                 // Like Steam: bring down newer cloud saves first.
-                let sync = st.apps.get(&app_id).is_some_and(|app| st.game_launch_mode(app, &install_dir, args.controller).uses_aurora_sync());
+                let sync = match st.apps.get(&app_id).map(|app| st.game_launch_mode(app, &install_dir, args.controller)).transpose() {
+                    Ok(mode) => mode.is_some_and(|m| m.uses_aurora_sync()),
+                    Err(e) => {
+                        sink(Event::Error(e));
+                        continue;
+                    }
+                };
                 match st.cloud_target(app_id, &install_dir).filter(|_| sync) {
                     // Offline: play with the saves on this PC; they go up once online.
                     Some(_) if st.link != Link::Online && !st.running.contains_key(&app_id) => {
@@ -1056,7 +1068,13 @@ async fn online(
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
                         let sync = if let Some(app) = st.apps.get(&app_id) {
-                            let mode = st.game_launch_mode(app, &install_dir, args.controller);
+                            let mode = match st.game_launch_mode(app, &install_dir, args.controller) {
+                                Ok(mode) => mode,
+                                Err(e) => {
+                                    sink(Event::Error(e));
+                                    continue;
+                                }
+                            };
                             if !st.running.contains_key(&app_id) && launch::needs_anti_cheat_warning(app, &install_dir, &mode) {
                                 sink(Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud: false });
                                 continue;
@@ -3297,13 +3315,10 @@ impl Online {
         Some(crate::cloud::Target { app_id, steam_id: self.me, install_dir: install_dir.to_path_buf(), steam_root: self.steam_root.clone(), config: Some(config), cell_id: self.cell_id, prefix_user })
     }
 
-    fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, controller: u8) -> crate::LaunchMode {
-        if self.link == Link::Online {
-            launch::mode_for_launch(app, dir, controller)
-        } else {
-            // The headless host must sign in to Steam before it can serve a game.
-            launch::mode_with_host(app, dir, controller, false)
-        }
+    fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, controller: u8) -> Result<crate::LaunchMode, String> {
+        // Re-check at every boundary. A removable library or selected
+        // compatibility tool can disappear while another async job runs.
+        launch::checked_mode_for_launch(app, dir, controller, self.link == Link::Online)
     }
 
     fn launch(
@@ -3327,7 +3342,13 @@ impl Online {
             sink(Event::Error(format!("{} is already running", app.name)));
             return Ok(());
         }
-        let mode = self.game_launch_mode(app, dir, args.controller);
+        let mode = match self.game_launch_mode(app, dir, args.controller) {
+            Ok(mode) => mode,
+            Err(e) => {
+                sink(Event::Error(e));
+                return Ok(());
+            }
+        };
         // The route may have changed during preparation or while the dialog was
         // open. Never launch a different route based on a stale confirmation.
         if let crate::LaunchMode::OfficialSteam { anti_cheat } = &mode {
