@@ -395,6 +395,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         }
         y += row_step;
         if bp.manage.family_details == Some(key) {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let note = bp.manage.family_copy.summary(&f.app.state, id);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let note = super::identity::family_note(&f.app.state, id);
             y = paint::wrapped(ui.painter(), pos2(left, y), &note, w::font(19.0 * s),
                 f.t.text_dim, width, usize::MAX).bottom() + 16.0 * s;

@@ -25,6 +25,18 @@ struct CopyInfo {
     extras: Vec<(AppId, String)>,
 }
 
+impl CopyInfo {
+    const PAGE_SIZE: usize = 3;
+
+    fn page_count(&self) -> usize {
+        self.extras.len().div_ceil(Self::PAGE_SIZE)
+    }
+
+    fn page(&self, index: usize) -> &[(AppId, String)] {
+        self.extras.chunks(Self::PAGE_SIZE).nth(index).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Catalog {
     key: Key,
@@ -49,15 +61,24 @@ impl Catalog {
         if owners.len() < 2 {
             return None;
         }
+        // A repeated ID split across owners cannot be classified as common
+        // or exclusive. Keep valid rows but do not claim a complete comparison.
+        let mut valid = std::collections::BTreeMap::new();
+        for item in family.shared_dlc.iter().filter(|d| d.parent == key.1) {
+            let ok = item.app_id != 0 && item.app_id != key.1
+                && !item.owners.is_empty() && item.owners.len() <= owners.len()
+                && item.owners.iter().enumerate().all(|(i, id)| {
+                    *id != 0 && owners.contains(id) && !item.owners[..i].contains(id)
+                });
+            valid.entry(item.app_id).and_modify(|v| *v = false).or_insert(ok);
+        }
+        let complete = family.shared_dlc_complete && valid.values().all(|ok| *ok);
         let mut common = std::collections::BTreeSet::new();
-        let mut complete = family.shared_dlc_complete;
         let mut copies = Vec::new();
         for &owner in &owners {
             let mut extras = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
             for item in family.dlc_of(key.1, owner) {
-                if item.app_id == 0 || item.app_id == key.1 || !seen.insert(item.app_id) {
-                    complete = false;
+                if valid.get(&item.app_id) != Some(&true) {
                     continue;
                 }
                 if owners.iter().all(|id| item.owners.contains(id)) {
@@ -84,6 +105,23 @@ impl Catalog {
         })
     }
 
+    // The comparison is pairwise: DLC shared by two of three copies is not
+    // globally common, but switching between those two must not count it.
+    fn difference(&self, lender: SteamId) -> Option<(usize, usize)> {
+        if !self.complete {
+            return None;
+        }
+        let ids = |owner| {
+            self.copies
+                .iter()
+                .find(|c| c.owner == owner)
+                .map(|c| c.extras.iter().map(|d| d.0).collect::<std::collections::BTreeSet<_>>())
+        };
+        let selected = ids(lender)?;
+        let preferred = ids(self.preferred?)?;
+        Some((selected.difference(&preferred).count(), preferred.difference(&selected).count()))
+    }
+
     fn target(&self, lender: SteamId) -> Option<Target> {
         (lender != 0 && Some(lender) != self.preferred && self.copies.iter().any(|c| c.owner == lender))
             .then_some(Target { key: self.key, family: self.family, lender })
@@ -93,6 +131,7 @@ impl Catalog {
 #[derive(Clone, Copy)]
 struct Review {
     lender: SteamId,
+    difference: Option<(usize, usize)>,
     frame: u64,
     seen: u64,
     wake: Option<InputStamp>,
@@ -101,15 +140,32 @@ struct Review {
 #[derive(Default)]
 pub(super) struct Panel {
     catalog: Option<Catalog>,
+    dlc_pages: std::collections::BTreeMap<SteamId, usize>,
     review: Option<Review>,
+    return_focus: Option<SteamId>,
     pending: Option<(u64, Target)>,
     loading: bool,
     waiting_since: Option<Instant>,
-    refresh: bool,
+    // A cached client snapshot alone cannot prove that this visit has seen
+    // a report for the active connection (e.g. after the local slot picker).
+    fresh_for: Option<SteamId>,
     notice: Option<&'static str>,
 }
 
 impl Panel {
+    pub(super) fn summary(&self, state: &State, app: AppId) -> String {
+        // State retains the last group on disconnect. Do not show an old
+        // lender's name between a reconnect or family mutation and its reload.
+        if state.online() && self.fresh_for != Some(state.steam_id) {
+            return identity::current(state).unwrap_or_default();
+        }
+        identity::family_note(state, app)
+    }
+
+    fn begin_reload(&mut self) {
+        *self = Self { loading: true, waiting_since: Some(Instant::now()), ..Default::default() };
+    }
+
     fn revisit(&mut self, enabled: bool, frame: u64, wake: Option<InputStamp>) {
         if let Some(r) = &mut self.review {
             if !enabled || r.wake != wake || frame < r.seen || frame > r.seen.saturating_add(1) {
@@ -123,10 +179,10 @@ impl Panel {
     fn select(&mut self, lender: SteamId, frame: u64, wake: Option<InputStamp>) {
         if self.pending.is_none()
             && !self.loading
-            && !self.refresh
-            && self.catalog.as_ref().is_some_and(|c| c.target(lender).is_some())
+            && self.catalog.as_ref().is_some_and(|c| self.fresh_for == Some(c.key.0) && c.target(lender).is_some())
         {
-            self.review = Some(Review { lender, frame, seen: frame, wake });
+            let difference = self.catalog.as_ref().and_then(|book| book.difference(lender));
+            self.review = Some(Review { lender, difference, frame, seen: frame, wake });
             self.notice = None;
         }
     }
@@ -137,7 +193,7 @@ impl Panel {
         let review = self.review.take()?;
         if self.pending.is_some()
             || self.loading
-            || self.refresh
+            || live.is_none_or(|c| self.fresh_for != Some(c.key.0))
             || frame <= review.frame
             || wake != review.wake
             || live != self.catalog.as_ref()
@@ -162,6 +218,8 @@ impl Panel {
 
     pub(super) fn clear_view(&mut self) {
         self.catalog = None;
+        self.dlc_pages.clear();
+        self.return_focus = None;
         self.review = None;
         self.notice = None;
     }
@@ -183,7 +241,12 @@ impl ManageState {
             | Event::ConnectionError { .. }
             | Event::LoginCancelled => {
                 self.family_details = None;
-                *panel = Panel { refresh: true, ..Default::default() };
+                *panel = Panel::default();
+            }
+            Event::FamilyAction(Ok(action)) if me != 0 && !matches!(action, model::FamilyActionDone::InviteResent) => {
+                // The client schedules a reload after a successful family mutation.
+                // Do not confirm a selection from the pre-mutation list.
+                panel.begin_reload();
             }
             Event::Family { steam_id, result } if me != 0 && me == *steam_id => {
                 let reviewing = panel.review.is_some();
@@ -193,6 +256,8 @@ impl ManageState {
                     if !result.as_ref().ok().and_then(|s| s.family.as_ref()).is_some_and(|group| {
                         group.id == target.family
                             && group.shared_available
+                            && group.members.iter().any(|m| m.steam_id == me)
+                            && group.members.iter().any(|m| m.steam_id == target.lender)
                             && group.copies(target.key.1, me).contains(&target.lender)
                     }) {
                         panel.pending = None;
@@ -201,7 +266,7 @@ impl ManageState {
                 if panel.pending.is_none() {
                     panel.waiting_since = None;
                 }
-                panel.refresh = result.is_err();
+                panel.fresh_for = result.is_ok().then_some(me);
                 if result.is_err() {
                     panel.notice = Some(t!("Unable to load family copies. Try again."));
                 } else if reviewing {
@@ -215,10 +280,13 @@ impl ManageState {
                 let matched = panel.receipt(*request_id, Target { key, family: *family_id, lender: *lender });
                 // State::apply also accepts desktop changes. Never leave a stale
                 // selection armed, or treat an unrelated reply as our success.
-                if !matched && result.is_ok() && *request_id >= (1 << 63) {
-                    panel.refresh = true;
-                }
-                if self.family_details == Some(key) && (matched || result.is_ok()) {
+                if self.family_details == Some(key)
+                    && panel.catalog.as_ref().is_none_or(|book| book.family == *family_id)
+                    && (matched || result.is_ok())
+                {
+                    if !matched && *request_id >= (1 << 63) {
+                        panel.fresh_for = None;
+                    }
                     panel.clear_view();
                     if matched {
                         panel.notice = Some(if result.is_ok() {
@@ -239,12 +307,16 @@ impl BigPicture {
         let Page::GameManage(app) = self.page() else { return false };
         let Some(key) = self.manage.family_details.filter(|k| k.1 == app) else { return false };
         if let Some(r) = self.manage.family_copy.review.take() {
-            self.focus.current = Some(Id::unique(("family-owner", key, r.lender)));
+            // A pointer cancellation occurs while owner rows are absent.
+            // Request the restored row only when the layout registers it again.
+            self.manage.family_copy.return_focus = Some(r.lender);
+            self.focus.current = Some(Id::unique(("family-source", key)));
         } else if self.focus.current == Some(Id::unique(("family-source", key)))
             || self.focus.current == Some(Id::unique(("family-refresh", key)))
             || self.manage.family_copy.catalog.as_ref().is_some_and(|book| {
                 book.key == key && book.copies.iter().any(|c| {
                     self.focus.current == Some(Id::unique(("family-owner", key, c.owner)))
+                        || self.focus.current == Some(Id::unique(("family-dlc", key, c.owner)))
                 })
             })
         {
@@ -292,7 +364,6 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         let left = Duration::from_secs(30).saturating_sub(start.elapsed());
         if left.is_zero() {
             *panel = Panel {
-                refresh: true,
                 notice: Some(t!("No response. Refresh family copies before trying again.")),
                 ..Default::default()
             };
@@ -316,14 +387,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             compact_row(bp, ui, f, Id::unique(("family-refresh", key)), row(*y), icons::REFRESH, action, "").activated;
         *y += step;
         if refresh && !bp.focus.moved {
-            bp.manage.family_copy.clear_view();
-            bp.manage.family_copy.loading = true;
-            bp.manage.family_copy.waiting_since = Some(Instant::now());
+            bp.manage.family_copy.begin_reload();
             f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
             return;
         }
     }
-    if bp.manage.family_copy.refresh {
+    if bp.manage.family_copy.fresh_for != Some(key.0) {
         return;
     }
     let panel = &mut bp.manage.family_copy;
@@ -345,9 +414,23 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         let label = identity::label(&f.app.state, review.lender);
         let question = t!("Set the copy from {member} as your preferred copy for this game on Steam?", member = label);
         note(ui, f, y, left, width, &question);
+        if let Some((other, current)) = review.difference {
+            let summary = if other == 0 && current == 0 {
+                t!("Both copies list the same DLC.").to_owned()
+            } else {
+                t!(
+                    "DLC only on the selected copy: {other}. Only on your current preferred copy: {current}.",
+                    other = other,
+                    current = current
+                )
+            };
+            note(ui, f, y, left, width, &summary);
+        }
         bp.manage.family_copy.catalog = Some(book);
         if frame <= review.frame.saturating_add(1) {
-            bp.focus.current = Some(cancel_id);
+            // Let Focus::end reveal the cancel row after the page reflows.
+            bp.focus.current = None;
+            bp.preferred = Some(cancel_id);
             bp.focus.moved = true;
         }
         let cancel = compact_row(bp, ui, f, cancel_id, row(*y), icons::X, t!("Cancel"), "").activated;
@@ -366,6 +449,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         *y += step;
         if cancel {
             bp.cancel_family_review();
+            ui.ctx().request_repaint();
         } else if confirm && !bp.focus.moved && frame > review.frame {
             let live = Catalog::read(&f.app.state, key);
             let panel = &mut bp.manage.family_copy;
@@ -400,6 +484,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         }
         return;
     }
+    if let Some(owner) = bp.manage.family_copy.return_focus.take()
+        && book.copies.iter().any(|c| c.owner == owner)
+    {
+        bp.focus.current = None;
+        bp.preferred = Some(Id::unique(("family-owner", key, owner)));
+        bp.focus.moved = true;
+    }
     let mut choice = None;
     for copy in &book.copies {
         let current = Some(copy.owner) == book.preferred;
@@ -417,16 +508,40 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         .activated;
         *y += step;
         if !copy.extras.is_empty() {
-            let mut list = copy
-                .extras
+            let pages = copy.page_count();
+            let mut page = bp.manage.family_copy.dlc_pages.get(&copy.owner).copied().unwrap_or(0).min(pages - 1);
+            if pages > 1 {
+                let action = if page + 1 == pages { t!("First DLC page") } else { t!("Next DLC page") };
+                let status = t!("Page {page} of {pages}", page = page + 1, pages = pages);
+                let next = compact_row(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("family-dlc", key, copy.owner)),
+                    row(*y),
+                    icons::STACK,
+                    action,
+                    &status,
+                )
+                .activated;
+                *y += step;
+                if next && !bp.focus.moved {
+                    page = (page + 1) % pages;
+                    bp.manage.family_copy.dlc_pages.insert(copy.owner, page);
+                    ui.ctx().request_repaint();
+                }
+            }
+            let list = copy
+                .page(page)
                 .iter()
-                .take(3)
                 .map(|(app, name)| if name.trim().is_empty() { format!("#{app}") } else { format!("{name} (#{app})") })
                 .collect::<Vec<_>>();
-            if copy.extras.len() > 3 {
-                list.push(t!("+{n} more", n = copy.extras.len() - 3));
-            }
-            note(ui, f, y, left, width, &t!("DLC not shared by every copy: {items}", items = list.join(" · ")));
+            let summary = if book.complete {
+                t!("DLC not shared by every copy: {items}", items = list.join(" · "))
+            } else {
+                t!("Reported DLC differences (partial): {items}", items = list.join(" · "))
+            };
+            note(ui, f, y, left, width, &summary);
         } else if book.complete {
             let text = if book.common == 0 { t!("Base game only") } else { t!("Only the common DLC") };
             note(ui, f, y, left, width, text);
@@ -439,7 +554,6 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     panel.catalog = Some(book);
     if let Some(lender) = choice {
         panel.select(lender, frame, wake);
-        bp.focus.current = Some(cancel_id);
         ui.ctx().request_repaint();
     }
 }
@@ -463,8 +577,131 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unrelated_late_reply_does_not_trap_current_family_review() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let success = |family_id, app_id| Event::PreferredCopyChanged {
+            request_id: 1 << 63,
+            steam_id: 7,
+            family_id,
+            app_id,
+            lender: 8,
+            result: Ok(()),
+        };
+        state.family_event(&success(12, 92), 7);
+        state.family_event(&success(13, 91), 7);
+        assert!(state.family_copy.review.is_some() && state.family_copy.fresh_for == Some(7));
+        state.family_event(&success(12, 91), 7);
+        assert!(state.family_copy.review.is_none() && state.family_copy.fresh_for.is_none());
+        assert!(state.family_copy.notice.is_none());
+    }
+
+    #[test]
+    fn every_dlc_difference_is_reachable_including_the_tail_page() {
+        let mut family = group();
+        family.shared_dlc.extend((100..107).map(|id| model::SharedDlc {
+            app_id: id,
+            parent: 91,
+            name: format!("内容 {id}"),
+            owners: vec![8],
+        }));
+        let book = Catalog::build(&family, (7, 91)).unwrap();
+        let other = &book.copies[1];
+        assert_eq!(other.page_count(), 3);
+        assert_eq!(other.page(2).len(), 2);
+        let mut ids = (0..other.page_count()).flat_map(|n| other.page(n)).map(|r| r.0).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [93, 100, 101, 102, 103, 104, 105, 106]);
+        assert!(book.copies[0].page(0).is_empty());
+    }
+
+    #[test]
+    fn conflicting_dlc_records_do_not_claim_exclusive_access() {
+        let mut family = group();
+        family.shared_dlc.push(model::SharedDlc { app_id: 93, parent: 91, owners: vec![7], ..Default::default() });
+        let book = Catalog::build(&family, (7, 91)).unwrap();
+        assert!(!book.complete);
+        assert!(book.copies.iter().all(|c| c.extras.is_empty()));
+        assert_eq!(book.common, 1);
+        assert!(book.target(8).is_some());
+    }
+
+    #[test]
+    fn invalid_dlc_owners_do_not_produce_a_complete_comparison() {
+        for owners in [vec![8, 8], vec![8, 9], vec![], vec![0]] {
+            let mut family = group();
+            family.shared_dlc[1].owners = owners;
+            let book = Catalog::build(&family, (7, 91)).unwrap();
+            assert!(!book.complete);
+            assert_eq!(book.difference(8), None);
+            assert!(book.copies.iter().all(|copy| copy.extras.is_empty()));
+        }
+    }
+
+    #[test]
+    fn compare_two_copies_without_counting_a_third_owners_differences() {
+        let mut family = group();
+        family.shared[0].owners.push(9);
+        family.shared_dlc.push(model::SharedDlc { app_id: 94, parent: 91, owners: vec![9, 7], ..Default::default() });
+        family.shared_dlc.push(model::SharedDlc { app_id: 95, parent: 91, owners: vec![7], ..Default::default() });
+        let book = Catalog::build(&family, (7, 91)).unwrap();
+        assert_eq!(book.difference(8), Some((1, 2)));
+        assert_eq!(book.difference(9), Some((0, 2)));
+        family.shared_dlc_complete = false;
+        assert_eq!(Catalog::build(&family, (7, 91)).unwrap().difference(8), None);
+        family.shared_dlc_complete = true;
+        family.preferred.clear();
+        assert_eq!(Catalog::build(&family, (7, 91)).unwrap().difference(8), None);
+    }
+
+    #[test]
+    fn membership_change_blocks_old_selection_until_same_owner_refresh() {
+        let mut state = ManageState::default();
+        state.family_copy = ready();
+        state.family_event(&Event::FamilyAction(Ok(model::FamilyActionDone::InviteResent)), 7);
+        assert!(state.family_copy.review.is_some());
+        state.family_event(&Event::FamilyAction(Ok(model::FamilyActionDone::Removed)), 7);
+        assert!(state.family_copy.review.is_none() && state.family_copy.loading);
+        let reply = |steam_id| Event::Family { steam_id, result: Ok(model::FamilyStatus::default()) };
+        state.family_event(&reply(8), 7);
+        assert!(state.family_copy.loading && state.family_copy.fresh_for.is_none());
+        state.family_event(&reply(7), 7);
+        assert_eq!(state.family_copy.fresh_for, Some(7));
+        let mut reset = Panel { catalog: Catalog::build(&group(), (7, 91)), ..Default::default() };
+        reset.select(8, 10, None);
+        assert!(reset.review.is_none());
+    }
+
+    #[test]
+    fn family_copy_removed_member_invalidates_pending_despite_stale_owners() {
+        let mut state = ManageState::default();
+        state.family_copy = ready();
+        let mut f = group();
+        let (request_id, _) = state.family_copy.confirm(Catalog::build(&f, (7, 91)).as_ref(), 11, None).unwrap();
+        f.members = vec![model::FamilyMember { steam_id: 7, role: model::FamilyRole::Adult, ..Default::default() }];
+        state.family_event(
+            &Event::Family { steam_id: 7, result: Ok(model::FamilyStatus { family: Some(f), ..Default::default() }) },
+            7,
+        );
+        assert!(state.family_copy.pending.is_none());
+        state.family_event(
+            &Event::PreferredCopyChanged {
+                request_id,
+                steam_id: 7,
+                family_id: 12,
+                app_id: 91,
+                lender: 8,
+                result: Ok(()),
+            },
+            7,
+        );
+        assert!(state.family_copy.notice.is_none());
+    }
+
     fn ready() -> Panel {
-        let mut p = Panel { catalog: Catalog::build(&group(), (7, 91)), ..Default::default() };
+        let mut p = Panel { fresh_for: Some(7), catalog: Catalog::build(&group(), (7, 91)), ..Default::default() };
         p.select(8, 10, None);
         p
     }

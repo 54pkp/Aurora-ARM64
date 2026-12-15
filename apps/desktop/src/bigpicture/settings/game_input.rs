@@ -80,9 +80,13 @@ pub(in crate::bigpicture) fn catalog(options: Vec<client::BindingOption>) -> Vec
         {
             continue;
         }
+        // Untitled managed entries fall back to a file basename in
+        // input_config. Keep private layout and Workshop IDs out of labels.
+        let basename = option.path.as_deref().and_then(|path| path.file_name()).and_then(|s| s.to_str());
+        let title = if basename == Some(option.label.as_str()) { String::new() } else { caption(&option.label) };
         entries.push(Item {
             choice: option.choice,
-            title: caption(&option.label),
+            title,
             kind: caption(&option.controller_type),
         });
     }
@@ -90,6 +94,10 @@ pub(in crate::bigpicture) fn catalog(options: Vec<client::BindingOption>) -> Vec
 }
 
 impl Item {
+    pub(in crate::bigpicture) fn matches_header(&self, title: Option<&str>, kind: Option<&str>) -> bool {
+        self.kind == caption(kind.unwrap_or_default()) && self.title == caption(title.unwrap_or_default())
+    }
+
     pub(in crate::bigpicture) fn label(&self) -> String {
         let origin = source(&self.choice);
         if self.title.is_empty() || matches!(self.choice, BindingChoice::Template(TemplateChoice::BuiltIn(_))) {
@@ -116,6 +124,20 @@ impl Selection {
         }
         *self = Self { visit: Some(visit), saved: saved.clone(), ..Self::default() };
         true
+    }
+
+    // Keep the catalog number visible all the way through confirmation.
+    // Neither the ordinal nor the translated title participates in a save.
+    pub(in crate::bigpicture) fn describe_choice(&self, choice: &BindingChoice) -> String {
+        let Some((index, entry)) = self.items.iter().enumerate().find(|(_, item)| &item.choice == choice) else {
+            return source(choice).to_string();
+        };
+        let mut label = format!("{}. {}", index + 1, entry.label());
+        if !entry.kind.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&entry.kind);
+        }
+        label
     }
 
     pub(in crate::bigpicture) fn select_previous(&mut self) -> bool {
@@ -193,6 +215,15 @@ mod tests {
     }
 
     #[test]
+    fn changed_controller_or_title_invalidates_the_catalog_preview() {
+        let item = Item { choice: BindingChoice::Community(10), title: "同名".into(), kind: "pad".into() };
+        assert!(item.matches_header(Some(" 同名 "), Some("pad")));
+        assert!(!item.matches_header(Some("同名"), Some("other")));
+        assert!(!item.matches_header(Some("替换"), Some("pad")));
+        assert!(!item.matches_header(None, Some("pad")));
+    }
+
+    #[test]
     fn same_name_layouts_use_choice_identity_and_are_scoped_to_a_visit() {
         let mut state = Selection::default();
         let visit = Visit { owner: 1, game: 7, opened: 42 };
@@ -200,6 +231,10 @@ mod tests {
         state.items = [11, 12].into_iter().map(|id| Item {
             choice: BindingChoice::Community(id), title: "同名".into(), kind: "pad".into(),
         }).collect();
+        let first = state.describe_choice(&BindingChoice::Community(11));
+        let second = state.describe_choice(&BindingChoice::Community(12));
+        assert!(first.starts_with("1. ") && second.starts_with("2. ") && second.ends_with("pad"));
+        assert!(!state.describe_choice(&BindingChoice::LocalFile("private.vdf".into())).contains("private"));
         assert!(state.select(1));
         assert!(matches!(state.preview.as_ref().unwrap().choice, BindingChoice::Community(12)));
         assert_eq!(state.saved, BindingChoice::Auto);

@@ -131,6 +131,16 @@ pub struct Settings {
 
 impl Settings {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn pending_auto_apply(&self, owner: model::SteamId, game: model::AppId) -> Option<client::LayoutRequest> {
+        self.controller.pending_auto_apply(owner, game)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn keep_game_layout(&mut self, owner: model::SteamId, key: client::LayoutRequest) -> bool {
+        self.controller.keep_game_layout(owner, key)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn save_controller_layout(
         &mut self, owner: model::SteamId, game: model::AppId, expected: &client::BindingChoice, choice: &client::BindingChoice,
     ) -> bool {

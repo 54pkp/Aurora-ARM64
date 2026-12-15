@@ -118,6 +118,18 @@ fn local_reset_only_invalidates_the_matching_pending_apply() {
     assert!(page.downloading_req.is_none());
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn keeping_the_current_layout_only_retires_the_displayed_request() {
+    let key = LayoutRequest { account: 1, app_id: 7, request_id: 8 };
+    let mut page = ControllerPage { owner: Some(1), downloading_req: Some((key, 99)), ..Default::default() };
+    assert!(page.pending_auto_apply(1, 8).is_none());
+    assert!(!page.keep_game_layout(1 + (1 << 32), key));
+    assert!(!page.keep_game_layout(1, LayoutRequest { request_id: 7, ..key }));
+    assert!(page.keep_game_layout(1, key));
+    assert!(!page.keep_game_layout(1, key));
+}
+
 #[test]
 fn layout_requests_and_editor_do_not_cross_login_boundaries() {
     let mut page = ControllerPage::default();
@@ -160,6 +172,22 @@ impl ControllerPage {
         }
     }
 
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn pending_auto_apply(&self, owner: model::SteamId, game: AppId) -> Option<LayoutRequest> {
+        let (key, _) = self.downloading_req?;
+        (self.owner == Some(owner) && key.app_id == game && key.account == model::account_id(owner)).then_some(key)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn keep_game_layout(&mut self, owner: model::SteamId, key: LayoutRequest) -> bool {
+        if self.pending_auto_apply(owner, key.app_id) != Some(key) {
+            return false;
+        }
+        // Only retire the local callback. The requested download may finish.
+        self.downloading_req = None;
+        true
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn save_game_layout(
