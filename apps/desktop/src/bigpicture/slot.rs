@@ -34,6 +34,14 @@ impl<V: PartialEq> Slot<V> {
         self.picked = None;
     }
 
+    // Settings can open Manage directly for pending cloud saves. A previous
+    // game's visit must not supply that page with a silent copy selection.
+    fn leave_visit(&mut self, stack: &[Page]) {
+        if stack.is_empty() || matches!(stack, [Page::Settings]) {
+            self.retire();
+        }
+    }
+
     pub(super) fn active(&self, id: AppId) -> bool {
         self.app == Some(id)
     }
@@ -92,13 +100,21 @@ pub(super) fn multiple(app: &SteamApp, id: AppId) -> bool {
             .is_some()
 }
 
+// A card can be replaced under the same path while the picker stays open.
+fn shown_copy<V: PartialEq>(previous: Option<(u64, V)>, frame: u64, volume: &V) -> bool {
+    previous.is_some_and(|(seen, old)| seen.saturating_add(1) == frame && &old == volume)
+}
+
 pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> Option<f32> {
     let id = match bp.page() {
         Page::Game(id)
         | Page::GameManage(id)
         | Page::GameLanguage(id)
         | Page::Compatibility(id) => id,
-        _ => return None,
+        _ => {
+            bp.slot.leave_visit(&bp.stack);
+            return None;
+        }
     };
     if !bp.slot.active(id) {
         if !multiple(f.app, id) {
@@ -163,6 +179,13 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         .bottom()
             + 6.0 * s;
         let key = Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let shown = ui.ctx().data_mut(|data| {
+            let stamp = key.with("shown-copy");
+            let last = data.get_temp::<(u64, LibraryId)>(stamp);
+            data.insert_temp(stamp, (frame, volume.clone()));
+            shown_copy(last, frame, &volume)
+        });
         let label = if game.state == model::InstallState::UpdateRequired {
             t!("Update required")
         } else {
@@ -188,7 +211,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         {
             bp.focus.pause_frame();
             bp.focus.current = None;
-            if present(game, &volume) {
+            if shown && present(game, &volume) {
                 bp.slot.picked = Some(Pick {
                     owner,
                     root: game.library.clone(),
@@ -276,4 +299,25 @@ mod tests {
         assert!(slot.active(42));
         assert!(slot.resolve(42, 7, &[b], scan).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn picker_rejects_same_path_replacement() {
+    assert!(!shown_copy(Some((8, 12)), 9, &13));
+    assert!(shown_copy(Some((9, 13)), 10, &13));
+}
+
+#[cfg(test)]
+#[test]
+fn settings_does_not_reuse_a_finished_visit() {
+    let mut slot = Slot {
+        app: Some(42),
+        picked: Some(Pick { owner: 7, root: "/sd".into(), dir: "/sd/game".into(), volume: 3 }),
+    };
+    slot.leave_visit(&[Page::Game(42), Page::GameManage(42), Page::Settings]);
+    assert!(slot.picked.is_some());
+    slot.leave_visit(&[Page::Settings]);
+    assert!(slot.picked.is_none());
+    assert!(slot.active(42));
 }

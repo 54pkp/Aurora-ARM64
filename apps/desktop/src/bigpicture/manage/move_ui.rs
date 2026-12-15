@@ -20,13 +20,61 @@ impl Visit {
     }
 }
 
+type SpaceProbe = std::sync::Arc<std::sync::OnceLock<Result<u64, local::odin_storage::StorageError>>>;
+
+fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::InstalledGame, ctx: &egui::Context) -> SpaceProbe {
+    let space = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (slot, copy, path, game, ctx) = (
+        space.clone(),
+        selection.clone(),
+        dest.to_path_buf(),
+        g.clone(),
+        ctx.clone(),
+    );
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = slot.set(copy.available(&game, &path));
+            ctx.request_repaint();
+        })
+        .is_err()
+    {
+        let _ = space.set(Err(local::odin_storage::StorageError::SpaceUnknown));
+    }
+    space
+}
+
+fn still_confirmed(expected: u64, observed: Option<u64>) -> bool {
+    observed == Some(expected)
+}
+
 pub(super) struct Review {
     visit: Visit,
     game: PathBuf,
     updated: Option<u64>,
     destination: PathBuf,
     selection: Selection,
-    space: std::sync::Arc<std::sync::OnceLock<Result<u64, local::odin_storage::StorageError>>>,
+    space: SpaceProbe,
+    confirming: Option<u64>,
+    size: u64,
+    state: model::InstallState,
+}
+
+impl BigPicture {
+    // Shared by the Cancel row and the controller Back handler.
+    pub(in crate::bigpicture) fn cancel_move_review(&mut self) -> bool {
+        let Page::GameManage(id) = self.page() else { return false };
+        let Some(review) = self.manage.review.take() else { return false };
+        if self.manage.app_id != Some(id) || self.page_since != review.visit.page {
+            return false;
+        }
+        self.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &review.destination)));
+        self.focus.current = None;
+        true
+    }
+}
+
+fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &std::path::Path) -> bool {
+    rows.iter().any(|row| row.app_id == id && row.library == root)
 }
 
 pub(super) fn show(
@@ -48,6 +96,9 @@ pub(super) fn show(
         frame: ui.ctx().cumulative_frame_nr(),
         wake: input.as_ref().map(Input::stamp),
     };
+    // A game can begin launching while the live storage check is pending.
+    let busy = busy || f.app.state.launching == Some(id) || f.app.exiting || f.app.demo
+        || super::progress::worker_active(&f.app.state, id);
     let enabled = !busy
         && ui.is_enabled()
         && !bp.manage.confirm_uninstall
@@ -62,7 +113,10 @@ pub(super) fn show(
             && visit.follows(r.visit)
             && r.game == g.install_dir
             && r.updated == g.last_updated
+            && r.size == g.size_on_disk
+            && r.state == g.state
             && f.app.local.libraries.contains(&r.destination)
+            && !contains_copy(&f.app.local.installations, id, &r.destination)
             && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
     });
     if let Some(mut r) = review.take() {
@@ -109,23 +163,35 @@ pub(super) fn show(
             Some(Err(e)) => install_storage::message(*e).to_string(),
             Some(Ok(bytes)) => t!("{free} free", free = ui::bytes(*bytes)),
         };
-        let confirm = compact_row(
+        let confirm_hit = compact_row(
             bp,
             ui,
             f,
             Id::unique(("move-confirm", id, &r.destination)),
             row(*y),
             icons::DRIVES,
-            t!("Confirm move"),
+            if matches!(probe, Some(Err(_))) { t!("Recheck storage") } else { t!("Confirm move") },
             &status,
-        )
-        .activated
-            && matches!(probe, Some(Ok(_)));
+        );
+        // Navigating to another action while the probe is pending withdraws
+        // the click. Keep the fresh probe as information, never auto-submit it.
+        if !confirm_hit.focused {
+            r.confirming = None;
+        }
         *y += 66.0 * s;
         if cancel {
-            bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
+            bp.manage.review = Some(r);
+            bp.cancel_move_review();
             ui.ctx().request_repaint();
-        } else if confirm && visit.frame > r.visit.frame {
+        } else if let (Some(expected), Some(result)) = (r.confirming, probe) {
+            if !still_confirmed(expected, result.as_ref().ok().copied()) {
+                f.actions.push(extensions::Action::Toast(
+                    t!("Storage or session changed. Review the move again.").into(),
+                ));
+                bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
+                ui.ctx().request_repaint();
+                return;
+            }
             let send = || {
                 f.app.client.send(Command::MoveGame {
                     game: g.clone(),
@@ -142,6 +208,15 @@ pub(super) fn show(
             }
             bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
         } else {
+            // Recheck the live mounts and the exact space the user reviewed.
+            // Only a later, still-current UI visit can dispatch the command.
+            if confirm_hit.activated && visit.frame > r.visit.frame && let Some(result) = probe {
+                // A failed initial probe only offers a new check. Even if that
+                // succeeds, the newly visible capacity still needs confirmation.
+                r.confirming = result.as_ref().ok().copied();
+                r.space = probe_space(&r.selection, &r.destination, g, ui.ctx());
+                ui.ctx().request_repaint();
+            }
             r.visit = visit;
             bp.manage.review = Some(r);
         }
@@ -164,7 +239,9 @@ pub(super) fn show(
         ) {
             continue;
         }
+        let occupied = contains_copy(&f.app.local.installations, id, &dest);
         let status = match &choice {
+            Ok(_) if occupied => t!("Installed"),
             Err(e) => install_storage::message(*e),
             Ok(_) if busy => t!("Busy"),
             Ok(_) => t!("Review move"),
@@ -186,30 +263,18 @@ pub(super) fn show(
         *y += 66.0 * s;
         if hit.activated
             && !had_review
+            && !occupied
             && enabled
             && let Ok(selection) = choice
         {
-            // One worker per explicit review. It cannot dispatch a move, even if
+            // A probe cannot dispatch a move, even if
             // the page or owner changes while the mount probe is outstanding.
-            let space = std::sync::Arc::new(std::sync::OnceLock::new());
-            let (slot, copy, path, game, ctx) = (
-                space.clone(),
-                selection.clone(),
-                dest.clone(),
-                g.clone(),
-                ui.ctx().clone(),
-            );
-            if std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = slot.set(copy.available(&game, &path));
-                    ctx.request_repaint();
-                })
-                .is_err()
-            {
-                let _ = space.set(Err(local::odin_storage::StorageError::SpaceUnknown));
-            }
+            let space = probe_space(&selection, &dest, g, ui.ctx());
             bp.manage.review = Some(Review {
                 space,
+                confirming: None,
+                size: g.size_on_disk,
+                state: g.state,
                 visit,
                 game: g.install_dir.clone(),
                 updated: g.last_updated,
@@ -244,4 +309,12 @@ fn review_expires_across_gaps_navigation_and_wake() {
         }
         .follows(old)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn move_confirmation_requires_fresh_matching_space() {
+    assert!(still_confirmed(4096, Some(4096)));
+    assert!(!still_confirmed(4096, Some(2048)));
+    assert!(!still_confirmed(4096, None));
 }

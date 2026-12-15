@@ -9,6 +9,17 @@ enum Choice {
     CheckLocation,
 }
 
+fn offline_retry(online: bool, failed: bool, unhealthy: bool) -> bool {
+    !online && (failed || unhealthy)
+}
+
+// A lost SD card is not proof that this was a new install. In particular,
+// the first available library may now be the internal drive.
+fn missing_library(path: Option<&std::path::Path>, libraries: &[std::path::PathBuf]) -> bool {
+    let Some(path) = path else { return false };
+    !libraries.iter().any(|lib| path.parent().is_some_and(|dir| dir == lib.join("steamapps/common")))
+}
+
 fn choose(
     id: AppId,
     games: &[InstalledGame],
@@ -51,10 +62,26 @@ pub(super) fn show(
     width: f32,
 ) -> bool {
     let st = &f.app.state;
+    let busy = busy || st.launching == Some(id) || f.app.exiting || f.app.demo
+        || super::progress::worker_active(st, id);
     let failed = st
         .downloads
         .get(&id)
         .filter(|d| d.phase == DownloadPhase::Failed);
+    if !busy && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
+        && offline_retry(st.online(), failed.is_some(), reviewed)
+    {
+        *y = paint::wrapped(
+            ui.painter(),
+            pos2(f.view.left() + f.pad, *y),
+            t!("Go online to retry the download."),
+            w::font(18.0 * f.s),
+            f.t.away,
+            width,
+            usize::MAX,
+        ).bottom() + 10.0 * f.s;
+        return false;
+    }
     let blocked = busy
         || st.download_held(id)
         || st.restoring.as_ref().is_some_and(|r| r.app_id == id)
@@ -84,6 +111,13 @@ pub(super) fn show(
     };
     let s = f.s;
     let left = f.view.left() + f.pad;
+    let action = if action == Choice::InstallOptions
+        && missing_library(failed.and_then(|d| d.install_dir.as_deref()), &f.app.local.libraries)
+    {
+        Choice::CheckLocation
+    } else {
+        action
+    };
     let label = match action {
         Choice::InstallOptions => t!("Choose installation options again"),
         Choice::CheckLocation => {
@@ -139,6 +173,13 @@ pub(super) fn show(
     }
     bp.focus.pause_frame();
     if let Some(library) = selected {
+        // Match the detail page's last live check before queuing an update.
+        if !bp.slot.valid_now(f.app, id) {
+            bp.slot.retire();
+            f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
+            ui.ctx().request_repaint();
+            return true;
+        }
         bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
         with_library(f.app, f.actions, |lib, cx| {
             lib.queue_update_game(cx, id, library)
@@ -211,4 +252,21 @@ mod tests {
         );
         assert_eq!(choose(17, &[sample()], None, false, false), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn offline_retry_notice_clears_on_reconnect() {
+    assert!(offline_retry(false, false, true));
+    assert!(!offline_retry(true, false, true));
+    assert!(!offline_retry(false, false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn missing_sd_is_not_a_fresh_internal_install() {
+    let dir = std::path::Path::new("/sd/steamapps/common/Game");
+    assert!(missing_library(Some(dir), &["/internal".into()]));
+    assert!(!missing_library(Some(dir), &["/internal".into(), "/sd".into()]));
+    assert!(!missing_library(None, &["/internal".into()]));
 }

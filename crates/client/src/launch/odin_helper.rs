@@ -62,6 +62,7 @@ impl Drop for Setup {
 
 #[derive(Debug)]
 pub(crate) enum Failure {
+    Start(std::io::Error),
     Command(String),
     Timeout(u64),
     Cleanup(String),
@@ -70,7 +71,13 @@ pub(crate) enum Failure {
 impl Failure {
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Command(_) => "Proton setup failed. Check the compatibility tool and try again.",
+            Self::Start(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                "Proton setup could not start. Check that the launcher, its interpreter and the game folder are still available."
+            }
+            Self::Start(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                "The system denied access to Proton setup. Check execute permissions and library drive mount options."
+            }
+            Self::Start(_) | Self::Command(_) => "Proton setup failed. Check the compatibility tool and try again.",
             Self::Timeout(_) => "Proton setup timed out. Launch stopped. Press Play to retry.",
             Self::Cleanup(_) => "Proton setup stopped. Check for remaining setup processes before retrying.",
         }
@@ -80,6 +87,7 @@ impl Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Start(e) => write!(f, "prefix helper start: {e}"),
             Self::Command(e) => f.write_str(e),
             Self::Timeout(seconds) => write!(f, "prefix setup timed out after {seconds}s"),
             Self::Cleanup(e) => write!(f, "prefix helper cleanup incomplete: {e}"),
@@ -149,7 +157,7 @@ mod isolated {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| Failure::Command(e.to_string()))?;
+            .map_err(Failure::Start)?;
         let start = Instant::now();
         loop {
             match child.try_wait().map_err(|e| Failure::Cleanup(e.to_string()))? {
@@ -173,6 +181,21 @@ pub(crate) fn run(cmd: &mut std::process::Command, limit: std::time::Duration) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_start_errors_do_not_report_a_failed_run_or_leak_paths() {
+        use std::io::{Error, ErrorKind};
+        let message = |kind| Failure::Start(Error::new(kind, "private-path")).message();
+        let failed = Failure::Command("exited with status 1".into()).message();
+        let missing = message(ErrorKind::NotFound);
+        let denied = message(ErrorKind::PermissionDenied);
+        assert_ne!(missing, denied);
+        for reason in [missing, denied] {
+            assert_ne!(reason, failed);
+            assert!(!reason.contains("private-path"));
+        }
+        assert_eq!(message(ErrorKind::Other), failed);
+    }
 
     #[test]
     fn launch_host_policy_setup_cannot_be_skipped_by_a_second_play() {

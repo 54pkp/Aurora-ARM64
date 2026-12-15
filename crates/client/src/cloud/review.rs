@@ -19,6 +19,17 @@ struct Version {
 
 type Files = BTreeMap<String, Version>;
 
+// Other slots can turn into ordinary transfers while a dialog is open.
+// The user's choice must not also accept a newly changed index or slot.
+#[derive(PartialEq, Eq)]
+struct Transfer {
+    path: PathBuf,
+    name: String,
+    plan: super::Plan,
+    local: Option<String>,
+    remote: Option<String>,
+}
+
 pub(crate) struct Review {
     receipt: Arc<()>,
     account: u64,
@@ -27,7 +38,9 @@ pub(crate) struct Review {
     root: Option<PathBuf>,
     prefix: Option<PathBuf>,
     files: Files,
-    previous: Option<Files>,
+    transfers: Vec<Transfer>,
+    previous: Option<(Files, Vec<Transfer>)>,
+    storage: Option<String>,
     answering: bool,
     pending: Option<crate::offline::Claim>,
 }
@@ -58,8 +71,34 @@ impl Review {
             prefix: t.prefix_user.clone(),
             files: Files::new(),
             pending: previous.as_ref().and_then(|old| old.pending.clone()),
-            previous: previous.map(|old| old.files),
+            storage: previous.as_ref().and_then(|old| old.storage.clone()),
+            transfers: Vec::new(),
+            previous: previous.map(|old| (old.files, old.transfers)),
             answering: receipt.is_some(),
+        }
+    }
+
+    // Identical paths, timestamps and bytes can belong to a replacement
+    // drive. A new preview is required even when the choice is unchanged.
+    pub(super) fn bind_storage(&mut self, scope: String) {
+        if self.storage.as_ref() != Some(&scope) {
+            self.previous = None;
+        }
+        self.storage = Some(scope);
+    }
+
+    // The scan's BTreeMap gives a stable order across Check and Sync.
+    pub(super) fn track_transfer(
+        &mut self, plan: super::Plan, name: &str, path: &Path, local: Option<&str>, remote: Option<&RemoteFile>,
+    ) {
+        if matches!(plan, super::Plan::Download | super::Plan::Upload) {
+            self.transfers.push(Transfer {
+                path: path.to_owned(),
+                name: remote.map_or(name, |r| r.raw.as_str()).to_owned(),
+                plan,
+                local: local.map(str::to_owned),
+                remote: remote.map(|r| r.sha.clone()),
+            });
         }
     }
 
@@ -126,7 +165,7 @@ impl Review {
         let names: BTreeSet<_> = local.iter().chain(cloud).collect();
         if mode == Mode::Sync
             && !self.files.is_empty()
-            && self.previous.as_ref() == Some(&self.files)
+            && self.previous.as_ref().is_some_and(|(files, transfers)| files == &self.files && transfers == &self.transfers)
             && names.len() == local.len() + cloud.len()
             && names.into_iter().eq(self.files.keys())
         {
@@ -195,6 +234,41 @@ mod cloud_policy {
             ..Default::default()
         };
         (a.publish(&mut report).unwrap(), report)
+    }
+
+    #[test]
+    fn changed_uncontested_slot_cannot_ride_an_earlier_answer() {
+        use super::super::Plan;
+        let transfer = |review: &mut Review, version: &str| {
+            let file = RemoteFile { raw: "index".into(), sha: version.repeat(40), time: 9, size: 4 };
+            review.track_transfer(Plan::Download, "index", Path::new("index"), None, Some(&file));
+        };
+        for (before, after, expected) in [
+            (Some("a"), Some("a"), Decision::Apply),
+            (Some("a"), Some("c"), Decision::Refresh),
+            (None, Some("a"), Decision::Refresh),
+            (Some("a"), None, Decision::Refresh),
+        ] {
+            let (mut old, report) = first();
+            if let Some(v) = before { transfer(&mut old, v); }
+            let mut now = Review::new(&target(), Some(old), report.review.as_ref());
+            if let Some(v) = after { transfer(&mut now, v); }
+            add(&mut now, "slot", "save", "a", "b", "slot");
+            assert_eq!(now.decide(Mode::Sync, &["slot".into()], &[]), expected);
+        }
+    }
+
+    #[test]
+    fn same_path_on_replaced_volume_requires_fresh_review() {
+        for (scope, expected) in [("card-a", Decision::Apply), ("card-b", Decision::Refresh)] {
+            let (mut old, report) = first();
+            old.bind_storage("card-a".into());
+            let mut now = Review::new(&target(), Some(old), report.review.as_ref());
+            add(&mut now, "slot", "save", "a", "b", "slot");
+            now.bind_storage(scope.into());
+            assert_eq!(now.decide(Mode::Sync, &["slot".into()], &[]), expected);
+            assert_eq!(now.decide(Mode::Sync, &[], &["slot".into()]), expected);
+        }
     }
 
     #[test]

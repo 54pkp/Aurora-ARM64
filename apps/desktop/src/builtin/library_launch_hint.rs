@@ -14,7 +14,7 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
         Some(LaunchMode::Aurora) => t!("Aurora game interface requested. In-game features are not confirmed.").to_owned(),
         Some(LaunchMode::HeadlessHost { .. }) => t!("The windowless Steam host is unavailable on this build.").to_owned(),
         Some(LaunchMode::NoSteam { reason }) if reason == "Native Linux version" => {
-            t!("Native Linux without the Steam client.").to_owned()
+            t!("Linux build without Steam. On ARM64, x86 games also need a translator, guest libraries and graphics support.").to_owned()
         }
         Some(LaunchMode::NoSteam { reason }) => {
             // Only the two descriptions emitted by linux::Plan::describe
@@ -43,13 +43,23 @@ mod tests {
     fn local_failures_keep_their_reason() {
         for error in [
             "The game executable is missing. Verify the game files.",
-            "The saved compatibility choice is unavailable for this installation.",
-            "The ARM64 Linux loader requested by this game is missing. Check the host runtime.",
+            "The installed game files do not match the saved platform. Open Compatibility and choose an installed version.",
+            "The ARM64 Linux loader requested by this game is missing or has no execute bits set. Check the host runtime.",
             "Unrecognized future launch failure",
         ] {
             let mode = LaunchMode::NoSteam { reason: error.into() };
             assert_eq!(preview(Some(&mode)), i18n::tr_dyn(error));
         }
+    }
+
+    #[test]
+    fn linux_preview_distinguishes_platform_from_translation_support() {
+        let plan = LaunchMode::NoSteam { reason: "Native Linux version".into() };
+        let text = preview(Some(&plan));
+        assert!(text.contains("ARM64") && text.contains("x86"));
+        let reason = "Synthetic loader error";
+        let failed = LaunchMode::NoSteam { reason: reason.into() };
+        assert_eq!(preview(Some(&failed)), i18n::tr_dyn(reason));
     }
 
     #[test]

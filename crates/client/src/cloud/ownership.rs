@@ -56,7 +56,7 @@ fn key(name: &str, path: &Path) -> String {
     digest(&[name.as_bytes(), path.as_os_str().as_encoded_bytes()])
 }
 
-fn scope(t: &Target, storage: &Storage) -> Result<String, &'static str> {
+pub(super) fn scope(t: &Target, storage: &Storage) -> Result<String, &'static str> {
     let mut parts = vec![t.steam_id.to_le_bytes().to_vec(), t.app_id.to_le_bytes().to_vec()];
     for (path, meta) in &storage.0 {
         parts.push(path.as_os_str().as_encoded_bytes().to_vec());
@@ -84,6 +84,28 @@ impl Proof {
             && valid_sha(&self.scope) && self.files.iter().all(|(key, f)| {
                 valid_sha(key) && valid_sha(&f.sha) && f.base.as_deref().is_none_or(valid_sha)
             })
+    }
+
+    // A surviving slot cannot stand in for a missing pending save. Only use
+    // paths from the local scan, before remote-only destinations are added.
+    pub(super) fn pending_slots_present(&self, local: &BTreeMap<String, std::path::PathBuf>) -> bool {
+        let mut required: std::collections::BTreeSet<_> = self.files.iter()
+            .filter_map(|(k, v)| v.authorized.then_some(k.as_str())).collect();
+        for (name, path) in local {
+            if required.is_empty() { break; }
+            required.remove(key(name, path).as_str());
+        }
+        required.is_empty()
+    }
+
+    // A different volume can confirm a queued slot without a new decision
+    // only when the local and remote bytes also match the queued version.
+    pub(super) fn unreviewed_slot_matches(
+        &self, scope: &str, name: &str, path: &Path, sha: Option<&str>, bytes: u64,
+    ) -> bool {
+        self.scope == scope || self.files.get(&key(name, path)).is_none_or(|file| {
+            !file.authorized || (sha == Some(file.sha.as_str()) && bytes == file.bytes)
+        })
     }
 
     fn same_files(&self, observed: &Self) -> bool {
@@ -257,6 +279,34 @@ mod cloud_ownership {
         let mut next = sample("a");
         next.authorize(&sample("a"), Some(&a)).unwrap();
         assert!(test_plan(next, "a", "f"));
+    }
+
+    #[test]
+    fn partial_local_scan_cannot_retire_a_missing_pending_slot() {
+        let mut queued = sample("a");
+        queued.authorize(&sample("f"), None).unwrap();
+        let second = queued.files.values().next().unwrap().clone();
+        queued.files.insert(key("slot2", Path::new("card/save")), second);
+        let mut scan = BTreeMap::from([("slot".into(), "shared".into())]);
+        assert!(!queued.pending_slots_present(&scan));
+        scan.insert("slot2".into(), "other/save".into());
+        assert!(!queued.pending_slots_present(&scan));
+        scan.insert("slot2".into(), "card/save".into());
+        assert!(queued.pending_slots_present(&scan));
+    }
+
+    #[test]
+    fn equal_cloud_and_replacement_card_cannot_retire_a_different_queued_save() {
+        let mut queued = sample("a");
+        queued.authorize(&sample("f"), None).unwrap();
+        let replacement = "d".repeat(40);
+        let matches = |scope: &str, sha: &str, bytes| {
+            queued.unreviewed_slot_matches(scope, "slot", Path::new("shared"), Some(sha), bytes)
+        };
+        assert!(!matches(&replacement, &"b".repeat(40), 7));
+        assert!(!matches(&replacement, &"a".repeat(40), 8));
+        assert!(matches(&replacement, &"a".repeat(40), 7));
+        assert!(matches(&queued.scope, &"b".repeat(40), 7));
     }
 
     #[test]

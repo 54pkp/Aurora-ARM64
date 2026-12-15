@@ -1479,6 +1479,12 @@ impl BigPicture {
                     }
                     Press::A if typing && from_keys && !chat && self.query.trim() != self.submitted => submit = true,
                     Press::A => press = true,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    Press::B if self.cancel_move_review() => {
+                        press = false;
+                        dir = None;
+                        break;
+                    }
                     Press::B => self.back(now),
                     Press::X => x = true,
                     Press::Y => y = true,

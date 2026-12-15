@@ -685,6 +685,39 @@ struct RemoteFile {
     size: u64,
 }
 
+// Clean keys identify local paths and snapshot entries. Updating an existing
+// legacy cloud file must not create a second file under the cleaned key.
+fn upload_name(key: &str, remote: Option<&RemoteFile>) -> String {
+    remote.map_or_else(|| key.to_owned(), |r| r.raw.clone())
+}
+
+// Distinct remote roots or separators can resolve to the same local file.
+// Never install the first version and discover the collision on the second.
+fn separate_destinations<'a>(
+    downloads: impl Iterator<Item = &'a Path>,
+    mut uploads: impl Iterator<Item = &'a Path>,
+) -> bool {
+    let mut writes = std::collections::HashSet::new();
+    for path in downloads {
+        if !writes.insert(path) { return false; }
+    }
+    writes.is_empty() || !uploads.any(|path| writes.contains(path))
+}
+
+// A later slot with unusable metadata must not leave an earlier index
+// replaced. Validate only downloads in this plan, not unrelated platforms.
+fn download_issue<'a>(files: impl IntoIterator<Item = (&'a str, &'a RemoteFile)>) -> Option<(String, String)> {
+    for (name, remote) in files {
+        if remote.sha.len() != 40 || !remote.sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some((name.to_owned(), "A cloud save has no valid checksum. Refresh cloud files.".into()));
+        }
+        if remote.size > MAX_CLOUD_UNCOMPRESSED_BYTES {
+            return Some((name.to_owned(), "Steam Cloud download exceeds size limit".into()));
+        }
+    }
+    None
+}
+
 /// One planned action for a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plan {
@@ -717,14 +750,29 @@ fn hash_local(path: &Path) -> std::io::Result<(String, u64)> {
     Ok((hex(&hasher.finalize()), size))
 }
 
-fn read_for_upload(path: &Path, expected: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+const UPLOAD_SIZE_ERROR: &str = "Save exceeds the Steam upload size limit.";
+
+// Bound a changing file to the size observed before the batch. Recheck
+// the hash as well: a game may replace a slot with another of equal size.
+fn upload_bytes(reader: impl std::io::Read, size: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if size > u64::from(u32::MAX) {
+        return Err(UPLOAD_SIZE_ERROR.into());
+    }
+    let mut data = Vec::new();
+    reader.take(size + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 != size {
+        return Err("save changed during sync".into());
+    }
+    Ok(data)
+}
+
+fn read_for_upload(path: &Path, expected: &str, size: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let data = upload_bytes(file, size)?;
     let sha = sha1(&data);
     if hex(&sha) != expected {
         return Err("save changed during sync".into());
-    }
-    if data.len() > u32::MAX as usize {
-        return Err("save exceeds Steam upload size limit".into());
     }
     Ok((data, sha))
 }
@@ -743,6 +791,22 @@ const CANCELLED: &str = "Steam Cloud sync stopped because the session or setting
 
 fn still_allowed(valid: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     if valid() { Ok(()) } else { Err(CANCELLED.into()) }
+}
+
+// A removable drive can disappear during an upload RPC. Once that
+// happens, only a new scan may resume, even if the mount comes back.
+fn upload_allowed(
+    lost: &std::sync::atomic::AtomicBool,
+    valid: impl Fn() -> bool,
+    mounted: impl FnOnce() -> bool,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if lost.load(Relaxed) || !valid() { return false; }
+    if !mounted() {
+        lost.store(true, Relaxed);
+        return false;
+    }
+    valid()
 }
 
 // Revocation can race the final response. Never publish success or mark a
@@ -873,6 +937,21 @@ pub(crate) async fn sync_reviewed(
         report.errors.push((String::new(), SCAN_FAILED.into()));
         return report;
     };
+    if manual_pending && let Claim::Verified(queued) = claim && !queued.pending_slots_present(&local) {
+        return ownership::pause(report, SCAN_FAILED);
+    }
+    // Sync/Upload may retire the queue even if all slots were already equal.
+    // An unchanged path alone cannot identify a replaced library volume.
+    let pending_sync = match claim {
+        Claim::Verified(queued) if manual_pending && matches!(mode, Mode::Sync | Mode::Upload) => {
+            let scope = match ownership::scope(t, &storage) {
+                Ok(scope) => scope,
+                Err(reason) => return ownership::pause(report, reason),
+            };
+            Some((queued, scope))
+        }
+        _ => None,
+    };
     let mut check = match ownership::Check::new(t, &storage, proof) {
         Ok(check) => check,
         Err(reason) => return ownership::pause(report, reason),
@@ -890,7 +969,7 @@ pub(crate) async fn sync_reviewed(
     }
     let mut snap = load_snapshot(t);
     let stamp = now();
-    let mut uploads: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut uploads: Vec<(String, PathBuf, String, u64)> = Vec::new();
     let mut downloads = Vec::new();
     let mut conflicts = Vec::new();
 
@@ -910,6 +989,11 @@ pub(crate) async fn sync_reviewed(
         };
         let r = remote.get(name);
         let plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
+        if plan == Plan::Same && let Some((queued, scope)) = &pending_sync
+            && !queued.unreviewed_slot_matches(scope, name, path, local_sha.as_deref(), local_size)
+        {
+            return ownership::pause(report, ownership::PAUSED);
+        }
         if automatic && unavailable.contains(name) && matches!(plan, Plan::Upload | Plan::Skip) {
             return ownership::pause(report, ownership::PAUSED);
         }
@@ -927,12 +1011,13 @@ pub(crate) async fn sync_reviewed(
                 if !review.observe_local(&row, path, local, snap.files.get(name)) {
                     return ownership::pause(report, ownership::PAUSED);
                 }
-                local_only.push((name.clone(), path.clone(), local.clone()));
+                local_only.push((name.clone(), path.clone(), local.clone(), local_size));
                 report.conflicts.push(row);
                 continue;
             }
             Plan::Conflict
         } else { plan };
+        review.track_transfer(plan, name, path, local_sha.as_deref(), r);
         match plan {
             Plan::Same => {
                 report.up_to_date += 1;
@@ -948,7 +1033,7 @@ pub(crate) async fn sync_reviewed(
                 if !review.observe(&row, path, &local, r, snap.files.get(name)) {
                     report.errors.push((name.clone(), "Could not verify the conflicting save versions.".into()));
                 }
-                conflicts.push((name, path, r, local));
+                conflicts.push((name, path, r, local, local_size));
                 report.conflicts.push(row);
             }
             Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => {
@@ -958,7 +1043,7 @@ pub(crate) async fn sync_reviewed(
             }
             Plan::Upload if matches!(mode, Mode::Upload | Mode::Sync) => {
                 if let Some(sha) = local_sha {
-                    uploads.push((name.clone(), path.clone(), sha));
+                    uploads.push((upload_name(name, r), path.clone(), sha, local_size));
                 }
             }
             // Check mode, or the other direction: just count.
@@ -975,6 +1060,12 @@ pub(crate) async fn sync_reviewed(
         report.errors.push((String::new(), e));
         return report;
     }
+    if !report.conflicts.is_empty() {
+        match ownership::scope(t, &storage) {
+            Ok(scope) => review.bind_storage(scope),
+            Err(reason) => return ownership::pause(report, reason),
+        }
+    }
     match review.decide(mode, keep_local, keep_cloud) {
         review::Decision::Inspect => { if !report.conflicts.is_empty() { return report; } }
         review::Decision::Refresh => {
@@ -987,14 +1078,14 @@ pub(crate) async fn sync_reviewed(
             return report;
         }
         review::Decision::Apply => {
-            if local_only.iter().any(|(name, _, _)| !keep_local.contains(name)) {
+            if local_only.iter().any(|(name, _, _, _)| !keep_local.contains(name)) {
                 return ownership::pause(report, ownership::LOCAL_ONLY);
             }
             uploads.extend(local_only);
-            for (name, path, remote, sha) in conflicts {
+            for (name, path, remote, sha, local_size) in conflicts {
                 if keep_local.contains(name) {
                     // Use exactly the cloud name that was shown and rechecked.
-                    uploads.push((remote.raw.clone(), path.clone(), sha));
+                    uploads.push((remote.raw.clone(), path.clone(), sha, local_size));
                 } else {
                     downloads.push((name, path, remote, Some(sha)));
                 }
@@ -1004,6 +1095,21 @@ pub(crate) async fn sync_reviewed(
     }
     // Do not transfer part of a multi-file save while another file is
     // unresolved. A fresh, explicit choice resolves the next plan.
+    if let Some((name, _, _, _)) = uploads.iter().find(|(_, _, _, size)| *size > u64::from(u32::MAX)) {
+        report.errors.push((name.clone(), UPLOAD_SIZE_ERROR.into()));
+        return report;
+    }
+    if !separate_destinations(
+        downloads.iter().map(|(_, path, _, _)| path.as_path()),
+        uploads.iter().map(|(_, path, _, _)| path.as_path()),
+    ) {
+        report.errors.push((String::new(), "Several cloud saves point to the same local file. Sync stopped.".into()));
+        return report;
+    }
+    if let Some(error) = download_issue(downloads.iter().map(|(name, _, remote, _)| (name.as_str(), *remote))) {
+        report.errors.push(error);
+        return report;
+    }
     if batch_ready(&report) {
         for (name, path, remote, local_sha) in downloads {
             if revoked(&mut report, valid) {
@@ -1022,7 +1128,14 @@ pub(crate) async fn sync_reviewed(
         }
     }
     if !uploads.is_empty() && batch_ready(&report) && valid() {
-        match upload(conn, t, &uploads, valid).await {
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        let allowed = || upload_allowed(&lost, valid, || storage.verify().is_ok());
+        let result = upload(conn, t, &uploads, &allowed).await;
+        if lost.load(std::sync::atomic::Ordering::Relaxed) {
+            report.errors.push((String::new(), SCAN_FAILED.into()));
+            return report;
+        }
+        match result {
             Ok(done) => {
                 for (name, sha) in done {
                     report.uploaded += 1;
@@ -1239,7 +1352,7 @@ fn finish_batch<T>(done: Vec<T>, mut errors: Vec<String>, completion: Result<(),
 }
 
 /// Send changed files up in one batch. Returns (name, sha) of each sent file.
-async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String)], valid: &(dyn Fn() -> bool + Sync)) -> Result<Vec<(String, String)>, String> {
+async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String, u64)], valid: &(dyn Fn() -> bool + Sync)) -> Result<Vec<(String, String)>, String> {
     still_allowed(valid)?;
     let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Aurora".into());
     let batch: CCloudBeginAppUploadBatchResponse = conn
@@ -1258,7 +1371,7 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
         .map_err(|e| e.to_string())?;
     let mut done = Vec::new();
     let mut failed = Vec::new();
-    for (name, path, expected) in files {
+    for (name, path, expected, size) in files {
         if !valid() {
             break;
         }
@@ -1267,8 +1380,8 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
             failed.push("save changed during sync".into());
             break;
         }
-        let (input, hash) = (path.clone(), expected.clone());
-        let read = tokio::task::spawn_blocking(move || read_for_upload(&input, &hash)).await;
+        let (input, hash, size) = (path.clone(), expected.clone(), *size);
+        let read = tokio::task::spawn_blocking(move || read_for_upload(&input, &hash, size)).await;
         let (data, sha) = match read.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(file) => file,
             Err(e) => {
@@ -1507,10 +1620,10 @@ mod https_tests {
         std::fs::write(a.path(), b"one").unwrap();
         let (sha, size) = hash_local(a.path()).unwrap();
         assert_eq!(size, 3);
-        assert!(read_for_upload(a.path(), &sha).is_ok());
+        assert!(read_for_upload(a.path(), &sha, size).is_ok());
         backup_into(root.path(), "slots/a.sav", a.path()).unwrap();
         std::fs::write(a.path(), b"two").unwrap();
-        assert!(read_for_upload(a.path(), &sha).is_err());
+        assert!(read_for_upload(a.path(), &sha, size).is_err());
         backup_into(root.path(), "slots_a.sav", a.path()).unwrap();
         assert!(backup_into(root.path(), "slots/a.sav", a.path()).is_err());
         assert_eq!(std::fs::read(root.path().join("slots/a.sav")).unwrap(), b"one");
@@ -1656,7 +1769,7 @@ mod cloud_policy {
             config: None, cell_id: 0, prefix_user: None,
         };
         let denied = || false;
-        let files = [("index".to_string(), PathBuf::new(), "unused".to_string())];
+        let files = [("index".to_string(), PathBuf::new(), "unused".to_string(), 0)];
         let error = upload(&conn, &t, &files, &denied).await.unwrap_err();
         assert_eq!(Err(error), still_allowed(&denied));
         let err = delete_if(&conn, &t, &["slot".into()], &denied).await.unwrap_err();
@@ -1700,10 +1813,73 @@ mod tests {
     }
 
     #[test]
+    fn upload_cannot_outgrow_the_scanned_slot() {
+        let mut growing = std::io::Cursor::new([1_u8; 64]);
+        assert!(upload_bytes(&mut growing, 3).is_err());
+        assert_eq!(growing.position(), 4);
+        assert!(upload_bytes(&b"ab"[..], 3).is_err());
+        assert_eq!(upload_bytes(&b"abc"[..], 3).unwrap(), b"abc");
+        assert_eq!(upload_bytes(&mut growing, u64::from(u32::MAX) + 1).unwrap_err(), UPLOAD_SIZE_ERROR);
+        assert_eq!(growing.position(), 4);
+    }
+
+    #[test]
+    fn colliding_destinations_stop_before_the_first_replacement() {
+        let entry = Path::new("saves/index");
+        let slot = Path::new("saves/slot");
+        assert!(!separate_destinations([entry, slot, slot].into_iter(), std::iter::empty()));
+        assert!(!separate_destinations([entry, slot].into_iter(), [slot].into_iter()));
+        assert!(separate_destinations([entry].into_iter(), [slot].into_iter()));
+    }
+
+    #[test]
+    fn later_invalid_slot_blocks_index_before_any_download() {
+        let index = RemoteFile { raw: "index".into(), sha: "a".repeat(40), time: 3, size: 4 };
+        let mut slot = RemoteFile { raw: "slot".into(), sha: String::new(), time: 4, size: 8 };
+        let plan = |slot: &RemoteFile| download_issue([("index", &index), ("slot", slot)]);
+        assert_eq!(plan(&slot).unwrap().0, "slot");
+        slot.sha = "b".repeat(40);
+        slot.size = MAX_CLOUD_UNCOMPRESSED_BYTES + 1;
+        assert_eq!(plan(&slot).unwrap().0, "slot");
+        slot.size = MAX_CLOUD_UNCOMPRESSED_BYTES;
+        assert!(plan(&slot).is_none());
+    }
+
+    #[test]
+    fn ordinary_upload_updates_the_existing_legacy_slot() {
+        let old = RemoteFile { raw: "save//slot".into(), sha: "base".into(), time: 3, size: 4 };
+        let key = clean_name(&old.raw);
+        assert_eq!(decide(Some("new"), Some(&old.sha), Some("base")), Plan::Upload);
+        let mut files = BTreeMap::from([(old.raw.clone(), "base")]);
+        files.insert(upload_name(&key, Some(&old)), "new");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[&old.raw], "new");
+        assert_eq!(upload_name(&key, None), "save/slot");
+    }
+
+    #[test]
     fn old_double_slash_names_match() {
         assert_eq!(clean_name("%WinAppDataLocal%KnightsEnd/Saved/SaveGames//Save02.sav"), "%WinAppDataLocal%KnightsEnd/Saved/SaveGames/Save02.sav");
         assert_eq!(clean_name("profile.dat"), "profile.dat");
         assert_eq!(clean_name("a///b"), "a/b");
+    }
+
+    #[test]
+    fn interrupted_upload_requires_a_new_scan_after_remount() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let lost = AtomicBool::new(false);
+        let valid = AtomicBool::new(true);
+        let authorized = || valid.load(Relaxed);
+        assert!(upload_allowed(&lost, authorized, || true));
+        assert!(!upload_allowed(&lost, authorized, || false));
+        assert!(!upload_allowed(&lost, authorized, || panic!("old batch resumed")));
+        let fresh = AtomicBool::new(false);
+        assert!(upload_allowed(&fresh, authorized, || true));
+        assert!(!upload_allowed(&fresh, authorized, || {
+            valid.store(false, Relaxed);
+            true
+        }));
+        assert!(!fresh.load(Relaxed));
     }
 
     #[test]

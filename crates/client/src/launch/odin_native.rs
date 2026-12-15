@@ -2,13 +2,17 @@
 //! Do not consult the host's x86 ld.so for a translated guest.
 use std::io::{Read, Seek, SeekFrom};
 
-const LOADER: &str = "The ARM64 Linux loader requested by this game is missing. Check the host runtime.";
+const LOADER: &str = "The ARM64 Linux loader requested by this game is missing or has no execute bits set. Check the host runtime.";
 const X64: &str = "No active x86-64 Linux handler matches this game. Check FEX or another 64-bit translator.";
 const X86: &str = "No active i386 Linux handler matches this game. Check FEX or another 32-bit translator.";
-const HANDLER: &str = "The registered Linux translator is missing. Check the host runtime.";
+const HANDLER: &str = "The registered Linux translator is missing or has no execute bits set. Check the host runtime.";
 const DISABLED: &str = "Linux binary translation is disabled in binfmt_misc. Check the host runtime.";
 
-fn host_loader(mut file: impl Read + Seek, header: &[u8]) -> Option<&'static str> {
+const BAD_INTERP: &str = "The x86-64 game has an invalid Linux loader path. Verify the game files.";
+
+// None means static, unsupported or inconclusive. Only reject a proven
+// malformed PT_INTERP, never a missing guest path on the ARM host.
+fn interpreter(mut file: impl Read + Seek, header: &[u8]) -> Option<Result<Vec<u8>, ()>> {
     let start = u64::from_le_bytes(header.get(32..40)?.try_into().ok()?);
     let size = u16::from_le_bytes(header.get(54..56)?.try_into().ok()?);
     let count = u16::from_le_bytes(header.get(56..58)?.try_into().ok()?);
@@ -24,23 +28,38 @@ fn host_loader(mut file: impl Read + Seek, header: &[u8]) -> Option<&'static str
         }
         let offset = u64::from_le_bytes(entry[8..16].try_into().ok()?);
         let len = u64::from_le_bytes(entry[32..40].try_into().ok()?);
-        if !(2..=128).contains(&len) || offset > 1024 * 1024 {
+        if len < 2 {
+            return Some(Err(()));
+        }
+        if len > 4096 || offset > 1024 * 1024 {
             return None;
         }
         file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut data = [0; 128];
-        file.read_exact(&mut data[..len as usize]).ok()?;
-        // Only fixed system paths. Never probe an arbitrary ELF-provided name.
-        return [
-            "/lib/ld-linux-aarch64.so.1",
-            "/lib64/ld-linux-aarch64.so.1",
-            "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-            "/lib/ld-musl-aarch64.so.1",
-        ]
-        .into_iter()
-        .find(|p| p.len() + 1 == len as usize && data[p.len()] == 0 && data[..p.len()] == *p.as_bytes());
+        let mut data = vec![0; len as usize];
+        match file.read_exact(&mut data) {
+            Ok(()) if data.last() == Some(&0) && data[0] != 0 => {
+                data.pop();
+                return Some(Ok(data));
+            }
+            Ok(()) => return Some(Err(())),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Some(Err(())),
+            Err(_) => return None,
+        }
     }
     None
+}
+
+fn host_loader(file: impl Read + Seek, header: &[u8]) -> Option<&'static str> {
+    let data = interpreter(file, header)?.ok()?;
+    // Only fixed system paths. Never probe an arbitrary ELF-provided name.
+    [
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib64/ld-linux-aarch64.so.1",
+        "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+        "/lib/ld-musl-aarch64.so.1",
+    ]
+    .into_iter()
+    .find(|p| data.as_slice() == p.as_bytes())
 }
 
 fn hex(s: &str) -> Option<Vec<u8>> {
@@ -96,6 +115,12 @@ fn rule<'a>(text: &'a str, image: &[u8], extension: &str) -> Option<Rule<'a>> {
     Some(Rule::Path(field("interpreter ")?))
 }
 
+// A regular file alone is insufficient for the native loader or an unpinned translator.
+// A nonzero bit is not proof that this user can execute it.
+fn interpreter_candidate(regular: bool, mode: u32) -> bool {
+    regular && mode & 0o111 != 0
+}
+
 fn translated(
     image: &[u8],
     reason: &'static str,
@@ -145,7 +170,10 @@ fn inspect(
     }
     match (h[4], u16::from_le_bytes([h[18], h[19]])) {
         (2, 183) => (!exists(host_loader(file, h)?)?).then_some(LOADER),
-        (2, 62) if n >= 64 => translator(h, X64),
+        (2, 62) if n >= 64 => match interpreter(file, h) {
+            Some(Err(())) => Some(BAD_INTERP),
+            _ => translator(h, X64),
+        },
         (1, 3) => translator(h, X86),
         _ => None,
     }
@@ -154,15 +182,24 @@ fn inspect(
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn check(exe: &std::path::Path) -> Result<(), String> {
     use std::{fs, path::Path};
-    fn exists(path: &str) -> Option<bool> {
+    fn available(path: &str) -> Option<bool> {
+        use std::os::unix::fs::PermissionsExt;
         match fs::metadata(path) {
-            Ok(meta) => Some(meta.is_file()),
+            Ok(meta) => Some(interpreter_candidate(meta.is_file(), meta.permissions().mode())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
             _ => None,
         }
     }
-    let Ok(file) = fs::File::open(exe) else { return Ok(()) };
-    let problem = inspect(file, exists, |image, reason| {
+    let file = match fs::File::open(exe) {
+        Ok(file) => file,
+        // The library can detach after plan selection and before command construction.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Err(super::odin_launch::GAME_FILE.into());
+        }
+        // An execute-only file may be runnable even if we cannot inspect it.
+        Err(_) => return Ok(()),
+    };
+    let problem = inspect(file, available, |image, reason| {
         let base = Path::new("/proc/sys/fs/binfmt_misc");
         let status = fs::read_to_string(base.join("status")).ok()?;
         let entries = fs::read_dir(base).ok()?.filter_map(|result| {
@@ -174,7 +211,7 @@ pub(super) fn check(exe: &std::path::Path) -> Result<(), String> {
             Some(fs::read_to_string(entry.path()).ok())
         });
         let extension = exe.extension().unwrap_or_default().to_str()?;
-        translated(image, reason, extension, &status, entries, exists)
+        translated(image, reason, extension, &status, entries, available)
     });
     match problem {
         Some(reason) => Err(reason.into()),
@@ -231,6 +268,18 @@ mod tests {
     }
 
     #[test]
+    fn fex_path_keeps_non_ascii_and_spaces_without_splitting() {
+        let path = "/mnt/游戏 工具/FEX 安装/bin/FEXInterpreter";
+        let entry = X64_RULE.replace("/usr/bin/FEX", path);
+        let resolve = |present| translated(&game(62), X64, "", "enabled", [Some(entry.clone())].into_iter(), |p| {
+            assert_eq!(p, path);
+            Some(present)
+        });
+        assert_eq!(resolve(true), None);
+        assert_eq!(resolve(false), Some(HANDLER));
+    }
+
+    #[test]
     fn missing_translator_and_retained_kernel_file_are_distinct() {
         assert_eq!(run(62, &[X64_RULE], Some(false)), Some(HANDLER));
         let pinned = X64_RULE.replace(" OC", " OCF");
@@ -238,6 +287,13 @@ mod tests {
         assert_eq!(run(62, &[X64_RULE], None), None);
         let other = X64_RULE.replace("FEX", "other");
         assert_eq!(run(62, &[&other], Some(true)), None);
+    }
+
+    #[test]
+    fn amd64_translator_without_execute_bits_is_not_runnable() {
+        let check = |mode| run(62, &[X64_RULE], Some(interpreter_candidate(true, mode)));
+        assert_eq!(check(0o644), Some(HANDLER));
+        assert_eq!(check(0o755), None);
     }
 
     #[test]
@@ -250,6 +306,17 @@ mod tests {
             assert_eq!(run(62, &[entry], Some(true)), None);
         }
         assert_eq!(run(62, &["enabled\nextension .jar\nflags: F"], Some(true)), Some(X64));
+    }
+
+    #[test]
+    fn arm_loader_must_be_executable_even_when_present() {
+        let probe = |mode| inspect(
+            Cursor::new(game(183)),
+            |_| Some(interpreter_candidate(true, mode)),
+            |_, _| panic!(),
+        );
+        assert_eq!(probe(0o644), Some(LOADER));
+        assert_eq!(probe(0o755), None);
     }
 
     #[test]
@@ -281,6 +348,29 @@ mod tests {
         for data in [&wrong[..], &game(183)[..89], &game(62)[..15], b"#!/bin/sh", b"MZ", &game(40)[..]] {
             assert_eq!(inspect(Cursor::new(data), |_| panic!(), |_, _| panic!()), None);
         }
+    }
+
+    #[test]
+    fn amd64_interpreter_is_checked_without_host_lookup() {
+        let mut elf = game(62);
+        let path = b"/lib64/ld-linux-x86-64.so.2\0";
+        elf[96] = path.len() as u8;
+        elf[128..128 + path.len()].copy_from_slice(path);
+        let check = |bytes: &[u8]| inspect(Cursor::new(bytes), |_| panic!("host probe"), |_, _| None);
+        assert_eq!(check(&elf), None);
+        assert_eq!(check(&elf[..130]), Some(BAD_INTERP));
+        elf[128 + path.len() - 1] = b'x';
+        assert_eq!(check(&elf), Some(BAD_INTERP));
+        elf[64] = 1;
+        assert_eq!(check(&elf), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn disappeared_native_game_is_a_local_file_error() {
+        let library = tempfile::tempdir().unwrap();
+        let exe = library.path().join("街机 游戏");
+        assert_eq!(check(&exe).unwrap_err(), super::super::odin_launch::GAME_FILE);
     }
 
     #[test]

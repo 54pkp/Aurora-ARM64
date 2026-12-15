@@ -260,6 +260,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     let defer_copy = bp.slot.active(id) && (op_busy || launch_pending || f.app.state.launching == Some(id));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let defer_copy = false;
+    let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
     bp.manage.refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
 
     heading(ui, f, &mut y, &t!("Manage {game}", game = name));
@@ -715,12 +716,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     pos2(left, y + 6.0 * s),
                     0.0,
                     Some(icons::DOWNLOAD),
-                    if defer_copy { t!("Busy") } else { t!("Switch now") },
+                    if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Switch now") },
                     Kind::Primary,
                     None,
                 );
                 // Focus movement and selection must settle before switching.
-                if hit.activated && !defer_copy && !picked && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog)) {
+                if hit.activated && !defer_copy && !offline_apply && !picked
+                    && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+                {
                     let lib_path = g.library.clone();
                     with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
                 }
@@ -793,11 +796,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 pos2(left, y + 6.0 * s),
                 0.0,
                 Some(icons::DOWNLOAD),
-                if defer_copy { t!("Busy") } else { t!("Apply DLC changes") },
+                if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Apply DLC changes") },
                 Kind::Primary,
                 None,
             );
-            if hit.activated && !defer_copy {
+            if hit.activated && !defer_copy && !offline_apply {
                 let lib_path = g.library.clone();
                 with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
             }

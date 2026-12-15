@@ -5,15 +5,20 @@ use std::path::Path;
 
 pub(super) const LIBRARY: &str = "The game folder is unavailable. Check the library drive or SD card.";
 pub(super) const GAME_FILE: &str = "The game executable is missing. Verify the game files.";
-pub(super) const CHOICE: &str = "The saved compatibility choice is unavailable for this installation.";
-pub(super) const MISSING_TOOL: &str = "The selected Proton version is unavailable. Check Compatibility or choose Automatic.";
+pub(super) const CHOICE: &str = "The installed game files do not match the saved platform. Open Compatibility and choose an installed version.";
+pub(super) const MISSING_TOOL: &str = "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.";
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const PROTON_PERMISSION: &str = "The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility.";
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const PROTON_ACCESS: &str = "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility.";
 pub(super) const MISSING_GLOBAL: &str =
     "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.";
 pub(super) const ROOT: &str = "The Steam library used for Proton is unavailable. Check the library folder.";
 pub(super) const RUNTIME: &str =
     "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.";
 pub(super) const PREFIX: &str = "The Proton prefix is unavailable. Check free space and write access to the game library.";
-pub(super) const NO_PROTON: &str = "No installed Proton versions found.";
+pub(super) const NO_PROTON: &str = "No compatible Proton installation was found. Check the library drive and installed tools.";
+const NO_BUILD: &str = "No installed game executable matches the available launch options. Check the library drive and verify the game files.";
 pub(super) const NO_OPTION: &str = "no launch option for this system";
 const WORKING_DIR: &str = "The game working folder is unavailable. Verify the game files.";
 
@@ -27,6 +32,11 @@ pub(super) fn library(app_id: u32, dir: &Path) -> Result<(), String> {
 }
 
 pub(super) fn installed(install_dir: &Path, option: &LaunchOption) -> bool {
+    // safe_install_rel also handles directories and strips trailing "./".
+    // Plan::command preserves directory suffixes, which cannot name a file.
+    if matches!(option.executable.rsplit(['/', '\\']).next(), Some("" | ".")) {
+        return false;
+    }
     super::safe_install_rel(install_dir, &option.executable).is_some_and(|p| p.is_file())
 }
 
@@ -51,6 +61,10 @@ pub(super) fn validate(option: &LaunchOption, dir: &Path) -> Result<(), String> 
 }
 
 pub(super) fn validate_choice(choice: Option<&str>, native: bool, windows: bool) -> Result<(), String> {
+    // Changing the saved platform cannot help when neither build exists.
+    if !native && !windows && choice.is_some_and(|name| !name.is_empty()) {
+        return Err(NO_BUILD.into());
+    }
     match choice {
         // A deliberate choice in Aurora is different from an inherited Steam
         // mapping. Only the automatic choice may follow the installed build.
@@ -64,7 +78,10 @@ pub(super) fn validate_choice(choice: Option<&str>, native: bool, windows: bool)
 /// under the game directory or write over an unavailable linked prefix.
 pub(super) fn prefix(install_dir: &Path, app_id: u32) -> Result<std::path::PathBuf, String> {
     let data = local::compat::compat_data(install_dir, app_id).ok_or(PREFIX)?;
-    for path in [data.parent().ok_or(PREFIX)?, data.as_path()] {
+    // The outer app directory may be healthy while its actual Wine prefix
+    // is a file or a dangling link to a disconnected second library.
+    let pfx = data.join("pfx");
+    for path in [data.parent().ok_or(PREFIX)?, data.as_path(), pfx.as_path()] {
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_dir() => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {}
@@ -80,13 +97,33 @@ pub(super) fn tool(
     lookup: impl FnOnce(&str) -> Option<local::compat::CompatTool>,
     automatic: impl FnOnce() -> Option<local::compat::CompatTool>,
 ) -> Result<local::compat::CompatTool, String> {
-    if let Some(name) = local {
-        return lookup(name).ok_or_else(|| MISSING_TOOL.to_string());
+    let selected = if let Some(name) = local {
+        lookup(name).ok_or(MISSING_TOOL)?
+    } else if let Some(name) = global {
+        lookup(name).ok_or(MISSING_GLOBAL)?
+    } else {
+        automatic().ok_or(NO_PROTON)?
+    };
+    // Only a direct tool is exec'd by the launcher. A runtime has its
+    // own entry point and is checked by runtime_for instead.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if selected.runtime_app.unwrap_or(0) == 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(selected.script())
+            .map(|m| m.is_file().then(|| m.permissions().mode()));
+        direct_script(mode)?;
     }
-    if let Some(name) = global {
-        return lookup(name).ok_or_else(|| MISSING_GLOBAL.to_string());
+    Ok(selected)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn direct_script(mode: std::io::Result<Option<u32>>) -> Result<(), &'static str> {
+    match mode {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PROTON_ACCESS),
+        Err(_) | Ok(None) => Err(MISSING_TOOL),
+        Ok(Some(bits)) if bits & 0o111 == 0 => Err(PROTON_PERMISSION),
+        Ok(Some(_)) => Ok(()),
     }
-    automatic().ok_or_else(|| NO_PROTON.to_string())
 }
 
 #[cfg(test)]
@@ -120,10 +157,50 @@ mod tests {
         for cwd in ["missing", "../Arcade", "/", "\\", "Arcade"] {
             assert_eq!(validate(&native("Arcade", cwd), &dir).unwrap_err(), WORKING_DIR);
         }
-        for exe in ["assets", "../Arcade/Arcade", "/usr/bin/true", "\\Arcade"] {
+        for exe in ["Arcade/", "Arcade/.", "Arcade\\.", "assets", "../Arcade/Arcade", "/usr/bin/true", "\\Arcade"] {
             assert_eq!(validate(&native(exe, ""), &dir).unwrap_err(), GAME_FILE);
         }
         assert!(!base.path().join("steamapps/compatdata").exists());
+    }
+
+    #[test]
+    fn proton_prefix_checks_the_inner_directory_without_creating_it() {
+        let library = tempfile::tempdir().unwrap();
+        let game = library.path().join("外置 游戏库/steamapps/common/测试 游戏");
+        fs::create_dir_all(&game).unwrap();
+        let data = prefix(&game, 42).unwrap();
+        let pfx = data.join("pfx");
+        assert!(!data.exists());
+        fs::create_dir_all(&data).unwrap();
+        assert_eq!(prefix(&game, 42).unwrap(), data);
+        assert!(!pfx.exists());
+        fs::write(&pfx, b"keep").unwrap();
+        assert_eq!(prefix(&game, 42).unwrap_err(), PREFIX);
+        assert_eq!(fs::read(&pfx).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn direct_proton_distinguishes_missing_and_non_executable() {
+        assert_eq!(direct_script(Ok(None)), Err(MISSING_TOOL));
+        assert_eq!(direct_script(Some(0o644)), Err(PROTON_PERMISSION));
+        assert_eq!(direct_script(Some(0o755)), Ok(()));
+    }
+
+    #[test]
+    fn inaccessible_proton_is_not_reported_as_removed() {
+        use std::io::ErrorKind;
+        assert_eq!(direct_script(Err(ErrorKind::PermissionDenied.into())), Err(PROTON_ACCESS));
+        assert_eq!(direct_script(Err(ErrorKind::NotFound.into())), Err(MISSING_TOOL));
+    }
+
+    #[test]
+    fn no_installed_build_is_not_a_bad_platform_preference() {
+        for choice in [super::super::NATIVE, super::super::DEFAULT_PROTON, "Custom Proton"] {
+            assert_eq!(validate_choice(Some(choice), false, false).unwrap_err(), NO_BUILD);
+        }
+        assert_eq!(validate_choice(Some("Custom Proton"), true, false).unwrap_err(), CHOICE);
+        assert_eq!(validate_choice(Some(super::super::NATIVE), false, true).unwrap_err(), CHOICE);
+        assert_eq!(validate_choice(None, false, false), Ok(()));
     }
 
     #[test]
@@ -142,7 +219,7 @@ mod tests {
                 name: name.to_string(),
                 display: name.to_string(),
                 app_id: None,
-                runtime_app: None,
+                runtime_app: Some(1), // Selection fixture, no direct host script.
                 dir: "custom".into(),
             })
         };
@@ -210,7 +287,7 @@ mod tests {
         use super::super::{DEFAULT_PROTON, linux::plan_at};
         let sd = tempfile::tempdir().unwrap();
         let apps = sd.path().join("steamapps");
-        let dir = apps.join("common/arcade");
+        let dir = apps.join("common/街机 游戏");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("ARCADE"), b"placeholder").unwrap();
         let app = model::OwnedApp {
@@ -244,12 +321,12 @@ mod tests {
         use super::super::linux::plan_at;
         let root = tempfile::tempdir().unwrap();
         let apps = root.path().join("steamapps");
-        let game = apps.join("common").join("Adventure");
-        let custom = root.path().join("compatibilitytools.d").join("probe");
+        let game = apps.join("common").join("冒险 Game");
+        let custom = root.path().join("compatibilitytools.d").join("兼容工具 Probe");
         let tool = "Aurora-Test-Fixture-ARM64";
         fs::create_dir_all(&game).unwrap();
         fs::create_dir_all(&custom).unwrap();
-        fs::write(game.join("Adventure.exe"), b"MZ").unwrap();
+        fs::write(game.join("冒险 Adventure.exe"), b"MZ").unwrap();
         fs::write(custom.join("proton"), b"").unwrap();
         fs::write(
             custom.join("compatibilitytool.vdf"),
@@ -264,7 +341,7 @@ mod tests {
         let app = model::OwnedApp {
             app_id: 4_000_000_226,
             launch: vec![LaunchOption {
-                executable: "Adventure.exe".into(),
+                executable: "冒险 Adventure.exe".into(),
                 os_list: "windows".into(),
                 ..Default::default()
             }],
@@ -302,7 +379,7 @@ mod tests {
         let cmd = selected.command(&app, &game).unwrap();
         assert_eq!(cmd.get_program(), entry.as_os_str());
         assert_eq!(cmd.get_current_dir(), Some(game.as_path()));
-        assert_eq!(cmd.get_args().last(), Some(game.join("Adventure.exe").as_os_str()));
+        assert_eq!(cmd.get_args().last(), Some(game.join("冒险 Adventure.exe").as_os_str()));
         assert!(cmd.get_args().any(|a| a == custom.join("proton").as_os_str()));
         let prefix = apps.join("compatdata").join(app.app_id.to_string());
         assert!(

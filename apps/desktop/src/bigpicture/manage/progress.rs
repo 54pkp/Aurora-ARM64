@@ -5,6 +5,8 @@ use model::{DownloadPhase, DownloadStatus};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Summary {
     Moving((u64, u64)),
+    BackingUp((u64, u64)),
+    Restoring((u64, u64)),
     Transfer(&'static str, (u64, u64)),
     Queued(usize),
     Paused,
@@ -16,14 +18,25 @@ enum Summary {
 }
 
 impl Summary {
+    fn storage(state: &client::State, id: model::AppId) -> Option<Self> {
+        if let Some(p) = state.moving.get(&id) {
+            return Some(Self::Moving((p.done_bytes, p.total_bytes)));
+        }
+        if let Some(p) = state.backing_up.get(&id) {
+            return Some(Self::BackingUp((p.done_bytes, p.total_bytes)));
+        }
+        state.restoring.as_ref().filter(|p| p.app_id == id)
+            .map(|p| Self::Restoring((p.done_bytes, p.total_bytes)))
+    }
+
     fn read(
-        moving: Option<(u64, u64)>,
+        storage: Option<Self>,
         download: Option<&DownloadStatus>,
         held: Option<(&Reason, bool)>,
         queue_index: Option<usize>,
     ) -> Option<Self> {
-        if let Some(bytes) = moving {
-            return Some(Self::Moving(bytes));
+        if storage.is_some() {
+            return storage;
         }
         if let Some(d) = download.filter(|d| !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed)) {
             return Some(Self::Transfer(d.activity(), d.shown()));
@@ -51,14 +64,28 @@ impl Summary {
 
     fn bytes(self) -> Option<(u64, u64)> {
         match self {
-            Self::Moving((done, total)) | Self::Transfer(_, (done, total)) if total > 0 => Some((done.min(total), total)),
+            Self::Moving((done, total)) | Self::BackingUp((done, total))
+            | Self::Restoring((done, total)) | Self::Transfer(_, (done, total)) if total > 0 => Some((done.min(total), total)),
             _ => None,
         }
     }
 
     fn opens_downloads(self) -> bool {
-        !matches!(self, Self::Moving(_))
+        !matches!(self, Self::Moving(_) | Self::BackingUp(_) | Self::Restoring(_))
     }
+}
+
+// Downloads are keyed by AppId. Never label a different copy's bytes as local.
+fn other_copy<'a>(
+    selected: &std::path::Path,
+    target: Option<&'a std::path::Path>,
+) -> Option<&'a std::path::Path> {
+    target.filter(|path| *path != selected)
+}
+
+// A worker can own the app after dequeue but before its first progress event.
+pub(super) fn worker_active(state: &client::State, id: model::AppId) -> bool {
+    state.held.worker().is_some_and(|(app, _)| app == id)
 }
 
 /// Return true only when leaving Manage so the old page stops registering actions.
@@ -77,21 +104,19 @@ pub(super) fn show(
 
     let state = &f.app.state;
     let download = state.downloads.get(&id);
+    let held = state.held.rows.iter().find(|row| row.request.app_id == id);
     let Some(summary) = Summary::read(
-        state.moving.get(&id).map(|p| (p.done_bytes, p.total_bytes)),
+        Summary::storage(state, id),
         download,
-        state
-            .held
-            .rows
-            .iter()
-            .find(|row| row.request.app_id == id)
-            .map(|row| (&row.reason, row.request.target.is_some())),
+        held.map(|row| (&row.reason, row.request.target.is_some())),
         state.download_queue.iter().position(|app| *app == id),
-    ) else {
+    ).or_else(|| worker_active(state, id).then_some(Summary::Transfer("Preparing…", (0, 0)))) else {
         return false;
     };
 
     let mut text = match summary {
+        Summary::BackingUp(_) => t!("Backing up game files…").to_owned(),
+        Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
         Summary::Moving(_) => t!("Moving game…").to_owned(),
         Summary::Transfer(key, _) => download
             .filter(|d| d.paused)
@@ -105,6 +130,18 @@ pub(super) fn show(
         Summary::Review => t!("Review the pending task in Downloads first.").to_owned(),
         Summary::Incomplete => t!("The last download did not finish.").to_owned(),
     };
+    if let Some(game) = bp.installation(f.app, id) {
+        let target = match summary {
+            Summary::Transfer(..) | Summary::Incomplete =>
+                other_copy(&game.install_dir, download.and_then(|d| d.install_dir.as_deref())),
+            Summary::Paused | Summary::PausedFailure | Summary::Waiting | Summary::Review =>
+                other_copy(&game.library, held.filter(|r| r.request.target.is_some()).map(|r| r.request.library.as_path())),
+            _ => None,
+        };
+        if let Some(path) = target {
+            text.push_str(&format!("  ·  {}", path.display()));
+        }
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let bytes = summary.bytes();
@@ -225,7 +262,7 @@ mod tests {
             phase: DownloadPhase::Failed,
             ..Default::default()
         };
-        let moving = Summary::read(Some((12, 10)), Some(&old), None, None).unwrap();
+        let moving = Summary::read(Some(Summary::Moving((12, 10))), Some(&old), None, None).unwrap();
         assert!(!moving.opens_downloads());
         assert_eq!(moving.bytes(), Some((10, 10)));
         assert_eq!(Summary::Moving((1, 0)).bytes(), None);
@@ -303,4 +340,27 @@ mod tests {
         assert_eq!(Summary::read(None, Some(&done), None, None), None);
         assert_eq!(Summary::read(None, None, None, None), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn transfer_identifies_the_other_copy_after_switching() {
+    let sd = std::path::Path::new("/sd/common/Game");
+    let internal = std::path::Path::new("/internal/common/Game");
+    assert_eq!(other_copy(sd, Some(internal)), Some(internal));
+    assert_eq!(other_copy(internal, Some(internal)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn local_storage_progress_supersedes_previous_download_failure() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::BackupProgress { app_id: 1, done_bytes: 3, total_bytes: 6 });
+    state.apply(&client::Event::RestoreProgress { app_id: 2, name: "Demo".into(), done_bytes: 4, total_bytes: 7 });
+    let failed = DownloadStatus { phase: DownloadPhase::Failed, ..Default::default() };
+    let current = |id| Summary::read(Summary::storage(&state, id), Some(&failed), None, None).unwrap();
+    assert_eq!(current(1), Summary::BackingUp((3, 6)));
+    assert_eq!(current(2), Summary::Restoring((4, 7)));
+    assert!(!current(2).opens_downloads());
+    assert_eq!(current(3), Summary::Incomplete);
 }

@@ -37,6 +37,15 @@ pub(super) struct MoveDialog {
     target: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn move_source_current(game: &InstalledGame, rows: &[InstalledGame]) -> bool {
+    let mut copies = rows.iter().filter(|g| g.app_id == game.app_id && g.library == game.library);
+    copies.next().is_some_and(|g| {
+        g.install_dir == game.install_dir && g.size_on_disk == game.size_on_disk
+            && g.last_updated == game.last_updated && g.state == game.state
+    }) && copies.next().is_none()
+}
+
 impl MoveDialog {
     pub(super) fn new(game: InstalledGame, name: String, ctx: &Ctx) -> Self {
         let libraries: Vec<PathBuf> = ctx
@@ -62,7 +71,8 @@ impl MoveDialog {
 
     fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
         let app = self.game.app_id;
-        let running = ctx.state.playing == Some(app);
+        let running = ctx.state.playing == Some(app)
+            || (client::STANDALONE_ARM && ctx.state.launching == Some(app));
         let downloading = is_downloading(ctx, app);
         let busy = ctx.state.moving.contains_key(&app) || ctx.state.backing_up.contains_key(&app);
         let need = self.game.size_on_disk;
@@ -160,6 +170,25 @@ impl MoveDialog {
         });
 
         if go && let Some(dest_library) = self.dest.clone() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !move_source_current(&self.game, &ctx.local.installations)
+                || self.source.is_err()
+                || local::odin_storage::scanned_library(&self.game.library) != self.source
+            {
+                ctx.toast(t!("Storage or session changed. Review the move again."));
+                return false;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if self.target.is_err() || local::odin_storage::scanned_library(&dest_library) != self.target {
+                ctx.toast(t!("Storage or session changed. Review the move again."));
+                // A newly chosen library can still be waiting for its discovery snapshot.
+                return !ctx.local.libraries.contains(&dest_library);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if library_contains_game(ctx.local.installations.iter(), app, &dest_library) {
+                ctx.toast(t!("This game is already installed in this library folder."));
+                return true;
+            }
             ctx.send(Command::MoveGame {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 selection: self.source.clone().and_then(|from| {
@@ -206,7 +235,8 @@ impl BackupDialog {
 
     fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
         let app = self.game.app_id;
-        let running = ctx.state.playing == Some(app);
+        let running = ctx.state.playing == Some(app)
+            || (client::STANDALONE_ARM && ctx.state.launching == Some(app));
         let downloading = is_downloading(ctx, app);
         let busy = ctx.state.moving.contains_key(&app) || ctx.state.backing_up.contains_key(&app);
         let need = self.game.size_on_disk;
@@ -410,7 +440,7 @@ impl RestoreDialog {
                     } else {
                         ctx.act(Action::ReloadLocal);
                     }
-                    if !self.libraries.iter().any(|l| same_lib(l, &p)) {
+                    if !self.libraries.iter().any(|l| same_move_library(l, &p)) {
                         self.libraries.push(p.clone());
                     }
                     self.dest_library = Some(p);
@@ -420,7 +450,12 @@ impl RestoreDialog {
             let info_ok = self.inspected.as_ref().and_then(|r| r.as_ref().ok());
             let already_installed = info_ok.is_some_and(|info| {
                 self.dest_library.as_ref().is_some_and(|lib| {
-                    ctx.local.games.iter().any(|g| g.app_id == info.app_id && same_lib(&g.library, lib))
+                    // The library grid deduplicates by AppId, storage operations must not.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let rows = ctx.local.installations.iter().chain(&ctx.local.games);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let rows = ctx.local.games.iter();
+                    library_contains_game(rows, info.app_id, lib)
                 })
             });
             let need = info_ok.map_or(0, |i| i.total_bytes);
@@ -517,11 +552,19 @@ pub(super) fn restore_progress_card(ui: &mut Ui, t: &Theme, ctx: &Ctx, p: &clien
 }
 
 fn is_downloading(ctx: &Ctx, app_id: AppId) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if ctx.state.download_held(app_id) || ctx.state.held.worker().is_some_and(|(id, _)| id == app_id) {
+        return true;
+    }
     ctx.state
         .downloads
         .get(&app_id)
         .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
         || ctx.state.download_queue.contains(&app_id)
+}
+
+fn library_contains_game<'a>(mut rows: impl Iterator<Item = &'a InstalledGame>, app: AppId, root: &Path) -> bool {
+    rows.any(|g| g.app_id == app && same_move_library(&g.library, root))
 }
 
 fn same_move_library(a: &Path, b: &Path) -> bool {
@@ -544,4 +587,18 @@ fn safe_backup_folder_name(name: &str, app_id: AppId) -> String {
     } else {
         format!("{trimmed} ({app_id})")
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn move_does_not_substitute_remaining_copy() {
+    let copy = |root: &str| InstalledGame {
+        app_id: 42, name: String::new(), library: root.into(),
+        install_dir: Path::new(root).join("steamapps/common/Game"),
+        size_on_disk: 10, last_updated: None, last_update_bytes: None,
+        last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let sd = copy("/sd");
+    assert!(move_source_current(&sd, &[copy("/internal"), copy("/sd")]));
+    assert!(!move_source_current(&sd, &[copy("/internal")]));
 }
