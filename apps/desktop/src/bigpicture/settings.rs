@@ -3,6 +3,9 @@
 //! (returning to the section rail from the leftmost value or non-choice rows),
 //! A toggles/advances, and slow filesystem/hardware queries are TTL-cached.
 
+mod pad_test;
+pub(super) use pad_test::input_test;
+
 use super::focus::{Dir, Place};
 use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
@@ -36,6 +39,12 @@ pub struct SettingsState {
     storage_rx: Option<std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)>>,
     /// Cached controller detection snapshot (avoids per-frame polling).
     controller_cache: Option<(Instant, client::DetectionSnapshot)>,
+    input_test: Option<pad_test::Test>,
+    /// One follow-up after the reader starts or a hotplug, never an idle refresh loop.
+    controller_follow_up: Option<Instant>,
+    controller_count: Option<usize>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    preview_checked: bool,
     /// Cached Proton builds (Linux).
     #[cfg(target_os = "linux")]
     proton_cache: Option<(Instant, Vec<(String, String)>)>,
@@ -51,8 +60,13 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    pub(super) fn stop_input_test(&mut self) {
+        self.input_test = None;
+    }
+
     /// Open on this section (previews, Quick Access shortcuts).
     pub fn open_at(&mut self, section: usize) {
+        self.stop_input_test();
         self.section = section.min(sections().len().saturating_sub(1));
         self.storage_cache = None;
         self.storage_rx = None;
@@ -707,13 +721,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let hints = p.bigpicture_hints;
             let cfg = client::controller_settings();
             let cal = cfg.calibration;
-            let need_poll = bp
-                .settings
-                .controller_cache
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3));
+            let now = Instant::now();
+            let due = bp.settings.controller_follow_up.is_some_and(|when| now >= when);
+            let cold = bp.settings.controller_cache.is_none() || bp.settings.controller_count != Some(bp.pads);
+            bp.settings.controller_count = Some(bp.pads);
+            let need_poll = cold || due || bp.settings.controller_cache.as_ref().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(3));
             if need_poll {
-                bp.settings.controller_cache = Some((Instant::now(), client::poll_controllers()));
+                bp.settings.controller_cache = Some((now, client::poll_controllers()));
+                bp.settings.controller_follow_up = cold.then_some(now + Duration::from_millis(160));
+            }
+            if let Some(at) = bp.settings.controller_follow_up {
+                ctx.request_repaint_after(at.saturating_duration_since(now));
             }
             let devices = bp.settings.controller_cache.as_ref().unwrap().1.clone();
             let mut out = vec![
@@ -790,6 +808,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 ),
                 controller_toggle("ctrl-gyro", t!("Enable gyroscope & motion sensors"), cal.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
             ];
+            out.splice(2..2, pad_test::rows(bp, &devices));
             if cal.gyro_enabled {
                 let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
                 out.push(choice(
@@ -1324,6 +1343,13 @@ fn nav_id(i: usize) -> Id {
 
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if f.app.demo {
+        pad_test::fixture(bp, ui.ctx());
+        if bp.settings.input_test.is_some() {
+            return f.view.height();
+        }
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;

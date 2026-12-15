@@ -21,6 +21,8 @@ pub use shm::{
     FAMILY_PLAYSTATION, FAMILY_SWITCH_PRO, FAMILY_XBOX, PadCalibration,
 };
 
+mod inspection;
+
 use model::AppId;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -273,6 +275,8 @@ pub enum ConnectionKind {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveInput {
+    /// Launcher button mask before applying the optional Nintendo game layout.
+    pub raw_buttons: u16,
     /// XInput button bitmask (plus `shm::GUIDE` = `0x0400`).
     pub buttons: u16,
     pub misc: bool,
@@ -420,6 +424,7 @@ fn build_live_input(
     cal: &PadCalibration,
 ) -> LiveInput {
     let c = cal.clamped();
+    let raw_buttons = buttons;
     let buttons = if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons };
     let (lx, ly) = shm::apply_stick_f32(raw_lx, raw_ly, c.left_deadzone);
     let (rx, ry) = shm::apply_stick_f32(raw_rx, raw_ry, c.right_deadzone);
@@ -431,6 +436,7 @@ fn build_live_input(
         (false, [0.0; 3], [0.0; 3])
     };
     LiveInput {
+        raw_buttons,
         buttons,
         misc,
         touchpad,
@@ -866,7 +872,9 @@ fn has_launcher_subscriber() -> bool {
     launcher_sub_lock().lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-fn emit_launcher_frame(last: &mut Option<LauncherPadFrame>, frame: LauncherPadFrame) {
+fn emit_launcher_frame(output: &mut inspection::LauncherOutput, mut frame: LauncherPadFrame) {
+    output.filter(&mut frame, inspection::active());
+    let last = &mut output.last;
     if last.as_ref() == Some(&frame) {
         return;
     }
@@ -949,7 +957,7 @@ pub(crate) fn stop_virtual_pads(include_xbox: bool) {
 
 fn ui_active() -> bool {
     let last = UI_LAST_POLL_MS.load(std::sync::atomic::Ordering::Relaxed);
-    last != 0 && shm::now_ms().saturating_sub(last) < 2000
+    inspection::active() || (last != 0 && shm::now_ms().saturating_sub(last) < 2000)
 }
 
 pub fn poll_ui() -> DetectionSnapshot {
@@ -1081,7 +1089,7 @@ mod platform {
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
         LauncherPadFrame, LauncherPadSample, build_live_input, emit_launcher_frame, has_launcher_subscriber,
-        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, snapshot_lock, ui_active, vpad_active,
+        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, ui_active, vpad_active,
         vpad_include_xbox,
     };
     use std::collections::HashSet;
@@ -1231,7 +1239,7 @@ mod platform {
         tracing::info!("controllers: SDL3 unified host reader active (Windows)");
         let mut pads: Vec<OpenPad> = Vec::new();
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
-        let mut last_launcher: Option<LauncherPadFrame> = None;
+        let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut scanned: Option<Instant> = None;
         let mut real_xinput_count = 0usize;
         loop {
@@ -1535,11 +1543,11 @@ mod platform {
                 }
             }
             if ui_active() {
-                *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = DetectionSnapshot {
+                super::inspection::publish(DetectionSnapshot {
                     backend: "SDL3",
                     controllers: ui_list,
                     note: None,
-                };
+                });
             }
             let interval = if game_active || virtual_on { 2 } else if pads.is_empty() { 100 } else { 12 };
             std::thread::sleep(Duration::from_millis(interval));
@@ -1587,7 +1595,7 @@ mod platform {
                 break;
             }
         }
-        let mut last_launcher: Option<LauncherPadFrame> = None;
+        let mut last_launcher = super::inspection::LauncherOutput::default();
         loop {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1677,11 +1685,11 @@ mod platform {
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: total, pads: launcher_pads });
             let interval = if total == 0 { 100 } else { 16 };
             if ui_active() {
-                *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = DetectionSnapshot {
+                super::inspection::publish(DetectionSnapshot {
                     backend: "XInput",
                     controllers: list,
                     note: Some("SDL3.dll is missing next to Aurora; only Xbox XInput controllers are visible.".into()),
-                };
+                });
             }
             std::thread::sleep(Duration::from_millis(interval));
         }
@@ -1694,7 +1702,7 @@ mod platform {
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
         LauncherPadFrame, LauncherPadSample, LiveInput, build_live_input, emit_launcher_frame, has_launcher_subscriber,
-        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, snapshot_lock, ui_active, vpad_active,
+        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, ui_active, vpad_active,
         vpad_include_xbox,
     };
     use std::collections::{HashMap, HashSet};
@@ -1842,7 +1850,7 @@ mod platform {
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
         let mut pads: Vec<SdlPad> = Vec::new();
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
-        let mut last_launcher: Option<LauncherPadFrame> = None;
+        let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut scanned: Option<Instant> = None;
         let init_flags = sdl_dyn::INIT_GAMEPAD | sdl_dyn::INIT_HAPTIC;
         loop {
@@ -2094,11 +2102,11 @@ mod platform {
             publish_summary(summary);
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
             if ui_active() {
-                *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = DetectionSnapshot {
+                super::inspection::publish(DetectionSnapshot {
                     backend: "SDL3",
                     controllers: ui_list,
                     note: None,
-                };
+                });
             }
             let interval = if virtual_on { 2 } else if pads.is_empty() { 100 } else { 12 };
             std::thread::sleep(Duration::from_millis(interval));
@@ -2115,6 +2123,8 @@ mod platform {
         pub vendor_id: u16,
         pub product_id: u16,
         pub connection: ConnectionKind,
+        kernel_path: Option<PathBuf>,
+        launcher_id: u32,
         pub event_node: Option<PathBuf>,
         pub js_node: Option<PathBuf>,
     }
@@ -2207,6 +2217,8 @@ mod platform {
                 vendor_id,
                 product_id,
                 connection,
+                kernel_path: canon,
+                launcher_id: 0,
                 event_node: Some(ev_path),
                 js_node,
             });
@@ -2485,10 +2497,89 @@ mod platform {
         }
     }
 
+    /// A slot is presentation order, not identity. Devices shift slots when a
+    /// lower-index pad is unplugged and the kernel can reuse eventN after a
+    /// reconnect. Preserve the reader and its edge/repeat state only while the
+    /// same sysfs input device is still present.
+    fn reconcile_nodes(
+        nodes: &mut Vec<(SysfsPad, OpenNode)>,
+        found: Vec<SysfsPad>,
+        serial: &mut u32,
+        force: bool,
+    ) {
+        let mut next = Vec::with_capacity(found.len());
+        for mut pad in found {
+            let old = nodes.iter().position(|(existing, _)| {
+                existing.id == pad.id
+                    && existing.kernel_path == pad.kernel_path
+                    && existing.vendor_id == pad.vendor_id
+                    && existing.product_id == pad.product_id
+                    && existing.name == pad.name
+            });
+            if let Some(pos) = old {
+                let (previous, node) = nodes.swap_remove(pos);
+                if !force || !matches!(node, OpenNode::MetadataOnly) {
+                    pad.launcher_id = previous.launcher_id;
+                    next.push((pad, node));
+                    continue;
+                }
+            }
+            *serial = serial.wrapping_add(1).max(1);
+            pad.launcher_id = *serial;
+            let node = open_node(&pad);
+            let kind = match node {
+                OpenNode::Evdev { .. } => "evdev",
+                OpenNode::Js { .. } => "js",
+                OpenNode::MetadataOnly => "sysfs",
+            };
+            tracing::info!(
+                "controllers: detected \"{}\" via fallback ({}, vid={:04x}, pid={:04x})",
+                pad.name,
+                kind,
+                pad.vendor_id,
+                pad.product_id
+            );
+            next.push((pad, node));
+        }
+        *nodes = next;
+    }
+
+    #[test]
+    fn fallback_identity_survives_reorder_and_rejects_a_recycled_node() {
+        // No device paths: the test never opens a real input node.
+        let pad = |event: u32, input: u32| SysfsPad {
+            id: format!("linux-event{event}"),
+            name: "Identical controllers".into(),
+            family: ControllerFamily::Generic,
+            vendor_id: 0,
+            product_id: 0,
+            connection: ConnectionKind::Wired,
+            kernel_path: Some(PathBuf::from(format!("input{input}"))),
+            launcher_id: 0,
+            event_node: None,
+            js_node: None,
+        };
+        let mut nodes = Vec::new();
+        let mut serial = 0;
+        reconcile_nodes(&mut nodes, vec![pad(1, 20), pad(5, 35)], &mut serial, false);
+        let first = nodes[0].0.launcher_id;
+        let second = nodes[1].0.launcher_id;
+        assert_ne!(first, second);
+        reconcile_nodes(&mut nodes, vec![pad(5, 35)], &mut serial, false);
+        assert_eq!(nodes[0].0.launcher_id, second);
+        reconcile_nodes(&mut nodes, vec![pad(1, 20), pad(5, 35)], &mut serial, false);
+        assert_ne!(nodes[0].0.launcher_id, first);
+        assert_eq!(nodes[1].0.launcher_id, second);
+        reconcile_nodes(&mut nodes, vec![pad(5, 60)], &mut serial, false);
+        assert_ne!(nodes[0].0.launcher_id, second);
+        assert!(matches!(nodes[0].1, OpenNode::MetadataOnly));
+    }
+
     fn run_native_linux() {
+        let mut launcher_serial = 0;
         let mut nodes: Vec<(SysfsPad, OpenNode)> = Vec::new();
         let mut scanned: Option<Instant> = None;
-        let mut last_launcher: Option<LauncherPadFrame> = None;
+        let mut last_launcher = super::inspection::LauncherOutput::default();
         loop {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -2501,29 +2592,7 @@ mod platform {
             if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
                 scanned = Some(Instant::now());
                 let found = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
-                let mut next = Vec::with_capacity(found.len());
-                for pad in found {
-                    if let Some(pos) = nodes.iter().position(|(existing, _)| existing.id == pad.id) {
-                        let (_, existing_node) = nodes.swap_remove(pos);
-                        next.push((pad, existing_node));
-                    } else {
-                        let node = open_node(&pad);
-                        let kind = match node {
-                            OpenNode::Evdev { .. } => "evdev",
-                            OpenNode::Js { .. } => "js",
-                            OpenNode::MetadataOnly => "sysfs",
-                        };
-                        tracing::info!(
-                            "controllers: detected \"{}\" via fallback ({}, vid={:04x}, pid={:04x})",
-                            pad.name,
-                            kind,
-                            pad.vendor_id,
-                            pad.product_id
-                        );
-                        next.push((pad, node));
-                    }
-                }
-                nodes = next;
+                reconcile_nodes(&mut nodes, found, &mut launcher_serial, force);
             }
 
             let cfg = settings();
@@ -2558,7 +2627,7 @@ mod platform {
                 }
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
                     launcher_pads.push(LauncherPadSample {
-                        id: idx as u32 + 1,
+                        id: pad.launcher_id,
                         buttons: raw.buttons,
                         misc: raw.misc,
                         lx: raw.lx,
@@ -2591,7 +2660,7 @@ mod platform {
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
                     list.push(DetectedController {
-                        id: pad.id.clone(),
+                        id: format!("{}-{}", pad.id, pad.launcher_id),
                         name: pad.name.clone(),
                         family: pad.family,
                         vendor_id: pad.vendor_id,
@@ -2618,11 +2687,11 @@ mod platform {
                 } else {
                     "libSDL3.so.0 not found next to Aurora; using basic Linux evdev/js fallback.".to_string()
                 });
-                *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = DetectionSnapshot {
+                super::inspection::publish(DetectionSnapshot {
                     backend: "Linux evdev/js",
                     controllers: list,
                     note,
-                };
+                });
             }
             let interval = if nodes.is_empty() { 100 } else { 16 };
             std::thread::sleep(Duration::from_millis(interval));
@@ -2779,6 +2848,7 @@ mod tests {
             true,
             &cal,
         );
+        assert_eq!(live.raw_buttons, 0x1000 | 0x4000);
         assert_eq!(live.buttons, 0x2000 | 0x8000);
         assert_eq!((live.lx, live.ly), (0.0, 0.0));
         assert!((live.raw_lx - 0.15).abs() < 0.001);

@@ -1,0 +1,300 @@
+//! Optional tap on the single host reader used by the launcher.
+//! Only one inspection view owns the tap. While it is open, launcher
+//! navigation is suspended but game bindings and virtual pads are untouched.
+use super::{DetectionSnapshot, LauncherPadFrame, LauncherPadSample, platform, snapshot_lock};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+type Listener = dyn Fn(&DetectionSnapshot) + Send + Sync;
+struct Tap {
+    enabled: AtomicBool,
+    listener: Mutex<Option<Weak<Listener>>>,
+}
+static TAP: Tap = Tap::new();
+
+impl Tap {
+    const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            listener: Mutex::new(None),
+        }
+    }
+    fn attach(&self, callback: Arc<Listener>) -> Subscription<'_> {
+        let mut slot = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::downgrade(&callback));
+        self.enabled.store(true, Ordering::Release);
+        Subscription { tap: self, callback }
+    }
+    fn notify(&self, next: &DetectionSnapshot) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(cb) = listener {
+            // Never call UI code under either service mutex.
+            cb(next);
+        }
+    }
+}
+
+struct Subscription<'a> {
+    tap: &'a Tap,
+    callback: Arc<Listener>,
+}
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.tap.listener.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(&self.callback)))
+        {
+            *slot = None;
+            self.tap.enabled.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl DetectionSnapshot {
+    /// Subscribe to live input inspection until the returned handle is dropped.
+    /// The callback runs on the host reader and must not wait for the UI.
+    /// This temporarily suspends navigation for the launcher subscriber.
+    /// A new inspection replaces an existing one. An in-flight callback can
+    /// still finish after a handle is dropped.
+    #[must_use]
+    pub fn inspect_inputs(callback: impl Fn(&Self) + Send + Sync + 'static) -> impl Drop + Send + Sync {
+        let guard = TAP.attach(Arc::new(callback));
+        platform::ensure_ui_reader();
+        guard
+    }
+}
+
+pub(super) fn active() -> bool {
+    TAP.enabled.load(Ordering::Acquire)
+}
+
+pub(super) fn publish(next: DetectionSnapshot) {
+    TAP.notify(&next);
+    *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+/// Owned only by the host reader, between the hardware sampler and the
+/// launcher. We leave game bindings, virtual controllers and the live input
+/// snapshot alone. During a test the launcher sees the real connection count
+/// and no samples. Its ordinary disconnect path clears auto-repeat, Guide
+/// chords, touch contacts and confirm-down, without a synthetic Guide release.
+#[derive(Default)]
+pub(super) struct LauncherOutput {
+    pub(super) last: Option<LauncherPadFrame>,
+    held: Vec<LauncherPadSample>,
+}
+
+impl LauncherOutput {
+    pub(super) fn filter(&mut self, frame: &mut LauncherPadFrame, inspecting: bool) {
+        if inspecting {
+            self.held = std::mem::take(&mut frame.pads);
+        } else {
+            self.held.retain_mut(|old| {
+                frame
+                    .pads
+                    .iter_mut()
+                    .find(|p| p.id == old.id)
+                    .is_some_and(|current| suppress_held(old, current))
+            });
+        }
+    }
+}
+
+/// A controller may still be held when pressing Escape, switching windows,
+/// unplugging another pad or touching Return. Suppress only controls that
+/// have not yet returned to neutral, independently per device. A drifting
+/// stick must not prevent exit or disable a different control.
+fn suppress_held(old: &mut LauncherPadSample, current: &mut LauncherPadSample) -> bool {
+    const GUIDE: u16 = 0x0400;
+    if old.buttons & current.buttons & GUIDE != 0 {
+        // Guide + A/B or X must never become a bare confirm/back/search.
+        old.buttons |= current.buttons & 0x7000;
+    }
+    old.buttons &= current.buttons;
+    current.buttons &= !old.buttons;
+    old.misc &= current.misc;
+    current.misc &= !old.misc;
+    let mut pending = old.buttons != 0 || old.misc;
+    // Smallest release thresholds in bigpicture/input.rs. Group the two
+    // axes of each stick so pushing across a diagonal cannot leak a turn.
+    for (ox, oy, x, y) in [
+        (&mut old.lx, &mut old.ly, &mut current.lx, &mut current.ly),
+        (&mut old.rx, &mut old.ry, &mut current.rx, &mut current.ry),
+    ] {
+        if ox.abs().max(oy.abs()) > 0.25 && x.abs().max(y.abs()) > 0.25 {
+            (*x, *y) = (0.0, 0.0);
+            pending = true;
+        } else {
+            (*ox, *oy) = (0.0, 0.0);
+        }
+    }
+    for (before, now) in [(&mut old.lt, &mut current.lt), (&mut old.rt, &mut current.rt)] {
+        if *before > 0.2 && *now > 0.2 {
+            *now = 0.0;
+            pending = true;
+        } else {
+            *before = 0.0;
+        }
+    }
+    for (before, now) in old.touchpads.iter_mut().zip(&mut current.touchpads) {
+        if (before.down || before.click) && (now.down || now.click) {
+            *now = Default::default();
+            pending = true;
+        } else {
+            *before = Default::default();
+        }
+    }
+    pending
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn pad(id: u32, buttons: u16) -> LauncherPadSample {
+        LauncherPadSample {
+            id,
+            buttons,
+            ..Default::default()
+        }
+    }
+
+    fn run(filter: &mut LauncherOutput, pads: &[LauncherPadSample], inspecting: bool) -> Vec<LauncherPadSample> {
+        let mut frame = LauncherPadFrame {
+            connected: pads.len(),
+            pads: pads.to_vec(),
+        };
+        filter.filter(&mut frame, inspecting);
+        assert_eq!(frame.connected, pads.len());
+        frame.pads
+    }
+
+    #[test]
+    fn inspection_clears_launcher_chords_and_masks_held_controls_until_released() {
+        let mut out = LauncherOutput::default();
+        let down = LauncherPadSample {
+            buttons: 0x1000 | 0x0400 | 0x0001,
+            misc: true,
+            lx: 0.9,
+            ly: 0.5,
+            ry: -0.8,
+            lt: 0.7,
+            rt: 0.9,
+            touchpads: [
+                super::super::TouchpadFinger {
+                    down: true,
+                    click: true,
+                    ..Default::default()
+                },
+                Default::default(),
+            ],
+            ..pad(1, 0)
+        };
+        // Unmodified before the test and invisible to the launcher while open.
+        assert_eq!(run(&mut out, &[down], false), [down]);
+        assert!(run(&mut out, &[down], true).is_empty());
+        let still_held = LauncherPadSample {
+            buttons: down.buttons | 0x4000,
+            ..down
+        };
+        assert_eq!(run(&mut out, &[still_held], false), [pad(1, 0)]);
+        // A Guide + X chord cannot become an X command after dropping Guide.
+        assert_eq!(run(&mut out, &[pad(1, 0x4000)], false), [pad(1, 0)]);
+        assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
+        assert!(out.held.is_empty());
+        assert_eq!(run(&mut out, &[down], false), [down]);
+    }
+
+    #[test]
+    fn exit_does_not_block_other_buttons_sticks_or_controllers_on_hotplug() {
+        let mut out = LauncherOutput::default();
+        let drifting = LauncherPadSample {
+            lx: 0.9,
+            lt: 1.0,
+            ..pad(2, 0x1000)
+        };
+        assert!(run(&mut out, &[pad(1, 0x1000), drifting], true).is_empty());
+        assert!(run(&mut out, &[drifting, pad(3, 0x0400)], true).is_empty());
+        let new = LauncherPadSample {
+            buttons: 0x1000 | 0x2000,
+            ly: -1.,
+            ry: 1.,
+            rt: 0.8,
+            ..drifting
+        };
+        let expected = LauncherPadSample {
+            ry: 1.,
+            rt: 0.8,
+            ..pad(2, 0x2000)
+        };
+        assert_eq!(
+            run(&mut out, &[pad(1, 0x1000), pad(3, 0), new], false),
+            [pad(1, 0x1000), pad(3, 0), expected]
+        );
+        // Dropping a pad also drops its release guard, even if an ID is reused.
+        assert!(run(&mut out, &[], false).is_empty());
+        assert!(out.held.is_empty());
+        assert_eq!(run(&mut out, &[new], false), [new]);
+    }
+
+    #[test]
+    fn crossing_the_release_boundary_restores_each_analog_input_independently() {
+        let mut out = LauncherOutput::default();
+        let pressed = LauncherPadSample {
+            lx: 0.7,
+            ry: 0.9,
+            lt: 0.8,
+            rt: 1.,
+            ..pad(4, 0)
+        };
+        assert!(run(&mut out, &[pressed], true).is_empty());
+        let settle = LauncherPadSample {
+            lx: 0.25,
+            lt: 0.20,
+            ..pressed
+        };
+        run(&mut out, &[settle], false);
+        let left = LauncherPadSample {
+            ry: 0.,
+            rt: 0.,
+            ..pressed
+        };
+        assert_eq!(run(&mut out, &[pressed], false), [left]);
+        assert_eq!(run(&mut out, &[left], false), [left]);
+        assert_eq!(run(&mut out, &[pressed], false), [pressed]);
+    }
+
+    #[test]
+    fn only_the_open_inspector_receives_samples_and_a_stale_drop_is_harmless() {
+        let tap = Tap::new();
+        let next = DetectionSnapshot::default();
+        let a = Arc::new(AtomicUsize::new(0));
+        let b = Arc::new(AtomicUsize::new(0));
+        let make = |count: Arc<AtomicUsize>| -> Arc<Listener> {
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        let first = tap.attach(make(a.clone()));
+        tap.notify(&next);
+        let second = tap.attach(make(b.clone()));
+        drop(first);
+        tap.notify(&next);
+        drop(second);
+        tap.notify(&next);
+        assert!(!tap.enabled.load(Ordering::Acquire));
+        assert_eq!((a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)), (1, 1));
+    }
+}

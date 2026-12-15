@@ -1,0 +1,276 @@
+use super::*;
+use client::{ConnectionKind, ControllerFamily};
+use egui::{FontDefinitions, FontFamily, Pos2, RawInput, Rect, vec2};
+
+fn pad(id: &str, buttons: u16) -> DetectedController {
+    DetectedController {
+        id: id.into(),
+        name: "Test controller".into(),
+        backend: "SDL3",
+        family: ControllerFamily::Generic,
+        vendor_id: 1,
+        product_id: 2,
+        connection: ConnectionKind::Wired,
+        slot: Some(0),
+        battery_percent: None,
+        has_rumble: false,
+        has_gyro: false,
+        live: LiveInput {
+            raw_buttons: buttons,
+            ..Default::default()
+        },
+    }
+}
+
+fn frame(controllers: Vec<DetectedController>) -> DetectionSnapshot {
+    DetectionSnapshot {
+        backend: "SDL3",
+        controllers,
+        note: None,
+    }
+}
+
+#[test]
+fn ignores_opening_press_and_latches_even_brief_raw_buttons_before_layout() {
+    let mut view = View::default();
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    let mut sample = pad("a", 0x1000);
+    sample.live.buttons = 0x2000;
+    view.ingest(&device, &frame(vec![sample.clone()]), false, now);
+    assert_eq!(view.seen.0, 0);
+    sample.live.raw_buttons |= 0x4000;
+    sample.live.misc = true;
+    sample.live.touchpad = true;
+    sample.live.paddles = [true, false, false, true];
+    view.ingest(&device, &frame(vec![sample]), false, now);
+    view.ingest(&device, &frame(vec![pad("a", 0)]), false, now);
+    assert_eq!(view.seen.0, 0x4000 | Buttons::MISC | Buttons::TOUCH | (1 << 18) | (1 << 21));
+    assert_eq!(view.live.as_ref().unwrap().raw_buttons, 0);
+    view.ingest(&device, &frame(vec![pad("a", 0x1000)]), false, now);
+    assert_ne!(view.seen.0 & 0x1000, 0);
+    assert_eq!(view.seen.0 & 0x2000, 0);
+}
+
+#[test]
+fn a_short_back_press_is_a_test_and_holds_do_not_combine_across_pads() {
+    let mut view = View::default();
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    let mut press = |ms, a, b| {
+        view.ingest(
+            &device,
+            &frame(vec![pad("a", a), pad("b", b)]),
+            false,
+            now + Duration::from_millis(ms),
+        );
+        view.exit
+    };
+    assert!(!press(0, 0, 0));
+    assert!(!press(1, 0x2000, 0));
+    assert!(!press(300, 0, 0));
+    assert!(!press(301, 0x2000, 0));
+    assert!(!press(900, 0, 0x2000));
+    assert!(!press(1649, 0, 0x2000));
+    assert!(press(1650, 0, 0x2000));
+    assert_eq!(view.seen.0, 0x2000);
+}
+
+#[test]
+fn swapped_back_waits_for_a_fresh_press_after_opening() {
+    let mut view = View::default();
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    for (ms, buttons, exit) in [
+        (0, 0x1000, false),
+        (1000, 0x1000, false),
+        (1001, 0, false),
+        (1002, 0x2000, false),
+        (2000, 0x2000, false),
+        (2010, 0x1000, false),
+        (2760, 0x1000, true),
+    ] {
+        view.ingest(
+            &device,
+            &frame(vec![pad("a", buttons)]),
+            true,
+            now + Duration::from_millis(ms),
+        );
+        assert_eq!(view.exit, exit);
+    }
+}
+
+#[test]
+fn slot_changes_are_safe_but_removal_does_not_rebind_a_recycled_device() {
+    let mut view = View::default();
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    let empty = frame(vec![]);
+    view.ingest(&device, &empty, false, now);
+    assert!(!view.disconnected);
+    let mut changed = pad("a", 0);
+    changed.slot = Some(3);
+    view.ingest(&device, &frame(vec![pad("b", 0x1000), changed]), false, now);
+    assert_eq!(view.live.as_ref().unwrap().raw_buttons, 0);
+    view.ingest(&device, &frame(vec![pad("a", 0x4000)]), false, now);
+    assert_ne!(view.seen.0, 0);
+    view.ingest(&device, &frame(vec![pad("b", 0)]), false, now);
+    assert!(view.disconnected && view.live.is_none() && view.seen.0 == 0);
+    view.ingest(&device, &frame(vec![pad("a", 0x1000)]), false, now);
+    assert!(view.disconnected && view.live.is_none());
+    // The remaining controller can still return to the refresh row.
+    for elapsed in [Duration::ZERO, HOLD] {
+        view.ingest(&device, &frame(vec![pad("b", 0x2000)]), false, now + elapsed);
+    }
+    assert!(view.exit);
+}
+
+#[test]
+fn an_ambiguous_or_unavailable_device_cannot_report_a_false_test() {
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    let mut wrong = pad("a", 0);
+    wrong.vendor_id += 1;
+    for sample in [frame(vec![]), frame(vec![wrong]), frame(vec![pad("a", 0), pad("a", 0)])] {
+        let mut v = View::default();
+        v.ingest(&device, &sample, false, now);
+        v.ingest(&device, &sample, false, now);
+        assert!(v.disconnected && v.live.is_none());
+    }
+    let mut unreadable = pad("a", 0);
+    unreadable.backend = "sysfs";
+    assert!(matches!(
+        rows(&BigPicture::default(), &frame(vec![unreadable])).as_slice(),
+        [Row::Info { .. }]
+    ));
+}
+
+#[test]
+fn visible_samples_are_finite_and_identical_jitter_does_not_wake_the_ui() {
+    let mut view = View::default();
+    let now = Instant::now();
+    let device = Device::from(&pad("a", 0));
+    let mut sample = pad("a", 0);
+    sample.live.raw_ry = 0.982;
+    sample.live.raw_lt = -0.01;
+    sample.live.rt = 1.02;
+    sample.live.ly = f32::NAN;
+    sample.live.accel = [f32::INFINITY, 9.81, 0.43];
+    assert!(view.ingest(&device, &frame(vec![sample.clone()]), false, now));
+    let input = view.live.as_ref().unwrap();
+    assert_eq!((input.raw_ry, input.raw_lt, input.rt, input.ly), (0.98, 0., 1., 0.));
+    assert_eq!(input.accel, [0., 9.8, 0.4]);
+    sample.live.raw_ry = 0.978;
+    assert!(!view.ingest(&device, &frame(vec![sample]), false, now));
+}
+
+#[test]
+fn closing_drains_all_queued_presses_before_returning() {
+    let mut test = example();
+    let now = Instant::now();
+    assert!(!test.quiet(now, true));
+    test.leaving = true;
+    assert!(!test.quiet(now, true));
+    assert!(!test.quiet(now + QUIET, false));
+    assert!(!test.quiet(now + QUIET, true));
+    assert!(test.quiet(now + 2 * QUIET, true));
+}
+
+fn context() -> Context {
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(ui::widgets::font_semibold(14.).family, fallback);
+    ctx.set_fonts(fonts);
+    ctx
+}
+
+#[test]
+fn handheld_and_docked_layouts_keep_controls_on_screen() {
+    let ctx = context();
+    let sample = example();
+    let view = sample.shared.lock().unwrap().clone();
+    for (width, height, scale) in [
+        (960., 540., 0.7),
+        (1280., 800., 1.2),
+        (1920., 1080., 1.35),
+        (2560., 1080., 2.0),
+    ] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!display::draw(
+                    ui,
+                    &Theme::default(),
+                    scale,
+                    &sample.pad,
+                    &view,
+                    sample.calibration,
+                    false,
+                    false
+                ));
+            },
+        );
+        assert!(output.shapes.len() > 40);
+        for shape in &output.shapes {
+            let bounds = shape.shape.visual_bounding_rect();
+            assert!(
+                !bounds.is_positive() || screen.expand(2.).contains_rect(bounds),
+                "{bounds:?} outside {screen:?}"
+            );
+        }
+        output.textures_delta.clear();
+    }
+}
+
+#[test]
+fn modal_consumes_menu_shortcuts_and_restores_refresh_focus_after_disconnect() {
+    let ctx = context();
+    let mut bp = BigPicture::default();
+    bp.open(Page::Settings, 1.0);
+    bp.settings.section = CONTROLLER;
+    bp.settings.input_test = Some(example());
+    let render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(input_test(bp, ui, &Theme::default(), 1., presses, false));
+            },
+        );
+        output.textures_delta.clear();
+    };
+    render(
+        &mut bp,
+        &[
+            (Press::Guide, false),
+            (Press::Start, false),
+            (Press::QuickAccess, false),
+            (Press::A, false),
+            (Press::B, false),
+        ],
+    );
+    let test = bp.settings.input_test.as_mut().unwrap();
+    assert!(!test.leaving && bp.menu.is_none() && bp.quick_access.is_none());
+    *test.shared.lock().unwrap() = View {
+        disconnected: true,
+        ..Default::default()
+    };
+    render(&mut bp, &[(Press::B, true)]);
+    let test = bp.settings.input_test.as_mut().unwrap();
+    assert!(test.leaving);
+    test.quiet_since = Some(Instant::now() - QUIET);
+    render(&mut bp, &[]);
+    assert!(bp.settings.input_test.is_none());
+    assert_eq!(
+        bp.focus.current,
+        Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string())))
+    );
+}

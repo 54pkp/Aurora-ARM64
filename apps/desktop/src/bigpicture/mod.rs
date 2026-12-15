@@ -531,6 +531,7 @@ impl BigPicture {
 
     pub fn leave(&mut self, ctx: &egui::Context) {
         shortcuts::close_picker(self);
+        self.settings.stop_input_test();
         if let Some(uri) = self.game_backdrop.take() {
             ctx.forget_image(&uri);
         }
@@ -761,6 +762,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let bp = &mut app.bigpicture;
     bp.playback = Playback::resolve(app.state.playing, &shortcuts);
     let playing = bp.playback != Playback::Idle;
+    if !app.demo && (!focused || playing || !signed_in) {
+        bp.settings.stop_input_test();
+    }
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
     for event in rx.try_iter() {
@@ -1007,6 +1011,9 @@ impl BigPicture {
             self.drain_pad_and_keys(&ctx, typing)
         };
 
+        if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
+            return;
+        }
         if self.launch_dialog {
             for (press, _) in presses.drain(..) {
                 let key = match press {
