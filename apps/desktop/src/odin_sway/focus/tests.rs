@@ -207,6 +207,63 @@ fn closing_a_companion_restores_only_an_already_focused_former_fullscreen_game()
 }
 
 #[test]
+fn a_recovered_game_can_leave_fullscreen_before_the_old_console_closes() {
+    let now = Instant::now();
+    let mut watch = Watch::new(APP, process);
+    watch.event(&event("new", MAIN, 0), now);
+    watch.event(&event("fullscreen_mode", MAIN, 1), now);
+    let why = watch.event(&event("new", AUX, 0), now).unwrap();
+    watch.event(&event("fullscreen_mode", MAIN, 0), now);
+    watch.consume(why);
+    watch.event(&event("fullscreen_mode", MAIN, 1), now);
+    let later = now + Duration::from_secs(10);
+    assert_eq!(watch.event(&event("fullscreen_mode", MAIN, 0), later), None);
+    assert_eq!(watch.event(&event("close", AUX, 0), later), None);
+    watch.event(&event("fullscreen_mode", MAIN, 1), later);
+    assert!(watch.event(&event("new", AUX, 0), later).is_some());
+}
+
+#[test]
+fn launcher_focus_revokes_the_queued_split_correction_without_scheduling_another() {
+    let now = Instant::now();
+    let (mut watch, why) = pair(process, now);
+    let launcher = View { id: 7, pid: APP };
+    assert_eq!(watch.event(&event("focus", launcher, 0), now), None);
+    assert_eq!(watch.event(&event("focus", AUX, 0), now), None);
+    assert_eq!(watch.select(&tree(), why, now), None);
+    assert_eq!(watch.event(&event("fullscreen_mode", MAIN, 0), now), None);
+}
+
+#[test]
+fn queued_return_expires_on_launcher_focus_or_game_recovery() {
+    let now = Instant::now();
+    let mut t = tree();
+    t["nodes"].as_array_mut().unwrap().pop();
+    t["nodes"][1]["focused"] = json!(true);
+    for change in ["launcher", "game", "consumed"] {
+        let mut watch = Watch::new(APP, process);
+        watch.event(&event("new", MAIN, 0), now);
+        watch.event(&event("fullscreen_mode", MAIN, 1), now);
+        watch.event(&event("new", AUX, 0), now);
+        watch.event(&event("fullscreen_mode", MAIN, 0), now);
+        let why = watch.event(&event("close", AUX, 0), now).unwrap();
+        assert_eq!(watch.select(&t, why, now), Some(MAIN));
+        match change {
+            "launcher" => {
+                watch.event(&event("focus", View { id: 7, pid: APP }, 0), now);
+                watch.event(&event("focus", MAIN, 0), now);
+            }
+            "game" => {
+                watch.event(&event("fullscreen_mode", MAIN, 1), now);
+                watch.event(&event("fullscreen_mode", MAIN, 0), now);
+            }
+            _ => watch.consume(why),
+        }
+        assert_eq!(watch.select(&t, why, now), None, "{change}");
+    }
+}
+
+#[test]
 fn a_late_console_does_not_change_an_intentionally_windowed_game() {
     let now = Instant::now();
     let mut watch = Watch::new(APP, process);

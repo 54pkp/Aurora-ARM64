@@ -46,12 +46,14 @@ fn guard() -> Result<()> {
     }
     // Arm cleanup before sending the request. A timeout may still mean the
     // service accepted the change. Only an exact match is eligible for rollback.
-    let session = Session { rt: &rt, original };
+    let mut session = Session { rt: &rt, original, activation: Activation::Pending };
     rt.block_on(async { timeout(Duration::from_secs(5), session.original.add_xbox()).await })??;
     if !watch.stopped(1000)? {
-        let active = rt.block_on(async { timeout(Duration::from_secs(3), Controller::read()).await })??;
-        if !session.original.owns(&active) {
-            return Err("temporary controller targets not confirmed".into());
+        session.activation = rt.block_on(async { timeout(Duration::from_secs(3), session.original.confirm(&watch)).await })??;
+        match &session.activation {
+            Activation::Pending => return Ok(()),
+            Activation::Superseded => return Err("controller changed during setup; leaving targets untouched".into()),
+            Activation::Confirmed(_) => {}
         }
         eprintln!("aurora-pad: temporary xb360 target active");
         watch.stopped(-1)?;
@@ -85,6 +87,7 @@ struct Controller {
     owner: String,
     name: String,
     targets: Vec<String>,
+    paths: Vec<String>,
 }
 
 impl Controller {
@@ -99,14 +102,22 @@ impl Controller {
         let paths: Vec<String> = pad.get_property("TargetDevices").await?;
         drop(pad);
         let mut targets = Vec::new();
-        for path in paths {
+        for path in &paths {
             let target = Proxy::new(&bus, owner.as_str(), path.as_str(), "org.shadowblip.Input.Target").await?;
             targets.push(target.get_property::<String>("DeviceType").await?);
         }
-        Ok(Self { owner, name, targets })
+        Ok(Self { owner, name, targets, paths })
+    }
+
+    fn valid_paths(&self) -> bool {
+        self.targets.len() == self.paths.len()
+            && self.paths.iter().enumerate().all(|(i, path)| !path.is_empty() && !self.paths[..i].contains(path))
     }
 
     fn matches(&self, expected: &[&str]) -> bool {
+        if !self.valid_paths() {
+            return false;
+        }
         let mut types: Vec<&str> = self.targets.iter().map(String::as_str).collect();
         types.sort_unstable();
         self.name == "AYN Odin 3" && types.as_slice() == expected
@@ -114,6 +125,48 @@ impl Controller {
 
     fn owns(&self, current: &Self) -> bool {
         self.matches(&ORIGINAL) && self.owner == current.owner && current.matches(&AUGMENTED)
+    }
+
+    // A new target can have the same type under the same daemon. Match
+    // the observed object/type pairs without relying on enumeration order.
+    // Both snapshots must already match AUGMENTED.
+    fn same_bindings(&self, other: &Self) -> bool {
+        self.paths.len() == other.paths.len()
+            && self.paths.iter().zip(&self.targets).all(|pair| other.paths.iter().zip(&other.targets).any(|p| p == pair))
+    }
+
+    fn settling(&self, current: &Self) -> bool {
+        self.owner == current.owner
+            && self.name == current.name
+            && current.targets.len() < AUGMENTED.len()
+            && current.valid_paths()
+            && current.targets.iter().enumerate().all(|(i, target)| {
+                AUGMENTED.contains(&target.as_str()) && !current.targets[..i].contains(target)
+            })
+    }
+
+    // Target creation may still be in flight after the first second.
+    // Observe only, within the caller's existing timeout. Never add twice.
+    async fn confirm(&self, watch: &Watch) -> Result<Activation> {
+        for attempt in 0..5 {
+            if attempt != 0 {
+                sleep(Duration::from_millis(300)).await;
+            }
+            if watch.stopped(0)? {
+                return Ok(Activation::Pending);
+            }
+            let current = match Self::read().await {
+                Err(_) if attempt < 4 => continue,
+                other => other?,
+            };
+            if self.owns(&current) {
+                return Ok(Activation::Confirmed(current));
+            }
+            if !self.settling(&current) {
+                return Ok(Activation::Superseded);
+            }
+        }
+        Err("temporary controller targets not confirmed".into())
     }
 
     async fn set(&self, targets: &[String]) -> Result<()> {
@@ -130,42 +183,82 @@ impl Controller {
     }
 }
 
+enum Activation {
+    Pending,
+    Confirmed(Controller),
+    // Never reclaim a target after an unrelated configuration appeared.
+    Superseded,
+}
+
 struct Session<'a> {
     rt: &'a Runtime,
     original: Controller,
+    activation: Activation,
 }
 
 impl Session<'_> {
     async fn restore(&self) -> Result<()> {
-        // InputPlumber recreates targets asynchronously. A quick parent exit
-        // or a transient missing object can race the first snapshot.
+        // Allow late creation after a quick exit. Reserve separate readback
+        // attempts even if the last observation is the first complete set.
+        // The outer five-second deadline still bounds all D-Bus operations.
+        let confirmed = match &self.activation {
+            Activation::Pending => None,
+            Activation::Confirmed(active) => Some(active),
+            Activation::Superseded => return Ok(()),
+        };
+        let mut observed = None;
         let mut requested = false;
-        for attempt in 0..5 {
-            if attempt != 0 {
+        let mut attempts = 0;
+        let mut remaining = 9;
+        let mut first = true;
+        while remaining != 0 {
+            remaining -= 1;
+            if !first {
                 sleep(Duration::from_millis(300)).await;
             }
+            first = false;
             let current = match Controller::read().await {
-                Err(_) if attempt < 4 => continue,
+                Err(_) if remaining != 0 => continue,
                 other => other?,
             };
             if self.original.owner != current.owner || current.name != self.original.name {
                 return Ok(());
             }
-            if requested && current.matches(&ORIGINAL) {
+            if current.matches(&ORIGINAL) && (requested || confirmed.is_some() || observed.is_some()) {
                 eprintln!("aurora-pad: original controller targets restored");
                 return Ok(());
             }
-            if !requested && self.original.owns(&current) {
-                match self.original.set(&self.original.targets).await {
-                    Err(_) if attempt < 3 => continue,
-                    other => other?,
+            if !self.original.owns(&current) {
+                if self.original.settling(&current) {
+                    continue;
                 }
-                requested = true;
-            } else if !current.matches(&AUGMENTED) && current.targets.len() >= AUGMENTED.len() {
                 return Ok(());
             }
+            if requested {
+                continue;
+            }
+            if let Some(active) = confirmed.or(observed.as_ref()) {
+                if !active.same_bindings(&current) {
+                    return Err("controller target identity changed; skipping restore".into());
+                }
+            } else {
+                // An unacknowledged setup may only become visible on exit.
+                // Pin that snapshot too, before retrying a lost reply.
+                observed = Some(current);
+            }
+            attempts += 1;
+            match self.original.set(&self.original.targets).await {
+                Err(_) if attempts < 4 && remaining != 0 => continue,
+                other => other?,
+            }
+            requested = true;
+            remaining = 4;
         }
-        if requested { Err("restored targets not confirmed".into()) } else { Ok(()) }
+        if requested {
+            Err("restored targets not confirmed".into())
+        } else {
+            Err("temporary controller targets not observed; no restore attempted".into())
+        }
     }
 }
 
@@ -226,7 +319,12 @@ mod tests {
     use std::os::unix::{fs::symlink, net::UnixStream};
 
     fn odin(types: &[&str]) -> Controller {
-        Controller { owner: ":1.10".into(), name: "AYN Odin 3".into(), targets: types.iter().map(|s| s.to_string()).collect() }
+        Controller {
+            owner: ":1.10".into(),
+            name: "AYN Odin 3".into(),
+            targets: types.iter().map(|s| s.to_string()).collect(),
+            paths: types.iter().map(|s| format!("/mock/{s}")).collect(),
+        }
     }
 
     #[test]
@@ -244,6 +342,47 @@ mod tests {
         assert!(!original.owns(&current));
         assert!(!original.owns(&odin(&["xb360", "keyboard", "mouse"])));
         assert!(!original.owns(&odin(&["xb360", "deck-uhid", "keyboard", "mouse", "ds5"])));
+    }
+
+    #[test]
+    fn a_replacement_with_the_same_type_is_not_our_confirmed_target() {
+        let original = odin(&ORIGINAL);
+        let active = odin(&AUGMENTED);
+        let mut current = odin(&["mouse", "keyboard", "deck-uhid", "xb360"]);
+        assert!(active.same_bindings(&current));
+        current.paths.swap(0, 1);
+        assert!(!active.same_bindings(&current));
+        current.paths.swap(0, 1);
+        current.paths[3] = "/mock/replacement".into();
+        assert!(original.owns(&current));
+        assert!(!active.same_bindings(&current));
+    }
+
+    #[test]
+    fn pending_activation_accepts_only_partial_snapshots_of_the_same_device() {
+        let original = odin(&ORIGINAL);
+        assert!(original.settling(&odin(&ORIGINAL)));
+        assert!(original.settling(&odin(&["keyboard", "xb360"])));
+        assert!(!original.settling(&odin(&["keyboard", "keyboard"])));
+        assert!(!original.settling(&odin(&["ds5"])));
+        let mut other = odin(&ORIGINAL);
+        other.owner = ":1.20".into();
+        assert!(!original.settling(&other));
+    }
+
+    #[test]
+    fn ambiguous_target_paths_do_not_authorize_a_write() {
+        let mut original = odin(&ORIGINAL);
+        original.paths[1] = original.paths[0].clone();
+        assert!(!original.matches(&ORIGINAL));
+        let mut current = odin(&AUGMENTED);
+        current.paths.pop();
+        assert!(!odin(&ORIGINAL).owns(&current));
+        let mut partial = odin(&["keyboard", "xb360"]);
+        partial.paths[1] = partial.paths[0].clone();
+        assert!(!odin(&ORIGINAL).settling(&partial));
+        partial.paths.pop();
+        assert!(!odin(&ORIGINAL).settling(&partial));
     }
 
     #[test]

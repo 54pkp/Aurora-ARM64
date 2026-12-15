@@ -43,7 +43,11 @@ class FakeBuild:
         assert program == "git"
         if args == ["cat-file", "-t", REV]:
             return b"commit\n"
-        if args == ["ls-tree", "-rlz", REV, "--", *source["INPUTS"]]:
+        if args[:2] == ["ls-tree", "--full-tree"]:
+            inputs = [*source["INPUTS"]]
+            if isinstance(self, FakeTests):
+                inputs.append(source["PROBE"])
+            assert args == ["ls-tree", "--full-tree", "-rlz", REV, "--", *inputs]
             listing = bytearray()
             for name, payload in self.sources.items():
                 size = len(payload)
@@ -77,6 +81,89 @@ class FakeBuild:
         pass
 
 
+def exe_image(bits, tag):
+    # Header-only fixture. No executable code or external PE files.
+    data = bytearray(pe(bits))
+    struct.pack_into("<H", data, 86, 2)
+    return bytes(data) + tag
+
+
+class FakeTests(FakeBuild):
+    def __init__(self, fault=None):
+        super().__init__()
+        self.fault = fault
+        if fault != "no-probe":
+            self.sources[source["PROBE"]] = b"reviewed fixture, never compiled"
+
+    def __call__(self, program, args, data=None):
+        if program == "git" or (program == "cargo" and args[0] == "build"):
+            return super().__call__(program, args, data)
+        self.commands.append((program, args))
+        if program == "cargo":
+            assert args[:2] == ["test", "--no-run"]
+            original = self.commands[-2][1]
+            assert original[0] == "build" and args[2:] == original[1:]
+            tree = Path(args[args.index("--manifest-path") + 1]).parent
+            out = Path(args[args.index("--target-dir") + 1])
+            crate = tree / "crates/steamclient"
+            rows = []
+            for bits, target in zip((32, 64), source["TARGETS"].values()):
+                exe = out / target / "release/deps/steamclient-1234567890abcdef.exe"
+                exe.parent.mkdir()
+                exe.write_bytes(exe_image(32 if self.fault == "width" else bits, b"unit"))
+                rows.append(dict(reason="compiler-artifact", executable=str(exe), filenames=[str(exe)],
+                    fresh=False, features=["odin-standalone"], manifest_path=str(crate / "Cargo.toml"),
+                    package_id="path+" + crate.as_uri() + "#1.0.0-rc7",
+                    profile=dict(test=True, opt_level="3"),
+                    target=dict(name="steamclient", test=True, kind=["cdylib", "rlib"],
+                                crate_types=["cdylib", "rlib"], src_path=str(crate / "src/lib.rs"))))
+            if self.fault == "stale":
+                rows[1]["fresh"] = True
+            if self.fault == "feature":
+                rows[1]["features"] = []
+            if self.fault == "duplicate":
+                rows[1] = rows[0]
+            if self.fault == "partial":
+                rows.pop()
+            return b"\n".join(json.dumps(row).encode() for row in rows + [dict(reason="build-finished", success=True)])
+        if program == "unit":
+            assert args[1:] == ["--exact", *source["CASES"], "--format", "pretty", "--color", "never",
+                                "--test-threads=1"]
+            names = list(source["CASES"])
+            if self.fault == "lost":
+                names.pop()
+            if self.fault == "replayed":
+                names[-1] = names[0]
+            if self.fault == "unit-changed":
+                Path(args[0]).write_bytes(Path(args[0]).read_bytes() + b"changed")
+            rows = [f"test {case} ... ok" for case in names]
+            count = len(rows)
+            if self.fault == "ignored":
+                rows[0] = rows[0].replace("ok", "ignored")
+            return "\r\n".join([f"running {count} tests", *rows,
+                f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.01s"]).encode()
+        if program == "rustc":
+            exe = Path(args[args.index("-o") + 1])
+            assert data == self.sources[source["PROBE"]]
+            bits = 32 if args[args.index("--target") + 1].startswith("i686") else 64
+            assert exe.name == f"probe{bits}.exe"
+            exe.write_bytes(exe_image(bits, b"probe"))
+            return b""
+        assert program == "smoke" and len(args) == 1
+        exe = Path(args[0])
+        bits = 32 if exe.name == "probe32.exe" else 64
+        guest = exe.parent.parent / "pair" / f"steamclient{bits}.dll"
+        assert guest.read_bytes() == pe(bits)
+        if bits == 64:
+            if self.fault == "marker":
+                return b"aurora-no-ipc-v1 32\n"
+            if self.fault == "changed":
+                guest.write_bytes(pe(bits) + b"x")
+            if self.fault == "error":
+                raise source["subprocess"].CalledProcessError(1, "private")
+        return f"aurora-no-ipc-v1 {bits}\r\n".encode()
+
+
 class Build(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -87,6 +174,90 @@ class Build(unittest.TestCase):
         guard = patch.object(source["subprocess"], "run", side_effect=AssertionError("external command"))
         guard.start()
         self.addCleanup(guard.stop)
+
+    def test_opt_in_links_exact_tests_and_both_no_ipc_results_to_published_files(self):
+        fake = FakeTests()
+        report = source["build"](REV, self.out, fake, test_pair=True)
+        local = report["local_tests"]
+        self.assertEqual(report["runtime"], "unverified")
+        self.assertEqual([p for p, _ in fake.commands[-7:]], ["cargo", "unit", "rustc", "smoke",
+                                                               "unit", "rustc", "smoke"])
+        self.assertEqual(set(local["results"]), {X86, X64})
+        self.assertEqual(set(p.name for p in self.out.iterdir()), {X86, X64, "source.json"})
+        for bits, name in ((32, X86), (64, X64)):
+            row = local["results"][name]
+            self.assertEqual(row["dll_sha256"], report["files"][name])
+            self.assertEqual(row["no_ipc"], "passed")
+            self.assertEqual(row["unit_sha256"], hashlib.sha256(exe_image(bits, b"unit")).hexdigest())
+            self.assertEqual(row["probe_sha256"], hashlib.sha256(exe_image(bits, b"probe")).hexdigest())
+
+    def test_incomplete_or_changed_offline_batch_never_publishes(self):
+        checks = {"no-probe": "missing offline probe", "partial": "incomplete Cargo batch", "duplicate": "wrong or repeated test target",
+                  "stale": "wrong Cargo unit", "feature": "wrong Cargo unit", "width": "wrong test image",
+                  "ignored": "incomplete guest tests", "lost": "incomplete guest tests",
+                  "replayed": "incomplete guest tests", "unit-changed": "unit changed",
+                  "marker": "missing smoke marker", "changed": "guest digest mismatch", "error": "private"}
+        for fault, reason in checks.items():
+            with self.subTest(fault=fault):
+                exc = source["subprocess"].CalledProcessError if fault == "error" else ValueError
+                with self.assertRaisesRegex(exc, reason):
+                    source["build"](REV, self.out, FakeTests(fault), test_pair=True)
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_pair_cli_runs_only_private_targets_with_sanitized_environment(self):
+        tools, cache = self.root / "local", self.root / "cache"
+        tools.mkdir()
+        cache.mkdir()
+        for name in ("git.exe", "cargo.exe", "rustc.exe"):
+            (tools / name).write_bytes(b"never run")
+        opts = ["--git", str(tools / "git.exe"), "--toolchain-bin", str(tools), "--cargo-home", str(cache),
+                "--revision", REV, "--out", str(self.out), "--test-pair"]
+        injected = dict(PATH="private", STEAMINRUST_IPC="private", STEAMINRUST_STEAMCLIENT_LOG="private",
+                        SteamAppId="private", SYSTEMROOT="system")
+        windows = SimpleNamespace(**vars(os))
+        windows.name, windows.environ = "nt", injected
+        fake = FakeTests()
+
+        def launch(command, **kwargs):
+            exe = Path(command[0])
+            self.assertIs(kwargs["check"], True)
+            if exe.parent == tools:
+                program, args = exe.stem, command[1:]
+            else:
+                self.assertEqual(kwargs["env"], {"SYSTEMROOT": "system"})
+                self.assertEqual(kwargs["cwd"], exe.parent)
+                self.assertEqual(kwargs["timeout"], 60)
+                self.assertIn(self.root, exe.parents)
+                program, args = ("unit" if exe.name.startswith("steamclient-") else "smoke"), command
+                if exe.name == "probe64.exe":
+                    raise source["subprocess"].TimeoutExpired("private", 60)
+            return SimpleNamespace(stdout=fake(program, args, kwargs["input"]))
+
+        exists = os.path.lexists
+        def isolated(path):
+            return False if Path(path).name in ("config", "config.toml") else exists(path)
+        with patch.dict(source["main"].__globals__, HERE=self.root / "repo/tools", os=windows), \
+                patch.object(source["subprocess"], "run", side_effect=launch), \
+                patch.object(os.path, "lexists", side_effect=isolated), \
+                patch.object(sys, "stdout", io.StringIO()) as stdout, \
+                patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertEqual(source["main"](opts), 1)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "Guest build failed at x86_64-pc-windows-msvc standalone DLL smoke\n")
+
+    def test_local_evidence_pins_the_attempt_even_when_dll_bytes_repeat(self):
+        first, second = [source["build"](REV, self.root / name, FakeTests(), test_pair=True)
+                         for name in ("first", "second")]
+        self.assertEqual(first["files"], second["files"])
+        self.assertEqual(first["build_sha256"], second["build_sha256"])
+        self.assertNotEqual(first["local_tests_sha256"], second["local_tests_sha256"])
+        for report in (first, second):
+            local = report["local_tests"]
+            self.assertEqual(local["source_sha256"], report["source_sha256"])
+            self.assertEqual(local["build_sha256"], report["build_sha256"])
+            digest = hashlib.sha256(source["PAIR"]["canonical"](local)).hexdigest()
+            self.assertEqual(report["local_tests_sha256"], digest)
 
     def test_commit_blobs_not_checkout(self):
         tree = self.root / "src"
@@ -141,6 +312,8 @@ class Build(unittest.TestCase):
         self.assertEqual(rows[X86]["build_id"], rows[X64]["build_id"])
         self.assertEqual(receipt["build_id"], rows[X86]["build_id"])
         self.assertEqual(receipt["runtime"], "unverified")
+        self.assertNotIn("local_tests", receipt)
+        self.assertEqual([exe for exe, _ in self.fake.commands], ["git", "git", "git", "cargo"])
         self.assertEqual(receipt["files"][X86], hashlib.sha256(pe(32)).hexdigest())
         self.assertEqual(receipt["files"][X64], hashlib.sha256(pe(64)).hexdigest())
         self.assertFalse((self.out / "acceptance.json").exists())

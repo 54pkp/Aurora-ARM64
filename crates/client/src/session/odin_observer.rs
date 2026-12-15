@@ -77,14 +77,10 @@ pub(super) struct Probe {
     views: Views,
 }
 
-// A tree read can span a hand-off. Validate both positive edges against
-// the same pinned scope. An empty, stale reply cannot release a reservation.
-fn stable_scope(scope: Scope, windows: Windows, recheck: impl FnOnce() -> Scope) -> Scope {
-    if matches!((scope, windows), (Scope::Active, Windows::Game) | (Scope::Empty, Windows::Empty)) && recheck() != scope {
-        Scope::Unknown
-    } else {
-        scope
-    }
+// Views::inspect replaces its remembered surface keys. A hand-off while
+// GET_TREE was in flight must not forget them, even for an empty reply.
+fn verified_reply<T>(before: Scope, after: Scope, reply: T) -> Option<T> {
+    (before != Scope::Unknown && before == after).then_some(reply)
 }
 
 impl Probe {
@@ -189,9 +185,15 @@ impl Probe {
         serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
     }
 
-    fn windows(&mut self, scope: Scope, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>) -> Option<Windows> {
+    fn windows(&mut self, scope: Scope, leader: Leader, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>) -> Option<Windows> {
         if scope == Scope::Empty && !self.views.known() {
-            return Some(Windows::Empty);
+            // No IPC is needed here. After reaping, the very first empty
+            // read can end a cancelled launch. Reject a racing hand-off.
+            return if matches!(leader, Leader::Exited(_)) {
+                verified_reply(scope, self.scope(None), Windows::Empty)
+            } else {
+                Some(Windows::Empty)
+            };
         }
         let members = if scope == Scope::Active {
             let text = fs::read_to_string(self.dir.join("cgroup.procs")).ok()?;
@@ -203,6 +205,7 @@ impl Probe {
             .block_on(async { tokio::time::timeout(Duration::from_millis(500), self.tree()).await })
             .ok()?
             .ok()?;
+        let tree = verified_reply(scope, self.scope(None), tree)?;
         Some(self.views.inspect(&tree, &members, |pid| {
             // Recheck membership after the IPC round trip. Only inspect
             // the comm of a candidate from this specific game's cgroup.
@@ -264,16 +267,20 @@ impl Probe {
             if !state.started() && owned.is_none() && leader == Leader::Live && scope == Scope::Active {
                 owned = odin_stop::Scope::capture(&child, app_id, self.sway);
             }
-            // With no known views an empty scope skips IPC entirely.
-            let skipped_tree = scope == Scope::Empty && !self.views.known();
             let windows = match scope {
                 Scope::Unknown => Windows::Unknown,
                 // Once confirmed the kernel owns liveness. Do not query
                 // Sway every second while a detached game is running.
                 Scope::Active if state.started() && !just_exited => Windows::Other,
-                _ => self.windows(scope, &group).unwrap_or(Windows::Unknown),
+                _ => self.windows(scope, leader, &group).unwrap_or(Windows::Unknown),
             };
-            let scope = if skipped_tree { scope } else { stable_scope(scope, windows, || self.scope(None)) };
+            // A positive start also needs the original check after the
+            // individual window ownership reads.
+            let scope = if windows == Windows::Game && self.scope(None) != Scope::Active {
+                Scope::Unknown
+            } else {
+                scope
+            };
             let cancelled = stop.load(Ordering::Acquire);
             let unknown = leader == Leader::Unknown || scope == Scope::Unknown || windows == Windows::Unknown;
             if unknown && !warned {
@@ -382,18 +389,48 @@ mod scope_edges {
         let exited = Leader::Exited(Some(17));
         for after in [Scope::Unknown, Scope::Active] {
             let mut state = State::default();
-            let stale = stable_scope(Scope::Empty, Windows::Empty, || after);
-            assert_eq!(state.observe(Duration::ZERO, exited, stale, Windows::Empty, true), None);
+            let stale = verified_reply(Scope::Empty, after, Windows::Empty).unwrap_or(Windows::Unknown);
+            assert_eq!(state.observe(Duration::ZERO, exited, Scope::Empty, stale, true), None);
             assert_eq!(state.observe(Duration::ZERO, exited, Scope::Empty, Windows::Empty, true), Some(Change::Failed(Some(17))));
         }
+    }
+
+    #[test]
+    fn stale_empty_tree_preserves_a_detached_games_last_surface() {
+        let mut state = State::default();
+        let mut views = Views::default();
+        let tree = serde_json::json!({"type":"root","nodes":[{
+            "type":"con","id":39,"pid":242,"shell":"xdg_shell","fullscreen_mode":1
+        }]});
+        let empty = serde_json::json!({"type":"root","nodes":[]});
+        let leader = Leader::Exited(Some(0));
+        let live = views.inspect(&tree, &BTreeSet::from([242]), |_| true);
+        assert_eq!(state.observe(Duration::ZERO, leader, Scope::Active, live, false), Some(Change::Started));
+
+        // The launcher has already exited. Discard a stale reply without
+        // consuming the only key that can keep the final surface alive.
+        for after in [Scope::Active, Scope::Unknown] {
+            let result = verified_reply(Scope::Empty, after, &empty)
+                .map(|reply| views.inspect(reply, &BTreeSet::new(), |_| false))
+                .unwrap_or(Windows::Unknown);
+            assert_eq!(state.observe(Duration::from_secs(1), leader, Scope::Empty, result, false), None);
+            assert!(views.known());
+        }
+        let retained = views.inspect(&tree, &BTreeSet::new(), |_| false);
+        assert_eq!(retained, Windows::Other);
+        assert_eq!(state.observe(Duration::from_secs(2), leader, Scope::Empty, retained, false), None);
+        let gone = views.inspect(&empty, &BTreeSet::new(), |_| false);
+        assert_eq!(state.observe(Duration::from_secs(3), leader, Scope::Empty, gone, false), None);
+        assert_eq!(state.observe(Duration::from_secs(4), leader, Scope::Empty, gone, false), Some(Change::Stopped));
+        assert_eq!(state.observe(Duration::from_secs(5), leader, Scope::Empty, gone, false), None);
     }
 
     #[test]
     fn exit_quiet_time_restarts_after_a_scope_change() {
         let mut state = State::default();
         let exited = Leader::Exited(None);
-        let game = stable_scope(Scope::Active, Windows::Game, || Scope::Unknown);
-        assert_eq!(state.observe(Duration::ZERO, Leader::Live, game, Windows::Game, false), None);
+        let game = verified_reply(Scope::Active, Scope::Unknown, Windows::Game).unwrap_or(Windows::Unknown);
+        assert_eq!(state.observe(Duration::ZERO, Leader::Live, Scope::Active, game, false), None);
         assert_eq!(state.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Game, false), Some(Change::Started));
         for (ms, after, expected) in [
             (0, Scope::Empty, None),
@@ -401,8 +438,8 @@ mod scope_edges {
             (400, Scope::Empty, None),
             (650, Scope::Empty, Some(Change::Stopped)),
         ] {
-            let checked = stable_scope(Scope::Empty, Windows::Empty, || after);
-            assert_eq!(state.observe(Duration::from_millis(ms), exited, checked, Windows::Empty, false), expected);
+            let checked = verified_reply(Scope::Empty, after, Windows::Empty).unwrap_or(Windows::Unknown);
+            assert_eq!(state.observe(Duration::from_millis(ms), exited, Scope::Empty, checked, false), expected);
         }
     }
 }

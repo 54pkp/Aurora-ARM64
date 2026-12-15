@@ -127,6 +127,7 @@ pub(super) struct Watch<F> {
     launcher: u32,
     identify: F,
     mapped: HashMap<u64, Mapped>,
+    returning: Option<View>,
     #[cfg(test)]
     pub fixture_launcher: bool,
 }
@@ -137,21 +138,35 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             launcher,
             identify,
             mapped: HashMap::new(),
+            returning: None,
             #[cfg(test)]
             fixture_launcher: false,
         }
     }
 
     /// Only a new mapping or a fullscreen transition during that mapping's
-    /// bounded startup may initiate a console correction. Focus changes are
-    /// deliberately ignored, including user choices after a repair.
+    /// bounded startup may initiate a console correction. Focus changes can
+    /// revoke a pending repair but must never trigger one.
     pub(super) fn event(&mut self, event: &Value, now: Instant) -> Option<Reason> {
         let window = &event["container"];
         let view = View::from(window)?;
+        let change = event["change"].as_str()?;
+        if matches!(change, "new" | "close") {
+            self.returning = None;
+        }
         if view.pid == self.launcher {
+            if change == "focus" {
+                // The launcher took focus during IPC debounce. A later
+                // game focus is not permission to replay an old correction.
+                self.returning = None;
+                for w in self.mapped.values_mut() {
+                    w.covered = None;
+                    w.corrected |= w.process.console;
+                }
+            }
             return None;
         }
-        match event["change"].as_str()? {
+        match change {
             "new" => {
                 self.mapped.remove(&view.id);
                 if self.mapped.len() >= MAX_WINDOWS {
@@ -179,6 +194,13 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
                 if window["fullscreen_mode"] == 1 {
                     previous.fullscreen = true;
+                    self.returning = None;
+                    // Once the interrupted game has recovered, closing its
+                    // old companion must not undo a later user resize.
+                    for other in self.mapped.values_mut().filter(|w| w.covered == Some(view)) {
+                        other.covered = None;
+                        other.corrected = true;
+                    }
                     return None;
                 }
                 previous.fullscreen = false;
@@ -197,6 +219,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 {
                     return None;
                 }
+                self.returning = Some(game.view);
                 return Some(Reason::Return { game: game.view });
             }
             _ => return None,
@@ -241,7 +264,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 }
                 Some(console)
             }
-            Reason::Return { .. } => None,
+            Reason::Return { .. } if self.returning == Some(game) => None,
+            Reason::Return { .. } => return None,
         };
         let mut views = Vec::new();
         scene(root, None, &mut views)?;
@@ -302,6 +326,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     }
 
     pub(super) fn consume(&mut self, reason: Reason) {
+        self.returning = None;
         if let Reason::Console { console, .. } = reason
             && let Some(w) = self.mapped.get_mut(&console.id)
         {

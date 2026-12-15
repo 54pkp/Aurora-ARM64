@@ -116,8 +116,26 @@ fn start_ticks(stat: &str) -> Result<u64, ()> {
     tail.split_ascii_whitespace().nth(19).ok_or(())?.parse().map_err(|_| ())
 }
 
+// Absence from a second cgroup.procs read does not prove exit. A pinned
+// task may instead have moved, or the scope may have become unreadable.
+pub(super) trait ExitProof {
+    fn exited(&self) -> bool;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ExitProof for std::os::fd::OwnedFd {
+    fn exited(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd { fd: self.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one live pidfd obtained from Scope::pin. A zero timeout
+        // reads readiness once without blocking, reaping or sending a signal.
+        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+        ready == 1 && fd.revents & libc::POLLIN != 0 && fd.revents & !(libc::POLLIN | libc::POLLHUP) == 0
+    }
+}
+
 pub(super) trait Owned {
-    type Process;
+    type Process: ExitProof;
     fn app(&self) -> u32;
     fn members(&self) -> Result<BTreeSet<u32>, ()>;
     fn birth(&self, pid: u32) -> Result<u64, ()>;
@@ -217,8 +235,8 @@ pub(super) struct Request<T> {
 }
 
 impl<T: Owned> Request<T> {
-    /// Pin the entire snapshot before sending anything. Exit or movement
-    /// during validation aborts this attempt. Never follow a replacement PID.
+    /// Pin the entire snapshot before sending anything. Never follow a
+    /// replacement PID. Only proven exits can shrink the original set.
     pub(super) fn send(self) -> Result<bool, ()> {
         if !self.live.upgrade().is_some_and(|live| live.lock().is_ok_and(|v| *v)) {
             return Ok(false);
@@ -239,12 +257,50 @@ impl<T: Owned> Request<T> {
             }
             pinned.push((pid, birth, handle));
         }
-        if self.scope.members()? != members {
-            return Err(());
-        }
-        for (pid, birth, handle) in pinned {
-            if birth != self.scope.birth(pid)? {
+        let mut remaining = self.scope.members()?;
+        if remaining != members {
+            // A launcher can finish between pinning and the final read.
+            // Do not strand the game behind that one-shot Stop request.
+            if !remaining.is_subset(&members)
+                || pinned.iter().any(|(pid, _, handle)| !remaining.contains(pid) && !handle.exited())
+            {
                 return Err(());
+            }
+            pinned.retain(|(pid, _, _)| remaining.contains(pid));
+            if pinned.is_empty() {
+                return Ok(false);
+            }
+            if self.scope.members()? != remaining {
+                return Err(());
+            }
+        }
+        for (pid, birth, _) in &pinned {
+            if *birth != self.scope.birth(*pid)? {
+                return Err(());
+            }
+        }
+        let mut sent = false;
+        for &(pid, birth, ref handle) in &pinned {
+            match self.scope.birth(pid) {
+                Ok(now) if now == birth && remaining.contains(&pid) => {}
+                // The first graceful close can also close a later member.
+                // Skip only that dead pin, never a failed signal or live move.
+                Err(()) if sent && handle.exited() => {
+                    let now = self.scope.members()?;
+                    // More than one task may have disappeared together. A
+                    // single ready pidfd cannot vouch for a second live move.
+                    if now.contains(&pid)
+                        || !now.is_subset(&remaining)
+                        || pinned.iter().any(|(other, _, pin)| {
+                            *other != pid && remaining.contains(other) && !now.contains(other) && !pin.exited()
+                        })
+                    {
+                        return Err(());
+                    }
+                    remaining = now;
+                    continue;
+                }
+                _ => return Err(()),
             }
             let Some(token) = self.live.upgrade() else { return Ok(false) };
             let live = token.lock().map_err(|_| ())?;
@@ -252,9 +308,10 @@ impl<T: Owned> Request<T> {
                 return Ok(false);
             }
             // Only this bounded syscall shares a lock with retirement.
-            self.scope.terminate(&handle)?;
+            self.scope.terminate(handle)?;
+            sent = true;
         }
-        Ok(true)
+        Ok(sent)
     }
 }
 
@@ -322,6 +379,15 @@ mod tests {
         Moved,
         ReuseAtPin,
         ReuseAfterPin,
+        LaterReuse,
+        HelperExited,
+        HelperMoved,
+        AllExited,
+        ChangedAgain,
+        ExitDuringClose,
+        ExitAndMoveDuringClose,
+        MoveDuringClose,
+        JoinDuringClose,
         NoPidfd,
         Delegated,
         NewMember,
@@ -354,8 +420,16 @@ mod tests {
         }
     }
 
+    struct FakePin(u32, u64, bool);
+
+    impl ExitProof for FakePin {
+        fn exited(&self) -> bool {
+            self.2
+        }
+    }
+
     impl Owned for Fake {
-        type Process = (u32, u64);
+        type Process = FakePin;
         fn app(&self) -> u32 {
             11
         }
@@ -365,8 +439,18 @@ mod tests {
             if matches!(m.fault, Fault::NewInode | Fault::Delegated) {
                 return Err(());
             }
+            if m.reads == 3 && m.fault == Fault::ChangedAgain {
+                m.members.insert(99, 990);
+            }
             if m.reads == 2 {
                 match m.fault {
+                    Fault::HelperExited | Fault::HelperMoved | Fault::ChangedAgain => {
+                        m.members.remove(&42);
+                    }
+                    Fault::AllExited => m.members.clear(),
+                    Fault::LaterReuse => {
+                        m.members.insert(42, 888);
+                    }
                     Fault::NewMember => {
                         m.members.insert(52, 730);
                     }
@@ -390,7 +474,9 @@ mod tests {
         }
         fn pin(&self, pid: u32) -> Result<Self::Process, ()> {
             let mut m = self.0.borrow_mut();
-            let handle = (pid, m.members[&pid]);
+            let exited = m.fault == Fault::AllExited
+                || (pid == 42 && matches!(m.fault, Fault::HelperExited | Fault::ChangedAgain | Fault::ExitDuringClose | Fault::ExitAndMoveDuringClose | Fault::JoinDuringClose));
+            let handle = FakePin(pid, m.members[&pid], exited);
             if pid == 42 {
                 match m.fault {
                     Fault::NoPidfd => return Err(()),
@@ -405,7 +491,17 @@ mod tests {
         fn terminate(&self, handle: &Self::Process) -> Result<(), ()> {
             let mut m = self.0.borrow_mut();
             assert_eq!(m.members.get(&handle.0), Some(&handle.1));
-            m.sent.push(*handle);
+            m.sent.push((handle.0, handle.1));
+            if handle.0 == 31
+                && matches!(m.fault, Fault::ExitDuringClose | Fault::ExitAndMoveDuringClose | Fault::MoveDuringClose | Fault::JoinDuringClose)
+            {
+                m.members.remove(&42);
+                if m.fault == Fault::JoinDuringClose {
+                    m.members.insert(99, 990);
+                } else if m.fault == Fault::ExitAndMoveDuringClose {
+                    m.members.remove(&72);
+                }
+            }
             if m.fault == Fault::Denied { Err(()) } else { Ok(()) }
         }
     }
@@ -485,6 +581,9 @@ mod tests {
             Fault::Moved,
             Fault::ReuseAtPin,
             Fault::ReuseAfterPin,
+            Fault::LaterReuse,
+            Fault::HelperMoved,
+            Fault::ChangedAgain,
             Fault::NoPidfd,
             Fault::Delegated,
             Fault::NewMember,
@@ -495,6 +594,50 @@ mod tests {
             assert!(f.0.borrow().sent.is_empty());
             assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
         }
+    }
+
+    #[test]
+    fn a_proven_exit_after_pinning_does_not_strand_the_remaining_game() {
+        let f = Fake::new(Fault::HelperExited);
+        let mut gate = f.start();
+        assert_eq!(worker(&mut gate).send(), Ok(true));
+        assert_eq!(f.0.borrow().sent, [(31, 480)]);
+        assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+
+        let f = Fake::new(Fault::AllExited);
+        let mut gate = f.start();
+        assert_eq!(worker(&mut gate).send(), Ok(false));
+        assert!(f.0.borrow().sent.is_empty());
+    }
+
+    #[test]
+    fn only_proven_exits_during_close_allow_the_original_pass_to_continue() {
+        for fault in [Fault::ExitDuringClose, Fault::MoveDuringClose, Fault::JoinDuringClose] {
+            let f = Fake::new(fault);
+            f.0.borrow_mut().members.insert(53, 640);
+            let mut gate = f.start();
+            let result = worker(&mut gate).send();
+            if fault == Fault::ExitDuringClose {
+                assert_eq!(result, Ok(true));
+                assert_eq!(f.0.borrow().sent, [(31, 480), (53, 640)]);
+            } else {
+                assert_eq!(result, Err(()));
+                assert_eq!(f.0.borrow().sent, [(31, 480)]);
+            }
+            assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+        }
+    }
+
+    #[test]
+    fn a_proven_exit_does_not_cover_another_live_move_in_the_same_snapshot() {
+        let f = Fake::new(Fault::ExitAndMoveDuringClose);
+        f.0.borrow_mut().members.extend([(53, 640), (72, 820)]);
+        let mut gate = f.start();
+        // 31 exits 42, but 72 merely leaves the scope. The remaining 53
+        // must not receive a signal before the entire loss is accounted for.
+        assert_eq!(worker(&mut gate).send(), Err(()));
+        assert_eq!(f.0.borrow().sent, [(31, 480)]);
+        assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
     }
 
     #[test]
