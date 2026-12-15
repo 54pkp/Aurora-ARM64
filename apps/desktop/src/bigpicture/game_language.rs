@@ -171,6 +171,16 @@ fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, bu
     plan
 }
 
+fn missing_language_notice(saved: &str) -> String {
+    let warning = t!("The saved language is missing from this version's list.");
+    let key = saved.trim().to_ascii_lowercase();
+    if client::game_language::platform_key(&key) {
+        format!("{} · {warning}", label(&key))
+    } else {
+        warning.to_owned()
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -200,7 +210,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             f,
             &mut y,
             width,
-            t!("The saved language is missing from this version's list."),
+            &missing_language_notice(&current),
         );
     }
     if let Some(update) = next_update(bp, f, id, &current, busy) {
@@ -389,6 +399,13 @@ mod tests {
     use super::*;
     use crate::builtin::library::Library;
     use std::fs;
+
+    #[test]
+    fn game_language_missing_preference_identifies_only_known_languages() {
+        assert!(missing_language_notice("tchinese").starts_with(label("tchinese")));
+        assert!(missing_language_notice("schinese").starts_with(label("schinese")));
+        assert!(!missing_language_notice("custom_pack").contains("custom_pack"));
+    }
 
     #[test]
     fn game_language_interface_ids_have_labels_and_settings_are_per_game() {

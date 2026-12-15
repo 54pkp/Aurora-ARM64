@@ -332,4 +332,18 @@ mod tests {
         let no_en = title(&["koreana", "japanese"]);
         assert_eq!(resolve(Some(&no_en), "", None, Some("zh-TW")).current, "koreana");
     }
+
+    #[test]
+    fn game_language_preserves_a_removed_mount_without_converting_custom_tags_to_platform_keys() {
+        let app = title(&["english", "japanese"]);
+        for explicit in ["", "  ", "bad,value"] {
+            let saved = resolve(Some(&app), explicit, Some(" FRENCH "), Some("schinese"));
+            assert_eq!(saved.current, "french");
+            assert_eq!(saved.available, ["english", "japanese", "french"]);
+            assert_eq!(saved, for_runtime(Some(&app), Some(" FRENCH "), Some("schinese")));
+        }
+        assert_eq!(resolve(Some(&app), "", Some("custom_pack"), Some("schinese")).current, "custom_pack");
+        assert_eq!(for_runtime(Some(&app), Some("custom_pack"), Some("schinese")).current, "english");
+        assert_eq!(for_runtime(None, Some("german"), Some("schinese")).available, ["german"]);
+    }
 }

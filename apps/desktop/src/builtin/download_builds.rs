@@ -6,12 +6,24 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(10);
-type Builds = Vec<(u64, String)>;
+type Builds = Vec<(Instant, (u64, String))>;
+type Volume = Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>;
+
+fn same_copy(a: &InstalledGame, b: &InstalledGame) -> bool {
+    a.app_id == b.app_id
+        && a.library == b.library
+        && a.install_dir == b.install_dir
+        && a.state == b.state
+        && a.last_updated == b.last_updated
+        && a.last_update_bytes == b.last_update_bytes
+        && a.size_on_disk == b.size_on_disk
+}
 
 #[derive(Default)]
 pub(super) struct Probe {
     owner: Option<SteamId>,
     input: Arc<Vec<InstalledGame>>,
+    volumes: Vec<(PathBuf, Volume)>,
     ready: Option<(Instant, Builds)>,
     flight: Option<mpsc::Receiver<(Instant, Builds)>>,
     retry: Option<Instant>,
@@ -30,7 +42,9 @@ impl Request {
             if Arc::strong_count(&games) == 1 {
                 return;
             }
-            values.push(read(game));
+            // Stalling on one card must not renew the ages of earlier reads.
+            let at = Instant::now();
+            values.push((at, read(game)));
         }
         let _ = self.send.send((Instant::now(), values));
     }
@@ -42,6 +56,7 @@ impl Probe {
         // publish into a replacement snapshot, even if paths match again.
         self.owner = None;
         self.input = Arc::default();
+        self.volumes.clear();
         self.ready = None;
         self.retry = None;
     }
@@ -50,14 +65,9 @@ impl Probe {
         if self.owner.is_some()
             && (self.owner != Some(owner)
                 || self.input.len() != rows.len()
-                || self.input.iter().zip(rows).any(|(a, b)| {
-                    a.app_id != b.app_id
-                        || a.library != b.library
-                        || a.install_dir != b.install_dir
-                        || a.state != b.state
-                        || a.last_updated != b.last_updated
-                        || a.size_on_disk != b.size_on_disk
-                }))
+                || self.input.iter().zip(rows).any(|(a, b)| !same_copy(a, b))
+                // Cached discovery identity only. No filesystem work on the UI thread.
+                || self.volumes.iter().any(|(root, seen)| &local::odin_storage::scanned_library(root) != seen))
         {
             self.invalidate();
         }
@@ -79,6 +89,11 @@ impl Probe {
         if self.owner.is_none() {
             self.owner = Some(owner);
             self.input = Arc::new(rows.iter().map(|g| (*g).clone()).collect());
+            for game in rows {
+                if !self.volumes.iter().any(|(root, _)| *root == game.library) {
+                    self.volumes.push((game.library.clone(), local::odin_storage::scanned_library(&game.library)));
+                }
+            }
         }
         let (send, recv) = mpsc::channel();
         self.flight = Some(recv);
@@ -88,14 +103,13 @@ impl Probe {
         });
     }
 
-    fn get(&self, index: usize, now: Instant) -> Option<&(u64, String)> {
-        // Allow a short overlap for an ordinary refresh, but never leave an
-        // old update actionable indefinitely when a card stops responding.
-        let (at, rows) = self.ready.as_ref()?;
-        if now.saturating_duration_since(*at) >= FRESH + Duration::from_secs(2) {
+    fn get(&self, owner: SteamId, index: usize, game: &InstalledGame, now: Instant) -> Option<&(u64, String)> {
+        if owner == 0 || self.owner != Some(owner) || !same_copy(self.input.get(index)?, game) {
             return None;
         }
-        rows.get(index)
+        let (_, rows) = self.ready.as_ref()?;
+        let (at, value) = rows.get(index)?;
+        (now.saturating_duration_since(*at) < FRESH + Duration::from_secs(2)).then_some(value)
     }
 }
 
@@ -141,7 +155,7 @@ impl super::Library {
             });
         });
         for (index, game) in rows.iter().enumerate() {
-            let Some((build, branch)) = self.download_builds.get(index, now) else {
+            let Some((build, branch)) = self.download_builds.get(state.steam_id, index, game, now) else {
                 continue;
             };
             let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id)) else {
@@ -190,13 +204,35 @@ mod tests {
         p.poll(8, &[&g], now, |_| panic!("concurrent job"));
         held.unwrap().run(|_| panic!("obsolete work"));
         p.poll(8, &[&g], now, |job| job.run(|_| (12, "beta".into())));
-        assert!(p.get(0, now).is_none());
+        assert!(p.get(8, 0, &g, now).is_none());
         p.poll(8, &[&g], now, |_| panic!("unexpected retry"));
-        assert_eq!(p.get(0, now).unwrap().0, 12);
+        assert_eq!(p.get(8, 0, &g, now).unwrap().0, 12);
         let mut moved = g.clone();
         moved.library = "other".into();
         p.poll(8, &[&moved], now, drop);
-        assert!(p.get(0, now).is_none());
+        assert!(p.get(8, 0, &moved, now).is_none());
+    }
+
+    #[test]
+    fn download_probe_never_borrows_another_copys_build_or_refresh_time() {
+        let first = game(42);
+        let mut card = first.clone();
+        card.library = "card".into();
+        card.install_dir = "card/game".into();
+        let at = Instant::now();
+        let later = at + FRESH + Duration::from_secs(2);
+        let p = Probe {
+            owner: Some(7),
+            input: Arc::new(vec![first.clone(), card.clone()]),
+            ready: Some((later, vec![(at, (101, "public".into())), (later, (202, "beta".into()))])),
+            ..Default::default()
+        };
+        assert!(p.get(7, 0, &first, later).is_none());
+        assert_eq!(p.get(7, 1, &card, later).unwrap().0, 202);
+        assert!(p.get(7, 1, &first, later).is_none());
+        assert!(p.get(8, 1, &card, later).is_none());
+        card.last_update_bytes = Some(17);
+        assert!(p.get(7, 1, &card, later).is_none());
     }
 
     #[test]
@@ -208,8 +244,8 @@ mod tests {
         p.poll(7, &[&g], at, |_| panic!("still fresh"));
         let mut slow = None;
         p.poll(7, &[&g], at + FRESH, |job| slow = Some(job));
-        assert!(p.get(0, at + FRESH).is_some());
-        assert!(p.get(0, at + FRESH + Duration::from_secs(2)).is_none());
+        assert!(p.get(7, 0, &g, at + FRESH).is_some());
+        assert!(p.get(7, 0, &g, at + FRESH + Duration::from_secs(2)).is_none());
         drop(slow);
         p.poll(7, &[&g], at + FRESH, |_| panic!("immediate retry"));
         p.poll(7, &[&g], at + FRESH + Duration::from_secs(1), |_| panic!("busy retry"));

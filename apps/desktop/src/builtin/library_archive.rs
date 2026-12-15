@@ -26,6 +26,8 @@ pub(super) struct Device {
     isolated: Vec<(Option<SteamId>, Option<SteamId>, Profile)>,
     #[serde(skip)]
     view: Arc<Vec<Group>>,
+    #[serde(skip)]
+    unique_games: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,13 +39,30 @@ pub(crate) struct Group {
     pub(crate) games: Vec<AppId>,
 }
 
+fn visible_name(name: &str) -> String {
+    name.chars().filter(|ch| !matches!(*ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl Group {
     pub(crate) fn title(&self) -> String {
         match &self.label {
             Label::Favorite => t!("Favorites").to_owned(),
             Label::Hidden => t!("Hidden games").to_owned(),
-            Label::Named(name) if name.is_empty() => t!("Unnamed collection").to_owned(),
-            Label::Named(name) => t!("Collection · {name}", name = name),
+            Label::Named(name) => {
+                let text = visible_name(name);
+                if text.is_empty() { t!("Unnamed collection").to_owned() } else { t!("Collection · {name}", name = text) }
+            }
+        }
+    }
+
+    pub(crate) fn ui_scope_id(&self) -> (&'static str, u8, &str) {
+        match &self.label {
+            Label::Favorite => ("device-archive", 0, ""),
+            Label::Hidden => ("device-archive", 1, ""),
+            Label::Named(name) => ("device-archive", 2, name.as_str()),
         }
     }
 }
@@ -69,6 +88,7 @@ impl Device {
         for (name, items) in names.into_values() {
             rows.push(Group { label: Label::Named(name), games: items.into_iter().collect() });
         }
+        self.unique_games = rows.iter().flat_map(|g| g.games.iter().copied()).collect::<BTreeSet<_>>().len();
         self.view = Arc::new(rows);
     }
 }
@@ -159,27 +179,56 @@ impl Library {
     pub(crate) fn device_groups(&self, state: &client::State) -> Option<Arc<Vec<Group>>> {
         (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo"
             && self.collection_owner == Some(state.steam_id) && self.account == Some(state.steam_id)
-            && !self.hide_collections
+            && !self.collection_demo && !self.hide_collections
             && !self.device_collections.view.is_empty()).then(|| self.device_collections.view.clone())
     }
 
+    fn matching_account_group(&self, row: &Group) -> bool {
+        match &row.label {
+            Label::Favorite => !self.favorites.is_empty(),
+            Label::Hidden => !self.hidden.is_empty(),
+            Label::Named(name) => {
+                let key = visible_name(name).to_lowercase();
+                self.collections.iter().any(|c| visible_name(&c.name).to_lowercase() == key)
+            }
+        }
+    }
+
+    pub(crate) fn device_overview(
+        &self, state: &client::State, group: Option<usize>,
+    ) -> Option<(Arc<Vec<Group>>, String)> {
+        let groups = self.device_groups(state)?;
+        let mut summary = format!("{} ({}) · {} ({})", t!("Collections"), groups.len(), t!("Games"), self.device_collections.unique_games);
+        if group.and_then(|i| groups.get(i)).is_some_and(|row| self.matching_account_group(row)) {
+            summary.push('\n');
+            summary.push_str(t!("View only · Unknown owner · Separate from your account's collection with the same name."));
+        }
+        Some((groups, summary))
+    }
+
     pub(super) fn device_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, group: Option<usize>) {
-        let Some(groups) = self.device_groups(ctx.state) else {
-            self.collections_view = Some(CollectionsView::Overview);
+        let Some((groups, summary)) = self.device_overview(ctx.state, group) else {
+            self.collections_view = None;
             return;
         };
-        egui::ScrollArea::vertical().id_salt(("device-collections", group)).show(ui, |ui| {
+        let active = group.and_then(|i| groups.get(i));
+        if group.is_some() && active.is_none() {
+            self.collections_view = Some(CollectionsView::Device(None));
+        }
+        let owner = ctx.state.steam_id;
+        egui::ScrollArea::vertical().id_salt(("device-collections", owner, active.map(Group::ui_scope_id))).show(ui, |ui| {
             ui.add_space(20.0);
             w::centered(ui, 1200.0, 24.0, |ui| {
                 if w::button(ui, t, Some(icons::BACK), t!("Back"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    self.collections_view = Some(if group.is_some() { CollectionsView::Device(None) } else { CollectionsView::Overview });
+                    self.collections_view = Some(if active.is_some() { CollectionsView::Device(None) } else { CollectionsView::Overview });
                     return;
                 }
                 ui.label(w::text_bold(t!("Collections on this device"), 21.0, t.text));
                 ui.add(egui::Label::new(w::text(t!("Recovered from this device. Read only, visible across accounts and never synced to Steam."), 14.0, t.text_dim)).wrap());
+                ui.add(egui::Label::new(w::text(summary, 13.0, t.text_dim)).wrap());
                 ui.add_space(12.0);
-                if let Some(row) = group.and_then(|i| groups.get(i)) {
-                    ui.label(w::text_semibold(row.title(), 17.0, t.text));
+                if let Some(row) = active {
+                    ui.label(w::text_semibold(format!("{} ({})", row.title(), row.games.len()), 17.0, t.text));
                     if row.games.is_empty() { ui.label(w::text(t!("No games in this collection."), 14.0, t.text_dim)); }
                     for &id in &row.games {
                         let label = ctx.state.app_name(id).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t!("Game"));
@@ -188,9 +237,11 @@ impl Library {
                 } else {
                     for (i, row) in groups.iter().enumerate() {
                         let text = format!("{} ({})", row.title(), row.games.len());
-                        if w::button(ui, t, Some(icons::TAG), &text, w::Kind::Secondary, w::Size::Md).clicked() {
-                            self.collections_view = Some(CollectionsView::Device(Some(i)));
-                        }
+                        ui.push_id((owner, row.ui_scope_id()), |ui| {
+                            if w::button(ui, t, Some(icons::TAG), &text, w::Kind::Secondary, w::Size::Md).clicked() {
+                                self.collections_view = Some(CollectionsView::Device(Some(i)));
+                            }
+                        });
                     }
                 }
             });
@@ -289,6 +340,40 @@ mod tests {
         assert_eq!(v.device_collections.isolated.len(), 1);
         assert!(v.device_collections.isolated[0].2.hidden.contains(&41));
         assert!(v.parked_collections[&7].favorites.contains(&40));
+    }
+
+    #[test]
+    fn device_archive_summary_is_private_to_the_viewer_and_never_adopts_a_name_match() {
+        let mut v = Library::default();
+        v.favorites.insert(10);
+        v.collections.push(named("RPG", &[10, 20]));
+        v.restore_collection_profiles(None, Default::default(), Default::default());
+        let stored = serde_json::to_string(&v.device_collections).unwrap();
+        assert_eq!(v.device_collections.unique_games, 2);
+        assert!(!stored.contains("unique_games"));
+        login(&mut v, 7);
+        v.collections.push(named("  rpg  ", &[30]));
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        let (rows, summary) = v.device_overview(&state, Some(1)).unwrap();
+        assert_ne!(rows[0].ui_scope_id(), rows[1].ui_scope_id());
+        assert_eq!(rows[1].games, [10, 20]);
+        assert!(summary.contains('\n'));
+        assert_eq!(v.collections[0].games, [30].into_iter().collect());
+        v.hide_collections = true;
+        assert!(v.device_overview(&state, None).is_none());
+        v.hide_collections = false;
+        v.collection_demo = true;
+        assert!(v.device_overview(&state, None).is_none());
+        v.collection_demo = false;
+        login(&mut v, 8);
+        assert!(v.device_overview(&state, None).is_none());
+        state.steam_id = 8;
+        assert!(!v.device_overview(&state, Some(1)).unwrap().1.contains('\n'));
+        assert!(v.favorites.is_empty() && v.collections.is_empty());
+        assert_eq!(serde_json::to_string(&v.device_collections).unwrap(), stored);
+        assert_eq!(visible_name("  Old\n\u{202e} title  "), "Old title");
     }
 
     #[test]

@@ -233,10 +233,16 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         reset(bp);
         return 0.0;
     }
-    let Some(groups) = super::screens::with_library(f.app, f.actions, |lib, ctx| lib.device_groups(ctx.state)).flatten() else {
+    let Some((groups, summary)) = super::screens::with_library(f.app, f.actions, |lib, ctx| {
+        lib.device_overview(ctx.state, group)
+    }).flatten() else {
         bp.back(f.now);
         return 0.0;
     };
+    if group.is_some_and(|i| i >= groups.len()) {
+        bp.back(f.now);
+        return 0.0;
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
@@ -248,6 +254,8 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     }
     let note = t!("Recovered from this device. Read only, visible across accounts and never synced to Steam.");
     y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 20.0 * s;
+    y = super::paint::wrapped(ui.painter(), pos2(left, y), &summary, ui::widgets::font(19.0 * s),
+        f.t.text_dim, width, usize::MAX).bottom() + 12.0 * s;
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
     if compact_row(bp, ui, f, Id::unique(("device-back", owner, group)), rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
         bp.back(f.now);
@@ -255,16 +263,16 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     }
     y += 88.0 * s;
     if let Some(row) = group.and_then(|i| groups.get(i)) {
-        y = super::paint::wrapped(ui.painter(), pos2(left, y), &row.title(), ui::widgets::font_semibold(24.0 * s), f.t.text, width, 3).bottom() + 16.0 * s;
+        y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{} ({})", row.title(), row.games.len()), ui::widgets::font_semibold(24.0 * s), f.t.text, width, 3).bottom() + 16.0 * s;
         if row.games.is_empty() { heading(ui, f, &mut y, t!("No games in this collection.")); }
         for &id in &row.games {
             let label = f.app.state.app_name(id).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| t!("Game"));
-            compact_row(bp, ui, f, Id::unique(("device-title", owner, group, id)), rect(y), icons::BOOKS, label, &format!("#{id}"));
+            compact_row(bp, ui, f, Id::unique(("device-title", owner, row.ui_scope_id(), id)), rect(y), icons::BOOKS, label, &format!("#{id}"));
             y += 80.0 * s;
         }
     } else {
         for (i, row) in groups.iter().enumerate() {
-            if compact_row(bp, ui, f, Id::unique(("device-row", owner, i)), rect(y), icons::TAG, &row.title(), &row.games.len().to_string()).activated {
+            if compact_row(bp, ui, f, Id::unique(("device-row", owner, row.ui_scope_id())), rect(y), icons::TAG, &row.title(), &row.games.len().to_string()).activated {
                 bp.open(Page::DeviceCollections(owner, Some(i)), f.now);
                 return y - top + 80.0 * s;
             }
