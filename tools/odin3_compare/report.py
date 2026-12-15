@@ -1,0 +1,155 @@
+"""Chinese Markdown. Only values from the sanitized summary reach the report."""
+
+from .inputs import STAGES
+
+WORKLOADS = {"demo": "Aurora 演示", "egl": "定步 EGL", "guide": "EGL 与 Guide 菜单",
+             "control": "EGL 无菜单对照"}
+VARIANTS = {"stock": "", "on": " · 试验开", "off": " · 试验关"}
+
+
+def fmt(value):
+    if value is None:
+        return "—"
+    return str(value) if isinstance(value, int) else f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def name(row):
+    backend = {"sway": "Sway GLES2", "sway-vk": "Sway Vulkan", "kwin": "KWin"}
+    label = backend.get(row["compositor"], row["compositor"])
+    if row["renderer"] and not row["compositor"].startswith("sway"):
+        label += " " + row["renderer"]
+    return label + VARIANTS[row["variant"]]
+
+
+def conditions(c):
+    if c["workload"] == "demo":
+        return "原生窗口、DMA-BUF、GPU 与退出合计通过轮数。启动计时截至两次全尺寸回调。"
+    fields = [f"目标 {fmt(c['fps'])} 帧/秒", f"预热 {fmt(c['warmup'])} 帧",
+              f"每轮提交 {c['submitted']}", f"输出变换 {fmt(c['output_transform'])}",
+              f"缓冲变换 {fmt(c['wl_transform'])}"]
+    if c["buffer"]:
+        fields.append("×".join(map(str, c["buffer"])))
+    if "rgb_bits" in c:
+        fields.append("RGBA " + "/".join(map(fmt, [*c["rgb_bits"], c["alpha_bits"]])))
+        fields.append({"on": "逐帧追踪", "partial": "追踪不全", "off": "无逐帧追踪"}[c["trace"]])
+    if c.get("instant") is not None:
+        fields.append("即时开关" if c["instant"] else "保留动画")
+    return " · ".join(fields)
+
+
+def table(lines, labels, records):
+    lines.extend(["", "| " + " | ".join(labels) + " |", "|" + " --- |" * len(labels)])
+    lines.extend("| " + " | ".join(map(str, row)) + " |" for row in records)
+    lines.append("")
+
+
+def phase_values(r, key, index=None):
+    values = [r["phases"][s][key] for s in STAGES if s in r["phases"]]
+    return " / ".join(fmt(v if index is None else v[index]) for v in values)
+
+
+def metrics(lines, rows, c):
+    if c["workload"] == "demo":
+        table(lines, ["后端", "通过/轮", "公布协议", "启动 ms", "PSS MiB（有效轮）"],
+              [(name(r), f"{r['native_runs']}/{r['runs']}", "、".join(r["flags"]),
+                fmt(r["ready_ui_ms"]), pss(r)) for r in rows])
+        return
+    timed = c["workload"] != "egl"
+    if timed:
+        panel = c["scope"] == "panel"
+        labels = ["后端", "轮", "零拷贝/呈现（三段）"]
+        if panel:
+            labels += ["主平面一致轮（三段）", "翻页匹配帧"]
+        labels += ["首帧/持续恢复 ms"]
+        records = []
+        for r in rows:
+            phases = [r["phases"][s] for s in STAGES]
+            zero = " · ".join(f"{p['zero']}/{p['presented']}" for p in phases)
+            values = [name(r), r["runs"], zero]
+            if panel:
+                values += [phase_values(r, "consistent_runs"),
+                           sum(p["aligned_frames"] for p in phases) if c["trace"] != "off" else "—"]
+            values += [fmt(r["first_zero_after_close_ms"]) + " / "
+                       + fmt(r["sustained_zero_after_close_ms"])]
+            records.append(values)
+        table(lines, labels, records)
+    labels = ["后端", "轮", "呈现/提交", "丢弃/超时/漏时隙", "P95 ms", "P99 ms",
+              "长间隔", "提交等待 P95 ms"]
+    if c["workload"] == "guide":
+        labels += ["开菜单 ms"]
+    labels += ["CPU %", "PSS MiB（有效轮）"]
+    records = []
+    for r in rows:
+        values = [name(r), r["runs"], f"{r['presented']}/{r['submitted']}",
+                  f"{r['discarded']}/{r['timed_out']}/{r['missed_slots']}",
+                  phase_values(r, "interval_ms", 1), phase_values(r, "interval_ms", 2),
+                  phase_values(r, "long"), phase_values(r, "latency_ms", 1)]
+        if c["workload"] == "guide":
+            values.append(fmt(r["opening_ms"]))
+        records.append(values + [fmt(r["cpu"]), pss(r)])
+    table(lines, labels, records)
+
+
+def pss(row):
+    return f"{fmt(row['pss_mib'])}（{row['pss_runs']}/{row['runs']}）"
+
+
+def coverage(lines, groups):
+    # Coverage only. Never average timings across different configurations.
+    for batch in sorted({g["source"] for g in groups}):
+        rows = [r for g in groups if g["source"] == batch for r in g["rows"]]
+        n = sum(r["submitted"] for r in rows)
+        shown = sum(r["presented"] for r in rows)
+        phases = [p for r in rows for p in r["phases"].values()]
+        outside = n - shown - sum(p["submitted"] - p["presented"] for p in phases)
+        lines.extend([
+            f"批次 {batch} 共 {sum(r['runs'] for r in rows)} 轮，呈现 {shown}/{n}。"
+            f"丢弃 {sum(r['discarded'] for r in rows)}，超时 {sum(r['timed_out'] for r in rows)}，"
+            f"其中 {outside} 次发生在稳定窗口之外。"
+            f"全屏和恢复均与主平面一致的有 {sum(r['recovered_runs'] for r in rows)} 轮。",
+            ""])
+
+
+def render(result):
+    lines = ["# Odin 3 合成器同机对照", "",
+             "先核验功能、原生直出与菜单恢复，再看帧间隔和延迟。缺少输入至亮屏和整机功耗实测，暂不排名。",
+             "三段依次为全屏、菜单稳定、关闭恢复。呈现总数含过渡期。分位数取逐轮值的中位数，长间隔超过 1.5 个应用周期。",
+             "提交等待从交换缓冲前算至呈现。恢复从检测到菜单关闭算至首个或持续零拷贝序列起点。破折号表示缺失或不适用。", ""]
+    for f in result["failures"]:
+        lines.append(f"- 批次 {f['source']} 的 {f['compositor']} 失败，退出码 {f['exit_code']}，未计分。")
+    lines.extend("- " + w + "。" for w in result["warnings"])
+    lines.append("")
+    for scope in ("panel", "virtual"):
+        groups = [g for g in result["groups"] if g["conditions"]["scope"] == scope]
+        if not groups:
+            continue
+        if scope == "panel":
+            lines += ["## 实体内屏", "",
+                      "主平面一致仅表示采集器判据与现有摘要吻合，仍需核验实际缓冲归属、四角与触摸。"
+                      "三阶段 PSS 取完整三点的最大值。", ""]
+            coverage(lines, groups)
+        else:
+            lines += ["## 隔离虚拟屏", "",
+                      "各虚拟时钟不同，提交等待不能跨合成器解释为输入延迟。虚拟零拷贝和硬件标志不能证明实体直出。"
+                      "演示 PSS 取界面稳定后，定步 EGL 取退出后，菜单试验取完整三点最大值。", ""]
+        for i, g in enumerate(groups, 1):
+            c = g["conditions"]
+            workload = WORKLOADS[c["workload"]]
+            if c.get("series") == "lab_smoke":
+                workload += " · 私有库冒烟"
+            lines.extend([f"### 第 {i} 组 · 批次 {g['source']} · {workload} · {c['output_hz']} Hz",
+                          "", conditions(c), ""])
+            if g["unknown"]:
+                lines.append("未记录" + "、".join(g["unknown"]) + "。")
+            if g["warnings"]:
+                lines.append("。".join(g["warnings"]) + "。")
+            metrics(lines, g["rows"], c)
+            notes = {}
+            for row in g["rows"]:
+                for note in row["warnings"]:
+                    notes.setdefault(note, []).append(name(row))
+            for note, candidates in notes.items():
+                who = "本组" if len(candidates) == len(g["rows"]) else "、".join(candidates)
+                lines.append(f"- {who}　{note}。")
+            lines.append("")
+    return "\n".join(lines).replace("\n\n\n", "\n\n").strip()
