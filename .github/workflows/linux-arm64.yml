@@ -65,6 +65,7 @@ jobs:
           python3 -B tools/test_odin3_kwin_cleanup.py
           python3 -B tools/test_odin3_kwin_seed.py
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
+          python3 -I -B tools/odin3-decky-keyboard/check.py --check-source
           python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
           python3 -B tools/test_odin3_layer.py

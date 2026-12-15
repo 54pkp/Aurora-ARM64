@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 # Only the reviewed package launcher may run outside its own sandbox.
 PIN = {
     "start-host": "a0b13e3d2a74955124d906c4fe346a937cf0d04955588f243af4358dac78dae8",
-    "bridge.py": "0b68967b708ec2946c40b79fa9846c5f3873b7825bac2b11e2d53a2e9b216a22",
+    "bridge.py": "11132a5a165ed55d60618f9480d08ac7fb97694d17174b7563fecfb05b6b0a8d",
 }
 PROBE_SHA256 = "1d4eddc3ae65e5d55675a12578a3c2e054db33bc0eb2bdf68dbbe8869949c646"
 MAX_LINE = 192 * 1024 * 12 + 1
@@ -67,12 +67,16 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_runtime(host):
+    for name, sha in PIN.items():
+        need(digest(regular(host / name, 128 * 1024)) == sha, "package-revision-" + name)
+
+
 def package(host, expected):
     need(host.name == "decky" and host.parent.name == "libexec"
          and host.is_dir() and not host.is_symlink(), "package-directory")
     need({p.name for p in host.iterdir()} == set(PIN) | {"host.js", "NOTICE"}, "package-contents")
-    for name, sha in PIN.items():
-        need(digest(regular(host / name, 128 * 1024)) == sha, "package-revision-" + name)
+    verify_runtime(host)
     regular(host / "NOTICE", 1024 * 1024)
     script = regular(host / "host.js", 8 * 1024 * 1024)
     actual = digest(script)
@@ -494,6 +498,9 @@ async def main(argv):
     try:
         if argv == ["--self-test"]:
             await simulate(report)
+        elif argv == ["--check-source"]:
+            report["stage"] = "source"
+            verify_runtime(HERE.parents[1] / "packaging/odin3/decky")
         elif len(argv) == 2 and argv[0] == "--check-package":
             report["stage"] = "package"
             _, report["host_js_sha256"] = package(Path(argv[1]), None)
@@ -504,7 +511,7 @@ async def main(argv):
                 len(argv) == 2 or argv[2] == "--host-js-sha256"):
             await run_package(Path(argv[1]), argv[3] if len(argv) == 4 else None, report)
         else:
-            raise Failure("use --self-test, --check-package <libexec/decky> or --host <libexec/decky> [--host-js-sha256 <digest> [--tcg]]")
+            raise Failure("use --self-test, --check-source, --check-package <libexec/decky> or --host <libexec/decky> [--host-js-sha256 <digest> [--tcg]]")
         report["stage"] = "complete"
     except (Failure, asyncio.TimeoutError, OSError, ValueError, EOFError) as exc:
         status = 2 if report["stage"] in ("arguments", "preflight", "launch") else 1
