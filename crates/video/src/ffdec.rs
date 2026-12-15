@@ -27,13 +27,26 @@ fn ffmpeg() -> Option<&'static (String, bool)> {
     FOUND
         .get_or_init(|| {
             let bin = std::env::var("STEAMINRUST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-            let out = Command::new(&bin).args(["-hide_banner", "-version"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let fps_mode = has_fps_mode(text.lines().next().unwrap_or_default());
-            tracing::info!("video: decoding with {bin} ({})", text.lines().next().unwrap_or_default());
+            let out = Command::new(&bin).args(["-hide_banner", "-version"]).stdin(Stdio::null()).output().ok()?;
+            let fps_mode = probe_version(out.status.success(), &out.stdout, &out.stderr)?;
+            tracing::info!("video: decoding with {bin}");
             Some((bin, fps_mode))
         })
         .as_ref()
+}
+
+// Wrappers can prepend notices or redirect the version banner to stderr.
+fn probe_version(success: bool, stdout: &[u8], stderr: &[u8]) -> Option<bool> {
+    if !success {
+        return None;
+    }
+    [stdout, stderr].into_iter().find_map(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        text.lines().find_map(|line| {
+            let version = &line[line.find("ffmpeg version ")?..];
+            version.split_whitespace().nth(2).map(|_| has_fps_mode(version))
+        })
+    })
 }
 
 /// "ffmpeg version n9.0.2 …", "ffmpeg version 4.4.2-0ubuntu0.22.04.1 …",
@@ -379,6 +392,16 @@ impl Aac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_probe_exit_and_accepts_wrapped_banners() {
+        assert_eq!(probe_version(false, b"ffmpeg version 7.1", b""), None);
+        assert_eq!(probe_version(true, b"", b""), None);
+        assert_eq!(probe_version(true, b"unrelated version 6", b""), None);
+        assert_eq!(probe_version(true, b"notice\nffmpeg version 4.4", b""), Some(false));
+        assert_eq!(probe_version(true, b"[wrapper] ffmpeg version n7.1", b""), Some(true));
+        assert_eq!(probe_version(true, b"", b"ffmpeg version N-123"), Some(true));
+    }
 
     #[test]
     fn reads_ffmpeg_versions() {

@@ -3261,3 +3261,6 @@
 "Detection order only. Game order unknown." = "仅为检测顺序，游戏内顺序未知"
 "In-game layout support depends on the game and launch method." = "游戏内布局支持取决于游戏和启动方式。"
 "Could not read local saves. Check the game drive and try syncing again." = "无法读取本地存档。请检查游戏所在的存储设备，然后重试同步。"
+"The video playlist contains no segments." = "视频播放列表中没有分段。"
+"No video frames could be decoded." = "未能解码任何视频画面。"
+"The video download was interrupted." = "视频下载已中断。"

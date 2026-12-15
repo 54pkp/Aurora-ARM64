@@ -3291,3 +3291,6 @@
 "Detection order only. Game order unknown." = "Orden de detección. Orden en juego desconocido."
 "In-game layout support depends on the game and launch method." = "La compatibilidad con los diseños depende del juego y del método de inicio."
 "Could not read local saves. Check the game drive and try syncing again." = "No se han podido leer las partidas locales. Comprueba la unidad del juego y vuelve a sincronizar."
+"The video playlist contains no segments." = "La lista de reproducción no contiene segmentos de vídeo."
+"No video frames could be decoded." = "No se pudo decodificar ningún fotograma del vídeo."
+"The video download was interrupted." = "Se interrumpió la descarga del vídeo."

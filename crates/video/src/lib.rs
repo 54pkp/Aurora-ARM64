@@ -135,6 +135,13 @@ impl Plan {
             .collect();
         Plan { init: m.init, segs, single: false }
     }
+    fn require_video(self) -> Result<Self, String> {
+        if self.segs.is_empty() {
+            return Err(i18n::t!("The video playlist contains no segments.").to_string());
+        }
+        Ok(self)
+    }
+
     pub fn index_at(&self, t: f64) -> usize {
         if self.single {
             return 0;
@@ -270,14 +277,25 @@ impl Shared {
         let msg = msg.into();
         tracing::warn!("video: {msg}");
         self.lock().error.get_or_insert(msg);
+        self.stop.store(true, Ordering::Relaxed);
         self.notify();
         self.repaint();
+    }
+}
+
+// A bare JoinHandle detaches the request, including parallel MP4 ranges.
+struct CancelOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for CancelOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 /// A playing (or paused) video. Dropping it stops everything.
 pub struct Player {
     sh: Arc<Shared>,
+    download: Option<CancelOnDrop<()>>,
     tex: Option<egui::TextureHandle>,
     /// Generation of the frame in `tex`.
     shown_epoch: u64,
@@ -323,12 +341,8 @@ impl Player {
             error: None,
         };
         let sh = Arc::new(Shared { m: Mutex::new(st), cv: Condvar::new(), stop: AtomicBool::new(false), epoch: AtomicU64::new(0), ctx: ctx.clone() });
-        rt.spawn(download(sh.clone(), source));
-        #[cfg(not(windows))]
-        let decoder = ffdec::available();
-        #[cfg(windows)]
-        let decoder = true;
-        if !decoder {
+        let mut download_task = None;
+        if !supported() {
             sh.fail(i18n::t!("Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora."));
         } else {
             let (a, b) = (sh.clone(), sh.clone());
@@ -336,9 +350,11 @@ impl Player {
                 && std::thread::Builder::new().name("video-audio".into()).spawn(move || engine::audio_thread(b)).is_ok();
             if !ok {
                 sh.fail("could not start decoder threads");
+            } else if !sh.stopped() {
+                download_task = Some(CancelOnDrop(rt.spawn(download(sh.clone(), source))));
             }
         }
-        Self { sh, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0, status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default() }
+        Self { sh, download: download_task, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0, status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default() }
     }
 
     /// Advance playback to now: picks the frame for the clock, uploads it and
@@ -346,6 +362,20 @@ impl Player {
     pub fn poll(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let mut st = self.sh.lock();
+        // Never restart a looping preview that produced no frame from the beginning.
+        // A seek near the end can legitimately leave no frame after the target.
+        if st.video_eos && st.target == 0.0 && !st.has_frame && st.error.is_none() {
+            st.error = Some(i18n::t!("No video frames could be decoded.").to_string());
+        }
+        if st.error.is_some() {
+            self.status = Status::Failed;
+            self.ended_flag = false;
+            self.sh.stop.store(true, Ordering::Relaxed);
+            drop(st);
+            self.sh.notify();
+            self.download = None;
+            return;
+        }
         let away = now.duration_since(st.last_poll) > UNSEEN;
         st.last_poll = now;
         st.auto_paused = false;
@@ -407,7 +437,7 @@ impl Player {
         let next_due = st.frames.front().map(|f| f.pts - clock);
 
         let ended = st.ready && st.audio != Audio::Pending && st.video_eos && st.frames.is_empty() && (st.audio == Audio::Off || st.audio_eos);
-        if ended && st.looping && st.error.is_none() {
+        if ended && st.looping {
             st.restart(0.0);
             self.sh.epoch.store(st.epoch, Ordering::Relaxed);
             self.sh.notify();
@@ -416,16 +446,13 @@ impl Player {
             self.ended_flag = true;
         }
         self.pos = if ended { st.duration.max(clock) } else { clock };
-        let stuck = !st.running && st.frames.is_empty() && !ended;
-        self.status = if st.error.is_some() && (!st.has_frame || stuck) {
-            Status::Failed
-        } else if ended && !st.looping {
+        self.status = if ended && !st.looping {
             Status::Ended
         } else if self.tex.is_none() {
             Status::Loading
         } else if st.paused {
             Status::Paused
-        } else if !st.running && st.error.is_none() {
+        } else if !st.running {
             Status::Buffering
         } else {
             Status::Playing
@@ -987,28 +1014,16 @@ async fn get_with_policy(http: HttpClients, sh: Arc<Shared>, url: String, enforc
         while a < total {
             let b = (a + PART).min(total) - 1;
             let (h, s, u, sem) = (http.clone(), sh.clone(), url.clone(), sem.clone());
-            parts.push(tokio::spawn(async move {
+            parts.push(CancelOnDrop(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.map_err(|e| e.to_string())?;
                 fetch(&h, &s, &u, Some((a, b)), true, enforce_public_ip).await.map(|r| r.0)
-            }));
+            })));
             a = b + 1;
         }
         body.reserve((total as usize).saturating_sub(body.len()).min(MAX_MEDIA_BYTES));
-        let mut iter = parts.into_iter();
-        while let Some(p) = iter.next() {
-            let chunk = match p.await.map_err(|e| e.to_string()).and_then(|r| r) {
-                Ok(c) => c,
-                Err(e) => {
-                    for rest in iter {
-                        rest.abort();
-                    }
-                    return Err(e);
-                }
-            };
+        for mut part in parts {
+            let chunk = (&mut part.0).await.map_err(|e| e.to_string())??;
             if body.len().saturating_add(chunk.len()) > MAX_MEDIA_BYTES {
-                for rest in iter {
-                    rest.abort();
-                }
                 return Err("video response exceeds 256 MiB limit".into());
             }
             body.extend(chunk);
@@ -1039,6 +1054,7 @@ async fn download(sh: Arc<Shared>, source: Source) {
     }
     let mut inflight = tokio::task::JoinSet::new();
     let mut busy: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+    let mut rejected = None;
     while !sh.stopped() {
         // Quality switch.
         let switch = {
@@ -1046,12 +1062,20 @@ async fn download(sh: Arc<Shared>, source: Source) {
             // Automatic quality only goes up (e.g. for full screen): going
             // back down would rebuffer for nothing.
             let want = st.manual.unwrap_or_else(|| pick_variant(&st.variants, st.width).max(st.variant)).min(st.variants.len().saturating_sub(1));
-            (!st.variants.is_empty() && want != st.variant).then(|| (want, st.variants[want].url.clone()))
+            // Continue serving the current stream after a failed switch. Retry on a new selection.
+            let request = (want, st.manual);
+            if rejected != Some(request) {
+                rejected = None;
+            }
+            (!st.variants.is_empty() && want != st.variant && rejected.is_none()).then(|| (request, st.variants[want].url.clone()))
         };
-        if let Some((i, url)) = switch {
-            match media_plan(&http, &sh, &url).await {
+        if let Some(((i, manual), url)) = switch {
+            match media_plan(&http, &sh, &url).await.and_then(Plan::require_video) {
                 Ok(plan) => {
                     let mut st = sh.lock();
+                    if st.manual != manual || sh.stopped() {
+                        continue;
+                    }
                     let old: Vec<String> = st.video.iter().flat_map(|p| p.segs.iter().map(|s| s.url.clone()).chain(p.init.clone())).collect();
                     for u in old {
                         st.cache.remove(&u);
@@ -1064,7 +1088,10 @@ async fn download(sh: Arc<Shared>, source: Source) {
                     drop(st);
                     sh.notify();
                 }
-                Err(e) => tracing::warn!("video: quality switch: {e}"),
+                Err(e) => {
+                    rejected = Some((i, manual));
+                    tracing::warn!("video: quality switch: {e}");
+                }
             }
             continue;
         }
@@ -1123,26 +1150,35 @@ async fn download(sh: Arc<Shared>, source: Source) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
-        let Ok(Some(Ok((url, r)))) = tokio::time::timeout(Duration::from_millis(250), inflight.join_next()).await else { continue };
+        let Ok(Some(result)) = tokio::time::timeout(Duration::from_millis(250), inflight.join_next_with_id()).await else { continue };
+        let (id, (url, r)) = match result {
+            Ok(value) => value,
+            Err(e) => {
+                if busy.values().any(|h| h.id() == e.id()) {
+                    return sh.fail(i18n::t!("The video download was interrupted."));
+                }
+                continue;
+            }
+        };
+        // An obsolete task can finish after a seek, even for a newly requested URL.
+        if busy.get(&url).is_none_or(|h| h.id() != id) {
+            continue;
+        }
         busy.remove(&url);
         let mut st = sh.lock();
         match r {
             Ok(bytes) => {
                 st.cache.insert(url, Arc::new(bytes));
             }
-            Err(e) if !sh.stopped() => {
-                st.error.get_or_insert(format!("download failed: {e}"));
+            Err(_) if !sh.stopped() => {
+                drop(st);
+                return sh.fail(i18n::t!("The video download was interrupted."));
             }
             Err(_) => {}
         }
-        let failed = st.error.is_some();
         drop(st);
         sh.notify();
         sh.repaint();
-        if failed {
-            tracing::warn!("video: giving up on downloads");
-            return;
-        }
     }
 }
 
@@ -1169,13 +1205,13 @@ async fn load(http: &HttpClients, sh: &Arc<Shared>, source: &Source) -> Result<(
                         None => None,
                     }
                 });
-                let video = video?;
-                let audio = audio.transpose()?.map(Arc::new);
+                let video = video?.require_video()?;
+                let audio = audio.transpose()?.filter(|p| !p.segs.is_empty()).map(Arc::new);
                 let video = Arc::new(video);
                 let audio = audio.or_else(|| Some(video.clone()));
                 (video, audio, variants, i)
             } else {
-                let plan = Arc::new(Plan::from_media(hls::parse_media(&body, url)));
+                let plan = Arc::new(Plan::from_media(hls::parse_media(&body, url)).require_video()?);
                 (plan.clone(), Some(plan), Vec::new(), 0)
             }
         }
@@ -1238,6 +1274,36 @@ mod tests {
             epoch: AtomicU64::new(0),
             ctx: egui::Context::default(),
         })
+    }
+
+    #[test]
+    fn empty_decode_cannot_loop_or_report_success() {
+        let sh = test_shared();
+        let mut player = Player {
+            sh: sh.clone(), download: None, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0,
+            status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default(),
+        };
+        {
+            let mut st = sh.lock();
+            st.ready = true;
+            st.looping = true;
+            st.audio = Audio::Off;
+            st.video_eos = true;
+        }
+        player.poll(&sh.ctx);
+        assert_eq!(player.status(), Status::Failed);
+        assert!(player.error().is_some());
+        assert!(!player.take_ended());
+        assert!(sh.stopped());
+        assert_eq!(sh.epoch(), 0);
+    }
+
+    #[test]
+    fn requires_media_segments_not_just_an_init_map() {
+        let parse = |body| Plan::from_media(hls::parse_media(body, "https://example.invalid/v.m3u8")).require_video();
+        assert!(parse("#EXTM3U\n#EXT-X-ENDLIST").is_err());
+        assert!(parse("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"").is_err());
+        assert!(parse("#EXTM3U\n#EXTINF:2,\na.m4s").is_ok());
     }
 
     #[tokio::test]

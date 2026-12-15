@@ -3400,3 +3400,6 @@
 "Detection order only. Game order unknown." = "Порядок обнаружения. В игре порядок неизвестен."
 "In-game layout support depends on the game and launch method." = "Поддержка раскладок зависит от игры и способа запуска."
 "Could not read local saves. Check the game drive and try syncing again." = "Не удалось прочитать локальные сохранения. Проверьте диск с игрой и повторите синхронизацию."
+"The video playlist contains no segments." = "В плейлисте нет сегментов видео."
+"No video frames could be decoded." = "Не удалось декодировать ни одного кадра видео."
+"The video download was interrupted." = "Загрузка видео прервана."
