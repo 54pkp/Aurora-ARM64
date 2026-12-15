@@ -15,12 +15,24 @@ use std::time::{Duration, Instant};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod controls;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod telemetry;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use controls::{Backlight, Output, SystemMonitor};
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 pub use controls::Target;
 
+impl SystemStatus {
+    pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.battery_badge(bolt) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { self.battery_percent.map(|p| if self.battery_charging { format!("{bolt} {p}%") } else { format!("{p}%") }) }
+    }
+}
+
 static RUNTIME_TOUCHSCREEN: AtomicBool = AtomicBool::new(false);
 
+#[derive(Default)]
 struct HostHardwareInfo {
     session_label: String,
     is_steam_deck: bool,
@@ -28,9 +40,10 @@ struct HostHardwareInfo {
     display_ppi: Option<f32>,
 }
 
+static HARDWARE: OnceLock<HostHardwareInfo> = OnceLock::new();
+
 fn host_hardware_info() -> &'static HostHardwareInfo {
-    static INFO: OnceLock<HostHardwareInfo> = OnceLock::new();
-    INFO.get_or_init(|| {
+    HARDWARE.get_or_init(|| {
         let is_steam_deck = detect_steam_deck();
         let has_touchscreen = detect_touchscreen(is_steam_deck);
         let display_ppi = detect_display_ppi(is_steam_deck);
@@ -43,6 +56,8 @@ fn host_hardware_info() -> &'static HostHardwareInfo {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemStatus {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) health: telemetry::Health,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub controls: controls::Controls,
     /// Local wall-clock time formatted as `HH:MM`.
     pub clock: String,
@@ -50,7 +65,7 @@ pub struct SystemStatus {
     pub secs_until_next_minute: u64,
     /// Battery charge 0..=100 if a battery supply is present.
     pub battery_percent: Option<u8>,
-    /// True when plugged in / charging / full on AC.
+    /// True only for an explicit Charging state.
     pub battery_charging: bool,
     /// Master output volume 0..=100 if readable.
     pub volume_percent: Option<u8>,
@@ -507,12 +522,29 @@ pub(crate) fn detect_steam_deck_from(
     false
 }
 
+fn deck_override() -> Option<bool> {
+    parse_env_bool("AURORA_STEAM_DECK")
+        .or_else(|| parse_env_bool("STEAM_DECK"))
+        .or_else(|| parse_env_bool("SteamDeck"))
+}
+
+#[cfg(target_os = "linux")]
+fn gamescope_session() -> bool {
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.to_ascii_lowercase().contains("gamescope"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn initial_deck_mode() -> bool {
+    // Startup precedes the first frame. Keep session and explicit overrides
+    // available without touching DMI, /etc or a display driver on the UI.
+    deck_override().unwrap_or_else(gamescope_session)
+}
+
 /// Detect whether Aurora is running on Steam Deck hardware or a SteamOS/Gamescope session.
 /// Works in both Game Mode (Gamescope) and Desktop Mode (KDE Plasma), including inside Flatpak.
 pub fn detect_steam_deck() -> bool {
-    let env_override = parse_env_bool("AURORA_STEAM_DECK")
-        .or_else(|| parse_env_bool("STEAM_DECK"))
-        .or_else(|| parse_env_bool("SteamDeck"));
+    let env_override = deck_override();
     #[cfg(target_os = "linux")]
     {
         let dmi = std::path::Path::new("/sys/devices/virtual/dmi/id");
@@ -520,9 +552,7 @@ pub fn detect_steam_deck() -> bool {
         let product = read_small_text(&dmi.join("product_name"), 256);
         let board = read_small_text(&dmi.join("board_name"), 256);
         let family = read_small_text(&dmi.join("product_family"), 256);
-        let gamescope = std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
-            || std::env::var("XDG_CURRENT_DESKTOP")
-                .is_ok_and(|v| v.to_ascii_lowercase().contains("gamescope"));
+        let gamescope = gamescope_session();
         let os_release = read_small_text(std::path::Path::new("/run/host/os-release"), 8192)
             .or_else(|| read_small_text(std::path::Path::new("/etc/os-release"), 8192));
         detect_steam_deck_from(
@@ -721,6 +751,8 @@ pub fn local_clock_hm() -> (String, u64) {
             let s = tm.tm_sec.clamp(0, 59) as u64;
             return (format!("{h:02}:{m:02}"), (60 - s).max(1));
         }
+        // A failed conversion is not evidence of a local UTC timezone.
+        return ("--:--".into(), 60);
     }
     #[cfg(windows)]
     {
@@ -742,7 +774,7 @@ pub fn local_clock_hm() -> (String, u64) {
         let s = u64::from(st.wSecond.min(59));
         return (format!("{h:02}:{m:02}"), (60 - s).max(1));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -756,7 +788,7 @@ pub fn local_clock_hm() -> (String, u64) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn linux_read_battery() -> Option<(u8, bool)> {
     let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
     let mut best: Option<(u8, bool)> = None;
@@ -771,7 +803,10 @@ fn linux_read_battery() -> Option<(u8, bool)> {
         if scope.trim().eq_ignore_ascii_case("device") {
             continue;
         }
-        let cap_str = std::fs::read_to_string(path.join("capacity")).ok()?;
+        if std::fs::read_to_string(path.join("present")).is_ok_and(|v| v.trim() == "0") {
+            continue;
+        }
+        let Ok(cap_str) = std::fs::read_to_string(path.join("capacity")) else { continue };
         let status_str = std::fs::read_to_string(path.join("status")).unwrap_or_default();
         if let Some(parsed) = parse_battery_reading(&cap_str, &status_str) {
             best = Some(parsed);
@@ -783,12 +818,8 @@ fn linux_read_battery() -> Option<(u8, bool)> {
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_battery_reading(capacity: &str, status: &str) -> Option<(u8, bool)> {
-    let pct: u8 = capacity.trim().parse::<u16>().ok()?.min(100) as u8;
-    let st = status.trim();
-    let charging = st.eq_ignore_ascii_case("charging")
-        || st.eq_ignore_ascii_case("full")
-        || st.eq_ignore_ascii_case("not charging");
-    Some((pct, charging))
+    let pct = capacity.trim().parse::<u8>().ok().filter(|p| *p <= 100)?;
+    Some((pct, status.trim().eq_ignore_ascii_case("charging")))
 }
 
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -952,7 +983,9 @@ mod tests {
     #[test]
     fn parses_battery_and_scales_brightness() {
         assert_eq!(parse_battery_reading("84\n", "Discharging\n"), Some((84, false)));
-        assert_eq!(parse_battery_reading("100", "Full"), Some((100, true)));
+        assert_eq!(parse_battery_reading("100", "Full"), Some((100, false)));
+        assert_eq!(parse_battery_reading("9", "Not charging"), Some((9, false)));
+        assert_eq!(parse_battery_reading("255", "Charging"), None);
         assert_eq!(parse_battery_reading("42", "Charging"), Some((42, true)));
         assert_eq!(parse_battery_reading("nope", "Charging"), None);
 

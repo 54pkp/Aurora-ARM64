@@ -54,6 +54,7 @@ impl GameMenu {
         // Retain the receiver until the worker finishes tearing down EGL.
         // Queued input and plugin permissions are revoked immediately.
         if let Some(drawer) = &mut self.drawer {
+            drawer.sheet.system.invalidate_status();
             drawer.close(None);
         }
         if let Some(bridge) = &mut self.controller {
@@ -428,6 +429,9 @@ impl Drawer {
                 }
             }
             bp.sys_status = bp.system.snapshot(bp.quick_access.is_some(), Some(ui.ctx()));
+            if bp.menu.is_some() || bp.quick_access.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
+            }
             let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
             let t = app.prefs.theme.clone();
             let mut frame = Frame {

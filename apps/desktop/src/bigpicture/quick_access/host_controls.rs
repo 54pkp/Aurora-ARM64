@@ -91,6 +91,18 @@ impl Panel {
             ctx.request_repaint();
         }
         rows.caption(t!("System"));
+        // Read-only focus targets let the D-pad reveal each status even on
+        // the game layer where no wheel or right-stick event is available.
+        for (key, text) in [
+            ("system-battery", format!("{} · {}", t!("Battery"), sys.battery_detail())),
+            ("system-wifi", format!("{} · {}", t!("Wi-Fi"), sys.wifi_detail())),
+        ] {
+            let rect = rows.next_rect(84.0);
+            let _ = rows.tile(qa_id(key), rect);
+            let s = rows.s;
+            paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
+                &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 3);
+        }
         if f.app.demo || controls.unavailable {
             self.cancel();
             rows.note(t!("System controls unavailable."));
@@ -225,14 +237,6 @@ impl Panel {
             }
         } else if !controls.loading {
             rows.note(t!("Cannot read brightness."));
-        }
-        if let Some(battery) = sys.battery_percent {
-            let text = if sys.battery_charging {
-                t!("Battery {n}% · Charging", n = battery)
-            } else {
-                t!("Battery {n}%", n = battery)
-            };
-            rows.note(&text);
         }
         rows.separator();
     }

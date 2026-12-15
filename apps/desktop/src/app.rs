@@ -1492,6 +1492,7 @@ impl SteamApp {
         let Some(monitor) = &mut self.resume else { return false };
         let Some(action) = monitor.take_action() else { return monitor.preparing() };
         self.bigpicture.invalidate_input(ctx, action.preparing());
+        self.bigpicture.system.invalidate_status();
         self.cancel_steam_handoffs();
         self.autoscroll.stop();
         self.discard_resume_input = true;

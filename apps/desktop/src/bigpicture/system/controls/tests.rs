@@ -214,7 +214,7 @@ impl Backend for Screen {
         self.raw = raw;
         true
     }
-    fn battery(&mut self) -> Option<(u8, bool)> {
+    fn telemetry(&mut self) -> Health {
         unreachable!()
     }
 }
@@ -422,4 +422,230 @@ fn brightness_fallback_never_targets_an_unrelated_or_wildcard_device() {
     assert!(!host.set_named_light(std::path::Path::new("backlight/-all"), 4));
     assert!(host.set_named_light(std::path::Path::new("backlight/panel-1"), 4));
     assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn simulated_inventory_survives_failure_then_recovers_without_state_leak() {
+    let mut script = Script::default();
+    let list = "/usr/bin/ls -1 -- /sys/class/power_supply";
+    let wifi = "/usr/bin/nmcli --wait 1 --colors no -t -f TYPE,STATE device status";
+    let first = "/usr/bin/cat /sys/class/power_supply/BAT0/uevent";
+    let second = "/usr/bin/cat /sys/class/power_supply/battery/uevent";
+    let data = "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=12\nPOWER_SUPPLY_STATUS=Not charging\n";
+    script.push(list, Some("BAT0\nbattery\n"));
+    script.push(first, None);
+    script.push("/usr/bin/cat /sys/class/power_supply/BAT0/type", None);
+    script.push(second, Some(data));
+    script.push(wifi, Some("wifi:connected"));
+    script.push(list, None);
+    script.push(wifi, None);
+    script.push(list, Some("battery\n"));
+    script.push(second, Some(&data.replace("12", "70").replace("Not charging", "Charging")));
+    script.push(wifi, Some("wifi:disconnected"));
+    let mut state = State::default();
+    let mut worker = script.host();
+    for (pct, charging, link) in [
+        (Some(12), false, super::super::telemetry::Wifi::Connected),
+        (None, false, super::super::telemetry::Wifi::Unknown),
+        (Some(70), true, super::super::telemetry::Wifi::Disconnected),
+    ] {
+        state.queued.read_sysfs = true;
+        state.next();
+        state.complete(Report { health: worker.telemetry(), ..Default::default() });
+        let status = state.cached();
+        assert_eq!((status.battery_percent, status.battery_charging, status.health.wifi), (pct, charging, link));
+        assert!(!status.controls.loading);
+    }
+    assert!(worker.exec.0.is_empty());
+}
+
+#[test]
+fn status_invalidation_drops_sleep_time_snapshot_even_when_it_completes_late() {
+    let monitor = SystemMonitor::default();
+    {
+        let mut state = monitor.shared.0.lock().unwrap();
+        state.queued.read_sysfs = true;
+        state.queued.read_clock = true;
+        state.next();
+    }
+    monitor.invalidate_status();
+    let mut state = monitor.shared.0.lock().unwrap();
+    let mut report = Report::default();
+    report.clock = Some((0, "23:59".into()));
+    report.health.wifi = super::super::telemetry::Wifi::Connected;
+    state.complete(report);
+    assert_eq!(state.cached().health, Health::default());
+    assert!(state.refresh.due(Instant::now()));
+    assert!(state.report.clock.is_none());
+}
+
+#[test]
+fn fallback_uses_only_fixed_files_and_discards_unusable_paths() {
+    let mut script = Script::default();
+    script.push("/usr/bin/ls -1 -- /sys/class/power_supply", Some("../bad\n..\n.\npad\nBAT0\n"));
+    for (name, field, value) in [
+        ("pad", "uevent", None),
+        ("pad", "type", Some("Battery")),
+        ("pad", "scope", Some("Device")),
+        ("BAT0", "uevent", Some("")),
+        ("BAT0", "type", Some("Battery\n")),
+        ("BAT0", "scope", Some("System")),
+        ("BAT0", "present", Some("1")),
+        ("BAT0", "capacity", Some("64")),
+        ("BAT0", "status", Some("Not charging\n")),
+    ] {
+        script.push(&format!("/usr/bin/cat /sys/class/power_supply/{name}/{field}"), value);
+    }
+    script.push("/usr/bin/nmcli --wait 1 --colors no -t -f TYPE,STATE device status", None);
+    let mut worker = script.host();
+    let mut status = SystemStatus::default();
+    worker.telemetry().apply(&mut status);
+    assert_eq!(status.battery_percent, Some(64));
+    assert!(!status.battery_charging);
+    assert_eq!(status.health.wifi, super::super::telemetry::Wifi::Unknown);
+    assert!(worker.exec.0.is_empty());
+}
+
+#[test]
+fn clock_precedes_refresh_without_consuming_or_renewing_device_requests() {
+    let mut state = State::default();
+    let queued_at = Instant::now();
+    state.queued = Job {
+        read_clock: true,
+        read_audio: true,
+        read_sysfs: true,
+        light: Some((panel(), 45)),
+        queued_at: Some(queued_at),
+        ..Default::default()
+    };
+    state.queued.levels(&speaker(), Some(55), false);
+    let first = state.next();
+    assert!(first.read_clock && !first.read_audio && !first.read_sysfs);
+    assert!(first.audio.is_none() && first.light.is_none());
+    assert!(!state.queued.empty() && !state.queued.read_clock);
+    state.complete(Report { clock: Some((1440, "00:00".into())), ..Default::default() });
+    assert_eq!(state.report.clock.as_ref().map(|c| c.1.as_str()), Some("00:00"));
+    assert!(state.audio_at.is_none() && state.refresh.last.is_none());
+
+    state.queued.levels(&speaker(), Some(60), true);
+    let second = state.next();
+    assert!(!second.read_clock && second.read_audio && second.read_sysfs);
+    assert_eq!(second.queued_at, Some(queued_at));
+    assert_eq!(second.light, Some((panel(), 45)));
+    assert!(matches!(second.audio,
+        Some(Request::Levels { target, volume: Some(60), mute: true }) if target == speaker()));
+    state.complete(Report::default());
+    assert!(state.audio_at.is_some() && state.refresh.last.is_some());
+    assert_eq!(state.report.clock.as_ref().map(|c| c.0), Some(1440));
+    assert!(state.active.empty() && state.queued.empty());
+}
+
+#[test]
+fn suspend_revokes_both_write_slots_and_rejects_late_background_results() {
+    use super::super::telemetry::Wifi;
+    let old_report = || {
+        let mut script = Script::default();
+        script.pulse("speakers");
+        Report {
+            audio: script.host().audio(),
+            audio_error: true,
+            light: Some(Light { id: panel(), raw: 3, writable: true }),
+            light_error: true,
+            health: Health { wifi: Wifi::Connected, ..Default::default() },
+            clock: Some((1439, "23:59".into())),
+            ..Default::default()
+        }
+    };
+    let monitor = SystemMonitor::default();
+    {
+        let mut state = monitor.shared.0.lock().unwrap();
+        state.report = old_report();
+        state.audio_at = Some(Instant::now());
+        state.refresh.finish(Instant::now(), true);
+        state.queued = Job {
+            read_sysfs: true,
+            read_audio: true,
+            audio: Some(Request::Unmute { target: speaker(), seen: 97 }),
+            light: Some((panel(), 35)),
+            ..Default::default()
+        };
+        state.next();
+        state.queued.read_clock = true;
+        state.queued.audio = Some(Request::Switch { from: speaker(), to: phones() });
+        state.queued.light = Some((panel(), 50));
+    }
+    monitor.invalidate_status();
+    let mut state = std::mem::take(&mut *monitor.shared.0.lock().unwrap());
+    assert!(state.active.empty() && state.queued.empty());
+    // A fresh request may be queued before the old worker returns.
+    state.queued = Job { read_audio: true, read_sysfs: true, ..Default::default() };
+    state.complete(old_report());
+    assert!(state.report.clock.is_none() && state.audio_at.is_none());
+    assert!(state.refresh.last.is_none() && state.refresh.retry_after(Instant::now()).is_none());
+    let cached = state.cached();
+    assert!(cached.controls.loading && !cached.controls.switching);
+    assert!(!cached.controls.audio_error && !cached.controls.light_error);
+    assert!(!cached.controls.pending_audio && !cached.controls.pending_light);
+    assert!(cached.controls.current.is_none() && cached.controls.light.is_none());
+    assert!(!cached.can_set_volume && !cached.can_set_brightness);
+    assert_eq!(cached.health, Health::default());
+
+    let new = state.next();
+    assert!(new.read_audio && new.read_sysfs && !new.read_clock);
+    assert!(new.audio.is_none() && new.light.is_none());
+    let mut script = Script::default();
+    script.pulse("phones");
+    state.complete(Report {
+        audio: script.host().audio(),
+        health: Health { wifi: Wifi::Disconnected, ..Default::default() },
+        ..Default::default()
+    });
+    let cached = state.cached();
+    assert_eq!(cached.controls.current.unwrap().target, phones());
+    assert_eq!(cached.volume_percent, Some(12));
+    assert_eq!(cached.health.wifi, Wifi::Disconnected);
+    assert!(!cached.controls.loading);
+}
+
+#[test]
+fn invalidation_during_audio_preflight_cancels_the_detached_write() {
+    use std::sync::mpsc;
+    // The script accepts exactly two read-only probes. Any write fails the worker.
+    struct PausedProbe {
+        script: Script,
+        pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        finished: mpsc::Sender<()>,
+    }
+    impl host::Executor for PausedProbe {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            if let Some((entered, resume)) = self.pause.take() {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let result = self.script.command(tool, args);
+            if self.script.0.is_empty() {
+                self.finished.send(()).unwrap();
+            }
+            result
+        }
+    }
+    let mut script = Script::default();
+    script.pulse("speakers");
+    script.pulse("phones");
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (finished, reads) = mpsc::channel();
+    let exec = PausedProbe { script, pause: Some((entered, resume)), finished };
+    let monitor = SystemMonitor::default();
+    monitor.shared.0.lock().unwrap().queued.audio = Some(Request::Unmute { target: speaker(), seen: 97 });
+    let shared = monitor.shared.clone();
+    let worker = std::thread::spawn(move || run(shared, host::Host { exec }));
+    blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+    monitor.invalidate_status();
+    monitor.shared.0.lock().unwrap().queued.read_audio = true;
+    release.send(()).unwrap();
+    let done = reads.recv_timeout(Duration::from_secs(2));
+    drop(monitor);
+    worker.join().unwrap();
+    done.expect("worker must continue with a fresh read after invalidation");
 }

@@ -577,20 +577,17 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
         rx = cr.left() - 16.0 * s;
     }
 
-    if let Some(pct) = bp.sys_status.battery_percent {
+    let battery = bp.sys_status.battery_display(icons::LIGHTNING);
+    if let Some(label) = battery {
+        let pct = bp.sys_status.battery_percent;
         let color = if bp.sys_status.battery_charging {
             t.play
-        } else if pct <= 15 {
+        } else if pct.is_some_and(|v| v <= 15) {
             t.danger
-        } else if pct <= 30 {
+        } else if pct.is_some_and(|v| v <= 30) {
             t.away
         } else {
             t.text_dim
-        };
-        let label = if bp.sys_status.battery_charging {
-            format!("{} {pct}%", icons::LIGHTNING)
-        } else {
-            format!("{pct}%")
         };
         let br = p.text(
             pos2(rx, bar.center().y),
@@ -602,6 +599,11 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
         rx = br.left() - 14.0 * s;
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let width = bp.sys_status.paint_wifi(&p, pos2(rx, bar.center().y), s, t.text_dim);
+        if width > 0.0 { rx -= width + 12.0 * s; }
+    }
     if bp.pads > 0 {
         p.text(
             pos2(rx, bar.center().y),

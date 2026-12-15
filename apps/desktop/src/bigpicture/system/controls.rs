@@ -1,6 +1,7 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
-use super::{HostHardwareInfo, RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
+use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
+use super::telemetry::{Health, Refresh, minute};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
@@ -76,12 +77,13 @@ struct Job {
     light: Option<(Backlight, u8)>,
     read_audio: bool,
     read_sysfs: bool,
+    read_clock: bool,
     queued_at: Option<Instant>,
 }
 
 impl Job {
     fn empty(&self) -> bool {
-        !self.read_audio && !self.read_sysfs && self.audio.is_none() && self.light.is_none()
+        !self.read_clock && !self.read_audio && !self.read_sysfs && self.audio.is_none() && self.light.is_none()
     }
 
     fn levels(&mut self, target: &Target, volume: Option<u8>, mute: bool) {
@@ -104,14 +106,15 @@ trait Backend {
     fn select(&mut self, target: &Target) -> bool;
     fn light(&mut self) -> Option<Light>;
     fn set_light(&mut self, light: &Backlight, raw: u32) -> bool;
-    fn battery(&mut self) -> Option<(u8, bool)>;
+    fn telemetry(&mut self) -> Health;
 }
 
 #[derive(Default)]
 struct Report {
     audio: Option<Audio>,
     light: Option<Light>,
-    battery: Option<(u8, bool)>,
+    health: Health,
+    clock: Option<(u64, String)>,
     audio_error: bool,
     light_error: bool,
 }
@@ -188,15 +191,21 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
     } else if job.read_sysfs {
         report.light = backend.light();
     }
-    if job.read_sysfs {
-        report.battery = backend.battery();
-    }
     if let Some(req) = &job.audio {
         let (audio, ok) = adjust_audio(backend, req, &fresh);
         report.audio = audio;
         report.audio_error = !ok;
     } else if job.read_audio {
         report.audio = backend.audio();
+    }
+    if job.read_sysfs && running() {
+        // A slow audio query must not consume the telemetry budget.
+        // Every power and Wi-Fi helper shares this single deadline.
+        backend.begin(Instant::now() + Duration::from_millis(800));
+        report.health = backend.telemetry();
+    }
+    if job.read_clock {
+        report.clock = minute().map(|(epoch, _)| (epoch, local_clock_hm().0));
     }
     report
 }
@@ -207,7 +216,7 @@ struct State {
     active: Job,
     report: Report,
     audio_at: Option<Instant>,
-    sysfs_at: Option<Instant>,
+    refresh: Refresh,
     wake: Vec<egui::Context>,
     shutdown: bool,
     unavailable: bool,
@@ -215,7 +224,13 @@ struct State {
 
 impl State {
     fn next(&mut self) -> Job {
-        self.active = std::mem::take(&mut self.queued);
+        // Publish a changed minute before any potentially slow I/O.
+        // The remaining job keeps its original age and its repaint subscribers.
+        self.active = if std::mem::take(&mut self.queued.read_clock) {
+            Job { read_clock: true, ..Job::default() }
+        } else {
+            std::mem::take(&mut self.queued)
+        };
         self.active.clone()
     }
 
@@ -231,8 +246,11 @@ impl State {
             self.report.light_error = report.light_error;
         }
         if job.read_sysfs {
-            self.report.battery = report.battery;
-            self.sysfs_at = Some(Instant::now());
+            self.report.health = report.health;
+            self.refresh.finish(Instant::now(), report.health.incomplete());
+        }
+        if job.read_clock {
+            self.report.clock = report.clock;
         }
     }
 
@@ -242,16 +260,14 @@ impl State {
 
     fn cached(&self) -> SystemStatus {
         let mut status = SystemStatus::default();
+        self.report.health.apply(&mut status);
         let state = &mut status.controls;
         state.unavailable = self.unavailable;
-        state.loading = self.audio_at.is_none() || self.sysfs_at.is_none();
+        state.loading = self.refresh.last.is_none()
+            || (self.audio_at.is_none() && (self.queued.read_audio || self.active.read_audio));
         state.audio_error = self.report.audio_error;
         state.light_error = self.report.light_error;
         state.switching = self.switching();
-        if let Some((pct, charging)) = self.report.battery {
-            status.battery_percent = Some(pct);
-            status.battery_charging = charging;
-        }
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
             state.outputs = a.outputs.clone();
@@ -305,7 +321,10 @@ fn run(shared: Shared, mut host: impl Backend) {
             }
             state.next()
         };
-        let result = execute(&mut host, &job, || !lock.lock().unwrap().shutdown);
+        let result = execute(&mut host, &job, || {
+            let state = lock.lock().unwrap();
+            !state.shutdown && !state.active.empty()
+        });
         let ctx = {
             let mut state = lock.lock().unwrap();
             if state.shutdown {
@@ -321,14 +340,13 @@ fn run(shared: Shared, mut host: impl Backend) {
 }
 
 pub struct SystemMonitor {
-    hardware: &'static HostHardwareInfo,
     shared: Shared,
     started: bool,
 }
 
 impl Default for SystemMonitor {
     fn default() -> Self {
-        Self { hardware: host_hardware_info(), shared: Shared::default(), started: false }
+        Self { shared: Shared::default(), started: false }
     }
 }
 
@@ -344,13 +362,13 @@ impl Drop for SystemMonitor {
 
 impl SystemMonitor {
     pub fn is_steam_deck(&self) -> bool {
-        self.hardware.is_steam_deck
+        super::HARDWARE.get().map_or_else(super::initial_deck_mode, |h| h.is_steam_deck)
     }
     pub fn has_touchscreen(&self) -> bool {
-        self.hardware.has_touchscreen || RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed)
+        super::HARDWARE.get().is_some_and(|h| h.has_touchscreen) || RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed)
     }
     pub fn display_ppi(&self) -> Option<f32> {
-        self.hardware.display_ppi
+        super::HARDWARE.get().and_then(|h| h.display_ppi)
     }
     pub fn mark_touchscreen(&mut self) {
         RUNTIME_TOUCHSCREEN.store(true, Ordering::Relaxed);
@@ -369,6 +387,7 @@ impl SystemMonitor {
             || std::thread::Builder::new()
                 .name("bp-sys-ctrl".into())
                 .spawn(move || {
+                    host_hardware_info();
                     if let Some(host) = host::Live::new() {
                         run(shared, host);
                     } else {
@@ -411,8 +430,13 @@ impl SystemMonitor {
     }
 
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
+        let now = Instant::now();
+        let wall = minute();
         self.update(ctx, |s| {
-            if !s.active.read_sysfs && s.sysfs_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+            if !s.active.read_clock && wall.is_some_and(|(m, _)| s.report.clock.as_ref().is_none_or(|c| m != c.0)) {
+                s.queued.read_clock = true;
+            }
+            if !s.active.read_sysfs && s.refresh.due(now) {
                 s.queued.read_sysfs = true;
             }
             if want_audio
@@ -423,13 +447,37 @@ impl SystemMonitor {
                 s.queued.read_audio = true;
             }
         });
-        let mut status = self.shared.0.lock().unwrap().cached();
-        (status.clock, status.secs_until_next_minute) = local_clock_hm();
-        status.session_label = self.hardware.session_label.clone();
+        let (mut status, retry) = {
+            let state = self.shared.0.lock().unwrap();
+            let mut status = state.cached();
+            status.clock = state.report.clock.as_ref()
+                .filter(|(epoch, _)| wall.is_some_and(|(m, _)| m == *epoch))
+                .map_or_else(|| "--:--".to_owned(), |c| c.1.clone());
+            status.secs_until_next_minute = wall.map_or(60, |(_, wait)| wait);
+            (status, state.refresh.retry_after(now))
+        };
+        if let (Some(ctx), Some(delay)) = (ctx, retry) {
+            ctx.request_repaint_after(delay);
+        }
+        if let Some(h) = super::HARDWARE.get() { status.session_label = h.session_label.clone(); }
         status.is_steam_deck = self.is_steam_deck();
         status.has_touchscreen = self.has_touchscreen();
         status.display_ppi = self.display_ppi();
         status
+    }
+
+    /// Ignore both cached data and in-flight samples across suspend. The
+    /// next visible snapshot will request a fresh read without opening UI.
+    pub fn invalidate_status(&self) {
+        let mut state = self.shared.0.lock().unwrap();
+        // A single worker owns active until complete(). Once emptied,
+        // the old job cannot publish data or initiate another queued write.
+        state.active = Job::default();
+        state.queued = Job::default();
+        state.audio_at = None;
+        state.refresh = Refresh::default();
+        state.report = Report::default();
+        state.wake.clear();
     }
 
     pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {

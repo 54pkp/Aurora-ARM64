@@ -1,4 +1,5 @@
 use super::{Audio, Backend, Backlight, Light, Output, Target};
+use super::super::telemetry::{self, Health};
 use std::path::Path;
 
 const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
@@ -341,7 +342,74 @@ impl<E: Executor> Backend for Host<E> {
             Err(_) => false,
         }
     }
-    fn battery(&mut self) -> Option<(u8, bool)> {
-        super::super::linux_read_battery()
+    fn telemetry(&mut self) -> Health {
+        collect(&mut self.exec)
     }
+}
+
+// Prefer the driver's single uevent sample. Some kernels return an error
+// for the whole uevent when a single property is temporarily unavailable.
+// Keep fallback reads to a fixed set of single-line sysfs attributes.
+fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
+    let mut read = |field: &str| exec.command("/usr/bin/cat", &[&format!("/sys/class/power_supply/{name}/{field}")]);
+    if let Some(row) = read("uevent")
+        && row.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))
+    {
+        return Some(format!("POWER_SUPPLY_NAME={name}\n{row}"));
+    }
+    let kind = read("type")?;
+    let kind = kind.trim();
+    if kind.is_empty() || kind.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut row = format!("POWER_SUPPLY_NAME={name}\nPOWER_SUPPLY_TYPE={kind}\n");
+    if kind.eq_ignore_ascii_case("Battery") {
+        for field in ["scope", "present", "capacity", "status"] {
+            if let Some(value) = read(field) {
+                let value = value.trim();
+                if value.contains(['\n', '\r']) {
+                    return None;
+                }
+                row.push_str(&format!("POWER_SUPPLY_{}={value}\n", field.to_ascii_uppercase()));
+                if (field == "scope" && value.eq_ignore_ascii_case("device")) || (field == "present" && value == "0") {
+                    break;
+                }
+            }
+        }
+    }
+    Some(row)
+}
+
+/// Only these files, never Wi-Fi profiles, scans or power controls. Keep all
+/// helpers behind the existing bounded process executor on bp-sys-ctrl.
+pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
+    let names = exec
+        .command("/usr/bin/ls", &["-1", "--", "/sys/class/power_supply"])
+        .map(|s| s.lines().take(33).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|names| names.len() <= 32);
+    let mut samples = Vec::new();
+    if let Some(names) = names {
+        for name in names {
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.chars().any(char::is_control)
+                || name.len() > 128
+            {
+                samples.push(None);
+                continue;
+            }
+            samples.push(read_supply(exec, &name));
+        }
+    } else {
+        samples.push(None);
+    }
+    let battery = telemetry::supplies(samples.iter().map(Option::as_deref));
+    let wifi = exec
+        .command("/usr/bin/nmcli", &["--wait", "1", "--colors", "no", "-t", "-f", "TYPE,STATE", "device", "status"])
+        .as_deref()
+        .map(telemetry::wifi)
+        .unwrap_or_default();
+    Health { battery, wifi }
 }

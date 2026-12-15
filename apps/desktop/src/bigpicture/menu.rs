@@ -448,14 +448,10 @@ fn user_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_>, rect:
             width,
         );
     }
-    let align = if bp.sys_status.battery_percent.is_some() { Align2::RIGHT_BOTTOM } else { Align2::RIGHT_CENTER };
+    let battery = bp.sys_status.battery_display(icons::LIGHTNING);
+    let align = if battery.is_some() { Align2::RIGHT_BOTTOM } else { Align2::RIGHT_CENTER };
     p.text(pos2(rect.right(), av.center().y), align, &bp.sys_status.clock, w::font_semibold(20.0 * s), f.t.text);
-    if let Some(battery) = bp.sys_status.battery_percent {
-        let battery = if bp.sys_status.battery_charging {
-            format!("{} {battery}%", icons::LIGHTNING)
-        } else {
-            format!("{battery}%")
-        };
+    if let Some(battery) = battery {
         p.text(
             pos2(rect.right(), av.center().y + 3.0 * s),
             Align2::RIGHT_TOP,

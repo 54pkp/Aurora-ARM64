@@ -1675,25 +1675,27 @@ impl BigPicture {
         }
 
         // Battery telemetry (when a system battery is present, e.g. Steam Deck / laptop).
-        if let Some(pct) = self.sys_status.battery_percent {
+        let battery = self.sys_status.battery_display(icons::LIGHTNING);
+        if let Some(label) = battery {
+            let pct = self.sys_status.battery_percent;
             let color = if self.sys_status.battery_charging {
                 t.play
-            } else if pct <= 15 {
+            } else if pct.is_some_and(|v| v <= 15) {
                 t.danger
-            } else if pct <= 30 {
+            } else if pct.is_some_and(|v| v <= 30) {
                 t.away
             } else {
                 t.text_dim
-            };
-            let label = if self.sys_status.battery_charging {
-                format!("{} {pct}%", icons::LIGHTNING)
-            } else {
-                format!("{pct}%")
             };
             let br = p.text(pos2(rx, bar.center().y), Align2::RIGHT_CENTER, label, w::font_semibold(18.0 * s), color);
             rx = br.left() - cluster_gap;
         }
 
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let width = self.sys_status.paint_wifi(&p, pos2(rx, bar.center().y), s, t.text_dim);
+            if width > 0.0 { rx -= width + 12.0 * s; }
+        }
         // Notifications bell (always shown & controller-focusable; opens Quick Access on Notifications).
         let unread = f.app.state.notifications.as_ref().map_or(0usize, |d| d.unread as usize) + f.app.state.total_unread();
         let bell_r = Rect::from_center_size(pos2(rx - 22.0 * s, bar.center().y), vec2(44.0 * s, 44.0 * s));
@@ -1715,7 +1717,11 @@ impl BigPicture {
 
         // Offline indicator pill.
         if !f.app.state.online() && !f.app.demo {
-            let off_r = paint::badge(&p, pos2(rx, bar.center().y), Align2::RIGHT_CENTER, t!("Offline"), s * 0.9, t.away.gamma_multiply(0.28), t.away);
+            let label = match f.app.state.link {
+                client::Link::Reconnecting { .. } => t!("Reconnecting…"),
+                _ => t!("Steam offline"),
+            };
+            let off_r = paint::badge(&p, pos2(rx, bar.center().y), Align2::RIGHT_CENTER, label, s * 0.9, t.away.gamma_multiply(0.28), t.away);
             rx = off_r.left() - cluster_gap;
         }
 

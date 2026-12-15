@@ -1237,6 +1237,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 },
                 Row::Info { label: t!("Controllers connected").into(), value: bp.pads.to_string() },
             ];
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
+                out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if let Some(pct) = bp.sys_status.battery_percent {
                 let label = if bp.sys_status.battery_charging {
                     format!("{pct}% ({})", t!("Charging"))
@@ -1554,6 +1560,24 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
         y += h + 10.0 * s;
         if let Row::Info { label, value } = &row {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            // This whole page is informational. Every row needs a focus
+            // target so a controller can reach the last one at large scales.
+            if section == SYSTEM {
+                let id = Id::unique(("bp-status", label.as_str()));
+                let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                first_row.get_or_insert(bounds);
+                let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
+                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                if hit.focused {
+                    bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
+                    reveal = Some(bounds);
+                }
+                paint::wrapped(&q, pos2(r.left() + 16.0 * s, r.top() + 10.0 * s),
+                    &format!("{label} · {value}"), w::font(17.5 * s), f.t.text,
+                    (r.width() - 32.0 * s).max(40.0), 3);
+                continue;
+            }
             q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
             paint::line(&q, pos2(r.left() + 24.0 * s, r.center().y), Align2::LEFT_CENTER, label, w::font_semibold(21.0 * s), f.t.text_dim, r.width() * 0.56);
             paint::line(&q, pos2(r.right() - 24.0 * s, r.center().y), Align2::RIGHT_CENTER, value, w::font_medium(21.0 * s), f.t.text, r.width() * 0.40);
