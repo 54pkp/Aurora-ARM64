@@ -38,6 +38,7 @@ pub struct State {
     /// Market prices by (app, market hash name).
     pub market_prices: crate::read_cache::ReadCache<(AppId, String), Result<model::MarketPrice, String>, 128>,
     pub my_listings: Option<Result<model::MyListings, String>>,
+    pub market_history: Option<Result<model::MarketHistory, String>>,
     /// One explicit save batch across the two editors sharing this session.
     pub profile_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub profile_edit: Option<Result<model::ProfileEdit, String>>,
@@ -364,6 +365,7 @@ impl State {
                 self.market_prices.insert(key, result);
             }
             Event::MyListings(r) => self.my_listings = Some(r.clone()),
+            Event::MarketHistory(r) => self.market_history = Some(r.clone()),
             Event::ProfileEdit(r) => self.profile_edit = Some(r.clone()),
             Event::Locations { country, state, result: Ok(l) } => {
                 self.locations.insert((country.clone(), state.clone()), l.clone());
@@ -1319,6 +1321,7 @@ impl State {
         self.email = None;
         self.retire_wallet();
         self.my_listings = None;
+        self.market_history = None;
         self.profile_edit = None;
         self.inventories.clear();
         self.inventory_apps.clear();

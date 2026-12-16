@@ -126,7 +126,39 @@ fn snapshot<T: Clone>(slot: &Shared<T>) -> Option<Result<T, String>> {
     }
 }
 
+/// Pre-confirmation boundary notice shown before handing off to an external
+/// Steam checkout, wallet, or redeem page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalPurchaseNotice {
+    pub region_currency: String,
+    pub regional_restriction: &'static str,
+    pub fee_and_browser_boundary: &'static str,
+}
+
 impl Store {
+    pub(crate) fn external_purchase_notice(country: &str, currency_code: Option<i32>) -> ExternalPurchaseNotice {
+        let region = country.trim();
+        let region_label = if region.is_empty() { t!("Unknown") } else { region };
+        let currency_label = currency_code
+            .map(model::currency)
+            .map(|(code, _, _)| code)
+            .filter(|code| !code.is_empty())
+            .unwrap_or_else(|| t!("Unknown"));
+        ExternalPurchaseNotice {
+            region_currency: t!(
+                "Store region: {region} · Wallet currency: {currency}",
+                region = region_label,
+                currency = currency_label
+            ),
+            regional_restriction: t!(
+                "Regional restrictions apply: availability, gift eligibility, and key redemption depend on your Steam store region."
+            ),
+            fee_and_browser_boundary: t!(
+                "Opens in your browser. Final currency, taxes, and payment fees are confirmed on Steam; Aurora never completes a purchase automatically."
+            ),
+        }
+    }
+
     // ---------- browse ----------
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -962,16 +994,29 @@ impl Store {
         }
         if self.cart_browser.is_none() {
             if w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg).clicked() {
-                ui.data_mut(|d| d.insert_temp(region_id, CartRegion::current(ctx, &self.locale.0)));
+                ui.data_mut(|d| {
+                    d.insert_temp(region_id, CartRegion::current(ctx, &self.locale.0));
+                    d.insert_temp(ui.make_persistent_id("cart-browser-focus-cancel"), true);
+                });
                 self.cart_browser = ctx.state.cart_ticket();
             }
         } else {
             ui.push_id("cart-browser-review", |ui| {
                 const CART_URL: &str = "https://store.steampowered.com/cart";
+                let notice = Self::external_purchase_notice(&self.locale.0, ctx.state.wallet.map(|w| w.1));
                 ui.add(egui::Label::new(CART_URL).selectable(true));
                 ui.label(w::text(t!("Open the Steam cart in your browser? Check the signed-in account before continuing."), 14.0, t.text));
+                ui.label(w::text(&notice.region_currency, 13.0, t.text_dim));
+                ui.add(egui::Label::new(w::text(notice.regional_restriction, 13.0, t.text_dim)).wrap());
+                ui.add(egui::Label::new(w::text(notice.fee_and_browser_boundary, 13.0, t.away)).wrap());
                 ui.horizontal_wrapped(|ui| {
-                    let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked()
+                    let cancel_resp = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                    let focus_id = ui.make_persistent_id("cart-browser-focus-cancel");
+                    if ui.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false) {
+                        cancel_resp.request_focus();
+                        ui.data_mut(|d| d.insert_temp(focus_id, false));
+                    }
+                    let cancel = cancel_resp.clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)
                             || i.viewport().minimized == Some(true)
                             || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
@@ -1444,7 +1489,7 @@ fn confirm_cart_browser(
 
 #[cfg(test)]
 mod cart_review_tests {
-    use super::confirm_cart_browser;
+    use super::{Store, confirm_cart_browser};
     use std::sync::Arc;
 
     #[test]
@@ -1459,6 +1504,21 @@ mod cart_review_tests {
             assert!(!confirm_cart_browser(&mut request, now, true, cancel));
             assert!(request.is_none());
         }
+    }
+
+    #[test]
+    fn external_purchase_notice_localizes_region_currency_and_no_auto_purchase_in_zh_cn() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let cn = Store::external_purchase_notice("CN", Some(23));
+            assert!(cn.region_currency.contains("CN"), "got: {}", cn.region_currency);
+            assert!(cn.region_currency.contains("CNY"), "got: {}", cn.region_currency);
+            assert!(cn.regional_restriction.contains("地区"), "got: {}", cn.regional_restriction);
+            assert!(cn.fee_and_browser_boundary.contains("浏览器"), "got: {}", cn.fee_and_browser_boundary);
+            assert!(cn.fee_and_browser_boundary.contains("不会自动"), "got: {}", cn.fee_and_browser_boundary);
+
+            let unknown = Store::external_purchase_notice("", None);
+            assert!(unknown.region_currency.contains("未知"), "got: {}", unknown.region_currency);
+        });
     }
 }
 

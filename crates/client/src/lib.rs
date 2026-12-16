@@ -273,6 +273,7 @@ pub enum Command {
     /// The request may take effect without a further confirmation prompt.
     SellItem { ticket: Arc<()>, currency: i32, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64 },
     LoadMyListings,
+    LoadMarketHistory,
     /// Your profile's editable details, privacy, owned items, themes, and featured badge.
     LoadProfileEdit { language: String },
     SaveProfileInfo(Box<model::ProfileEdit>),
@@ -565,6 +566,7 @@ impl std::fmt::Debug for Command {
             Command::MarketPrice { app_id, hash_name, currency, country, full } => f.debug_struct("MarketPrice").field("app_id", app_id).field("hash_name", hash_name).field("currency", currency).field("country", country).field("full", full).finish(),
             Command::SellItem { .. } => f.write_str("SellItem([REDACTED])"),
             Command::LoadMyListings => f.write_str("LoadMyListings"),
+            Command::LoadMarketHistory => f.write_str("LoadMarketHistory"),
             Command::LoadProfileEdit { language } => f.debug_struct("LoadProfileEdit").field("language", language).finish(),
             Command::SaveProfileInfo(_) => f.write_str("SaveProfileInfo"),
             Command::SaveProfilePrivacy(p) => f.debug_tuple("SaveProfilePrivacy").field(p).finish(),
@@ -797,6 +799,7 @@ pub enum Event {
     /// A listing receipt is not an inventory snapshot. Ok(true) requires a further confirmation.
     ItemListed { app_id: AppId, context_id: u64, asset_id: u64, result: Result<bool, String> },
     MyListings(Result<model::MyListings, String>),
+    MarketHistory(Result<model::MarketHistory, String>),
     ProfileEdit(Result<model::ProfileEdit, String>),
     ProfileSaved { what: model::ProfileSave, result: Result<(), String> },
     /// (code, name) for [`Command::LoadLocations`].

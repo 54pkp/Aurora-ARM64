@@ -908,6 +908,7 @@ impl Inventory {
                 {
                     self.confirm_cancel = None;
                     ctx.send(Command::LoadMyListings);
+                    ctx.send(Command::LoadMarketHistory);
                 }
                 if w::button(ui, t, Some(icons::EXTERNAL), t!("Market history"), w::Kind::Ghost, w::Size::Sm).on_hover_text(t!("Opens in your browser")).clicked() {
                     self.request_external_handoff(owner, None, t!("Market history"), "https://steamcommunity.com/market/#myhistory");
@@ -1036,6 +1037,37 @@ impl Inventory {
                     {
                         ctx.send(Command::CancelBuyOrder { ticket, order_id: id });
                     }
+                }
+            }
+            if let Some(Ok(history)) = &ctx.state.market_history
+                && !history.entries.is_empty()
+            {
+                ui.add_space(14.0);
+                ui.label(w::text_bold(format!("{} ({})", t!("Market history"), history.entries.len()), 15.0, t.text));
+                ui.add_space(4.0);
+                for entry in &history.entries {
+                    let kind_label = match entry.kind {
+                        model::MarketHistoryKind::Sold => t!("Sold"),
+                        model::MarketHistoryKind::Purchased => t!("Purchased"),
+                        model::MarketHistoryKind::Listed => t!("Listed"),
+                        model::MarketHistoryKind::Cancelled => t!("Cancelled"),
+                        model::MarketHistoryKind::Other(_) => t!("Unknown"),
+                    };
+                    let sub = if entry.time > 0 {
+                        format!("{kind_label} · {}", ui::ago(entry.time))
+                    } else {
+                        kind_label.to_string()
+                    };
+                    let price = if entry.price == 0 {
+                        t!("Unknown").to_string()
+                    } else if entry.amount > 1 {
+                        format!("{} × {}", entry.amount, money(entry.price, entry.currency))
+                    } else {
+                        money(entry.price, entry.currency)
+                    };
+                    row(ui, t, &entry.icon, &entry.name, None, &sub, |ui| {
+                        ui.label(w::text_bold(price, 14.0, t.text));
+                    });
                 }
             }
         });

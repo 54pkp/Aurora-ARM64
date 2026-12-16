@@ -106,6 +106,8 @@ pub struct Store {
     /// Discovery Queue walkthrough state.
     discovery: Option<Result<Vec<AppId>, String>>,
     discovery_skip: Option<(Arc<()>, std::time::Instant)>,
+    discovery_bp_pending: Option<(usize, usize)>,
+    discovery_bp_ready: Option<(usize, usize)>,
     discovery_wait: bool,
     discovery_late: bool,
     discovery_asked: Option<std::time::Instant>,
@@ -193,6 +195,8 @@ impl Store {
             points: Default::default(),
             discovery: None,
             discovery_skip: None,
+            discovery_bp_pending: None,
+            discovery_bp_ready: None,
             discovery_wait: false,
             discovery_late: false,
             discovery_asked: None,
@@ -444,6 +448,8 @@ impl Store {
         self.micro = Default::default();
         self.stop_trailer();
         self.discovery_skip = None;
+        self.discovery_bp_pending = None;
+        self.discovery_bp_ready = None;
         self.discovery_wait = false;
         self.discovery_late = false;
         self.discovery_asked = None;
@@ -459,6 +465,8 @@ impl Store {
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
         self.discovery_skip = None;
+        self.discovery_bp_pending = None;
+        self.discovery_bp_ready = None;
         self.discovery_wait = false;
         self.discovery_late = false;
         self.discovery_asked = None;
@@ -544,6 +552,8 @@ impl Store {
 
     fn open(&mut self, view: View) {
         self.discovery_skip = None;
+        self.discovery_bp_pending = None;
+        self.discovery_bp_ready = None;
         if !matches!(view, View::Discovery(_)) {
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -788,6 +798,8 @@ impl Extension for Store {
         if matches!(event, client::Event::Link(_) | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) | client::Event::DiscoveryQueue(_)) {
             self.discovery_skip = None;
+            self.discovery_bp_pending = None;
+            self.discovery_bp_ready = None;
         }
         if let client::Event::DiscoverySkipped { request, confirmed } = event {
             self.finish_skip(ctx, request, *confirmed);
@@ -831,6 +843,8 @@ impl Extension for Store {
             self.recs = None;
             self.discovery = None;
             self.discovery_skip = None;
+            self.discovery_bp_pending = None;
+            self.discovery_bp_ready = None;
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;

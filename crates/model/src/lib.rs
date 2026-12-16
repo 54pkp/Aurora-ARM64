@@ -1701,6 +1701,40 @@ pub struct MyListings {
     pub buy_orders: Vec<BuyOrder>,
 }
 
+/// Kind of Community Market transaction history event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarketHistoryKind {
+    #[default]
+    Listed,
+    Cancelled,
+    Sold,
+    Purchased,
+    Other(u32),
+}
+
+/// One read-only Community Market transaction history entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketHistoryEntry {
+    pub event_id: String,
+    pub kind: MarketHistoryKind,
+    pub app_id: AppId,
+    pub name: String,
+    pub icon: String,
+    pub price: u64,
+    pub currency: i32,
+    pub amount: u64,
+    /// Unix seconds.
+    pub time: u64,
+    pub market_hash_name: String,
+}
+
+/// Read-only Community Market transaction history snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketHistory {
+    pub entries: Vec<MarketHistoryEntry>,
+    pub total: u64,
+}
+
 /// Community Market fee math, matching Steam's own: a Steam fee (5%) plus the
 /// game's fee (usually 10%), each rounded down and at least the wallet
 /// currency's minimum fee (1 cent in USD, more in some currencies).

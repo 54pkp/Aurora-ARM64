@@ -3116,6 +3116,7 @@ async fn online(
                 Some(Command::MarketPrice { app_id, hash_name, currency, country, full }) => st.market_price(app_id, hash_name, currency, country, full),
                 Some(Command::SellItem { ticket: _, currency: _, app_id, context_id, asset_id, amount, receive }) => st.sell_item(app_id, context_id, asset_id, amount, receive, sink),
                 Some(Command::LoadMyListings) => st.my_listings(sink),
+                Some(Command::LoadMarketHistory) => st.market_history(sink),
                 Some(Command::LoadProfileEdit { language }) => {
                     let conn = st.conn.clone();
                     // Only the latest requested snapshot may refresh the editors.
@@ -5454,6 +5455,27 @@ impl Online {
                 Err(e) => Err(e),
             };
             sink(Event::MyListings(result));
+        });
+    }
+
+    fn market_history(&self, sink: &Sink) {
+        let (conn, me, refresh, cache, sink) = (self.conn.clone(), self.me, self.refresh_token.clone(), self.web.clone(), sink.clone());
+        tokio::spawn(async move {
+            let result = match crate::market::web(&conn, me, &refresh, &cache).await {
+                Ok(w) => match crate::market::market_history_checked(&w, 50).await {
+                    Ok(v) => Ok(v),
+                    Err(crate::market::MyListingsError::Auth(_)) => {
+                        crate::market::invalidate_web(&cache).await;
+                        match crate::market::web(&conn, me, &refresh, &cache).await {
+                            Ok(fresh) => crate::market::market_history_checked(&fresh, 50).await.map_err(crate::market::MyListingsError::into_message),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e.into_message()),
+                },
+                Err(e) => Err(e),
+            };
+            sink(Event::MarketHistory(result));
         });
     }
 

@@ -15,7 +15,7 @@ pub(super) mod workshop;
 
 use super::focus::{Hit, Place, since};
 use super::paint::{self, Kind};
-use super::{BigPicture, ChatTarget, Frame, Page, Tab};
+use super::{BigPicture, ChatTarget, Frame, MarketTab, Page, StoreHandoff, Tab};
 use crate::app::SteamApp;
 use crate::builtin::{is_soundtrack_app, music_copy};
 #[cfg(test)]
@@ -75,7 +75,9 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         #[cfg(target_os = "linux")]
         Page::Compatibility(id) => compatibility_page(bp, ui, f, top, id),
         Page::StoreApp(id) => store_app(bp, ui, f, top, id),
+        Page::DiscoveryQueue(pos) => discovery_queue_page(bp, ui, f, top, pos),
         Page::Cart => cart_page(bp, ui, f, top),
+        Page::Market(tab) => market_page(bp, ui, f, top, tab),
         Page::Review(id, review) => review_page(ui, f, top, id, &review),
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
         Page::Search => search(bp, ui, f, top),
@@ -2808,27 +2810,390 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
 
 // ---------- Store ----------
 
+fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, pos: usize) -> f32 {
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = f.view.width() - 2.0 * f.pad;
+    let mut y = top + 16.0 * s;
+
+    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_poll_advance(cx, pos)).flatten() {
+        bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+        return y - top + 90.0 * s;
+    }
+
+    let queue = match with_store(f.app, f.actions, |st, cx| st.bp_discovery_state(cx)).flatten() {
+        Some(Ok(q)) => q,
+        Some(Err(err)) => {
+            heading(ui, f, &mut y, t!("Your discovery queue"));
+            y = paint::wrapped(ui.painter(), pos2(left, y), &i18n::tr_dyn(&err), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            let retry_id = Id::unique("bp-dq-retry");
+            bp.preferred = Some(retry_id);
+            let (retry_r, retry_hit) = button(bp, ui, f, retry_id, pos2(left, y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Primary, None);
+            if retry_hit.activated {
+                with_store(f.app, f.actions, |st, cx| st.bp_discovery_ask(cx, false));
+            }
+            let (_, back_hit) = button(bp, ui, f, Id::unique("bp-dq-err-back"), pos2(retry_r.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
+            if back_hit.activated {
+                with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+                bp.back(f.now);
+            }
+            return y - top + 120.0 * s;
+        }
+        None => {
+            heading(ui, f, &mut y, t!("Your discovery queue"));
+            y = paint::wrapped(ui.painter(), pos2(left, y), t!("Loading your discovery queue…"), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            let back_id = Id::unique("bp-dq-loading-back");
+            bp.preferred = Some(back_id);
+            let (_, hit) = button(bp, ui, f, back_id, pos2(left, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
+            if hit.activated {
+                with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+                bp.back(f.now);
+            }
+            return y - top + 120.0 * s;
+        }
+    };
+
+    let Some(&id) = queue.get(pos) else {
+        let title = if queue.is_empty() {
+            t!("Your discovery queue is empty")
+        } else {
+            t!("You've been through your queue")
+        };
+        heading(ui, f, &mut y, title);
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            t!("Steam picks a new set of games for you each time."),
+            w::font(20.0 * s),
+            f.t.text_dim,
+            width,
+            usize::MAX,
+        ).bottom() + 28.0 * s;
+        let restart_id = Id::unique("bp-dq-restart");
+        bp.preferred = Some(restart_id);
+        let (r, hit) = button(bp, ui, f, restart_id, pos2(left, y), 0.0, Some(icons::REFRESH), t!("Start another queue"), Kind::Primary, None);
+        if hit.activated {
+            with_store(f.app, f.actions, |st, cx| st.bp_discovery_ask(cx, true));
+            bp.replace_top(Page::DiscoveryQueue(0), f.now);
+            return y - top + 120.0 * s;
+        }
+        let (_, back_hit) = button(bp, ui, f, Id::unique("bp-dq-done-back"), pos2(r.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back to the store"), Kind::Secondary, None);
+        if back_hit.activated {
+            with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+            bp.back(f.now);
+        }
+        return y - top + 120.0 * s;
+    };
+
+    let progress = t!("{n} of {total}", n = pos + 1, total = queue.len());
+    heading(ui, f, &mut y, &format!("{}  ·  {progress}", t!("Your discovery queue")));
+
+    let advancing = with_store(f.app, f.actions, |st, _| st.bp_discovery_advancing()).unwrap_or(false);
+    let next_label = if advancing {
+        t!("Saving…")
+    } else {
+        Store::discovery_next_label(pos, queue.len())
+    };
+
+    let access = with_store(f.app, f.actions, |st, cx| st.big_picture_access(cx, id)).flatten();
+    if matches!(access, Some(Ok(false))) {
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            t!("This game contains content you chose to hide in your store preferences."),
+            w::font(21.0 * s),
+            f.t.text_dim,
+            width,
+            usize::MAX,
+        ).bottom() + 24.0 * s;
+        let next_id = Id::unique(("bp-dq-next", pos));
+        bp.preferred = Some(next_id);
+        let (r_next, hit_next) = button(bp, ui, f, next_id, pos2(left, y), 0.0, Some(icons::ARROW_RIGHT), next_label, Kind::Primary, None);
+        if hit_next.activated && !advancing {
+            if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
+                bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+                return y - top + 120.0 * s;
+            }
+        }
+        let (r_allow, hit_allow) = button(bp, ui, f, Id::unique(("bp-dq-allow", pos)), pos2(r_next.right() + 20.0 * s, y), 0.0, Some(icons::STORE), t!("View page"), Kind::Secondary, None);
+        if hit_allow.activated {
+            with_store(f.app, f.actions, |st, _| st.allow_big_picture_page(id));
+        }
+        let (_, hit_back) = button(bp, ui, f, Id::unique(("bp-dq-mature-back", pos)), pos2(r_allow.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
+        if hit_back.activated {
+            with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+            bp.back(f.now);
+        }
+        return y - top + 120.0 * s;
+    }
+
+    bp.bg_want = Some(id);
+    let details = with_store(f.app, f.actions, |st, cx| st.details_for(cx, id)).flatten();
+    let header = Rect::from_min_size(pos2(left, y), vec2(560.0 * s, 262.0 * s));
+    let (k, dy) = appear(ui, bp, 0);
+    let c = paint::faded(ui, header.expand(40.0 * s), k);
+    let header_url = details.as_ref().map(|d| d.header.clone()).unwrap_or_else(|| art::header(id));
+    paint::shadow(c.painter(), header, 14.0 * s, s, 0.8, Color32::from_black_alpha(220));
+    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), &header_url, paint::radius(14.0 * s)) {
+        paint::skeleton(&c, &f.t, header, paint::radius(14.0 * s));
+    }
+
+    let tx = header.right() + 40.0 * s;
+    let tw = (f.view.right() - f.pad - tx).max(200.0 * s);
+    let p = ui.painter().clone();
+    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || f.app.local.games.iter().any(|g| g.app_id == id);
+    match &details {
+        Some(d) => {
+            let r = paint::wrapped(&p, pos2(tx, y), &d.name, w::font_bold(38.0 * s), f.t.text, tw, 2);
+            let mut ty = r.bottom() + 14.0 * s;
+            let meta: Vec<String> = [
+                d.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                d.release_date.clone(),
+                d.developers.first().cloned().unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|x| !x.is_empty())
+            .collect();
+            if !meta.is_empty() {
+                paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &meta.join("   ·   "), w::font_medium(18.0 * s), f.t.text_faint, tw);
+                ty += 32.0 * s;
+            }
+            let status_text = if owned {
+                t!("In your library").to_string()
+            } else if d.is_free {
+                t!("Free").to_string()
+            } else {
+                crate::builtin::localized_details_price(d).unwrap_or_default()
+            };
+            if !status_text.is_empty() {
+                let status_color = if owned { f.t.online } else { f.t.accent };
+                paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &status_text, w::font_semibold(21.0 * s), status_color, tw);
+                ty += 34.0 * s;
+            }
+            paint::wrapped(&p, pos2(tx, ty), &d.short_description, w::font(20.0 * s), f.t.text_dim, tw, 4);
+        }
+        None => {
+            let name = f.app.state.app_name(id).map(str::to_owned).unwrap_or_else(|| format!("App {id}"));
+            p.text(pos2(tx, y), Align2::LEFT_TOP, name, w::font_bold(38.0 * s), f.t.text);
+            paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(tx, y + 68.0 * s), vec2(tw.min(620.0 * s), 110.0 * s)), paint::radius(8.0 * s));
+        }
+    }
+
+    y = header.bottom() + 36.0 * s;
+    let next_id = Id::unique(("bp-dq-next", pos));
+    bp.preferred = Some(next_id);
+    let mut x = left;
+    let (r_next, hit_next) = button(bp, ui, f, next_id, pos2(x, y), 0.0, Some(icons::ARROW_RIGHT), next_label, Kind::Primary, None);
+    if hit_next.activated && !advancing {
+        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
+            bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+            return y - top + 120.0 * s;
+        }
+    }
+    x = r_next.right() + 18.0 * s;
+    let details_label = t!("Game details");
+    if x + paint::pill_width(ui, true, details_label, s) > f.view.right() - f.pad {
+        x = left;
+        y += 88.0 * s;
+    }
+    let (r_det, hit_det) = button(bp, ui, f, Id::unique(("bp-dq-details", pos)), pos2(x, y), 0.0, Some(icons::STORE), details_label, Kind::Secondary, None);
+    if hit_det.activated {
+        bp.open(Page::StoreApp(id), f.now);
+        return y - top + 120.0 * s;
+    }
+    x = r_det.right() + 18.0 * s;
+    if pos > 0 {
+        let prev_label = t!("Previous");
+        if x + paint::pill_width(ui, true, prev_label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 88.0 * s;
+        }
+        let (r_prev, hit_prev) = button(bp, ui, f, Id::unique(("bp-dq-prev", pos)), pos2(x, y), 0.0, Some(icons::ARROW_LEFT), prev_label, Kind::Secondary, None);
+        if hit_prev.activated {
+            with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+            bp.replace_top(Page::DiscoveryQueue(pos - 1), f.now);
+            return y - top + 120.0 * s;
+        }
+        x = r_prev.right() + 18.0 * s;
+    }
+    let demo = f.app.demo;
+    if !owned
+        && let Some(wished) = with_store(f.app, f.actions, |st, cx| {
+            (st.wishlist_editable(cx) && (!demo || cx.state.account == "demo")).then(|| st.is_wishlisted(cx, id))
+        }).flatten()
+    {
+        let w_label = if wished { t!("On your wishlist") } else { t!("Add to wishlist") };
+        if x + paint::pill_width(ui, true, w_label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 88.0 * s;
+        }
+        let (r_wish, hit_wish) = button(bp, ui, f, Id::unique(("bp-dq-wish", pos)), pos2(x, y), 0.0, Some(icons::HEART), w_label, Kind::Secondary, None);
+        if hit_wish.activated {
+            with_store(f.app, f.actions, |st, cx| st.toggle_wishlist(cx, id, wished));
+        }
+        x = r_wish.right() + 18.0 * s;
+    }
+    let back_label = t!("Back");
+    if x + paint::pill_width(ui, true, back_label, s) > f.view.right() - f.pad {
+        x = left;
+        y += 88.0 * s;
+    }
+    let (_, hit_back) = button(bp, ui, f, Id::unique(("bp-dq-back", pos)), pos2(x, y), 0.0, Some(icons::ARROW_LEFT), back_label, Kind::Secondary, None);
+    if hit_back.activated {
+        with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+        bp.back(f.now);
+    }
+    y - top + 120.0 * s
+}
+
+fn store_handoff_meta(handoff: StoreHandoff) -> (&'static str, String) {
+    match handoff {
+        StoreHandoff::CartCheckout => (t!("Continue to checkout"), "https://store.steampowered.com/cart".into()),
+        StoreHandoff::RedeemCode => (t!("Redeem a Steam Wallet code…"), "https://store.steampowered.com/account/redeemwalletcode".into()),
+        StoreHandoff::WalletFunds => (t!("Steam Wallet"), "https://store.steampowered.com/steamaccount/addfunds".into()),
+        StoreHandoff::StoreAppPurchase(id) => (t!("Buy in the store window"), format!("https://store.steampowered.com/app/{id}/")),
+    }
+}
+
+fn store_handoff_confirm(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    top: f32,
+    handoff: StoreHandoff,
+    first: u64,
+    return_focus: Id,
+) -> f32 {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let page_active = !f.app.exiting
+        && bp.active
+        && ui.is_enabled()
+        && !bp.launch_dialog
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && super::handoff::focused(ui.ctx());
+    if !page_active || bp.in_game() || frame < first {
+        bp.store_handoff = None;
+        return 0.0;
+    }
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = f.view.width() - 2.0 * f.pad;
+    let mut y = top + 18.0 * s;
+    let (title, url) = store_handoff_meta(handoff);
+    let notice = Store::external_purchase_notice(&f.app.state.country, f.app.state.wallet.map(|w| w.1));
+    heading(ui, f, &mut y, title);
+    let mut line = |text: &str, color: Color32| {
+        let r = paint::wrapped(ui.painter(), pos2(left, y), text, w::font(20.0 * s), color, width, usize::MAX);
+        y = r.bottom() + 14.0 * s;
+    };
+    line(&notice.region_currency, f.t.text);
+    line(notice.regional_restriction, f.t.text_dim);
+    line(notice.fee_and_browser_boundary, f.t.away);
+    line(&url, f.t.text_faint);
+    y += 10.0 * s;
+
+    let cancel_id = Id::unique(("bp-store-handoff-cancel", handoff));
+    let open_id = Id::unique(("bp-store-handoff-open", handoff));
+    // Cancel is always the default focus to prevent accidental external handoffs or purchases.
+    bp.preferred = Some(cancel_id);
+    let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, 64.0 * s));
+    let cancel = compact_row(bp, ui, f, cancel_id, row(y), icons::CARET_LEFT, t!("Cancel"), t!("Aurora")).activated;
+    y += 76.0 * s;
+    let open_label = match handoff {
+        StoreHandoff::StoreAppPurchase(_) => t!("Buy in the store window"),
+        _ => t!("Open in browser"),
+    };
+    let open = compact_row(bp, ui, f, open_id, row(y), icons::EXTERNAL, open_label, t!("Opens in your browser")).activated;
+    let settled = !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+    if (cancel || (open && frame > first)) && settled {
+        bp.store_handoff = None;
+        bp.focus.current = Some(return_focus);
+        bp.focus.by_pointer = false;
+        if !cancel && open {
+            match handoff {
+                StoreHandoff::StoreAppPurchase(id) => {
+                    bp.leave(ui.ctx());
+                    f.actions.push(Action::Navigate { page: "store".into(), arg: Some(format!("app:{id}")) });
+                }
+                _ => crate::links::open_page(ui.ctx(), &url),
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    y - top + 90.0 * s
+}
+
 // Read-only in game mode. No package lookup, browser or cart edits here.
 fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
+    if let Some((handoff, first)) = bp.store_handoff
+        && matches!(handoff, StoreHandoff::CartCheckout | StoreHandoff::RedeemCode | StoreHandoff::WalletFunds)
+    {
+        let return_focus = match handoff {
+            StoreHandoff::CartCheckout => Id::unique("bp-cart-checkout"),
+            StoreHandoff::RedeemCode => Id::unique("bp-cart-redeem"),
+            StoreHandoff::WalletFunds => Id::unique("bp-cart-wallet"),
+            StoreHandoff::StoreAppPurchase(_) => Id::unique("bp-cart-back"),
+        };
+        return store_handoff_confirm(bp, ui, f, top, handoff, first, return_focus);
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 16.0 * s;
     heading(ui, f, &mut y, t!("Your cart"));
     let note = Store::cart_note(&f.app.state);
-    y = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
-    let (back, hit) = button(bp, ui, f, Id::unique("bp-cart-back"), pos2(left, y), 0.0,
+    y = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 12.0 * s;
+    let notice = Store::external_purchase_notice(&f.app.state.country, f.app.state.wallet.map(|w| w.1));
+    y = paint::wrapped(ui.painter(), pos2(left, y), &notice.region_currency, w::font(18.0 * s), f.t.text, width, usize::MAX).bottom() + 8.0 * s;
+    y = paint::wrapped(ui.painter(), pos2(left, y), notice.regional_restriction, w::font(17.5 * s), f.t.text_dim, width, usize::MAX).bottom() + 8.0 * s;
+    y = paint::wrapped(ui.painter(), pos2(left, y), notice.fee_and_browser_boundary, w::font(17.5 * s), f.t.away, width, usize::MAX).bottom() + 20.0 * s;
+    let mut x = left;
+    let (back, hit) = button(bp, ui, f, Id::unique("bp-cart-back"), pos2(x, y), 0.0,
         None, t!("Back"), Kind::Secondary, None);
     if hit.activated {
         bp.back(f.now);
         return y - top + 90.0 * s;
     }
+    x = back.right() + 18.0 * s;
     if !f.app.demo && let Some(read) = f.app.state.cart_load(true) {
         let label = if f.app.state.cart.is_some() { t!("Reload cart") } else { t!("Load cart") };
-        let (_, hit) = button(bp, ui, f, Id::unique("bp-cart-read"), pos2(back.right() + 20.0 * s, y), 0.0,
+        if x + paint::pill_width(ui, true, label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 88.0 * s;
+        }
+        let (r, hit) = button(bp, ui, f, Id::unique("bp-cart-read"), pos2(x, y), 0.0,
             Some(icons::REFRESH), label, Kind::Primary, None);
         if hit.activated {
             f.app.client.send(read);
+        }
+        x = r.right() + 18.0 * s;
+    }
+    if !bp.in_game() {
+        let checkout_label = t!("Continue to checkout");
+        if x + paint::pill_width(ui, true, checkout_label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 88.0 * s;
+        }
+        let (r_chk, hit_chk) = button(bp, ui, f, Id::unique("bp-cart-checkout"), pos2(x, y), 0.0,
+            Some(icons::EXTERNAL), checkout_label, Kind::Secondary, None);
+        if hit_chk.activated {
+            bp.store_handoff = Some((StoreHandoff::CartCheckout, ui.ctx().cumulative_frame_nr()));
+            ui.ctx().request_repaint();
+            return y - top + 90.0 * s;
+        }
+        x = r_chk.right() + 18.0 * s;
+        let redeem_label = t!("Redeem a Steam Wallet code…");
+        if x + paint::pill_width(ui, true, redeem_label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 88.0 * s;
+        }
+        let (_, hit_redeem) = button(bp, ui, f, Id::unique("bp-cart-redeem"), pos2(x, y), 0.0,
+            Some(icons::EXTERNAL), redeem_label, Kind::Secondary, None);
+        if hit_redeem.activated {
+            bp.store_handoff = Some((StoreHandoff::RedeemCode, ui.ctx().cumulative_frame_nr()));
+            ui.ctx().request_repaint();
+            return y - top + 90.0 * s;
         }
     }
     y += 104.0 * s;
@@ -2845,6 +3210,207 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
             y += 82.0 * s;
         }
     }
+    y - top + 24.0 * s
+}
+
+fn market_money(cents: u64, currency: i32) -> String {
+    if cents == 0 || model::currency(currency).0.is_empty() {
+        t!("Unknown").to_string()
+    } else {
+        model::format_money(cents.min(i64::MAX as u64) as i64, currency)
+    }
+}
+
+fn market_buy_order_summary(order: &model::BuyOrder) -> (String, String) {
+    let base = if order.name.trim().is_empty() {
+        order.market_hash_name.trim()
+    } else {
+        order.name.trim()
+    };
+    let title = if order.quantity > 0 {
+        format!("{base} · {}/{}", order.remaining, order.quantity)
+    } else {
+        base.to_string()
+    };
+    (title, market_money(order.price, order.currency))
+}
+
+fn market_history_kind_label(kind: model::MarketHistoryKind) -> &'static str {
+    match kind {
+        model::MarketHistoryKind::Sold => t!("Sold"),
+        model::MarketHistoryKind::Purchased => t!("Purchased"),
+        model::MarketHistoryKind::Listed => t!("Listed"),
+        model::MarketHistoryKind::Cancelled => t!("Cancelled"),
+        model::MarketHistoryKind::Other(_) => t!("Unknown"),
+    }
+}
+
+fn market_history_summary(entry: &model::MarketHistoryEntry) -> (String, String) {
+    let kind = market_history_kind_label(entry.kind);
+    let base = if entry.name.trim().is_empty() {
+        entry.market_hash_name.trim()
+    } else {
+        entry.name.trim()
+    };
+    let title = if entry.time > 0 {
+        format!("{base} · {kind} · {}", ui::ago(entry.time))
+    } else {
+        format!("{base} · {kind}")
+    };
+    let price = if entry.price == 0 {
+        t!("Unknown").to_string()
+    } else if entry.amount > 1 {
+        format!("{} × {}", entry.amount, market_money(entry.price, entry.currency))
+    } else {
+        market_money(entry.price, entry.currency)
+    };
+    (title, price)
+}
+
+// Read-only Community Market view in Big Picture: Buy Orders, Transaction History, and Active Listings.
+// Zero automatic trade, sell, or cancel mutations.
+fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: MarketTab) -> f32 {
+    if !f.app.demo && f.app.state.online() && f.app.state.steam_id != 0 && bp.market_requested != Some(f.app.state.steam_id) {
+        bp.market_requested = Some(f.app.state.steam_id);
+        if f.app.state.my_listings.is_none() {
+            f.app.client.send(Command::LoadMyListings);
+        }
+        if f.app.state.market_history.is_none() {
+            f.app.client.send(Command::LoadMarketHistory);
+        }
+    }
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = f.view.width() - 2.0 * f.pad;
+    let mut y = top + 16.0 * s;
+    heading(ui, f, &mut y, t!("Community Market"));
+    y = paint::wrapped(
+        ui.painter(),
+        pos2(left, y),
+        t!("Read-only market view in Big Picture. Active buy orders and transaction history are displayed here without automatic trades or cancellations."),
+        w::font(19.0 * s),
+        f.t.text_dim,
+        width,
+        usize::MAX,
+    ).bottom() + 20.0 * s;
+
+    let mut x = left;
+    let (back, hit_back) = button(bp, ui, f, Id::unique("bp-market-back"), pos2(x, y), 0.0,
+        Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
+    if hit_back.activated {
+        bp.back(f.now);
+        return y - top + 90.0 * s;
+    }
+    x = back.right() + 16.0 * s;
+
+    let tabs = [
+        (MarketTab::BuyOrders, "bp-market-tab-orders", icons::TAG, t!("Buy orders")),
+        (MarketTab::History, "bp-market-tab-history", icons::CLOCK, t!("Market history")),
+        (MarketTab::Listings, "bp-market-tab-listings", icons::STOREFRONT, t!("On sale")),
+    ];
+    for (target, id_key, icon, label) in tabs {
+        if x + paint::pill_width(ui, true, label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 84.0 * s;
+        }
+        let kind = if tab == target { Kind::Primary } else { Kind::Secondary };
+        let id = Id::unique(id_key);
+        if tab == target && bp.preferred.is_none() {
+            bp.preferred = Some(id);
+        }
+        let (r, hit) = button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None);
+        if hit.activated && tab != target {
+            bp.replace_top(Page::Market(target), f.now);
+            return y - top + 90.0 * s;
+        }
+        x = r.right() + 16.0 * s;
+    }
+
+    if !f.app.demo && f.app.state.online() {
+        let refresh_label = t!("Refresh");
+        if x + paint::pill_width(ui, true, refresh_label, s) > f.view.right() - f.pad {
+            x = left;
+            y += 84.0 * s;
+        }
+        let (_, hit_ref) = button(bp, ui, f, Id::unique("bp-market-refresh"), pos2(x, y), 0.0,
+            Some(icons::REFRESH), refresh_label, Kind::Secondary, None);
+        if hit_ref.activated {
+            f.app.client.send(Command::LoadMyListings);
+            f.app.client.send(Command::LoadMarketHistory);
+        }
+    }
+    y += 100.0 * s;
+
+    match tab {
+        MarketTab::BuyOrders => match &f.app.state.my_listings {
+            None => {
+                y = paint::wrapped(ui.painter(), pos2(left, y), t!("Loading…"), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            }
+            Some(Err(err)) => {
+                heading(ui, f, &mut y, t!("Couldn't load your listings"));
+                y = paint::wrapped(ui.painter(), pos2(left, y), &i18n::tr_dyn(err), w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            }
+            Some(Ok(data)) => {
+                if data.buy_orders.is_empty() {
+                    heading(ui, f, &mut y, t!("No buy orders right now"));
+                } else {
+                    for (i, order) in data.buy_orders.iter().enumerate() {
+                        let (title, price) = market_buy_order_summary(order);
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
+                        compact_row(bp, ui, f, Id::unique(("bp-market-order", i, order.order_id)), rect, icons::TAG, &title, &price);
+                        y += 82.0 * s;
+                    }
+                }
+            }
+        },
+        MarketTab::History => match &f.app.state.market_history {
+            None => {
+                y = paint::wrapped(ui.painter(), pos2(left, y), t!("Loading…"), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            }
+            Some(Err(err)) => {
+                heading(ui, f, &mut y, t!("Couldn't load your market history"));
+                y = paint::wrapped(ui.painter(), pos2(left, y), &i18n::tr_dyn(err), w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            }
+            Some(Ok(history)) => {
+                if history.entries.is_empty() {
+                    heading(ui, f, &mut y, t!("No market history yet"));
+                } else {
+                    for (i, entry) in history.entries.iter().enumerate() {
+                        let (title, price) = market_history_summary(entry);
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
+                        compact_row(bp, ui, f, Id::unique(("bp-market-hist", i, &entry.event_id)), rect, icons::CLOCK, &title, &price);
+                        y += 82.0 * s;
+                    }
+                }
+            }
+        },
+        MarketTab::Listings => match &f.app.state.my_listings {
+            None => {
+                y = paint::wrapped(ui.painter(), pos2(left, y), t!("Loading…"), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            }
+            Some(Err(err)) => {
+                heading(ui, f, &mut y, t!("Couldn't load your listings"));
+                y = paint::wrapped(ui.painter(), pos2(left, y), &i18n::tr_dyn(err), w::font(19.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            }
+            Some(Ok(data)) => {
+                if data.listings.is_empty() {
+                    heading(ui, f, &mut y, t!("Nothing on the market"));
+                } else {
+                    for (i, l) in data.listings.iter().enumerate() {
+                        let price = if l.amount > 1 && l.buyer_pays > 0 {
+                            format!("{} × {}", l.amount, market_money(l.buyer_pays, l.currency))
+                        } else {
+                            market_money(l.buyer_pays, l.currency)
+                        };
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
+                        compact_row(bp, ui, f, Id::unique(("bp-market-list", i, l.listing_id)), rect, icons::STOREFRONT, &l.name, &price);
+                        y += 82.0 * s;
+                    }
+                }
+            }
+        },
+    }
+
     y - top + 24.0 * s
 }
 
@@ -2867,11 +3433,33 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if hit.activated {
         bp.open(Page::Cart, f.now);
     }
+    let dq_label = t!("Discovery queue");
+    let mut x = cart.right() + 20.0 * s;
+    if x + paint::pill_width(ui, true, dq_label, s) > f.view.right() - f.pad {
+        x = f.view.left() + f.pad;
+        y += 88.0 * s;
+    }
+    let (dq, hit) = button(bp, ui, f, Id::unique("bp-store-discovery"), pos2(x, y), 0.0,
+        Some(icons::STACK), dq_label, Kind::Secondary, None);
+    if hit.activated {
+        bp.open(Page::DiscoveryQueue(0), f.now);
+    }
+    let market_label = t!("Community Market");
+    let mut x = dq.right() + 20.0 * s;
+    if x + paint::pill_width(ui, true, market_label, s) > f.view.right() - f.pad {
+        x = f.view.left() + f.pad;
+        y += 88.0 * s;
+    }
+    let (market, hit) = button(bp, ui, f, Id::unique("bp-store-market"), pos2(x, y), 0.0,
+        Some(icons::STOREFRONT), market_label, Kind::Secondary, None);
+    if hit.activated {
+        bp.open(Page::Market(MarketTab::BuyOrders), f.now);
+    }
     if !f.app.demo {
         if let Some(load) = f.app.state.wishlist_load(false) {
             f.app.client.send(load);
         } else if let Some(retry) = f.app.state.wishlist_load(true) {
-            let mut x = cart.right() + 20.0 * s;
+            let mut x = market.right() + 20.0 * s;
             if x + paint::pill_width(ui, true, t!("Reload wishlist"), s) > f.view.right() - f.pad {
                 x = f.view.left() + f.pad;
                 y += 88.0 * s;
@@ -2983,6 +3571,11 @@ fn store_details_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: f32, 
 }
 
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
+    if let Some((handoff @ StoreHandoff::StoreAppPurchase(target), first)) = bp.store_handoff
+        && target == id
+    {
+        return store_handoff_confirm(bp, ui, f, top, handoff, first, Id::unique(("bp-sa-main", id)));
+    }
     let s = f.s;
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
@@ -3054,9 +3647,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let label = store_app_buy_label(details.as_deref());
         let (r, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::CART), &label, Kind::Primary, None);
         if hit.activated {
-            // Paying happens in the normal window's store (Steam takes payment on its website).
-            bp.leave(ui.ctx());
-            f.actions.push(Action::Navigate { page: "store".into(), arg: Some(format!("app:{id}")) });
+            // Show regional, currency/fee, and no-automatic-purchase pre-confirmation before leaving Big Picture.
+            bp.store_handoff = Some((StoreHandoff::StoreAppPurchase(id), ui.ctx().cumulative_frame_nr()));
+            ui.ctx().request_repaint();
         }
         let x = r.right() + 20.0 * s;
         // Search and deep links can open a game without visiting the store tab.
@@ -4958,6 +5551,130 @@ mod store_price_tests {
         assert!(!toggle_friend_group(&mut bp, FriendGroup::Offline));
         assert!(!bp.friends_collapsed.contains(&FriendGroup::Offline.key()));
         assert_eq!(bp.focus.current, Some(FriendGroup::Offline.header_id()));
+    }
+}
+
+#[cfg(test)]
+mod store_and_market_bp_tests {
+    use super::{
+        BigPicture, MarketTab, Page, StoreHandoff, Tab, market_buy_order_summary,
+        market_history_kind_label, market_history_summary, store_handoff_meta,
+    };
+    use egui::Id;
+
+    #[test]
+    fn discovery_queue_steps_forward_opens_details_and_restores_focus_on_back() {
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.switch_tab(Tab::Store, 1.0, true);
+        let dq_entry = Id::unique("bp-store-discovery");
+        bp.focus.current = Some(dq_entry);
+
+        // Open Discovery Queue from Store tab.
+        bp.open(Page::DiscoveryQueue(0), 2.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(0));
+
+        // Step forward item-by-item in place.
+        bp.replace_top(Page::DiscoveryQueue(1), 3.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(1));
+        bp.replace_top(Page::DiscoveryQueue(2), 4.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(2));
+
+        // Open details for current queue item, then B/Esc returns to the same queue slot.
+        bp.open(Page::StoreApp(1145360), 5.0);
+        assert_eq!(bp.page(), Page::StoreApp(1145360));
+        bp.back(6.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(2));
+
+        // B/Esc from Discovery Queue returns cleanly to Store tab with focus restored.
+        bp.back(7.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Store));
+        assert_eq!(bp.focus.current, Some(dq_entry));
+    }
+
+    #[test]
+    fn store_handoff_back_cancels_preconfirmation_without_leaving_page() {
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.switch_tab(Tab::Store, 1.0, true);
+        bp.open(Page::Cart, 2.0);
+        bp.store_handoff = Some((StoreHandoff::CartCheckout, 10));
+
+        // Pressing B/Esc cancels the external checkout handoff notice and keeps the user on Cart.
+        bp.back(3.0);
+        assert!(bp.store_handoff.is_none());
+        assert_eq!(bp.page(), Page::Cart);
+
+        // A second B/Esc returns cleanly to Store.
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Store));
+
+        // Verify checkout, redeem, wallet, and store app handoff metadata.
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let (chk_title, chk_url) = store_handoff_meta(StoreHandoff::CartCheckout);
+            assert!(chk_title.contains("结算"));
+            assert_eq!(chk_url, "https://store.steampowered.com/cart");
+
+            let (red_title, red_url) = store_handoff_meta(StoreHandoff::RedeemCode);
+            assert!(red_title.contains("兑换"));
+            assert_eq!(red_url, "https://store.steampowered.com/account/redeemwalletcode");
+        });
+    }
+
+    #[test]
+    fn market_buy_orders_and_history_format_readonly_and_return_cleanly() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let order = model::BuyOrder {
+                order_id: 777,
+                app_id: 730,
+                name: "AK-47 | Redline".into(),
+                icon: String::new(),
+                price: 3450,
+                currency: 23,
+                quantity: 3,
+                remaining: 2,
+                market_hash_name: "AK-47 | Redline".into(),
+            };
+            let (title, price) = market_buy_order_summary(&order);
+            assert_eq!(title, "AK-47 | Redline · 2/3");
+            assert!(price.contains("34.50"), "got: {price}");
+
+            let sold = model::MarketHistoryEntry {
+                event_id: "3:1_2".into(),
+                kind: model::MarketHistoryKind::Sold,
+                app_id: 730,
+                name: "Kilowatt Case".into(),
+                icon: String::new(),
+                price: 500,
+                currency: 23,
+                amount: 2,
+                time: 0,
+                market_hash_name: "Kilowatt Case".into(),
+            };
+            let (h_title, h_price) = market_history_summary(&sold);
+            assert!(h_title.contains("Kilowatt Case"));
+            assert!(h_title.contains("已售出"), "got: {h_title}");
+            assert!(h_price.contains("2 ×"), "got: {h_price}");
+            assert_eq!(market_history_kind_label(model::MarketHistoryKind::Purchased), "已购入");
+            assert_eq!(market_history_kind_label(model::MarketHistoryKind::Listed), "已上架");
+            assert_eq!(market_history_kind_label(model::MarketHistoryKind::Cancelled), "已取消");
+        });
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.switch_tab(Tab::Store, 1.0, true);
+        let market_entry = Id::unique("bp-store-market");
+        bp.focus.current = Some(market_entry);
+
+        bp.open(Page::Market(MarketTab::BuyOrders), 2.0);
+        assert_eq!(bp.page(), Page::Market(MarketTab::BuyOrders));
+        bp.replace_top(Page::Market(MarketTab::History), 3.0);
+        assert_eq!(bp.page(), Page::Market(MarketTab::History));
+
+        // B/Esc returns cleanly to Store with focus restored on the Market button.
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Store));
+        assert_eq!(bp.focus.current, Some(market_entry));
     }
 }
 

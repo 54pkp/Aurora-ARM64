@@ -25,8 +25,17 @@ pub(super) fn sanitize_queue(mut ids: Vec<AppId>) -> Vec<AppId> {
 }
 
 impl Store {
+    pub(crate) fn discovery_next_label(pos: usize, len: usize) -> &'static str {
+        if pos + 1 >= len {
+            t!("Finish queue")
+        } else {
+            t!("Next in queue")
+        }
+    }
     pub(super) fn ask_queue(&mut self, ctx: &Ctx, rebuild: bool) {
         self.discovery_skip = None;
+        self.discovery_bp_pending = None;
+        self.discovery_bp_ready = None;
         if ctx.state.account == "demo" {
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -91,6 +100,15 @@ impl Store {
         }
         let success = confirmed && ctx.state.online() && started.elapsed() < QUEUE_WAIT;
         self.discovery_skip = None;
+        let bp_pending = self.discovery_bp_pending.take();
+        if let Some((from, to)) = bp_pending {
+            if success {
+                self.discovery_bp_ready = Some((from, to));
+            } else {
+                ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
+            }
+            return;
+        }
         if let View::Discovery(pos) = self.view {
             if success {
                 self.open(View::Discovery(pos + 1));
@@ -98,6 +116,66 @@ impl Store {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
             }
         }
+    }
+
+    /// Big Picture: current discovery queue state (requests the queue if not loaded).
+    pub(crate) fn bp_discovery_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
+        self.queue_state(ctx)
+    }
+
+    /// Big Picture: request or rebuild the discovery queue.
+    pub(crate) fn bp_discovery_ask(&mut self, ctx: &Ctx, rebuild: bool) {
+        self.ask_queue(ctx, rebuild);
+    }
+
+    /// Big Picture: whether a step-advance request is currently in flight.
+    pub(crate) fn bp_discovery_advancing(&self) -> bool {
+        self.discovery_skip.is_some()
+    }
+
+    /// Big Picture: clear any pending step-advance when exiting the queue.
+    pub(crate) fn bp_discovery_cancel(&mut self) {
+        self.discovery_skip = None;
+        self.discovery_bp_pending = None;
+        self.discovery_bp_ready = None;
+    }
+
+    /// Big Picture: advance one item forward in the discovery queue.
+    /// Returns `Some(next_pos)` immediately in demo mode, or `None` while waiting for Steam confirmation.
+    pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) -> Option<usize> {
+        if ctx.state.account == "demo" {
+            self.discovery_bp_pending = None;
+            self.discovery_bp_ready = None;
+            return Some(pos + 1);
+        }
+        if !ctx.state.online() || ctx.state.steam_id == 0 {
+            ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
+            return None;
+        }
+        if self.discovery_skip.is_none() {
+            let request = std::sync::Arc::new(());
+            self.discovery_skip = Some((request.clone(), std::time::Instant::now()));
+            self.discovery_bp_pending = Some((pos, pos + 1));
+            self.discovery_bp_ready = None;
+            ctx.send(Command::SkipDiscoveryQueueItem {
+                app_id: id,
+                owner: ctx.state.steam_id,
+                request: std::sync::Arc::downgrade(&request),
+            });
+            self.egui.request_repaint_after(QUEUE_WAIT);
+        }
+        None
+    }
+
+    /// Big Picture: poll whether an in-flight step-advance has finished or timed out.
+    pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, pos: usize) -> Option<usize> {
+        if let Some((request, started)) = &self.discovery_skip
+            && (!ctx.state.online() || started.elapsed() >= QUEUE_WAIT)
+        {
+            self.finish_skip(ctx, &request.clone(), false);
+        }
+        let (from, to) = self.discovery_bp_ready.take()?;
+        (from == pos).then_some(to)
     }
 
     fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
@@ -260,4 +338,16 @@ fn discovery_indices_agree_after_removing_invalid_entries() {
     let ids = sanitize_queue(vec![0, 1001, 1001, 0, 1002]);
     assert_eq!(ids, vec![1001, 1002]);
     assert!(sanitize_queue(vec![0, 0]).is_empty());
+}
+
+#[test]
+fn discovery_next_label_switches_to_finish_on_last_item() {
+    crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+        assert_eq!(Store::discovery_next_label(0, 6), t!("Next in queue"));
+        assert_eq!(Store::discovery_next_label(4, 6), t!("Next in queue"));
+        assert_eq!(Store::discovery_next_label(5, 6), t!("Finish queue"));
+        assert_eq!(Store::discovery_next_label(0, 1), t!("Finish queue"));
+        assert!(Store::discovery_next_label(0, 6).contains("下一个"));
+        assert!(Store::discovery_next_label(5, 6).contains("完成"));
+    });
 }

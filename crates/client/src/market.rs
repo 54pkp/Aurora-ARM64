@@ -691,17 +691,195 @@ fn listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListing> 
 
 fn buy_order(x: &Value) -> Option<model::BuyOrder> {
     let d = x.get("description");
+    let name = d
+        .map(|d| str_of(d, "market_name"))
+        .filter(|n| !n.is_empty())
+        .or_else(|| d.map(|d| str_of(d, "name")).filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| str_of(x, "hash_name"));
+    let currency = x
+        .get("wallet_currency")
+        .and_then(code)
+        .filter(|c| *c > 0)
+        .unwrap_or_else(|| decode_market_currency(x.get("currencyid")));
     Some(model::BuyOrder {
         order_id: num(x.get("buy_orderid")?)?,
         app_id: x.get("appid").and_then(num).unwrap_or(0) as AppId,
-        name: d.map(|d| str_of(d, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| str_of(x, "hash_name")),
+        name,
         icon: d.map(|d| str_of(d, "icon_url")).unwrap_or_default(),
         price: x.get("price").and_then(num).unwrap_or(0),
-        currency: x.get("wallet_currency").and_then(code).filter(|c| *c > 0).unwrap_or(0),
+        currency,
         quantity: x.get("quantity").and_then(num).unwrap_or(0),
         remaining: x.get("quantity_remaining").and_then(num).unwrap_or(0),
         market_hash_name: str_of(x, "hash_name"),
     })
+}
+
+fn decode_market_currency(v: Option<&Value>) -> i32 {
+    v.and_then(code)
+        .map(|c| if c > 2000 { c - 2000 } else { c })
+        .filter(|c| *c > 0)
+        .unwrap_or(0)
+}
+
+fn lookup_history_asset<'a>(assets: Option<&'a Value>, app_id: AppId, context_id: &str, asset_id: &str) -> Option<&'a Value> {
+    let root = assets?.as_object()?;
+    let app = root.get(&app_id.to_string())?.as_object()?;
+    let ctx = app.get(context_id)?.as_object()?;
+    ctx.get(asset_id)
+}
+
+fn parse_market_history_page(v: &Value) -> Result<model::MarketHistory, MyListingsError> {
+    if !is_json_success(v.get("success")) {
+        let msg = Some(str_of(v, "message"))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Steam didn't return your market history".into());
+        return Err(MyListingsError::Other(msg));
+    }
+    let assets = v.get("assets");
+    let purchases = v.get("purchases").and_then(Value::as_object);
+    let listings = v.get("listings").and_then(Value::as_object);
+    let mut entries = Vec::new();
+
+    for (idx, ev) in value_entries(v, "events").into_iter().enumerate() {
+        let event_type = ev.get("event_type").and_then(num).unwrap_or(0) as u32;
+        let kind = match event_type {
+            1 => model::MarketHistoryKind::Listed,
+            2 => model::MarketHistoryKind::Cancelled,
+            3 => model::MarketHistoryKind::Sold,
+            4 => model::MarketHistoryKind::Purchased,
+            other => model::MarketHistoryKind::Other(other),
+        };
+        let listing_id = ev
+            .get("listingid")
+            .and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let purchase_id = ev
+            .get("purchaseid")
+            .and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let purchase_key = if !listing_id.is_empty() && !purchase_id.is_empty() {
+            format!("{listing_id}_{purchase_id}")
+        } else {
+            purchase_id.clone()
+        };
+        let purchase = purchases.and_then(|map| {
+            map.get(&purchase_key)
+                .or_else(|| (!purchase_id.is_empty()).then(|| map.get(&purchase_id)).flatten())
+        });
+        let listing_obj = listings.and_then(|map| (!listing_id.is_empty()).then(|| map.get(&listing_id)).flatten());
+        let asset_ref = purchase
+            .and_then(|p| p.get("asset"))
+            .or_else(|| listing_obj.and_then(|l| l.get("asset")));
+        let app_id = asset_ref
+            .and_then(|a| a.get("appid"))
+            .and_then(num)
+            .unwrap_or(0) as AppId;
+        let context_id = asset_ref
+            .and_then(|a| a.get("contextid"))
+            .and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let asset_id = asset_ref
+            .and_then(|a| a.get("id").or_else(|| a.get("assetid")))
+            .and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let amount = asset_ref
+            .and_then(|a| a.get("amount"))
+            .and_then(num)
+            .unwrap_or(1)
+            .max(1);
+        let asset_desc = lookup_history_asset(assets, app_id, &context_id, &asset_id);
+        let market_hash_name = asset_desc
+            .map(|d| str_of(d, "market_hash_name"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let name = asset_desc
+            .map(|d| str_of(d, "market_name"))
+            .filter(|s| !s.is_empty())
+            .or_else(|| asset_desc.map(|d| str_of(d, "name")).filter(|s| !s.is_empty()))
+            .or_else(|| (!market_hash_name.is_empty()).then(|| market_hash_name.clone()))
+            .unwrap_or_else(|| format!("#{listing_id}"));
+        let icon = asset_desc.map(|d| str_of(d, "icon_url")).unwrap_or_default();
+
+        let (price, currency) = match kind {
+            model::MarketHistoryKind::Sold => {
+                let amt = purchase
+                    .and_then(|p| p.get("received_amount").or_else(|| p.get("paid_amount")))
+                    .and_then(num)
+                    .unwrap_or(0);
+                let cur = decode_market_currency(
+                    purchase.and_then(|p| p.get("received_currencyid").or_else(|| p.get("currencyid"))),
+                );
+                (amt, cur)
+            }
+            model::MarketHistoryKind::Purchased => {
+                let paid = purchase.and_then(|p| p.get("paid_amount")).and_then(num).unwrap_or(0);
+                let fee = purchase.and_then(|p| p.get("paid_fee")).and_then(num).unwrap_or(0);
+                let cur = decode_market_currency(purchase.and_then(|p| p.get("currencyid")));
+                (paid.saturating_add(fee), cur)
+            }
+            _ => {
+                let base = listing_obj
+                    .and_then(|l| l.get("original_price").or_else(|| l.get("price")))
+                    .and_then(num)
+                    .unwrap_or(0);
+                let fee = listing_obj.and_then(|l| l.get("fee")).and_then(num).unwrap_or(0);
+                let cur = decode_market_currency(listing_obj.and_then(|l| l.get("currencyid")));
+                (base.saturating_add(fee), cur)
+            }
+        };
+        let time = ev
+            .get("time_event")
+            .and_then(num)
+            .or_else(|| purchase.and_then(|p| p.get("time_sold")).and_then(num))
+            .unwrap_or(0);
+        let event_id = if !purchase_key.is_empty() {
+            format!("{event_type}:{purchase_key}")
+        } else if !listing_id.is_empty() {
+            format!("{event_type}:{listing_id}:{time}")
+        } else {
+            format!("{event_type}:{idx}:{time}")
+        };
+        entries.push(model::MarketHistoryEntry {
+            event_id,
+            kind,
+            app_id,
+            name,
+            icon,
+            price,
+            currency,
+            amount,
+            time,
+            market_hash_name,
+        });
+    }
+
+    let total = v.get("total_count").and_then(num).unwrap_or(entries.len() as u64);
+    Ok(model::MarketHistory { entries, total })
+}
+
+/// Read-only Community Market transaction history (with classified errors).
+pub async fn market_history_checked(web: &Web, count: u64) -> Result<model::MarketHistory, MyListingsError> {
+    let count = count.clamp(1, 100);
+    let resp = web
+        .http
+        .get(format!("{COMMUNITY}/market/myhistory/render/"))
+        .header("Referer", format!("{COMMUNITY}/market/"))
+        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .query(&[("norender", "1".to_string()), ("start", "0".to_string()), ("count", count.to_string())])
+        .send()
+        .await
+        .map_err(|e| MyListingsError::Other(e.to_string()))?;
+    let status = resp.status();
+    let final_url = resp.url().as_str().to_string();
+    let body = resp.text().await.map_err(|e| MyListingsError::Other(e.to_string()))?;
+    let v = classify_my_listings_response(status, &final_url, &body)?;
+    parse_market_history_page(&v)
+}
+
+/// Read-only Community Market transaction history.
+pub async fn market_history(web: &Web, count: u64) -> Result<model::MarketHistory, String> {
+    market_history_checked(web, count).await.map_err(MyListingsError::into_message)
 }
 
 #[cfg(test)]
@@ -827,6 +1005,119 @@ mod tests {
         assert!(matches!(
             super::parse_my_listings_page(&serde_json::json!({"success": false, "message": "Market disabled"}), true),
             Err(super::MyListingsError::Other(m)) if m == "Market disabled"
+        ));
+    }
+
+    #[test]
+    fn parses_buy_order_fallbacks_and_market_transaction_history() {
+        // Buy order with market_name + currencyid (> 2000) fallback when wallet_currency is omitted.
+        let order_json = serde_json::json!({
+            "buy_orderid": "888001",
+            "appid": 730,
+            "hash_name": "AK-47 | Slate (Minimal Wear)",
+            "price": "3250",
+            "currencyid": "2023",
+            "quantity": "3",
+            "quantity_remaining": "2",
+            "description": {
+                "market_name": "AK-47 | 黑曜石 (略有磨损)",
+                "icon_url": "slate_icon"
+            }
+        });
+        let order = super::buy_order(&order_json).unwrap();
+        assert_eq!(order.order_id, 888001);
+        assert_eq!(order.name, "AK-47 | 黑曜石 (略有磨损)");
+        assert_eq!(order.currency, 23);
+        assert_eq!(order.price, 3250);
+        assert_eq!(order.quantity, 3);
+        assert_eq!(order.remaining, 2);
+
+        // Market transaction history with Sold, Purchased, Listed, and Cancelled events.
+        let history_json = serde_json::json!({
+            "success": true,
+            "total_count": 4,
+            "assets": {
+                "730": {
+                    "2": {
+                        "1001": {
+                            "appid": 730,
+                            "contextid": "2",
+                            "id": "1001",
+                            "market_name": "AK-47 | Redline (Field-Tested)",
+                            "market_hash_name": "AK-47 | Redline (Field-Tested)",
+                            "icon_url": "redline_icon"
+                        },
+                        "1002": {
+                            "appid": 730,
+                            "contextid": "2",
+                            "id": "1002",
+                            "name": "Kilowatt Case",
+                            "market_hash_name": "Kilowatt Case",
+                            "icon_url": "case_icon"
+                        }
+                    }
+                }
+            },
+            "events": [
+                { "listingid": "501", "purchaseid": "901", "event_type": 3, "time_event": 1700000300 },
+                { "listingid": "502", "purchaseid": "902", "event_type": 4, "time_event": 1700000200 },
+                { "listingid": "503", "event_type": 1, "time_event": 1700000100 },
+                { "listingid": "503", "event_type": 2, "time_event": 1700000150 }
+            ],
+            "purchases": {
+                "501_901": {
+                    "listingid": "501",
+                    "purchaseid": "901",
+                    "paid_amount": 1200,
+                    "paid_fee": 180,
+                    "currencyid": "2023",
+                    "received_amount": 1200,
+                    "received_currencyid": "2023",
+                    "asset": { "appid": 730, "contextid": "2", "id": "1001", "amount": "1" }
+                },
+                "502_902": {
+                    "listingid": "502",
+                    "purchaseid": "902",
+                    "paid_amount": 500,
+                    "paid_fee": 75,
+                    "currencyid": "2023",
+                    "asset": { "appid": 730, "contextid": "2", "id": "1002", "amount": "2" }
+                }
+            },
+            "listings": {
+                "503": {
+                    "listingid": "503",
+                    "original_price": 400,
+                    "fee": 60,
+                    "currencyid": 2001,
+                    "asset": { "appid": 730, "contextid": "2", "id": "1002", "amount": "1" }
+                }
+            }
+        });
+        let hist = super::parse_market_history_page(&history_json).unwrap();
+        assert_eq!(hist.total, 4);
+        assert_eq!(hist.entries.len(), 4);
+        assert_eq!(hist.entries[0].kind, model::MarketHistoryKind::Sold);
+        assert_eq!(hist.entries[0].name, "AK-47 | Redline (Field-Tested)");
+        assert_eq!(hist.entries[0].price, 1200);
+        assert_eq!(hist.entries[0].currency, 23);
+
+        assert_eq!(hist.entries[1].kind, model::MarketHistoryKind::Purchased);
+        assert_eq!(hist.entries[1].name, "Kilowatt Case");
+        assert_eq!(hist.entries[1].price, 575);
+        assert_eq!(hist.entries[1].amount, 2);
+        assert_eq!(hist.entries[1].currency, 23);
+
+        assert_eq!(hist.entries[2].kind, model::MarketHistoryKind::Listed);
+        assert_eq!(hist.entries[2].price, 460);
+        assert_eq!(hist.entries[2].currency, 1);
+
+        assert_eq!(hist.entries[3].kind, model::MarketHistoryKind::Cancelled);
+        assert_eq!(hist.entries[3].price, 460);
+
+        assert!(matches!(
+            super::parse_market_history_page(&serde_json::json!({"success": false, "message": "History unavailable"})),
+            Err(super::MyListingsError::Other(m)) if m == "History unavailable"
         ));
     }
 

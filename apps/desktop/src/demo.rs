@@ -421,7 +421,16 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
                 MyListing { listing_id: 1, app_id: 570, name: "Hydrakan Latch".into(), game: "Dota 2".into(), icon: ITEMS[1].6.into(), name_color: Some("D2D2D2".into()), buyer_pays: 299, you_receive: 260, currency: 1, amount: 1, created: now - 7200, status: model::ListingStatus::Active, market_hash_name: "Hydrakan Latch".into() },
                 MyListing { listing_id: 2, app_id: 570, name: "Dead Reckoning Chest".into(), game: "Dota 2".into(), icon: ITEMS[7].6.into(), name_color: Some("D2D2D2".into()), buyer_pays: 32, you_receive: 28, currency: 1, amount: 1, created: now - 600, status: model::ListingStatus::NeedsConfirmation, market_hash_name: "Dead Reckoning Chest".into() },
             ],
-            buy_orders: vec![],
+            buy_orders: vec![
+                model::BuyOrder { order_id: 9001, app_id: 570, name: "Fractal Horns of Inner Abysm".into(), icon: ITEMS[0].6.into(), price: 2450, currency: 1, quantity: 1, remaining: 1, market_hash_name: "Fractal Horns of Inner Abysm".into() },
+            ],
+        })),
+        Event::MarketHistory(Ok(model::MarketHistory {
+            entries: vec![
+                model::MarketHistoryEntry { event_id: "3:101_201".into(), kind: model::MarketHistoryKind::Sold, app_id: 570, name: "Hydrakan Latch".into(), icon: ITEMS[1].6.into(), price: 260, currency: 1, amount: 1, time: now - 86400, market_hash_name: "Hydrakan Latch".into() },
+                model::MarketHistoryEntry { event_id: "4:102_202".into(), kind: model::MarketHistoryKind::Purchased, app_id: 570, name: "Dead Reckoning Chest".into(), icon: ITEMS[7].6.into(), price: 32, currency: 1, amount: 2, time: now - 172800, market_hash_name: "Dead Reckoning Chest".into() },
+            ],
+            total: 2,
         })),
         Event::SupportTickets(Ok(vec![
             SupportTicket { id: "HT-DEMO-0001".into(), title: "Refund Request - Accidentally purchased twice".into(), area: "Dota 2".into(), icon: None, status: "Closed".into(), open: false, updated: "Oct 7".into(), url: "https://help.steampowered.com/en/wizard/HelpRequests".into() },

@@ -87,6 +87,21 @@ pub(crate) enum ChatTarget {
     Group(GroupChatId, ChatRoomId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MarketTab {
+    BuyOrders,
+    History,
+    Listings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StoreHandoff {
+    CartCheckout,
+    RedeemCode,
+    WalletFunds,
+    StoreAppPurchase(AppId),
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Page {
     Tab(Tab),
@@ -107,7 +122,9 @@ pub(crate) enum Page {
     #[cfg(target_os = "linux")]
     Compatibility(AppId),
     StoreApp(AppId),
+    DiscoveryQueue(usize),
     Cart,
+    Market(MarketTab),
     Review(AppId, String),
     News(AppId, usize),
     Search,
@@ -326,6 +343,8 @@ pub struct BigPicture {
     handoff_tap: Option<std::time::Instant>,
     pointer_hint: Option<Press>,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
+    pub(crate) store_handoff: Option<(StoreHandoff, u64)>,
+    pub(crate) market_requested: Option<SteamId>,
     pub(crate) pads: usize,
     pub(crate) device: Device,
     /// The last hint pressed, for a little flash.
@@ -530,6 +549,7 @@ impl BigPicture {
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
         self.support_pending = None;
+        self.store_handoff = None;
         self.menu = None;
         self.system.refresh_now(Some(ctx));
         if let Some(qa) = &mut self.quick_access {
@@ -542,6 +562,7 @@ impl BigPicture {
 
     pub fn open_menu(&mut self, now: f64) {
         self.support_pending = None;
+        self.store_handoff = None;
         self.quick_access = None;
         self.menu = Some(menu::Menu::new(now));
     }
@@ -603,6 +624,8 @@ impl BigPicture {
                 | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginCancelled)
         {
             self.support_pending = None;
+            self.store_handoff = None;
+            self.market_requested = None;
             self.cloud_conflict.close();
         }
     }
@@ -688,6 +711,8 @@ impl BigPicture {
         // Leave video_on intact until the screen dispatcher stops the player.
         self.stack.clear();
         self.support_pending = None;
+        self.store_handoff = None;
+        self.market_requested = None;
         self.tab = Tab::Home;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.odin.close_for_account_change();
@@ -708,7 +733,14 @@ impl BigPicture {
         let id_after = |prefix: &str| arg?.strip_prefix(prefix)?.parse().ok();
         match (page, arg) {
             ("store", Some("cart")) => self.open(Page::Cart, now),
+            ("store", Some("discovery")) => self.open(Page::DiscoveryQueue(0), now),
+            ("store", Some(value)) if let Some(pos) = value.strip_prefix("discovery/").and_then(|s| s.parse::<usize>().ok()) => {
+                self.open(Page::DiscoveryQueue(pos), now);
+            }
             ("store", _) if let Some(id) = id_after("app:") => self.open(Page::StoreApp(id), now),
+            ("market", Some("history")) => self.open(Page::Market(MarketTab::History), now),
+            ("market", Some("listings")) => self.open(Page::Market(MarketTab::Listings), now),
+            ("market", _) => self.open(Page::Market(MarketTab::BuyOrders), now),
             ("library", _) if let Some(id) = id_after("install:") => self.open(Page::Install(id), now),
             // Notifications and the shared shell use a plain decimal app ID.
             ("library", Some(value)) if value.bytes().all(|c| c.is_ascii_digit())
@@ -776,6 +808,7 @@ impl BigPicture {
             self.settings.layout = Default::default();
         }
         self.support_pending = None;
+        self.store_handoff = None;
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1003,6 +1036,7 @@ impl BigPicture {
         self.chat_keys = false;
         self.library_search_open = false;
         self.support_pending = None;
+        self.store_handoff = None;
         self.search_osk_open = matches!(self.page(), Page::Search);
         self.osk.reset_focus();
         self.focus.current = self.memory.get(&self.page().key()).copied();
@@ -1080,6 +1114,11 @@ impl BigPicture {
             return;
         }
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
+            return;
+        }
+        if self.store_handoff.take().is_some() && matches!(self.page(), Page::Cart | Page::StoreApp(_)) {
+            self.focus.current = None;
+            self.focus.moved = true;
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1197,6 +1236,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.pointer_hint = None;
         bp.queued.clear();
         bp.support_pending = None;
+        bp.store_handoff = None;
     }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
