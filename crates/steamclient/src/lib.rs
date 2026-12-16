@@ -95,7 +95,10 @@ fn mode() -> &'static Mode {
             Mode::Ours
         } else {
             #[cfg(feature = "odin-standalone")]
-            { Mode::Unavailable }
+            {
+                log!("steamclient: unavailable — missing or invalid STEAMINRUST_IPC loopback endpoint (app {})", state::env_app_id());
+                Mode::Unavailable
+            }
             #[cfg(not(feature = "odin-standalone"))]
             Mode::Forward(win::load_real_steamclient())
         }
@@ -164,8 +167,12 @@ struct CallbackMsg {
 
 fn create_interface(version: usize, err: usize) -> usize {
     let p = ifaces::interface(version as *const c_char);
-    if p.is_null() && err != 0 {
-        unsafe { (err as *mut i32).write_unaligned(1) };
+    if err != 0 {
+        // Valve's CreateInterface convention: 0 = IFACE_OK, 1 = IFACE_FAILED.
+        // Always initialize *err so callers passing an uninitialized stack slot
+        // (e.g. Steamworks.NET / Unity games like TUNIC) don't spuriously fail SteamAPI_Init.
+        let code = if p.is_null() { 1 } else { 0 };
+        unsafe { (err as *mut i32).write_unaligned(code) };
     }
     if !p.is_null() {
         // Our threads start below: never let the DLL be unloaded under them.
@@ -295,4 +302,25 @@ exports! {
     Breakpad_SteamSetSteamID => |_, _, _, _, _, _| 0;
     Breakpad_SteamWriteMiniDumpSetComment => |_, _, _, _, _, _| 0;
     Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId => |_, _, _, _, _, _| 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn create_interface_sets_return_code_for_ok_and_failed() {
+        let valid = CString::new("SteamClient020").unwrap();
+        let mut err: i32 = 0x55aa;
+        let ptr = create_interface(valid.as_ptr() as usize, (&mut err as *mut i32) as usize);
+        assert_ne!(ptr, 0, "known SteamClient interface must return non-null vtable");
+        assert_eq!(err, 0, "IFACE_OK (0) must be written to *pReturnCode on success");
+
+        let unknown = CString::new("NoSuchInterface999").unwrap();
+        let mut err_fail: i32 = 0;
+        let null_ptr = create_interface(unknown.as_ptr() as usize, (&mut err_fail as *mut i32) as usize);
+        assert_eq!(null_ptr, 0);
+        assert_eq!(err_fail, 1, "IFACE_FAILED (1) must be written to *pReturnCode on failure");
+    }
 }

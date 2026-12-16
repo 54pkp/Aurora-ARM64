@@ -198,7 +198,9 @@ struct CustomGame {
     // This is not permission to share a title with plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_owner: Option<SteamId>,
-    /// Optional custom cover path configured in Aurora (preserved on idempotent re-import).
+    /// Optional local custom cover image path, stored strictly in Aurora's
+    /// local metadata (never written back to Steam's `shortcuts.vdf`, and
+    /// preserved on idempotent re-import).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_cover: Option<String>,
     /// Optional user tags configured in Aurora (preserved on idempotent re-import).
@@ -245,6 +247,9 @@ pub(crate) struct ShortcutRow {
     pub(crate) key: egui::Id,
     pub(crate) name: String,
     pub(crate) running: bool,
+    /// Resolved `file://` URL when a valid local custom cover exists on disk;
+    /// `None` if unset or the file is missing (safe fallback).
+    pub(crate) custom_cover: Option<String>,
 }
 
 fn wait_for_shortcut(mut child: std::process::Child) {
@@ -2550,6 +2555,32 @@ impl Library {
             ui.add_space(6.0);
             ui.label(w::text_medium(t!("Launch options"), 12.5, t.text_dim));
             ui.add(egui::TextEdit::singleline(&mut g.args).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+            ui.add_space(6.0);
+            ui.label(w::text_medium(t!("Custom cover"), 12.5, t.text_dim));
+            ui.horizontal(|ui| {
+                let mut cover_buf = g.custom_cover.clone().unwrap_or_default();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut cover_buf)
+                        .hint_text(t!("Optional local cover image (PNG, JPG, WebP)"))
+                        .desired_width(300.0)
+                        .margin(vec2(10.0, 8.0)),
+                ).with_edit_menu();
+                if resp.changed() {
+                    g.custom_cover = (!cover_buf.trim().is_empty()).then_some(cover_buf);
+                }
+                if w::button(ui, t, Some(icons::FOLDER), t!("Choose…"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Images", local::shortcuts::CUSTOM_COVER_EXTENSIONS)
+                        .pick_file()
+                {
+                    g.custom_cover = Some(path.display().to_string());
+                }
+                if g.custom_cover.is_some()
+                    && w::button(ui, t, None, t!("Clear"), w::Kind::Ghost, w::Size::Sm).clicked()
+                {
+                    g.custom_cover = None;
+                }
+            });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let ok = !g.exe.trim().trim_matches('"').trim().is_empty() && !g.name.trim().is_empty();
@@ -2575,7 +2606,7 @@ impl Library {
                     self.adding = None;
                     self.editing_shortcut = None;
                 }
-                Err(message) => ctx.toast(message),
+                Err(message) => ctx.toast(i18n::tr_dyn(message)),
             }
         } else if close || modal.should_close() {
             self.adding = None;
@@ -3049,6 +3080,10 @@ impl Library {
         if game.exe.trim().is_empty() || game.name.is_empty() {
             return Err(t!("Choose a program and enter a name."));
         }
+        if let Some(raw_cover) = game.custom_cover.as_deref() {
+            let validated = local::shortcuts::validate_cover_path(raw_cover)?;
+            game.custom_cover = validated.map(|p| p.to_string_lossy().into_owned());
+        }
         let target = self.editing_shortcut.map(|(i, _)| i);
         if self.custom.iter().enumerate().any(|(i, g)| Some(i) != target && g.key() == game.key()) {
             return Err(t!("Already imported"));
@@ -3109,8 +3144,26 @@ impl Library {
         let running = self.running_shortcuts.lock().unwrap();
         self.custom.iter().map(|g| {
             let key = g.key();
-            ShortcutRow { key, name: g.name.clone(), running: running.contains_key(&key) }
+            ShortcutRow {
+                key,
+                name: g.name.clone(),
+                running: running.contains_key(&key),
+                custom_cover: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()),
+            }
         }).collect()
+    }
+
+    /// Set, change, or clear (`None` / empty) a custom cover image path for an
+    /// Aurora-managed non-Steam shortcut. Stored strictly in Aurora's local
+    /// metadata; never mutates Steam's `shortcuts.vdf`.
+    pub(crate) fn set_shortcut_cover(&mut self, key: egui::Id, raw_path: Option<&str>) -> Result<Option<String>, &'static str> {
+        let entry = self.custom.iter_mut().find(|g| g.key() == key).ok_or(t!("No matching games"))?;
+        let next = match raw_path {
+            None => None,
+            Some(raw) => local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()),
+        };
+        entry.custom_cover = next.clone();
+        Ok(next)
     }
 
     pub(crate) fn running_shortcuts(&self) -> Vec<RunningShortcut> {
@@ -3224,6 +3277,13 @@ impl Library {
         let mut remove = false;
         ui.add_space(28.0);
         w::centered(ui, 900.0, 32.0, |ui| {
+            if let Some(cover_url) = local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()) {
+                let (rect, _) = ui.allocate_exact_size(vec2(160.0, 240.0), egui::Sense::hover());
+                if !w::paint_cover(ui, rect, &cover_url, t.corner()) {
+                    ui.painter().rect_filled(rect, t.corner(), t.raised);
+                }
+                ui.add_space(12.0);
+            }
             w::pill(ui, t!("Non-Steam game"), t.text_dim, t.raised);
             ui.label(w::text_bold(&g.name, 32.0, t.text));
             ui.label(w::text(&g.exe, 13.0, t.text_faint).monospace());
@@ -7185,6 +7245,52 @@ mod themed_library_tests {
         assert_eq!(library.save_shortcut(edited.clone()), Ok(1));
         assert!(library.save_shortcut(edited).is_err());
         assert_eq!(library.custom.len(), 2);
+    }
+
+    #[test]
+    fn l05_08_shortcut_custom_cover_set_change_clear_and_missing_fallback() {
+        let dir = std::env::temp_dir().join(format!("aurora-lib-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover_a = dir.join("cover_a.png");
+        let cover_b = dir.join("cover_b.webp");
+        std::fs::write(&cover_a, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&cover_b, b"RIFF\x00\x00\x00\x00WEBP").unwrap();
+
+        let mut library = Library::default();
+        let game = CustomGame { name: "Demo".into(), exe: "/games/demo".into(), ..Default::default() };
+        assert_eq!(library.save_shortcut(game), Ok(0));
+        let key = library.custom[0].key();
+
+        // Set custom cover
+        let set = library.set_shortcut_cover(key, Some(&cover_a.to_string_lossy())).unwrap();
+        assert_eq!(set, Some(cover_a.to_string_lossy().into_owned()));
+        assert_eq!(library.custom[0].key(), key, "changing cover must not alter shortcut identity key");
+        assert!(local::shortcuts::resolve_cover_url(library.custom[0].custom_cover.as_deref()).is_some());
+
+        // Change custom cover
+        let changed = library.set_shortcut_cover(key, Some(&cover_b.to_string_lossy())).unwrap();
+        assert_eq!(changed, Some(cover_b.to_string_lossy().into_owned()));
+
+        // Invalid relative / missing path is rejected and preserves previous cover
+        assert!(library.set_shortcut_cover(key, Some("relative/bad.png")).is_err());
+        assert_eq!(library.custom[0].custom_cover.as_deref(), Some(cover_b.to_string_lossy().as_ref()));
+
+        // Missing file on disk falls back cleanly to None when resolving cover URL
+        std::fs::remove_file(&cover_b).unwrap();
+        assert_eq!(local::shortcuts::resolve_cover_url(library.custom[0].custom_cover.as_deref()), None);
+
+        // Clear custom cover
+        assert_eq!(library.set_shortcut_cover(key, None).unwrap(), None);
+        assert_eq!(library.custom[0].custom_cover, None);
+
+        // Persisted in Aurora local metadata only (Saved JSON roundtrip)
+        library.set_shortcut_cover(key, Some(&cover_a.to_string_lossy())).unwrap();
+        let json = serde_json::to_string(&library.custom).unwrap();
+        let restored: Vec<CustomGame> = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored[0].custom_cover, Some(cover_a.to_string_lossy().into_owned()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

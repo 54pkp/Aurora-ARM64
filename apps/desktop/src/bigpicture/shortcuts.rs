@@ -505,6 +505,71 @@ fn shortcut_hit(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, ico
     compact_row(bp, ui, f, id, rect, icon, name, status).activated && accepts_input(bp, ui)
 }
 
+/// Non-Steam shortcut row with optional local custom cover thumbnail and safe
+/// icon fallback when the custom cover is unset or missing on disk.
+fn shortcut_game_hit(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    cover_url: Option<&str>,
+    name: &str,
+    status: &str,
+) -> bool {
+    if !ui.clip_rect().intersects(rect) {
+        bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        return false;
+    }
+    let s = f.s;
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+    let p = ui.painter();
+    p.rect_filled(rect, paint::radius(10.0 * s), ui::widgets::mix(f.t.surface, f.t.surface_hover, hit.glow));
+    let thumb = Rect::from_center_size(pos2(rect.left() + 34.0 * s, rect.center().y), vec2(44.0 * s, 58.0 * s));
+    let painted_cover = cover_url.is_some_and(|url| ui::widgets::paint_cover(ui, thumb, url, paint::radius(6.0 * s)));
+    if !painted_cover {
+        p.rect_filled(thumb, paint::radius(6.0 * s), f.t.raised);
+        p.text(thumb.center(), egui::Align2::CENTER_CENTER, icon, ui::widgets::font(22.0 * s), f.t.accent);
+    }
+    let text_x = thumb.right() + 18.0 * s;
+    let value_width = if status.is_empty() { 0.0 } else { (rect.width() * 0.28).min(200.0 * s) };
+    paint::line(
+        p,
+        pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        ui::widgets::font_semibold(21.0 * s),
+        f.t.text,
+        (rect.right() - text_x - value_width - 16.0 * s).max(1.0),
+    );
+    if !status.is_empty() {
+        paint::line(
+            p,
+            pos2(rect.right() - 16.0 * s, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            status,
+            ui::widgets::font_medium(18.0 * s),
+            f.t.text_dim,
+            value_width,
+        );
+    }
+    if hit.focused {
+        bp.focus.ring_around(rect, 10.0 * s);
+    }
+    hit.activated && accepts_input(bp, ui)
+}
+
+/// Apply a user-selected or cleared custom cover path to an Aurora-managed
+/// non-Steam shortcut without ever touching Steam's `shortcuts.vdf`.
+fn apply_cover_update(
+    lib: &mut crate::builtin::library::Library,
+    key: Id,
+    raw_path: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    lib.set_shortcut_cover(key, raw_path)
+}
+
 fn disambiguate_and_filter_rows(
     mut rows: Vec<crate::builtin::library::ShortcutRow>,
     query: &Query,
@@ -574,19 +639,66 @@ pub(super) fn games(
     }
     let jump = page_target(bp, f, 1, 86.0 * s, rows.iter().map(|row| row.key));
     for row in rows {
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+        let has_cover = row.custom_cover.is_some();
+        let cover_label = if has_cover { t!("Change cover") } else { t!("Custom cover") };
+        let cover_w = paint::pill_width(ui, false, cover_label, s);
+        let clear_w = if has_cover { paint::pill_width(ui, false, t!("Clear"), s) } else { 0.0 };
+        let btn_gap = 10.0 * s;
+        let actions_w = if !bp.in_game() && viewer != 0 {
+            cover_w + btn_gap + if has_cover { clear_w + btn_gap } else { 0.0 }
+        } else {
+            0.0
+        };
+        let row_w = (width - actions_w).max(260.0 * s);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(row_w, 76.0 * s));
         let (icon, status) = match (bp.in_game(), row.running) {
             (true, true) => (icons::PLAY, t!("Return to game")),
             (true, false) => (icons::LIST, t!("Current game menu")),
             (false, true) => (icons::CONTROLLER, t!("Running")),
             (false, false) => (icons::PLAY, t!("Play")),
         };
-        let clicked = shortcut_hit(bp, ui, f, row.key, rect, icon, &row.name, status);
+        let clicked = shortcut_game_hit(bp, ui, f, row.key, rect, icon, row.custom_cover.as_deref(), &row.name, status);
+        let mut pick_cover = false;
+        let mut clear_cover = false;
+        if !bp.in_game() && viewer != 0 {
+            let mut bx = rect.right() + btn_gap;
+            let by = y + 2.0 * s;
+            let (r, hit) = button(bp, ui, f, Id::unique(("bp-shortcut-cover", row.key)), pos2(bx, by), cover_w, None, cover_label, Kind::Secondary, None);
+            pick_cover = hit.activated && accepts_input(bp, ui);
+            bx = r.right() + btn_gap;
+            if has_cover {
+                let (_, clear_hit) = button(bp, ui, f, Id::unique(("bp-shortcut-cover-clear", row.key)), pos2(bx, by), clear_w, None, t!("Clear"), Kind::Muted, None);
+                clear_cover = clear_hit.activated && accepts_input(bp, ui);
+            }
+        }
         y += 86.0 * s;
         if pending_for_viewer.is_some() {
             continue; // No click-through, including if the imported row was removed.
         }
-        if clicked && bp.in_game() {
+        if pick_cover {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Images", local::shortcuts::CUSTOM_COVER_EXTENSIONS)
+                .pick_file()
+            {
+                let raw = path.to_string_lossy().into_owned();
+                with_library(f.app, f.actions, |lib, ctx| {
+                    match apply_cover_update(lib, row.key, Some(&raw)) {
+                        Ok(_) => ctx.toast(t!("Custom cover updated.")),
+                        Err(err) => ctx.toast(i18n::tr_dyn(err)),
+                    }
+                });
+                ui.ctx().request_repaint();
+            }
+        } else if clear_cover {
+            with_library(f.app, f.actions, |lib, ctx| {
+                match apply_cover_update(lib, row.key, None) {
+                    Ok(_) => ctx.toast(t!("Custom cover cleared.")),
+                    Err(err) => ctx.toast(i18n::tr_dyn(err)),
+                }
+            });
+            bp.focus.current = Some(row.key);
+            ui.ctx().request_repaint();
+        } else if clicked && bp.in_game() {
             if row.running {
                 bp.leave(ui.ctx());
             } else {
@@ -644,8 +756,8 @@ mod tests {
     fn imported_result_targets_the_new_row_only_for_this_account_and_frame() {
         use crate::builtin::library::ShortcutRow;
         let key = Id::unique("new");
-        let old = ShortcutRow { key: Id::unique("old"), name: "同名".into(), running: false };
-        let new = ShortcutRow { key, name: old.name.clone(), running: false };
+        let old = ShortcutRow { key: Id::unique("old"), name: "同名".into(), running: false, custom_cover: None };
+        let new = ShortcutRow { key, name: old.name.clone(), running: false, custom_cover: None };
         let result = Imported { owner: 42, frame: 10, key };
         let rows = [old, new];
         assert_eq!(result.target(42, 11, &rows), Some(key));
@@ -1300,5 +1412,75 @@ mod tests {
         let disk_bytes = std::fs::read(&vdf_path).unwrap();
         assert_eq!(disk_bytes, vdf_bytes);
         assert_eq!(Sha256::digest(&disk_bytes).as_slice(), vdf_hash.as_slice());
+    }
+
+    #[test]
+    fn l05_08_bigpicture_custom_cover_updates_aurora_metadata_without_touching_vdf() {
+        use crate::builtin::library::Library;
+        use extensions::Extension as _;
+        use sha2::{Digest as _, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vdf = tmp.path().join("userdata/101/config/shortcuts.vdf");
+        std::fs::create_dir_all(vdf.parent().unwrap()).unwrap();
+        let bytes = encode_binary_vdf(&[(
+            "空之轨迹",
+            "\"/games/trails.sh\"",
+            "\"/games\"",
+            "",
+            "",
+            7001,
+            0,
+        )]);
+        std::fs::write(&vdf, &bytes).unwrap();
+        let vdf_hash = Sha256::digest(&bytes).to_vec();
+
+        let cover1 = tmp.path().join("cover1.png");
+        let cover2 = tmp.path().join("cover2.jpg");
+        std::fs::write(&cover1, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&cover2, b"\xff\xd8\xff\xe0").unwrap();
+
+        let mut lib = Library::default();
+        let imported = local::shortcuts::parse(&bytes);
+        assert_eq!(lib.import_shortcuts(imported), 1);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_handle = client::Client::from_sender(tx);
+        let state = client::State::default();
+        let local_ctx = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let ctx = extensions::Ctx::new(&state, &local_ctx, &theme, 1.0, &client_handle, &mut registry, &mut actions);
+
+        let rows = lib.shortcut_rows(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].custom_cover, None);
+        let key = rows[0].key;
+
+        // Set cover1
+        assert!(apply_cover_update(&mut lib, key, Some(&cover1.to_string_lossy())).is_ok());
+        assert!(lib.shortcut_rows(&ctx)[0].custom_cover.as_deref().is_some_and(|u| u.starts_with("file:///")));
+
+        // Change to cover2
+        assert!(apply_cover_update(&mut lib, key, Some(&cover2.to_string_lossy())).is_ok());
+        let url2 = lib.shortcut_rows(&ctx)[0].custom_cover.clone().unwrap();
+        assert!(url2.ends_with("cover2.jpg"));
+
+        // Missing file falls back cleanly to None
+        std::fs::remove_file(&cover2).unwrap();
+        assert_eq!(lib.shortcut_rows(&ctx)[0].custom_cover, None);
+
+        // Clear cover
+        assert_eq!(apply_cover_update(&mut lib, key, None).unwrap(), None);
+        assert_eq!(lib.shortcut_rows(&ctx)[0].custom_cover, None);
+
+        // Save/load preserves Aurora metadata only and never mutates Steam's shortcuts.vdf
+        assert!(apply_cover_update(&mut lib, key, Some(&cover1.to_string_lossy())).is_ok());
+        let saved = lib.save().unwrap();
+        let mut reloaded = Library::default();
+        reloaded.load(&saved);
+        assert!(reloaded.shortcut_rows(&ctx)[0].custom_cover.is_some());
+        assert_eq!(Sha256::digest(&std::fs::read(&vdf).unwrap()).as_slice(), vdf_hash.as_slice());
     }
 }

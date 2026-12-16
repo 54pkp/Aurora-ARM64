@@ -1299,13 +1299,15 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
     };
     tracing::info!("launching {} ({})", app.name, exe.display());
 
+    let id = app.app_id.to_string();
     let mut cmd = Command::new(&exe);
     cmd.args(split_args(&opt.arguments))
         .args(&opts.args)
         .args(connect)
         .current_dir(cwd)
-        .env("SteamAppId", app.app_id.to_string())
-        .env("SteamGameId", app.app_id.to_string());
+        .env("SteamAppId", &id)
+        .env("SteamGameId", &id)
+        .env("SteamOverlayGameId", &id);
     Ok(cmd)
 }
 
@@ -3595,14 +3597,100 @@ pub fn proton_user_dir(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Component-boundary diagnosis for why `SteamAPI_Init()` succeeds or fails
+/// when Aurora launches a game directly without the official Steam client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteamApiInitBoundary {
+    /// Aurora's steamclient DLL + IPC endpoint are active and ready.
+    AuroraSteamclientReady,
+    /// Aurora's steamclient is selected, but the Proton prefix has not yet
+    /// recorded `ActiveProcess\SteamClientDll*` so `PROTON_DISABLE_LSTEAMCLIENT`
+    /// cannot be enabled until prefix initialization completes.
+    PrefixPendingInit,
+    /// Standalone ARM64 Proton game without per-game `AURORA_ARM_GUEST_STEAMCLIENT`
+    /// opt-in: Proton's `lsteamclient` loads Valve's `steamclient.so` without a
+    /// running official Steam client, so `SteamAPI_Init()` fails. Never auto-switches
+    /// to official Steam.
+    GuestOptInRequired,
+    /// Aurora's guest steamclient DLL matching the game's bitness is missing or
+    /// failed offline PE verification.
+    GuestDllMissing,
+    /// Explicitly disabled via `STEAMINRUST_PROTON_CLIENT=0`.
+    DisabledByEnv,
+    /// Native Linux build (does not use Windows `steamclient{,64}.dll`).
+    NativeLinux,
+}
+
+impl SteamApiInitBoundary {
+    pub fn summary(&self) -> &'static str {
+        match self {
+            Self::AuroraSteamclientReady => "Aurora steamclient shim active",
+            Self::PrefixPendingInit => "Proton prefix pending ActiveProcess registry initialization; run prefix setup before disabling lsteamclient",
+            Self::GuestOptInRequired => "Direct Proton launch without official Steam: SteamAPI_Init() requires opting into Aurora's verified guest steamclient or explicitly approving official Steam",
+            Self::GuestDllMissing => "Aurora guest steamclient DLL pair is missing or unverified for this game's architecture",
+            Self::DisabledByEnv => "Aurora Proton steamclient shim disabled by STEAMINRUST_PROTON_CLIENT=0",
+            Self::NativeLinux => "Native Linux build (no Windows steamclient DLL boundary)",
+        }
+    }
+}
+
+/// Diagnose the `SteamAPI_Init()` component boundary for a direct Aurora launch.
+pub fn diagnose_steam_api_init(
+    uses_proton: bool,
+    standalone_arm: bool,
+    guest_opted_in: bool,
+    guest_dll_ready: bool,
+    proton_client_disabled: bool,
+    prefix_knows_dll: bool,
+) -> SteamApiInitBoundary {
+    if !uses_proton {
+        return SteamApiInitBoundary::NativeLinux;
+    }
+    if proton_client_disabled {
+        return SteamApiInitBoundary::DisabledByEnv;
+    }
+    if standalone_arm && !guest_opted_in {
+        return SteamApiInitBoundary::GuestOptInRequired;
+    }
+    if !guest_dll_ready {
+        return SteamApiInitBoundary::GuestDllMissing;
+    }
+    if !prefix_knows_dll {
+        return SteamApiInitBoundary::PrefixPendingInit;
+    }
+    SteamApiInitBoundary::AuroraSteamclientReady
+}
+
+/// Check whether a Wine `user.reg` text already records a non-empty
+/// `SteamClientDll64` (for 64-bit / unknown) or `SteamClientDll` (for 32-bit)
+/// registry value so `PROTON_DISABLE_LSTEAMCLIENT=1` can safely hand off to
+/// Aurora's staged DLL.
+pub(crate) fn user_reg_knows_client(reg_text: &str, is64: Option<bool>) -> bool {
+    let has_non_empty = |key: &str| {
+        reg_text.lines().any(|line| {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix(key) else { return false };
+            let Some(val) = rest.strip_prefix('=') else { return false };
+            let unquoted = val.trim().trim_matches('"');
+            !unquoted.is_empty()
+        })
+    };
+    match is64 {
+        Some(true) => has_non_empty("\"SteamClientDll64\""),
+        Some(false) => has_non_empty("\"SteamClientDll\""),
+        None => has_non_empty("\"SteamClientDll64\"") || has_non_empty("\"SteamClientDll\""),
+    }
+}
+
 /// Has Proton's Steam bridge (lsteamclient) run in the game's prefix yet?
 /// It writes `ActiveProcess\SteamClientDll64` into the prefix's registry,
 /// which the game's steam_api reads to find our steamclient once the bridge
 /// is turned off.
 #[cfg(not(windows))]
 fn prefix_knows_client(app: &OwnedApp, install_dir: &Path) -> bool {
+    let is64 = exe_is_64bit(app, install_dir);
     let user_reg = local::compat::compat_data(install_dir, app.app_id).map(|d| d.join("pfx").join("user.reg"));
-    user_reg.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|r| r.contains("\"SteamClientDll64\""))
+    user_reg.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|r| user_reg_knows_client(&r, is64))
 }
 
 /// Before the first launch of an Aurora Proton game in a new prefix: run
@@ -6256,6 +6344,54 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert!(!diagnosed.should_request_steam_handoff);
         let zh = localized_launch_guidance_zh(&diagnosed);
         assert!(zh.contains("兼容性") && zh.contains("不会切到官方 Steam"));
+    }
+
+    #[test]
+    fn g01_05_user_reg_knows_client_checks_non_empty_bitness_keys() {
+        let reg64 = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        assert!(user_reg_knows_client(reg64, Some(true)));
+        assert!(!user_reg_knows_client(reg64, Some(false)));
+        assert!(user_reg_knows_client(reg64, None));
+
+        let reg32 = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient.dll\"\n";
+        assert!(user_reg_knows_client(reg32, Some(false)));
+        assert!(!user_reg_knows_client(reg32, Some(true)));
+        assert!(user_reg_knows_client(reg32, None));
+
+        let empty_val = "\"SteamClientDll64\"=\"\"\n\"SteamClientDll\"=\"\"\n";
+        assert!(!user_reg_knows_client(empty_val, Some(true)));
+        assert!(!user_reg_knows_client(empty_val, Some(false)));
+        assert!(!user_reg_knows_client(empty_val, None));
+    }
+
+    #[test]
+    fn g01_05_diagnose_steam_api_init_boundaries() {
+        assert_eq!(
+            diagnose_steam_api_init(false, true, false, false, false, false),
+            SteamApiInitBoundary::NativeLinux
+        );
+        assert_eq!(
+            diagnose_steam_api_init(true, true, true, true, true, true),
+            SteamApiInitBoundary::DisabledByEnv
+        );
+        // Standalone ARM64 default (TUNIC without AURORA_ARM_GUEST_STEAMCLIENT opt-in):
+        // clearly reports GuestOptInRequired instead of silently switching to official Steam.
+        let tunic_default = diagnose_steam_api_init(true, true, false, true, false, true);
+        assert_eq!(tunic_default, SteamApiInitBoundary::GuestOptInRequired);
+        assert!(tunic_default.summary().contains("SteamAPI_Init()"));
+
+        assert_eq!(
+            diagnose_steam_api_init(true, true, true, false, false, true),
+            SteamApiInitBoundary::GuestDllMissing
+        );
+        assert_eq!(
+            diagnose_steam_api_init(true, true, true, true, false, false),
+            SteamApiInitBoundary::PrefixPendingInit
+        );
+        assert_eq!(
+            diagnose_steam_api_init(true, true, true, true, false, true),
+            SteamApiInitBoundary::AuroraSteamclientReady
+        );
     }
 }
 

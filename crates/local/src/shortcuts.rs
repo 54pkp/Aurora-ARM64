@@ -319,6 +319,76 @@ pub fn app_id_for_exe(steam_root: &Path, account_id: Option<u32>, exe: &Path) ->
     unique_app_id_for_exe(&load(steam_root, account_id), exe)
 }
 
+/// Supported raster image extensions for Aurora-managed custom shortcut covers.
+/// Stored strictly in Aurora's local metadata; Steam's `shortcuts.vdf` is never mutated.
+pub const CUSTOM_COVER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+
+/// Validate a user-supplied custom cover image path for a non-Steam shortcut.
+///
+/// - Empty or whitespace-only input returns `Ok(None)` (clears the custom cover).
+/// - Balanced outer double quotes (e.g. from "Copy as path") are stripped.
+/// - Rejects control characters, relative paths, `..` traversal segments,
+///   unsupported extensions, and missing or non-file targets.
+pub fn validate_cover_path(raw: &str) -> Result<Option<PathBuf>, &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err("Invalid cover image path.");
+    }
+    let cleaned = unquote(raw);
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(cleaned);
+    if !path.is_absolute() {
+        return Err("Cover image path must be an absolute file path.");
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("Cover image path must not contain parent directory traversal.");
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| CUSTOM_COVER_EXTENSIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(e)));
+    if !ext_ok {
+        return Err("Unsupported cover image format. Choose a PNG, JPG, WebP, BMP, or GIF file.");
+    }
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(Some(path)),
+        Ok(_) => Err("Cover image path must point to an image file."),
+        Err(_) => Err("Cover image file not found."),
+    }
+}
+
+/// Convert a validated local image path to a `file://` URI suitable for UI cover loading.
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    encoded.push_str("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                encoded.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+/// Resolve a stored custom cover path to a `file://` URL if the path is still
+/// valid and the image file exists on disk. Returns `None` as a safe fallback
+/// when unset, invalid, or missing.
+pub fn resolve_cover_url(stored: Option<&str>) -> Option<String> {
+    let path = validate_cover_path(stored?).ok()??;
+    Some(path_to_file_url(&path))
+}
+
 #[cfg(test)]
 mod tests {
     /// A `shortcuts.vdf` the way Steam writes it.
@@ -739,5 +809,44 @@ mod tests {
         assert_eq!(normalized.len(), 2);
         assert_eq!(normalized[0].name, "Launcher A");
         assert_eq!(normalized[1].name, "Launcher B");
+    }
+
+    #[test]
+    fn l05_08_custom_cover_validation_fallback_and_clearing() {
+        let dir = std::env::temp_dir().join(format!("aurora-cover-l0508-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cover = dir.join("自定义 封面 #1.png");
+        std::fs::write(&cover, b"\x89PNG\r\n\x1a\n").unwrap();
+        let bad_ext = dir.join("notes.txt");
+        std::fs::write(&bad_ext, b"hello").unwrap();
+
+        // Empty / whitespace clears the custom cover.
+        assert_eq!(super::validate_cover_path("").unwrap(), None);
+        assert_eq!(super::validate_cover_path("   ").unwrap(), None);
+        assert_eq!(super::resolve_cover_url(None), None);
+        assert_eq!(super::resolve_cover_url(Some("")), None);
+
+        // Quoted valid path is normalized and resolves to a file:// URL.
+        let quoted = format!("\"{}\"", cover.display());
+        assert_eq!(super::validate_cover_path(&quoted).unwrap(), Some(cover.clone()));
+        let url = super::resolve_cover_url(Some(&quoted)).expect("valid cover URL");
+        assert!(url.starts_with("file:///"), "expected file:/// URL, got {url}");
+        assert!(url.contains("%20") && url.contains("%23"), "spaces and # must be percent-encoded: {url}");
+
+        // Rejects relative paths, parent traversal, control chars, unsupported extensions, and directories.
+        assert!(super::validate_cover_path("relative/cover.png").is_err());
+        assert!(super::validate_cover_path(&format!("{}/../cover.png", dir.display())).is_err());
+        assert!(super::validate_cover_path(&format!("{}\0.png", cover.display())).is_err());
+        assert!(super::validate_cover_path(&bad_ext.to_string_lossy()).is_err());
+        assert!(super::validate_cover_path(&dir.to_string_lossy()).is_err());
+
+        // Missing file fails validation and falls back cleanly to None in resolve_cover_url.
+        std::fs::remove_file(&cover).unwrap();
+        assert!(super::validate_cover_path(&cover.to_string_lossy()).is_err());
+        assert_eq!(super::resolve_cover_url(Some(&cover.to_string_lossy())), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

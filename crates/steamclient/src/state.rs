@@ -121,7 +121,7 @@ impl StatsState {
 
 pub struct Global {
     pub session: Option<Session>,
-    pub hello_tried: bool,
+    pub hello_attempts: u8,
     pub started: Instant,
     pub queue: VecDeque<(i32, Vec<u8>)>,
     pub current: Option<Vec<u8>>,
@@ -143,7 +143,7 @@ pub struct Global {
 static G: LazyLock<Mutex<Global>> = LazyLock::new(|| {
     Mutex::new(Global {
         session: None,
-        hello_tried: false,
+        hello_attempts: 0,
         started: Instant::now(),
         queue: VecDeque::new(),
         current: None,
@@ -242,25 +242,67 @@ impl Global {
     }
 }
 
+const MAX_HELLO_ATTEMPTS: u8 = 3;
+
+fn parse_nonzero_app_id(raw: &str) -> Option<u32> {
+    raw.split_whitespace().next()?.parse::<u32>().ok().filter(|&id| id != 0)
+}
+
+fn resolve_app_id_with(
+    env_get: impl Fn(&str) -> Option<String>,
+    appid_files: &[std::path::PathBuf],
+) -> u32 {
+    for key in ["SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"] {
+        if let Some(id) = env_get(key).as_deref().and_then(parse_nonzero_app_id) {
+            return id;
+        }
+    }
+    for path in appid_files {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(id) = parse_nonzero_app_id(&text)
+        {
+            return id;
+        }
+    }
+    0
+}
+
 pub fn env_app_id() -> u32 {
-    std::env::var("SteamAppId").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    let mut files = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        files.push(cwd.join("steam_appid.txt"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("steam_appid.txt");
+        if !files.contains(&candidate) {
+            files.push(candidate);
+        }
+    }
+    resolve_app_id_with(|k| std::env::var(k).ok(), &files)
 }
 
 /// Talk to Aurora once: load who's signed in and the game's stats.
 /// Returns whether a session exists. Never called with the lock held.
+/// Allows bounded retries on transient startup IPC failures so a single
+/// Wine/FEX loopback race does not permanently fail `SteamAPI_Init()`.
 pub fn ensure_session() -> bool {
     {
         let g = lock();
         if g.session.is_some() {
             return true;
         }
-        if g.hello_tried {
+        if g.hello_attempts >= MAX_HELLO_ATTEMPTS {
             return false;
         }
     }
     let reply = crate::ipc::request(Request::Hello);
     let mut g = lock();
-    g.hello_tried = true;
+    if g.session.is_some() {
+        return true;
+    }
+    g.hello_attempts = g.hello_attempts.saturating_add(1);
     match reply {
         Some(Reply::Hello(s)) => {
             crate::log!("signed in as {} ({}), app {}, stats: {}", s.persona_name, s.steam_id, s.app_id, s.stats.as_ref().map(|x| x.stats.len()).unwrap_or(0));
@@ -277,7 +319,12 @@ pub fn ensure_session() -> bool {
             true
         }
         other => {
-            crate::log!("no session from Aurora (received reply: {})", other.is_some());
+            crate::log!(
+                "no session from Aurora (attempt {}/{}, received reply: {})",
+                g.hello_attempts,
+                MAX_HELLO_ATTEMPTS,
+                other.is_some()
+            );
             false
         }
     }
@@ -373,7 +420,7 @@ mod tests {
         // Private state only. Never drain a process-wide queue or run callbacks.
         let mut g = Global {
             session: None,
-            hello_tried: false,
+            hello_attempts: 0,
             started: Instant::now(),
             queue: VecDeque::new(),
             current: None,
@@ -423,6 +470,46 @@ mod tests {
         let v = user_stats_received(480, 1, 76561197960287930);
         assert_eq!(v.len(), 24);
         assert_eq!(u64::from_le_bytes(v[16..24].try_into().unwrap()), 76561197960287930);
+    }
+
+    #[test]
+    fn resolve_app_id_checks_env_fallbacks_and_steam_appid_txt() {
+        let none = |_: &str| None;
+        assert_eq!(resolve_app_id_with(none, &[]), 0);
+        // SteamAppId takes priority when valid and non-zero.
+        assert_eq!(
+            resolve_app_id_with(
+                |k| match k {
+                    "SteamAppId" => Some("553420".into()),
+                    "SteamGameId" => Some("480".into()),
+                    _ => None,
+                },
+                &[]
+            ),
+            553420
+        );
+        // Zero / malformed SteamAppId falls through to SteamGameId / STEAM_COMPAT_APP_ID.
+        assert_eq!(
+            resolve_app_id_with(
+                |k| match k {
+                    "SteamAppId" => Some("0".into()),
+                    "SteamGameId" => Some("not-a-number".into()),
+                    "STEAM_COMPAT_APP_ID" => Some(" 553420 \n".into()),
+                    _ => None,
+                },
+                &[]
+            ),
+            553420
+        );
+        // Falls back to steam_appid.txt when env vars are absent.
+        let dir = std::env::temp_dir().join(format!("aurora-sc-appid-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("steam_appid.txt");
+        std::fs::write(&file, "553420\r\n").unwrap();
+        assert_eq!(resolve_app_id_with(none, std::slice::from_ref(&file)), 553420);
+        std::fs::write(&file, "0\n").unwrap();
+        assert_eq!(resolve_app_id_with(none, std::slice::from_ref(&file)), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

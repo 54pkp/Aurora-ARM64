@@ -4121,24 +4121,102 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 // ---------- Friends ----------
 
+/// Steam Game Mode friend sections on `Tab::Friends`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+enum FriendGroup {
+    InGame = 0,
+    Online = 1,
+    Offline = 2,
+}
+
+impl FriendGroup {
+    const ALL: [Self; 3] = [Self::InGame, Self::Online, Self::Offline];
+
+    fn key(self) -> u8 {
+        self as u8
+    }
+
+    fn header_id(self) -> Id {
+        Id::unique(("bp-friends-group", self.key()))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::InGame => t!("In-Game"),
+            Self::Online => t!("Online"),
+            Self::Offline => t!("Offline"),
+        }
+    }
+
+    fn classify(p: &model::Persona) -> Self {
+        if p.in_game() {
+            Self::InGame
+        } else if matches!(p.state, PersonaState::Offline | PersonaState::Invisible) {
+            Self::Offline
+        } else {
+            Self::Online
+        }
+    }
+}
+
+struct FriendSection<'a> {
+    group: FriendGroup,
+    members: Vec<&'a model::Persona>,
+}
+
+fn friend_subrank(p: &model::Persona) -> u8 {
+    if p.in_game() {
+        0
+    } else {
+        match p.state {
+            PersonaState::Offline | PersonaState::Invisible => 3,
+            PersonaState::Away | PersonaState::Snooze | PersonaState::Busy => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Group friends into non-empty Steam Game Mode sections (`In-Game`, `Online`,
+/// `Offline`), preserving stable ordering within each section.
+fn group_friends<'a>(friends: &'a [model::Persona]) -> Vec<FriendSection<'a>> {
+    let mut buckets: [Vec<&'a model::Persona>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for fr in friends {
+        buckets[FriendGroup::classify(fr).key() as usize].push(fr);
+    }
+    let mut sections = Vec::new();
+    for (group, mut members) in FriendGroup::ALL.into_iter().zip(buckets) {
+        if members.is_empty() {
+            continue;
+        }
+        members.sort_by_key(|p| (friend_subrank(p), p.display_name().to_lowercase()));
+        sections.push(FriendSection { group, members });
+    }
+    sections
+}
+
+/// Toggle a friend section's collapsed state while keeping gamepad focus
+/// anchored on that section's header so focus is never lost.
+fn toggle_friend_group(bp: &mut BigPicture, group: FriendGroup) -> bool {
+    let key = group.key();
+    let now_collapsed = if bp.friends_collapsed.contains(&key) {
+        bp.friends_collapsed.remove(&key);
+        false
+    } else {
+        bp.friends_collapsed.insert(key);
+        true
+    };
+    bp.focus.current = Some(group.header_id());
+    now_collapsed
+}
+
 fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
     let left = f.view.left() + f.pad;
-    let mut list = f.app.state.friend_list();
-    let rank = |p: &model::Persona| {
-        if p.in_game() {
-            0
-        } else {
-            match p.state {
-                PersonaState::Offline | PersonaState::Invisible => 3,
-                PersonaState::Away | PersonaState::Snooze | PersonaState::Busy => 2,
-                _ => 1,
-            }
-        }
-    };
-    list.sort_by_key(|p| (rank(p), p.display_name().to_lowercase()));
-    let online = list.iter().filter(|p| rank(p) < 3).count();
+    let list = f.app.state.friend_list();
+    let sections = group_friends(&list);
+    let online = list.iter().filter(|p| FriendGroup::classify(p) != FriendGroup::Offline).count();
     let p = ui.painter().clone();
     p.text(pos2(left, y), Align2::LEFT_TOP, t!("{n} of {total} online", n = online, total = list.len()), w::font_medium(22.0 * s), f.t.text_dim);
     y += 56.0 * s;
@@ -4152,49 +4230,101 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
     let card_h = 132.0 * s;
     let clip = ui.clip_rect();
-    for (k, fr) in list.iter().enumerate() {
-        let (row, col) = (k / cols, k % cols);
-        let r = Rect::from_min_size(pos2(left + col as f32 * (card_w + gap), y + row as f32 * (card_h + gap)), vec2(card_w, card_h));
-        let hit = bp.focus.item(ui, Id::unique(("bp-friend", fr.steam_id)), r, clip, Place::Page);
-        if hit.activated {
-            bp.open(Page::Friend(fr.steam_id), f.now);
+    let mut anim_idx = 0usize;
+    let mut first_focus: Option<Id> = None;
+
+    for section in &sections {
+        let header_id = section.group.header_id();
+        if first_focus.is_none() {
+            first_focus = Some(header_id);
         }
-        if r.bottom() < clip.top() || r.top() > clip.bottom() {
-            continue;
+        let collapsed = bp.friends_collapsed.contains(&section.group.key());
+        let chevron = if collapsed { "▸" } else { "▾" };
+        let header_label = format!("{chevron}  {} ({})", section.group.label(), section.members.len());
+        let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, 52.0 * s));
+        let header_hit = bp.focus.item(ui, header_id, header_rect, clip, Place::Page);
+        if header_hit.activated {
+            toggle_friend_group(bp, section.group);
+            ui.ctx().request_repaint();
         }
-        let (a, dy) = appear(ui, bp, k.min(10));
-        let r = r.translate(vec2(0.0, dy * s));
-        let c = paint::faded(ui, r.expand(30.0 * s), a);
-        let shown = paint::grow(r, 1.0 + 0.03 * hit.glow);
-        let fill = w::mix(Color32::from_black_alpha(100), Color32::from_white_alpha(26), hit.glow);
-        c.painter().rect_filled(shown, paint::radius(16.0 * s), fill);
-        let color = crate::shell::status_color(&f.t, fr);
-        let av = Rect::from_center_size(pos2(shown.left() + 70.0 * s, shown.center().y), vec2(84.0 * s, 84.0 * s));
-        if !w::paint_cover(&c, av, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(42.0 * s)) {
-            c.painter().circle_filled(av.center(), 42.0 * s, f.t.raised);
-        }
-        c.painter().circle_stroke(av.center(), 45.0 * s, egui::Stroke::new(3.0 * s, color));
-        let unread_n = f.app.state.unread.get(&fr.steam_id).copied().unwrap_or(0);
-        let tx = av.right() + 26.0 * s;
-        let tw = shown.right() - tx - if unread_n > 0 { 68.0 * s } else { 20.0 * s };
-        paint::line(c.painter(), pos2(tx, shown.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &fr.display_name(), w::font_semibold(26.0 * s), if rank(fr) == 3 { f.t.text_dim } else { f.t.text }, tw);
-        let mut status = crate::shell::status_text(&f.app.state, fr);
-        if bp.drafts.has(ChatTarget::Friend(fr.steam_id)) {
-            status = format!("{} · {status}", t!("Draft"));
-        }
-        paint::line(c.painter(), pos2(tx, shown.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font(19.0 * s), color, tw);
-        if unread_n > 0 {
-            paint::badge(c.painter(), pos2(shown.right() - 18.0 * s, shown.center().y), Align2::RIGHT_CENTER, &unread_n.min(99).to_string(), s, f.t.accent, f.t.on_accent);
-        }
-        if hit.focused {
-            bp.focus.ring_around(shown, 16.0 * s);
-            if let Some(g) = fr.game_app_id {
-                bp.bg_want = Some(g);
+        if header_rect.bottom() >= clip.top() && header_rect.top() <= clip.bottom() {
+            let accent = match section.group {
+                FriendGroup::InGame => f.t.in_game,
+                FriendGroup::Online => f.t.online,
+                FriendGroup::Offline => f.t.text_dim,
+            };
+            let bg = w::mix(Color32::from_black_alpha(64), Color32::from_white_alpha(22), header_hit.glow);
+            ui.painter().rect_filled(header_rect, paint::radius(10.0 * s), bg);
+            paint::line(
+                ui.painter(),
+                pos2(header_rect.left() + 18.0 * s, header_rect.center().y),
+                Align2::LEFT_CENTER,
+                &header_label,
+                w::font_semibold(21.0 * s),
+                accent,
+                (header_rect.width() - 36.0 * s).max(1.0),
+            );
+            if header_hit.focused {
+                bp.focus.ring_around(header_rect, 10.0 * s);
             }
         }
+        y += 64.0 * s;
+
+        if collapsed {
+            y += 8.0 * s;
+            continue;
+        }
+
+        for (k, fr) in section.members.iter().enumerate() {
+            let (row, col) = (k / cols, k % cols);
+            let r = Rect::from_min_size(pos2(left + col as f32 * (card_w + gap), y + row as f32 * (card_h + gap)), vec2(card_w, card_h));
+            let card_id = Id::unique(("bp-friend", fr.steam_id));
+            let hit = bp.focus.item(ui, card_id, r, clip, Place::Page);
+            if hit.activated {
+                bp.open(Page::Friend(fr.steam_id), f.now);
+            }
+            let cur_idx = anim_idx;
+            anim_idx = anim_idx.saturating_add(1);
+            if r.bottom() < clip.top() || r.top() > clip.bottom() {
+                continue;
+            }
+            let (a, dy) = appear(ui, bp, cur_idx.min(10));
+            let r = r.translate(vec2(0.0, dy * s));
+            let c = paint::faded(ui, r.expand(30.0 * s), a);
+            let shown = paint::grow(r, 1.0 + 0.03 * hit.glow);
+            let fill = w::mix(Color32::from_black_alpha(100), Color32::from_white_alpha(26), hit.glow);
+            c.painter().rect_filled(shown, paint::radius(16.0 * s), fill);
+            let color = crate::shell::status_color(&f.t, fr);
+            let av = Rect::from_center_size(pos2(shown.left() + 70.0 * s, shown.center().y), vec2(84.0 * s, 84.0 * s));
+            if !w::paint_cover(&c, av, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(42.0 * s)) {
+                c.painter().circle_filled(av.center(), 42.0 * s, f.t.raised);
+            }
+            c.painter().circle_stroke(av.center(), 45.0 * s, egui::Stroke::new(3.0 * s, color));
+            let unread_n = f.app.state.unread.get(&fr.steam_id).copied().unwrap_or(0);
+            let tx = av.right() + 26.0 * s;
+            let tw = shown.right() - tx - if unread_n > 0 { 68.0 * s } else { 20.0 * s };
+            paint::line(c.painter(), pos2(tx, shown.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &fr.display_name(), w::font_semibold(26.0 * s), if section.group == FriendGroup::Offline { f.t.text_dim } else { f.t.text }, tw);
+            let mut status = crate::shell::status_text(&f.app.state, fr);
+            if bp.drafts.has(ChatTarget::Friend(fr.steam_id)) {
+                status = format!("{} · {status}", t!("Draft"));
+            }
+            paint::line(c.painter(), pos2(tx, shown.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font(19.0 * s), color, tw);
+            if unread_n > 0 {
+                paint::badge(c.painter(), pos2(shown.right() - 18.0 * s, shown.center().y), Align2::RIGHT_CENTER, &unread_n.min(99).to_string(), s, f.t.accent, f.t.on_accent);
+            }
+            if hit.focused {
+                bp.focus.ring_around(shown, 16.0 * s);
+                if let Some(g) = fr.game_app_id {
+                    bp.bg_want = Some(g);
+                }
+            }
+        }
+        let rows = section.members.len().div_ceil(cols);
+        y += rows as f32 * (card_h + gap) + 12.0 * s;
     }
-    let rows = list.len().div_ceil(cols);
-    y += rows as f32 * (card_h + gap);
+    if first_focus.is_some() {
+        bp.preferred = first_focus;
+    }
     let groups: Vec<_> = f.app.state.group_list().into_iter().map(|g| (g.id, f.app.state.group_display_name(g))).collect();
     if !groups.is_empty() {
         y += 16.0 * s;
@@ -4778,6 +4908,52 @@ mod store_price_tests {
             let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
             assert_eq!(labels, vec!["Steam Deck: Unsupported", "Windows"]);
         });
+    }
+
+    #[test]
+    fn n03_09_friends_grouping_counts_sorting_and_collapse_focus() {
+        use super::{BigPicture, FriendGroup, PersonaState, group_friends, toggle_friend_group};
+        let make = |id: u64, name: &str, state: PersonaState, game: Option<u32>| model::Persona {
+            steam_id: id,
+            name: name.into(),
+            state,
+            game_app_id: game,
+            ..Default::default()
+        };
+        let all = [
+            make(5, "Dave", PersonaState::Offline, None),
+            make(4, "Charlie", PersonaState::Away, None),
+            make(1, "Zed", PersonaState::Online, Some(553420)),
+            make(3, "Bob", PersonaState::Online, None),
+            make(6, "Eve", PersonaState::Invisible, None),
+            make(2, "Alice", PersonaState::Online, Some(70300)),
+        ];
+        let sections = group_friends(&all);
+        assert_eq!(sections.len(), 3);
+
+        assert_eq!(sections[0].group, FriendGroup::InGame);
+        assert_eq!(sections[0].members.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alice", "Zed"]);
+
+        assert_eq!(sections[1].group, FriendGroup::Online);
+        // Active online appears before Away/Snooze/Busy within the Online group.
+        assert_eq!(sections[1].members.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bob", "Charlie"]);
+
+        assert_eq!(sections[2].group, FriendGroup::Offline);
+        assert_eq!(sections[2].members.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Dave", "Eve"]);
+
+        // Empty sections are omitted.
+        let one = group_friends(&all[3..4]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].group, FriendGroup::Online);
+
+        // Collapsing and expanding preserves gamepad focus on the toggled section header.
+        let mut bp = BigPicture::default();
+        assert!(toggle_friend_group(&mut bp, FriendGroup::Offline));
+        assert!(bp.friends_collapsed.contains(&FriendGroup::Offline.key()));
+        assert_eq!(bp.focus.current, Some(FriendGroup::Offline.header_id()));
+        assert!(!toggle_friend_group(&mut bp, FriendGroup::Offline));
+        assert!(!bp.friends_collapsed.contains(&FriendGroup::Offline.key()));
+        assert_eq!(bp.focus.current, Some(FriendGroup::Offline.header_id()));
     }
 }
 

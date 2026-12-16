@@ -344,6 +344,8 @@ pub struct BigPicture {
     workshop: screens::workshop::History,
     pub(crate) library_cache_rev: u64,
     pub(crate) library_cache: Option<LibraryCache>,
+    /// Collapsed friend sections on `Tab::Friends` (`0` = In-Game, `1` = Online, `2` = Offline).
+    pub(crate) friends_collapsed: std::collections::BTreeSet<u8>,
     shortcut_picker: Option<shortcuts::Picker>,
     /// The install screen's choices: (game, library folder, desktop shortcut).
     install: Option<(AppId, std::path::PathBuf, bool, &'static str)>,
