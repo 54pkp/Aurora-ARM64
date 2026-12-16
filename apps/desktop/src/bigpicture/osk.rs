@@ -8,6 +8,25 @@
 use super::focus::{Dir, Focus, Place};
 use super::paint;
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+
+/// Exact Odin 3 Steam Game Mode `virtualkeyboard.css` palette tokens.
+const STEAM_OSK_SHELL: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+const STEAM_OSK_KEY: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+const STEAM_OSK_MODIFIER: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+const STEAM_OSK_FOCUS_BG: Color32 = Color32::WHITE;
+const STEAM_OSK_FOCUS_FG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+const STEAM_OSK_ACTIVE_TOGGLE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+const STEAM_OSK_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+const STEAM_OSK_TEXT: Color32 = Color32::WHITE;
+const STEAM_OSK_TEXT_DIM: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+
+#[inline]
+fn is_steam_skin(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<super::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
+            .is_some_and(|skin| skin.is_steam_game_mode())
+    })
+}
 use i18n::t;
 use ui::{Theme, widgets as w};
 
@@ -1480,11 +1499,24 @@ fn draw_panel(
     let keys_rect = Rect::from_min_max(pos2(grid_left, keys_top), pos2(grid_left + grid_w, panel.bottom() - pad_y));
 
     let p = ui.painter().with_clip_rect(screen);
+    let steam_skin = is_steam_skin(ui.ctx());
     let fade_top = Rect::from_min_max(pos2(screen.left(), (panel.top() - 28.0 * s).max(screen.top())), pos2(screen.right(), panel.top()));
-    w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), Color32::from_rgba_unmultiplied(10, 14, 20, 140), false);
-    p.rect_filled(panel, 0.0, w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75).gamma_multiply(0.92));
     let edge = Rect::from_min_size(panel.min, vec2(panel.width(), (2.0 * s).max(1.5)));
-    w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+    if steam_skin {
+        w::gradient(
+            &p,
+            fade_top,
+            Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0),
+            Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 170),
+            false,
+        );
+        p.rect_filled(panel, 0.0, STEAM_OSK_SHELL);
+        p.rect_filled(edge, 0.0, STEAM_OSK_BORDER);
+    } else {
+        w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), Color32::from_rgba_unmultiplied(10, 14, 20, 140), false);
+        p.rect_filled(panel, 0.0, w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75).gamma_multiply(0.92));
+        w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+    }
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
     panel_ui.set_clip_rect(panel.intersect(screen));
@@ -1527,10 +1559,21 @@ fn draw_panel(
         // At high zoom keep the latest letters and the page number in view.
         if !raw.is_empty() {
             let pill_r = paint::radius((8.0 * s).clamp(5.0, 12.0));
-            p.rect_filled(cells[0], pill_r, w::mix(t.surface, Color32::from_rgb(18, 24, 34), 0.7).gamma_multiply(0.92));
-            p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, t.accent.gamma_multiply(0.45)), StrokeKind::Inside);
+            if steam_skin {
+                p.rect_filled(cells[0], pill_r, STEAM_OSK_KEY);
+                p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, STEAM_OSK_ACTIVE_TOGGLE), StrokeKind::Inside);
+            } else {
+                p.rect_filled(cells[0], pill_r, w::mix(t.surface, Color32::from_rgb(18, 24, 34), 0.7).gamma_multiply(0.92));
+                p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, t.accent.gamma_multiply(0.45)), StrokeKind::Inside);
+            }
         }
-        let color = if state.pinyin.at_capacity() { t.accent } else { t.text };
+        let color = if steam_skin {
+            if state.pinyin.at_capacity() { STEAM_OSK_ACTIVE_TOGGLE } else { STEAM_OSK_TEXT }
+        } else if state.pinyin.at_capacity() {
+            t.accent
+        } else {
+            t.text
+        };
         let galley = p.layout_no_wrap(page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), color);
         let size = galley.size();
         let x = (cells[0].center().x - size.x * 0.5).min(cells[0].right() - size.x - 4.0 * s);
@@ -1544,7 +1587,8 @@ fn draw_panel(
             } else {
                 "Y 空格    LB / RB 移动光标    X 退格    B 隐藏键盘"
             };
-            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), t.text_dim);
+            let hint_col = if steam_skin { STEAM_OSK_TEXT_DIM } else { t.text_dim };
+            p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
         } else {
             const SLOT_NUMS: [&str; 5] = ["1", "2", "3", "4", "5"];
             for i in 1..8 {
@@ -1821,16 +1865,17 @@ fn draw_panel(
                 }
                 state.last_hovered_key[idx] = hovered_id;
             }
+            let reticle_accent = if steam_skin { STEAM_OSK_ACTIVE_TOGGLE } else { t.accent };
             if let Some(cap) = hovered {
                 tp_paint.rect_stroke(
                     cap.rect.expand(1.5),
                     paint::radius(8.0 * s),
-                    Stroke::new((2.0 * s).max(1.2), t.accent.gamma_multiply(0.85)),
+                    Stroke::new((2.0 * s).max(1.2), reticle_accent.gamma_multiply(0.85)),
                     StrokeKind::Outside,
                 );
             }
             let radius = (15.0 * s).clamp(11.0, 22.0) * if finger.click { 0.85 } else { 1.0 };
-            let reticle_fill = if finger.click { t.accent.gamma_multiply(0.45) } else { t.accent.gamma_multiply(0.20) };
+            let reticle_fill = if finger.click { reticle_accent.gamma_multiply(0.45) } else { reticle_accent.gamma_multiply(0.20) };
             tp_paint.circle_filled(pos, radius, reticle_fill);
             tp_paint.circle_stroke(pos, radius, Stroke::new((2.0 * s).max(1.4), Color32::from_white_alpha(220)));
             tp_paint.text(
@@ -2014,20 +2059,26 @@ fn draw_panel(
                 pos2(cap.rect.center().x, (cap.rect.top() - pill_h * 0.65).max(screen.top() + pill_h * 0.55)),
                 vec2(pill_w, pill_h),
             );
+            let pill_accent = if steam_skin { STEAM_OSK_ACTIVE_TOGGLE } else { t.accent };
+            let pill_base = if steam_skin { STEAM_OSK_KEY } else { t.raised };
             let pill_fill = if hold.long_fired {
-                t.accent
+                pill_accent
             } else {
-                w::mix(t.raised, t.accent, 0.22 + 0.35 * progress)
+                w::mix(pill_base, pill_accent, 0.22 + 0.35 * progress)
             };
-            let pill_text = if hold.long_fired { t.on_accent } else { Color32::WHITE };
+            let pill_text = if hold.long_fired {
+                if steam_skin { STEAM_OSK_TEXT } else { t.on_accent }
+            } else {
+                Color32::WHITE
+            };
             p.rect_filled(pill, paint::radius(8.0 * s), pill_fill);
-            p.rect_stroke(pill, paint::radius(8.0 * s), Stroke::new(1.5, t.accent), StrokeKind::Inside);
+            p.rect_stroke(pill, paint::radius(8.0 * s), Stroke::new(1.5, pill_accent), StrokeKind::Inside);
             if !hold.long_fired {
                 let bar = Rect::from_min_size(
                     pos2(pill.left() + 4.0 * s, pill.bottom() - 4.0 * s),
                     vec2((pill.width() - 8.0 * s).max(0.0) * progress, (2.5 * s).max(2.0)),
                 );
-                p.rect_filled(bar, paint::radius(2.0), t.accent);
+                p.rect_filled(bar, paint::radius(2.0), pill_accent);
             }
             p.text(
                 pill.center(),
@@ -2055,7 +2106,9 @@ fn draw_panel(
     state.last_caps.clear();
     state.last_caps.extend(caps.iter().map(|c| (c.id, c.rect)));
     state.focus.end(&[fallback, home_id], home_id);
-    state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
+    if !steam_skin {
+        state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
+    }
 
     let mut actions = Vec::new();
     // A visible cancel key takes priority just like controller Back. Never
@@ -2242,59 +2295,89 @@ fn paint_key_cap(
     }
     let shown = paint::grow(rect, 1.0 + 0.03 * hit.glow - bump);
     let radius = (8.0 * s).clamp(5.0, 12.0);
-    let base = match style {
-        CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
-        CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),
-        CapStyle::Utility => w::mix(t.surface, Color32::from_rgb(20, 26, 36), 0.72),
-        CapStyle::ActiveModifier => w::mix(t.raised, t.accent, 0.36),
-        CapStyle::Accent => t.accent,
-    };
-    let fill = if matches!(style, CapStyle::Accent) {
-        if hit.focused {
-            w::mix(base, Color32::WHITE, 0.24 * hit.glow.max(0.65))
+    let steam_skin = is_steam_skin(ui.ctx());
+    let (fill, border_width, border_col, text_col, sec_col, badge_bg, badge_fg) = if steam_skin {
+        let fill = if hit.focused {
+            STEAM_OSK_FOCUS_BG
         } else {
-            w::mix(base, Color32::WHITE, hit.glow * 0.22)
-        }
-    } else if hit.focused {
-        let lifted = w::mix(base, t.accent, 0.38);
-        w::mix(lifted, Color32::WHITE, 0.16)
-    } else {
-        w::mix(base, t.accent, hit.glow * 0.25)
-    };
-    let p = ui.painter();
-    p.rect_filled(shown, paint::radius(radius), fill);
-    let (border_width, border_col) = if hit.focused {
-        let col = match style {
-            CapStyle::Accent | CapStyle::ActiveModifier => Color32::from_white_alpha(235),
-            _ => w::mix(t.accent, Color32::WHITE, 0.55),
+            match style {
+                CapStyle::Char => STEAM_OSK_KEY,
+                CapStyle::Modifier | CapStyle::Utility => STEAM_OSK_MODIFIER,
+                CapStyle::ActiveModifier | CapStyle::Accent => STEAM_OSK_ACTIVE_TOGGLE,
+            }
         };
-        ((2.0 * s).max(1.5), col)
-    } else {
-        let col = match style {
-            CapStyle::Accent => Color32::TRANSPARENT,
-            CapStyle::ActiveModifier => t.accent,
-            _ => Color32::from_white_alpha(24),
+        let (bw, bc) = if hit.focused {
+            ((2.0 * s).max(1.5), STEAM_OSK_ACTIVE_TOGGLE)
+        } else {
+            match style {
+                CapStyle::ActiveModifier | CapStyle::Accent => (1.0, Color32::TRANSPARENT),
+                _ => (1.0, STEAM_OSK_BORDER),
+            }
         };
-        (1.0, col)
-    };
-    if border_col != Color32::TRANSPARENT {
-        p.rect_stroke(shown, paint::radius(radius), Stroke::new(border_width, border_col), StrokeKind::Inside);
-    }
-
-    let text_col = if matches!(style, CapStyle::Accent) {
-        t.on_accent
-    } else if hit.focused {
-        Color32::WHITE
+        let tc = if hit.focused { STEAM_OSK_FOCUS_FG } else { STEAM_OSK_TEXT };
+        let sc = if hit.focused { STEAM_OSK_BORDER } else { STEAM_OSK_TEXT_DIM };
+        let (bbg, bfg) = if hit.focused {
+            (Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 32), STEAM_OSK_FOCUS_FG)
+        } else {
+            (Color32::from_white_alpha(28), Color32::from_white_alpha(230))
+        };
+        (fill, bw, bc, tc, sc, bbg, bfg)
     } else {
-        t.text
-    };
-    if let Some(sec) = secondary {
-        let sec_size = (11.5 * s).clamp(9.0, 15.0);
-        let sec_col = if hit.focused {
+        let base = match style {
+            CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
+            CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),
+            CapStyle::Utility => w::mix(t.surface, Color32::from_rgb(20, 26, 36), 0.72),
+            CapStyle::ActiveModifier => w::mix(t.raised, t.accent, 0.36),
+            CapStyle::Accent => t.accent,
+        };
+        let fill = if matches!(style, CapStyle::Accent) {
+            if hit.focused {
+                w::mix(base, Color32::WHITE, 0.24 * hit.glow.max(0.65))
+            } else {
+                w::mix(base, Color32::WHITE, hit.glow * 0.22)
+            }
+        } else if hit.focused {
+            let lifted = w::mix(base, t.accent, 0.38);
+            w::mix(lifted, Color32::WHITE, 0.16)
+        } else {
+            w::mix(base, t.accent, hit.glow * 0.25)
+        };
+        let (bw, bc) = if hit.focused {
+            let col = match style {
+                CapStyle::Accent | CapStyle::ActiveModifier => Color32::from_white_alpha(235),
+                _ => w::mix(t.accent, Color32::WHITE, 0.55),
+            };
+            ((2.0 * s).max(1.5), col)
+        } else {
+            let col = match style {
+                CapStyle::Accent => Color32::TRANSPARENT,
+                CapStyle::ActiveModifier => t.accent,
+                _ => Color32::from_white_alpha(24),
+            };
+            (1.0, col)
+        };
+        let tc = if matches!(style, CapStyle::Accent) {
+            t.on_accent
+        } else if hit.focused {
+            Color32::WHITE
+        } else {
+            t.text
+        };
+        let sc = if hit.focused {
             Color32::from_white_alpha(210)
         } else {
             t.text_faint
         };
+        (fill, bw, bc, tc, sc, Color32::from_white_alpha(28), Color32::from_white_alpha(230))
+    };
+    let p = ui.painter();
+    p.rect_filled(shown, paint::radius(radius), fill);
+    if border_col != Color32::TRANSPARENT {
+        p.rect_stroke(shown, paint::radius(radius), Stroke::new(border_width, border_col), StrokeKind::Inside);
+    }
+
+    if let Some(sec) = secondary {
+        let sec_size = (11.5 * s).clamp(9.0, 15.0);
         p.text(
             pos2(shown.left() + 7.0 * s, shown.top() + 5.0 * s),
             Align2::LEFT_TOP,
@@ -2327,8 +2410,8 @@ fn paint_key_cap(
         let bh = (20.0 * s).clamp(14.0, 24.0);
         let bw = if round { bh } else { (p.layout_no_wrap(b.to_string(), w::font_bold(11.0 * s), text_col).size().x + 10.0 * s).max(bh * 1.15) };
         let br = Rect::from_center_size(pos2(shown.left() + 7.0 * s + bw * 0.5, shown.center().y), vec2(bw, bh));
-        p.rect_filled(br, paint::radius(if round { bh * 0.5 } else { 5.0 * s }), Color32::from_white_alpha(28));
-        p.text(br.center(), Align2::CENTER_CENTER, b, w::font_bold((11.0 * s).clamp(9.0, 14.0)), Color32::from_white_alpha(230));
+        p.rect_filled(br, paint::radius(if round { bh * 0.5 } else { 5.0 * s }), badge_bg);
+        p.text(br.center(), Align2::CENTER_CENTER, b, w::font_bold((11.0 * s).clamp(9.0, 14.0)), badge_fg);
     }
 
     if hit.focused {

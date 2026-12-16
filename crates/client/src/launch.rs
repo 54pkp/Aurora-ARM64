@@ -910,6 +910,33 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
     model::safe_connect_tokens(connect).map_err(|why| format!("refusing launch: {why}"))
 }
 
+/// Non-blocking notification to Odin 3 Armada's session socket
+/// (`/run/armada/session.sock`, `<= 250ms` bounded timeout, graceful
+/// `SocketAbsent` fallback, zero failure impact on game launch).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn notify_armada_game_launched_async(app_id: u32) {
+    if app_id == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("armada-session-notify".into())
+        .spawn(move || {
+            let msg = armada_session::SessionSocketMessage::GameLaunched { app_id };
+            match armada_session::notify_armada_session(&msg) {
+                armada_session::NotifyOutcome::Delivered
+                | armada_session::NotifyOutcome::SocketAbsent
+                | armada_session::NotifyOutcome::UnsupportedPlatform => {}
+                other => {
+                    tracing::debug!(
+                        app_id,
+                        outcome = ?other,
+                        "armada session socket notification skipped"
+                    );
+                }
+            }
+        });
+}
+
 pub fn spawn(
     app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>,
     _account_id: u32, _steam_root: Option<&Path>,
@@ -955,10 +982,16 @@ pub fn spawn(
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    cmd.spawn().map_err(|e| {
-        device_emulation::clear_after_exit(app.app_id);
-        format!("could not start {}: {e}", app.name)
-    })
+    cmd.spawn()
+        .map(|child| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            notify_armada_game_launched_async(app.app_id);
+            child
+        })
+        .map_err(|e| {
+            device_emulation::clear_after_exit(app.app_id);
+            format!("could not start {}: {e}", app.name)
+        })
 }
 
 /// Environment variables controlling Steam Input and controller bridging for
@@ -1082,10 +1115,16 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    cmd.spawn().map_err(|e| {
-        device_emulation::clear_after_exit(app.app_id);
-        format!("could not start {}: {e}", app.name)
-    })
+    cmd.spawn()
+        .map(|child| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            notify_armada_game_launched_async(app.app_id);
+            child
+        })
+        .map_err(|e| {
+            device_emulation::clear_after_exit(app.app_id);
+            format!("could not start {}: {e}", app.name)
+        })
 }
 
 /// Start a non-Steam game the player added (program path, launch options).
@@ -1147,12 +1186,21 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
             let emulation_policy = device_emulation::effective_policy(id);
             device_emulation::apply_for_launch(id, &emulation_policy, args, &mut cmd);
         }
-        return cmd.spawn().map(Some).map_err(|e| {
-            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                device_emulation::clear_after_exit(id);
-            }
-            format!("couldn't start {}: {e}", exe.display())
-        });
+        return cmd
+            .spawn()
+            .map(|child| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                    notify_armada_game_launched_async(id);
+                }
+                Some(child)
+            })
+            .map_err(|e| {
+                if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                    device_emulation::clear_after_exit(id);
+                }
+                format!("couldn't start {}: {e}", exe.display())
+            });
     }
     #[cfg(windows)]
     {
@@ -2875,10 +2923,16 @@ fn spawn_for_host(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| {
-        device_emulation::clear_after_exit(app.app_id);
-        format!("could not start {}: {e}", app.name)
-    })
+    cmd.spawn()
+        .map(|child| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            notify_armada_game_launched_async(app.app_id);
+            child
+        })
+        .map_err(|e| {
+            device_emulation::clear_after_exit(app.app_id);
+            format!("could not start {}: {e}", app.name)
+        })
 }
 
 static OVERLAY_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

@@ -120,6 +120,86 @@ impl SettingsState {
             self.proton_cache = None;
         }
     }
+
+    /// Sync live Display Color & Night Mode state with `egui::Context` temp storage
+    /// (shared with Quick Access Menu) and evaluate the 2-Tier SDR color pipeline plan.
+    ///
+    /// Strictly bypasses whenever native HDR or Auto-HDR is active (`BypassedForHdr`).
+    pub(super) fn active_color_pass_plan(
+        &mut self,
+        ctx: &egui::Context,
+        clock_hm: &str,
+    ) -> super::color_pass::ColorPassPlan {
+        if let Some(cfg) = ctx.data(|d| {
+            d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
+        }) && cfg != self.night_mode
+        {
+            self.night_mode = cfg;
+        }
+        if let Some(eng) = ctx.data(|d| {
+            d.get_temp::<color_adjust::DisplayColorEngine>(Id::unique("aurora_display_color_engine"))
+        }) && eng != self.color_engine
+        {
+            self.color_engine = eng;
+            self.display_temp_k = None;
+        }
+
+        let env_hdr_on = |key: &str| {
+            std::env::var(key).ok().is_some_and(|v| {
+                let s = v.trim();
+                !s.is_empty()
+                    && s != "0"
+                    && !s.eq_ignore_ascii_case("false")
+                    && !s.eq_ignore_ascii_case("off")
+            })
+        };
+        let env_hdr = env_hdr_on("ENABLE_HDR_WSI")
+            || env_hdr_on("DXVK_HDR")
+            || env_hdr_on("PROTON_ENABLE_HDR");
+        let dock_hdr = self.dock_machine.as_ref().is_some_and(|d| {
+            let plan = d.active_plan();
+            plan.auto_hdr_preserved || plan.hdr_enabled
+        });
+        let hdr_or_auto_hdr_active =
+            self.color_engine.hdr_guard.is_hdr_protected() || env_hdr || dock_hdr;
+
+        let night_active = self.night_mode.enabled
+            && (!self.night_mode.use_schedule
+                || parse_clock_minute_of_day(clock_hm)
+                    .is_some_and(|m| self.night_mode.schedule.is_active_at(m)));
+        let night_mode_strength = if night_active {
+            let k = f32::from(self.night_mode.clamped_kelvin());
+            let span = (super::color_pass::TEMPERATURE_DEFAULT_K
+                - super::color_pass::TEMPERATURE_MIN_K) as f32;
+            ((super::color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let color_profile = match self.color_engine.settings.preset {
+            color_adjust::ColorPreset::Native | color_adjust::ColorPreset::Custom => {
+                super::color_pass::ColorGamutProfile::Native
+            }
+            color_adjust::ColorPreset::Srgb => super::color_pass::ColorGamutProfile::Srgb,
+            color_adjust::ColorPreset::Boosted => super::color_pass::ColorGamutProfile::Boosted,
+        };
+        let params = super::color_pass::DisplayColorParams {
+            vibrancy: self.color_engine.settings.vibrancy,
+            temperature_k: self
+                .display_temp_k
+                .unwrap_or(self.color_engine.settings.temperature_k),
+            night_mode_enabled: night_active,
+            night_mode_strength,
+            color_profile,
+        };
+        super::color_pass::evaluate_color_pipeline(&params, hdr_or_auto_hdr_active, false)
+    }
+}
+
+fn parse_clock_minute_of_day(clock_hm: &str) -> Option<u16> {
+    let (h, m) = clock_hm.split_once(':')?;
+    let hh: u16 = h.trim().parse().ok()?;
+    let mm: u16 = m.trim().parse().ok()?;
+    (hh < 24 && mm < 60).then_some(hh * 60 + mm)
 }
 
 pub(super) const GENERAL: usize = 0;
@@ -1962,7 +2042,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     preset_label.to_string(),
                     preset_idx == 0,
                     preset_idx + 1 >= color_adjust::ColorPreset::ALL.len(),
-                    step_act(|bp, _, _, delta| {
+                    step_act(|bp, _, ctx, delta| {
                         let cur = bp.settings.color_engine.settings.preset;
                         let idx = color_adjust::ColorPreset::ALL
                             .iter()
@@ -1972,6 +2052,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(color_adjust::ColorPreset::ALL.len(), idx, delta, delta > 1)];
                         bp.settings.color_engine.settings.apply_preset(next);
                         bp.settings.display_temp_k = Some(bp.settings.color_engine.settings.temperature_k);
+                        let eng = bp.settings.color_engine;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                     }),
                 ),
                 choice(
@@ -1984,9 +2066,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{:.2}×", color_settings.vibrancy),
                     vib_idx == 0,
                     vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
-                    step_act(|bp, _, _, delta| {
+                    step_act(|bp, _, ctx, delta| {
                         let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
                         bp.settings.color_engine.settings.set_vibrancy(next);
+                        let eng = bp.settings.color_engine;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                     }),
                 ),
                 choice(
@@ -1999,7 +2083,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{temp_k}K"),
                     temp_idx == 0,
                     temp_idx + 1 >= DISPLAY_TEMP_STEPS_K.len(),
-                    step_act(|bp, _, _, delta| {
+                    step_act(|bp, _, ctx, delta| {
                         let cur = bp
                             .settings
                             .display_temp_k
@@ -2014,6 +2098,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                         bp.settings.display_temp_k = Some(next);
                         bp.settings.color_engine.settings.set_temperature_k(next);
+                        let eng = bp.settings.color_engine;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                     }),
                 ),
                 toggle(
@@ -2026,8 +2112,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         night_cfg.color_temp_kelvin,
                     ),
                     night_cfg.enabled,
-                    act(|bp, _, _| {
+                    act(|bp, _, ctx| {
                         bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
+                        if bp.settings.night_mode.enabled {
+                            bp.settings.night_mode.use_schedule = false;
+                        }
+                        let cfg = bp.settings.night_mode;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
                     }),
                 ),
             ];
@@ -2042,7 +2133,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{}K", night_cfg.color_temp_kelvin),
                     night_temp_idx == 0,
                     night_temp_idx + 1 >= NIGHT_MODE_TEMP_STEPS_K.len(),
-                    step_act(|bp, _, _, delta| {
+                    step_act(|bp, _, ctx, delta| {
                         let cur = bp.settings.night_mode.color_temp_kelvin;
                         let idx = NIGHT_MODE_TEMP_STEPS_K
                             .iter()
@@ -2054,6 +2145,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                         bp.settings.night_mode.color_temp_kelvin =
                             display_ergonomics::clamp_color_temp_kelvin(next);
+                        let cfg = bp.settings.night_mode;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
                     }),
                 ));
             }
@@ -2072,9 +2165,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     label: bi("Reset Display Colors to Default", "重置显示颜色为默认值").into(),
                     danger: false,
                     checked: false,
-                    act: act(|bp, f, _| {
+                    act: act(|bp, f, ctx| {
                         bp.settings.color_engine.reset_to_default();
                         bp.settings.display_temp_k = Some(color_adjust::DEFAULT_TEMPERATURE_K);
+                        let eng = bp.settings.color_engine;
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
                         f.actions.push(Action::Toast(
                             bi("Display colors reset to Native (6500K).", "显示颜色已重置为原生色域（6500K）。")
                                 .into(),

@@ -1359,9 +1359,7 @@ fn library_fingerprint(
     f: &Frame,
     filters: LibraryFilters,
     folders: &FolderCheck,
-    favorites: &std::collections::BTreeSet<AppId>,
-    hidden: &std::collections::BTreeSet<AppId>,
-    collections: &[(String, std::collections::BTreeSet<AppId>)],
+    collections_rev: u64,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1371,54 +1369,34 @@ fn library_fingerprint(
     filters.hash(&mut h);
     (i18n::language() == i18n::Lang::SimplifiedChinese).hash(&mut h);
     folders.fingerprint.hash(&mut h);
-    folders.ready.get().hash(&mut h);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !bp.library_query.trim().is_empty() && !f.app.demo {
-        // Folder readiness alone cannot detect renamed or removed aliases.
-        for g in &f.app.local.installations {
-            g.app_id.hash(&mut h);
-            g.name.hash(&mut h);
-        }
-    }
-    if let Some(apps) = &f.app.state.apps {
-        apps.len().hash(&mut h);
-        for (id, app) in apps {
-            id.hash(&mut h);
-            app.name.hash(&mut h);
-            app.kind.hash(&mut h);
-            if filters.deck.is_some() {
-                app.deck.hash(&mut h);
-            }
-            if filters.controller {
-                app.categories.hash(&mut h);
-            }
-            runs_here(app).hash(&mut h);
-        }
-    }
+    (std::sync::Arc::as_ptr(&folders.ready) as usize).hash(&mut h);
+    folders.ready.get().is_some().hash(&mut h);
+    f.app.demo.hash(&mut h);
     f.app.state.steam_id.hash(&mut h);
+    f.app.local_rev.hash(&mut h);
+    f.app.apps_rev.hash(&mut h);
+    f.app.player_games_rev.hash(&mut h);
+    collections_rev.hash(&mut h);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo {
+        client::collections::local::revision().hash(&mut h);
+        bp.local_groups.revision().hash(&mut h);
+        f.app.local.installations.len().hash(&mut h);
+    }
+    f.app.state.apps.as_ref().map_or(0usize, |a| a.len()).hash(&mut h);
+    f.app.local.games.len().hash(&mut h);
+    f.app
+        .state
+        .player_games
+        .get(&f.app.state.steam_id)
+        .and_then(|r| r.as_ref().ok())
+        .map_or(0usize, Vec::len)
+        .hash(&mut h);
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
     crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts).hash(&mut h);
     for row in &f.app.state.offline_playtime {
         row.hash(&mut h);
     }
-    for g in &f.app.local.games {
-        g.app_id.hash(&mut h);
-        g.name.hash(&mut h);
-        g.size_on_disk.hash(&mut h);
-        g.last_played.hash(&mut h);
-        g.playtime_minutes.hash(&mut h);
-    }
-    if let Some(Ok(pg)) = f.app.state.player_games.get(&f.app.state.steam_id) {
-        for g in pg {
-            g.app_id.hash(&mut h);
-            g.name.hash(&mut h);
-            g.playtime_minutes.hash(&mut h);
-            g.last_played.hash(&mut h);
-        }
-    }
-    favorites.hash(&mut h);
-    hidden.hash(&mut h);
-    collections.hash(&mut h);
     h.finish()
 }
 
@@ -1436,14 +1414,17 @@ fn library_title<'a>(names: &[&'a str], query: &library_search::Query, prefer_ha
 }
 
 fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilters, folders: &FolderCheck) {
+    let collections_rev =
+        with_library(f.app, f.actions, |lib, _| lib.collections_rev()).unwrap_or(0);
+    let fingerprint = library_fingerprint(bp, f, filters, folders, collections_rev);
+    if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
+        return;
+    }
     let (favorites, hidden, mut collections) =
         with_library(f.app, f.actions, |lib, _| (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())).unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo { bp.local_groups.append(f.app.state.steam_id, &mut collections); }
-    let fingerprint = library_fingerprint(bp, f, filters, folders, &favorites, &hidden, &collections);
-    if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
-        return;
-    }
+    let fingerprint = library_fingerprint(bp, f, filters, folders, collections_rev);
     let query = library_search::Query::new(&bp.library_query);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let aliases = (!query.is_empty() && !f.app.demo).then(|| {
@@ -3021,10 +3002,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     // Facts.
     let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, id, installed.as_ref());
     let mut facts: Vec<(String, String)> = Vec::new();
-    let played = if history.never { t!("None yet").into() } else {
+    let played: String = if history.never { t!("None yet").into() } else {
         history.minutes.map(ui::playtime).unwrap_or_else(|| "—".into())
     };
-    facts.push((t!("Play time").into(), played));
+    facts.push((t!("Play time").into(), played.clone()));
     facts.push((t!("Last played").into(), history.last_label()));
     if let Some(g) = &installed {
         facts.push((t!("Size").into(), ui::bytes(g.size_on_disk)));

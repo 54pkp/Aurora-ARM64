@@ -367,6 +367,10 @@ pub struct BigPicture {
     /// happens until the user opens that page.
     pub(crate) power: system::PowerMonitor,
     pub(crate) sys_status: system::SystemStatus,
+    /// Cold-boot wall-clock vs monotonic jump detector (`> 60s` wakes Steam CM reconnect).
+    clock_jump: system::clock_recovery::ClockJumpDetector,
+    clock_jump_origin: Option<std::time::Instant>,
+    clock_jump_last_check: Option<std::time::Instant>,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
     pub(crate) skin: steam_skin_switch::SteamSkinSwitcher,
     /// Last `skin.change_revision()` synced with `egui::Context` temp storage.
@@ -521,6 +525,9 @@ impl BigPicture {
         if bp.deck_mode() {
             bp.device = Device::Pad;
         }
+        // Seed the cold-boot wall-clock baseline immediately on startup so a
+        // subsequent chronyd step (> 60s) wakes Steam CM reconnect right away.
+        bp.check_clock_jump();
         // `--bp-page=store:<app>|game:<app>|install:<app>|shots:<app>|search|
         // chat:<steam id>|library` opens a page right away (previews and checks).
         if let Some(arg) = std::env::args().find_map(|a| a.strip_prefix("--bp-page=").map(String::from)) {
@@ -1150,6 +1157,17 @@ impl BigPicture {
         if self.cancel_layout_review() {
             return;
         }
+        if matches!(self.page(), Page::GameManage(_))
+            && self.manage.cancel_inline_confirm(&mut self.focus)
+        {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(self.page(), Page::Media(_))
+            && self.media.dismiss_active_dialog_or_fullscreen()
+        {
+            return;
+        }
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
             return;
         }
@@ -1215,6 +1233,42 @@ impl BigPicture {
         self.open(Page::Settings, now);
     }
 
+    /// Observe an explicit `(wall_utc, monotonic_ms)` clock sample and wake
+    /// Steam CM reconnect when wall-clock stepped forward by `> 60s`.
+    pub(crate) fn observe_clock_sample(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<u64> {
+        let event = self.clock_jump.observe(wall_utc, monotonic_ms)?;
+        let delta_secs = i64::try_from(event.jumped_secs).unwrap_or(i64::MAX);
+        client::session::notify_clock_stepped(delta_secs);
+        Some(event.jumped_secs)
+    }
+
+    /// Lightweight periodic wall-clock vs monotonic jump check (at most once
+    /// per second). Immediately wakes Steam CM reconnect after Odin 3 cold-boot
+    /// `08:00` -> real network time `chronyd` step (`> 60s`).
+    pub(crate) fn check_clock_jump(&mut self) -> Option<u64> {
+        let now_mono = std::time::Instant::now();
+        if self
+            .clock_jump_last_check
+            .is_some_and(|prev| now_mono.saturating_duration_since(prev) < std::time::Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.clock_jump_last_check = Some(now_mono);
+        let origin = *self.clock_jump_origin.get_or_insert(now_mono);
+        let mono_ms = u64::try_from(now_mono.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX);
+        let wall_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.observe_clock_sample(wall_utc, mono_ms)
+    }
+
+    /// Resolve the active 2-Tier SDR Display Color / Night Mode plan (strictly
+    /// bypassed whenever HDR or Auto-HDR is active).
+    pub(crate) fn active_color_pass_plan(&mut self, ctx: &egui::Context) -> color_pass::ColorPassPlan {
+        self.settings.active_color_pass_plan(ctx, &self.sys_status.clock)
+    }
+
     fn scroller(&mut self, key: &str) -> &mut Scroller {
         let k = format!("{}/{key}", self.page().key());
         self.scroll.entry(k).or_default()
@@ -1228,6 +1282,7 @@ fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
 
 /// Drain controller events even when the root window has no frame to draw.
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
+    app.bigpicture.check_clock_jump();
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,
         app.prefs.bigpicture_repeat,
@@ -1394,11 +1449,16 @@ pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut bp = std::mem::take(&mut app.bigpicture);
     let _skin_frame_guard = SteamSkinFrameGuard::enter(false);
+    bp.check_clock_jump();
     bp.sync_skin_with_ctx(ui.ctx());
     // The launcher drains account events again between App::logic and App::ui.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ui.ctx(), true, &app.state);
     bp.frame(app, ui, actions);
+    if bp.active {
+        let plan = bp.active_color_pass_plan(ui.ctx());
+        color_pass::paint_tier2_color_pass(ui.ctx(), &plan);
+    }
     if !bp.active {
         if bp.embedded.take().is_some() {
             app.restore_desktop_page();
@@ -1943,8 +2003,9 @@ impl BigPicture {
             && !osk_active && !self.focus.current.is_some_and(is_bar_id)
             && let Some(d @ (Dir::Left | Dir::Right)) = dir
         {
-            self.media.step = if d == Dir::Left { -1 } else { 1 };
-            dir = None;
+            if self.media.step_carousel(if d == Dir::Left { -1 } else { 1 }) {
+                dir = None;
+            }
         }
         // The screenshot viewer pages with left/right.
         if let (Page::Shots(app_id, i), Some(d @ (Dir::Left | Dir::Right))) = (self.page(), dir) {

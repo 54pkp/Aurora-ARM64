@@ -37,6 +37,8 @@ impl Local {
 
     pub(super) fn deleting(&self) -> bool { matches!(self.mode, Mode::Delete(_)) }
 
+    pub(super) const fn revision(&self) -> u64 { self.revision }
+
     fn retry(&mut self) {
         self.revision = 0;
     }

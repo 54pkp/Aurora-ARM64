@@ -27,11 +27,9 @@ const WINDOW: u32 = 0x80000003;
 const DEBOUNCE: Duration = Duration::from_millis(40);
 #[cfg(not(test))]
 const DEBOUNCE: Duration = Duration::from_millis(85);
-/// Window destruction can precede the last process in the launch scope.
+/// Cap restore delay in unit tests so async scenarios finish rapidly.
 #[cfg(test)]
 const RESTORE_DELAY: Duration = Duration::from_millis(20);
-#[cfg(not(test))]
-const RESTORE_DELAY: Duration = Duration::from_millis(150);
 const ACTION_TIMEOUT: Duration = Duration::from_millis(800);
 #[cfg(target_os = "linux")]
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -387,9 +385,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     }
                 } else if close && view == Some(pair.game()) {
                     // Window destruction can precede the last process in the
-                    // launch scope. Wait briefly, then watch the scope retire.
+                    // launch scope. If the scope has already exited cleanly,
+                    // restore Aurora Home immediately (`Duration::ZERO`);
+                    // otherwise wait briefly, then watch the scope retire.
+                    let delay = super::restore_delay_for_scope(
+                        lease.populated(),
+                        watch.scope_open(pair.scope()),
+                    );
+                    #[cfg(test)]
+                    let delay = delay.min(RESTORE_DELAY);
                     restore = Some(Restore { since: Instant::now() });
-                    pending = Some((tokio::time::Instant::now() + RESTORE_DELAY, Action::Restore));
+                    pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
                 }
                 continue;
             }

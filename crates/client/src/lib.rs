@@ -68,7 +68,7 @@ pub mod offline;
 pub mod perf_profile;
 pub mod support;
 mod pics;
-mod session;
+pub mod session;
 pub mod state;
 pub mod store;
 
