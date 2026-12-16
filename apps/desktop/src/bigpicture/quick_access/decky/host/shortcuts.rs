@@ -88,11 +88,54 @@ impl Error {
 pub(super) struct PluginShortcut {
     pub appid: u32,
     pub plugin: String,
+    #[serde(default)]
+    pub source_plugin: String,
     pub name: String,
     pub exe: String,
     pub start_dir: String,
     pub launch_options: String,
     pub icon: String,
+    #[serde(default)]
+    pub desktop_entry: String,
+}
+
+impl PluginShortcut {
+    pub(super) fn is_owned_by(&self, plugin: &str) -> bool {
+        self.plugin == plugin && self.source_plugin == plugin
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn has_explicit_provenance(&self) -> bool {
+        displayable(&self.plugin) && self.plugin != NPU && self.source_plugin == self.plugin
+    }
+}
+
+/// Provenance tag distinguishing user-created shortcuts from Decky
+/// plugin-created shortcuts in a combined library view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum ShortcutOrigin {
+    UserCreated,
+    Plugin {
+        source_plugin: String,
+        desktop_entry: String,
+    },
+}
+
+/// Remove only entries explicitly owned by `plugin_name`, strictly preserving
+/// all user-created shortcuts and shortcuts owned by other plugins.
+#[allow(dead_code)]
+pub(super) fn retain_after_plugin_removal<T>(
+    items: &mut Vec<T>,
+    plugin_name: &str,
+    origin_of: impl Fn(&T) -> ShortcutOrigin,
+) -> usize {
+    let before = items.len();
+    items.retain(|item| match origin_of(item) {
+        ShortcutOrigin::UserCreated => true,
+        ShortcutOrigin::Plugin { source_plugin, .. } => source_plugin != plugin_name,
+    });
+    before - items.len()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +155,7 @@ pub(super) enum Operation {
         start_dir: String,
         launch_options: String,
         icon: String,
+        desktop_entry: String,
     },
     Update {
         appid: u32,
@@ -120,6 +164,7 @@ pub(super) enum Operation {
         start_dir: Option<String>,
         launch_options: Option<String>,
         icon: Option<String>,
+        desktop_entry: Option<String>,
     },
     SetName {
         appid: u32,
@@ -174,6 +219,7 @@ impl Operation {
                 start_dir,
                 launch_options,
                 icon,
+                desktop_entry,
             } => {
                 let mut entries = vec![
                     ("name", json!(name)),
@@ -188,6 +234,9 @@ impl Operation {
                 if !icon.is_empty() {
                     entries.push(("icon", json!(icon)));
                 }
+                if !desktop_entry.is_empty() {
+                    entries.push(("desktop_entry", json!(desktop_entry)));
+                }
                 vec![canonical_object(entries)]
             }
             Self::Update {
@@ -197,6 +246,7 @@ impl Operation {
                 start_dir,
                 launch_options,
                 icon,
+                desktop_entry,
             } => {
                 let mut entries = vec![("appid", json!(appid))];
                 if let Some(name) = name {
@@ -213,6 +263,9 @@ impl Operation {
                 }
                 if let Some(icon) = icon {
                     entries.push(("icon", json!(icon)));
+                }
+                if let Some(desktop_entry) = desktop_entry {
+                    entries.push(("desktop_entry", json!(desktop_entry)));
                 }
                 vec![canonical_object(entries)]
             }
@@ -316,7 +369,7 @@ impl Context {
                 let mut owned: Vec<PluginShortcut> = file
                     .records
                     .into_iter()
-                    .filter(|r| r.plugin == self.plugin_name)
+                    .filter(|r| r.is_owned_by(&self.plugin_name))
                     .collect();
                 owned.sort_by(|a, b| {
                     a.name
@@ -333,6 +386,7 @@ impl Context {
                 start_dir,
                 launch_options,
                 icon,
+                desktop_entry,
             } => {
                 let locked = open_locked_dir(&self.config_root, true, true)
                     .map_err(|_| Error::Storage)?
@@ -345,7 +399,40 @@ impl Context {
                         records: Vec::new(),
                     },
                 };
-                let plugin_count = file.records.iter().filter(|r| r.plugin == self.plugin_name).count();
+                if let Some(existing) = find_idempotent_match_mut(
+                    &mut file.records,
+                    &self.plugin_name,
+                    &name,
+                    &exe,
+                    &start_dir,
+                    &launch_options,
+                    &desktop_entry,
+                ) {
+                    let appid = existing.appid;
+                    let changed = existing.name != name
+                        || existing.exe != exe
+                        || existing.start_dir != start_dir
+                        || existing.launch_options != launch_options
+                        || existing.icon != icon
+                        || existing.desktop_entry != desktop_entry
+                        || existing.source_plugin != self.plugin_name;
+                    if changed {
+                        existing.name = name;
+                        existing.exe = exe;
+                        existing.start_dir = start_dir;
+                        existing.launch_options = launch_options;
+                        existing.icon = icon;
+                        existing.desktop_entry = desktop_entry;
+                        existing.source_plugin = self.plugin_name.clone();
+                        save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+                    }
+                    return Ok(json!(appid));
+                }
+                let plugin_count = file
+                    .records
+                    .iter()
+                    .filter(|r| r.is_owned_by(&self.plugin_name))
+                    .count();
                 if file.records.len() >= MAX_SHORTCUTS_TOTAL || plugin_count >= MAX_SHORTCUTS_PER_PLUGIN {
                     return Err(Error::LimitReached);
                 }
@@ -354,11 +441,13 @@ impl Context {
                 file.records.push(PluginShortcut {
                     appid,
                     plugin: self.plugin_name.clone(),
+                    source_plugin: self.plugin_name.clone(),
                     name,
                     exe,
                     start_dir,
                     launch_options,
                     icon,
+                    desktop_entry,
                 });
                 save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
                 Ok(json!(appid))
@@ -370,7 +459,30 @@ impl Context {
                 start_dir,
                 launch_options,
                 icon,
-            } => self.mutate_owned(appid, |record| {
+                desktop_entry,
+            } => {
+                let Some(locked) = open_locked_dir(&self.config_root, false, true).map_err(|_| Error::Storage)? else {
+                    return Err(Error::NotOwned);
+                };
+                let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+                    return Err(Error::NotOwned);
+                };
+                if let Some(ref de) = desktop_entry
+                    && !de.is_empty()
+                    && file
+                        .records
+                        .iter()
+                        .any(|r| r.appid != appid && r.is_owned_by(&self.plugin_name) && r.desktop_entry == *de)
+                {
+                    return Err(Error::Invalid);
+                }
+                let Some(record) = file
+                    .records
+                    .iter_mut()
+                    .find(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
+                else {
+                    return Err(Error::NotOwned);
+                };
                 if let Some(name) = name {
                     record.name = name;
                 }
@@ -386,7 +498,13 @@ impl Context {
                 if let Some(icon) = icon {
                     record.icon = icon;
                 }
-            }),
+                if let Some(desktop_entry) = desktop_entry {
+                    record.desktop_entry = desktop_entry;
+                }
+                record.source_plugin = self.plugin_name.clone();
+                save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+                Ok(Value::Bool(true))
+            }
             Operation::SetName { appid, name } => self.mutate_owned(appid, |record| record.name = name),
             Operation::SetExe { appid, exe } => self.mutate_owned(appid, |record| record.exe = exe),
             Operation::SetStartDir { appid, start_dir } => {
@@ -407,7 +525,7 @@ impl Context {
                 let Some(index) = file
                     .records
                     .iter()
-                    .position(|r| r.appid == appid && r.plugin == self.plugin_name)
+                    .position(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
                 else {
                     return Err(Error::NotOwned);
                 };
@@ -416,6 +534,59 @@ impl Context {
                 Ok(Value::Bool(true))
             }
         }
+    }
+
+    /// List all shortcuts owned by this plugin as typed records with verified
+    /// provenance.
+    #[allow(dead_code)]
+    pub(super) fn list_owned(&self) -> Result<Vec<PluginShortcut>, Error> {
+        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || self.plugin_name == NPU {
+            return Err(Error::Unavailable);
+        }
+        let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
+        let Some(locked) = open_locked_dir(&self.config_root, false, false).map_err(|_| Error::Storage)? else {
+            return Ok(Vec::new());
+        };
+        let Some(file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+            return Ok(Vec::new());
+        };
+        let mut owned: Vec<PluginShortcut> = file
+            .records
+            .into_iter()
+            .filter(|r| r.is_owned_by(&self.plugin_name))
+            .collect();
+        owned.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.appid.cmp(&b.appid))
+        });
+        Ok(owned)
+    }
+
+    /// Remove ONLY shortcuts owned by this plugin (e.g. during plugin
+    /// uninstall/cleanup), strictly preserving other plugins' shortcuts and
+    /// never touching user-created shortcuts or Steam's `shortcuts.vdf`.
+    #[allow(dead_code)]
+    pub(super) fn remove_all_owned(&self) -> Result<usize, Error> {
+        if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || self.plugin_name == NPU {
+            return Err(Error::Unavailable);
+        }
+        let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
+        let Some(locked) = open_locked_dir(&self.config_root, false, true).map_err(|_| Error::Storage)? else {
+            return Ok(0);
+        };
+        let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+            return Ok(0);
+        };
+        let before = file.records.len();
+        file.records.retain(|r| !r.is_owned_by(&self.plugin_name));
+        let removed = before - file.records.len();
+        if removed > 0 {
+            save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+        }
+        Ok(removed)
     }
 
     fn mutate_owned(&self, appid: u32, apply: impl FnOnce(&mut PluginShortcut)) -> Result<Value, Error> {
@@ -428,14 +599,41 @@ impl Context {
         let Some(record) = file
             .records
             .iter_mut()
-            .find(|r| r.appid == appid && r.plugin == self.plugin_name)
+            .find(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
         else {
             return Err(Error::NotOwned);
         };
         apply(record);
+        record.source_plugin = self.plugin_name.clone();
         save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
         Ok(Value::Bool(true))
     }
+}
+
+fn find_idempotent_match_mut<'a>(
+    records: &'a mut [PluginShortcut],
+    plugin: &str,
+    name: &str,
+    exe: &str,
+    start_dir: &str,
+    launch_options: &str,
+    desktop_entry: &str,
+) -> Option<&'a mut PluginShortcut> {
+    if !desktop_entry.is_empty()
+        && let Some(idx) = records
+            .iter()
+            .position(|r| r.is_owned_by(plugin) && r.desktop_entry == desktop_entry)
+    {
+        return Some(&mut records[idx]);
+    }
+    records.iter_mut().find(|r| {
+        r.is_owned_by(plugin)
+            && r.name == name
+            && r.exe == exe
+            && r.start_dir == start_dir
+            && r.launch_options == launch_options
+            && r.desktop_entry == desktop_entry
+    })
 }
 
 pub(super) fn is_shortcut_method(method: &str, args: &Value) -> bool {
@@ -463,7 +661,10 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
             Ok(Operation::List)
         }
         "add_shortcut" => {
-            if !keys_allowed(obj, &["name", "exe", "start_dir", "launch_options", "icon"]) {
+            if !keys_allowed(
+                obj,
+                &["name", "exe", "start_dir", "launch_options", "icon", "desktop_entry"],
+            ) {
                 return Err(Error::Invalid);
             }
             let name = validate_name(obj.get("name").and_then(Value::as_str).ok_or(Error::Invalid)?)
@@ -482,16 +683,32 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
                 None => String::new(),
                 Some(v) => validate_icon(v.as_str().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?,
             };
+            let desktop_entry = match obj.get("desktop_entry") {
+                None => String::new(),
+                Some(v) => validate_desktop_entry(v.as_str().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?,
+            };
             Ok(Operation::Add {
                 name,
                 exe,
                 start_dir,
                 launch_options,
                 icon,
+                desktop_entry,
             })
         }
         "update_shortcut" => {
-            if !keys_allowed(obj, &["appid", "name", "exe", "start_dir", "launch_options", "icon"]) {
+            if !keys_allowed(
+                obj,
+                &[
+                    "appid",
+                    "name",
+                    "exe",
+                    "start_dir",
+                    "launch_options",
+                    "icon",
+                    "desktop_entry",
+                ],
+            ) {
                 return Err(Error::Invalid);
             }
             let appid = parse_shortcut_appid(obj.get("appid").ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
@@ -515,7 +732,17 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
                 None => None,
                 Some(v) => Some(validate_icon(v.as_str().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?),
             };
-            if name.is_none() && exe.is_none() && start_dir.is_none() && launch_options.is_none() && icon.is_none() {
+            let desktop_entry = match obj.get("desktop_entry") {
+                None => None,
+                Some(v) => Some(validate_desktop_entry(v.as_str().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?),
+            };
+            if name.is_none()
+                && exe.is_none()
+                && start_dir.is_none()
+                && launch_options.is_none()
+                && icon.is_none()
+                && desktop_entry.is_none()
+            {
                 return Err(Error::Invalid);
             }
             Ok(Operation::Update {
@@ -525,6 +752,7 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
                 start_dir,
                 launch_options,
                 icon,
+                desktop_entry,
             })
         }
         "set_shortcut_name" => {
@@ -621,12 +849,14 @@ fn operation_is_valid(op: &Operation) -> bool {
             start_dir,
             launch_options,
             icon,
+            desktop_entry,
         } => {
             canonical_matches(name, validate_name)
                 && canonical_matches(exe, validate_exe)
                 && canonical_matches(start_dir, validate_start_dir)
                 && canonical_matches(launch_options, validate_launch_options)
                 && canonical_matches(icon, validate_icon)
+                && canonical_matches(desktop_entry, validate_desktop_entry)
         }
         Operation::Update {
             appid,
@@ -635,18 +865,21 @@ fn operation_is_valid(op: &Operation) -> bool {
             start_dir,
             launch_options,
             icon,
+            desktop_entry,
         } => {
             valid_shortcut_id(*appid)
                 && (name.is_some()
                     || exe.is_some()
                     || start_dir.is_some()
                     || launch_options.is_some()
-                    || icon.is_some())
+                    || icon.is_some()
+                    || desktop_entry.is_some())
                 && optional_canonical(name, validate_name)
                 && optional_canonical(exe, validate_exe)
                 && optional_canonical(start_dir, validate_start_dir)
                 && optional_canonical(launch_options, validate_launch_options)
                 && optional_canonical(icon, validate_icon)
+                && optional_canonical(desktop_entry, validate_desktop_entry)
         }
         Operation::SetName { appid, name } => {
             valid_shortcut_id(*appid) && canonical_matches(name, validate_name)
@@ -777,6 +1010,36 @@ fn validate_icon(raw: &str) -> Option<String> {
     Some(path)
 }
 
+fn validate_desktop_entry(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    if raw.len() > MAX_PATH_BYTES || raw.contains('\0') || raw.trim() != raw || has_invisible(raw) {
+        return None;
+    }
+    if raw.starts_with('/') {
+        let path = validate_posix_path(raw, false)?;
+        let file_name = path.rsplit('/').next()?;
+        let (stem, ext) = file_name.rsplit_once('.')?;
+        if stem.is_empty() || !ext.eq_ignore_ascii_case("desktop") {
+            return None;
+        }
+        return Some(path);
+    }
+    if raw.contains("..")
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let (stem, ext) = raw.rsplit_once('.')?;
+    if stem.is_empty() || !ext.eq_ignore_ascii_case("desktop") {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
 fn has_traversal_segment(s: &str) -> bool {
     s.split(['/', '\\']).any(|seg| seg == "..")
 }
@@ -900,7 +1163,7 @@ fn allocate_appid(owner: u64, plugin: &str, name: &str, exe: &str, existing: &[P
     None
 }
 
-fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
+fn validate_file(file: &StoredFile, owner: u64, require_source_plugin: bool) -> Result<(), ()> {
     if file.format != FORMAT_VERSION
         || file.owner_tag != owner_hash(owner)
         || file.records.len() > MAX_SHORTCUTS_TOTAL
@@ -909,17 +1172,28 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
     }
     let mut ids = HashSet::with_capacity(file.records.len());
     let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut desktop_entries: HashSet<(&str, &str)> = HashSet::new();
     for r in &file.records {
+        let source_ok = if require_source_plugin {
+            r.source_plugin == r.plugin
+        } else {
+            r.source_plugin.is_empty() || r.source_plugin == r.plugin
+        };
         if !valid_shortcut_id(r.appid)
             || !ids.insert(r.appid)
             || !displayable(&r.plugin)
             || r.plugin == NPU
+            || !source_ok
             || validate_name(&r.name).as_deref() != Some(r.name.as_str())
             || validate_exe(&r.exe).as_deref() != Some(r.exe.as_str())
             || validate_start_dir(&r.start_dir).as_deref() != Some(r.start_dir.as_str())
             || validate_launch_options(&r.launch_options).as_deref() != Some(r.launch_options.as_str())
             || validate_icon(&r.icon).as_deref() != Some(r.icon.as_str())
+            || validate_desktop_entry(&r.desktop_entry).as_deref() != Some(r.desktop_entry.as_str())
         {
+            return Err(());
+        }
+        if !r.desktop_entry.is_empty() && !desktop_entries.insert((r.plugin.as_str(), r.desktop_entry.as_str())) {
             return Err(());
         }
         let count = counts.entry(r.plugin.as_str()).or_insert(0);
@@ -1132,8 +1406,13 @@ fn load_at(dir: &OwnedFd, owner: u64) -> Result<Option<StoredFile>, ()> {
     if data.len() as u64 > MAX_FILE_BYTES {
         return Err(());
     }
-    let parsed: StoredFile = serde_json::from_slice(&data).map_err(|_| ())?;
-    validate_file(&parsed, owner)?;
+    let mut parsed: StoredFile = serde_json::from_slice(&data).map_err(|_| ())?;
+    validate_file(&parsed, owner, false)?;
+    for r in &mut parsed.records {
+        if r.source_plugin.is_empty() {
+            r.source_plugin = r.plugin.clone();
+        }
+    }
     Ok(Some(parsed))
 }
 
@@ -1144,7 +1423,7 @@ fn unlink_at(dir: &OwnedFd, name: &CStr) {
 }
 
 fn save_at(dir: &OwnedFd, owner: u64, file: &StoredFile) -> Result<(), ()> {
-    validate_file(file, owner)?;
+    validate_file(file, owner, true)?;
     let bytes = serde_json::to_vec(file).map_err(|_| ())?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(());
@@ -1525,6 +1804,7 @@ mod tests {
                 start_dir: String::new(),
                 launch_options: String::new(),
                 icon: String::new(),
+                desktop_entry: String::new(),
             }),
             Err(Error::Storage)
         );
@@ -1852,6 +2132,7 @@ mod tests {
                 start_dir: String::new(),
                 launch_options: String::new(),
                 icon: String::new(),
+                desktop_entry: String::new(),
             }),
             Err(Error::Invalid)
         );
@@ -1874,6 +2155,7 @@ mod tests {
                 start_dir: "/home/deck/Emulation/".into(),
                 launch_options: " --fullscreen".into(),
                 icon: String::new(),
+                desktop_entry: String::new(),
             }),
             Err(Error::Invalid)
         );
@@ -1965,5 +2247,321 @@ mod tests {
         fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
         let listed = ctx.execute(Operation::List).unwrap();
         assert_eq!(listed[0]["appid"], id);
+        assert_eq!(listed[0]["source_plugin"], "Armada Emulation");
+    }
+
+    #[test]
+    fn plugin_shortcut_provenance_and_desktop_entry_validation() {
+        // Spoofing source_plugin or plugin in client args is always rejected.
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({
+                    "name": "Game",
+                    "exe": "/usr/bin/flatpak",
+                    "source_plugin": "Spoofed"
+                })
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "update_shortcut",
+                &json!({
+                    "appid": 0x8000_0001u32,
+                    "source_plugin": "Spoofed"
+                })
+            ),
+            Err(Error::Invalid)
+        );
+
+        // Valid desktop_entry values (freedesktop ID or absolute .desktop path).
+        assert_eq!(validate_desktop_entry("").as_deref(), Some(""));
+        assert_eq!(
+            validate_desktop_entry("org.libretro.RetroArch.desktop").as_deref(),
+            Some("org.libretro.RetroArch.desktop")
+        );
+        assert_eq!(
+            validate_desktop_entry("/home/deck/.local/share/applications/armada-rpg.desktop").as_deref(),
+            Some("/home/deck/.local/share/applications/armada-rpg.desktop")
+        );
+        for bad_de in [
+            ".desktop",
+            "game.sh",
+            "../evil.desktop",
+            "/etc/evil.desktop",
+            "/home/deck/../etc/evil.desktop",
+            "evil;rm.desktop",
+            "https://example.invalid/game.desktop",
+            "/home/deck/game.desktop ",
+        ] {
+            assert!(
+                validate_desktop_entry(bad_de).is_none(),
+                "expected reject desktop_entry: {bad_de:?}"
+            );
+        }
+
+        let tmp = private_root();
+        let emu = test_ctx(tmp.path(), 76561198000000010, "Armada Emulation");
+        let store = test_ctx(tmp.path(), 76561198000000010, "Armada Store");
+
+        let add_emu = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Chrono Trigger",
+                "exe": "/usr/bin/flatpak",
+                "launch_options": r#"run org.libretro.RetroArch "/home/deck/roms/ct.sfc""#,
+                "desktop_entry": "org.libretro.RetroArch.desktop"
+            }),
+        )
+        .unwrap();
+        let emu_id = emu.execute(add_emu).unwrap().as_u64().unwrap() as u32;
+
+        let add_store = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Armada Indie",
+                "exe": "/home/deck/Games/indie/run.sh",
+                "desktop_entry": "/home/deck/.local/share/applications/armada-indie.desktop"
+            }),
+        )
+        .unwrap();
+        let store_id = store.execute(add_store).unwrap().as_u64().unwrap() as u32;
+
+        let emu_owned = emu.list_owned().unwrap();
+        assert_eq!(emu_owned.len(), 1);
+        assert_eq!(emu_owned[0].appid, emu_id);
+        assert_eq!(emu_owned[0].plugin, "Armada Emulation");
+        assert_eq!(emu_owned[0].source_plugin, "Armada Emulation");
+        assert_eq!(emu_owned[0].desktop_entry, "org.libretro.RetroArch.desktop");
+        assert!(emu_owned[0].has_explicit_provenance());
+
+        let store_owned = store.list_owned().unwrap();
+        assert_eq!(store_owned.len(), 1);
+        assert_eq!(store_owned[0].appid, store_id);
+        assert_eq!(store_owned[0].source_plugin, "Armada Store");
+        assert_eq!(
+            store_owned[0].desktop_entry,
+            "/home/deck/.local/share/applications/armada-indie.desktop"
+        );
+
+        // Tampering source_plugin on disk to disagree with plugin must fail closed.
+        let store_file = tmp
+            .path()
+            .join("decky-shortcuts")
+            .join(format!("{}.json", owner_hash(76561198000000010)));
+        let mut raw: Value = serde_json::from_slice(&fs::read(&store_file).unwrap()).unwrap();
+        raw["records"][0]["source_plugin"] = json!("Different Plugin");
+        fs::write(&store_file, serde_json::to_vec(&raw).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(emu.execute(Operation::List), Err(Error::Storage));
+
+        // Legacy v1 record without source_plugin backfills cleanly from plugin.
+        raw["records"][0].as_object_mut().unwrap().remove("source_plugin");
+        fs::write(&store_file, serde_json::to_vec(&raw).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let migrated = emu.list_owned().unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].source_plugin, "Armada Emulation");
+    }
+
+    #[test]
+    fn idempotent_reload_and_failed_retry_never_create_duplicate_shortcuts() {
+        let tmp = private_root();
+        let emu = test_ctx(tmp.path(), 76561198000000020, "Armada Emulation");
+        let store = test_ctx(tmp.path(), 76561198000000020, "Armada Store");
+
+        // Exact retry without desktop_entry returns the same appid and creates 0 duplicates.
+        let rom_a = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Super Metroid",
+                "exe": "/usr/bin/flatpak",
+                "start_dir": "/home/deck/Emulation/",
+                "launch_options": r#"run org.libretro.RetroArch "/home/deck/roms/sm.sfc""#,
+                "icon": "/home/deck/icons/sm.png"
+            }),
+        )
+        .unwrap();
+        let id_first = emu.execute(rom_a.clone()).unwrap().as_u64().unwrap() as u32;
+        let id_retry_1 = emu.execute(rom_a.clone()).unwrap().as_u64().unwrap() as u32;
+        let id_retry_2 = emu.execute(rom_a).unwrap().as_u64().unwrap() as u32;
+        assert_eq!(id_first, id_retry_1);
+        assert_eq!(id_first, id_retry_2);
+        assert_eq!(emu.list_owned().unwrap().len(), 1);
+
+        // Distinct ROM sharing the same emulator binary creates a second distinct entry.
+        let rom_b = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Link to the Past",
+                "exe": "/usr/bin/flatpak",
+                "start_dir": "/home/deck/Emulation/",
+                "launch_options": r#"run org.libretro.RetroArch "/home/deck/roms/alttp.sfc""#
+            }),
+        )
+        .unwrap();
+        let id_b = emu.execute(rom_b).unwrap().as_u64().unwrap() as u32;
+        assert_ne!(id_first, id_b);
+        assert_eq!(emu.list_owned().unwrap().len(), 2);
+
+        // Retry with desktop_entry after a simulated failed reload updates in place with 0 duplicates.
+        let store_initial = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Store App",
+                "exe": "/home/deck/Games/app/start.sh",
+                "desktop_entry": "/home/deck/.local/share/applications/armada-app.desktop",
+                "icon": "/home/deck/icons/v1.png"
+            }),
+        )
+        .unwrap();
+        let store_id_1 = store.execute(store_initial).unwrap().as_u64().unwrap() as u32;
+
+        // Simulated reload/retry with refreshed icon/name for the same desktop_entry.
+        let store_retry = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Store App (Updated)",
+                "exe": "/home/deck/Games/app/start.sh",
+                "desktop_entry": "/home/deck/.local/share/applications/armada-app.desktop",
+                "icon": "/home/deck/icons/v2.png"
+            }),
+        )
+        .unwrap();
+        let store_id_2 = store.execute(store_retry).unwrap().as_u64().unwrap() as u32;
+        assert_eq!(store_id_1, store_id_2);
+        let store_list = store.list_owned().unwrap();
+        assert_eq!(store_list.len(), 1);
+        assert_eq!(store_list[0].name, "Store App (Updated)");
+        assert_eq!(store_list[0].icon, "/home/deck/icons/v2.png");
+        assert_eq!(store_list[0].source_plugin, "Armada Store");
+    }
+
+    #[test]
+    fn removing_plugin_shortcuts_preserves_user_shortcuts_other_plugins_and_steam_vdf() {
+        let tmp = private_root();
+        let steam_root = tmp.path().join("steam");
+        let vdf_dir = steam_root.join("userdata/101/config");
+        fs::create_dir_all(&vdf_dir).unwrap();
+        let vdf_path = vdf_dir.join("shortcuts.vdf");
+
+        // Build a real binary KeyValues shortcuts.vdf with a user-created shortcut.
+        let mut vdf_bytes = Vec::new();
+        vdf_bytes.push(0x00);
+        vdf_bytes.extend_from_slice(b"shortcuts\0");
+        vdf_bytes.push(0x00);
+        vdf_bytes.extend_from_slice(b"0\0");
+        vdf_bytes.push(0x02);
+        vdf_bytes.extend_from_slice(b"appid\0");
+        vdf_bytes.extend_from_slice(&(0x8000_1234u32 as i32).to_le_bytes());
+        vdf_bytes.push(0x01);
+        vdf_bytes.extend_from_slice(b"AppName\0User Custom Game\0");
+        vdf_bytes.push(0x01);
+        vdf_bytes.extend_from_slice(b"Exe\0\"/home/deck/UserGames/custom.sh\"\0");
+        vdf_bytes.extend_from_slice(&[0x08, 0x08, 0x08]);
+        fs::write(&vdf_path, &vdf_bytes).unwrap();
+        let vdf_hash_before = Sha256::digest(&vdf_bytes).to_vec();
+
+        let emu = test_ctx(tmp.path(), 76561198000000030, "Armada Emulation");
+        let store = test_ctx(tmp.path(), 76561198000000030, "Armada Store");
+        let npu = test_ctx(tmp.path(), 76561198000000030, NPU);
+
+        // NPU plugin remains strictly read-only / blocked.
+        assert_eq!(npu.remove_all_owned(), Err(Error::Unavailable));
+        assert_eq!(npu.list_owned(), Err(Error::Unavailable));
+
+        let emu_1 = emu
+            .execute(
+                parse_request(
+                    "add_shortcut",
+                    &json!({
+                        "name": "Emu Game 1",
+                        "exe": "/usr/bin/flatpak",
+                        "launch_options": "run org.libretro.RetroArch /home/deck/roms/1.sfc",
+                        "desktop_entry": "armada-emu-1.desktop"
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32;
+        let _emu_2 = emu
+            .execute(
+                parse_request(
+                    "add_shortcut",
+                    &json!({
+                        "name": "Emu Game 2",
+                        "exe": "/usr/bin/flatpak",
+                        "launch_options": "run org.libretro.RetroArch /home/deck/roms/2.sfc",
+                        "desktop_entry": "armada-emu-2.desktop"
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32;
+        let store_1 = store
+            .execute(
+                parse_request(
+                    "add_shortcut",
+                    &json!({
+                        "name": "Store Game 1",
+                        "exe": "/home/deck/Games/store1/run.sh",
+                        "desktop_entry": "armada-store-1.desktop"
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32;
+
+        // Combined library view with user-created shortcuts + plugin-created shortcuts.
+        let user_shortcuts = local::shortcuts::load(&steam_root, Some(101));
+        assert_eq!(user_shortcuts.len(), 1);
+        assert_eq!(user_shortcuts[0].name, "User Custom Game");
+
+        let mut combined: Vec<(String, ShortcutOrigin)> = vec![(
+            user_shortcuts[0].name.clone(),
+            ShortcutOrigin::UserCreated,
+        )];
+        for rec in emu.list_owned().unwrap().into_iter().chain(store.list_owned().unwrap()) {
+            combined.push((
+                rec.name,
+                ShortcutOrigin::Plugin {
+                    source_plugin: rec.source_plugin,
+                    desktop_entry: rec.desktop_entry,
+                },
+            ));
+        }
+        assert_eq!(combined.len(), 4);
+
+        // Removing Armada Emulation removes ONLY Armada Emulation entries in both store and combined view.
+        assert_eq!(emu.remove_all_owned(), Ok(2));
+        assert_eq!(emu.remove_all_owned(), Ok(0));
+        assert!(emu.list_owned().unwrap().is_empty());
+        assert_eq!(emu.execute(Operation::Remove { appid: emu_1 }), Err(Error::NotOwned));
+
+        // Armada Store shortcut is strictly preserved.
+        let store_remaining = store.list_owned().unwrap();
+        assert_eq!(store_remaining.len(), 1);
+        assert_eq!(store_remaining[0].appid, store_1);
+
+        let removed_from_combined =
+            retain_after_plugin_removal(&mut combined, "Armada Emulation", |(_, origin)| origin.clone());
+        assert_eq!(removed_from_combined, 2);
+        assert_eq!(combined.len(), 2);
+        assert_eq!(combined[0].0, "User Custom Game");
+        assert_eq!(combined[0].1, ShortcutOrigin::UserCreated);
+        assert_eq!(combined[1].0, "Store Game 1");
+
+        // Steam's shortcuts.vdf is strictly untouched (byte-for-byte & SHA-256 identical).
+        let vdf_after = fs::read(&vdf_path).unwrap();
+        assert_eq!(vdf_after, vdf_bytes);
+        assert_eq!(Sha256::digest(&vdf_after).as_slice(), vdf_hash_before.as_slice());
+        assert_eq!(local::shortcuts::load(&steam_root, Some(101)), user_shortcuts);
     }
 }

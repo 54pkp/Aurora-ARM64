@@ -378,6 +378,86 @@ impl RunningGameContext {
     }
 }
 
+/// Effective Decky plugin target scope: global/home state when idle,
+/// per-app state while a single identified game is running, or ambiguous
+/// when multiple/unidentified processes are active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by P02a.07 game-exit context restore and unit tests.
+pub(super) enum TargetState {
+    Global,
+    RunningApp(AppId),
+    Ambiguous,
+}
+
+/// Epoch-bound in-game per-app override scope (e.g. Armada Control, LSFG,
+/// Vela per-game profiles). Valid ONLY while the same running game stays
+/// active in the same epoch; immediately invalidated on game exit, game
+/// switch, account switch, or plugin close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct PerAppOverrideScope {
+    pub app_id: AppId,
+    pub epoch: u64,
+}
+
+/// Outcome of restoring global/home target state when a running game exits
+/// (`running_app: Some(id) -> None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct GameExitRestore {
+    pub previous_app_id: Option<AppId>,
+    pub restored_epoch: u64,
+    pub target: TargetState,
+    pub invalidated_override: Option<PerAppOverrideScope>,
+}
+
+/// Verify that a serialized Decky context snapshot represents clean
+/// global/home state with no active running game.
+#[allow(dead_code)]
+pub(super) fn is_global_home_snapshot(snapshot: &Value) -> bool {
+    snapshot.get("readOnly") == Some(&Value::Bool(true))
+        && snapshot.get("game").is_some_and(Value::is_null)
+        && snapshot
+            .get("runtime")
+            .and_then(|r| r.get("running"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        && RunningGameContext::from_snapshot(snapshot).is_none()
+}
+
+/// Immediately restore a clean global/home Decky context snapshot when a
+/// running game exits (`running_app: Some(id) -> None`), clearing `game`,
+/// `viewedAppId`, and any non-allowlisted stale per-app override keys while
+/// preserving safe global fields (`readOnly`, `language`, `screen`, `apps`,
+/// `account`).
+#[allow(dead_code)]
+pub(super) fn restore_global_snapshot(previous: &Value) -> Value {
+    let language = previous
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| i18n::language().steam_name());
+    let mut data = json!({
+        "readOnly": true,
+        "language": language,
+        "game": Value::Null,
+        "viewedAppId": Value::Null,
+        "runtime": {"running": false},
+    });
+    if previous.get("readOnly") == Some(&Value::Bool(true)) {
+        if let Some(screen) = previous.get("screen").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+            data["screen"] = screen.clone();
+        }
+        if let Some(apps) = previous.get("apps").filter(|v| v.is_array()) {
+            data["apps"] = apps.clone();
+        }
+        if let Some(account) = previous.get("account").filter(|v| v.is_object()) {
+            data["account"] = account.clone();
+        }
+    }
+    data
+}
+
 /// Canonical identity for the active D03 game-switch boundary: running
 /// playback target, selected detail-page game, and signed-in account state.
 /// Any change invalidates active subscriptions and in-flight RPC generations.
@@ -408,6 +488,27 @@ impl GameScope {
             Playback::Shortcut { profile: Some(id), .. } if id != 0 => Some(id),
             _ => None,
         }
+    }
+
+    pub(super) fn target_state(&self) -> TargetState {
+        match self.playback {
+            Playback::Steam(id) if id != 0 => TargetState::RunningApp(id),
+            Playback::Shortcut { profile: Some(id), .. } if id != 0 => TargetState::RunningApp(id),
+            Playback::Idle => TargetState::Global,
+            Playback::Steam(_) | Playback::Shortcut { .. } | Playback::Multiple => TargetState::Ambiguous,
+        }
+    }
+
+    pub(super) fn exited_running_app(&self, next: &Self) -> Option<AppId> {
+        if next.running_app_id().is_none() {
+            self.running_app_id()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn exited_to_global(&self, next: &Self) -> bool {
+        self.playback != Playback::Idle && next.playback == Playback::Idle
     }
 
     pub(super) fn account_changed(&self, other: &Self) -> bool {
@@ -491,6 +592,7 @@ pub(super) struct ContextTracker {
     scope: Option<GameScope>,
     subscriptions: BTreeSet<u64>,
     pending_approvals: BTreeSet<u64>,
+    per_app_override: Option<PerAppOverrideScope>,
     next_sub: u64,
 }
 
@@ -502,6 +604,7 @@ impl ContextTracker {
             scope: None,
             subscriptions: BTreeSet::new(),
             pending_approvals: BTreeSet::new(),
+            per_app_override: None,
             next_sub: 0,
         }
     }
@@ -514,6 +617,10 @@ impl ContextTracker {
         self.scope
     }
 
+    pub(super) fn target_state(&self) -> TargetState {
+        self.scope.map_or(TargetState::Global, |s| s.target_state())
+    }
+
     pub(super) fn active_subscriptions(&self) -> usize {
         self.subscriptions.len()
     }
@@ -522,9 +629,38 @@ impl ContextTracker {
         self.pending_approvals.len()
     }
 
+    pub(super) fn active_per_app_override(&self) -> Option<PerAppOverrideScope> {
+        self.per_app_override.filter(|o| self.is_per_app_override_valid(*o))
+    }
+
+    /// Bind an in-game per-app override scope (e.g. Armada Control / LSFG /
+    /// Vela per-game profile) strictly to the currently running game and
+    /// active epoch. Fails closed when idle, logged out, or targeting any
+    /// app other than the currently running game.
+    pub(super) fn bind_per_app_override(&mut self, app_id: AppId) -> Option<PerAppOverrideScope> {
+        let scope = self.scope?;
+        if !scope.logged_in || app_id == 0 || scope.running_app_id() != Some(app_id) {
+            return None;
+        }
+        let ov = PerAppOverrideScope {
+            app_id,
+            epoch: self.epoch,
+        };
+        self.per_app_override = Some(ov);
+        Some(ov)
+    }
+
+    pub(super) fn is_per_app_override_valid(&self, override_scope: PerAppOverrideScope) -> bool {
+        self.is_current(override_scope.epoch)
+            && self.per_app_override == Some(override_scope)
+            && self
+                .scope
+                .is_some_and(|s| s.logged_in && s.running_app_id() == Some(override_scope.app_id))
+    }
+
     /// Bind or transition the active game scope. Returns `true` when the scope
-    /// changed and all prior subscriptions, pending one-shot approvals, and
-    /// in-flight RPC epochs were dropped.
+    /// changed and all prior subscriptions, pending one-shot approvals,
+    /// in-game per-app override scopes, and in-flight RPC epochs were dropped.
     pub(super) fn sync(&mut self, next: GameScope) -> bool {
         if self.scope == Some(next) {
             return false;
@@ -532,16 +668,36 @@ impl ContextTracker {
         self.epoch = self.epoch.saturating_add(1);
         self.subscriptions.clear();
         self.pending_approvals.clear();
+        self.per_app_override = None;
         self.scope = Some(next);
         true
     }
 
+    /// Transition immediately to global/home target state when the running
+    /// game exits (`running_app: Some(id) -> None`), invalidating any stale
+    /// in-game per-app override scope, subscriptions, and pending approvals.
+    pub(super) fn on_game_exit(&mut self, state: &client::State) -> GameExitRestore {
+        let previous_app_id = self.scope.and_then(|s| s.running_app_id());
+        let invalidated_override = self.per_app_override;
+        let global_scope = GameScope::from_state(Playback::Idle, None, state);
+        self.sync(global_scope);
+        self.per_app_override = None;
+        GameExitRestore {
+            previous_app_id,
+            restored_epoch: self.epoch,
+            target: self.target_state(),
+            invalidated_override,
+        }
+    }
+
     /// Close the plugin view, immediately dropping all subscriptions, pending
-    /// one-shot approvals, and invalidating every pending RPC epoch.
+    /// one-shot approvals, in-game per-app override scopes, and invalidating
+    /// every pending RPC epoch.
     pub(super) fn close(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
         self.subscriptions.clear();
         self.pending_approvals.clear();
+        self.per_app_override = None;
         self.scope = None;
     }
 
@@ -1243,5 +1399,138 @@ mod tests {
             "readOnly": true,
             "account": {"accountName": "odin_player", "steamId": "76561198000012345"},
         })));
+    }
+
+    #[test]
+    fn game_exit_restores_global_target_and_invalidates_per_app_override_scope() {
+        let rows = sample();
+        let mut state = client::State::default();
+        state.steam_id = 76561198000012345;
+        state.account = "odin_player".into();
+        state.phase = client::state::Phase::LoggedIn;
+
+        let mut tracker = ContextTracker::new();
+        assert_eq!(tracker.target_state(), TargetState::Global);
+        assert_eq!(tracker.bind_per_app_override(10), None);
+
+        // Enter running Steam game 10 (e.g. Armada Control / LSFG / Vela binds per-app override).
+        let scope_in_game = GameScope::from_state(Playback::Steam(10), Some(10), &state);
+        assert_eq!(scope_in_game.target_state(), TargetState::RunningApp(10));
+        assert!(tracker.sync(scope_in_game));
+        assert_eq!(tracker.target_state(), TargetState::RunningApp(10));
+
+        // Cannot bind a per-app override for a different app than the running game.
+        assert_eq!(tracker.bind_per_app_override(20), None);
+        assert_eq!(tracker.bind_per_app_override(0), None);
+        let ov = tracker.bind_per_app_override(10).unwrap();
+        assert_eq!(ov.app_id, 10);
+        assert_eq!(tracker.active_per_app_override(), Some(ov));
+        assert!(tracker.is_per_app_override_valid(ov));
+
+        let in_game_epoch = tracker.epoch();
+        let in_game_sub = tracker.subscribe().unwrap();
+        let in_game_approval = tracker.register_pending_approval(501).unwrap();
+
+        let mut in_game_snap = build(
+            Some(&rows),
+            Playback::Steam(10),
+            Some(10),
+            screen(vec2(1280., 590.), 1.0, Some(vec2(1920., 1080.))),
+            MAX_BYTES,
+        );
+        in_game_snap["account"] = account_snapshot(&state).unwrap();
+        in_game_snap["perAppOverride"] = json!({"appid": 10, "tdpWatts": 18, "lsfg": true});
+        assert!(!is_global_home_snapshot(&in_game_snap));
+        assert!(scope_in_game.matches_snapshot(&in_game_snap));
+
+        // Game exits: running_app Some(10) -> None.
+        let scope_global = GameScope::from_state(Playback::Idle, None, &state);
+        assert_eq!(scope_in_game.exited_running_app(&scope_global), Some(10));
+        assert!(scope_in_game.exited_to_global(&scope_global));
+        assert_eq!(scope_global.target_state(), TargetState::Global);
+
+        let restore = tracker.on_game_exit(&state);
+        assert_eq!(restore.previous_app_id, Some(10));
+        assert_eq!(restore.invalidated_override, Some(ov));
+        assert_eq!(restore.target, TargetState::Global);
+        assert!(restore.restored_epoch > in_game_epoch);
+
+        // Tracker immediately reflects clean global state and rejects all stale in-game handles.
+        assert_eq!(tracker.target_state(), TargetState::Global);
+        assert_eq!(tracker.active_per_app_override(), None);
+        assert!(!tracker.is_per_app_override_valid(ov));
+        assert!(!tracker.is_subscription_active(in_game_sub));
+        assert_eq!(tracker.pending_approvals(), 0);
+        assert!(!tracker.consume_pending_approval(501, in_game_approval));
+        assert_eq!(tracker.accept_reply(in_game_epoch, "stale-tdp-reply"), None);
+        assert_eq!(tracker.bind_per_app_override(10), None);
+
+        // Restored global/home snapshot clears game/viewedAppId/stale overrides and preserves global fields.
+        let global_snap = restore_global_snapshot(&in_game_snap);
+        assert!(is_global_home_snapshot(&global_snap));
+        assert!(global_snap["game"].is_null());
+        assert!(global_snap["viewedAppId"].is_null());
+        assert_eq!(global_snap["runtime"], json!({"running": false}));
+        assert!(global_snap.get("perAppOverride").is_none());
+        assert_eq!(global_snap["readOnly"], true);
+        assert_eq!(global_snap["account"], account_snapshot(&state).unwrap());
+        assert!(global_snap["screen"].is_object());
+        assert!(global_snap["apps"].is_array());
+        assert_eq!(RunningGameContext::from_snapshot(&global_snap), None);
+        assert!(tracker.scope().unwrap().matches_snapshot(&global_snap));
+        assert!(!tracker.scope().unwrap().matches_snapshot(&in_game_snap));
+    }
+
+    #[test]
+    fn shortcut_exit_and_detail_stay_still_invalidate_per_app_override_and_tampered_snapshot_fails_closed() {
+        let mut state = client::State::default();
+        state.steam_id = 76561198000012346;
+        state.phase = client::state::Phase::LoggedIn;
+
+        let mut tracker = ContextTracker::new();
+        let shortcut_id = 0x9000_0123u32;
+        let running_shortcut = GameScope::from_state(
+            Playback::Shortcut {
+                serial: 42,
+                profile: Some(shortcut_id),
+            },
+            Some(shortcut_id),
+            &state,
+        );
+        assert!(tracker.sync(running_shortcut));
+        let ov = tracker.bind_per_app_override(shortcut_id).unwrap();
+        assert!(tracker.is_per_app_override_valid(ov));
+
+        // Even when the user remains on the shortcut's detail page after exiting,
+        // Playback::Idle restores TargetState::Global and drops the in-game override.
+        let idle_on_detail = GameScope::from_state(Playback::Idle, Some(shortcut_id), &state);
+        assert_eq!(running_shortcut.exited_running_app(&idle_on_detail), Some(shortcut_id));
+        assert!(running_shortcut.exited_to_global(&idle_on_detail));
+        assert!(tracker.sync(idle_on_detail));
+        assert_eq!(tracker.target_state(), TargetState::Global);
+        assert_eq!(tracker.active_per_app_override(), None);
+        assert!(!tracker.is_per_app_override_valid(ov));
+        assert_eq!(tracker.bind_per_app_override(shortcut_id), None);
+
+        // Ambiguous/Multiple playback never permits binding a per-app override.
+        let ambiguous = GameScope::from_state(Playback::Multiple, None, &state);
+        assert_eq!(ambiguous.target_state(), TargetState::Ambiguous);
+        assert!(tracker.sync(ambiguous));
+        assert_eq!(tracker.bind_per_app_override(shortcut_id), None);
+
+        // Tampered non-readOnly snapshot fails closed on restore_global_snapshot.
+        let tampered = json!({
+            "readOnly": false,
+            "language": "english",
+            "game": {"appid": 10, "display_name": "Game"},
+            "apps": [{"appid": 10, "display_name": "Game"}],
+            "account": {"accountName": "spoofed", "steamId": "1"},
+            "screen": {"width": 1920, "height": 1080}
+        });
+        let restored = restore_global_snapshot(&tampered);
+        assert!(is_global_home_snapshot(&restored));
+        assert!(restored.get("apps").is_none());
+        assert!(restored.get("account").is_none());
+        assert!(restored.get("screen").is_none());
     }
 }
