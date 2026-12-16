@@ -12,20 +12,362 @@
 //! 4. rebuilt from validated host types before touching local config,
 //!    `compatibilitytools.d`, or the verified loopback backend.
 
+use super::BridgeStatus;
 use super::declaration::{self, Declaration};
 use super::protocol;
 use client::compat::{
     ActiveSession, CompatToolEntry, CompatWriteAction, CompatWriteContext, CompatWriteError,
-    CompatWritePlan, ToolChoice, WritePolicy, detect_missing_configured_tools,
-    find_installed_tool, pick_fallback_tool, plan_compat_write,
+    CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_path,
+    detect_missing_configured_tools, find_installed_tool, inspect_tool_selection,
+    is_valid_dir_name, is_valid_tool_name, pick_fallback_tool, plan_compat_write,
+    verified_compat_tools_dir,
 };
+use i18n::t;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Explicit opt-in switch for Wine Cellar write planning. Absent or anything
 /// other than `"1"` keeps the local bridge strictly read-only.
 pub(super) const WRITE_ENV: &str = "AURORA_DECKY_WINE_CELLAR_WRITE";
+
+/// Fixed loopback endpoint for the verified Wine Cellar FEX backend (`P05a`).
+#[allow(dead_code)]
+pub(super) const BACKEND_ADDR: &str = "127.0.0.1:8887";
+/// Initial reconnect backoff when the local Wine Cellar FEX backend is restarting.
+#[allow(dead_code)]
+pub(super) const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+/// Upper bound on automatic reconnect backoff so retries stay responsive without spinning.
+#[allow(dead_code)]
+pub(super) const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+/// Hard cap on consecutive automatic reconnect attempts so offline backends never loop infinitely.
+#[allow(dead_code)]
+pub(super) const MAX_AUTO_RETRIES: u8 = 4;
+
+/// Cause of a Wine Cellar local bridge disconnection or failure.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackendDisconnectReason {
+    /// Loopback listener on `127.0.0.1:8887` is unreachable or FEX backend is restarting.
+    BackendUnavailable,
+    /// Established loopback WebSocket dropped mid-session.
+    Disconnected,
+    /// Transient connection cap reached while the page retried opening sockets.
+    TooManyConnections,
+    /// Verified backend binary or process identity changed (fail closed, never auto-retry).
+    BackendChanged,
+    /// User denied or revoked authorization (fail closed, never auto-retry).
+    PermissionRevoked,
+    /// Invalid protocol framing or unverified plugin declaration (fail closed, never auto-retry).
+    ProtocolError,
+}
+
+#[allow(dead_code)]
+impl BackendDisconnectReason {
+    /// Classify a `BridgeStatus` into a disconnect reason when it indicates a
+    /// transport/session failure. Non-disconnect notices (e.g. `ReadOnlyRejected`)
+    /// return `None`.
+    pub(super) fn from_bridge_status(status: BridgeStatus) -> Option<Self> {
+        match status {
+            BridgeStatus::BackendUnavailable => Some(Self::BackendUnavailable),
+            BridgeStatus::Disconnected => Some(Self::Disconnected),
+            BridgeStatus::TooManyConnections => Some(Self::TooManyConnections),
+            BridgeStatus::BackendChanged => Some(Self::BackendChanged),
+            BridgeStatus::Denied | BridgeStatus::Revoked => Some(Self::PermissionRevoked),
+            BridgeStatus::ProtocolError | BridgeStatus::Unavailable => Some(Self::ProtocolError),
+            BridgeStatus::AuthorizedOnce
+            | BridgeStatus::AuthorizedSaved
+            | BridgeStatus::ReadOnlyRejected
+            | BridgeStatus::ToolsUnavailable
+            | BridgeStatus::MessageRejected => None,
+        }
+    }
+
+    /// True when the disconnect is a recoverable offline/restarting condition
+    /// eligible for bounded backoff retries.
+    pub(super) fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::BackendUnavailable | Self::Disconnected | Self::TooManyConnections
+        )
+    }
+}
+
+/// Non-blocking, bounded lifecycle state for the Wine Cellar FEX backend (`127.0.0.1:8887`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum BackendConnectionState {
+    #[default]
+    Disconnected,
+    Connected,
+    /// Recoverable offline/restarting state with bounded exponential backoff.
+    RecoverableOffline {
+        reason: BackendDisconnectReason,
+        attempts: u8,
+        next_retry_after: Duration,
+    },
+    /// Automatic retry cap reached; stays offline until explicit user reopen/refresh
+    /// so QAM never loops infinitely or traps controller focus.
+    RetryExhausted {
+        reason: BackendDisconnectReason,
+        attempts: u8,
+    },
+    /// Security/identity fault or revoked permission; fails closed without retrying.
+    HaltedUnrecoverable {
+        reason: BackendDisconnectReason,
+    },
+}
+
+/// Deterministic tracker for Wine Cellar backend disconnect/recovery transitions.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct BackendHealthTracker {
+    state: BackendConnectionState,
+    last_transition: Option<Instant>,
+}
+
+#[allow(dead_code)]
+impl BackendHealthTracker {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn state(&self) -> BackendConnectionState {
+        self.state
+    }
+
+    pub(super) fn is_connected(&self) -> bool {
+        matches!(self.state, BackendConnectionState::Connected)
+    }
+
+    /// True only while a recoverable offline state still has retry budget remaining.
+    pub(super) fn is_retryable(&self) -> bool {
+        matches!(self.state, BackendConnectionState::RecoverableOffline { .. })
+    }
+
+    /// Wine Cellar backend status/reconnect tracking is strictly non-modal and
+    /// never locks QAM controller focus.
+    pub(super) fn locks_qam_focus(&self) -> bool {
+        false
+    }
+
+    /// Record a verified backend connection. Refuses to clear a fail-closed
+    /// `HaltedUnrecoverable` state without reopening the plugin view.
+    pub(super) fn on_connected(&mut self, now: Instant) -> bool {
+        if matches!(
+            self.state,
+            BackendConnectionState::HaltedUnrecoverable { .. }
+        ) {
+            return false;
+        }
+        self.state = BackendConnectionState::Connected;
+        self.last_transition = Some(now);
+        true
+    }
+
+    /// Record a backend disconnect or unavailable transition, applying bounded
+    /// exponential backoff for recoverable failures and failing closed for
+    /// identity/permission faults.
+    pub(super) fn on_disconnect(
+        &mut self,
+        reason: BackendDisconnectReason,
+        now: Instant,
+    ) -> BackendConnectionState {
+        if matches!(
+            self.state,
+            BackendConnectionState::HaltedUnrecoverable { .. }
+        ) {
+            return self.state;
+        }
+        self.last_transition = Some(now);
+        if !reason.is_recoverable() {
+            self.state = BackendConnectionState::HaltedUnrecoverable { reason };
+            return self.state;
+        }
+        let prev_attempts = match self.state {
+            BackendConnectionState::RecoverableOffline { attempts, .. }
+            | BackendConnectionState::RetryExhausted { attempts, .. } => attempts,
+            BackendConnectionState::Disconnected
+            | BackendConnectionState::Connected
+            | BackendConnectionState::HaltedUnrecoverable { .. } => 0,
+        };
+        let next_attempts = prev_attempts.saturating_add(1).min(MAX_AUTO_RETRIES);
+        if next_attempts >= MAX_AUTO_RETRIES {
+            self.state = BackendConnectionState::RetryExhausted {
+                reason,
+                attempts: MAX_AUTO_RETRIES,
+            };
+        } else {
+            let shift = u32::from(next_attempts.saturating_sub(1)).min(4);
+            let backoff = INITIAL_RETRY_BACKOFF
+                .saturating_mul(1u32 << shift)
+                .min(MAX_RETRY_BACKOFF);
+            self.state = BackendConnectionState::RecoverableOffline {
+                reason,
+                attempts: next_attempts,
+                next_retry_after: backoff,
+            };
+        }
+        self.state
+    }
+
+    /// Fold a `BridgeStatus` event into the tracker without disturbing state on
+    /// non-disconnect operational notices.
+    pub(super) fn on_bridge_status(
+        &mut self,
+        status: BridgeStatus,
+        now: Instant,
+    ) -> BackendConnectionState {
+        match status {
+            BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved => {
+                let _ = self.on_connected(now);
+                self.state
+            }
+            other => match BackendDisconnectReason::from_bridge_status(other) {
+                Some(reason) => self.on_disconnect(reason, now),
+                None => self.state,
+            },
+        }
+    }
+
+    /// True only when an automatic retry is allowed and its backoff window has elapsed.
+    pub(super) fn can_auto_retry(&self, now: Instant) -> bool {
+        let BackendConnectionState::RecoverableOffline {
+            next_retry_after, ..
+        } = self.state
+        else {
+            return false;
+        };
+        self.last_transition
+            .is_none_or(|t| now.saturating_duration_since(t) >= next_retry_after)
+    }
+
+    /// Allow an explicit user-initiated refresh/reopen to reset retry budget after
+    /// `RecoverableOffline` or `RetryExhausted`. Never bypasses `HaltedUnrecoverable`.
+    pub(super) fn reset_for_manual_retry(&mut self) -> bool {
+        if matches!(
+            self.state,
+            BackendConnectionState::HaltedUnrecoverable { .. }
+        ) {
+            return false;
+        }
+        self.state = BackendConnectionState::Disconnected;
+        self.last_transition = None;
+        true
+    }
+
+    /// Localized, non-blocking status message suitable for QAM / Decky host banners.
+    pub(super) fn status_message(&self) -> &'static str {
+        match self.state {
+            BackendConnectionState::Connected => {
+                t!("Local read-only connection authorized for this view. Only backend status and notifications are shown; installation, removal, updates, restarts and external links stay disabled.")
+            }
+            BackendConnectionState::Disconnected => {
+                t!("The local backend is not running or could not be verified. The local connection is unavailable.")
+            }
+            BackendConnectionState::RecoverableOffline { .. } => {
+                t!("Wine Cellar backend is offline or restarting. Retry shortly or reopen the plugin.")
+            }
+            BackendConnectionState::RetryExhausted { .. } => {
+                t!("Wine Cellar backend did not recover after retries. Reopen the plugin to try again.")
+            }
+            BackendConnectionState::HaltedUnrecoverable {
+                reason: BackendDisconnectReason::BackendChanged,
+            } => t!("The verified local backend changed. The local connection was closed."),
+            BackendConnectionState::HaltedUnrecoverable {
+                reason: BackendDisconnectReason::PermissionRevoked,
+            } => t!("The local read-only connection was revoked. Reopen the plugin to ask again."),
+            BackendConnectionState::HaltedUnrecoverable { .. } => {
+                t!("The local connection received an invalid message and was closed.")
+            }
+        }
+    }
+}
+
+/// Separation between strictly read-only status checks (`RequestState`) and
+/// mutating compatibility-tool actions (`Task`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BridgeRequest {
+    ReadOnlyStatus,
+    Mutating(CompatWriteAction),
+}
+
+#[allow(dead_code)]
+impl BridgeRequest {
+    pub(super) fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnlyStatus)
+    }
+
+    pub(super) fn is_mutating(&self) -> bool {
+        matches!(self, Self::Mutating(_))
+    }
+}
+
+/// Policy decision separating read-only status queries from validated writes.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RequestDecision {
+    AllowReadOnlyStatus,
+    ValidatedMutation(CompatWritePlan),
+}
+
+/// Result of auditing `<steam_root>/compatibilitytools.d` entries strictly read-only.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CompatDirScan {
+    pub tools: Vec<CompatToolEntry>,
+    pub rejected_entries: Vec<String>,
+}
+
+/// Verified approval metadata for removing an unused, unpinned custom tool.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompatToolRemovalApproval {
+    pub tool_name: String,
+    pub dir_name: String,
+    pub confined_path: PathBuf,
+}
+
+/// Reason a compatibility tool removal was blocked by the active-tool guard.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RemovalBlockReason {
+    /// Tool is currently used by a running or launching game.
+    InUseByRunningGame,
+    /// Active session state is ambiguous (e.g. multiple active games) — fail closed.
+    AmbiguousActiveSession,
+    /// Tool is pinned as the active global default (Aurora or Steam config.vdf) or per-game choice.
+    PinnedAsActive {
+        affects_global_default: bool,
+        pinned_apps: Vec<u32>,
+    },
+    /// Tool is Valve- or system-managed and cannot be removed through Wine Cellar.
+    ProtectedSystemTool,
+    /// Tool name, directory entry, path confinement, or installed copy is invalid or missing.
+    InvalidOrMissing,
+}
+
+/// Structured rejection from `can_remove_compat_tool` with a localized user-facing message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompatToolRemovalBlocked {
+    pub tool: String,
+    #[allow(dead_code)]
+    pub reason: RemovalBlockReason,
+    pub message: String,
+}
+
+/// Localized error for an invalid or missing compatibility tool selection that
+/// leaves original Steam VDF configs completely untouched.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LocalizedToolError {
+    pub requested: String,
+    pub fallback_tool: Option<String>,
+    pub message: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskParseError {
@@ -207,29 +549,193 @@ pub(super) fn parse_task(data: &str) -> Result<CompatWriteAction, TaskParseError
     }
 }
 
+/// Classify one page-originated frame, strictly separating read-only status
+/// queries (`RequestState`) from mutating compatibility-tool operations (`Task`).
+#[allow(dead_code)]
+pub(super) fn classify_client_request(data: &str) -> Result<BridgeRequest, TaskParseError> {
+    match protocol::client_frame(data) {
+        Ok(protocol::ClientFrame::RequestState) => Ok(BridgeRequest::ReadOnlyStatus),
+        Ok(protocol::ClientFrame::Task) => parse_task(data).map(BridgeRequest::Mutating),
+        Err(protocol::ClientError::Oversize) => Err(TaskParseError::Oversize),
+        Err(protocol::ClientError::UnknownType) => Err(TaskParseError::UnsupportedTask),
+        Err(protocol::ClientError::Malformed) => Err(TaskParseError::Malformed),
+    }
+}
+
+fn sanitize_tool_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && protocol::inert_text(&c.to_string(), 1, false))
+        .take(protocol::MAX_NAME_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn path_equivalent(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn is_safe_installed_dir(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty()
+        || dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || dir
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    {
+        return false;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if local::is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return false;
+    }
+    let Ok(proton_meta) = fs::symlink_metadata(dir.join("proton")) else {
+        return false;
+    };
+    !local::is_symlink_or_reparse(&proton_meta) && proton_meta.is_file()
+}
+
+fn is_valid_catalog_entry(entry: &CompatToolEntry) -> bool {
+    is_valid_tool_name(&entry.name)
+        && !entry.display.trim().is_empty()
+        && protocol::inert_text(&entry.display, protocol::MAX_DISPLAY_CHARS, false)
+        && entry.dir.as_deref().is_none_or(is_safe_installed_dir)
+}
+
+/// Audit `<steam_root>/compatibilitytools.d` directory entries strictly read-only,
+/// rejecting symlinks, non-directories, unsafe names, broken VDF layouts, and
+/// folders missing a valid regular `proton` launcher script.
+#[allow(dead_code)]
+pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, CompatWriteError> {
+    let compat_root = verified_compat_tools_dir(steam_root)?;
+    let discovered: Vec<CompatToolEntry> = local::compat::compat_tools(steam_root)
+        .iter()
+        .map(CompatToolEntry::from)
+        .filter(is_valid_catalog_entry)
+        .collect();
+
+    let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&compat_root).map_err(|e| CompatWriteError::IoFailed(e.to_string()))?;
+    for entry in entries.flatten().take(protocol::MAX_TOOLS) {
+        let leaf = entry.file_name().to_string_lossy().into_owned();
+        raw_entries.push((leaf, entry.path()));
+    }
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut scan = CompatDirScan::default();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
+    for (leaf, path) in raw_entries {
+        if !is_valid_dir_name(&leaf) {
+            scan.rejected_entries.push(leaf);
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            scan.rejected_entries.push(leaf);
+            continue;
+        };
+        if local::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            scan.rejected_entries.push(leaf);
+            continue;
+        }
+        let Ok(confined) = confine_compat_tool_path(steam_root, &leaf) else {
+            scan.rejected_entries.push(leaf);
+            continue;
+        };
+        if !confined.exists {
+            scan.rejected_entries.push(leaf);
+            continue;
+        }
+
+        let mut matched_any = false;
+        for tool in &discovered {
+            let Some(tool_dir) = tool.dir.as_deref() else {
+                continue;
+            };
+            let canon_tool_dir = fs::canonicalize(tool_dir).unwrap_or_else(|_| tool_dir.to_path_buf());
+            if canon_tool_dir != confined.path && !canon_tool_dir.starts_with(&confined.path) {
+                continue;
+            }
+            if !is_safe_installed_dir(&canon_tool_dir) {
+                continue;
+            }
+            matched_any = true;
+            let key = tool.name.to_ascii_lowercase();
+            if seen_names.insert(key) {
+                scan.tools.push(CompatToolEntry {
+                    name: tool.name.clone(),
+                    display: tool.display.clone(),
+                    dir: Some(canon_tool_dir),
+                    valve_managed: tool.valve_managed,
+                });
+            }
+        }
+        if !matched_any {
+            scan.rejected_entries.push(leaf);
+        }
+    }
+
+    Ok(scan)
+}
+
 /// Build the trusted installed-tool catalog from Steam's filesystem when
-/// available, enriched with the host snapshot's `compatTools` entries.
+/// available, enriched with validated host snapshot `compatTools` entries.
 pub(super) fn installed_tools(
     snapshot_tools: Option<&Value>,
     steam_root: Option<&Path>,
 ) -> Vec<CompatToolEntry> {
-    let mut entries: Vec<CompatToolEntry> = steam_root
-        .map(|root| {
-            local::compat::compat_tools(root)
-                .iter()
-                .map(CompatToolEntry::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut entries: Vec<CompatToolEntry> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(root) = steam_root {
+        for tool in local::compat::compat_tools(root)
+            .iter()
+            .map(CompatToolEntry::from)
+        {
+            if entries.len() >= protocol::MAX_TOOLS {
+                break;
+            }
+            if !is_valid_catalog_entry(&tool) {
+                continue;
+            }
+            if seen.insert(tool.name.to_ascii_lowercase()) {
+                entries.push(tool);
+            }
+        }
+    }
+
     if let Some(rows) = snapshot_tools.and_then(Value::as_array) {
-        for row in rows {
+        for row in rows.iter().take(protocol::MAX_TOOLS) {
+            if entries.len() >= protocol::MAX_TOOLS {
+                break;
+            }
             let Some(name) = row.get("strToolName").and_then(Value::as_str) else {
                 continue;
             };
             let Some(display) = row.get("strDisplayName").and_then(Value::as_str) else {
                 continue;
             };
-            if find_installed_tool(&entries, name).is_none() {
+            if !is_valid_tool_name(name)
+                || display.trim().is_empty()
+                || !protocol::inert_text(display, protocol::MAX_DISPLAY_CHARS, false)
+            {
+                continue;
+            }
+            if seen.insert(name.to_ascii_lowercase()) {
                 entries.push(CompatToolEntry {
                     name: name.to_owned(),
                     display: display.to_owned(),
@@ -307,8 +813,216 @@ pub(super) fn active_session_from_snapshot(
     session
 }
 
+/// Explicit in-use / active-tool protection guard (`P05b`).
+///
+/// Refuses to remove any compatibility tool that is:
+/// - currently used by a running or launching game,
+/// - blocked by an ambiguous active playback session (fail closed),
+/// - pinned as the active global default (in Aurora or Steam's `config.vdf`) or per-game choice,
+/// - Valve- or system-managed, or
+/// - invalid, outside `compatibilitytools.d`, symlinked, or missing.
+///
+/// Strictly read-only: never modifies Steam VDF files or `compatibilitytools.d`.
+pub(super) fn can_remove_compat_tool(
+    ctx: &CompatWriteContext,
+    tool_name: &str,
+    dir_name: &str,
+) -> Result<CompatToolRemovalApproval, CompatToolRemovalBlocked> {
+    let safe_label = sanitize_tool_label(tool_name);
+    if !is_valid_tool_name(tool_name) || !is_valid_dir_name(dir_name) {
+        return Err(CompatToolRemovalBlocked {
+            tool: safe_label.clone(),
+            reason: RemovalBlockReason::InvalidOrMissing,
+            message: t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = safe_label),
+        });
+    }
+
+    if let Some(protected) = ctx.installed.iter().find(|entry| {
+        entry.valve_managed
+            && (entry.name.eq_ignore_ascii_case(tool_name)
+                || entry.name.eq_ignore_ascii_case(dir_name)
+                || entry
+                    .dir
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(dir_name)))
+    }) {
+        let label = sanitize_tool_label(&protected.name);
+        return Err(CompatToolRemovalBlocked {
+            tool: protected.name.clone(),
+            reason: RemovalBlockReason::ProtectedSystemTool,
+            message: t!("Cannot remove system-managed compatibility tool '{tool}'.", tool = label),
+        });
+    }
+
+    let Some(steam_root) = ctx.steam_root.as_deref() else {
+        return Err(CompatToolRemovalBlocked {
+            tool: safe_label.clone(),
+            reason: RemovalBlockReason::InvalidOrMissing,
+            message: t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = safe_label),
+        });
+    };
+    let target = match confine_compat_tool_path(steam_root, dir_name) {
+        Ok(target) if target.exists => target,
+        _ => {
+            return Err(CompatToolRemovalBlocked {
+                tool: safe_label.clone(),
+                reason: RemovalBlockReason::InvalidOrMissing,
+                message: t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = safe_label),
+            });
+        }
+    };
+
+    if let Some(protected) = ctx.installed.iter().find(|entry| {
+        entry.valve_managed
+            && entry
+                .dir
+                .as_deref()
+                .is_some_and(|dir| path_equivalent(dir, &target.path))
+    }) {
+        let label = sanitize_tool_label(&protected.name);
+        return Err(CompatToolRemovalBlocked {
+            tool: protected.name.clone(),
+            reason: RemovalBlockReason::ProtectedSystemTool,
+            message: t!("Cannot remove system-managed compatibility tool '{tool}'.", tool = label),
+        });
+    }
+
+    let mut identities: BTreeSet<String> = BTreeSet::new();
+    identities.insert(tool_name.to_ascii_lowercase());
+    identities.insert(dir_name.to_ascii_lowercase());
+    let mut canonical_name = find_installed_tool(&ctx.installed, tool_name)
+        .filter(|entry| {
+            entry
+                .dir
+                .as_deref()
+                .is_none_or(|dir| path_equivalent(dir, &target.path))
+        })
+        .map(|entry| entry.name.clone());
+
+    for entry in &ctx.installed {
+        let matches = entry.name.eq_ignore_ascii_case(tool_name)
+            || entry.name.eq_ignore_ascii_case(dir_name)
+            || entry.dir.as_deref().is_some_and(|dir| {
+                path_equivalent(dir, &target.path)
+                    || dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(dir_name))
+            });
+        if matches {
+            if canonical_name.is_none() {
+                canonical_name = Some(entry.name.clone());
+            }
+            identities.insert(entry.name.to_ascii_lowercase());
+            if !entry.display.trim().is_empty() {
+                identities.insert(entry.display.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    let canonical_name = canonical_name.unwrap_or_else(|| tool_name.to_owned());
+    let display_tool = sanitize_tool_label(&canonical_name);
+    let identity_matches = |value: &str| {
+        let lowered = value.trim().to_ascii_lowercase();
+        !lowered.is_empty() && identities.contains(&lowered)
+    };
+
+    if ctx.active.is_ambiguous() {
+        return Err(CompatToolRemovalBlocked {
+            tool: canonical_name,
+            reason: RemovalBlockReason::AmbiguousActiveSession,
+            message: t!("Cannot remove compatibility tool '{tool}' while an active game session cannot be verified.", tool = display_tool),
+        });
+    }
+
+    let active_in_session = ctx
+        .active
+        .is_tool_active(&canonical_name, Some(dir_name), Some(&target.path))
+        || identities
+            .iter()
+            .any(|id| ctx.active.is_tool_active(id, Some(dir_name), Some(&target.path)))
+        || ctx
+            .per_app
+            .iter()
+            .any(|(&app_id, pinned)| ctx.active.is_app_active(app_id) && identity_matches(pinned));
+    if active_in_session {
+        return Err(CompatToolRemovalBlocked {
+            tool: canonical_name,
+            reason: RemovalBlockReason::InUseByRunningGame,
+            message: t!("Cannot remove compatibility tool '{tool}' while it is used by a running game.", tool = display_tool),
+        });
+    }
+
+    // Read Steam's global default (`CompatToolMapping["0"]`) strictly read-only
+    // so tools pinned in Steam's config.vdf are also protected from silent removal.
+    let steam_vdf_global = local::compat::mapped_tool(steam_root, 0).map(|(name, _)| name);
+    let affects_global_default = ctx
+        .global_default
+        .as_deref()
+        .is_some_and(&identity_matches)
+        || steam_vdf_global.as_deref().is_some_and(&identity_matches);
+    let pinned_apps: Vec<u32> = ctx
+        .per_app
+        .iter()
+        .filter(|(_, pinned)| identity_matches(pinned))
+        .map(|(&app_id, _)| app_id)
+        .collect();
+    if affects_global_default || !pinned_apps.is_empty() {
+        return Err(CompatToolRemovalBlocked {
+            tool: canonical_name,
+            reason: RemovalBlockReason::PinnedAsActive {
+                affects_global_default,
+                pinned_apps,
+            },
+            message: t!("Cannot remove compatibility tool '{tool}' while it is pinned as active.", tool = display_tool),
+        });
+    }
+
+    Ok(CompatToolRemovalApproval {
+        tool_name: canonical_name,
+        dir_name: dir_name.to_owned(),
+        confined_path: target.path,
+    })
+}
+
+/// Validate a compatibility tool selection read-only and return a clear
+/// localized error when missing or invalid, without mutating Steam VDF files.
+#[allow(dead_code)]
+pub(super) fn validate_tool_selection_localized(
+    installed: &[CompatToolEntry],
+    requested: &str,
+) -> Result<String, LocalizedToolError> {
+    match inspect_tool_selection(requested, installed) {
+        ToolHealth::Available { canonical_name, .. } => Ok(canonical_name),
+        ToolHealth::MissingOrInvalid(notice) => {
+            let safe_tool = sanitize_tool_label(requested);
+            Err(LocalizedToolError {
+                requested: requested.to_owned(),
+                fallback_tool: notice.fallback_tool,
+                message: t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = safe_tool),
+            })
+        }
+    }
+}
+
+/// Evaluate any incoming Wine Cellar client frame, keeping read-only status
+/// requests (`RequestState`) strictly separate from write-gated mutations (`Task`).
+#[allow(dead_code)]
+pub(super) fn evaluate_request(
+    ctx: &CompatWriteContext,
+    data: &str,
+) -> Result<RequestDecision, TaskValidationError> {
+    match classify_client_request(data).map_err(TaskValidationError::Parse)? {
+        BridgeRequest::ReadOnlyStatus => Ok(RequestDecision::AllowReadOnlyStatus),
+        BridgeRequest::Mutating(_) => {
+            validate_task(ctx, data).map(RequestDecision::ValidatedMutation)
+        }
+    }
+}
+
 /// Parse and validate one Wine Cellar write task against the host's trusted
-/// compatibility context.
+/// compatibility context, enforcing active-tool and pinned-tool removal guards.
 pub(super) fn validate_task(
     ctx: &CompatWriteContext,
     data: &str,
@@ -319,7 +1033,21 @@ pub(super) fn validate_task(
         ));
     }
     let action = parse_task(data).map_err(TaskValidationError::Parse)?;
-    plan_compat_write(ctx, action).map_err(TaskValidationError::Policy)
+    let plan = plan_compat_write(ctx, action).map_err(TaskValidationError::Policy)?;
+    if let CompatWriteAction::RemoveTool {
+        tool_name,
+        dir_name,
+    } = &plan.action
+        && let Err(blocked) = can_remove_compat_tool(ctx, tool_name, dir_name)
+    {
+        return Err(TaskValidationError::Policy(
+            CompatWriteError::ActiveToolInUse {
+                tool: blocked.tool,
+                reason: blocked.message,
+            },
+        ));
+    }
+    Ok(plan)
 }
 
 /// Per-operation K07 grant lookup key bound to the declaration, endpoint,
@@ -399,8 +1127,6 @@ pub(super) fn startup_fallback_notices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
 
     fn setup_root() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -705,5 +1431,405 @@ mod tests {
             let msg = v["notification"].as_str().unwrap();
             assert!(msg.contains("Falling back to"));
         }
+    }
+
+    #[test]
+    fn backend_disconnect_and_recovery_state_transitions_are_bounded_and_non_blocking() {
+        let t0 = Instant::now();
+        let mut tracker = BackendHealthTracker::new();
+        assert_eq!(BACKEND_ADDR, "127.0.0.1:8887");
+        assert_eq!(tracker.state(), BackendConnectionState::Disconnected);
+        assert!(!tracker.locks_qam_focus());
+        assert!(!tracker.can_auto_retry(t0));
+
+        // Initial connection succeeds cleanly.
+        assert!(tracker.on_connected(t0));
+        assert!(tracker.is_connected());
+        assert!(!tracker.locks_qam_focus());
+
+        // First disconnect (FEX backend restarting on 127.0.0.1:8887) -> RecoverableOffline (2s backoff).
+        let s1 = tracker.on_bridge_status(BridgeStatus::BackendUnavailable, t0 + Duration::from_secs(1));
+        assert_eq!(
+            s1,
+            BackendConnectionState::RecoverableOffline {
+                reason: BackendDisconnectReason::BackendUnavailable,
+                attempts: 1,
+                next_retry_after: Duration::from_secs(2),
+            }
+        );
+        assert!(tracker.is_retryable());
+        assert!(!tracker.locks_qam_focus());
+        assert!(!tracker.can_auto_retry(t0 + Duration::from_secs(2)));
+        assert!(tracker.can_auto_retry(t0 + Duration::from_secs(3)));
+        assert_eq!(
+            tracker.status_message(),
+            t!("Wine Cellar backend is offline or restarting. Retry shortly or reopen the plugin.")
+        );
+
+        // Non-disconnect operational statuses never disturb retry tracking.
+        assert_eq!(
+            tracker.on_bridge_status(BridgeStatus::ReadOnlyRejected, t0 + Duration::from_secs(3)),
+            s1
+        );
+
+        // Subsequent failures back off exponentially (4s, 8s) and stop at RetryExhausted (no infinite loop).
+        let s2 = tracker.on_disconnect(BackendDisconnectReason::Disconnected, t0 + Duration::from_secs(4));
+        assert_eq!(
+            s2,
+            BackendConnectionState::RecoverableOffline {
+                reason: BackendDisconnectReason::Disconnected,
+                attempts: 2,
+                next_retry_after: Duration::from_secs(4),
+            }
+        );
+        let s3 = tracker.on_disconnect(BackendDisconnectReason::BackendUnavailable, t0 + Duration::from_secs(9));
+        assert_eq!(
+            s3,
+            BackendConnectionState::RecoverableOffline {
+                reason: BackendDisconnectReason::BackendUnavailable,
+                attempts: 3,
+                next_retry_after: Duration::from_secs(8),
+            }
+        );
+        let s4 = tracker.on_disconnect(BackendDisconnectReason::BackendUnavailable, t0 + Duration::from_secs(20));
+        assert_eq!(
+            s4,
+            BackendConnectionState::RetryExhausted {
+                reason: BackendDisconnectReason::BackendUnavailable,
+                attempts: MAX_AUTO_RETRIES,
+            }
+        );
+        assert!(!tracker.is_retryable());
+        assert!(!tracker.can_auto_retry(t0 + Duration::from_secs(3600)));
+        assert!(!tracker.locks_qam_focus());
+        assert_eq!(
+            tracker.status_message(),
+            t!("Wine Cellar backend did not recover after retries. Reopen the plugin to try again.")
+        );
+
+        // Explicit manual reset allows recovery once backend restarts, resetting attempt counter.
+        assert!(tracker.reset_for_manual_retry());
+        assert_eq!(tracker.state(), BackendConnectionState::Disconnected);
+        assert!(tracker.on_connected(t0 + Duration::from_secs(30)));
+        assert!(tracker.is_connected());
+        let after_recover = tracker.on_disconnect(
+            BackendDisconnectReason::Disconnected,
+            t0 + Duration::from_secs(35),
+        );
+        assert_eq!(
+            after_recover,
+            BackendConnectionState::RecoverableOffline {
+                reason: BackendDisconnectReason::Disconnected,
+                attempts: 1,
+                next_retry_after: INITIAL_RETRY_BACKOFF,
+            }
+        );
+
+        // Security/identity halt (BackendChanged) fails closed and never auto-retries or manual-resets.
+        let halted = tracker.on_bridge_status(
+            BridgeStatus::BackendChanged,
+            t0 + Duration::from_secs(40),
+        );
+        assert_eq!(
+            halted,
+            BackendConnectionState::HaltedUnrecoverable {
+                reason: BackendDisconnectReason::BackendChanged,
+            }
+        );
+        assert!(!tracker.is_retryable());
+        assert!(!tracker.can_auto_retry(t0 + Duration::from_secs(9999)));
+        assert!(!tracker.reset_for_manual_retry());
+        assert!(!tracker.on_connected(t0 + Duration::from_secs(45)));
+        assert!(!tracker.locks_qam_focus());
+    }
+
+    #[test]
+    fn read_only_status_checks_are_strictly_separated_from_mutating_requests() {
+        let (_tmp, root, _compat) = setup_root();
+        let ro_ctx = test_ctx(root.clone(), WritePolicy::ReadOnly, ActiveSession::ambiguous());
+        let rw_ctx = test_ctx(root, WritePolicy::PermissionGated, ActiveSession::idle());
+
+        let status_frame = json!({
+            "type": "RequestState",
+            "available_compat_tools": []
+        })
+        .to_string();
+        let install_frame = json!({
+            "type": "Task",
+            "task": {
+                "type": "InstallCompatibilityTool",
+                "install": {
+                    "flavor": "ProtonGE",
+                    "release": {
+                        "url": "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-35",
+                        "tag_name": "GE-Proton10-35"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let remove_frame = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "tool_name": "GE-Proton10-34",
+                    "directory_name": "GE-Proton10-34"
+                }
+            }
+        })
+        .to_string();
+
+        // Classification cleanly separates RequestState from mutating Task payloads.
+        let req = classify_client_request(&status_frame).unwrap();
+        assert!(req.is_read_only());
+        assert!(!req.is_mutating());
+        assert!(classify_client_request(&install_frame).unwrap().is_mutating());
+        assert!(classify_client_request(&remove_frame).unwrap().is_mutating());
+
+        // Under ReadOnly policy (even with an ambiguous active session), status checks succeed
+        // while mutating install/remove operations are rejected.
+        assert_eq!(
+            evaluate_request(&ro_ctx, &status_frame),
+            Ok(RequestDecision::AllowReadOnlyStatus)
+        );
+        assert_eq!(
+            evaluate_request(&ro_ctx, &install_frame),
+            Err(TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected))
+        );
+        assert_eq!(
+            evaluate_request(&ro_ctx, &remove_frame),
+            Err(TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected))
+        );
+
+        // Under PermissionGated policy, status checks remain non-mutating and valid writes produce plans.
+        assert_eq!(
+            evaluate_request(&rw_ctx, &status_frame),
+            Ok(RequestDecision::AllowReadOnlyStatus)
+        );
+        assert!(matches!(
+            evaluate_request(&rw_ctx, &install_frame),
+            Ok(RequestDecision::ValidatedMutation(_))
+        ));
+        assert!(matches!(
+            evaluate_request(&rw_ctx, &remove_frame),
+            Ok(RequestDecision::ValidatedMutation(_))
+        ));
+    }
+
+    #[test]
+    fn compat_tool_directory_scan_and_installed_tools_validate_entries_strictly() {
+        let (_tmp, root, compat) = setup_root();
+
+        // Plant invalid directory entries inside compatibilitytools.d:
+        // 1. Folder missing a `proton` script.
+        let missing_proton = compat.join("Broken-No-Proton");
+        fs::create_dir_all(&missing_proton).unwrap();
+        // 2. Plain file instead of a directory.
+        fs::write(compat.join("stray-file.txt"), b"ignored").unwrap();
+        // 3. Malformed VDF with traversal `install_path` pointing to parent dir.
+        let bad_vdf = compat.join("Traversal-Tool");
+        fs::create_dir_all(&bad_vdf).unwrap();
+        fs::write(compat.join("proton"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            bad_vdf.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "Traversal-Tool" { "install_path" ".." "display_name" "Bad" } } }"#,
+        )
+        .unwrap();
+        // 4. Symlink pointing outside compatibilitytools.d (Unix).
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-tool");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("proton"), b"#!/bin/sh\n").unwrap();
+            std::os::unix::fs::symlink(&outside, compat.join("Symlink-Tool")).unwrap();
+        }
+
+        let scan = scan_compat_tool_dir(&root).unwrap();
+        assert_eq!(scan.tools.len(), 1);
+        assert_eq!(scan.tools[0].name, "GE-Proton10-34");
+        assert!(scan.rejected_entries.iter().any(|e| e == "Broken-No-Proton"));
+        assert!(scan.rejected_entries.iter().any(|e| e == "stray-file.txt"));
+        assert!(scan.rejected_entries.iter().any(|e| e == "Traversal-Tool"));
+        #[cfg(unix)]
+        assert!(scan.rejected_entries.iter().any(|e| e == "Symlink-Tool"));
+
+        // Snapshot enrichment filters invalid/spoofed names and deduplicates valid tools.
+        let snapshot = json!([
+            {"strToolName": "GE-Proton10-34", "strDisplayName": "Duplicate GE"},
+            {"strToolName": "../escape", "strDisplayName": "Escape"},
+            {"strToolName": "Valid-Snapshot-Tool", "strDisplayName": "bad\u{202e}bidi"},
+            {"strToolName": "Valid-Snapshot-Tool", "strDisplayName": "Valid Snapshot Tool"}
+        ]);
+        let catalog = installed_tools(Some(&snapshot), Some(&root));
+        assert!(catalog.iter().any(|t| t.name == "GE-Proton10-34"));
+        assert!(catalog.iter().any(|t| t.name == "Valid-Snapshot-Tool"));
+        assert!(!catalog.iter().any(|t| t.name == "../escape"));
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|t| t.name.eq_ignore_ascii_case("GE-Proton10-34"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn active_or_pinned_compat_tool_removal_is_rejected_and_steam_vdf_stays_immutable() {
+        let (_tmp, root, compat) = setup_root();
+
+        // Write a real Steam config/config.vdf and record its exact bytes to prove immutability.
+        let cfg_dir = root.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+        let original_cfg = br#""InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"CompatToolMapping"
+				{
+					"0"
+					{
+						"name"		"GE-Proton10-34"
+						"config"	""
+						"priority"	"75"
+					}
+				}
+			}
+		}
+	}
+}
+"#;
+        fs::write(&cfg_path, original_cfg).unwrap();
+        let tool_vdf_path = compat.join("GE-Proton10-34").join("compatibilitytool.vdf");
+        let original_tool_vdf = fs::read(&tool_vdf_path).unwrap();
+
+        // Add a second unused custom tool to verify unused eligibility.
+        let unused_dir = compat.join("GE-Proton10-30");
+        fs::create_dir_all(&unused_dir).unwrap();
+        fs::write(unused_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            unused_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-30" { "install_path" "." "display_name" "GE-Proton 10-30" } } }"#,
+        )
+        .unwrap();
+
+        let mut base_ctx = test_ctx(root.clone(), WritePolicy::PermissionGated, ActiveSession::idle());
+        base_ctx.installed.push(CompatToolEntry {
+            name: "GE-Proton10-30".into(),
+            display: "GE-Proton 10-30".into(),
+            dir: Some(unused_dir.clone()),
+            valve_managed: false,
+        });
+
+        // 1. Tool pinned in Steam's config.vdf global default cannot be silently removed.
+        let pinned_vdf_err = can_remove_compat_tool(&base_ctx, "GE-Proton10-34", "GE-Proton10-34")
+            .expect_err("Steam config.vdf pinned global tool must be protected");
+        assert_eq!(
+            pinned_vdf_err.reason,
+            RemovalBlockReason::PinnedAsActive {
+                affects_global_default: true,
+                pinned_apps: vec![],
+            }
+        );
+        assert!(notification_envelope(&pinned_vdf_err.message).is_some());
+
+        // Also rejected via validate_task so the bridge cannot bypass the guard.
+        let remove_pinned_json = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "tool_name": "GE-Proton10-34",
+                    "directory_name": "GE-Proton10-34"
+                }
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            validate_task(&base_ctx, &remove_pinned_json),
+            Err(TaskValidationError::Policy(CompatWriteError::ActiveToolInUse { .. }))
+        ));
+
+        // 2. Unused, unpinned custom tool IS eligible for removal.
+        let approved = can_remove_compat_tool(&base_ctx, "GE-Proton10-30", "GE-Proton10-30")
+            .expect("unused custom tool should be eligible for removal");
+        assert_eq!(approved.tool_name, "GE-Proton10-30");
+        assert_eq!(approved.dir_name, "GE-Proton10-30");
+
+        // 3. Pinning GE-Proton10-30 to a game blocks removal with PinnedAsActive.
+        let mut pinned_app_ctx = base_ctx.clone();
+        pinned_app_ctx.per_app.insert(570, "GE-Proton10-30".into());
+        let pinned_app_err =
+            can_remove_compat_tool(&pinned_app_ctx, "GE-Proton10-30", "GE-Proton10-30")
+                .expect_err("per-app pinned tool must be protected");
+        assert_eq!(
+            pinned_app_err.reason,
+            RemovalBlockReason::PinnedAsActive {
+                affects_global_default: false,
+                pinned_apps: vec![570],
+            }
+        );
+
+        // 4. Running game using GE-Proton10-30 blocks removal with InUseByRunningGame.
+        let mut active = ActiveSession::idle();
+        active.add_active_app(570);
+        active.add_active_tool_name("GE-Proton10-30");
+        let running_ctx = CompatWriteContext {
+            active,
+            ..base_ctx.clone()
+        };
+        let running_err = can_remove_compat_tool(&running_ctx, "GE-Proton10-30", "GE-Proton10-30")
+            .expect_err("in-use tool must be protected");
+        assert_eq!(running_err.reason, RemovalBlockReason::InUseByRunningGame);
+        assert_eq!(
+            running_err.message,
+            t!("Cannot remove compatibility tool '{tool}' while it is used by a running game.", tool = "GE-Proton10-30")
+        );
+
+        // 5. Ambiguous active session fails closed.
+        let amb_ctx = CompatWriteContext {
+            active: ActiveSession::ambiguous(),
+            ..base_ctx.clone()
+        };
+        let amb_err = can_remove_compat_tool(&amb_ctx, "GE-Proton10-30", "GE-Proton10-30")
+            .expect_err("ambiguous session must fail closed");
+        assert_eq!(amb_err.reason, RemovalBlockReason::AmbiguousActiveSession);
+
+        // 6. Valve/system-managed tool is rejected with ProtectedSystemTool.
+        let sys_err = can_remove_compat_tool(
+            &base_ctx,
+            "proton-experimental-arm64",
+            "Proton - Experimental",
+        )
+        .expect_err("system-managed tool must be protected");
+        assert_eq!(sys_err.reason, RemovalBlockReason::ProtectedSystemTool);
+
+        // 7. Invalid / missing tool selections return a clear localized error.
+        let missing_sel =
+            validate_tool_selection_localized(&base_ctx.installed, "NonExistent-Proton")
+                .expect_err("missing tool selection must fail with localized error");
+        assert_eq!(missing_sel.requested, "NonExistent-Proton");
+        assert_eq!(
+            missing_sel.fallback_tool.as_deref(),
+            Some("proton-experimental-arm64")
+        );
+        assert_eq!(
+            missing_sel.message,
+            t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = "NonExistent-Proton")
+        );
+        let invalid_sel = validate_tool_selection_localized(&base_ctx.installed, "../evil")
+            .expect_err("invalid tool name must fail with localized error");
+        assert!(notification_envelope(&invalid_sel.message).is_some());
+
+        // 8. Verify original Steam config.vdf and compatibilitytool.vdf are 100% untouched.
+        assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
+        assert_eq!(fs::read(&tool_vdf_path).unwrap(), original_tool_vdf);
+        assert!(compat.join("GE-Proton10-34").is_dir());
+        assert!(unused_dir.is_dir());
     }
 }

@@ -7,6 +7,15 @@ use std::sync::Arc;
 
 pub(super) const CHANGED: &str = "The saves changed while you were deciding. Check Steam Cloud again.";
 
+#[cfg_attr(not(test), allow(dead_code))]
+const BACKUP_MANIFEST: &str = "manifest.json";
+#[cfg_attr(not(test), allow(dead_code))]
+const BACKUP_FILES_DIR: &str = "files";
+
+fn is_valid_sha1(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(PartialEq, Eq)]
 struct Version {
     path: PathBuf,
@@ -165,7 +174,7 @@ impl Review {
     pub(super) fn observe_local(
         &mut self, row: &CloudConflict, path: &Path, local: &str, base: Option<&String>,
     ) -> bool {
-        if local.len() != 40 || !local.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_valid_sha1(local) {
             return false;
         }
         self.files.insert(row.name.clone(), Version {
@@ -185,10 +194,7 @@ impl Review {
     ) -> bool {
         // A missing cloud digest cannot authenticate a later choice, even
         // when both size and timestamp are identical.
-        if [local, remote.sha.as_str()]
-            .iter()
-            .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+        if !is_valid_sha1(local) || !is_valid_sha1(&remote.sha) {
             return false;
         }
         self.files
@@ -217,6 +223,8 @@ impl Review {
         // before allowing even an unrelated file in this batch to move.
         let names: BTreeSet<_> = local.iter().chain(cloud).collect();
         if mode == Mode::Sync
+            && self.account != 0
+            && self.app != 0
             && !self.files.is_empty()
             && self.previous.as_ref().is_some_and(|(files, transfers)| files == &self.files && transfers == &self.transfers)
             && names.len() == local.len() + cloud.len()
@@ -230,7 +238,7 @@ impl Review {
 
     /// Called by the session loop only after its generation and grant checks.
     pub(crate) fn publish(mut self, report: &mut CloudReport) -> Option<Self> {
-        if report.app_id != self.app {
+        if self.account == 0 || self.app == 0 || report.app_id != self.app {
             return None;
         }
         if self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
@@ -250,6 +258,741 @@ impl Review {
         self.previous = None;
         report.review = Some(self.receipt.clone());
         Some(self)
+    }
+
+    /// Build a dual-side conflict summary exposing BOTH local and cloud versions
+    /// (file counts, paths, timestamps, byte sizes, and exact consequences),
+    /// with `ConflictChoice::Cancel` as the mandatory default action.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn summary(&self) -> ConflictSummary {
+        let mut items = Vec::with_capacity(self.files.len());
+        let mut local_bytes: u64 = 0;
+        let mut local_newest: u64 = 0;
+        let mut local_oldest: Option<u64> = None;
+        let mut cloud_count: usize = 0;
+        let mut cloud_bytes: u64 = 0;
+        let mut cloud_newest: u64 = 0;
+        let mut cloud_oldest: Option<u64> = None;
+
+        for (cloud_name, v) in &self.files {
+            let [local_time, local_size, cloud_time, cloud_size] = v.metadata;
+            let cloud_exists = !v.remote.is_empty();
+            local_bytes = local_bytes.saturating_add(local_size);
+            local_newest = local_newest.max(local_time);
+            local_oldest = Some(local_oldest.map_or(local_time, |old| old.min(local_time)));
+
+            if cloud_exists {
+                cloud_count += 1;
+                cloud_bytes = cloud_bytes.saturating_add(cloud_size);
+                cloud_newest = cloud_newest.max(cloud_time);
+                cloud_oldest = Some(cloud_oldest.map_or(cloud_time, |old| old.min(cloud_time)));
+            }
+
+            let keep_local_consequence = if cloud_exists {
+                format!(
+                    "Uploads local save ({local_size} bytes, ts {local_time}) and overwrites Steam Cloud copy ({cloud_size} bytes, ts {cloud_time})."
+                )
+            } else {
+                format!(
+                    "Uploads local-only save ({local_size} bytes, ts {local_time}) to Steam Cloud."
+                )
+            };
+            let keep_cloud_consequence = if cloud_exists {
+                format!(
+                    "Creates a timestamped local backup of local save ({local_size} bytes, ts {local_time}) first, then overwrites local file with Steam Cloud copy ({cloud_size} bytes, ts {cloud_time})."
+                )
+            } else {
+                "No Steam Cloud copy exists for this file; local file will not be deleted."
+                    .to_owned()
+            };
+
+            items.push(ConflictItem {
+                cloud_name: cloud_name.clone(),
+                local_path: v.path.clone(),
+                local: SideVersion {
+                    exists: true,
+                    timestamp: local_time,
+                    size_bytes: local_size,
+                    sha1: Some(v.local.clone()),
+                },
+                cloud: SideVersion {
+                    exists: cloud_exists,
+                    timestamp: cloud_time,
+                    size_bytes: cloud_size,
+                    sha1: cloud_exists.then(|| v.remote.clone()),
+                },
+                keep_local_consequence,
+                keep_cloud_consequence,
+            });
+        }
+
+        let local_count = items.len();
+        let has_local_only = local_count > cloud_count;
+        let keep_local_consequence = format!(
+            "Keeps {local_count} local save file(s) ({local_bytes} bytes total) and uploads them to Steam Cloud, replacing {cloud_count} conflicting cloud file(s)."
+        );
+        let keep_cloud_consequence = if has_local_only {
+            format!(
+                "Backs up existing local saves first before overwriting with {cloud_count} Steam Cloud file(s) ({cloud_bytes} bytes total); local-only files will not be deleted."
+            )
+        } else {
+            format!(
+                "Creates an atomic timestamped local backup first, then overwrites {local_count} local save file(s) with {cloud_count} Steam Cloud file(s) ({cloud_bytes} bytes total)."
+            )
+        };
+
+        ConflictSummary {
+            app_id: self.app,
+            account: self.account,
+            default_choice: ConflictChoice::Cancel,
+            local_summary: SideAggregate {
+                file_count: local_count,
+                total_bytes: local_bytes,
+                newest_timestamp: local_newest,
+                oldest_timestamp: local_oldest.unwrap_or(0),
+            },
+            cloud_summary: SideAggregate {
+                file_count: cloud_count,
+                total_bytes: cloud_bytes,
+                newest_timestamp: cloud_newest,
+                oldest_timestamp: cloud_oldest.unwrap_or(0),
+            },
+            items,
+            keep_local_consequence,
+            keep_cloud_consequence,
+            cancel_consequence:
+                "Cancels conflict resolution and leaves all local and Steam Cloud save files untouched."
+                    .to_owned(),
+        }
+    }
+
+    /// Evaluate an explicit user choice against this verified review.
+    /// `ConflictChoice::Cancel` ALWAYS aborts with zero local or cloud mutations.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_choice(&self, mode: Mode, choice: &ConflictChoice) -> ResolutionPlan {
+        let (keep_local, keep_cloud) = match choice {
+            ConflictChoice::Cancel => return ResolutionPlan::Cancelled,
+            ConflictChoice::KeepLocal => (self.files.keys().cloned().collect(), Vec::new()),
+            ConflictChoice::KeepCloud => (Vec::new(), self.files.keys().cloned().collect()),
+            ConflictChoice::PerFile {
+                keep_local,
+                keep_cloud,
+            } => (keep_local.clone(), keep_cloud.clone()),
+        };
+
+        // Never overwrite or delete a local-only file when KeepCloud is requested.
+        if keep_cloud
+            .iter()
+            .any(|name| self.files.get(name).is_some_and(|v| v.remote.is_empty()))
+        {
+            return ResolutionPlan::Refresh;
+        }
+
+        match self.decide(mode, &keep_local, &keep_cloud) {
+            Decision::Inspect => ResolutionPlan::Inspect,
+            Decision::Refresh => ResolutionPlan::Refresh,
+            Decision::Apply => ResolutionPlan::Apply {
+                keep_local,
+                keep_cloud,
+            },
+        }
+    }
+}
+
+/// Explicit resolution choice for a Steam Cloud conflict review.
+/// Default is ALWAYS `Cancel` (never auto-overwrite or silently auto-resolve).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum ConflictChoice {
+    /// Default safe action: keep both local and cloud saves completely untouched.
+    #[default]
+    Cancel,
+    /// Keep local saves and upload them to replace cloud copies.
+    KeepLocal,
+    /// Keep cloud saves and overwrite local copies (only after atomic backup).
+    KeepCloud,
+    /// Explicit per-file selection covering every conflicting file exactly once.
+    PerFile {
+        keep_local: Vec<String>,
+        keep_cloud: Vec<String>,
+    },
+}
+
+/// Version metadata for one side (local or cloud) of a conflicting save file.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SideVersion {
+    pub(crate) exists: bool,
+    pub(crate) timestamp: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) sha1: Option<String>,
+}
+
+/// Aggregate file count, total byte size, and timestamp span for one conflict side.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SideAggregate {
+    pub(crate) file_count: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) newest_timestamp: u64,
+    pub(crate) oldest_timestamp: u64,
+}
+
+/// Dual-side details and explicit consequences for a single conflicting save file.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConflictItem {
+    pub(crate) cloud_name: String,
+    pub(crate) local_path: PathBuf,
+    pub(crate) local: SideVersion,
+    pub(crate) cloud: SideVersion,
+    pub(crate) keep_local_consequence: String,
+    pub(crate) keep_cloud_consequence: String,
+}
+
+/// Complete dual-side conflict presentation for UI review dialogs.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConflictSummary {
+    pub(crate) app_id: u32,
+    pub(crate) account: u64,
+    pub(crate) default_choice: ConflictChoice,
+    pub(crate) local_summary: SideAggregate,
+    pub(crate) cloud_summary: SideAggregate,
+    pub(crate) items: Vec<ConflictItem>,
+    pub(crate) keep_local_consequence: String,
+    pub(crate) keep_cloud_consequence: String,
+    pub(crate) cancel_consequence: String,
+}
+
+/// Outcome of evaluating a user's `ConflictChoice` against a verified `Review`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolutionPlan {
+    /// User chose Cancel (or left default): zero files modified.
+    Cancelled,
+    /// Initial inspection only; present the conflict dialog without modifying files.
+    Inspect,
+    /// Saves or storage changed (or selection invalid); require a fresh review.
+    Refresh,
+    /// Verified explicit choice ready for execution.
+    Apply {
+        keep_local: Vec<String>,
+        keep_cloud: Vec<String>,
+    },
+}
+
+/// One backed-up local save entry inside a timestamped pre-overwrite backup.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BackupEntry {
+    pub(crate) cloud_name: String,
+    pub(crate) original_path: PathBuf,
+    pub(crate) backup_rel_path: PathBuf,
+    pub(crate) sha1: String,
+    pub(crate) size_bytes: u64,
+}
+
+/// Recoverable manifest for an atomic timestamped pre-overwrite local backup.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BackupReceipt {
+    pub(crate) account: u64,
+    pub(crate) app_id: u32,
+    pub(crate) timestamp: u64,
+    pub(crate) backup_dir: PathBuf,
+    pub(crate) entries: Vec<BackupEntry>,
+}
+
+/// Result of restoring local save files from a pre-overwrite backup.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreOutcome {
+    pub(crate) restored_files: usize,
+    pub(crate) backup_dir: PathBuf,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_safe_rel_path(path: &Path) -> bool {
+    let mut non_empty = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(seg) if !seg.is_empty() => non_empty = true,
+            _ => return false,
+        }
+    }
+    non_empty
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn verify_no_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, String> {
+    if !is_safe_rel_path(rel) {
+        return Err("invalid relative backup path".into());
+    }
+    let root_meta = std::fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if super::is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err("backup directory is missing or not a regular directory".into());
+    }
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
+        if super::is_symlink_or_reparse(&meta) {
+            return Err("refusing symlink inside backup directory".into());
+        }
+        let is_last = idx + 1 == comps.len();
+        if !is_last && !meta.is_dir() {
+            return Err("invalid directory component inside backup".into());
+        }
+        if is_last && !meta.is_file() {
+            return Err("backup entry is not a regular file".into());
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl BackupReceipt {
+    /// Load and validate a persisted backup manifest from disk for recovery.
+    pub(crate) fn load(backup_dir: &Path) -> Result<Self, String> {
+        let dir_meta = std::fs::symlink_metadata(backup_dir).map_err(|e| e.to_string())?;
+        if super::is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+            return Err("backup directory is not a valid directory".into());
+        }
+        let manifest_path = backup_dir.join(BACKUP_MANIFEST);
+        let manifest_meta = std::fs::symlink_metadata(&manifest_path).map_err(|e| e.to_string())?;
+        if super::is_symlink_or_reparse(&manifest_meta) || !manifest_meta.is_file() {
+            return Err("backup manifest is missing or invalid".into());
+        }
+        let raw = std::fs::read(&manifest_path).map_err(|e| e.to_string())?;
+        let receipt: Self = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if receipt.account == 0
+            || receipt.app_id == 0
+            || receipt.backup_dir != backup_dir
+            || receipt.entries.is_empty()
+        {
+            return Err("backup manifest failed integrity checks".into());
+        }
+        receipt.verify()?;
+        Ok(receipt)
+    }
+
+    /// Verify every backed-up file exists, is not a symlink, and matches its SHA-1 and byte size.
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        if self.account == 0 || self.app_id == 0 || self.entries.is_empty() {
+            return Err("backup receipt is incomplete".into());
+        }
+        for entry in &self.entries {
+            if !is_valid_sha1(&entry.sha1) {
+                return Err("backup entry has invalid checksum".into());
+            }
+            let file_path = verify_no_symlink_components(&self.backup_dir, &entry.backup_rel_path)?;
+            let (sha, size) = super::hash_local(&file_path).map_err(|e| e.to_string())?;
+            if sha != entry.sha1 || size != entry.size_bytes {
+                return Err(format!(
+                    "backup verification failed for {}: checksum or size mismatch",
+                    entry.cloud_name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Create an atomic, verifiable, timestamped pre-overwrite backup of every existing
+/// local save file in `targets`. If ANY validation, copy, checksum check, or manifest
+/// write fails, removes any partial backup directory and returns `Err` fail-closed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn create_atomic_backup<'a>(
+    backup_root: &Path,
+    account: u64,
+    app_id: u32,
+    stamp: u64,
+    targets: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> Result<Option<BackupReceipt>, String> {
+    if account == 0 || app_id == 0 {
+        return Err("missing account or app identity for backup".into());
+    }
+    match std::fs::symlink_metadata(backup_root) {
+        Ok(meta) if super::is_symlink_or_reparse(&meta) || !meta.is_dir() => {
+            return Err("backup root is not a writable directory".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+
+    let mut seen_names = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut staged: Vec<(String, PathBuf, Vec<String>, String, u64)> = Vec::new();
+    for (name, path) in targets {
+        let clean = super::clean_name(name);
+        if !seen_names.insert(clean.clone()) {
+            return Err(format!("duplicate cloud save name in backup batch: {clean}"));
+        }
+        if !seen_paths.insert(path.to_path_buf()) {
+            return Err("duplicate local save path in backup batch".into());
+        }
+        let segs = super::safe_rel_segments(&clean).ok_or_else(|| "invalid cloud backup path".to_string())?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if super::is_symlink_or_reparse(&meta) || !meta.is_file() => {
+                return Err("refusing to back up symlink or non-regular file".into());
+            }
+            Ok(_) => {
+                let (sha, size) = super::hash_local(path).map_err(|e| e.to_string())?;
+                staged.push((clean, path.to_path_buf(), segs, sha, size));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    if staged.is_empty() {
+        return Ok(None);
+    }
+
+    let backup_dir = super::create_rollback_dir(backup_root, stamp)?;
+    let populate = (|| -> Result<BackupReceipt, String> {
+        let files_root = backup_dir.join(BACKUP_FILES_DIR);
+        crate::store::ensure_private_dir(&files_root).map_err(|e| e.to_string())?;
+        let mut entries = Vec::with_capacity(staged.len());
+        for (cloud_name, original_path, segs, expected_sha, expected_size) in staged {
+            super::backup_into(&files_root, &cloud_name, &original_path)?;
+            let mut backup_rel_path = PathBuf::from(BACKUP_FILES_DIR);
+            for seg in &segs {
+                backup_rel_path.push(seg);
+            }
+            let backup_file = backup_dir.join(&backup_rel_path);
+            let (actual_sha, actual_size) =
+                super::hash_local(&backup_file).map_err(|e| e.to_string())?;
+            if actual_sha != expected_sha || actual_size != expected_size {
+                return Err("local save changed while creating pre-overwrite backup".into());
+            }
+            entries.push(BackupEntry {
+                cloud_name,
+                original_path,
+                backup_rel_path,
+                sha1: expected_sha,
+                size_bytes: expected_size,
+            });
+        }
+        let receipt = BackupReceipt {
+            account,
+            app_id,
+            timestamp: stamp,
+            backup_dir: backup_dir.clone(),
+            entries,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
+        crate::store::write_private(&backup_dir.join(BACKUP_MANIFEST), &manifest_bytes)
+            .map_err(|e| e.to_string())?;
+        receipt.verify()?;
+        Ok(receipt)
+    })();
+
+    match populate {
+        Ok(receipt) => Ok(Some(receipt)),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+            Err(err)
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "missing target save parent directory".to_string())?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+    if super::is_symlink_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+        return Err("refusing symlink or non-directory save parent".into());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (super::is_symlink_or_reparse(&meta) || meta.is_dir())
+    {
+        return Err("refusing to overwrite symlink or directory".into());
+    }
+    let mut tmp = super::cloud_temp(parent).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut tmp, bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Cleanly restore every local save file recorded in `receipt` from the verified
+/// pre-overwrite backup without removing the backup itself.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, String> {
+    receipt.verify()?;
+    for entry in &receipt.entries {
+        if entry.original_path.parent().is_none() {
+            return Err("invalid restore target path".into());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&entry.original_path)
+            && (super::is_symlink_or_reparse(&meta) || meta.is_dir())
+        {
+            return Err("refusing to restore over symlink or directory".into());
+        }
+    }
+    for entry in &receipt.entries {
+        let src = receipt.backup_dir.join(&entry.backup_rel_path);
+        let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != entry.size_bytes || super::hex(&super::sha1(&bytes)) != entry.sha1
+        {
+            return Err(format!(
+                "backup file {} changed during restore",
+                entry.cloud_name
+            ));
+        }
+        atomic_write_file(&entry.original_path, &bytes)?;
+    }
+    Ok(RestoreOutcome {
+        restored_files: receipt.entries.len(),
+        backup_dir: receipt.backup_dir.clone(),
+    })
+}
+
+/// Transfer direction tracked by an idempotent conflict-resolution retry journal.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryDirection {
+    /// Cloud wins: back up existing local saves first, then overwrite with cloud bytes.
+    CloudWins,
+    /// Local wins: upload local save bytes to replace cloud copies.
+    LocalWins,
+}
+
+/// One planned transfer inside a conflict-resolution batch.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedTransfer {
+    pub(crate) cloud_name: String,
+    pub(crate) local_path: PathBuf,
+    pub(crate) target_sha: String,
+}
+
+/// Summary of one execution attempt on a `RetryJournal`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetryOutcome {
+    pub(crate) applied_this_attempt: usize,
+    pub(crate) skipped_already_committed: usize,
+    pub(crate) total_committed: usize,
+    pub(crate) backup: Option<BackupReceipt>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn batch_fingerprint(
+    account: u64,
+    app_id: u32,
+    direction: RetryDirection,
+    items: &[PlannedTransfer],
+) -> Result<String, String> {
+    if account == 0 || app_id == 0 || items.is_empty() {
+        return Err("invalid retry batch".into());
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut canonical: Vec<(&str, &[u8], &str)> = Vec::with_capacity(items.len());
+    for item in items {
+        if item.cloud_name.is_empty() || !is_valid_sha1(&item.target_sha) {
+            return Err("invalid transfer entry in retry batch".into());
+        }
+        if !seen_names.insert(item.cloud_name.as_str()) {
+            return Err("duplicate cloud file in retry batch".into());
+        }
+        if !seen_paths.insert(item.local_path.as_path()) {
+            return Err("duplicate local path in retry batch".into());
+        }
+        canonical.push((
+            item.cloud_name.as_str(),
+            item.local_path.as_os_str().as_encoded_bytes(),
+            item.target_sha.as_str(),
+        ));
+    }
+    canonical.sort_unstable();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&account.to_le_bytes());
+    buf.extend_from_slice(&app_id.to_le_bytes());
+    buf.push(match direction {
+        RetryDirection::CloudWins => 1,
+        RetryDirection::LocalWins => 2,
+    });
+    for (name, path, sha) in canonical {
+        buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        buf.extend_from_slice(path);
+        buf.extend_from_slice(&(sha.len() as u64).to_le_bytes());
+        buf.extend_from_slice(sha.as_bytes());
+    }
+    Ok(super::hex(&super::sha1(&buf)))
+}
+
+/// Idempotent retry and rollback coordinator for conflict resolution transfers.
+/// Preserves the original pre-overwrite backup across interrupted retries, skips
+/// already-committed files (never duplicating commits or overwriting the original
+/// backup), and rejects stale retries if the batch items change.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct RetryJournal {
+    account: u64,
+    app_id: u32,
+    direction: RetryDirection,
+    fingerprint: String,
+    backup: Option<BackupReceipt>,
+    committed: BTreeMap<String, String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl RetryJournal {
+    pub(crate) fn new(
+        account: u64,
+        app_id: u32,
+        direction: RetryDirection,
+        items: &[PlannedTransfer],
+    ) -> Result<Self, String> {
+        let fingerprint = batch_fingerprint(account, app_id, direction, items)?;
+        Ok(Self {
+            account,
+            app_id,
+            direction,
+            fingerprint,
+            backup: None,
+            committed: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn backup_receipt(&self) -> Option<&BackupReceipt> {
+        self.backup.as_ref()
+    }
+
+    pub(crate) fn is_committed(&self, cloud_name: &str, target_sha: &str) -> bool {
+        self.committed
+            .get(cloud_name)
+            .is_some_and(|sha| sha == target_sha)
+    }
+
+    /// Execute (or idempotently retry) a Cloud-wins conflict resolution.
+    /// Creates and verifies a recoverable local backup BEFORE fetching or
+    /// modifying any target file; aborts fail-closed if backup fails.
+    pub(crate) fn execute_cloud_wins(
+        &mut self,
+        backup_root: &Path,
+        stamp: u64,
+        items: &[PlannedTransfer],
+        mut fetch: impl FnMut(&PlannedTransfer) -> Result<Vec<u8>, String>,
+    ) -> Result<RetryOutcome, String> {
+        if self.direction != RetryDirection::CloudWins {
+            return Err("retry journal direction mismatch".into());
+        }
+        let fp = batch_fingerprint(self.account, self.app_id, self.direction, items)?;
+        if fp != self.fingerprint {
+            return Err(CHANGED.into());
+        }
+
+        // Create the pre-overwrite backup ONCE before the very first local mutation.
+        // On retries, preserve and re-verify the original backup so we never back up
+        // already-overwritten cloud bytes over the original local saves.
+        if self.backup.is_none() && self.committed.is_empty() {
+            self.backup = create_atomic_backup(
+                backup_root,
+                self.account,
+                self.app_id,
+                stamp,
+                items
+                    .iter()
+                    .map(|item| (item.cloud_name.as_str(), item.local_path.as_path())),
+            )?;
+        } else if let Some(receipt) = &self.backup {
+            receipt.verify()?;
+        }
+
+        let mut applied_this_attempt = 0usize;
+        let mut skipped_already_committed = 0usize;
+        for item in items {
+            if self.is_committed(&item.cloud_name, &item.target_sha) {
+                skipped_already_committed += 1;
+                continue;
+            }
+            let bytes = fetch(item)?;
+            if super::hex(&super::sha1(&bytes)) != item.target_sha {
+                return Err(format!(
+                    "downloaded save for {} failed checksum verification",
+                    item.cloud_name
+                ));
+            }
+            atomic_write_file(&item.local_path, &bytes)?;
+            self.committed
+                .insert(item.cloud_name.clone(), item.target_sha.clone());
+            applied_this_attempt += 1;
+        }
+
+        Ok(RetryOutcome {
+            applied_this_attempt,
+            skipped_already_committed,
+            total_committed: self.committed.len(),
+            backup: self.backup.clone(),
+        })
+    }
+
+    /// Execute (or idempotently retry) a Local-wins conflict resolution without
+    /// duplicating uploads or commits for already-committed files.
+    pub(crate) fn execute_local_wins(
+        &mut self,
+        items: &[PlannedTransfer],
+        mut upload: impl FnMut(&PlannedTransfer, &[u8]) -> Result<(), String>,
+    ) -> Result<RetryOutcome, String> {
+        if self.direction != RetryDirection::LocalWins {
+            return Err("retry journal direction mismatch".into());
+        }
+        let fp = batch_fingerprint(self.account, self.app_id, self.direction, items)?;
+        if fp != self.fingerprint {
+            return Err(CHANGED.into());
+        }
+
+        let mut applied_this_attempt = 0usize;
+        let mut skipped_already_committed = 0usize;
+        for item in items {
+            if self.is_committed(&item.cloud_name, &item.target_sha) {
+                skipped_already_committed += 1;
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&item.local_path).map_err(|e| e.to_string())?;
+            if super::is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err("refusing to upload symlink or non-regular file".into());
+            }
+            let bytes = std::fs::read(&item.local_path).map_err(|e| e.to_string())?;
+            if super::hex(&super::sha1(&bytes)) != item.target_sha {
+                return Err(CHANGED.into());
+            }
+            upload(item, &bytes)?;
+            self.committed
+                .insert(item.cloud_name.clone(), item.target_sha.clone());
+            applied_this_attempt += 1;
+        }
+
+        Ok(RetryOutcome {
+            applied_this_attempt,
+            skipped_already_committed,
+            total_committed: self.committed.len(),
+            backup: None,
+        })
+    }
+
+    /// Roll back all local overwrites by restoring from the verified pre-overwrite backup.
+    pub(crate) fn rollback(&mut self) -> Result<RestoreOutcome, String> {
+        let Some(receipt) = self.backup.clone() else {
+            return Err("no pre-overwrite backup available to restore".into());
+        };
+        let outcome = restore_from_backup(&receipt)?;
+        self.committed.clear();
+        Ok(outcome)
     }
 }
 
@@ -522,5 +1265,427 @@ mod cloud_policy {
         add(&mut same_card, "slot", "save", "a", "b", "slot");
         same_card.bind(Binding { scope: "card-a-scope".into(), parents: Some(vec![(0, 100, 200)]) });
         assert_eq!(same_card.decide(Mode::Sync, &[], &names), Decision::Apply);
+    }
+
+    #[test]
+    fn dual_side_conflict_review_exposes_both_versions_and_defaults_to_cancel_without_mutations() {
+        let root = tempfile::tempdir().unwrap();
+        let slot1 = root.path().join("slot1.sav");
+        let slot2 = root.path().join("slot2.sav");
+        let local1 = b"local-save-slot1-v2";
+        let local2 = b"local-save-slot2-v2-longer";
+        std::fs::write(&slot1, local1).unwrap();
+        std::fs::write(&slot2, local2).unwrap();
+
+        let (sha_local1, size_local1) = super::super::hash_local(&slot1).unwrap();
+        let (sha_local2, size_local2) = super::super::hash_local(&slot2).unwrap();
+        let sha_cloud1 = "1".repeat(40);
+        let sha_cloud2 = "2".repeat(40);
+
+        let mut initial = Review::new(&target(), None, None);
+        let row1 = CloudConflict {
+            name: "slots/slot1.sav".into(),
+            local_time: 1_767_225_700,
+            cloud_time: 1_767_225_600,
+            local_size: size_local1,
+            cloud_size: 42,
+        };
+        let remote1 = RemoteFile {
+            raw: "slots/slot1.sav".into(),
+            sha: sha_cloud1.clone(),
+            time: 1_767_225_600,
+            size: 42,
+        };
+        let row2 = CloudConflict {
+            name: "slots/slot2.sav".into(),
+            local_time: 1_767_225_900,
+            cloud_time: 1_767_225_800,
+            local_size: size_local2,
+            cloud_size: 88,
+        };
+        let remote2 = RemoteFile {
+            raw: "slots/slot2.sav".into(),
+            sha: sha_cloud2.clone(),
+            time: 1_767_225_800,
+            size: 88,
+        };
+        assert!(initial.observe(&row1, &slot1, &sha_local1, &remote1, None));
+        assert!(initial.observe(&row2, &slot2, &sha_local2, &remote2, None));
+
+        // Dual-side summary exposes BOTH local & cloud counts, timestamps, sizes, paths, and consequences.
+        let summary = initial.summary();
+        assert_eq!(summary.app_id, 7);
+        assert_eq!(summary.account, 17);
+        assert_eq!(summary.default_choice, ConflictChoice::Cancel);
+        assert_eq!(ConflictChoice::default(), ConflictChoice::Cancel);
+        assert_eq!(summary.local_summary.file_count, 2);
+        assert_eq!(summary.local_summary.total_bytes, size_local1 + size_local2);
+        assert_eq!(summary.local_summary.oldest_timestamp, 1_767_225_700);
+        assert_eq!(summary.local_summary.newest_timestamp, 1_767_225_900);
+        assert_eq!(summary.cloud_summary.file_count, 2);
+        assert_eq!(summary.cloud_summary.total_bytes, 42 + 88);
+        assert_eq!(summary.cloud_summary.oldest_timestamp, 1_767_225_600);
+        assert_eq!(summary.cloud_summary.newest_timestamp, 1_767_225_800);
+        assert_eq!(summary.items.len(), 2);
+        assert_eq!(summary.items[0].cloud_name, "slots/slot1.sav");
+        assert_eq!(summary.items[0].local_path, slot1);
+        assert_eq!(summary.items[0].local.timestamp, 1_767_225_700);
+        assert_eq!(summary.items[0].local.size_bytes, size_local1);
+        assert_eq!(summary.items[0].local.sha1.as_deref(), Some(sha_local1.as_str()));
+        assert!(summary.items[0].local.exists);
+        assert!(summary.items[0].cloud.exists);
+        assert_eq!(summary.items[0].cloud.timestamp, 1_767_225_600);
+        assert_eq!(summary.items[0].cloud.size_bytes, 42);
+        assert_eq!(summary.items[0].cloud.sha1.as_deref(), Some(sha_cloud1.as_str()));
+        assert!(summary.items[0].keep_local_consequence.contains("overwrites Steam Cloud"));
+        assert!(summary.items[0].keep_cloud_consequence.contains("local backup"));
+        assert!(summary.keep_local_consequence.contains("uploads them"));
+        assert!(summary.keep_cloud_consequence.contains("local backup"));
+        assert!(summary.cancel_consequence.contains("untouched"));
+
+        // Publish review and verify default Cancel choice produces zero mutations.
+        let mut report = CloudReport {
+            app_id: 7,
+            conflicts: vec![row1.clone(), row2.clone()],
+            ..Default::default()
+        };
+        let published = initial.publish(&mut report).expect("review should publish");
+        let mut answering = Review::new(&target(), Some(published), report.review.as_ref());
+        assert!(answering.observe(&row1, &slot1, &sha_local1, &remote1, None));
+        assert!(answering.observe(&row2, &slot2, &sha_local2, &remote2, None));
+
+        assert_eq!(
+            answering.resolve_choice(Mode::Sync, &summary.default_choice),
+            ResolutionPlan::Cancelled
+        );
+        assert_eq!(std::fs::read(&slot1).unwrap(), local1);
+        assert_eq!(std::fs::read(&slot2).unwrap(), local2);
+
+        // Explicit KeepLocal, KeepCloud, and PerFile choices resolve against the verified review.
+        assert_eq!(
+            answering.resolve_choice(Mode::Sync, &ConflictChoice::KeepLocal),
+            ResolutionPlan::Apply {
+                keep_local: vec!["slots/slot1.sav".into(), "slots/slot2.sav".into()],
+                keep_cloud: Vec::new(),
+            }
+        );
+        assert_eq!(
+            answering.resolve_choice(Mode::Sync, &ConflictChoice::KeepCloud),
+            ResolutionPlan::Apply {
+                keep_local: Vec::new(),
+                keep_cloud: vec!["slots/slot1.sav".into(), "slots/slot2.sav".into()],
+            }
+        );
+        assert_eq!(
+            answering.resolve_choice(
+                Mode::Sync,
+                &ConflictChoice::PerFile {
+                    keep_local: vec!["slots/slot1.sav".into()],
+                    keep_cloud: vec!["slots/slot2.sav".into()],
+                }
+            ),
+            ResolutionPlan::Apply {
+                keep_local: vec!["slots/slot1.sav".into()],
+                keep_cloud: vec!["slots/slot2.sav".into()],
+            }
+        );
+
+        // A local-only file refuses KeepCloud so it is never deleted or overwritten.
+        let mut local_only_initial = Review::new(&target(), None, None);
+        let lo_row = CloudConflict {
+            name: "local-only.sav".into(),
+            local_time: 1_767_226_000,
+            cloud_time: 0,
+            local_size: size_local1,
+            cloud_size: 0,
+        };
+        assert!(local_only_initial.observe_local(&lo_row, &slot1, &sha_local1, None));
+        let lo_summary = local_only_initial.summary();
+        assert_eq!(lo_summary.local_summary.file_count, 1);
+        assert_eq!(lo_summary.cloud_summary.file_count, 0);
+        assert!(!lo_summary.items[0].cloud.exists);
+        assert!(lo_summary.items[0].keep_cloud_consequence.contains("not be deleted"));
+        let mut lo_report = CloudReport {
+            app_id: 7,
+            conflicts: vec![lo_row.clone()],
+            ..Default::default()
+        };
+        let lo_pub = local_only_initial.publish(&mut lo_report).unwrap();
+        let mut lo_ans = Review::new(&target(), Some(lo_pub), lo_report.review.as_ref());
+        assert!(lo_ans.observe_local(&lo_row, &slot1, &sha_local1, None));
+        assert_eq!(
+            lo_ans.resolve_choice(Mode::Sync, &ConflictChoice::KeepCloud),
+            ResolutionPlan::Refresh
+        );
+        assert_eq!(
+            lo_ans.resolve_choice(Mode::Sync, &ConflictChoice::KeepLocal),
+            ResolutionPlan::Apply {
+                keep_local: vec!["local-only.sav".into()],
+                keep_cloud: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn cloud_wins_creates_verifiable_backup_before_overwrite_and_aborts_fail_closed_on_backup_error() {
+        let root = tempfile::tempdir().unwrap();
+        let saves_dir = root.path().join("saves");
+        std::fs::create_dir_all(&saves_dir).unwrap();
+        let slot1 = saves_dir.join("slot1.sav");
+        let profile = saves_dir.join("profile.dat");
+        let local_slot1 = b"local-hero-level-50";
+        let local_profile = b"local-profile-settings";
+        let cloud_slot1 = b"cloud-hero-level-42";
+        let cloud_profile = b"cloud-profile-settings";
+        std::fs::write(&slot1, local_slot1).unwrap();
+        std::fs::write(&profile, local_profile).unwrap();
+
+        let cloud_slot1_sha = super::super::hex(&super::super::sha1(cloud_slot1));
+        let cloud_profile_sha = super::super::hex(&super::super::sha1(cloud_profile));
+        let plan = vec![
+            PlannedTransfer {
+                cloud_name: "slots/slot1.sav".into(),
+                local_path: slot1.clone(),
+                target_sha: cloud_slot1_sha,
+            },
+            PlannedTransfer {
+                cloud_name: "profile.dat".into(),
+                local_path: profile.clone(),
+                target_sha: cloud_profile_sha,
+            },
+        ];
+
+        // 1) Fail-closed when backup root cannot be used (e.g., occupied by a regular file):
+        //    overwrite MUST abort before fetch or any target mutation.
+        let blocked_backup_root = root.path().join("blocked-backup-root");
+        std::fs::write(&blocked_backup_root, b"occupied-file").unwrap();
+        let mut fail_journal = RetryJournal::new(17, 7, RetryDirection::CloudWins, &plan).unwrap();
+        let mut fetch_calls = 0usize;
+        let err = fail_journal
+            .execute_cloud_wins(&blocked_backup_root, 1_767_225_600, &plan, |_| {
+                fetch_calls += 1;
+                Ok(cloud_slot1.to_vec())
+            })
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(fetch_calls, 0, "fetch must not run if pre-overwrite backup fails");
+        assert!(fail_journal.backup_receipt().is_none());
+        assert_eq!(std::fs::read(&slot1).unwrap(), local_slot1);
+        assert_eq!(std::fs::read(&profile).unwrap(), local_profile);
+
+        // Invalid backup path traversal also fails closed without leaving partial backup dirs.
+        let clean_backup_root = root.path().join("cloud-backups/7");
+        assert!(
+            create_atomic_backup(
+                &clean_backup_root,
+                17,
+                7,
+                1_767_225_600,
+                [("../escape.sav", slot1.as_path())],
+            )
+            .is_err()
+        );
+        assert!(!clean_backup_root.exists());
+
+        // 2) Valid backup root: backup MUST exist and verify BEFORE target files are modified.
+        let mut journal = RetryJournal::new(17, 7, RetryDirection::CloudWins, &plan).unwrap();
+        let expected_backup_dir = clean_backup_root.join("rollback-20260101-000000");
+        let mut verified_before_first_write = false;
+        let outcome = journal
+            .execute_cloud_wins(&clean_backup_root, 1_767_225_600, &plan, |item| {
+                if !verified_before_first_write {
+                    // Assert target files are STILL untouched AND recoverable backup is ALREADY on disk!
+                    assert_eq!(std::fs::read(&slot1).unwrap(), local_slot1);
+                    assert_eq!(std::fs::read(&profile).unwrap(), local_profile);
+                    let disk_receipt = BackupReceipt::load(&expected_backup_dir)
+                        .expect("backup manifest must be committed before first overwrite");
+                    assert_eq!(disk_receipt.entries.len(), 2);
+                    assert_eq!(
+                        std::fs::read(expected_backup_dir.join("files/slots/slot1.sav")).unwrap(),
+                        local_slot1
+                    );
+                    assert_eq!(
+                        std::fs::read(expected_backup_dir.join("files/profile.dat")).unwrap(),
+                        local_profile
+                    );
+                    verified_before_first_write = true;
+                }
+                Ok(if item.cloud_name == "slots/slot1.sav" {
+                    cloud_slot1.to_vec()
+                } else {
+                    cloud_profile.to_vec()
+                })
+            })
+            .unwrap();
+        assert!(verified_before_first_write);
+        assert_eq!(outcome.applied_this_attempt, 2);
+        assert_eq!(outcome.skipped_already_committed, 0);
+        assert_eq!(outcome.total_committed, 2);
+        let receipt = outcome.backup.expect("backup receipt must be returned");
+        assert_eq!(receipt.backup_dir, expected_backup_dir);
+        assert_eq!(receipt.timestamp, 1_767_225_600);
+        assert_eq!(std::fs::read(&slot1).unwrap(), cloud_slot1);
+        assert_eq!(std::fs::read(&profile).unwrap(), cloud_profile);
+
+        // 3) Clean restore from persisted disk backup restores exact pre-overwrite local saves.
+        let reloaded = BackupReceipt::load(&expected_backup_dir).unwrap();
+        let restored = restore_from_backup(&reloaded).unwrap();
+        assert_eq!(restored.restored_files, 2);
+        assert_eq!(restored.backup_dir, expected_backup_dir);
+        assert_eq!(std::fs::read(&slot1).unwrap(), local_slot1);
+        assert_eq!(std::fs::read(&profile).unwrap(), local_profile);
+    }
+
+    #[test]
+    fn interrupted_cloud_wins_and_local_wins_retry_idempotently_with_clean_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let saves_dir = root.path().join("saves");
+        let backup_root = root.path().join("cloud-backups/7");
+        std::fs::create_dir_all(&saves_dir).unwrap();
+        let slot1 = saves_dir.join("slot1.sav");
+        let slot2 = saves_dir.join("slot2.sav");
+        let local1 = b"local-chapter-9";
+        let local2 = b"local-inventory-9";
+        let cloud1 = b"cloud-chapter-5";
+        let cloud2 = b"cloud-inventory-5";
+        std::fs::write(&slot1, local1).unwrap();
+        std::fs::write(&slot2, local2).unwrap();
+
+        let cloud_plan = vec![
+            PlannedTransfer {
+                cloud_name: "slots/slot1.sav".into(),
+                local_path: slot1.clone(),
+                target_sha: super::super::hex(&super::super::sha1(cloud1)),
+            },
+            PlannedTransfer {
+                cloud_name: "slots/slot2.sav".into(),
+                local_path: slot2.clone(),
+                target_sha: super::super::hex(&super::super::sha1(cloud2)),
+            },
+        ];
+
+        // --- Cloud-wins interrupted mid-batch, idempotent retry, then clean rollback ---
+        let mut cloud_journal =
+            RetryJournal::new(17, 7, RetryDirection::CloudWins, &cloud_plan).unwrap();
+        let mut fetched_attempt1 = Vec::new();
+        let err = cloud_journal
+            .execute_cloud_wins(&backup_root, 1_767_225_610, &cloud_plan, |item| {
+                fetched_attempt1.push(item.cloud_name.clone());
+                if item.cloud_name == "slots/slot1.sav" {
+                    Ok(cloud1.to_vec())
+                } else {
+                    Err("network interrupted".into())
+                }
+            })
+            .unwrap_err();
+        assert!(err.contains("network interrupted"));
+        assert_eq!(fetched_attempt1, vec!["slots/slot1.sav", "slots/slot2.sav"]);
+        assert!(cloud_journal.is_committed("slots/slot1.sav", &cloud_plan[0].target_sha));
+        assert!(!cloud_journal.is_committed("slots/slot2.sav", &cloud_plan[1].target_sha));
+        assert_eq!(std::fs::read(&slot1).unwrap(), cloud1);
+        assert_eq!(std::fs::read(&slot2).unwrap(), local2);
+        let original_backup_dir = cloud_journal.backup_receipt().unwrap().backup_dir.clone();
+
+        // Retry after reconnect: slot1 is skipped (not re-fetched), slot2 completes,
+        // and the ORIGINAL pre-overwrite backup is preserved intact.
+        let mut fetched_attempt2 = Vec::new();
+        let retry_ok = cloud_journal
+            .execute_cloud_wins(&backup_root, 1_767_225_620, &cloud_plan, |item| {
+                fetched_attempt2.push(item.cloud_name.clone());
+                assert_eq!(item.cloud_name, "slots/slot2.sav");
+                Ok(cloud2.to_vec())
+            })
+            .unwrap();
+        assert_eq!(fetched_attempt2, vec!["slots/slot2.sav"]);
+        assert_eq!(retry_ok.applied_this_attempt, 1);
+        assert_eq!(retry_ok.skipped_already_committed, 1);
+        assert_eq!(retry_ok.total_committed, 2);
+        assert_eq!(retry_ok.backup.as_ref().unwrap().backup_dir, original_backup_dir);
+        assert_eq!(std::fs::read(&slot1).unwrap(), cloud1);
+        assert_eq!(std::fs::read(&slot2).unwrap(), cloud2);
+
+        // Redundant third retry performs zero transfers and zero duplicate commits.
+        let mut fetched_attempt3 = 0usize;
+        let third = cloud_journal
+            .execute_cloud_wins(&backup_root, 1_767_225_630, &cloud_plan, |_| {
+                fetched_attempt3 += 1;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(fetched_attempt3, 0);
+        assert_eq!(third.applied_this_attempt, 0);
+        assert_eq!(third.skipped_already_committed, 2);
+        assert_eq!(third.total_committed, 2);
+
+        // Mutating the batch target SHA rejects stale retry reuse.
+        let mut mutated_plan = cloud_plan.clone();
+        mutated_plan[0].target_sha = "f".repeat(40);
+        assert_eq!(
+            cloud_journal
+                .execute_cloud_wins(&backup_root, 1_767_225_640, &mutated_plan, |_| Ok(Vec::new()))
+                .unwrap_err(),
+            CHANGED
+        );
+
+        // Clean rollback restores BOTH saves back to exact original pre-overwrite local bytes!
+        let rolled_back = cloud_journal.rollback().unwrap();
+        assert_eq!(rolled_back.restored_files, 2);
+        assert_eq!(rolled_back.backup_dir, original_backup_dir);
+        assert_eq!(std::fs::read(&slot1).unwrap(), local1);
+        assert_eq!(std::fs::read(&slot2).unwrap(), local2);
+
+        // --- Local-wins interrupted mid-batch + idempotent retry (zero duplicate submissions) ---
+        let local_plan = vec![
+            PlannedTransfer {
+                cloud_name: "slots/slot1.sav".into(),
+                local_path: slot1.clone(),
+                target_sha: super::super::hex(&super::super::sha1(local1)),
+            },
+            PlannedTransfer {
+                cloud_name: "slots/slot2.sav".into(),
+                local_path: slot2.clone(),
+                target_sha: super::super::hex(&super::super::sha1(local2)),
+            },
+        ];
+        let mut local_journal =
+            RetryJournal::new(17, 7, RetryDirection::LocalWins, &local_plan).unwrap();
+        let mut uploaded_first = Vec::new();
+        let upload_err = local_journal
+            .execute_local_wins(&local_plan, |item, bytes| {
+                uploaded_first.push((item.cloud_name.clone(), bytes.to_vec()));
+                if item.cloud_name == "slots/slot1.sav" {
+                    Ok(())
+                } else {
+                    Err("upload socket reset".into())
+                }
+            })
+            .unwrap_err();
+        assert!(upload_err.contains("upload socket reset"));
+        assert_eq!(uploaded_first.len(), 2);
+
+        // Retry after reconnect: slot1 is NOT uploaded again (no duplicate commit); slot2 succeeds.
+        let mut uploaded_second = Vec::new();
+        let local_retry = local_journal
+            .execute_local_wins(&local_plan, |item, bytes| {
+                uploaded_second.push((item.cloud_name.clone(), bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(uploaded_second, vec![("slots/slot2.sav".to_owned(), local2.to_vec())]);
+        assert_eq!(local_retry.applied_this_attempt, 1);
+        assert_eq!(local_retry.skipped_already_committed, 1);
+        assert_eq!(local_retry.total_committed, 2);
+
+        // Third retry sends zero duplicate uploads.
+        let mut uploaded_third = 0usize;
+        let local_third = local_journal
+            .execute_local_wins(&local_plan, |_, _| {
+                uploaded_third += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(uploaded_third, 0);
+        assert_eq!(local_third.applied_this_attempt, 0);
+        assert_eq!(local_third.skipped_already_committed, 2);
     }
 }

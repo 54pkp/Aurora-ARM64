@@ -5,12 +5,16 @@
 //! - CPU and GPU temperatures
 //! - Display mode (120Hz internal panel vs docked external) and HDR status
 //! - Compositor and direct-scanout status (Sway Vulkan / KWin Wayland / etc.)
+//! - Read-only LSFG-VK / frame-generation status and direct-scanout guard
 //! - Active / installed Decky plugins count
 //!
 //! Zero sysfs/hardware/NPU power writes (`Odin3 NPU Power 0.1.1` stays 100% read-only).
 //! Zero polling, background work, or repaints when Quick Access is closed or another
 //! tab is active, preserving full game direct scanout.
 
+use super::framegen_status::{
+    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, framegen_row_label,
+};
 use super::{BigPicture, DrawerRows, Frame, paint, qa_id};
 use egui::{Align2, pos2, vec2};
 use i18n::t;
@@ -179,6 +183,7 @@ pub(super) struct TelemetrySnapshot {
     pub display: DisplayTelemetry,
     pub compositor: CompositorKind,
     pub scanout: DirectScanoutStatus,
+    pub framegen: FrameGenSnapshot,
     pub decky: DeckyPluginsStatus,
 }
 
@@ -1388,6 +1393,7 @@ fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
             ..Default::default()
         };
     }
+    let framegen = detect_framegen_live();
     #[cfg(target_os = "linux")]
     {
         TelemetrySnapshot {
@@ -1399,6 +1405,7 @@ fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
             },
             compositor,
             scanout: DirectScanoutStatus::Unavailable,
+            framegen,
             decky: super::decky::scan_local_plugin_count(),
         }
     }
@@ -1406,6 +1413,7 @@ fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
     {
         TelemetrySnapshot {
             compositor,
+            framegen,
             ..Default::default()
         }
     }
@@ -1596,6 +1604,7 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
+        let framegen_text = format_framegen_summary(&view.framegen);
         let decky_text = format_decky_summary(view.decky);
 
         let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
@@ -1604,6 +1613,7 @@ impl Panel {
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
+        status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
 
         let refresh_badge = if self.lifecycle == Lifecycle::Refreshing {
@@ -2647,6 +2657,106 @@ POWER_SUPPLY_HEALTH=Good";
         assert_eq!(
             merge_scanout_status(DirectScanoutStatus::Unavailable, None, &internal),
             DirectScanoutStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn odin3_qcom_battmgr_full_battery_trickle_suppresses_bogus_wattage() {
+        // Real Odin 3 qcom-battmgr Full-battery trickle fixture:
+        // V*I = 4.376839 V * 0.000610 A ≈ 2.67 mW (< 50 mW idle threshold),
+        // while POWER_NOW reports a bogus ~72.4 W.
+        let minimal_trickle = "\
+POWER_SUPPLY_STATUS=Full
+POWER_SUPPLY_VOLTAGE_NOW=4376839
+POWER_SUPPLY_CURRENT_NOW=-610
+POWER_SUPPLY_POWER_NOW=72433729";
+        assert_eq!(parse_power_mw(minimal_trickle), None);
+
+        let full_uevent = format!(
+            "POWER_SUPPLY_NAME=qcom-battmgr-bat\n\
+POWER_SUPPLY_TYPE=Battery\n\
+POWER_SUPPLY_SCOPE=System\n\
+POWER_SUPPLY_PRESENT=1\n\
+POWER_SUPPLY_CAPACITY=100\n\
+POWER_SUPPLY_TEMP=300\n\
+{minimal_trickle}"
+        );
+        let battery = select_system_battery([full_uevent.as_str()]);
+        assert_eq!(battery.percent, Some(100));
+        assert_eq!(battery.state, ChargeState::Full);
+        assert_eq!(battery.power_mw, None);
+        assert_eq!(battery.remaining_secs, None);
+        assert!(!battery.fault);
+        let summary = format_battery_summary(&battery);
+        assert!(summary.contains("100%"), "{summary}");
+        assert!(summary.contains(t!("Fully charged")), "{summary}");
+        assert!(!summary.contains("72.4 W"), "{summary}");
+
+        // Under light active load (~1.1 W) with the same bogus 72.4 W POWER_NOW,
+        // parse_power_mw falls back to realistic V*I (~1094 mW) rather than 72.4 W.
+        let light_load = "\
+POWER_SUPPLY_STATUS=Discharging
+POWER_SUPPLY_VOLTAGE_NOW=4376839
+POWER_SUPPLY_CURRENT_NOW=-250000
+POWER_SUPPLY_POWER_NOW=72433729";
+        assert_eq!(parse_power_mw(light_load), Some(1094));
+    }
+
+    #[test]
+    fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
+        use super::super::framegen_status::{
+            FrameGenBackend, FrameGenEnv, FrameGenState, detect_framegen_from,
+        };
+
+        // Default and isolated snapshots keep frame-gen off and direct scanout preserved.
+        let default_snap = TelemetrySnapshot::default();
+        assert_eq!(default_snap.framegen, FrameGenSnapshot::default());
+        assert!(default_snap.framegen.direct_scanout_preserved);
+        assert_eq!(framegen_row_label(), t!("Frame generation"));
+        assert_eq!(
+            format_framegen_summary(&default_snap.framegen),
+            t!("Off · Direct scanout preserved")
+        );
+
+        let isolated_snap = collect_snapshot_blocking(true);
+        assert_eq!(isolated_snap.framegen, FrameGenSnapshot::default());
+        assert!(isolated_snap.framegen.direct_scanout_preserved);
+
+        // Installed-but-inactive LSFG-VK reports ready (off) while preserving direct scanout.
+        let ready_snap = TelemetrySnapshot {
+            framegen: detect_framegen_from(true, true, &FrameGenEnv::default()),
+            ..Default::default()
+        };
+        assert_eq!(ready_snap.framegen.backend, FrameGenBackend::LsfgVk);
+        assert_eq!(ready_snap.framegen.state, FrameGenState::InstalledInactive);
+        assert!(ready_snap.framegen.direct_scanout_preserved);
+        assert_eq!(
+            format_framegen_summary(&ready_snap.framegen),
+            t!("LSFG-VK ready (off) · Direct scanout preserved")
+        );
+
+        // Explicitly enabled LSFG-VK (2x) reports active status and honest scanout bypass.
+        let active_env = FrameGenEnv {
+            enable_lsfg_vk: Some("1".into()),
+            multiplier: Some("2".into()),
+            ..Default::default()
+        };
+        let active_snap = TelemetrySnapshot {
+            framegen: detect_framegen_from(true, true, &active_env),
+            ..Default::default()
+        };
+        assert_eq!(active_snap.framegen.backend, FrameGenBackend::LsfgVk);
+        assert_eq!(
+            active_snap.framegen.state,
+            FrameGenState::Active {
+                multiplier: 2,
+                present_mode: None,
+            }
+        );
+        assert!(!active_snap.framegen.direct_scanout_preserved);
+        assert_eq!(
+            format_framegen_summary(&active_snap.framegen),
+            t!("LSFG-VK active ({multiplier}x)", multiplier = 2)
         );
     }
 }

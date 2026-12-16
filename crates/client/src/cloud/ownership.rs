@@ -6,8 +6,8 @@ use super::hash_local;
 use crate::offline;
 use model::AppId;
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 pub(crate) const PAUSED: &str = "Cloud upload paused. The account or save version could not be confirmed. Review the files in Steam Cloud settings.";
 pub(crate) const QUEUE_ERROR: &str = "Could not verify the pending cloud save record. Automatic upload was stopped.";
@@ -124,7 +124,8 @@ impl Proof {
     }
 
     fn authorize(&mut self, before: &Self, prior: Option<&Self>) -> Result<(), &'static str> {
-        if !self.belongs(before.owner, before.app) || self.scope != before.scope
+        if !self.belongs(before.owner, before.app) || !before.belongs(self.owner, self.app)
+            || self.scope != before.scope
             || prior.is_some_and(|p| !p.same_files(before))
         {
             return Err(PAUSED);
@@ -404,6 +405,9 @@ pub(crate) struct Run {
 
 impl Run {
     pub(crate) async fn begin(target: Target) -> Option<Self> {
+        if target.steam_id == 0 || target.app_id == 0 {
+            return None;
+        }
         tokio::task::spawn_blocking(move || {
             let prior = offline::pending_proof(target.steam_id, target.app_id, &target.install_dir).ok()?;
             let roots = Storage::capture(&target).ok()?;
@@ -465,6 +469,315 @@ impl Check {
 
     pub(super) fn complete(&self) -> bool {
         self.pending.as_ref().is_none_or(|p| self.present == p.files.len())
+    }
+}
+
+/// Whether the game's Steam app metadata declares Steam Cloud support
+/// (either a positive cloud quota/file limit or at least one Auto-Cloud rule).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn supports_cloud(config: Option<&model::CloudConfig>) -> bool {
+    config.is_some_and(|cfg| cfg.quota > 0 || cfg.max_files > 0 || !cfg.save_files.is_empty())
+}
+
+/// Which client owns Steam Cloud sync authority for a game launch.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncAuthority {
+    /// Aurora is the sole active launcher and owns pre/post-launch cloud sync.
+    Aurora,
+    /// Official Steam client handles this launch via approved handoff and is
+    /// the sole cloud sync authority.
+    OfficialSteamHandoff,
+}
+
+/// Why Aurora skipped automatic cloud sync without raising conflicts or prompts.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkipReason {
+    /// Global Steam Cloud setting is disabled for the active account.
+    GlobalDisabled,
+    /// Per-game Steam Cloud setting is disabled for this app.
+    AppDisabled,
+    /// The app does not support Steam Cloud (no quota, file cap, or save rules).
+    UnsupportedByApp,
+    /// Official Steam client is the single cloud authority for this handoff launch.
+    OfficialSteamAuthority,
+    /// Account or app identity is missing or does not match the active login.
+    InvalidIdentity,
+}
+
+/// Result of evaluating Aurora's cloud sync scope and single-authority guard.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeDecision {
+    /// Aurora is the sole cloud authority and sync is enabled for this title.
+    AllowAurora,
+    /// Aurora must stay quiet: no downloads, no uploads, no conflict prompts.
+    Skip(SkipReason),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ScopeDecision {
+    pub(crate) fn allows_sync(self) -> bool {
+        matches!(self, Self::AllowAurora)
+    }
+}
+
+/// Enforces Steam Cloud sync scope (global/per-game toggles, app cloud support)
+/// and single-authority handoff isolation so Aurora never races the official
+/// Steam client or raises false conflicts for disabled/unsupported games.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct SyncScopeGuard {
+    owner: u64,
+    global_enabled: bool,
+    disabled_apps: BTreeSet<AppId>,
+    official_handoffs: BTreeSet<AppId>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SyncScopeGuard {
+    pub(crate) fn new(
+        owner: u64,
+        global_enabled: bool,
+        disabled_apps: impl IntoIterator<Item = AppId>,
+    ) -> Self {
+        Self {
+            owner,
+            global_enabled,
+            disabled_apps: disabled_apps.into_iter().collect(),
+            official_handoffs: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// Replace active account preferences and drop any previous account's handoff leases.
+    pub(crate) fn switch_account(
+        &mut self,
+        next_owner: u64,
+        global_enabled: bool,
+        disabled_apps: impl IntoIterator<Item = AppId>,
+    ) {
+        self.owner = next_owner;
+        self.global_enabled = global_enabled;
+        self.disabled_apps = disabled_apps.into_iter().collect();
+        self.official_handoffs.clear();
+    }
+
+    pub(crate) fn set_global_enabled(&mut self, enabled: bool) {
+        self.global_enabled = enabled;
+    }
+
+    pub(crate) fn set_app_disabled(&mut self, app_id: AppId, disabled: bool) {
+        if disabled {
+            self.disabled_apps.insert(app_id);
+        } else {
+            self.disabled_apps.remove(&app_id);
+        }
+    }
+
+    /// Grant single-authority cloud ownership to the official Steam client for this launch.
+    pub(crate) fn begin_official_handoff(&mut self, app_id: AppId) {
+        if app_id != 0 {
+            self.official_handoffs.insert(app_id);
+        }
+    }
+
+    /// Release official Steam handoff ownership once the handed-off session completes.
+    pub(crate) fn end_official_handoff(&mut self, app_id: AppId) {
+        self.official_handoffs.remove(&app_id);
+    }
+
+    pub(crate) fn is_official_handoff(&self, app_id: AppId) -> bool {
+        self.official_handoffs.contains(&app_id)
+    }
+
+    /// Decide whether Aurora may run cloud download/upload/conflict checks for this target.
+    pub(crate) fn evaluate(
+        &self,
+        owner: u64,
+        app_id: AppId,
+        config: Option<&model::CloudConfig>,
+        authority: SyncAuthority,
+    ) -> ScopeDecision {
+        if self.owner == 0 || owner == 0 || app_id == 0 || self.owner != owner {
+            return ScopeDecision::Skip(SkipReason::InvalidIdentity);
+        }
+        if authority == SyncAuthority::OfficialSteamHandoff || self.official_handoffs.contains(&app_id) {
+            return ScopeDecision::Skip(SkipReason::OfficialSteamAuthority);
+        }
+        if !supports_cloud(config) {
+            return ScopeDecision::Skip(SkipReason::UnsupportedByApp);
+        }
+        if !self.global_enabled {
+            return ScopeDecision::Skip(SkipReason::GlobalDisabled);
+        }
+        if self.disabled_apps.contains(&app_id) {
+            return ScopeDecision::Skip(SkipReason::AppDisabled);
+        }
+        ScopeDecision::AllowAurora
+    }
+
+    /// Gate a cloud sync attempt. When skipped, returns a quiet `CloudReport`
+    /// with zero conflicts, zero errors, zero transfers, and no review receipt.
+    pub(crate) fn guard_sync(
+        &self,
+        target: &Target,
+        authority: SyncAuthority,
+    ) -> Result<(), model::CloudReport> {
+        if self
+            .evaluate(target.steam_id, target.app_id, target.config.as_ref(), authority)
+            .allows_sync()
+        {
+            Ok(())
+        } else {
+            Err(model::CloudReport {
+                app_id: target.app_id,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// Per-account save ownership metadata (resolved path, hash, size, and timestamps).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SaveOwnershipRecord {
+    pub(crate) path: PathBuf,
+    pub(crate) sha: String,
+    pub(crate) bytes: u64,
+    pub(crate) local_time: u64,
+    pub(crate) cloud_time: Option<u64>,
+}
+
+/// Strictly isolates save ownership records, timestamps, and hashes by full
+/// 64-bit SteamID so account switches never confuse Account A's local saves
+/// with Account B's cloud state.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct AccountSaveLedger {
+    active_owner: u64,
+    records: BTreeMap<(u64, AppId, String, String), SaveOwnershipRecord>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl AccountSaveLedger {
+    pub(crate) fn new(active_owner: u64) -> Self {
+        Self {
+            active_owner,
+            records: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn active_owner(&self) -> u64 {
+        self.active_owner
+    }
+
+    pub(crate) fn switch_account(&mut self, next_owner: u64) {
+        self.active_owner = next_owner;
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        owner: u64,
+        app_id: AppId,
+        scope: &str,
+        cloud_name: &str,
+        entry: SaveOwnershipRecord,
+    ) -> Result<(), &'static str> {
+        if owner == 0
+            || owner != self.active_owner
+            || app_id == 0
+            || cloud_name.is_empty()
+            || !valid_sha(scope)
+            || !valid_sha(&entry.sha)
+        {
+            return Err(PAUSED);
+        }
+        self.records
+            .insert((owner, app_id, scope.to_owned(), cloud_name.to_owned()), entry);
+        Ok(())
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        owner: u64,
+        app_id: AppId,
+        scope: &str,
+        cloud_name: &str,
+    ) -> Option<&SaveOwnershipRecord> {
+        if owner == 0 || owner != self.active_owner || app_id == 0 || !valid_sha(scope) {
+            return None;
+        }
+        self.records
+            .get(&(owner, app_id, scope.to_owned(), cloud_name.to_owned()))
+    }
+
+    /// True when the observed file on disk matches another account's recorded save
+    /// at the same path and has not been confirmed for `active_owner`.
+    pub(crate) fn is_foreign_local_save(
+        &self,
+        active_owner: u64,
+        app_id: AppId,
+        path: &Path,
+        local_sha: &str,
+        local_bytes: u64,
+    ) -> bool {
+        if active_owner == 0 || app_id == 0 || !valid_sha(local_sha) {
+            return true;
+        }
+        let owned_by_active = self.records.iter().any(|((owner, app, _, _), rec)| {
+            *owner == active_owner
+                && *app == app_id
+                && rec.path == path
+                && rec.sha == local_sha
+                && rec.bytes == local_bytes
+        });
+        if owned_by_active {
+            return false;
+        }
+        self.records.iter().any(|((owner, app, _, _), rec)| {
+            *owner != active_owner
+                && *app == app_id
+                && rec.path == path
+                && rec.sha == local_sha
+                && rec.bytes == local_bytes
+        })
+    }
+
+    /// Refuse unattended uploads when the active account does not match or the
+    /// observed local file matches another account's save in a shared folder.
+    pub(crate) fn verify_upload_ownership(
+        &self,
+        owner: u64,
+        app_id: AppId,
+        scope: &str,
+        cloud_name: &str,
+        path: &Path,
+        local_sha: &str,
+        local_bytes: u64,
+    ) -> Result<(), &'static str> {
+        if owner == 0
+            || owner != self.active_owner
+            || app_id == 0
+            || cloud_name.is_empty()
+            || !valid_sha(scope)
+            || !valid_sha(local_sha)
+        {
+            return Err(PAUSED);
+        }
+        if self.is_foreign_local_save(owner, app_id, path, local_sha, local_bytes) {
+            return Err(PAUSED);
+        }
+        if let Some(existing) = self.lookup(owner, app_id, scope, cloud_name)
+            && existing.path != path
+        {
+            return Err(PAUSED);
+        }
+        Ok(())
     }
 }
 
@@ -710,5 +1023,310 @@ mod cloud_ownership {
         // 3) Even if Card B were remounted at the same path with different bytes on the same filename,
         //    unreviewed_slot_matches refuses to retire Card A's pending upload.
         assert!(!proof_a.unreviewed_slot_matches(&scope_b, cloud_name, &save_a, Some(&"b".repeat(40)), 11));
+    }
+
+    #[test]
+    fn disabled_global_per_game_and_unsupported_apps_produce_zero_conflicts_and_zero_uploads() {
+        let supported = model::CloudConfig {
+            quota: 1024 * 1024,
+            max_files: 32,
+            save_files: vec![],
+        };
+        let auto_cloud_only = model::CloudConfig {
+            quota: 0,
+            max_files: 0,
+            save_files: vec![model::SaveRule {
+                root: "GameInstall".into(),
+                path: "saves".into(),
+                pattern: "*.sav".into(),
+                recursive: false,
+            }],
+        };
+        let empty_cfg = model::CloudConfig {
+            quota: 0,
+            max_files: 0,
+            save_files: vec![],
+        };
+
+        assert!(supports_cloud(Some(&supported)));
+        assert!(supports_cloud(Some(&auto_cloud_only)));
+        assert!(!supports_cloud(None));
+        assert!(!supports_cloud(Some(&empty_cfg)));
+
+        let mut guard = SyncScopeGuard::new(A, true, [42]);
+        assert_eq!(guard.owner(), A);
+
+        // Supported, globally enabled, not excluded -> allowed for Aurora.
+        let allowed_target = Target {
+            app_id: 9,
+            steam_id: A,
+            install_dir: PathBuf::from("game-9"),
+            steam_root: None,
+            config: Some(supported.clone()),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        assert_eq!(
+            guard.evaluate(A, 9, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::AllowAurora
+        );
+        assert!(guard.guard_sync(&allowed_target, SyncAuthority::Aurora).is_ok());
+
+        // Per-game disabled -> quiet skip with zero conflicts, zero errors, zero uploads, no prompt.
+        let disabled_app_target = Target {
+            app_id: 42,
+            ..allowed_target.clone()
+        };
+        assert_eq!(
+            guard.evaluate(A, 42, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::AppDisabled)
+        );
+        let skipped = guard
+            .guard_sync(&disabled_app_target, SyncAuthority::Aurora)
+            .unwrap_err();
+        assert_eq!(skipped.app_id, 42);
+        assert!(skipped.conflicts.is_empty());
+        assert!(skipped.errors.is_empty());
+        assert!(skipped.review.is_none());
+        assert!(!skipped.review_changed);
+        assert_eq!((skipped.uploaded, skipped.downloaded), (0, 0));
+
+        // Unsupported app (config None or zero quota/max_files/save_files) -> quiet skip.
+        for cfg in [None, Some(empty_cfg)] {
+            let unsupported_target = Target {
+                app_id: 99,
+                config: cfg.clone(),
+                ..allowed_target.clone()
+            };
+            assert_eq!(
+                guard.evaluate(A, 99, cfg.as_ref(), SyncAuthority::Aurora),
+                ScopeDecision::Skip(SkipReason::UnsupportedByApp)
+            );
+            let quiet = guard
+                .guard_sync(&unsupported_target, SyncAuthority::Aurora)
+                .unwrap_err();
+            assert_eq!(quiet.app_id, 99);
+            assert!(quiet.conflicts.is_empty() && quiet.errors.is_empty() && quiet.review.is_none());
+            assert_eq!((quiet.uploaded, quiet.downloaded), (0, 0));
+        }
+
+        // Global cloud sync disabled -> quiet skip even for supported, non-excluded games.
+        guard.set_global_enabled(false);
+        assert_eq!(
+            guard.evaluate(A, 9, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::GlobalDisabled)
+        );
+        let global_quiet = guard
+            .guard_sync(&allowed_target, SyncAuthority::Aurora)
+            .unwrap_err();
+        assert!(global_quiet.conflicts.is_empty() && global_quiet.errors.is_empty());
+        assert_eq!((global_quiet.uploaded, global_quiet.downloaded), (0, 0));
+
+        // Re-enabling global sync preserves per-game exclusions; toggling per-game works cleanly.
+        guard.set_global_enabled(true);
+        assert_eq!(
+            guard.evaluate(A, 42, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::AppDisabled)
+        );
+        guard.set_app_disabled(42, false);
+        assert_eq!(
+            guard.evaluate(A, 42, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::AllowAurora
+        );
+        guard.set_app_disabled(42, true);
+        assert_eq!(
+            guard.evaluate(A, 42, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::AppDisabled)
+        );
+    }
+
+    #[test]
+    fn official_steam_handoff_enforces_single_authority_and_account_switch_isolates_state() {
+        let supported = model::CloudConfig {
+            quota: 4096,
+            max_files: 16,
+            save_files: vec![],
+        };
+        let mut guard = SyncScopeGuard::new(A, true, []);
+        let target_a = Target {
+            app_id: 440,
+            steam_id: A,
+            install_dir: PathBuf::from("games/tf2"),
+            steam_root: None,
+            config: Some(supported.clone()),
+            cell_id: 0,
+            prefix_user: None,
+        };
+
+        // Explicit handoff launch -> official Steam is sole authority; Aurora skips quietly.
+        assert_eq!(
+            guard.evaluate(A, 440, Some(&supported), SyncAuthority::OfficialSteamHandoff),
+            ScopeDecision::Skip(SkipReason::OfficialSteamAuthority)
+        );
+        let handoff_report = guard
+            .guard_sync(&target_a, SyncAuthority::OfficialSteamHandoff)
+            .unwrap_err();
+        assert!(handoff_report.conflicts.is_empty() && handoff_report.errors.is_empty());
+        assert_eq!((handoff_report.uploaded, handoff_report.downloaded), (0, 0));
+
+        // Active handoff lease blocks concurrent Aurora pre/post/background sync for app 440,
+        // without blocking an unrelated Aurora-launched app (app 570).
+        guard.begin_official_handoff(440);
+        assert!(guard.is_official_handoff(440));
+        assert!(!guard.is_official_handoff(570));
+        assert_eq!(
+            guard.evaluate(A, 440, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::OfficialSteamAuthority)
+        );
+        assert_eq!(
+            guard.evaluate(A, 570, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::AllowAurora
+        );
+
+        // Releasing the handoff restores Aurora authority for subsequent non-handoff launches.
+        guard.end_official_handoff(440);
+        assert!(!guard.is_official_handoff(440));
+        assert_eq!(
+            guard.evaluate(A, 440, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::AllowAurora
+        );
+
+        // Wrong owner or zero identity is always refused.
+        assert_eq!(
+            guard.evaluate(B, 440, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::InvalidIdentity)
+        );
+        assert_eq!(
+            guard.evaluate(0, 440, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::InvalidIdentity)
+        );
+        assert_eq!(
+            guard.evaluate(A, 0, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::InvalidIdentity)
+        );
+
+        // Switching accounts clears previous handoff leases and applies Account B's scope.
+        guard.begin_official_handoff(440);
+        guard.switch_account(B, true, [570]);
+        assert_eq!(guard.owner(), B);
+        assert!(!guard.is_official_handoff(440));
+        assert_eq!(
+            guard.evaluate(A, 440, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::InvalidIdentity)
+        );
+        assert_eq!(
+            guard.evaluate(B, 440, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::AllowAurora
+        );
+        assert_eq!(
+            guard.evaluate(B, 570, Some(&supported), SyncAuthority::Aurora),
+            ScopeDecision::Skip(SkipReason::AppDisabled)
+        );
+    }
+
+    #[test]
+    fn account_switch_isolates_ownership_records_timestamps_and_hashes_in_shared_folder() {
+        let scope_a = "1".repeat(40);
+        let scope_b = "2".repeat(40);
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let shared_path = PathBuf::from("common/Game/saves/slot1.sav");
+        let slot_name = "%GameInstall%saves/slot1.sav";
+
+        // Account A and Account B share the same low 32-bit account ID (71) and same install folder.
+        let mut ledger = AccountSaveLedger::new(A);
+        assert_eq!(ledger.active_owner(), A);
+        ledger
+            .record(
+                A,
+                42,
+                &scope_a,
+                slot_name,
+                SaveOwnershipRecord {
+                    path: shared_path.clone(),
+                    sha: sha_a.clone(),
+                    bytes: 128,
+                    local_time: 1_700_000_100,
+                    cloud_time: Some(1_700_000_090),
+                },
+            )
+            .unwrap();
+        assert!(
+            ledger
+                .verify_upload_ownership(A, 42, &scope_a, slot_name, &shared_path, &sha_a, 128)
+                .is_ok()
+        );
+        // Cannot record for Account B while Account A is active.
+        assert_eq!(
+            ledger.record(
+                B,
+                42,
+                &scope_b,
+                slot_name,
+                SaveOwnershipRecord {
+                    path: shared_path.clone(),
+                    sha: sha_b.clone(),
+                    bytes: 256,
+                    local_time: 1_700_000_200,
+                    cloud_time: None,
+                },
+            ),
+            Err(PAUSED)
+        );
+
+        // Switch to Account B: Account A's timestamps/hashes are invisible to Account B.
+        ledger.switch_account(B);
+        assert_eq!(ledger.active_owner(), B);
+        assert!(ledger.lookup(A, 42, &scope_a, slot_name).is_none());
+        assert!(ledger.lookup(B, 42, &scope_a, slot_name).is_none());
+        assert!(ledger.lookup(B, 42, &scope_b, slot_name).is_none());
+
+        // Account A's local save still sitting in the shared directory is flagged as foreign
+        // for Account B and cannot be silently uploaded as Account B's cloud state.
+        assert!(ledger.is_foreign_local_save(B, 42, &shared_path, &sha_a, 128));
+        assert_eq!(
+            ledger.verify_upload_ownership(B, 42, &scope_b, slot_name, &shared_path, &sha_a, 128),
+            Err(PAUSED)
+        );
+
+        // Account B's own distinct save is permitted and tracked independently from Account A.
+        assert!(!ledger.is_foreign_local_save(B, 42, &shared_path, &sha_b, 256));
+        assert!(
+            ledger
+                .verify_upload_ownership(B, 42, &scope_b, slot_name, &shared_path, &sha_b, 256)
+                .is_ok()
+        );
+        ledger
+            .record(
+                B,
+                42,
+                &scope_b,
+                slot_name,
+                SaveOwnershipRecord {
+                    path: shared_path.clone(),
+                    sha: sha_b.clone(),
+                    bytes: 256,
+                    local_time: 1_700_000_500,
+                    cloud_time: Some(1_700_000_500),
+                },
+            )
+            .unwrap();
+        let rec_b = ledger.lookup(B, 42, &scope_b, slot_name).unwrap();
+        assert_eq!(rec_b.sha, sha_b);
+        assert_eq!(rec_b.local_time, 1_700_000_500);
+        assert_eq!(rec_b.cloud_time, Some(1_700_000_500));
+
+        // Switching back to Account A restores A's isolated record untouched.
+        ledger.switch_account(A);
+        let rec_a = ledger.lookup(A, 42, &scope_a, slot_name).unwrap();
+        assert_eq!(rec_a.sha, sha_a);
+        assert_eq!(rec_a.local_time, 1_700_000_100);
+        assert_eq!(rec_a.cloud_time, Some(1_700_000_090));
+        // Account B's newly written save is now foreign to Account A.
+        assert!(ledger.is_foreign_local_save(A, 42, &shared_path, &sha_b, 256));
+        assert_eq!(
+            ledger.verify_upload_ownership(A, 42, &scope_a, slot_name, &shared_path, &sha_b, 256),
+            Err(PAUSED)
+        );
     }
 }

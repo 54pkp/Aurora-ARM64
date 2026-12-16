@@ -136,8 +136,31 @@ mod grants {
         None
     }
 
+    pub(crate) fn is_npu_plugin(name: &str) -> bool {
+        name.eq_ignore_ascii_case("Odin3 NPU Power")
+            || name.to_ascii_lowercase().contains("npu")
+    }
+
+    pub(crate) fn is_forbidden_npu_method(method: &str) -> bool {
+        method.to_ascii_lowercase().contains("npu")
+            || method.eq_ignore_ascii_case("set_vela_service_enabled")
+    }
+
     impl Scope {
         pub(crate) fn allowed(&self, _method: &str, _args: &[Value]) -> bool {
+            false
+        }
+        pub(crate) fn matches_binding(&self, _owner: u64, _plugin: &Plugin, _code: &str) -> bool {
+            false
+        }
+        pub(crate) fn allowed_verified(
+            &self,
+            _owner: u64,
+            _plugin: &Plugin,
+            _code: &str,
+            _method: &str,
+            _args: &[Value],
+        ) -> bool {
             false
         }
         pub(crate) fn bindable(&self, _method: &str, _args: &[Value]) -> bool {
