@@ -3863,3 +3863,4 @@
 "Saved performance profiles could not be read. Defaults were restored." = "已保存的性能配置无法读取，已安全恢复默认设置。"
 "Applies on next game launch ({n} runtime overrides). Auto-HDR and NPU power settings stay untouched." = "将在下次启动游戏时生效（{n} 项运行时环境变量）。不会改动 Auto-HDR 或 NPU 功耗设置。"
 "Default profile active. Auto-HDR, frame generation, and NPU power settings stay untouched." = "当前使用默认配置。不会改动 Auto-HDR、帧生成或 NPU 功耗设置。"
+"Remember me" = "记住我"

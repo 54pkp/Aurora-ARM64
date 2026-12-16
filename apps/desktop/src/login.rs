@@ -9,8 +9,100 @@ use client::{Command, Guard, state::Phase};
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ui::{Theme, icons, widgets as w};
 
+/// Zeroize a transient secret string in place before releasing its buffer.
+pub(crate) fn wipe_secret(secret: &mut String) {
+    let mut bytes = std::mem::take(secret).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(bytes.as_slice());
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Scrub JWT-shaped tokens and secret key-value fields from runtime error text
+/// so passwords, guard blobs, or refresh/access tokens are never echoed.
+pub(crate) fn sanitize_error_text(message: &str) -> String {
+    const SECRET_PREFIXES: &[&str] = &[
+        "authorization: bearer ",
+        "authorization:",
+        "refresh_token=",
+        "access_token=",
+        "guard_data=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "bearer ",
+    ];
+
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < message.len() {
+        let rest = &message[i..];
+        let prev_alpha = message[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphabetic());
+
+        // Redact JWT tokens (`eyJ<header>.<payload>.<sig>`).
+        if !prev_alpha && rest.starts_with("eyJ") {
+            let run_len = rest
+                .char_indices()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=')))
+                .map_or(rest.len(), |(idx, _)| idx);
+            let candidate = &rest[..run_len];
+            let mut parts = candidate.split('.');
+            let is_jwt = matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(h), Some(p), Some(s), None) if h.len() >= 4 && p.len() >= 4 && s.len() >= 4
+            );
+            if is_jwt {
+                out.push_str("[REDACTED]");
+                i += run_len;
+                continue;
+            }
+        }
+
+        // Redact key-value or bearer secrets.
+        if !prev_alpha
+            && let Some(prefix) = SECRET_PREFIXES.iter().copied().find(|p| starts_with_ignore_ascii_case(rest, p))
+        {
+            let after = &rest[prefix.len()..];
+            let val_len = after
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''))
+                .map_or(after.len(), |(idx, _)| idx);
+            if val_len > 0 {
+                out.push_str(&rest[..prefix.len()]);
+                out.push_str("[REDACTED]");
+                i += prefix.len() + val_len;
+                continue;
+            }
+        }
+
+        let Some(ch) = rest.chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn redact_known_secrets(message: &str, secrets: &[&str]) -> String {
+    let mut out = sanitize_error_text(message);
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if trimmed.chars().count() >= 4 && out.contains(trimmed) {
+            out = out.replace(trimmed, "[REDACTED]");
+        }
+    }
+    out
+}
+
 /// Format only at display time. QR recovery and retry logic need the original error.
 pub(crate) fn login_error_text(message: &str) -> String {
+    let sanitized = sanitize_error_text(message);
+    let message = sanitized.as_str();
     if let Some(account) = message.strip_prefix("No saved login for ") {
         return t!("No saved login for {account}", account = account);
     }
@@ -177,13 +269,85 @@ pub struct LoginForm {
     pub(crate) saved_first_row: usize,
     offline_link: bool,
     pub(crate) bp_forget_confirm: Option<(String, u64, f64)>,
+    /// User unchecked "Remember me": persist zero credentials or offline cache for this sign-in.
+    pub(crate) forget_after_login: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RememberAction {
+    None,
+    PurgeAndMarkEphemeral,
+    MarkPersistent,
 }
 
 impl LoginForm {
+    pub(crate) fn remember_me(&self) -> bool {
+        !self.forget_after_login
+    }
+
+    pub(crate) fn set_remember_me(&mut self, remember: bool) {
+        self.forget_after_login = !remember;
+    }
+
+    pub(crate) fn toggle_remember_me(&mut self) {
+        self.forget_after_login = !self.forget_after_login;
+    }
+
+    pub(crate) fn set_splash_offline_ready(&mut self, ready: bool) {
+        self.splash_offline_ready = ready && !self.loading_offline && self.signing_in.is_some();
+    }
+
+    pub(crate) fn remember_action_for(&self, event: &client::Event) -> RememberAction {
+        let client::Event::LoggedIn { steam_id, .. } = event else {
+            return RememberAction::None;
+        };
+        if *steam_id == 0 {
+            return RememberAction::None;
+        }
+        if self.forget_after_login && self.signing_in.is_none() {
+            RememberAction::PurgeAndMarkEphemeral
+        } else if self.submitted || self.qr.active() || self.signing_in.is_some() {
+            RememberAction::MarkPersistent
+        } else {
+            RememberAction::None
+        }
+    }
+
     /// Called before any state, extension, preference or toast sees the event.
     /// The engine sends LoginCancelled before authentication or LoggedOut
     /// if login won the race. Neither path should open the previous account.
     pub(crate) fn admit_event(&mut self, event: &client::Event) -> bool {
+        if !self.admit_event_core(event) {
+            return false;
+        }
+        let action = self.remember_action_for(event);
+        if matches!(
+            event,
+            client::Event::LoggedIn { .. } | client::Event::LoginCancelled | client::Event::LoggedOut { .. }
+        ) {
+            wipe_secret(&mut self.password);
+            wipe_secret(&mut self.code);
+        }
+        #[cfg(not(test))]
+        if let client::Event::LoggedIn { steam_id, account } = event {
+            match action {
+                RememberAction::PurgeAndMarkEphemeral => {
+                    client::offline::mark_ephemeral(*steam_id);
+                    client::store::remove(account);
+                    let _ = client::offline::purge_account(*steam_id);
+                }
+                RememberAction::MarkPersistent => {
+                    client::offline::clear_ephemeral(*steam_id);
+                }
+                RememberAction::None => {}
+            }
+        }
+        #[cfg(test)]
+        let _ = action;
+        true
+    }
+
+    fn admit_event_core(&mut self, event: &client::Event) -> bool {
         use client::Event;
         if self.cancelling || matches!(self.offline_once, OfflineOnce::Picker | OfflineOnce::Starting) {
             // Local file operations can finish independently of sign-in.
@@ -222,9 +386,10 @@ impl LoginForm {
         }
         match event {
             Event::LoginCancelled => false,
-            // Auth polling can also supply a replacement challenge for a form login.
+            // Only an active QR session may accept challenge updates; a stale QR
+            // challenge must never overwrite an in-flight password submission.
             Event::QrChallenge { .. } => {
-                (self.qr.active() || self.submitted) && self.signing_in.is_none() && self.connection_error.is_none()
+                self.qr.active() && !self.submitted && self.signing_in.is_none() && self.connection_error.is_none()
             }
             // Auto-login, Retry and remembered offline mode use the regular
             // saved path. Check those results before State::apply too.
@@ -252,6 +417,9 @@ impl LoginForm {
         if self.cancelling || self.signing_in.is_some() || self.offline_once.protected() {
             return None;
         }
+        wipe_secret(&mut self.password);
+        wipe_secret(&mut self.code);
+        self.forget_after_login = false;
         self.bp_forget_confirm = None;
         self.signing_in = Some(account.clone());
         self.submitted = true;
@@ -283,6 +451,8 @@ impl LoginForm {
         if !self.can_start_offline_now() {
             return None;
         }
+        wipe_secret(&mut self.password);
+        wipe_secret(&mut self.code);
         let account = self.signing_in.clone()?;
         self.loading_offline = true;
         self.splash_offline_ready = false;
@@ -298,12 +468,16 @@ impl LoginForm {
     }
 
     pub(crate) fn cancel_login(&mut self) -> Command {
+        wipe_secret(&mut self.password);
+        wipe_secret(&mut self.code);
         // Do not immediately request another QR challenge after cancelling Guard.
         *self = Self {
             account: std::mem::take(&mut self.account),
             adding: self.adding,
             cancelling: true,
             saved_focus: self.saved_focus,
+            osk_manual: self.osk_manual,
+            forget_after_login: self.forget_after_login,
             offline_once: if self.offline_once.protected() { OfflineOnce::Cancelling } else { OfflineOnce::Normal },
             qr: if self.signing_in.is_none() { LoginQr::Failed(QrFailure::Cancelled) } else { LoginQr::Idle },
             ..Default::default()
@@ -316,6 +490,8 @@ impl LoginForm {
             return None;
         }
         let pending = self.qr.active() || self.submitted;
+        wipe_secret(&mut self.password);
+        wipe_secret(&mut self.code);
         *self = Self { cancelling: pending, ..Default::default() };
         pending.then_some(Command::CancelLogin)
     }
@@ -329,7 +505,7 @@ impl LoginForm {
         match (&self.qr, phase, retry) {
             (LoginQr::Idle, Phase::LoggedOut, false)
             | (LoginQr::Failed(_), Phase::LoggedOut, true)
-            | (LoginQr::Unreadable, Phase::Qr(_), true) => {
+            | (LoginQr::Unreadable, Phase::Qr(_) | Phase::LoggedOut, true) => {
                 self.qr = LoginQr::Waiting;
                 Some(Command::LoginQr)
             }
@@ -351,12 +527,16 @@ impl LoginForm {
     }
 
     pub fn on_failed(&mut self, msg: &str, has_saved: bool) {
-        self.code.clear();
+        let redacted = redact_known_secrets(msg, &[&self.password, &self.code]);
+        wipe_secret(&mut self.code);
+        if self.submitted || self.signing_in.is_some() || self.offline_once.protected() {
+            wipe_secret(&mut self.password);
+        }
         self.qr = LoginQr::Idle;
         if self.offline_once.protected() {
             self.offline_once = OfflineOnce::Picker;
         } else if self.submitted {
-            self.password_error = Some(msg.to_string());
+            self.password_error = Some(redacted);
         } else {
             self.qr = LoginQr::Failed(qr_failure(Some(msg), has_saved));
         }
@@ -368,6 +548,8 @@ impl LoginForm {
     }
 
     pub(crate) fn open_add_account(&mut self) {
+        wipe_secret(&mut self.password);
+        wipe_secret(&mut self.code);
         // A failed saved sign-in must not leave a QR failure or password error
         // on a newly opened form.
         *self = Self {
@@ -476,6 +658,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
             if let Some(cmd) = app.login.back_to_saved() {
                 app.client.send(cmd);
             }
+            true
+        } else if show_form && app.login.submitted {
+            app.client.send(app.login.cancel_login());
             true
         } else {
             false
@@ -667,6 +852,60 @@ fn saved_picker_rejects_simultaneous_actions_and_restored_focus() {
     assert!(matches!(single_pick(vec![first()], false), Some(SavedPick::Login(owner, 1)) if owner == "first"));
 }
 
+pub(crate) fn isolate_forgotten_account(
+    form: &mut LoginForm,
+    auto_login: &mut Option<String>,
+    wants_offline: &mut bool,
+    last_error: &mut Option<String>,
+    account: &str,
+    owner: u64,
+    remaining_saved: usize,
+) {
+    wipe_secret(&mut form.password);
+    wipe_secret(&mut form.code);
+    form.bp_forget_confirm = None;
+    if form.saved_focus == Some(owner) {
+        form.saved_focus = None;
+    }
+    if form.connection_error.as_ref().is_some_and(|e| e.account.eq_ignore_ascii_case(account)) {
+        form.connection_error = None;
+    }
+    if auto_login.as_deref().is_some_and(|saved| saved.eq_ignore_ascii_case(account)) {
+        *auto_login = None;
+        *wants_offline = false;
+    }
+    *last_error = None;
+    if remaining_saved == 0 {
+        form.offline_once = OfflineOnce::Normal;
+        form.saved_first_row = 0;
+        form.adding = false;
+    }
+}
+
+pub(crate) fn forget_saved_account(app: &mut SteamApp, account: &str, owner: u64) {
+    client::store::remove(account);
+    app.saved = client::store::load();
+    if owner != 0 {
+        client::offline::clear_ephemeral(owner);
+        let aliased = app
+            .saved
+            .iter()
+            .any(|a| model::steam_id_to_account(a.steam_id) == model::steam_id_to_account(owner));
+        if !aliased {
+            let _ = client::offline::purge_account(owner);
+        }
+    }
+    isolate_forgotten_account(
+        &mut app.login,
+        &mut app.prefs.auto_login,
+        &mut app.prefs.wants_offline,
+        &mut app.state.last_error,
+        account,
+        owner,
+        app.saved.len(),
+    );
+}
+
 /// Saved accounts as avatar tiles, like Steam's account switcher.
 fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let offline = app.login.offline_picker();
@@ -759,14 +998,17 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         .filter(|pick| pick.owns_row(app.saved.iter().map(|a| (a.account_name.as_str(), a.steam_id))));
     match pick {
         Some(SavedPick::Login(account, owner)) => {
-            if let Some(cmd) = app.login.begin_saved(account, owner, app.prefs.auto_login.as_deref(), app.prefs.wants_offline) {
+            if let Some(cmd) = app.login.begin_saved(account.clone(), owner, app.prefs.auto_login.as_deref(), app.prefs.wants_offline) {
+                let offline_ready = !app.login.loading_offline
+                    && client::offline::inspect_account_for(owner, &account).is_ok();
+                app.login.set_splash_offline_ready(offline_ready);
                 app.state.last_error = None;
                 app.client.send(cmd);
             }
         }
-        Some(SavedPick::Forget(account, _)) => {
-            client::store::remove(&account);
-            app.saved = client::store::load();
+        Some(SavedPick::Forget(account, owner)) => {
+            forget_saved_account(app, &account, owner);
+            ui.ctx().request_repaint();
         }
         Some(SavedPick::Add) => {
             app.login.open_add_account();
@@ -855,7 +1097,12 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 12.5, t.danger)).wrap());
                 }
-                ui.add_space(if osk_open { 12.0 } else { 18.0 });
+                ui.add_space(if osk_open { 6.0 } else { 10.0 });
+                let mut remember = app.login.remember_me();
+                if ui.checkbox(&mut remember, w::text(t!("Remember me"), 13.0, t.text_dim)).changed() {
+                    app.login.set_remember_me(remember);
+                }
+                ui.add_space(if osk_open { 8.0 } else { 12.0 });
                 let ready = !app.login.account.trim().is_empty() && !app.login.password.is_empty();
                 let label = if busy { t!("Signing in…") } else { t!("Sign in") };
                 let clicked = ui
@@ -917,7 +1164,9 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                 if w::button(ui, t, Some(icons::REFRESH), t!("Get a new code"), w::Kind::Secondary, w::Size::Sm).clicked()
                     && let Some(cmd) = app.login.request_qr(phase, true)
                 {
+                    app.state.last_error = None;
                     app.client.send(cmd);
+                    ui.ctx().request_repaint();
                 }
             } else if app.login.qr.visible(phase) {
                 ui.add(egui::Label::new(w::text(t!("Use the Steam Mobile App to sign in with a QR code"), 12.0, t.text_dim)).wrap());
@@ -1556,5 +1805,141 @@ mod tests {
         assert!(!form.splash_offline_ready);
         assert!(!form.can_start_offline_now());
         assert!(form.start_offline_now().is_none());
+    }
+
+    #[test]
+    fn login_errors_never_echo_passwords_guard_codes_or_tokens() {
+        let jwt = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiI3NjU2MTE5ODAwMDAwMDAwMSJ9.signature_bytes_99";
+        let err = login_error_text(&format!("http: refresh_token={jwt}&other=ok"));
+        assert!(!err.contains(jwt), "JWT leaked: {err}");
+        assert!(!err.contains("signature_bytes_99"), "JWT sig leaked: {err}");
+        assert!(err.contains("[REDACTED]"));
+
+        let bearer = login_error_text("websocket: Authorization: Bearer secretTok12345 failed");
+        assert!(!bearer.contains("secretTok12345"));
+        assert!(bearer.contains("[REDACTED]"));
+
+        let pw_err = login_error_text("could not encrypt password: password=MySecretPass!9");
+        assert!(!pw_err.contains("MySecretPass!9"));
+        assert!(pw_err.contains("[REDACTED]"));
+
+        let mut form = LoginForm {
+            account: "alice".into(),
+            password: "MySecretPass!9".into(),
+            code: "ZXCVB".into(),
+            submitted: true,
+            ..Default::default()
+        };
+        form.on_failed("rejected MySecretPass!9 and ZXCVB", true);
+        let stored = form.password_error.as_deref().unwrap_or_default();
+        assert!(!stored.contains("MySecretPass!9"));
+        assert!(!stored.contains("ZXCVB"));
+        assert!(stored.contains("[REDACTED]"));
+        assert!(form.password.is_empty());
+        assert!(form.code.is_empty());
+    }
+
+    #[test]
+    fn stale_qr_challenge_cannot_hijack_submitted_password_login_and_expired_qr_refreshes_cleanly() {
+        let mut form = LoginForm {
+            account: "alice".into(),
+            password: "MySecretPass!9".into(),
+            ..Default::default()
+        };
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, false), Some(Command::LoginQr)));
+        assert!(form.admit_event(&client::Event::QrChallenge { url: "https://s.team/q/1/abc".into() }));
+        form.receive_qr("https://s.team/q/1/abc");
+        assert!(form.qr.visible(&Phase::Qr("https://s.team/q/1/abc".into())));
+
+        // Submitting password takes ownership; late QR challenges from the old poll are dropped.
+        let _ = form.submit_password();
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: "https://s.team/q/1/stale".into() }));
+
+        // Password fails -> QR resets to Idle and can request a fresh code, then expire and refresh cleanly.
+        form.on_failed("Incorrect account name or password", true);
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, false), Some(Command::LoginQr)));
+        form.on_failed("The login session expired, try again", true);
+        assert_eq!(form.qr.failure(), Some(QrFailure::Expired));
+        assert!(form.request_qr(&Phase::LoggedOut, false).is_none());
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+        assert!(form.admit_event(&client::Event::QrChallenge { url: "https://s.team/q/1/fresh".into() }));
+    }
+
+    #[test]
+    fn refusing_remember_me_requests_ephemeral_purge_and_survives_cancel_and_reconnect() {
+        use client::Event;
+        let mut form = LoginForm {
+            account: "alice".into(),
+            password: "MySecretPass!9".into(),
+            ..Default::default()
+        };
+        assert!(form.remember_me());
+        form.set_remember_me(false);
+        assert!(!form.remember_me());
+
+        // Cancelling Guard keeps the user's "Remember me = false" choice and wipes secrets.
+        let _ = form.submit_password();
+        let _ = form.cancel_login();
+        assert!(!form.remember_me());
+        assert!(form.password.is_empty() && form.code.is_empty());
+        assert!(form.admit_event(&Event::LoginCancelled));
+
+        // Completing login with Remember me = false requests immediate credential & cache purge.
+        form.password = "MySecretPass!9".into();
+        let _ = form.submit_password();
+        let logged_in = Event::LoggedIn { steam_id: 76561198000000001, account: "alice".into() };
+        assert_eq!(form.remember_action_for(&logged_in), RememberAction::PurgeAndMarkEphemeral);
+        assert!(form.admit_event(&logged_in));
+
+        // After LoginForm resets to Default on LoggedIn, a later reconnect does NOT re-enable persistence.
+        let idle = LoginForm::default();
+        assert_eq!(idle.remember_action_for(&logged_in), RememberAction::None);
+
+        // A new explicit login with Remember me = true restores persistent mode.
+        let mut next = LoginForm { account: "alice".into(), password: "MySecretPass!9".into(), ..Default::default() };
+        let _ = next.submit_password();
+        assert_eq!(next.remember_action_for(&logged_in), RememberAction::MarkPersistent);
+    }
+
+    #[test]
+    fn forgetting_account_isolates_prefs_focus_errors_and_secrets() {
+        let mut form = LoginForm {
+            password: "MySecretPass!9".into(),
+            code: "ABCDE".into(),
+            saved_focus: Some(11),
+            saved_first_row: 2,
+            adding: true,
+            offline_once: OfflineOnce::Picker,
+            bp_forget_confirm: Some(("alice".into(), 11, 9.0)),
+            connection_error: Some(crate::offline_ui::ConnectionError {
+                account: "Alice".into(),
+                message: "offline".into(),
+                offline_ready: true,
+            }),
+            ..Default::default()
+        };
+        let mut auto_login = Some("ALICE".into());
+        let mut wants_offline = true;
+        let mut last_error = Some("No offline data for this account".into());
+
+        // Removing another account leaves Bob's auto_login intact, but removing Alice clears Alice's state.
+        let mut bob_auto = Some("bob".into());
+        let mut bob_offline = true;
+        isolate_forgotten_account(&mut form, &mut bob_auto, &mut bob_offline, &mut last_error, "alice", 11, 1);
+        assert_eq!(bob_auto.as_deref(), Some("bob"));
+        assert!(bob_offline);
+        assert!(form.password.is_empty() && form.code.is_empty());
+        assert!(form.bp_forget_confirm.is_none());
+        assert!(form.saved_focus.is_none());
+        assert!(form.connection_error.is_none());
+        assert!(last_error.is_none());
+
+        // Removing the matching auto_login account (and last saved account) clears auto_login, wants_offline, and picker state.
+        isolate_forgotten_account(&mut form, &mut auto_login, &mut wants_offline, &mut last_error, "alice", 11, 0);
+        assert!(auto_login.is_none());
+        assert!(!wants_offline);
+        assert_eq!(form.offline_once, OfflineOnce::Normal);
+        assert_eq!(form.saved_first_row, 0);
+        assert!(!form.adding);
     }
 }

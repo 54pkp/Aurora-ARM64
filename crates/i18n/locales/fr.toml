@@ -3893,3 +3893,4 @@
 "Saved performance profiles could not be read. Defaults were restored." = "Saved performance profiles could not be read. Defaults were restored."
 "Applies on next game launch ({n} runtime overrides). Auto-HDR and NPU power settings stay untouched." = "Applies on next game launch ({n} runtime overrides). Auto-HDR and NPU power settings stay untouched."
 "Default profile active. Auto-HDR, frame generation, and NPU power settings stay untouched." = "Default profile active. Auto-HDR, frame generation, and NPU power settings stay untouched."
+"Remember me" = "Remember me"

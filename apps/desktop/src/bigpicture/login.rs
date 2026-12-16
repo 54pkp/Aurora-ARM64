@@ -61,6 +61,9 @@ fn err_auto_id() -> Id {
 fn splash_cancel_id() -> Id {
     Id::unique("bp-login-splash-cancel")
 }
+fn splash_offline_id() -> Id {
+    Id::unique("bp-login-splash-offline")
+}
 fn saved_tile_id(owner: Option<u64>, offline: bool) -> Id {
     Id::unique(("bp-login-saved", owner, offline))
 }
@@ -125,6 +128,9 @@ fn form_password_id() -> Id {
 }
 fn form_eye_id() -> Id {
     Id::unique("bp-login-eye")
+}
+fn form_remember_id() -> Id {
+    Id::unique("bp-login-remember")
 }
 fn form_signin_id() -> Id {
     Id::unique("bp-login-signin")
@@ -343,6 +349,10 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 }
                 true
             }
+            LoginScreen::Form if app.login.submitted => {
+                app.client.send(app.login.cancel_login());
+                true
+            }
             LoginScreen::Saved => {
                 if app.login.bp_forget_confirm.take().is_none() && app.login.offline_picker() {
                     app.login.saved_focus = app.saved.iter()
@@ -360,6 +370,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         };
         if leaving {
             app.state.last_error = None;
+            bp.focus.current = None;
             bp.focus.pause_frame();
             ctx.request_repaint();
             return;
@@ -728,6 +739,9 @@ fn build_hints(screen: LoginScreen, f: &Frame) -> Vec<(Press, String)> {
         LoginScreen::Form if !f.app.saved.is_empty() => {
             hints.push((Press::B, t!("Back").into()));
         }
+        LoginScreen::Form if f.app.login.submitted => {
+            hints.push((Press::B, t!("Cancel").into()));
+        }
         _ => {}
     }
     hints
@@ -815,10 +829,10 @@ fn text_box(
     };
     p.rect_stroke(rect, paint::radius(r), Stroke::new(if active { 2.0 * s } else { 1.2 * s }, border_col), StrokeKind::Inside);
 
-    let shown_val = if masked {
-        "•".repeat(value.chars().count())
+    let shown_val: std::borrow::Cow<'_, str> = if masked {
+        std::borrow::Cow::Owned("•".repeat(value.chars().count()))
     } else {
-        value.to_string()
+        std::borrow::Cow::Borrowed(value)
     };
     let inner = rect.shrink2(vec2(18.0 * s, 10.0 * s));
     super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(21.0 * s), &f.t, f.now, active, caret, selected_all);
@@ -1074,7 +1088,12 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         let cancel = pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary);
         if let Some(cmd) = crate::login::guard_choice(&mut f.app.login, ready && (go || enter), cancel) {
             f.app.login.bp_osk_open = false;
+            if matches!(cmd, client::Command::CancelLogin) {
+                f.app.state.last_error = None;
+                bp.focus.current = None;
+            }
             f.app.client.send(cmd);
+            ui.ctx().request_repaint();
         }
         Some(guard_code_id())
     } else {
@@ -1082,7 +1101,10 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
         let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, 54.0 * s));
         if pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
+            f.app.state.last_error = None;
+            bp.focus.current = None;
             f.app.client.send(f.app.login.cancel_login());
+            ui.ctx().request_repaint();
         }
         Some(guard_cancel_id())
     }
@@ -1246,9 +1268,46 @@ fn connection_recovery_keeps_back_reachable_with_long_labels() {
 
 // ---------- 4. Signing-in splash ----------
 
+fn splash_action_layout(
+    view: Rect,
+    pad: f32,
+    s: f32,
+    y: f32,
+    offline_w: Option<f32>,
+    cancel_w: f32,
+) -> (Option<Rect>, Rect) {
+    let btn_h = 52.0 * s;
+    let max_w = (view.width() - 2.0 * pad).max(180.0 * s);
+    let Some(off_w) = offline_w else {
+        let cw = cancel_w.min(max_w);
+        return (None, Rect::from_min_size(pos2(view.center().x - cw * 0.5, y), vec2(cw, btn_h)));
+    };
+    let gap = 16.0 * s;
+    if off_w + gap + cancel_w <= max_w {
+        let total = off_w + gap + cancel_w;
+        let left = view.center().x - total * 0.5;
+        let off_r = Rect::from_min_size(pos2(left, y), vec2(off_w, btn_h));
+        let cancel_r = Rect::from_min_size(pos2(off_r.right() + gap, y), vec2(cancel_w, btn_h));
+        (Some(off_r), cancel_r)
+    } else {
+        let w = off_w.max(cancel_w).min(max_w);
+        let left = view.center().x - w * 0.5;
+        let off_r = Rect::from_min_size(pos2(left, y), vec2(w, btn_h));
+        let cancel_r = Rect::from_min_size(pos2(left, off_r.bottom() + 12.0 * s), vec2(w, btn_h));
+        (Some(off_r), cancel_r)
+    }
+}
+
 fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
-    // Avatar, label, progress bar and Cancel occupy at most 258 points.
-    f.s = f.s.min(f.view.height().max(1.0) / 282.0);
+    let can_offline = f.app.login.can_start_offline_now();
+    // Avatar, label, progress bar and action row occupy at most 258 points (322 if stacked).
+    let raw_s = f.s.min(f.view.height().max(1.0) / 282.0);
+    let offline_nat = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), raw_s).max(220.0 * raw_s));
+    let cancel_nat = paint::pill_width(ui, false, t!("Cancel"), raw_s).max(180.0 * raw_s);
+    let max_w = (f.view.width() - 2.0 * f.pad).max(180.0 * raw_s);
+    let stacked = offline_nat.is_some_and(|ow| ow + 16.0 * raw_s + cancel_nat > max_w);
+    let needed_h = if stacked { 346.0 } else { 282.0 };
+    f.s = f.s.min(f.view.height().max(1.0) / needed_h);
     let s = f.s;
     let p = ui.painter().clone();
     let who = f
@@ -1258,7 +1317,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
         .clone()
         .and_then(|a| f.app.saved.iter().find(|acc| acc.account_name == a).cloned());
     let cy = f.view.center().y;
-    let mut y = cy - 129.0 * s;
+    let mut y = cy - (if stacked { 161.0 } else { 129.0 }) * s;
 
     match &who {
         Some(acc) => {
@@ -1294,13 +1353,29 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     ui.ctx().request_repaint_after(Duration::from_millis(16));
     y += 38.0 * s;
 
+    let offline_w = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), s).max(220.0 * s));
     let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
-    let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, 52.0 * s));
-    if pill_btn(bp, ui, f, splash_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
+    let (offline_r, cancel_r) = splash_action_layout(f.view, f.pad, s, y, offline_w, cancel_w);
+    let offline_clicked = offline_r.is_some_and(|r| {
+        pill_btn(bp, ui, f, splash_offline_id(), r, Some(icons::PLUGS), t!("Start in offline mode"), Kind::Primary)
+    });
+    let cancel_clicked = pill_btn(bp, ui, f, splash_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary);
+    if cancel_clicked {
+        f.app.state.last_error = None;
+        bp.focus.current = None;
         f.app.client.send(f.app.login.cancel_login());
+        ui.ctx().request_repaint();
+    } else if offline_clicked
+        && !bp.focus.moved
+        && let Some(cmd) = f.app.login.start_offline_now()
+    {
+        f.app.state.last_error = None;
+        bp.focus.current = None;
+        f.app.client.send(cmd);
+        ui.ctx().request_repaint();
     }
 
-    Some(splash_cancel_id())
+    Some(if can_offline { splash_offline_id() } else { splash_cancel_id() })
 }
 
 // ---------- 5. Saved accounts picker ----------
@@ -1526,14 +1601,17 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             .as_ref()
             .is_some_and(|(a, id, expires)| a == &account && *id == owner && f.now < *expires);
         if confirmed {
-            client::store::remove(&account);
-            f.app.saved = client::store::load();
-            f.app.login.bp_forget_confirm = None;
+            crate::login::forget_saved_account(f.app, &account, owner);
+            bp.focus.current = None;
+            ui.ctx().request_repaint();
         } else {
             f.app.login.bp_forget_confirm = Some((account, owner, f.now + FORGET_CONFIRM_SECS));
         }
     } else if let Some(SavedPick::Login(account, owner)) = pick {
-        if let Some(cmd) = f.app.login.begin_saved(account, owner, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline) {
+        if let Some(cmd) = f.app.login.begin_saved(account.clone(), owner, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline) {
+            let offline_ready = !f.app.login.loading_offline
+                && client::offline::inspect_account_for(owner, &account).is_ok();
+            f.app.login.set_splash_offline_ready(offline_ready);
             f.app.state.last_error = None;
             f.app.client.send(cmd);
         }
@@ -1646,44 +1724,48 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let form_w = (total_w - qr_col_w - col_gap).max(360.0 * s);
     let left = f.view.center().x - total_w * 0.5;
     let right_x = left + form_w + col_gap;
-    let content_h = 430.0 * s;
+    let content_h = 404.0 * s;
     let top_y = if osk_open {
         f.view.top() + 14.0 * s
     } else {
-        (f.view.center().y - content_h * 0.5).max(f.view.top() + 20.0 * s)
+        (f.view.center().y - content_h * 0.5).max(f.view.top() + 12.0 * s)
     };
 
-    // Left column: account, password, sign in, keyboard toggle, saved accounts.
+    // Left column: account, password, remember me, sign in, keyboard toggle, saved accounts.
     let mut y = top_y;
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in"), w::font_bold(36.0 * s), f.t.text, form_w);
-    y += 52.0 * s;
+    y += 50.0 * s;
 
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in with account name"), w::font_medium(17.0 * s), f.t.text_dim, form_w);
-    y += 24.0 * s;
+    y += 22.0 * s;
     let acc_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 54.0 * s));
     let acc_active = f.app.login.osk_field != Some(LoginField::Password)
         && (osk_open || bp.focus.current == Some(form_account_id()));
-    let acc_val = f.app.login.account.clone();
-    let acc_caret = if acc_active { bp.osk.caret } else { acc_val.chars().count() };
-    let (acc_act, acc_foc) = text_box(bp, ui, f, form_account_id(), acc_r, &acc_val, t!("Account"), false, acc_active, acc_caret, acc_active && bp.osk.selected_all);
+    let (acc_act, acc_foc) = {
+        let fr: &Frame = &*f;
+        let acc_caret = if acc_active { bp.osk.caret } else { fr.app.login.account.chars().count() };
+        text_box(bp, ui, fr, form_account_id(), acc_r, &fr.app.login.account, t!("Account"), false, acc_active, acc_caret, acc_active && bp.osk.selected_all)
+    };
     if acc_act || (!osk_open && acc_foc && f.x) {
         f.app.login.osk_field = Some(LoginField::Account);
         f.app.login.bp_osk_open = true;
         bp.osk.reset_focus();
     }
-    y += 54.0 * s + 18.0 * s;
+    y += 54.0 * s + 12.0 * s;
 
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Password"), w::font_medium(17.0 * s), f.t.text_dim, form_w);
-    y += 24.0 * s;
+    y += 22.0 * s;
     let eye_w = 54.0 * s;
     let pass_r = Rect::from_min_size(pos2(left, y), vec2(form_w - eye_w - 10.0 * s, 54.0 * s));
     let eye_r = Rect::from_min_size(pos2(pass_r.right() + 10.0 * s, y), vec2(eye_w, 54.0 * s));
     let pass_active = f.app.login.osk_field == Some(LoginField::Password)
         && (osk_open || bp.focus.current == Some(form_password_id()));
     let show_pw = f.app.login.show_password;
-    let pass_val = f.app.login.password.clone();
-    let pass_caret = if pass_active { bp.osk.caret } else { pass_val.chars().count() };
-    let (pass_act, pass_foc) = text_box(bp, ui, f, form_password_id(), pass_r, &pass_val, t!("Password"), !show_pw, pass_active, pass_caret, pass_active && bp.osk.selected_all);
+    let (pass_act, pass_foc) = {
+        let fr: &Frame = &*f;
+        let pass_caret = if pass_active { bp.osk.caret } else { fr.app.login.password.chars().count() };
+        text_box(bp, ui, fr, form_password_id(), pass_r, &fr.app.login.password, t!("Password"), !show_pw, pass_active, pass_caret, pass_active && bp.osk.selected_all)
+    };
     if pass_act || (!osk_open && pass_foc && f.x) {
         f.app.login.osk_field = Some(LoginField::Password);
         f.app.login.bp_osk_open = true;
@@ -1693,23 +1775,42 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     if compact_btn(bp, ui, f, form_eye_id(), eye_r, Some(eye_icon), "", show_pw) {
         f.app.login.show_password = !f.app.login.show_password;
     }
-    y += 54.0 * s + 14.0 * s;
+    y += 54.0 * s + 10.0 * s;
+
+    let rem_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 32.0 * s));
+    let rem_hit = bp.focus.item(ui, form_remember_id(), rem_r, f.view, Place::Page);
+    let remember = f.app.login.remember_me();
+    p.rect_filled(rem_r, paint::radius(9.0 * s), w::mix(f.t.surface, f.t.raised, 0.25 + 0.5 * rem_hit.glow));
+    let box_r = Rect::from_center_size(pos2(rem_r.left() + 18.0 * s, rem_r.center().y), vec2(20.0 * s, 20.0 * s));
+    p.rect_filled(box_r, paint::radius(5.0 * s), if remember { f.t.accent } else { f.t.surface });
+    p.rect_stroke(box_r, paint::radius(5.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
+    if remember {
+        p.text(box_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(15.0 * s), f.t.on_accent);
+    }
+    paint::line(&p, pos2(box_r.right() + 12.0 * s, rem_r.center().y), Align2::LEFT_CENTER, t!("Remember me"), w::font_medium(16.0 * s), f.t.text_dim, (form_w - 48.0 * s).max(40.0));
+    if rem_hit.focused {
+        bp.focus.ring_around(rem_r, 9.0 * s);
+    }
+    if rem_hit.activated && !bp.focus.moved && !busy {
+        f.app.login.toggle_remember_me();
+    }
+    y += 32.0 * s + 8.0 * s;
 
     if let Some(e) = &f.app.login.password_error {
         paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), f.t.danger, form_w);
-        y += 28.0 * s;
+        y += 26.0 * s;
     } else {
-        y += 6.0 * s;
+        y += 4.0 * s;
     }
 
     let sign_label = if busy { t!("Signing in…") } else { t!("Sign in") };
-    let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 56.0 * s));
+    let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 52.0 * s));
     let sign_kind = if ready && !busy { Kind::Primary } else { Kind::Muted };
     if pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind) && ready && !busy {
         let cmd = f.app.login.submit_password();
         f.app.client.send(cmd);
     }
-    y += 56.0 * s + 16.0 * s;
+    y += 52.0 * s + 12.0 * s;
 
     // Secondary action row: Keyboard toggle + Saved accounts.
     let mut kbd_w = (paint::text_width(&p, t!("Keyboard"), w::font_semibold(17.0 * s)) + 38.0 * s).max(140.0 * s);
@@ -1732,6 +1833,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
                 f.app.client.send(cmd);
             }
             f.app.state.last_error = None;
+            bp.focus.current = None;
             ui.ctx().request_repaint();
             return None;
         }
@@ -1772,7 +1874,10 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         if compact_btn(bp, ui, f, form_qr_refresh_id(), ref_r, Some(icons::REFRESH), t!("Get a new code"), false)
             && !bp.focus.moved && let Some(cmd) = f.app.login.request_qr(phase, true)
         {
+            f.app.state.last_error = None;
+            bp.focus.current = None;
             f.app.client.send(cmd);
+            ui.ctx().request_repaint();
         }
     } else if f.app.login.qr.visible(phase) {
         paint::wrapped(
@@ -1791,4 +1896,68 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     } else {
         form_password_id()
     })
+}
+
+#[cfg(test)]
+mod login_focus_safety_tests {
+    use super::*;
+
+    #[test]
+    fn splash_offline_and_cancel_controls_stay_focusable_and_within_view() {
+        let ctx = egui::Context::default();
+        for (view, pad, s, y, off_w, cancel_w, move_dir) in [
+            (Rect::from_min_size(pos2(0.0, 0.0), vec2(772.0, 364.0)), 24.0, 1.0, 260.0, 240.0, 180.0, Dir::Right),
+            (Rect::from_min_size(pos2(0.0, 0.0), vec2(380.0, 364.0)), 24.0, 0.9, 220.0, 260.0, 180.0, Dir::Down),
+        ] {
+            let (Some(off_r), cancel_r) = splash_action_layout(view, pad, s, y, Some(off_w), cancel_w) else {
+                panic!("expected offline button rect");
+            };
+            assert!(view.contains_rect(off_r), "offline rect out of view: {off_r:?} not in {view:?}");
+            assert!(view.contains_rect(cancel_r), "cancel rect out of view: {cancel_r:?} not in {view:?}");
+            let mut focus = super::super::focus::Focus::default();
+            let ids = [splash_offline_id(), splash_cancel_id()];
+            for (dir, press, expected_focus, expected_selected) in [
+                (None, false, ids[0], None),
+                (Some(move_dir), false, ids[1], None),
+                (None, true, ids[1], Some(ids[1])),
+            ] {
+                let mut selected = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    focus.begin(ui, dir, press);
+                    if focus.item(ui, ids[0], off_r, view, Place::Page).activated {
+                        selected = Some(ids[0]);
+                    }
+                    if focus.item(ui, ids[1], cancel_r, view, Place::Page).activated {
+                        selected = Some(ids[1]);
+                    }
+                    focus.end(&ids, exit_bp_id());
+                });
+                output.textures_delta.clear();
+                assert_eq!(focus.current, Some(expected_focus));
+                assert_eq!(selected, expected_selected);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_guard_or_refreshing_qr_lands_on_safe_focusable_control() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let mut focus = super::super::focus::Focus::default();
+        focus.current = Some(guard_cancel_id());
+        // Simulating Guard/QR cancel clearing stale focus before returning to the form.
+        focus.current = None;
+        let acc_r = Rect::from_min_size(pos2(40.0, 100.0), vec2(360.0, 54.0));
+        let pass_r = Rect::from_min_size(pos2(40.0, 180.0), vec2(300.0, 54.0));
+        let rem_r = Rect::from_min_size(pos2(40.0, 250.0), vec2(360.0, 32.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, form_account_id(), acc_r, view, Place::Page);
+            focus.item(ui, form_password_id(), pass_r, view, Place::Page);
+            focus.item(ui, form_remember_id(), rem_r, view, Place::Page);
+            focus.end(&[form_password_id()], exit_bp_id());
+        });
+        output.textures_delta.clear();
+        assert_eq!(focus.current, Some(form_password_id()));
+    }
 }
