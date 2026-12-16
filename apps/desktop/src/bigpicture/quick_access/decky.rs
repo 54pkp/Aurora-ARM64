@@ -680,16 +680,14 @@ mod tests {
         use loader::standard::LoaderCondition;
 
         let check = |loader_installed: bool, runtime: Result<(), Failure>| {
-            let panel = Panel {
-                snapshot: Some(Snapshot {
-                    local: Inventory {
-                        loader_installed,
-                        ..Default::default()
-                    },
-                    runtime,
-                }),
-                ..Default::default()
-            };
+            let mut panel = Panel::default();
+            panel.snapshot = Some(Snapshot {
+                local: Inventory {
+                    loader_installed,
+                    ..Default::default()
+                },
+                runtime,
+            });
             panel.loader_condition()
         };
 
