@@ -830,6 +830,62 @@ mod tests {
     }
 
     #[test]
+    fn c07_umlaut_separator_polyphones_and_chuansongmen_partial_commit() {
+        // v -> ü single characters and multi-letter finals.
+        let mut lv = compose("lv");
+        assert!(lv.candidates().contains(&"绿"));
+        assert!(lv.candidates().contains(&"旅"));
+        assert_eq!(lv.commit(2), Some("绿"));
+        assert!(lv.is_empty());
+
+        let mut nv = compose("nv");
+        assert_eq!(nv.commit(0), Some("女"));
+        assert!(nv.is_empty());
+
+        let mut lve = compose("lve");
+        assert_eq!(lve.commit(0), Some("略"));
+        assert!(lve.is_empty());
+
+        let mut nve = compose("nve");
+        assert_eq!(nve.commit(0), Some("虐"));
+        assert!(nve.is_empty());
+
+        // Apostrophe separator disambiguates xi'an (西安) from xian (先/现).
+        let mut sep = compose("xi'an");
+        assert!(!sep.words.contains(&"先"));
+        assert!(!sep.words.contains(&"现"));
+        assert_eq!(sep.commit(0), Some("西安"));
+        assert!(sep.is_empty());
+
+        let mut merged = compose("xian");
+        assert!(merged.candidates().contains(&"现"));
+        assert_eq!(merged.commit(0), Some("先"));
+        assert!(merged.is_empty());
+
+        // Polyphone readings resolve in both single-char and word contexts.
+        assert_eq!(compose("hang").commit(0), Some("行"));
+        assert_eq!(compose("xing").commit(0), Some("行"));
+        assert_eq!(compose("yinhang").commit(0), Some("银行"));
+        assert_eq!(compose("lvxing").commit(0), Some("旅行"));
+        assert_eq!(compose("yinyue").commit(0), Some("音乐"));
+        assert_eq!(compose("chongqing").commit(0), Some("重庆"));
+
+        // Partial prefix commit preserves unconsumed tail for continued selection.
+        for (raw, prefix_slot, expected_prefix) in [
+            ("chuansongmen", 0, "传送"),
+            ("chuansongmen", 2, "传颂"),
+            ("chuansong'men", 0, "传送"),
+        ] {
+            let mut ime = compose(raw);
+            assert_eq!(ime.commit(prefix_slot), Some(expected_prefix), "{raw}");
+            assert_eq!(ime.preedit(), "men", "{raw}");
+            assert_eq!(ime.candidates()[1], "门");
+            assert_eq!(ime.commit(1), Some("门"));
+            assert!(ime.is_empty());
+        }
+    }
+
+    #[test]
     fn dictionary_is_searchable_sorted_and_complete() {
         let mut previous = "";
         let mut count = 0;

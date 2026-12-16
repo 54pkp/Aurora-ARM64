@@ -210,6 +210,9 @@ impl OskState {
             self.chinese_layout = allowed;
             self.pinyin_enabled = allowed;
             self.cyrillic = false;
+        } else if !allowed && (self.pinyin_enabled || self.composing()) {
+            self.reset_edit_state();
+            self.pinyin_enabled = false;
         }
     }
 
@@ -488,8 +491,12 @@ pub(super) fn edit_physical_segment(
         return (false, 0);
     }
     // Password, masked, and Steam Guard fields strictly bypass Pinyin composition.
-    if (guard_code || !copy_allowed) && state.composing() {
-        state.cancel_preedit();
+    if guard_code || !copy_allowed {
+        if state.composing() {
+            state.cancel_preedit();
+        }
+        state.chinese_layout = false;
+        state.pinyin_enabled = false;
     }
     let mut edits = Vec::new();
     let mut tab = 0;
@@ -794,10 +801,16 @@ pub fn apply_overlay_action(
         OverlayAction::Tab => {
             out.tab_dir = if state.shift { -1 } else { 1 };
             state.shift = false;
+            if state.composing() {
+                state.cancel_preedit();
+            }
         }
         OverlayAction::BackTab => {
             out.tab_dir = -1;
             state.shift = false;
+            if state.composing() {
+                state.cancel_preedit();
+            }
         }
         OverlayAction::Backspace => {
             let word = state.ctrl || state.alt;
@@ -843,7 +856,12 @@ pub fn apply_overlay_action(
         }
         OverlayAction::Paste => out.request_paste = true,
         OverlayAction::Submit => out.submitted = true,
-        OverlayAction::Hide | OverlayAction::Escape => out.hide = true,
+        OverlayAction::Hide | OverlayAction::Escape => {
+            if state.composing() {
+                state.cancel_preedit();
+            }
+            out.hide = true;
+        }
         OverlayAction::FunctionKey(_) => {}
     }
     out
@@ -1164,6 +1182,9 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
         // A direct candidate tap bypasses compose's shortcut handling.
         state.ctrl = false;
         state.alt = false;
+        if !state.composing() {
+            state.retire_word_focus();
+        }
         out.extend(word.chars().map(OverlayAction::Char));
     } else if index == 0 {
         // An unmatched sequence can still be entered literally.
@@ -1172,6 +1193,7 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
         state.alt = false;
         out.extend(state.pinyin.preedit().chars().map(OverlayAction::Char));
         state.pinyin.clear();
+        state.retire_word_focus();
     }
 }
 
@@ -1194,7 +1216,7 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     }
     let pending = !state.pinyin.is_empty();
     match action {
-        Char(c) if c.is_ascii_lowercase() || (pending && c == '\'') => {
+        Char(c) if c.is_ascii_lowercase() || c == 'ü' || (pending && c == '\'') => {
             state.pinyin.push(c);
         }
         Backspace if pending => state.erase_preedit(),
@@ -3539,5 +3561,219 @@ mod tests {
             assert!(!state.composing());
             state.switch_layout();
         }
+    }
+
+    #[test]
+    fn gamepad_y_partial_commit_and_enter_while_composing_never_submits() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        let mut text = String::new();
+        state.sync_target(Id::unique("chat-field"), &text);
+        preedit(&mut state, "chuansongmen");
+
+        // Before commit, only the composition string is previewed; target field stays empty.
+        assert!(text.is_empty());
+        assert_eq!(state.pinyin.preedit(), "chuansongmen");
+        assert_eq!(state.pinyin.candidates()[0], "传送");
+
+        let step = |state: &mut OskState, input, now| {
+            let mut out = Vec::new();
+            let mut pending = Some(input);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    out = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
+                }
+            }).textures_delta.clear();
+            out
+        };
+
+        // Prime layout, then focus the word/submit key ("选首词" while composing).
+        assert!(step(&mut state, OskInput::default(), 1.0).is_empty());
+        state.focus.current = Some(submit_key_id());
+
+        // Y selects the first prefix candidate ("传送"), keeping "men" active and never submitting.
+        let actions = step(&mut state, OskInput { y: true, ..Default::default() }, 1.2);
+        assert_eq!(actions, [OverlayAction::Char('传'), OverlayAction::Char('送')]);
+        for action in actions {
+            assert!(!apply_overlay_action(&mut state, &mut text, action, None, false).submitted);
+        }
+        assert_eq!(text, "传送");
+        assert_eq!(state.pinyin.preedit(), "men");
+        assert_eq!(state.focus.current, Some(submit_key_id()));
+
+        // Physical Enter while "men" is composing commits a candidate instead of submitting chat.
+        let mut enter = OskInput::default();
+        enter.handle_press(super::super::input::Press::A, true);
+        let actions = step(&mut state, enter, 1.4);
+        assert_eq!(actions, [OverlayAction::Char('们')]);
+        for action in actions {
+            assert!(!apply_overlay_action(&mut state, &mut text, action, None, false).submitted);
+        }
+        assert_eq!(text, "传送们");
+        assert!(!state.composing());
+        // Once composition finishes, focus is retired off the Send button.
+        assert_ne!(state.focus.current, Some(submit_key_id()));
+
+        // Once composition is empty, Enter submits the completed text cleanly.
+        let actions = step(&mut state, enter, 1.6);
+        assert_eq!(actions, [OverlayAction::Submit]);
+        assert!(apply_overlay_action(&mut state, &mut text, actions[0], None, false).submitted);
+    }
+
+    #[test]
+    fn gamepad_x_trims_composition_before_field_text_and_b_cancels_cleanly() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        let mut text = String::from("你好，世界！");
+        state.sync_target(Id::unique("x-b-field"), &text);
+        state.caret = 3; // immediately after "你好，"
+        preedit(&mut state, "lv");
+
+        let step = |state: &mut OskState, text: &mut String, input, now| {
+            let mut out = Vec::new();
+            let mut pending = Some(input);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    out = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
+                }
+            }).textures_delta.clear();
+            for action in &out {
+                apply_overlay_action(state, text, *action, None, false);
+            }
+            out
+        };
+
+        let x = OskInput { x: true, ..Default::default() };
+        let b = OskInput { back: true, ..Default::default() };
+
+        // X trims composing letters one by one without touching field text or caret.
+        assert!(step(&mut state, &mut text, x, 1.0).is_empty());
+        assert_eq!(state.pinyin.preedit(), "l");
+        assert_eq!((text.as_str(), state.caret), ("你好，世界！", 3));
+
+        assert!(step(&mut state, &mut text, x, 1.1).is_empty());
+        assert!(!state.composing());
+        assert_eq!((text.as_str(), state.caret), ("你好，世界！", 3));
+
+        // Once composition is empty, X deletes one UTF-8 char before caret.
+        assert_eq!(step(&mut state, &mut text, x, 1.2), [OverlayAction::Backspace]);
+        assert_eq!((text.as_str(), state.caret), ("你好世界！", 2));
+
+        // B cancels active composition cleanly without committing partial pinyin or closing OSK.
+        preedit(&mut state, "xi'an");
+        assert!(step(&mut state, &mut text, b, 1.3).is_empty());
+        assert!(!state.composing());
+        assert_eq!((text.as_str(), state.caret), ("你好世界！", 2));
+
+        // Pressing B again when composition is empty closes OSK.
+        assert_eq!(step(&mut state, &mut text, b, 1.4), [OverlayAction::Hide]);
+        assert_eq!((text.as_str(), state.caret), ("你好世界！", 2));
+    }
+
+    #[test]
+    fn switching_fields_closing_osk_and_layout_punctuation_preserve_utf8_and_clear_preedit() {
+        let mut state = OskState::default();
+        let mut field_a = String::from("你好，世界！");
+        let field_b = String::from("下一栏");
+        state.sync_target(Id::unique("field-a"), &field_a);
+        state.caret = 3; // after '，'
+
+        // Committing Pinyin followed by Chinese punctuation preserves UTF-8 cursor boundaries.
+        preedit(&mut state, "zhongguo");
+        let mut actions = Vec::new();
+        compose(&mut state, OverlayAction::Char('、'), &mut actions);
+        for action in actions.drain(..) {
+            apply_overlay_action(&mut state, &mut field_a, action, None, false);
+        }
+        assert_eq!(field_a, "你好，中国、世界！");
+        assert_eq!(state.caret, 6);
+
+        // Direct 'ü' input maps into Pinyin preedit ('v') and layout switching discards preedit cleanly.
+        compose(&mut state, OverlayAction::Char('l'), &mut actions);
+        compose(&mut state, OverlayAction::Char('ü'), &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.preedit(), "lv");
+        state.switch_layout();
+        assert!(!state.composing() && !state.pinyin_enabled && !state.cyrillic);
+        compose(&mut state, OverlayAction::Char('?'), &mut actions);
+        for action in actions.drain(..) {
+            apply_overlay_action(&mut state, &mut field_a, action, None, false);
+        }
+        assert_eq!(field_a, "你好，中国、?世界！");
+        assert_eq!(state.caret, 7);
+
+        // Cycle back to Pinyin (EN -> RU -> Pinyin), compose, then switch target field: preedit clears.
+        state.switch_layout();
+        state.switch_layout();
+        assert!(state.pinyin_enabled);
+        preedit(&mut state, "nihao");
+        state.sync_target(Id::unique("field-b"), &field_b);
+        assert_no_pending_input(&state);
+        assert_eq!(state.caret, 3);
+
+        // Closing OSK via reset_focus or direct Hide/Tab actions always discards uncommitted preedit.
+        preedit(&mut state, "nve");
+        state.reset_focus();
+        assert_no_pending_input(&state);
+
+        preedit(&mut state, "lve");
+        let mut scratch = field_b.clone();
+        let hidden = apply_overlay_action(&mut state, &mut scratch, OverlayAction::Hide, None, false);
+        assert!(hidden.hide);
+        assert!(!state.composing());
+        assert_eq!(scratch, "下一栏");
+
+        preedit(&mut state, "xian");
+        let tabbed = apply_overlay_action(&mut state, &mut scratch, OverlayAction::Tab, None, false);
+        assert_eq!(tabbed.tab_dir, 1);
+        assert!(!state.composing());
+        assert_eq!(scratch, "下一栏");
+    }
+
+    #[test]
+    fn secret_password_and_guard_fields_lock_pinyin_and_pass_raw_ascii() {
+        let ctx = egui::Context::default();
+
+        // Masked password field (copy_allowed = false) locks out Pinyin even if previously enabled.
+        let mut state = OskState::default();
+        let mut password = String::new();
+        state.sync_target(Id::unique("secret-password"), &password);
+        preedit(&mut state, "nihao");
+        ctx.input_mut(|i| i.events = vec![egui::Event::Text("Pass!9".into())]);
+        assert!(edit_physical(&mut state, &mut password, &ctx, true, false, false));
+        assert_eq!(password, "Pass!9");
+        assert!(!state.composing() && !state.pinyin_enabled && !state.chinese_layout);
+        // Layout switching on a locked secret field never re-enables Pinyin; raw ASCII passes through.
+        for _ in 0..3 {
+            let mut actions = Vec::new();
+            for ch in "lv'9".chars() {
+                compose(&mut state, OverlayAction::Char(ch), &mut actions);
+            }
+            assert_eq!(actions, "lv'9".chars().map(OverlayAction::Char).collect::<Vec<_>>());
+            assert!(!state.composing() && !state.pinyin_enabled);
+            state.switch_layout();
+        }
+
+        // Steam Guard token field (guard_code = true) locks out Pinyin and uppercases raw ASCII up to 5 chars.
+        let mut state = OskState::default();
+        let mut token = String::new();
+        state.sync_target(Id::unique("steam-guard"), &token);
+        preedit(&mut state, "chuansong");
+        ctx.input_mut(|i| i.events = vec![egui::Event::Text("ab3cd9".into())]);
+        assert!(edit_physical(&mut state, &mut token, &ctx, true, true, true));
+        assert_eq!(token, "AB3CD");
+        assert!(!state.composing() && !state.pinyin_enabled && !state.chinese_layout);
+
+        // Repeated allow_pinyin(false) on login screens keeps Cyrillic toggle usable while blocking Pinyin.
+        let mut state = OskState::default();
+        state.allow_pinyin(false);
+        state.switch_layout();
+        assert!(state.cyrillic && !state.pinyin_enabled);
+        state.allow_pinyin(false);
+        assert!(state.cyrillic && !state.pinyin_enabled && !state.composing());
     }
 }

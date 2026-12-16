@@ -9,7 +9,132 @@ use egui::{Id, Rect, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use local::shortcuts::Shortcut;
+use std::path::{Path, PathBuf};
 use ui::icons;
+
+fn strip_outer_quotes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        s = inner.trim();
+    }
+    s
+}
+
+fn is_env_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Shell-style word split matching `client::launch::shell_words`: single and
+/// double quotes preserve spaces, Chinese characters, and nested opposite quotes.
+fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut word = false;
+    let mut quote = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if word {
+                    out.push(std::mem::take(&mut cur));
+                    word = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                word = true;
+            }
+        }
+    }
+    if word {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_launch_options(s: &str) -> (Vec<(String, String)>, Vec<String>, Vec<String>) {
+    let words = shell_words(s);
+    let Some(at) = words.iter().position(|w| w.eq_ignore_ascii_case("%command%")) else {
+        return (Vec::new(), Vec::new(), words);
+    };
+    let mut before = words[..at].iter().peekable();
+    let mut env = Vec::new();
+    while let Some((name, value)) = before.peek().and_then(|w| w.split_once('=')).filter(|(n, _)| is_env_name(n)) {
+        env.push((name.to_string(), value.to_string()));
+        before.next();
+    }
+    let wrapper = before.cloned().collect();
+    let args = words[at + 1..].iter().filter(|w| !w.eq_ignore_ascii_case("%command%")).cloned().collect();
+    (env, wrapper, args)
+}
+
+fn resolve_working_dir(exe: &Path, start_dir: &str) -> Option<PathBuf> {
+    if start_dir.contains('\0') {
+        return None;
+    }
+    let start = strip_outer_quotes(start_dir);
+    let fallback = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    Some(if start.is_empty() { fallback } else { fallback.join(start) })
+}
+
+fn normalize_artwork_path(icon: &str) -> Option<Option<PathBuf>> {
+    if icon.contains('\0') {
+        return None;
+    }
+    let cleaned = strip_outer_quotes(icon);
+    Some((!cleaned.is_empty()).then(|| PathBuf::from(cleaned)))
+}
+
+/// Normalized, read-only launch specification derived from a Non-Steam
+/// shortcut without mutating Steam's `shortcuts.vdf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchSpec {
+    exe: PathBuf,
+    working_dir: PathBuf,
+    env: Vec<(String, String)>,
+    wrapper: Vec<String>,
+    args: Vec<String>,
+    artwork: Option<PathBuf>,
+}
+
+impl LaunchSpec {
+    fn from_shortcut(shortcut: &Shortcut) -> Option<Self> {
+        if shortcut.exe.contains('\0') || shortcut.launch_options.contains('\0') {
+            return None;
+        }
+        let exe_str = strip_outer_quotes(&shortcut.exe);
+        if exe_str.is_empty() {
+            return None;
+        }
+        let exe = PathBuf::from(exe_str);
+        let working_dir = resolve_working_dir(&exe, &shortcut.start_dir)?;
+        let (env, wrapper, args) = parse_launch_options(&shortcut.launch_options);
+        let artwork = normalize_artwork_path(&shortcut.icon)?;
+        Some(Self { exe, working_dir, env, wrapper, args, artwork })
+    }
+
+    fn same_launch(&self, other: &Self) -> bool {
+        self.exe == other.exe
+            && self.working_dir == other.working_dir
+            && self.env == other.env
+            && self.wrapper == other.wrapper
+            && self.args == other.args
+    }
+
+    fn artwork_valid(&self) -> bool {
+        self.artwork.as_ref().is_none_or(|p| !p.as_os_str().is_empty())
+    }
+}
+
+fn same_display_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
 
 struct Candidate {
     shortcut: Shortcut,
@@ -37,15 +162,19 @@ impl Picker {
             selected: false,
         }).collect();
         entries.sort_by_cached_key(|entry| (entry.added, entry.name.to_lowercase()));
-        for group in entries.chunk_by_mut(|a, b| a.added == b.added && a.name.eq_ignore_ascii_case(&b.name)) {
+        for group in entries.chunk_by_mut(|a, b| a.added == b.added && same_display_name(&a.name, &b.name)) {
             if group.len() > 1 {
+                let ids: Vec<u32> = group.iter().map(|entry| entry.shortcut.app_id).collect();
                 for (i, entry) in group.iter_mut().enumerate() {
                     // Source ID or local position, never the private command line.
                     let id = entry.shortcut.app_id;
-                    entry.label = if id == 0 {
-                        format!("#{} · {}", i + 1, entry.name)
-                    } else {
+                    let unique_id = id != 0 && ids.iter().filter(|&&other| other == id).count() == 1;
+                    entry.label = if unique_id {
                         format!("ID {id} · {}", entry.name)
+                    } else if id != 0 {
+                        format!("#{} · ID {id} · {}", i + 1, entry.name)
+                    } else {
+                        format!("#{} · {}", i + 1, entry.name)
                     };
                 }
             }
@@ -64,13 +193,19 @@ impl Picker {
             return None;
         }
         let mut used = vec![false; fresh.len()];
-        self.selected().map(|pick| {
+        let picks = self.selected().map(|pick| {
+            let pick_spec = LaunchSpec::from_shortcut(pick)?;
             let index = fresh.iter().zip(&used).position(|((now, new), taken)| {
-                !*taken && *new && pick.same_import(now)
+                !*taken
+                    && *new
+                    && pick.same_import(now)
+                    && LaunchSpec::from_shortcut(now)
+                        .is_some_and(|now_spec| pick_spec.same_launch(&now_spec) && now_spec.artwork_valid())
             })?;
             used[index] = true;
             Some(fresh[index].0.clone())
-        }).collect()
+        }).collect::<Option<Vec<_>>>()?;
+        (!picks.is_empty()).then_some(picks)
     }
 
     // Refresh never selects a new download. Carry explicit choices only
@@ -141,9 +276,12 @@ struct Imported {
 }
 
 impl Imported {
+    fn belongs_to(self, owner: u64, frame: u64) -> bool {
+        owner != 0 && self.owner == owner && frame.checked_sub(self.frame).is_some_and(|age| age <= 1)
+    }
+
     fn target(self, owner: u64, frame: u64, rows: &[crate::builtin::library::ShortcutRow]) -> Option<Id> {
-        (owner != 0 && self.owner == owner && frame.checked_sub(self.frame).is_some_and(|age| age <= 1)
-            && rows.iter().any(|row| row.key == self.key)).then_some(self.key)
+        (self.belongs_to(owner, frame) && rows.iter().any(|row| row.key == self.key)).then_some(self.key)
     }
 }
 
@@ -156,12 +294,12 @@ pub(super) fn import_id() -> Id {
 }
 
 pub(super) fn open_picker(bp: &mut BigPicture, f: &mut Frame) {
-    if f.app.demo || super::identity::viewer(&f.app.state).is_none() {
+    let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
         f.actions.push(Action::Toast(t!("Sign in to import your Steam shortcuts.").into()));
         return;
-    }
+    };
     let shortcuts = with_library(f.app, f.actions, |lib, ctx| lib.steam_shortcuts(ctx)).unwrap_or_default();
-    bp.shortcut_picker = Some(Picker::new(f.app.state.steam_id, shortcuts, std::mem::take(&mut bp.library_query)));
+    bp.shortcut_picker = Some(Picker::new(owner, shortcuts, std::mem::take(&mut bp.library_query)));
     bp.library_search_open = false;
     bp.focus.current = None;
     *bp.scroller("page") = Default::default();
@@ -297,11 +435,11 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
     if confirm && count > 0 {
         let imported = with_library(f.app, f.actions, |lib, ctx| {
-            if super::identity::viewer(ctx.state) != Some(picker.owner) {
+            let Some(owner) = super::identity::viewer(ctx.state).filter(|&id| id == picker.owner) else {
                 return None;
-            }
+            };
             let fresh = lib.steam_shortcuts(ctx);
-            let Some(picks) = picker.confirm(ctx.state.steam_id, &fresh) else {
+            let Some(picks) = picker.confirm(owner, &fresh) else {
                 picker.review_again(fresh, &query);
                 ctx.toast(t!("The shortcut list changed. Review it and select again."));
                 return None;
@@ -363,13 +501,13 @@ fn shortcut_hit(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, ico
     compact_row(bp, ui, f, id, rect, icon, name, status).activated && accepts_input(bp, ui)
 }
 
-pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::builtin::library::ShortcutRow>, bool) {
-    let mut rows = with_library(f.app, f.actions, |lib, ctx| lib.shortcut_rows(ctx)).unwrap_or_default();
-    let no_games = rows.is_empty();
-    let query = Query::new(&bp.library_query);
+fn disambiguate_and_filter_rows(
+    mut rows: Vec<crate::builtin::library::ShortcutRow>,
+    query: &Query,
+) -> Vec<crate::builtin::library::ShortcutRow> {
     rows.sort_by_cached_key(|g| g.name.to_lowercase());
     // Same-name profiles have different launch keys. Don't modify saved titles.
-    for group in rows.chunk_by_mut(|a, b| a.name.eq_ignore_ascii_case(&b.name)) {
+    for group in rows.chunk_by_mut(|a, b| same_display_name(&a.name, &b.name)) {
         if group.len() > 1 {
             for (i, row) in group.iter_mut().enumerate() {
                 row.name = format!("#{} · {}", i + 1, row.name);
@@ -377,7 +515,17 @@ pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::built
         }
     }
     rows.retain(|g| query.matches(&g.name));
-    (rows, no_games)
+    rows
+}
+
+pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::builtin::library::ShortcutRow>, bool) {
+    if f.app.demo || super::identity::viewer(&f.app.state).is_none() {
+        return (Vec::new(), true);
+    }
+    let rows = with_library(f.app, f.actions, |lib, ctx| lib.shortcut_rows(ctx)).unwrap_or_default();
+    let no_games = rows.is_empty();
+    let query = Query::new(&bp.library_query);
+    (disambiguate_and_filter_rows(rows, &query), no_games)
 }
 
 fn shortcut_error(error: &str) -> String {
@@ -412,6 +560,8 @@ pub(super) fn games(
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
+    let viewer = if f.app.demo { 0 } else { super::identity::viewer(&f.app.state).unwrap_or(0) };
+    let frame_nr = ui.ctx().cumulative_frame_nr();
     let pending = ui.ctx().data_mut(|d| {
         let pending = d.get_temp::<Imported>(result_id());
         if pending.is_some() {
@@ -419,7 +569,8 @@ pub(super) fn games(
         }
         pending
     });
-    let target = pending.and_then(|p| p.target(f.app.state.steam_id, ui.ctx().cumulative_frame_nr(), &rows));
+    let pending_for_viewer = pending.filter(|p| p.belongs_to(viewer, frame_nr));
+    let target = pending_for_viewer.and_then(|p| p.target(viewer, frame_nr, &rows));
     bp.preferred = Some(target.or_else(|| rows.first().map(|row| row.key)).unwrap_or_else(|| {
         if bp.library_query.is_empty() { import_id() } else { Id::unique("bp-lib-clear") }
     }));
@@ -444,7 +595,7 @@ pub(super) fn games(
         };
         let clicked = shortcut_hit(bp, ui, f, row.key, rect, icon, &row.name, status);
         y += 86.0 * s;
-        if pending.is_some() {
+        if pending_for_viewer.is_some() {
             continue; // No click-through, including if the imported row was removed.
         }
         if clicked && bp.in_game() {
@@ -453,7 +604,7 @@ pub(super) fn games(
             } else {
                 bp.open_menu(f.now);
             }
-        } else if clicked && !row.running {
+        } else if clicked && !row.running && viewer != 0 {
             with_library(f.app, f.actions, |lib, ctx| {
                 if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
                     ctx.toast(shortcut_error(&error));
@@ -461,7 +612,7 @@ pub(super) fn games(
             });
         }
     }
-    if pending.is_some() {
+    if pending_for_viewer.is_some() {
         if target.is_none() {
             bp.preferred = Some(import_id());
         }
@@ -629,5 +780,306 @@ mod tests {
         assert_eq!(picker.confirm(7, &[(a.clone(), true), (a.clone(), true)]).unwrap().len(), 2);
         picker.review_again(vec![(a.clone(), true), (a, true)], &Query::new(""));
         assert_eq!(picker.selected().count(), 0);
+    }
+
+    fn encode_binary_vdf(entries: &[(&str, &str, &str, &str, &str, i32, i32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let push_obj = |buf: &mut Vec<u8>, key: &str| {
+            buf.push(0x00);
+            buf.extend_from_slice(key.as_bytes());
+            buf.push(0x00);
+        };
+        let push_str = |buf: &mut Vec<u8>, key: &str, val: &str| {
+            buf.push(0x01);
+            buf.extend_from_slice(key.as_bytes());
+            buf.push(0x00);
+            buf.extend_from_slice(val.as_bytes());
+            buf.push(0x00);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, key: &str, val: i32| {
+            buf.push(0x02);
+            buf.extend_from_slice(key.as_bytes());
+            buf.push(0x00);
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        push_obj(&mut out, "shortcuts");
+        for (idx, &(name, exe, start_dir, opts, icon, app_id, hidden)) in entries.iter().enumerate() {
+            push_obj(&mut out, &idx.to_string());
+            push_i32(&mut out, "appid", app_id);
+            push_str(&mut out, "AppName", name);
+            push_str(&mut out, "Exe", exe);
+            push_str(&mut out, "StartDir", start_dir);
+            push_str(&mut out, "icon", icon);
+            push_str(&mut out, "LaunchOptions", opts);
+            push_i32(&mut out, "IsHidden", hidden);
+            out.push(0x08);
+        }
+        out.push(0x08);
+        out.push(0x08);
+        out
+    }
+
+    #[test]
+    fn launch_spec_preserves_chinese_spaces_quotes_working_dir_and_artwork() {
+        let base = if cfg!(windows) { r"C:\Games\我的 游戏\花生 'SP'" } else { "/games/我的 游戏/花生 'SP'" };
+        let exe_path = PathBuf::from(base).join("空之轨迹 启动器.sh");
+        let abs_work = PathBuf::from(base).join("工作 目录");
+        let art_path = PathBuf::from(base).join("封面 '高清' 1.png");
+
+        let s = Shortcut {
+            name: "空之轨迹".into(),
+            exe: format!("\"{}\"", exe_path.display()),
+            start_dir: format!("\"{}\"", abs_work.display()),
+            launch_options: r#"LANG="zh_CN.UTF-8" WRAP_LABEL='花生 SP' /usr/bin/env %command% --title "空之轨迹 '第一章'" --save '存档 1'"#.into(),
+            icon: format!("\"{}\"", art_path.display()),
+            hidden: false,
+            app_id: 1001,
+        };
+        let spec = LaunchSpec::from_shortcut(&s).expect("valid shortcut launch spec");
+        assert_eq!(spec.exe, exe_path);
+        assert_eq!(spec.working_dir, abs_work);
+        assert_eq!(spec.env, vec![
+            ("LANG".into(), "zh_CN.UTF-8".into()),
+            ("WRAP_LABEL".into(), "花生 SP".into()),
+        ]);
+        assert_eq!(spec.wrapper, vec!["/usr/bin/env".to_string()]);
+        assert_eq!(spec.args, vec![
+            "--title".to_string(),
+            "空之轨迹 '第一章'".to_string(),
+            "--save".to_string(),
+            "存档 1".to_string(),
+        ]);
+        assert_eq!(spec.artwork, Some(art_path));
+
+        // Relative StartDir resolves against the executable's directory; empty StartDir falls back to it.
+        let mut rel = s.clone();
+        rel.start_dir = "data files/花生".into();
+        let rel_spec = LaunchSpec::from_shortcut(&rel).unwrap();
+        assert_eq!(rel_spec.working_dir, PathBuf::from(base).join("data files/花生"));
+
+        let mut fallback = s.clone();
+        fallback.start_dir.clear();
+        let fb_spec = LaunchSpec::from_shortcut(&fallback).unwrap();
+        assert_eq!(fb_spec.working_dir, PathBuf::from(base));
+
+        // Empty or NUL-injected paths fail closed.
+        for bad in [
+            Shortcut { exe: "  \"\"  ".into(), ..s.clone() },
+            Shortcut { exe: "/games/a\0b".into(), ..s.clone() },
+            Shortcut { start_dir: "/games/dir\0x".into(), ..s.clone() },
+            Shortcut { icon: "/covers/art\0.png".into(), ..s.clone() },
+            Shortcut { launch_options: "--arg\0x".into(), ..s },
+        ] {
+            assert!(LaunchSpec::from_shortcut(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn identical_exe_with_different_args_remain_distinct_in_picker_and_library() {
+        use crate::builtin::library::{Library, ShortcutRow};
+
+        let shared_exe = "/games/我的 游戏/空之轨迹 '合集'/launcher.sh";
+        let fc = Shortcut {
+            name: "空之轨迹".into(),
+            exe: shared_exe.into(),
+            start_dir: "/games/我的 游戏/空之轨迹 FC".into(),
+            launch_options: r#"--chapter "空之轨迹 FC" --save 'slot 1'"#.into(),
+            icon: "/covers/空之轨迹 'FC' 封面.png".into(),
+            hidden: false,
+            app_id: 0,
+        };
+        let sc = Shortcut {
+            name: "空之轨迹".into(),
+            exe: shared_exe.into(),
+            start_dir: "/games/我的 游戏/空之轨迹 SC".into(),
+            launch_options: r#"--chapter "空之轨迹 SC" --save 'slot 2'"#.into(),
+            icon: "/covers/空之轨迹 'SC' 封面.png".into(),
+            hidden: false,
+            app_id: 0,
+        };
+        let mut picker = Picker::new(77, vec![(fc.clone(), true), (sc.clone(), true)], String::new());
+        // Labels disambiguate same-name profiles without exposing private launch arguments.
+        assert_ne!(picker.entries[0].label, picker.entries[1].label);
+        assert!(!picker.entries[0].label.contains("--chapter"));
+        assert!(!picker.entries[1].label.contains("--chapter"));
+        // Empty selection fails closed on confirm.
+        assert!(picker.confirm(77, &[(fc.clone(), true), (sc.clone(), true)]).is_none());
+
+        picker.select_visible(&Query::new("kzgj"), true);
+        let picks = picker.confirm(77, &[(fc.clone(), true), (sc.clone(), true)]).unwrap();
+        assert_eq!(picks.len(), 2);
+        assert_ne!(LaunchSpec::from_shortcut(&picks[0]), LaunchSpec::from_shortcut(&picks[1]));
+        assert_eq!(picks[0].icon, "/covers/空之轨迹 'FC' 封面.png");
+        assert_eq!(picks[1].icon, "/covers/空之轨迹 'SC' 封面.png");
+
+        let mut lib = Library::default();
+        assert_eq!(lib.import_shortcuts(picks), 2);
+        assert_eq!(lib.shortcut_count(), 2);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let state = client::State::default();
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let rows: Vec<ShortcutRow> = lib.shortcut_rows(&ctx);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].key, rows[1].key);
+
+        let shown = disambiguate_and_filter_rows(rows, &Query::new("kzgj"));
+        assert_eq!(shown.len(), 2);
+        assert_ne!(shown[0].name, shown[1].name);
+        assert!(shown[0].name.contains("空之轨迹") && shown[1].name.contains("空之轨迹"));
+    }
+
+    #[test]
+    fn steam_vdf_is_read_only_reimport_preserves_aurora_edits_and_accounts_stay_isolated() {
+        use crate::builtin::library::Library;
+        use extensions::Extension as _;
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let acct_a: u64 = model::account_to_steam_id(101);
+        let acct_b: u64 = model::account_to_steam_id(202);
+        let vdf_a = steam_root.join("userdata").join("101").join("config").join("shortcuts.vdf");
+        let vdf_b = steam_root.join("userdata").join("202").join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(vdf_b.parent().unwrap()).unwrap();
+
+        let bytes_a = encode_binary_vdf(&[
+            (
+                "花生",
+                r#""/games/我的 游戏/花生 'SP'/run.sh""#,
+                r#""/games/我的 游戏/花生 'SP'""#,
+                r#"LANG="zh_CN.UTF-8" %command% --profile "花生 '主线'""#,
+                r#""/covers/花生 '封面'.png""#,
+                1001,
+                0,
+            ),
+            (
+                "空之轨迹",
+                r#""/games/我的 游戏/花生 'SP'/run.sh""#,
+                r#""/games/我的 游戏/空之轨迹""#,
+                r#"--profile "空之轨迹 SC" --save 'slot 2'"#,
+                r#""/covers/空之轨迹 封面.png""#,
+                1002,
+                0,
+            ),
+        ]);
+        let bytes_b = encode_binary_vdf(&[(
+            "Account B Only",
+            r#""/games/b/game.sh""#,
+            r#""/games/b""#,
+            "--b-only",
+            r#""/covers/b.png""#,
+            2001,
+            0,
+        )]);
+        std::fs::write(&vdf_a, &bytes_a).unwrap();
+        std::fs::write(&vdf_b, &bytes_b).unwrap();
+        let hash_a_before: Vec<u8> = Sha256::digest(&bytes_a).to_vec();
+        let hash_b_before: Vec<u8> = Sha256::digest(&bytes_b).to_vec();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let local = local::LocalState { steam_root, ..Default::default() };
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut lib = Library::default();
+
+        // Sign into Account A: only Account A's shortcuts.vdf is read.
+        let mut state_a = client::State::default();
+        let login_a = client::Event::LoggedIn { steam_id: acct_a, account: "acct_a".into() };
+        state_a.apply(&login_a);
+        {
+            let mut ctx = extensions::Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&login_a, &mut ctx);
+            let list_a = lib.steam_shortcuts(&ctx);
+            assert_eq!(list_a.len(), 2);
+            assert!(list_a.iter().all(|(_, is_new)| *is_new));
+            assert!(list_a.iter().all(|(s, _)| s.name != "Account B Only"));
+
+            let mut picker_a = Picker::new(acct_a, list_a.clone(), String::new());
+            picker_a.select_visible(&Query::new(""), true);
+            // Cross-account confirm is rejected fail-closed.
+            assert!(picker_a.confirm(acct_b, &list_a).is_none());
+            let picks = picker_a.confirm(acct_a, &list_a).unwrap();
+            assert_eq!(lib.import_shortcuts(picks), 2);
+            assert_eq!(lib.shortcut_count(), 2);
+
+            // Re-importing (even if Steam's title/start_dir/icon changed) never overwrites Aurora's local record.
+            let mut edited_json: serde_json::Value = serde_json::from_str(&lib.save().unwrap()).unwrap();
+            let custom = edited_json["custom"].as_array_mut().unwrap();
+            let peanut = custom.iter_mut().find(|v| v["steam_app_id"] == 1001).unwrap();
+            peanut["name"] = serde_json::Value::String("花生（Aurora自定义）".into());
+            lib.load(&edited_json.to_string());
+            let after_edit = lib.steam_shortcuts(&ctx);
+            assert!(after_edit.iter().all(|(_, is_new)| !*is_new));
+            let mut renamed_in_steam = after_edit.iter().find(|(s, _)| s.app_id == 1001).unwrap().0.clone();
+            renamed_in_steam.name = "Steam Overwrite Attempt".into();
+            renamed_in_steam.start_dir = "/mutated/dir".into();
+            renamed_in_steam.icon = "/mutated/cover.png".into();
+            assert_eq!(lib.import_shortcuts(vec![renamed_in_steam]), 0);
+            let rows_after = lib.shortcut_rows(&ctx);
+            assert!(rows_after.iter().any(|r| r.name == "花生（Aurora自定义）"));
+            assert!(!rows_after.iter().any(|r| r.name == "Steam Overwrite Attempt"));
+
+            // Removing a shortcut removes only Aurora's local record, never mutating shortcuts.vdf.
+            let mut removed_json: serde_json::Value = serde_json::from_str(&lib.save().unwrap()).unwrap();
+            removed_json["custom"].as_array_mut().unwrap().retain(|v| v["steam_app_id"] != 1001);
+            lib.load(&removed_json.to_string());
+            assert_eq!(lib.shortcut_count(), 1);
+            let after_remove = lib.steam_shortcuts(&ctx);
+            assert_eq!(after_remove.iter().filter(|(_, is_new)| *is_new).count(), 1);
+            assert!(after_remove.iter().any(|(s, is_new)| s.app_id == 1001 && *is_new));
+
+            // Account A's Imported focus receipt never leaks to Account B.
+            let receipt = Imported { owner: acct_a, frame: 5, key: lib.shortcut_rows(&ctx)[0].key };
+            assert!(receipt.belongs_to(acct_a, 6));
+            assert!(!receipt.belongs_to(acct_b, 6));
+            assert!(!receipt.belongs_to(0, 6));
+        }
+
+        // Switch to Account B: reads only Account B's shortcuts.vdf (never Account A's).
+        let mut state_b = client::State::default();
+        let login_b = client::Event::LoggedIn { steam_id: acct_b, account: "acct_b".into() };
+        state_b.apply(&login_b);
+        {
+            let mut ctx = extensions::Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&login_b, &mut ctx);
+            let list_b = lib.steam_shortcuts(&ctx);
+            assert_eq!(list_b.len(), 1);
+            assert_eq!(list_b[0].0.name, "Account B Only");
+            assert_eq!(list_b[0].0.app_id, 2001);
+        }
+
+        // Steam's original shortcuts.vdf files remain byte-for-byte & SHA-256 unchanged.
+        let disk_a = std::fs::read(&vdf_a).unwrap();
+        let disk_b = std::fs::read(&vdf_b).unwrap();
+        assert_eq!(disk_a, bytes_a);
+        assert_eq!(disk_b, bytes_b);
+        assert_eq!(Sha256::digest(&disk_a).as_slice(), hash_a_before.as_slice());
+        assert_eq!(Sha256::digest(&disk_b).as_slice(), hash_b_before.as_slice());
+    }
+
+    #[test]
+    fn shortcut_error_maps_known_failures_without_leaking_raw_paths() {
+        for (raw, forbidden) in [
+            ("program file unavailable: /secret/path/花生", "/secret/path"),
+            ("working directory not found: /secret/dir", "/secret/dir"),
+            ("couldn't start /secret/bin: permission denied", "/secret/bin"),
+            ("couldn't create the Proton prefix: /secret/pfx", "/secret/pfx"),
+        ] {
+            let msg = shortcut_error(raw);
+            assert!(!msg.is_empty());
+            assert!(!msg.contains(forbidden), "{msg}");
+        }
+        assert!(!shortcut_error("Windows games need a Steam install for Proton").is_empty());
+        assert!(!shortcut_error("No Proton is installed. Install one in Steam (Library → Tools → Proton).").is_empty());
+        assert!(!shortcut_error("no data folder").is_empty());
     }
 }

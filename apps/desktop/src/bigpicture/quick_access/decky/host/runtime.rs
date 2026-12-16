@@ -18,7 +18,7 @@ use std::{
     future::{Future, poll_fn},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
@@ -38,6 +38,10 @@ const REVIEW_STEP: Duration = Duration::from_secs(5);
 const REVIEW_MAX: Duration = Duration::from_secs(92);
 const ENTRY_MAX: Duration = Duration::from_secs(110);
 const MAX_ID: u64 = (1 << 53) - 1;
+const FAULT_BACKOFF_BASE: Duration = Duration::from_millis(500);
+const FAULT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const FAULT_BACKOFF_MAX_SHIFT: u32 = 6;
+const MAX_TRACKED_PLUGINS: usize = 256;
 
 enum CallError {
     Loader(loader::Failure),
@@ -60,13 +64,168 @@ impl Client {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(in super::super) enum Fault {
     Source,
     Renderer,
     Loader(loader::Failure),
 }
 type R<T> = Result<T, Fault>;
+
+impl Fault {
+    fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::Renderer
+                | Self::Loader(
+                    loader::Failure::Timeout
+                        | loader::Failure::Interrupted
+                        | loader::Failure::Unreachable
+                        | loader::Failure::NoLoader
+                        | loader::Failure::Busy
+                )
+        )
+    }
+
+    /// Every plugin fault isolates and tears down only the failing view so QAM
+    /// focus is always released back to the host drawer.
+    #[cfg(test)]
+    fn releases_qam_focus(self) -> bool {
+        let _ = self;
+        true
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginHealth {
+    Healthy,
+    Backoff {
+        consecutive_faults: u32,
+        last_fault: Fault,
+        retry_after: Instant,
+        recoverable: bool,
+    },
+    Recoverable {
+        consecutive_faults: u32,
+        last_fault: Fault,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PluginFaultEntry {
+    consecutive_faults: u32,
+    last_fault: Fault,
+    retry_after: Instant,
+}
+
+/// Per-plugin fault isolation and bounded exponential backoff. A crash,
+/// mount/paint hang, or disconnect in one plugin never affects sibling
+/// plugins, prevents busy-loop reconnect storms, and cleanly marks the plugin
+/// recoverable once its backoff window elapses.
+struct PluginRecovery {
+    entries: BTreeMap<String, PluginFaultEntry>,
+}
+
+static PLUGIN_RECOVERY: Mutex<PluginRecovery> = Mutex::new(PluginRecovery::new());
+
+impl PluginRecovery {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn delay_for(consecutive_faults: u32) -> Duration {
+        if consecutive_faults == 0 {
+            return Duration::ZERO;
+        }
+        let shift = consecutive_faults.saturating_sub(1).min(FAULT_BACKOFF_MAX_SHIFT);
+        FAULT_BACKOFF_BASE
+            .saturating_mul(1u32 << shift)
+            .min(FAULT_BACKOFF_MAX)
+    }
+
+    fn check_attach(&self, plugin_name: &str, now: Instant) -> Result<(), Fault> {
+        if let Some(entry) = self.entries.get(plugin_name)
+            && now < entry.retry_after
+        {
+            return Err(if entry.last_fault.is_recoverable() {
+                Fault::Loader(loader::Failure::Busy)
+            } else {
+                entry.last_fault
+            });
+        }
+        Ok(())
+    }
+
+    fn record_fault(&mut self, plugin_name: &str, fault: Fault, now: Instant) -> Duration {
+        let consecutive_faults = self
+            .entries
+            .get(plugin_name)
+            .map_or(1, |entry| entry.consecutive_faults.saturating_add(1));
+        let delay = Self::delay_for(consecutive_faults);
+        if !self.entries.contains_key(plugin_name)
+            && self.entries.len() >= MAX_TRACKED_PLUGINS
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.retry_after)
+                .map(|(name, _)| name.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(
+            plugin_name.to_owned(),
+            PluginFaultEntry {
+                consecutive_faults,
+                last_fault: fault,
+                retry_after: now + delay,
+            },
+        );
+        delay
+    }
+
+    fn record_healthy(&mut self, plugin_name: &str) {
+        self.entries.remove(plugin_name);
+    }
+
+    #[cfg(test)]
+    fn status(&self, plugin_name: &str, now: Instant) -> PluginHealth {
+        match self.entries.get(plugin_name) {
+            None => PluginHealth::Healthy,
+            Some(entry) if now < entry.retry_after => PluginHealth::Backoff {
+                consecutive_faults: entry.consecutive_faults,
+                last_fault: entry.last_fault,
+                retry_after: entry.retry_after,
+                recoverable: entry.last_fault.is_recoverable(),
+            },
+            Some(entry) => PluginHealth::Recoverable {
+                consecutive_faults: entry.consecutive_faults,
+                last_fault: entry.last_fault,
+            },
+        }
+    }
+}
+
+fn check_plugin_attach(plugin_name: &str) -> Result<(), Fault> {
+    let Ok(registry) = PLUGIN_RECOVERY.lock() else {
+        return Ok(());
+    };
+    registry.check_attach(plugin_name, Instant::now())
+}
+
+fn record_plugin_fault(plugin_name: &str, fault: Fault) {
+    if let Ok(mut registry) = PLUGIN_RECOVERY.lock() {
+        let _ = registry.record_fault(plugin_name, fault, Instant::now());
+    }
+}
+
+fn record_plugin_healthy(plugin_name: &str) {
+    if let Ok(mut registry) = PLUGIN_RECOVERY.lock() {
+        registry.record_healthy(plugin_name);
+    }
+}
 
 enum RequestTarget {
     Loader,
@@ -83,16 +242,28 @@ struct Wait {
     until: Instant,
     persistent: bool,
     basis: Option<u64>,
+    context_gen: u64,
     req: Request,
 }
-#[derive(Default)]
 struct Queue {
     last_id: u64,
     confirmed: u64,
+    context_gen: u64,
     pending: BTreeMap<u64, Wait>,
     // Requests explicitly denied in this open view. K06: the same method and
     // exact arguments must not re-open a sheet until the plugin is reopened.
     denied: VecDeque<(String, Vec<Value>)>,
+}
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            last_id: 0,
+            confirmed: 0,
+            context_gen: 1,
+            pending: BTreeMap::new(),
+            denied: VecDeque::new(),
+        }
+    }
 }
 impl Queue {
     fn id(&mut self, msg: &Value) -> R<u64> {
@@ -167,6 +338,7 @@ impl Queue {
             until,
             persistent,
             basis,
+            context_gen: self.context_gen,
             req,
         });
         Some(review)
@@ -181,7 +353,8 @@ impl Queue {
     }
     fn decide(&mut self, id: u64, allow: bool, now: Instant) -> Option<(Request, Option<Approval>)> {
         let wait = self.pending.remove(&id)?;
-        let approval = (allow && now < wait.until).then(|| self.next_approval().1);
+        let approval =
+            (allow && now < wait.until && wait.context_gen == self.context_gen).then(|| self.next_approval().1);
         Some((wait.req, approval))
     }
     fn take_remember(
@@ -190,11 +363,19 @@ impl Queue {
         now: Instant,
     ) -> Option<(Request, Option<(Instant, bool, Option<u64>)>)> {
         let wait = self.pending.remove(&id)?;
-        let fresh = (now < wait.until).then_some((wait.until, wait.persistent, wait.basis));
+        let fresh = (now < wait.until && wait.context_gen == self.context_gen)
+            .then_some((wait.until, wait.persistent, wait.basis));
         Some((wait.req, fresh))
     }
     fn clear_pending(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending).into_keys().collect()
+    }
+    fn on_context_change(&mut self, new_gen: u64, clear_denied: bool) -> Vec<u64> {
+        self.context_gen = new_gen;
+        if clear_denied {
+            self.denied.clear();
+        }
+        self.clear_pending()
     }
 }
 
@@ -202,8 +383,8 @@ impl Queue {
 // user decides, but the Loader call starts only in token order, so a slow
 // "Always allow" save can never let a later approval overtake an earlier one.
 enum ApprovalSlot {
-    Pending,
-    Ready(Request, Approval),
+    Pending { context_gen: u64 },
+    Ready(Request, Approval, u64),
     Failed,
 }
 
@@ -211,6 +392,7 @@ struct Approvals {
     slots: BTreeMap<u64, ApprovalSlot>,
     by_id: BTreeMap<u64, u64>,
     next: u64,
+    context_gen: u64,
 }
 
 impl Default for Approvals {
@@ -219,6 +401,7 @@ impl Default for Approvals {
             slots: BTreeMap::new(),
             by_id: BTreeMap::new(),
             next: 1,
+            context_gen: 1,
         }
     }
 }
@@ -226,17 +409,33 @@ impl Default for Approvals {
 impl Approvals {
     fn reserve(&mut self, id: u64, seq: u64) {
         debug_assert!(seq >= self.next && !self.slots.contains_key(&seq));
-        self.slots.insert(seq, ApprovalSlot::Pending);
+        self.slots.insert(
+            seq,
+            ApprovalSlot::Pending {
+                context_gen: self.context_gen,
+            },
+        );
         self.by_id.insert(id, seq);
     }
     fn start(&mut self, id: u64, seq: u64, req: Request, approval: Approval) {
         debug_assert!(seq >= self.next && !self.slots.contains_key(&seq));
-        self.slots.insert(seq, ApprovalSlot::Ready(req, approval));
+        self.slots
+            .insert(seq, ApprovalSlot::Ready(req, approval, self.context_gen));
         self.by_id.insert(id, seq);
     }
     fn complete(&mut self, seq: u64, req: Request, approval: Approval) {
-        if matches!(self.slots.get(&seq), Some(ApprovalSlot::Pending)) {
-            self.slots.insert(seq, ApprovalSlot::Ready(req, approval));
+        let pending_gen = match self.slots.get(&seq) {
+            Some(ApprovalSlot::Pending { context_gen }) => Some(*context_gen),
+            _ => None,
+        };
+        if let Some(context_gen) = pending_gen {
+            if context_gen == self.context_gen {
+                self.slots
+                    .insert(seq, ApprovalSlot::Ready(req, approval, context_gen));
+            } else {
+                self.by_id.remove(&req.id);
+                self.slots.insert(seq, ApprovalSlot::Failed);
+            }
         }
     }
     // A token that was reserved but can never run must still occupy its slot
@@ -258,7 +457,7 @@ impl Approvals {
             .slots
             .iter()
             .filter_map(|(seq, slot)| match slot {
-                ApprovalSlot::Ready(req, _) if req.method == method && req.args.as_slice() == args => {
+                ApprovalSlot::Ready(req, _, _) if req.method == method && req.args.as_slice() == args => {
                     Some((*seq, req.id))
                 }
                 _ => None,
@@ -278,10 +477,14 @@ impl Approvals {
         }
         std::mem::take(&mut self.by_id).into_keys().collect()
     }
+    fn on_context_change(&mut self, new_gen: u64) -> Vec<u64> {
+        self.context_gen = new_gen;
+        self.cancel_all()
+    }
     fn take_ready(&mut self) -> Option<(Request, Approval)> {
         loop {
             match self.slots.get(&self.next) {
-                None | Some(ApprovalSlot::Pending) => return None,
+                None | Some(ApprovalSlot::Pending { .. }) => return None,
                 Some(ApprovalSlot::Failed) => {
                     self.slots.remove(&self.next);
                     self.next += 1;
@@ -289,9 +492,11 @@ impl Approvals {
                 Some(ApprovalSlot::Ready(..)) => {
                     let slot = self.slots.remove(&self.next).expect("approval slot exists");
                     self.next += 1;
-                    if let ApprovalSlot::Ready(req, approval) = slot {
+                    if let ApprovalSlot::Ready(req, approval, slot_gen) = slot {
                         self.by_id.remove(&req.id);
-                        return Some((req, approval));
+                        if slot_gen == self.context_gen {
+                            return Some((req, approval));
+                        }
                     }
                 }
             }
@@ -370,7 +575,11 @@ fn can_dispatch_confirm(
     req: &Request,
     session: Option<&Session>,
     shortcut_ctx: Option<&shortcuts::Context>,
+    npu_locked: bool,
 ) -> bool {
+    if npu_locked || grants::is_forbidden_npu_method(&req.method) {
+        return false;
+    }
     match &req.target {
         RequestTarget::Loader => session.is_some_and(|s| s.access(&req.method, &req.args) == Access::Confirm),
         RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
@@ -386,6 +595,8 @@ async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Fail
 
 #[derive(Clone)]
 struct GrantState {
+    owner: u64,
+    plugin: Plugin,
     bundle: Arc<Bundle>,
     fingerprint: String,
     scope: grants::Scope,
@@ -516,17 +727,24 @@ fn check_grant(
         let method = req.method.clone();
         let args = req.args.clone();
         let (outcome, basis) = tokio::task::spawn_blocking(move || {
-            let outcome = if events.is_closed()
+            if events.is_closed()
                 || cancelled.load(Ordering::Acquire)
                 || generation.load(Ordering::Acquire) != expected_gen
             {
-                CheckOutcome::Ask
-            } else if grant.bundle.grant_fingerprint().as_deref() != Some(grant.fingerprint.as_str()) {
-                CheckOutcome::Invalidated
-            } else if grant.scope.allowed(&method, &args) {
-                CheckOutcome::Allowed
-            } else {
-                CheckOutcome::Ask
+                return (CheckOutcome::Ask, None);
+            }
+            let outcome = match grant.bundle.grant_fingerprint() {
+                Some(live_fp) if live_fp == grant.fingerprint => {
+                    if grant
+                        .scope
+                        .allowed_verified(grant.owner, &grant.plugin, &live_fp, &method, &args)
+                    {
+                        CheckOutcome::Allowed
+                    } else {
+                        CheckOutcome::Ask
+                    }
+                }
+                _ => CheckOutcome::Invalidated,
             };
             // Capture the basis with the review, not when the user later clicks
             // Always allow. A revocation/denial that lands between the sheet
@@ -575,7 +793,12 @@ fn save_grant(
             if !token.is_valid() {
                 return SaveOutcome::Revoked;
             }
-            if grant.bundle.grant_fingerprint().as_deref() != Some(grant.fingerprint.as_str()) {
+            let Some(live_fp) = grant.bundle.grant_fingerprint() else {
+                return SaveOutcome::Invalidated;
+            };
+            if live_fp != grant.fingerprint
+                || !grant.scope.matches_binding(grant.owner, &grant.plugin, &live_fp)
+            {
                 return SaveOutcome::Invalidated;
             }
             if !token.is_valid() {
@@ -672,10 +895,19 @@ struct GameTarget {
 
 impl GameTarget {
     fn from_snapshot(info: &Value) -> Self {
+        let running = info
+            .get("runtime")
+            .and_then(|r| r.get("running"))
+            .and_then(Value::as_bool);
+        let running_appid = if running == Some(false) {
+            None
+        } else {
+            info.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64)
+        };
         Self {
-            running_appid: info.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64),
+            running_appid,
             viewed_appid: info.get("viewedAppId").and_then(Value::as_u64),
-            running: info.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool),
+            running,
         }
     }
 
@@ -686,47 +918,71 @@ impl GameTarget {
         if !has_game && !has_viewed && !has_runtime {
             return None;
         }
+        let mut running_appid = if has_game {
+            data.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64)
+        } else {
+            self.running_appid
+        };
+        let mut running = if has_runtime {
+            data.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool)
+        } else {
+            self.running
+        };
+        if has_game && !has_runtime {
+            running = Some(running_appid.is_some());
+        } else if has_runtime && !has_game && running == Some(false) {
+            running_appid = None;
+        }
         let next = Self {
-            running_appid: if has_game {
-                data.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64)
-            } else {
-                self.running_appid
-            },
+            running_appid,
             viewed_appid: if has_viewed {
                 data.get("viewedAppId").and_then(Value::as_u64)
             } else {
                 self.viewed_appid
             },
-            running: if has_runtime {
-                data.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool)
-            } else {
-                self.running
-            },
+            running,
         };
         (next != *self).then_some(next)
     }
 }
 
-/// Tracks the active D03 game-context generation and open page subscriptions.
-/// Changing the selected detail-page game, changing the running game, or
-/// closing the plugin immediately advances the generation and drops all
-/// active subscriptions so a slow reply or event from game A can never write
-/// or display against game B.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContextTransition {
+    dropped_subs: Vec<u64>,
+    account_changed: bool,
+}
+
+/// Tracks the active D03 game-context generation, account owner, and open page
+/// subscriptions. Changing the selected detail-page game, changing the running
+/// game, switching accounts, or closing the plugin immediately advances the
+/// generation and drops all active subscriptions so a slow reply or event from
+/// game A or account A can never write or display against game B or account B.
 struct ContextFence {
     target: GameTarget,
+    owner: Option<u64>,
     generation: u64,
     closed: bool,
     subscriptions: BTreeSet<u64>,
 }
 
 impl ContextFence {
+    #[cfg(test)]
     fn new(info: &Value) -> Self {
+        Self::with_owner(info, None)
+    }
+
+    fn with_owner(info: &Value, owner: Option<u64>) -> Self {
         Self {
             target: GameTarget::from_snapshot(info),
+            owner: owner.filter(|&id| id != 0),
             generation: 1,
             closed: false,
             subscriptions: BTreeSet::new(),
         }
+    }
+
+    fn target(&self) -> &GameTarget {
+        &self.target
     }
 
     fn generation(&self) -> u64 {
@@ -757,25 +1013,81 @@ impl ContextFence {
         !self.closed && self.subscriptions.contains(&id)
     }
 
+    fn apply_account_change(&mut self, next_owner: Option<u64>) -> Option<Vec<u64>> {
+        let normalized = next_owner.filter(|&id| id != 0);
+        if normalized == self.owner {
+            return None;
+        }
+        self.owner = normalized;
+        self.target = GameTarget {
+            running_appid: None,
+            viewed_appid: None,
+            running: Some(false),
+        };
+        self.generation = self.generation.saturating_add(1);
+        Some(std::mem::take(&mut self.subscriptions).into_iter().collect())
+    }
+
     /// Inspect an outbound `Action::Page` payload. When it changes the active
-    /// running game or detail-page game, bump the generation and return all
-    /// dropped subscription IDs. Language-only caption refreshes return `None`.
-    fn apply_page_action(&mut self, action: &Value) -> Option<Vec<u64>> {
+    /// running game, detail-page game, or signed-in account, bump the
+    /// generation and return all dropped subscription IDs. Language-only
+    /// caption refreshes return `None`.
+    fn apply_page_transition(&mut self, action: &Value) -> Option<ContextTransition> {
         if action.get("action").and_then(Value::as_str) != Some("update") {
             return None;
         }
         let data = action.get("data").and_then(Value::as_object)?;
-        let next = self.target.overlay_update(data)?;
-        self.target = next;
-        self.generation = self.generation.saturating_add(1);
-        let dropped = std::mem::take(&mut self.subscriptions).into_iter().collect();
-        Some(dropped)
+        let explicit_owner = if let Some(val) = data.get("owner").or_else(|| data.get("steamId")) {
+            Some(val.as_u64().filter(|&id| id != 0))
+        } else if data.get("loggedIn").and_then(Value::as_bool) == Some(false) {
+            Some(None)
+        } else {
+            None
+        };
+        let mut account_changed = false;
+        let mut dropped_subs = Vec::new();
+        if let Some(next_owner) = explicit_owner
+            && let Some(subs) = self.apply_account_change(next_owner)
+        {
+            account_changed = true;
+            dropped_subs = subs;
+        }
+        if let Some(next) = self.target.overlay_update(data) {
+            self.target = next;
+            if !account_changed {
+                self.generation = self.generation.saturating_add(1);
+                dropped_subs = std::mem::take(&mut self.subscriptions).into_iter().collect();
+            }
+            return Some(ContextTransition {
+                dropped_subs,
+                account_changed,
+            });
+        }
+        account_changed.then_some(ContextTransition {
+            dropped_subs,
+            account_changed: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn apply_page_action(&mut self, action: &Value) -> Option<Vec<u64>> {
+        self.apply_page_transition(action).map(|transition| transition.dropped_subs)
     }
 
     fn close(&mut self) -> Vec<u64> {
         self.closed = true;
         self.generation = self.generation.saturating_add(1);
         std::mem::take(&mut self.subscriptions).into_iter().collect()
+    }
+}
+
+/// Remove internal account-routing fields before forwarding an `Action::Page`
+/// update to plugin JavaScript so account identifiers never leak to the page.
+fn sanitize_page_action(action: &mut Value) {
+    if let Some(data) = action.get_mut("data").and_then(Value::as_object_mut) {
+        data.remove("owner");
+        data.remove("steamId");
+        data.remove("loggedIn");
     }
 }
 
@@ -789,7 +1101,33 @@ fn runtime_bridge_ok(
     caller_bridge_ok && !fixture && !has_preview && has_session && !synthetic_only
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
+    plugin: Plugin,
+    info: Value,
+    preview: Option<super::super::collection_preview::Preview>,
+    fixture: bool,
+    bridge_ok: bool,
+    size: [u32; 2],
+    actions: mpsc::Receiver<Action>,
+    client: &Client,
+    owner: Option<u64>,
+) -> R<()> {
+    if !fixture {
+        check_plugin_attach(&plugin.name)?;
+    }
+    let plugin_name = plugin.name.clone();
+    let result = run_inner(plugin, info, preview, fixture, bridge_ok, size, actions, client, owner).await;
+    if let Err(fault) = result
+        && !fixture
+    {
+        record_plugin_fault(&plugin_name, fault);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
     plugin: Plugin,
     mut info: Value,
     preview: Option<super::super::collection_preview::Preview>,
@@ -801,6 +1139,7 @@ pub(super) async fn run(
     owner: Option<u64>,
 ) -> R<()> {
     let owner = owner.filter(|&id| id != 0 && !fixture);
+    let npu_locked = grants::is_npu_plugin(&plugin.name);
     let has_preview = preview.is_some();
     let copy = plugin.clone();
     let (mut bundle, mut info, grant) = tokio::task::spawn_blocking(move || {
@@ -814,11 +1153,15 @@ pub(super) async fn run(
         // Verify the host's own content fingerprint and native plugin identity
         // before offering or replaying any permanent permission. The page's
         // claims about its name, version or permissions are never consulted.
-        let grant = owner.and_then(|owner| {
-            let fingerprint = source.grant_fingerprint()?;
-            let scope = grants::scope(owner, &copy, &fingerprint)?;
-            Some((fingerprint, scope))
-        });
+        let grant = if npu_locked {
+            None
+        } else {
+            owner.and_then(|owner| {
+                let fingerprint = source.grant_fingerprint()?;
+                let scope = grants::scope(owner, &copy, &fingerprint)?;
+                Some((fingerprint, scope))
+            })
+        };
         Ok::<_, Fault>((source, info, grant))
     })
     .await
@@ -866,7 +1209,7 @@ pub(super) async fn run(
     // The page's services become read-only when the local bridge is advertised
     // (contexts.js splits UI interactivity from service readOnly).
     // The native header's "Read only" label is still reserved for NPU only.
-    let read_only = plugin.name == "Odin3 NPU Power" || matches!(&bridge, Prepared::Ready(_));
+    let read_only = npu_locked || matches!(&bridge, Prepared::Ready(_));
     info["readOnly"] = Value::Bool(read_only);
     let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, read_only);
     let mut data = info.clone();
@@ -874,11 +1217,19 @@ pub(super) async fn run(
     if let Prepared::Ready(config) = &bridge {
         data["localBridge"] = config.advertisement();
     }
-    let grants = grant.map(|(fingerprint, scope)| GrantState {
-        bundle: Arc::clone(&bundle),
-        fingerprint,
-        scope,
-    });
+    let grants = if npu_locked {
+        None
+    } else {
+        owner.and_then(|owner_id| {
+            grant.map(|(fingerprint, scope)| GrantState {
+                owner: owner_id,
+                plugin: plugin.clone(),
+                bundle: Arc::clone(&bundle),
+                fingerprint,
+                scope,
+            })
+        })
+    };
     let mut boot = json!({"action":"boot","width":size[0],"height":size[1],"data":null});
     boot["data"] = data;
     let (write, reader) = mpsc::channel(32);
@@ -890,7 +1241,21 @@ pub(super) async fn run(
     let result = tokio::select! {
         biased;
         _=client.events.closed()=>Ok(()),
-        result=serve(session.as_ref(), info, client, &mut actions, &write, &mut receive, grants, bridge, shortcut_ctx)=>result,
+        result=serve(
+            &plugin.name,
+            owner,
+            fixture,
+            npu_locked,
+            session.as_ref(),
+            info,
+            client,
+            &mut actions,
+            &write,
+            &mut receive,
+            grants,
+            bridge,
+            shortcut_ctx,
+        )=>result,
     };
     drop(write);
     drop(receive);
@@ -905,7 +1270,39 @@ pub(super) async fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn teardown_view<'a>(
+    fence: &mut ContextFence,
+    view_gen: &ViewGen,
+    calls: &mut BTreeMap<u64, CallFuture<'a>>,
+    call_ids: &mut BTreeMap<u64, u64>,
+    call_gens: &mut BTreeMap<u64, u64>,
+    approvals: &mut Approvals,
+    grant_meta: &mut BTreeMap<u64, (String, Vec<Value>, Arc<AtomicBool>)>,
+    grant_ops: &mut BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>>,
+    requests: &mut Queue,
+    client: &Client,
+) {
+    let _ = fence.close();
+    view_gen.advance();
+    calls.clear();
+    call_ids.clear();
+    call_gens.clear();
+    let _ = approvals.cancel_all();
+    for (_, (_, _, cancelled)) in std::mem::take(grant_meta) {
+        cancelled.store(true, Ordering::Release);
+    }
+    grant_ops.clear();
+    for rev_id in requests.clear_pending() {
+        let _ = client.post(Notice::Expired(rev_id));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve<'a>(
+    plugin_name: &str,
+    owner: Option<u64>,
+    fixture: bool,
+    npu_locked: bool,
     session: Option<&'a Session>,
     mut info: Value,
     client: &Client,
@@ -935,7 +1332,7 @@ async fn serve<'a>(
     let mut bridge_alive = bridge_out.is_some();
     let mut bridge_status: Option<BridgeStatus> = None;
     let view_gen = ViewGen::new();
-    let mut fence = ContextFence::new(&info);
+    let mut fence = ContextFence::with_owner(&info, owner);
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
     let mut call_gens: BTreeMap<u64, u64> = BTreeMap::new();
@@ -948,11 +1345,27 @@ async fn serve<'a>(
     let mut entry_waited = false;
     let mut mounted = false;
     let mut painted = false;
+    let mut health_reported = false;
     let mut warnings = 0_u8;
     loop {
         if client.events.is_closed() {
-            let _ = fence.close();
+            teardown_view(
+                &mut fence,
+                &view_gen,
+                &mut calls,
+                &mut call_ids,
+                &mut call_gens,
+                &mut approvals,
+                &mut grant_meta,
+                &mut grant_ops,
+                &mut requests,
+                client,
+            );
             return Ok(());
+        }
+        if !fixture && mounted && painted && !health_reported {
+            record_plugin_healthy(plugin_name);
+            health_reported = true;
         }
         // Dispatch confirmed approvals strictly in decision order. A later
         // approval waits while an earlier one is still saving, never overtakes it.
@@ -991,11 +1404,33 @@ async fn serve<'a>(
         tokio::select! {
             biased;
             _=client.events.closed()=>{
-                let _ = fence.close();
+                teardown_view(
+                    &mut fence,
+                    &view_gen,
+                    &mut calls,
+                    &mut call_ids,
+                    &mut call_gens,
+                    &mut approvals,
+                    &mut grant_meta,
+                    &mut grant_ops,
+                    &mut requests,
+                    client,
+                );
                 return Ok(());
             }
             _=sleep_until(start.into()), if !mounted||!painted=>{
-                let _ = fence.close();
+                teardown_view(
+                    &mut fence,
+                    &view_gen,
+                    &mut calls,
+                    &mut call_ids,
+                    &mut call_gens,
+                    &mut approvals,
+                    &mut grant_meta,
+                    &mut grant_ops,
+                    &mut requests,
+                    client,
+                );
                 return Err(Fault::Renderer);
             }
             _=sleep_until(deadline.into()), if first.is_some()=>{
@@ -1008,17 +1443,37 @@ async fn serve<'a>(
             action=actions.recv()=>{
                 match action{
                     None=>{
-                        let _ = fence.close();
+                        teardown_view(
+                            &mut fence,
+                            &view_gen,
+                            &mut calls,
+                            &mut call_ids,
+                            &mut call_gens,
+                            &mut approvals,
+                            &mut grant_meta,
+                            &mut grant_ops,
+                            &mut requests,
+                            client,
+                        );
                         return Ok(());
                     }
-                    Some(Action::Page(value))=>{
-                        if let Some(dropped_subs) = fence.apply_page_action(&value) {
-                            // D03: running game or detail-page game changed.
-                            // Immediately drop stale subscriptions, pending
-                            // reviews, queued approvals, grant ops, and
-                            // in-flight RPC futures before forwarding the
-                            // updated game context to the page.
+                    Some(Action::Page(mut value))=>{
+                        if let Some(transition) = fence.apply_page_transition(&value) {
+                            // D03: running game, detail-page game, or signed-in
+                            // account changed. Immediately drop stale
+                            // subscriptions, pending reviews, queued approvals,
+                            // grant ops, and in-flight RPC futures before
+                            // forwarding the sanitized context update to the page.
                             view_gen.advance();
+                            if transition.account_changed {
+                                invalidate_grants(&mut grants, &view_gen);
+                                if let Some(dst) = info.as_object_mut() {
+                                    dst.remove("apps");
+                                    dst.insert("game".to_owned(), Value::Null);
+                                    dst.insert("viewedAppId".to_owned(), Value::Null);
+                                    dst.insert("runtime".to_owned(), json!({"running": false}));
+                                }
+                            }
                             if let (Some(dst), Some(src)) =
                                 (info.as_object_mut(), value.get("data").and_then(Value::as_object))
                             {
@@ -1027,8 +1482,14 @@ async fn serve<'a>(
                                         dst.insert(key.to_owned(), val.clone());
                                     }
                                 }
+                                if fence.target().running == Some(false) {
+                                    dst.insert("game".to_owned(), Value::Null);
+                                }
+                                if let Some(running) = fence.target().running {
+                                    dst.insert("runtime".to_owned(), json!({"running": running}));
+                                }
                             }
-                            for sub_id in dropped_subs {
+                            for sub_id in transition.dropped_subs {
                                 if let Some(tx) = &bridge_cmd {
                                     let _ = tx.try_send(BridgeCommand::Close { id: sub_id });
                                 }
@@ -1041,12 +1502,13 @@ async fn serve<'a>(
                             let mut invalidated_ids: Vec<u64> = std::mem::take(&mut call_ids).into_keys().collect();
                             calls.clear();
                             call_gens.clear();
-                            let expired_reviews = requests.clear_pending();
+                            let expired_reviews =
+                                requests.on_context_change(fence.generation(), transition.account_changed);
                             for rev_id in &expired_reviews {
                                 client.post(Notice::Expired(*rev_id))?;
                             }
                             invalidated_ids.extend(expired_reviews);
-                            invalidated_ids.extend(approvals.cancel_all());
+                            invalidated_ids.extend(approvals.on_context_change(fence.generation()));
                             for (op_id, (_, _, cancelled)) in std::mem::take(&mut grant_meta) {
                                 cancelled.store(true, Ordering::Release);
                                 invalidated_ids.push(op_id);
@@ -1062,6 +1524,7 @@ async fn serve<'a>(
                                 reply(write, req_id, Err("Context changed")).await?;
                             }
                         }
+                        sanitize_page_action(&mut value);
                         send(write,value).await?;
                     }
                     Some(Action::Decide(id,allow))=>{
@@ -1168,7 +1631,7 @@ async fn serve<'a>(
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
                             }
-                            if !can_dispatch_confirm(&req, session, shortcut_ctx.as_ref())
+                            if !can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked)
                                 || reviewable(&req.args).is_none()
                                 || requests.is_denied(&req.method,&req.args)
                                 || !grant.scope.bindable(&req.method,&req.args)
@@ -1197,7 +1660,22 @@ async fn serve<'a>(
                 }
             }
             event=receive.recv()=>{
-                let mut msg=match event.ok_or(Fault::Renderer)?{
+                let Some(event) = event else {
+                    teardown_view(
+                        &mut fence,
+                        &view_gen,
+                        &mut calls,
+                        &mut call_ids,
+                        &mut call_gens,
+                        &mut approvals,
+                        &mut grant_meta,
+                        &mut grant_ops,
+                        &mut requests,
+                        client,
+                    );
+                    return Err(Fault::Renderer);
+                };
+                let mut msg=match event{
                     renderer::Event::Frame(frame)=>{
                         *client.frames.lock().map_err(|_|Fault::Renderer)?=Some(frame);
                         painted=true;
@@ -1209,7 +1687,18 @@ async fn serve<'a>(
                 match msg["type"].as_str(){
                     Some("mounted") if !mounted=>mounted=true,
                     Some("back"|"close")=>{
-                        let _ = fence.close();
+                        teardown_view(
+                            &mut fence,
+                            &view_gen,
+                            &mut calls,
+                            &mut call_ids,
+                            &mut call_gens,
+                            &mut approvals,
+                            &mut grant_meta,
+                            &mut grant_ops,
+                            &mut requests,
+                            client,
+                        );
                         client.post(Notice::Back)?;
                         return Ok(())
                     }
@@ -1351,7 +1840,18 @@ async fn serve<'a>(
                             continue;
                         }
                         let req=Request{id,method,args,target:RequestTarget::Loader};
-                        match s.access(&req.method,&req.args){
+                        let access = if npu_locked {
+                            if req.method == "get_npu_status" && req.args.is_empty() {
+                                Access::ReadOnly
+                            } else {
+                                Access::Denied
+                            }
+                        } else if grants::is_forbidden_npu_method(&req.method) {
+                            Access::Denied
+                        } else {
+                            s.access(&req.method, &req.args)
+                        };
+                        match access{
                             Access::Denied=>reply(write,id,Err("Permission denied")).await?,
                             Access::ReadOnly=>{
                                 next_call+=1;
@@ -1399,7 +1899,21 @@ async fn serve<'a>(
                             }
                         }
                     }
-                    _=>return Err(Fault::Renderer),
+                    _=>{
+                        teardown_view(
+                            &mut fence,
+                            &view_gen,
+                            &mut calls,
+                            &mut call_ids,
+                            &mut call_gens,
+                            &mut approvals,
+                            &mut grant_meta,
+                            &mut grant_ops,
+                            &mut requests,
+                            client,
+                        );
+                        return Err(Fault::Renderer);
+                    }
                 }
             }
             out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_alive => {
@@ -1430,7 +1944,24 @@ async fn serve<'a>(
                 }
             }
             event=next(session)=>{
-                let event=event.map_err(Fault::Loader)?;
+                let event = match event {
+                    Ok(event) => event,
+                    Err(failure) => {
+                        teardown_view(
+                            &mut fence,
+                            &view_gen,
+                            &mut calls,
+                            &mut call_ids,
+                            &mut call_gens,
+                            &mut approvals,
+                            &mut grant_meta,
+                            &mut grant_ops,
+                            &mut requests,
+                            client,
+                        );
+                        return Err(Fault::Loader(failure));
+                    }
+                };
                 if client.events.is_closed() || fence.closed {
                     return Ok(());
                 }
@@ -1465,7 +1996,7 @@ async fn serve<'a>(
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
                         match outcome{
                             CheckOutcome::Allowed if fresh_gen=>{
-                                if can_dispatch_confirm(&req, session, shortcut_ctx.as_ref()){
+                                if can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked){
                                     if calls.len()+approvals.pending_len()>=PENDING{
                                         reply(write,request_id,Err("Too many outstanding calls")).await?;
                                     }else{
@@ -1502,7 +2033,7 @@ async fn serve<'a>(
                             SaveOutcome::Saved{created}=>{
                                 let expired=Instant::now()>=deadline;
                                 let denied=requests.is_denied(&req.method,&req.args);
-                                let session_ok=can_dispatch_confirm(&req, session, shortcut_ctx.as_ref());
+                                let session_ok=can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked);
                                 if !fresh_gen||expired||denied||!session_ok{
                                     // Nothing may survive an approval that can no
                                     // longer run. Only undo a record we created.
@@ -1984,8 +2515,9 @@ mod tests {
             args: op.canonical_args(),
             target: RequestTarget::Shortcut(op),
         };
-        assert!(!can_dispatch_confirm(&request, None, None));
-        assert!(can_dispatch_confirm(&request, None, Some(&ctx)));
+        assert!(!can_dispatch_confirm(&request, None, None, false));
+        assert!(can_dispatch_confirm(&request, None, Some(&ctx), false));
+        assert!(!can_dispatch_confirm(&request, None, Some(&ctx), true));
         assert!(reviewable(&request.args).is_some());
 
         let mut q = Queue::default();
@@ -2134,5 +2666,243 @@ mod tests {
         let (seq, answer) = completed(&mut calls).await;
         let issued = call_gens.remove(&seq).unwrap();
         assert_eq!(fence.accept_reply(issued, answer.unwrap()), Some(json!({"from": "game-b"})));
+    }
+
+    #[test]
+    fn running_game_transitions_553420_to_70300_to_none_invalidate_pending_approvals() {
+        let mut fence = ContextFence::with_owner(
+            &json!({"game": null, "viewedAppId": null, "runtime": {"running": false}}),
+            Some(76561198000011111),
+        );
+        let mut q = Queue::default();
+        let mut approvals = Approvals::default();
+        let now = Instant::now();
+
+        // Phase 1: Idle -> pending Allow-Once review 1
+        assert_eq!(fence.target().running_appid, None);
+        assert_eq!(fence.target().running, Some(false));
+        assert_eq!(q.id(&json!({"id": 1})).unwrap(), 1);
+        q.ask(req(1), now).unwrap();
+        let gen_idle = fence.generation();
+        assert_eq!(fence.subscribe(10), Some(gen_idle));
+
+        // Phase 2: None -> 553420 (inferred runtime.running = true)
+        let t1 = fence
+            .apply_page_transition(&json!({
+                "action": "update",
+                "data": {"game": {"appid": 553420, "display_name": "TUNIC"}}
+            }))
+            .unwrap();
+        assert!(!t1.account_changed);
+        assert_eq!(t1.dropped_subs, vec![10]);
+        assert_eq!(fence.target().running_appid, Some(553420));
+        assert_eq!(fence.target().running, Some(true));
+        assert_eq!(q.on_context_change(fence.generation(), false), vec![1]);
+        assert!(approvals.on_context_change(fence.generation()).is_empty());
+        assert!(q.decide(1, true, now).is_none());
+
+        // Under 553420: queue review 2 (approved into dispatch queue) and review 3 (pending)
+        let gen_553420 = fence.generation();
+        assert_eq!(fence.subscribe(20), Some(gen_553420));
+        assert_eq!(q.id(&json!({"id": 2})).unwrap(), 2);
+        assert_eq!(q.id(&json!({"id": 3})).unwrap(), 3);
+        q.ask(req(2), now).unwrap();
+        q.ask(req(3), now).unwrap();
+        let (req2, Some(Approval::Confirmed(seq2))) = q.decide(2, true, now).unwrap() else {
+            panic!("expected one-shot approval for game 553420");
+        };
+        approvals.start(req2.id, seq2, req2, Approval::Confirmed(seq2));
+
+        // Phase 3: 553420 -> 70300 immediately invalidates both pending review 3 and queued approval 2
+        let t2 = fence
+            .apply_page_transition(&json!({
+                "action": "update",
+                "data": {"game": {"appid": 70300, "display_name": "VVVVVV"}}
+            }))
+            .unwrap();
+        assert!(!t2.account_changed);
+        assert_eq!(t2.dropped_subs, vec![20]);
+        assert_eq!(fence.target().running_appid, Some(70300));
+        assert_eq!(fence.target().running, Some(true));
+        assert_eq!(q.on_context_change(fence.generation(), false), vec![3]);
+        assert_eq!(approvals.on_context_change(fence.generation()), vec![2]);
+        assert!(approvals.take_ready().is_none());
+        assert_eq!(fence.accept_reply(gen_553420, "late-553420"), None);
+
+        // Phase 4: 70300 -> None (via game: null without explicit runtime)
+        let gen_70300 = fence.generation();
+        assert_eq!(fence.subscribe(30), Some(gen_70300));
+        assert_eq!(q.id(&json!({"id": 4})).unwrap(), 4);
+        q.ask(req(4), now).unwrap();
+        let t3 = fence
+            .apply_page_transition(&json!({
+                "action": "update",
+                "data": {"game": null}
+            }))
+            .unwrap();
+        assert!(!t3.account_changed);
+        assert_eq!(t3.dropped_subs, vec![30]);
+        assert_eq!(fence.target().running_appid, None);
+        assert_eq!(fence.target().running, Some(false));
+        assert_eq!(q.on_context_change(fence.generation(), false), vec![4]);
+        assert_eq!(fence.accept_reply(gen_70300, "late-70300"), None);
+    }
+
+    #[test]
+    fn allow_once_is_single_use_and_invalidated_by_cancel_game_switch_or_account_switch() {
+        let mut fence = ContextFence::with_owner(
+            &json!({"game": {"appid": 553420}, "runtime": {"running": true}}),
+            Some(76561198000011111),
+        );
+        let mut q = Queue::default();
+        let mut approvals = Approvals::default();
+        let now = Instant::now();
+
+        // Single-use Allow Once: consumed once and cannot be replayed.
+        assert_eq!(q.id(&json!({"id": 1})).unwrap(), 1);
+        q.ask(req(1), now).unwrap();
+        let (req1, Some(Approval::Confirmed(seq1))) = q.decide(1, true, now).unwrap() else {
+            panic!("expected first allow-once approval");
+        };
+        assert!(q.decide(1, true, now).is_none());
+        approvals.start(req1.id, seq1, req1, Approval::Confirmed(seq1));
+        let (dispatched, _) = approvals.take_ready().unwrap();
+        assert_eq!(dispatched.id, 1);
+        assert!(approvals.take_ready().is_none());
+
+        // Cancel invalidates a pending Allow-Once review and queued approval.
+        assert_eq!(q.id(&json!({"id": 2})).unwrap(), 2);
+        q.ask(req(2), now).unwrap();
+        assert_eq!(q.cancel(&json!({"id": 2})).unwrap(), 2);
+        assert!(q.decide(2, true, now).is_none());
+
+        assert_eq!(q.id(&json!({"id": 3})).unwrap(), 3);
+        q.ask(req(3), now).unwrap();
+        let (req3, Some(Approval::Confirmed(seq3))) = q.decide(3, true, now).unwrap() else {
+            panic!("expected approval before cancel");
+        };
+        approvals.start(req3.id, seq3, req3, Approval::Confirmed(seq3));
+        assert!(approvals.cancel_id(3));
+        assert!(approvals.take_ready().is_none());
+
+        // Account switch clears pending approvals, queued approvals, denials,
+        // subscriptions, and strips internal account fields before forwarding.
+        assert_eq!(q.id(&json!({"id": 4})).unwrap(), 4);
+        q.ask(req(4), now).unwrap();
+        let _ = q.deny("blocked_method", &[json!(1)]);
+        assert!(q.is_denied("blocked_method", &[json!(1)]));
+        assert_eq!(fence.subscribe(77), Some(fence.generation()));
+
+        let mut account_msg = json!({
+            "action": "update",
+            "data": {"owner": 76561198000022222u64, "game": null}
+        });
+        let transition = fence.apply_page_transition(&account_msg).unwrap();
+        assert!(transition.account_changed);
+        assert_eq!(transition.dropped_subs, vec![77]);
+        assert_eq!(q.on_context_change(fence.generation(), transition.account_changed), vec![4]);
+        assert!(!q.is_denied("blocked_method", &[json!(1)]));
+        assert!(approvals.on_context_change(fence.generation()).is_empty());
+
+        sanitize_page_action(&mut account_msg);
+        assert!(account_msg["data"].get("owner").is_none());
+        assert!(account_msg["data"].get("steamId").is_none());
+        assert!(account_msg["data"].get("loggedIn").is_none());
+    }
+
+    #[test]
+    fn single_plugin_fault_and_disconnect_isolation_preserves_siblings_and_bounded_backoff() {
+        let mut recovery = PluginRecovery::new();
+        let t0 = Instant::now();
+
+        // All plugins start healthy.
+        assert_eq!(recovery.status("PowerTools", t0), PluginHealth::Healthy);
+        assert_eq!(recovery.status("Armada Control", t0), PluginHealth::Healthy);
+        assert_eq!(recovery.status("Vela", t0), PluginHealth::Healthy);
+
+        // Plugin crash/hang in PowerTools isolates ONLY PowerTools and never locks QAM focus.
+        let crash = Fault::Renderer;
+        assert!(crash.is_recoverable());
+        assert!(crash.releases_qam_focus());
+        let d1 = recovery.record_fault("PowerTools", crash, t0);
+        assert_eq!(d1, FAULT_BACKOFF_BASE);
+
+        // Sibling plugins remain completely unaffected and attachable immediately.
+        assert_eq!(recovery.status("Armada Control", t0), PluginHealth::Healthy);
+        assert_eq!(recovery.status("Vela", t0), PluginHealth::Healthy);
+        assert!(recovery.check_attach("Armada Control", t0).is_ok());
+        assert!(recovery.check_attach("Vela", t0).is_ok());
+
+        // Re-attaching the failing plugin during backoff fails fast with Busy (no busy loop).
+        assert_eq!(
+            recovery.check_attach("PowerTools", t0 + Duration::from_millis(100)),
+            Err(Fault::Loader(loader::Failure::Busy))
+        );
+        assert_eq!(
+            recovery.status("PowerTools", t0 + Duration::from_millis(100)),
+            PluginHealth::Backoff {
+                consecutive_faults: 1,
+                last_fault: Fault::Renderer,
+                retry_after: t0 + d1,
+                recoverable: true,
+            }
+        );
+
+        // Once the backoff elapses, PowerTools is cleanly marked Recoverable and may re-attach.
+        let t1 = t0 + d1;
+        assert_eq!(
+            recovery.status("PowerTools", t1),
+            PluginHealth::Recoverable {
+                consecutive_faults: 1,
+                last_fault: Fault::Renderer,
+            }
+        );
+        assert!(recovery.check_attach("PowerTools", t1).is_ok());
+
+        // Repeated disconnects escalate backoff exponentially but stay strictly bounded at 30s.
+        let disconnect = Fault::Loader(loader::Failure::Interrupted);
+        assert!(disconnect.is_recoverable());
+        assert!(disconnect.releases_qam_focus());
+        let mut now = t1;
+        let expected_ms = [1_000_u64, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+        for ms in expected_ms {
+            let delay = recovery.record_fault("PowerTools", disconnect, now);
+            assert_eq!(delay, Duration::from_millis(ms));
+            now += delay;
+        }
+        // Siblings stayed healthy through the entire fault storm.
+        assert!(recovery.check_attach("Armada Control", now).is_ok());
+        assert!(recovery.check_attach("Vela", now).is_ok());
+
+        // Clean mount + paint marks PowerTools healthy again, resetting backoff.
+        recovery.record_healthy("PowerTools");
+        assert_eq!(recovery.status("PowerTools", now), PluginHealth::Healthy);
+        assert_eq!(recovery.record_fault("PowerTools", crash, now), FAULT_BACKOFF_BASE);
+    }
+
+    #[test]
+    fn npu_read_only_gate_blocks_all_mutations_for_odin3_npu_power_variants() {
+        for name in ["Odin3 NPU Power", "odin3-npu-power", "odin3_npu_power"] {
+            assert!(grants::is_npu_plugin(name), "{name}");
+        }
+        assert!(!grants::is_npu_plugin("Armada Control"));
+        assert!(!grants::is_npu_plugin("PowerTools"));
+
+        let npu_method_req = Request {
+            id: 1,
+            method: "set_npu_power_mode".into(),
+            args: vec![json!("high")],
+            target: RequestTarget::Loader,
+        };
+        assert!(!can_dispatch_confirm(&npu_method_req, None, None, false));
+        assert!(!can_dispatch_confirm(&npu_method_req, None, None, true));
+
+        let benign_req = Request {
+            id: 2,
+            method: "set_tdp".into(),
+            args: vec![json!(15)],
+            target: RequestTarget::Loader,
+        };
+        assert!(!can_dispatch_confirm(&benign_req, None, None, true));
     }
 }

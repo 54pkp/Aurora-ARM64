@@ -232,7 +232,6 @@ impl Scope {
     /// Re-verify live account, plugin identity, version, privilege level,
     /// active status, non-NPU invariant, and content fingerprint against this
     /// scope before replaying a persisted grant.
-    #[allow(dead_code)]
     pub(super) fn matches_binding(&self, owner: u64, p: &Plugin, code: &str) -> bool {
         owner != 0
             && self.owner == owner
@@ -253,7 +252,6 @@ impl Scope {
     /// Strict verification entry point combining live binding verification
     /// (account + plugin id + version + content fingerprint) with persisted
     /// exact-method + canonical-args lookup.
-    #[allow(dead_code)]
     pub(super) fn allowed_verified(
         &self,
         owner: u64,
@@ -396,6 +394,8 @@ impl Scope {
     fn matches(&self, r: &StoredRecord, id: &str, method: &str) -> bool {
         self.valid_identity()
             && valid_method(method)
+            && !is_npu_plugin(&r.name)
+            && valid_method(&r.method)
             && ct_eq(&r.id, id)
             && r.name == self.name
             && r.version == self.version
@@ -686,11 +686,11 @@ fn valid_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_npu_plugin(name: &str) -> bool {
+pub(super) fn is_npu_plugin(name: &str) -> bool {
     name.eq_ignore_ascii_case(NPU) || has_npu_token(name)
 }
 
-fn is_forbidden_npu_method(method: &str) -> bool {
+pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
     has_npu_token(method) || method.eq_ignore_ascii_case("set_vela_service_enabled")
 }
 
@@ -2070,5 +2070,154 @@ mod tests {
         assert_eq!(revoke_plugin_in_outcome(&root, owner, "PluginB"), RevokeOutcome::Removed);
         assert!(!sb.allowed("set_tdp", &[json!(15)]));
         assert!(sb.bindable("set_tdp", &[json!(20)]));
+    }
+
+    #[test]
+    fn strict_five_tuple_binding_denies_any_single_dimension_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner_a = 76561198000010001u64;
+        let owner_b = 76561198000010002u64;
+        let p_v1 = plugin("PowerTools", Some("1.5.0"), false);
+        let p_upgrade = plugin("PowerTools", Some("1.5.1"), false);
+        let p_downgrade = plugin("PowerTools", Some("1.4.9"), false);
+
+        let scope = scope_at(&root, owner_a, &p_v1, &code_a());
+        // Default deny before Always Allow.
+        assert!(!scope.allowed("set_tdp", &[json!(10)]));
+        assert!(!scope.allowed_verified(owner_a, &p_v1, &code_a(), "set_tdp", &[json!(10)]));
+
+        let basis = scope.epoch().unwrap();
+        assert_eq!(scope.remember("set_tdp", &[json!(10)], basis, || true), Ok(Saved::Added));
+        assert!(scope.allowed_verified(owner_a, &p_v1, &code_a(), "set_tdp", &[json!(10)]));
+
+        // 1. Account change -> DENY (even with identical plugin, version, fingerprint, method, args).
+        let scope_other_account = scope_at(&root, owner_b, &p_v1, &code_a());
+        assert!(!scope_other_account.allowed("set_tdp", &[json!(10)]));
+        assert!(!scope.allowed_verified(owner_b, &p_v1, &code_a(), "set_tdp", &[json!(10)]));
+
+        // 2. Plugin version upgrade OR downgrade -> DENY.
+        let scope_upgrade = scope_at(&root, owner_a, &p_upgrade, &code_a());
+        let scope_downgrade = scope_at(&root, owner_a, &p_downgrade, &code_a());
+        assert!(!scope_upgrade.allowed("set_tdp", &[json!(10)]));
+        assert!(!scope_downgrade.allowed("set_tdp", &[json!(10)]));
+        assert!(!scope.allowed_verified(owner_a, &p_upgrade, &code_a(), "set_tdp", &[json!(10)]));
+        assert!(!scope.allowed_verified(owner_a, &p_downgrade, &code_a(), "set_tdp", &[json!(10)]));
+
+        // 3. Plugin content fingerprint change with identical version -> DENY.
+        let scope_modified_code = scope_at(&root, owner_a, &p_v1, &code_b());
+        assert!(!scope_modified_code.allowed("set_tdp", &[json!(10)]));
+        assert!(!scope.allowed_verified(owner_a, &p_v1, &code_b(), "set_tdp", &[json!(10)]));
+
+        // 4. Method name change -> DENY.
+        assert!(!scope.allowed("set_gpu_clock", &[json!(10)]));
+        assert!(!scope.allowed_verified(owner_a, &p_v1, &code_a(), "set_gpu_clock", &[json!(10)]));
+
+        // 5. Canonical arguments change (10 vs 25, extra args, string vs int, empty) -> DENY.
+        for other_args in [
+            vec![json!(25)],
+            vec![json!(10), json!(0)],
+            vec![json!("10")],
+            vec![json!(10.0)],
+            vec![],
+        ] {
+            assert!(!scope.allowed("set_tdp", &other_args), "{other_args:?}");
+            assert!(
+                !scope.allowed_verified(owner_a, &p_v1, &code_a(), "set_tdp", &other_args),
+                "{other_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn odin3_npu_power_0_1_1_rejects_write_grants_even_with_tampered_persisted_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 76561198000010003u64;
+
+        // Bootstrap valid private directory/file structure via a benign plugin first.
+        let benign = plugin("Armada Control", Some("1.0.0"), false);
+        let benign_scope = scope_at(&root, owner, &benign, &code_a());
+        let basis = benign_scope.epoch().unwrap();
+
+        for npu_name in ["Odin3 NPU Power", "odin3-npu-power", "odin3_npu_power"] {
+            let npu_plugin = plugin(npu_name, Some("0.1.1"), true);
+            assert!(
+                scope_in(root.clone(), owner, &npu_plugin, &code_a(), false).is_none(),
+                "{npu_name}"
+            );
+
+            // Forge a syntactically valid, correctly owner-tagged, correctly hashed record on disk
+            // for Odin3 NPU Power 0.1.1 using an ordinary-looking write method name ("set_tdp").
+            let forged_id =
+                compute_record_id(owner, npu_name, "0.1.1", 1, true, &code_a(), "set_tdp", &[json!(15)]).unwrap();
+            let tampered = format!(
+                r#"{{"format":1,"owner_tag":"{}","epoch":{},"records":[{{"id":"{}","name":"{}","version":"0.1.1","api_version":1,"root":true,"code":"{}","method":"set_tdp"}}]}}"#,
+                owner_hash(owner),
+                basis,
+                forged_id,
+                npu_name,
+                code_a()
+            );
+            let path = owner_path(&root, owner);
+            fs::write(&path, tampered.as_bytes()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // Store validation fails closed on the tampered NPU record.
+            assert!(list_in(&root, owner).is_none(), "{npu_name}");
+
+            // Even a white-box constructed Scope for the NPU plugin refuses every check and save.
+            let forged_scope = Scope {
+                config_root: root.clone(),
+                check_preview: false,
+                owner,
+                name: npu_name.into(),
+                version: "0.1.1".into(),
+                api_version: 1,
+                root: true,
+                code: code_a(),
+            };
+            assert!(!forged_scope.bindable("set_tdp", &[json!(15)]), "{npu_name}");
+            assert!(!forged_scope.allowed("set_tdp", &[json!(15)]), "{npu_name}");
+            assert!(
+                !forged_scope.allowed_verified(owner, &npu_plugin, &code_a(), "set_tdp", &[json!(15)]),
+                "{npu_name}"
+            );
+            assert_eq!(
+                forged_scope.remember("set_tdp", &[json!(15)], basis, || true),
+                Err(RememberError::Failed),
+                "{npu_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_deny_always_allow_and_per_entry_revoke_atomic_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 76561198000010004u64;
+        let p = plugin("Armada Control", Some("1.2.0"), true);
+        let s = scope_at(&root, owner, &p, &code_a());
+
+        // Default deny for all mutating calls.
+        assert!(!s.allowed("set_tdp", &[json!(10)]));
+        assert!(!s.allowed("set_tdp", &[json!(18)]));
+
+        // Persist two distinct entries under the same plugin.
+        let basis = s.epoch().unwrap();
+        assert_eq!(s.remember("set_tdp", &[json!(10)], basis, || true), Ok(Saved::Added));
+        assert_eq!(s.remember("set_tdp", &[json!(18)], basis, || true), Ok(Saved::Added));
+        let id_10 = s.grant_id("set_tdp", &[json!(10)]).unwrap();
+        assert!(s.allowed_verified(owner, &p, &code_a(), "set_tdp", &[json!(10)]));
+        assert!(s.allowed_verified(owner, &p, &code_a(), "set_tdp", &[json!(18)]));
+
+        // Per-entry revoke atomically removes ONLY set_tdp(10) with immediate effect.
+        assert_eq!(revoke_in_outcome(&root, owner, &id_10), RevokeOutcome::Removed);
+        assert!(!s.allowed("set_tdp", &[json!(10)]));
+        assert!(!s.allowed_verified(owner, &p, &code_a(), "set_tdp", &[json!(10)]));
+        assert!(s.allowed_verified(owner, &p, &code_a(), "set_tdp", &[json!(18)]));
+        assert_eq!(list_in(&root, owner).unwrap().len(), 1);
+        // Pre-revoke basis can never resurrect the revoked entry.
+        assert_eq!(s.remember("set_tdp", &[json!(10)], basis, || true), Err(RememberError::Stale));
     }
 }

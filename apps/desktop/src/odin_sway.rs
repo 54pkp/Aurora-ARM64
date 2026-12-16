@@ -396,7 +396,32 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
             .env_remove("WLR_ODIN_TRACE_FLIPS")
             .env_remove(DEFER_PLACEHOLDER)
             .env_remove(PARK_SPLIT)
-            .env_remove("DISPLAY");
+            .env_remove("DISPLAY")
+            .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
+            .env_remove("GAMESCOPE_LIMITER_FILE")
+            .env_remove("GAMESCOPE_MODE_SAVE_FILE")
+            .env_remove("GAMESCOPE_PATCHED_EDID_FILE")
+            .env_remove("GAMESCOPE_DISABLE_ASYNC_FLIPS")
+            .env_remove("GAMESCOPE_FORCE_VULKAN_REALTIME")
+            .env_remove("GAMESCOPE_FALLBACK_APPID")
+            .env_remove("GAMESCOPE_NV12_COLORSPACE")
+            .env_remove("STEAM_MULTIPLE_XWAYLANDS")
+            .env_remove("STEAM_USE_MANGOAPP")
+            .env_remove("STEAM_MANGOAPP_PRESETS_SUPPORTED")
+            .env_remove("STEAM_MANGOAPP_HORIZONTAL_SUPPORTED")
+            .env_remove("STEAM_GAMESCOPE_COLOR_MANAGED")
+            .env_remove("STEAM_GAMESCOPE_HDR_SUPPORTED")
+            .env_remove("STEAM_GAMESCOPE_VRR_SUPPORTED")
+            .env_remove("STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER")
+            .env_remove("STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT")
+            .env_remove("STEAM_GAMESCOPE_NIS_SUPPORTED")
+            .env_remove("STEAM_GAMESCOPE_HAS_TEARING_SUPPORT")
+            .env_remove("STEAM_GAMESCOPE_TEARING_SUPPORTED")
+            .env_remove("STEAM_GAMESCOPE_VIRTUAL_WHITE")
+            .env_remove("MANGOHUD_CONFIGFILE")
+            .env_remove("RADV_FORCE_VRS_CONFIG_FILE")
+            .env_remove("QT_IM_MODULE")
+            .env_remove("GTK_IM_MODULE");
         apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);

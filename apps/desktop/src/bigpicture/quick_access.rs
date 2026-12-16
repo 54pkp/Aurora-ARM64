@@ -24,6 +24,7 @@ mod color;
 mod host_controls;
 #[cfg(target_os = "linux")]
 mod decky;
+pub(crate) mod framegen_status;
 pub(crate) mod perf_profile;
 mod perf_status;
 

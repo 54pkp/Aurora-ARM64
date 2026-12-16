@@ -10,6 +10,9 @@ mod pad_test;
 pub(super) use pad_test::input_test;
 
 use super::focus::{Dir, Place};
+use super::system::power::{
+    ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id,
+};
 use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
 use crate::builtin::settings::{AppFlags, FpsCorner};
@@ -54,7 +57,11 @@ pub struct SettingsState {
     proton_cache: Option<(Instant, Vec<(String, String)>)>,
     /// "Sign out" was pressed once: needs a second press before this time.
     confirm_until: f64,
+    /// Active sign-out confirmation guard (invalidates if a download starts).
+    signout_guard: Option<ConfirmModal>,
     last_focus: Option<Id>,
+    /// Last focused row index in the right pane for focus recovery on reflow.
+    last_row_index: Option<usize>,
     // A manual scroll may leave focus offscreen until the next navigation.
     nav_paused: Option<Id>,
     rows_paused: Option<Id>,
@@ -75,6 +82,9 @@ impl SettingsState {
     pub fn open_at(&mut self, section: usize) {
         self.stop_input_test();
         self.section = section.min(sections().len().saturating_sub(1));
+        self.confirm_until = 0.0;
+        self.signout_guard = None;
+        self.last_row_index = None;
         self.storage_cache = None;
         self.storage_rx = None;
         self.controller_cache = None;
@@ -104,6 +114,8 @@ pub(super) const SYSTEM: usize = 9;
 
 const SIZES: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
 const SCROLL_SPEEDS: [f32; 7] = [0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
+const DEFAULT_BP_SCALE: f32 = 1.0;
+const DEFAULT_SCROLL_SPEED: f32 = 2.0;
 const SPEEDS_KBPS: [u32; 7] = [1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
 const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
 const STATUSES: [PersonaState; 5] = [
@@ -205,14 +217,127 @@ fn step_in<T: PartialEq + Copy>(list: &[T], now: T, delta: i32) -> T {
     list[step_index(list.len(), idx, delta, delta > 1)]
 }
 
-fn step_f32(list: &[f32], now: f32, delta: i32) -> f32 {
-    let idx = list
-        .iter()
+/// Clamp Big Picture interface scale cleanly to its supported bounds.
+/// Non-finite or non-positive values fall back to 100% without touching desktop zoom.
+pub(crate) fn clamp_bp_scale(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(SIZES[0], SIZES[SIZES.len() - 1])
+    } else {
+        DEFAULT_BP_SCALE
+    }
+}
+
+/// Clamp scroll speed multiplier cleanly to its supported Big Picture bounds.
+pub(crate) fn clamp_scroll_speed(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(SCROLL_SPEEDS[0], SCROLL_SPEEDS[SCROLL_SPEEDS.len() - 1])
+    } else {
+        DEFAULT_SCROLL_SPEED
+    }
+}
+
+fn nearest_f32_index(list: &[f32], value: f32) -> usize {
+    if list.is_empty() {
+        return 0;
+    }
+    let clamped = if value.is_finite() {
+        value.clamp(list[0], list[list.len() - 1])
+    } else {
+        list[0]
+    };
+    list.iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - now).abs().total_cmp(&(*b - now).abs()))
+        .min_by(|(_, a), (_, b)| (*a - clamped).abs().total_cmp(&(*b - clamped).abs()))
         .map(|(i, _)| i)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn step_f32(list: &[f32], now: f32, delta: i32) -> f32 {
+    if list.is_empty() {
+        return now;
+    }
+    let idx = nearest_f32_index(list, now);
     list[step_index(list.len(), idx, delta, delta > 1)]
+}
+
+pub(crate) fn step_bp_scale(current: f32, delta: i32) -> f32 {
+    step_f32(&SIZES, clamp_bp_scale(current), delta)
+}
+
+pub(crate) fn step_scroll_speed(current: f32, delta: i32) -> f32 {
+    step_f32(&SCROLL_SPEEDS, clamp_scroll_speed(current), delta)
+}
+
+pub(crate) fn step_button_hints(current: ButtonHintMode, delta: i32) -> ButtonHintMode {
+    let modes = ButtonHintMode::ALL;
+    let idx = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+    modes[step_index(modes.len(), idx, delta, delta > 1)]
+}
+
+/// Responsive section rail width: keeps Chinese and English section names
+/// readable while preserving right-column space at 150% UI scale.
+pub(crate) fn nav_column_width(total_w: f32, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
+    let max_w = (total_w * 0.32).min(380.0 * s);
+    let min_w = (240.0 * s).min(max_w);
+    (total_w * 0.26).clamp(min_w, max_w)
+}
+
+/// Maximum width reserved for a Choice row's value text so labels and notes
+/// retain room without truncation at 150% UI scale.
+pub(crate) fn choice_value_max_width(row_width: f32, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let row_width = if row_width.is_finite() && row_width > 0.0 { row_width } else { 0.0 };
+    (row_width * 0.36)
+        .min((row_width - 200.0 * s).max(row_width * 0.28))
+        .max(96.0 * s)
+        .min(row_width * 0.45)
+}
+
+/// Compute row height from wrapped label and note heights so multi-line
+/// Chinese labels and descriptions never clip or truncate at 150% scale.
+pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let min_h = if has_note { 98.0 } else { 76.0 } * s;
+    let content_h = if has_note {
+        16.0 * s + label_h + 6.0 * s + note_h + 16.0 * s
+    } else {
+        18.0 * s + label_h + 18.0 * s
+    };
+    content_h.max(min_h)
+}
+
+/// Preserve gamepad focus inside the right-hand settings pane across value,
+/// scale, theme, and hint updates, falling back to the nearest surviving row
+/// if a conditional or theme-option row disappears.
+pub(crate) fn resolve_row_focus(
+    current: Option<Id>,
+    rendered: &[Id],
+    fallback_index: Option<usize>,
+) -> Option<Id> {
+    if let Some(id) = current && rendered.contains(&id) {
+        return Some(id);
+    }
+    if rendered.is_empty() {
+        return None;
+    }
+    let idx = fallback_index.unwrap_or(0).min(rendered.len() - 1);
+    Some(rendered[idx])
+}
+
+fn layout_wrapped(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    max_width: f32,
+    max_rows: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
 }
 
 /// Flip one of the app's on/off settings.
@@ -849,9 +974,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     hints == ButtonHintMode::Auto,
                     hints == ButtonHintMode::Keyboard,
                     step_act(|_, f, _, delta| {
-                        let modes = ButtonHintMode::ALL;
-                        let current = modes.iter().position(|mode| *mode == f.app.prefs.bigpicture_hints).unwrap_or(0);
-                        f.app.prefs.bigpicture_hints = modes[step_index(modes.len(), current, delta, delta > 1)];
+                        f.app.prefs.bigpicture_hints = step_button_hints(f.app.prefs.bigpicture_hints, delta);
                     }),
                 ),
                 toggle(
@@ -1157,7 +1280,25 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         ACCOUNT => {
             let me = f.app.state.me().map(|m| m.state).unwrap_or(PersonaState::Online);
             let status_idx = STATUSES.iter().position(|s| *s == me).unwrap_or(0);
-            let armed = f.now < bp.settings.confirm_until;
+            let signout_ctx = ConfirmContext {
+                account: f.app.state.steam_id,
+                active_download: active_download_id(&f.app.state),
+                playing: f.app.state.playing,
+                power_availability: None,
+            };
+            let signout_row_id = Id::unique(("bp-set-row", ACCOUNT, "acct-signout"));
+            let armed = if f.now < bp.settings.confirm_until && bp.focus.current == Some(signout_row_id) {
+                bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+                    let _ = guard.review(signout_ctx);
+                    !guard.is_invalidated()
+                })
+            } else {
+                false
+            };
+            if !armed {
+                bp.settings.confirm_until = 0.0;
+                bp.settings.signout_guard = None;
+            }
             let balance = f
                 .app
                 .state
@@ -1191,6 +1332,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     checked: false,
                     act: act(|bp, f, _| {
                         bp.settings.confirm_until = 0.0;
+                        bp.settings.signout_guard = None;
                         bp.open(Page::Support(f.app.state.steam_id, None), f.now);
                     }),
                 });
@@ -1235,13 +1377,29 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     danger: true,
                     checked: false,
                     act: act(move |bp, f, ctx| {
+                        let live_ctx = ConfirmContext {
+                            account: f.app.state.steam_id,
+                            active_download: active_download_id(&f.app.state),
+                            playing: f.app.state.playing,
+                            power_availability: None,
+                        };
                         if armed {
+                            let confirmed = bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+                                guard.set_focus(ConfirmFocus::Confirm);
+                                guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
+                            });
                             bp.settings.confirm_until = 0.0;
-                            bp.leave(ctx);
-                            if !f.app.demo {
-                                f.app.client.send(Command::LogOut);
+                            bp.settings.signout_guard = None;
+                            if confirmed {
+                                bp.leave(ctx);
+                                if !f.app.demo {
+                                    f.app.client.send(Command::LogOut);
+                                }
                             }
                         } else {
+                            let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
+                            let _ = guard.review(live_ctx);
+                            bp.settings.signout_guard = Some(guard);
                             bp.settings.confirm_until = f.now + 4.0;
                         }
                     }),
@@ -1358,28 +1516,20 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let lang = i18n::language();
             let langs = i18n::Lang::ALL;
             let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
-            let size_idx = SIZES
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| (*a - f.app.prefs.bigpicture_scale).abs().total_cmp(&(*b - f.app.prefs.bigpicture_scale).abs()))
-                .map(|(i, _)| i)
-                .unwrap_or(1);
-            let scroll_idx = SCROLL_SPEEDS
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| (*a - flags.scroll_speed).abs().total_cmp(&(*b - flags.scroll_speed).abs()))
-                .map(|(i, _)| i)
-                .unwrap_or(3);
+            let bp_scale = clamp_bp_scale(f.app.prefs.bigpicture_scale);
+            let size_idx = nearest_f32_index(&SIZES, bp_scale);
+            let scroll_speed = clamp_scroll_speed(flags.scroll_speed);
+            let scroll_idx = nearest_f32_index(&SCROLL_SPEEDS, scroll_speed);
             vec![
                 choice(
                     "gen-scale",
                     t!("Interface size"),
                     t!("Scales Big Picture text and tiles for your TV or handheld screen."),
-                    format!("{}%", (f.app.prefs.bigpicture_scale * 100.0).round() as u32),
+                    format!("{}%", (bp_scale * 100.0).round() as u32),
                     size_idx == 0,
                     size_idx + 1 >= SIZES.len(),
                     step_act(|_, f, _, delta| {
-                        f.app.prefs.bigpicture_scale = step_f32(&SIZES, f.app.prefs.bigpicture_scale, delta);
+                        f.app.prefs.bigpicture_scale = step_bp_scale(f.app.prefs.bigpicture_scale, delta);
                     }),
                 ),
                 toggle(
@@ -1424,13 +1574,32 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     "gen-scroll",
                     t!("Scroll speed"),
                     t!("How far the mouse wheel and touchpad scroll."),
-                    format!("{:.2}×", flags.scroll_speed),
+                    format!("{:.2}×", scroll_speed),
                     scroll_idx == 0,
                     scroll_idx + 1 >= SCROLL_SPEEDS.len(),
                     step_act(|_, f, _, delta| {
-                        let flags = f.app.shared_flags();
-                        let mut l = flags.lock().unwrap();
-                        l.scroll_speed = step_f32(&SCROLL_SPEEDS, l.scroll_speed, delta);
+                        let next = {
+                            let flags = f.app.shared_flags();
+                            let mut l = flags.lock().unwrap();
+                            l.scroll_speed = step_scroll_speed(l.scroll_speed, delta);
+                            l.scroll_speed
+                        };
+                        f.app.prefs.scroll_speed = next;
+                    }),
+                ),
+                toggle(
+                    "gen-smooth-scroll",
+                    t!("Smooth scrolling"),
+                    t!("Glide each mouse wheel step over a few frames. Off: the page jumps the whole step at once."),
+                    flags.smooth_scroll,
+                    act(|_, f, _| {
+                        let next = {
+                            let flags = f.app.shared_flags();
+                            let mut l = flags.lock().unwrap();
+                            l.smooth_scroll = !l.smooth_scroll;
+                            l.smooth_scroll
+                        };
+                        f.app.prefs.smooth_scroll = next;
                     }),
                 ),
                 toggle(
@@ -1536,9 +1705,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let into_rows = !handled_choice_dir && dir == Some(Dir::Right) && is_nav(was) && !is_tab(cur) && (bp.focus.moved || cur == was);
     bp.settings.last_focus = bp.focus.current;
 
-    // Responsive rail width so 1280×800 handheld screens keep plenty of room for values.
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+
+    // Responsive rail width so 1280×800 handheld screens keep plenty of room for values at 150%.
     let total_w = f.view.width() - 2.0 * f.pad;
-    let nav_w = (total_w * 0.27).clamp(280.0 * s, 400.0 * s);
+    let nav_w = nav_column_width(total_w, s);
     let nav_h = 64.0 * s;
     let nav_gap = 6.0 * s;
     let nav_area = Rect::from_min_max(
@@ -1574,7 +1745,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         nsc.reveal(a, b, nav_view, 16.0 * s);
     }
     nsc.clamp(list.len() as f32 * (nav_h + nav_gap), nav_view);
-    if opening {
+    if opening || reduced_motion {
         nsc.pos = nsc.target;
     }
     nsc.step(ui);
@@ -1591,6 +1762,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         if hit.focused && bp.settings.section != i {
             bp.settings.section = i;
             bp.settings.confirm_until = 0.0;
+            bp.settings.signout_guard = None;
+            bp.settings.last_row_index = None;
             let sc = bp.scroller("rows");
             sc.pos = 0.0;
             sc.target = 0.0;
@@ -1611,7 +1784,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             label,
             w::font_semibold(21.0 * s),
             c,
-            r.width() - 78.0 * s,
+            (r.width() - 74.0 * s).max(40.0),
         );
         if hit.focused {
             bp.focus.ring_around_clipped(r, 12.0 * s, nav_clip);
@@ -1622,7 +1795,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
     let x = left + nav_w + 30.0 * s;
-    let width = (f.view.right() - f.pad - x).min(1120.0 * s);
+    let width = (f.view.right() - f.pad - x).max(160.0).min(1120.0 * s);
     let area = Rect::from_min_max(
         pos2(x - 12.0 * s, body_top - 8.0 * s),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
@@ -1650,79 +1823,104 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let mut picked_step: Option<(StepAct, i32)> = None;
     let mut first_row = None;
     let mut reveal = None;
+    let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
     let row_top = y;
 
     bp.settings.choice_ids.clear();
     bp.settings.choice_can_step_left.clear();
 
-    for row in list_rows {
-        let has_note = matches!(&row, Row::Toggle { note, .. } | Row::Choice { note, .. } if !note.is_empty());
-        let storage_info = cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && section == STORAGE && matches!(&row, Row::Info { .. });
-        let h = if has_note || storage_info { 98.0 } else { 76.0 } * s;
-        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-        y += h + 10.0 * s;
-        if let Row::Info { label, value } = &row {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            // Read-only status rows must be reachable with a controller too.
-            if matches!(section, SYSTEM | LIBRARY | STORAGE) {
-                let id = Id::unique(("bp-status", section, label.as_str()));
-                let bounds = (id, r.top() - row_top, r.bottom() - row_top);
-                first_row.get_or_insert(bounds);
-                let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
-                if hit.focused {
-                    bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
-                    reveal = Some(bounds);
-                }
-                if storage_info {
-                    // The right-hand column clipped both free-space values
-                    // at 1080p in Chinese. Keep the amount on its own line.
-                    let left = r.left() + 16.0 * s;
-                    let full = (r.width() - 32.0 * s).max(40.0);
-                    paint::line(&q, pos2(left, r.top() + 26.0 * s), Align2::LEFT_CENTER,
-                        label, w::font_medium(18.0 * s), f.t.text_dim, full);
-                    paint::line(&q, pos2(left, r.top() + 66.0 * s), Align2::LEFT_CENTER,
-                        value, w::font_semibold(20.0 * s), f.t.text, full);
-                    continue;
-                }
-                paint::wrapped(&q, pos2(r.left() + 16.0 * s, r.top() + 10.0 * s),
-                    &format!("{label} · {value}"), w::font(17.5 * s), f.t.text,
-                    (r.width() - 32.0 * s).max(40.0), 3);
-                continue;
-            }
-            q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
-            paint::line(&q, pos2(r.left() + 24.0 * s, r.center().y), Align2::LEFT_CENTER, label, w::font_semibold(21.0 * s), f.t.text_dim, r.width() * 0.56);
-            paint::line(&q, pos2(r.right() - 24.0 * s, r.center().y), Align2::RIGHT_CENTER, value, w::font_medium(21.0 * s), f.t.text, r.width() * 0.40);
-            continue;
-        }
-        let key_str = match &row {
-            Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => key.clone(),
-            Row::Info { .. } => unreachable!(),
-        };
-        let id = Id::unique(("bp-set-row", section, key_str));
+    let register_row = |bp: &mut BigPicture,
+                        rendered_rows: &mut Vec<(Id, f32, f32)>,
+                        first_row: &mut Option<(Id, f32, f32)>,
+                        reveal: &mut Option<(Id, f32, f32)>,
+                        key: &str,
+                        r: Rect| -> (Id, super::focus::Hit, Rect) {
+        let id = Id::unique(("bp-set-row", section, key));
         let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+        let row_idx = rendered_rows.len();
+        rendered_rows.push(bounds);
         first_row.get_or_insert(bounds);
         let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
         if hit.focused {
-            reveal = Some(bounds);
+            bp.settings.last_row_index = Some(row_idx);
+            *reveal = Some(bounds);
         }
-        let shown = paint::grow(r, 1.0 + 0.01 * hit.glow);
-        q.rect_filled(shown, paint::radius(14.0 * s), w::mix(f.t.surface.gamma_multiply(0.85), f.t.surface_hover, hit.glow));
+        let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
+        q.rect_filled(
+            shown,
+            paint::radius(14.0 * s),
+            w::mix(f.t.surface.gamma_multiply(0.85), f.t.surface_hover, hit.glow),
+        );
         if hit.focused {
             bp.focus.ring_around_clipped(shown, 14.0 * s, row_clip);
         }
-        let text_x = shown.left() + 24.0 * s;
-        let right = shown.right() - 24.0 * s;
-        let title_at = |note: &str| if note.is_empty() { shown.center().y } else { shown.top() + 32.0 * s };
-        let draw_note = |note: &str, room: f32| {
-            if !note.is_empty() {
-                paint::line(&q, pos2(text_x, shown.top() + 66.0 * s), Align2::LEFT_CENTER, note, w::font(17.5 * s), f.t.text_dim, room);
-            }
-        };
+        (id, hit, shown)
+    };
+
+    for row in list_rows {
         match row {
-            Row::Toggle { label, note, on, enabled, act, .. } => {
-                let k = child.ctx().animate_bool_with_time(id.with("switch"), on, 0.14);
+            Row::Info { label, value } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                // Read-only status rows must be reachable with a controller too.
+                if matches!(section, SYSTEM | LIBRARY | STORAGE) {
+                    let storage_info = section == STORAGE;
+                    let full = (width - 32.0 * s).max(40.0);
+                    let (h, status_galley) = if storage_info {
+                        (98.0 * s, None)
+                    } else {
+                        let g = layout_wrapped(&q, &format!("{label} · {value}"), w::font(17.5 * s), f.t.text, full, 3);
+                        ((g.size().y + 20.0 * s).max(76.0 * s), Some(g))
+                    };
+                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                    y += h + 10.0 * s;
+                    let id = Id::unique(("bp-status", section, label.as_str()));
+                    let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                    let row_idx = rendered_rows.len();
+                    rendered_rows.push(bounds);
+                    first_row.get_or_insert(bounds);
+                    let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
+                    q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                    if hit.focused {
+                        bp.settings.last_row_index = Some(row_idx);
+                        bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
+                        reveal = Some(bounds);
+                    }
+                    if storage_info {
+                        // The right-hand column clipped both free-space values
+                        // at 1080p in Chinese. Keep the amount on its own line.
+                        let left_x = r.left() + 16.0 * s;
+                        paint::line(&q, pos2(left_x, r.top() + 26.0 * s), Align2::LEFT_CENTER,
+                            &label, w::font_medium(18.0 * s), f.t.text_dim, full);
+                        paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
+                            &value, w::font_semibold(20.0 * s), f.t.text, full);
+                    } else if let Some(g) = status_galley {
+                        q.galley(pos2(r.left() + 16.0 * s, r.center().y - g.size().y * 0.5), g, f.t.text);
+                    }
+                    continue;
+                }
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(21.0 * s), f.t.text_dim, (width * 0.54 - 24.0 * s).max(60.0), 2);
+                let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), f.t.text, (width * 0.42 - 24.0 * s).max(60.0), 2);
+                let h = (label_g.size().y.max(val_g.size().y) + 32.0 * s).max(76.0 * s);
+                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                y += h + 10.0 * s;
+                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, f.t.text_dim);
+                let vr = Align2::RIGHT_CENTER.anchor_size(pos2(r.right() - 24.0 * s, r.center().y), val_g.size());
+                q.galley(vr.min, val_g, f.t.text);
+            }
+            Row::Toggle { key, label, note, on, enabled, act } => {
+                let label_col = if enabled { f.t.text } else { f.t.text_faint };
+                let room = (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0);
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
+                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), f.t.text_dim, room, 3));
+                let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
+                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                y += h + 10.0 * s;
+                let (id, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let text_x = shown.left() + 24.0 * s;
+                let right = shown.right() - 24.0 * s;
+                let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
+                let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
                 let track = Rect::from_center_size(pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s));
                 let fill = if enabled { w::mix(f.t.raised, f.t.accent, k) } else { f.t.raised.gamma_multiply(0.5) };
                 q.rect_filled(track, paint::radius(18.0 * s), fill);
@@ -1731,22 +1929,31 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     13.0 * s,
                     if enabled { Color32::WHITE } else { f.t.text_faint },
                 );
-                let room = track.left() - text_x - 18.0 * s;
-                paint::line(
-                    &q,
-                    pos2(text_x, title_at(&note)),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    w::font_semibold(22.0 * s),
-                    if enabled { f.t.text } else { f.t.text_faint },
-                    room,
-                );
-                draw_note(&note, room);
+                let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+                let label_y = shown.center().y - total_h * 0.5;
+                q.galley(pos2(text_x, label_y), label_g, label_col);
+                if let Some(ng) = note_g {
+                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, f.t.text_dim);
+                }
                 if hit.activated && enabled {
                     picked = Some(act);
                 }
             }
-            Row::Choice { label, note, value, at_start, at_end, step, .. } => {
+            Row::Choice { key, label, note, value, at_start, at_end, step } => {
+                let val_max = choice_value_max_width(width, s);
+                let val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), f.t.accent, val_max, 1);
+                let val_w = val_g.size().x.min(val_max);
+                let controls_w = 26.0 * s + val_w + 16.0 * s + 24.0 * s;
+                let room = (width - 48.0 * s - controls_w).max(100.0 * s);
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), f.t.text, room, 2);
+                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), f.t.text_dim, room, 3));
+                let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
+                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                y += h + 10.0 * s;
+                let (id, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let text_x = shown.left() + 24.0 * s;
+                let right = shown.right() - 24.0 * s;
+
                 bp.settings.choice_ids.insert(id);
                 if !at_start {
                     bp.settings.choice_can_step_left.insert(id);
@@ -1754,15 +1961,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let right_arrow = pos2(right - 8.0 * s, shown.center().y);
                 let right_col = if at_end { f.t.text_faint } else { f.t.accent };
                 q.text(right_arrow, Align2::CENTER_CENTER, icons::CARET_RIGHT, w::font(20.0 * s), right_col);
-                let vr = paint::line(
-                    &q,
-                    pos2(right - 26.0 * s, shown.center().y),
-                    Align2::RIGHT_CENTER,
-                    &value,
-                    w::font_medium(22.0 * s),
-                    f.t.accent,
-                    width * 0.38,
-                );
+                let vr = Align2::RIGHT_CENTER.anchor_size(pos2(right - 26.0 * s, shown.center().y), val_g.size());
+                q.galley(vr.min, val_g, f.t.accent);
                 let left_arrow = pos2(vr.left() - 16.0 * s, shown.center().y);
                 let left_col = if at_start { f.t.text_faint } else { f.t.accent };
                 q.text(left_arrow, Align2::CENTER_CENTER, icons::CARET_LEFT, w::font(20.0 * s), left_col);
@@ -1773,9 +1973,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     .interact(left_hit.intersect(row_clip), id.with("dec"), egui::Sense::click())
                     .clicked();
 
-                let room = left_arrow.x - text_x - 24.0 * s;
-                paint::line(&q, pos2(text_x, title_at(&note)), Align2::LEFT_CENTER, &label, w::font_semibold(22.0 * s), f.t.text, room);
-                draw_note(&note, room);
+                let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
+                let label_y = shown.center().y - total_h * 0.5;
+                q.galley(pos2(text_x, label_y), label_g, f.t.text);
+                if let Some(ng) = note_g {
+                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, f.t.text_dim);
+                }
 
                 if left_clicked {
                     picked_step = Some((step, -1));
@@ -1788,10 +1991,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     picked_step = Some((step, 2));
                 }
             }
-            Row::Button { icon, label, danger, checked, act, .. } => {
+            Row::Button { key, icon, label, danger, checked, act } => {
                 let c = if danger { f.t.danger } else { f.t.text };
+                let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
+                let h = compute_row_height(label_g.size().y, 0.0, false, s);
+                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                y += h + 10.0 * s;
+                let (_, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let text_x = shown.left() + 24.0 * s;
+                let right = shown.right() - 24.0 * s;
                 q.text(pos2(text_x + 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icon, w::font(25.0 * s), c);
-                paint::line(&q, pos2(text_x + 48.0 * s, shown.center().y), Align2::LEFT_CENTER, &label, w::font_semibold(22.0 * s), c, width - 140.0 * s);
+                q.galley(pos2(text_x + 48.0 * s, shown.center().y - label_g.size().y * 0.5), label_g, c);
                 if checked {
                     q.text(pos2(right - 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(25.0 * s), f.t.accent);
                 }
@@ -1799,7 +2010,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     picked = Some(act);
                 }
             }
-            Row::Info { .. } => {}
         }
     }
     let height = y - row_top;
@@ -1809,19 +2019,38 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     } else {
         0.0
     };
+    // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
+    if from_row
+        && !is_nav(bp.focus.current)
+        && !is_tab(bp.focus.current)
+        && reveal.is_none()
+        && !rendered_rows.is_empty()
+    {
+        let ids: Vec<Id> = rendered_rows.iter().map(|(id, _, _)| *id).collect();
+        if let Some(fallback_id) = resolve_row_focus(bp.focus.current, &ids, bp.settings.last_row_index)
+            && let Some(idx) = rendered_rows.iter().position(|(id, _, _)| *id == fallback_id)
+        {
+            bp.focus.current = Some(fallback_id);
+            bp.settings.last_focus = Some(fallback_id);
+            bp.settings.last_row_index = Some(idx);
+            reveal = Some(rendered_rows[idx]);
+        }
+    }
     // Leading info rows can fill the entire viewport. Reveal the first
     // actionable row before stepping the scroller, including on A / Right.
     let entry = first_row.filter(|_| enter_rows || into_rows);
     if let Some((id, _, _)) = entry {
         bp.focus.current = Some(id);
         bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = Some(0);
     }
+    let activated_row = picked.is_some() || picked_step.is_some();
     let manual = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;
     let reveal = follow_row(
         &mut bp.settings.rows_paused,
         entry.or(reveal),
-        entry.is_none() && manual,
-        entry.is_some() || dir.is_some(),
+        entry.is_none() && !activated_row && manual,
+        entry.is_some() || dir.is_some() || activated_row,
     );
     let sc = bp.scroller("rows");
     sc.target -= wheel;
@@ -1841,6 +2070,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         sc.reveal(a, b, view, 20.0 * s);
     }
     sc.clamp(height, view);
+    if reduced_motion {
+        sc.pos = sc.target;
+    }
     sc.step(ui);
     let ctx = ui.ctx().clone();
     if let Some((s_act, delta)) = picked_step {
@@ -1996,5 +2228,109 @@ mod tests {
                 ),
             )
         );
+    }
+
+    #[test]
+    fn scale_and_scroll_speed_bounds_clamp_cleanly_and_keep_desktop_scale_independent() {
+        // Out-of-bounds and non-finite scale values clamp cleanly to [0.85, 1.5] (fallback 1.0).
+        assert_eq!(clamp_bp_scale(0.1), 0.85);
+        assert_eq!(clamp_bp_scale(0.85), 0.85);
+        assert_eq!(clamp_bp_scale(1.5), 1.5);
+        assert_eq!(clamp_bp_scale(3.0), 1.5);
+        assert_eq!(clamp_bp_scale(0.0), 1.0);
+        assert_eq!(clamp_bp_scale(-2.0), 1.0);
+        assert_eq!(clamp_bp_scale(f32::NAN), 1.0);
+        assert_eq!(clamp_bp_scale(f32::INFINITY), 1.0);
+
+        // Out-of-bounds and non-finite scroll speed values clamp cleanly to [0.75, 4.0] (fallback 2.0).
+        assert_eq!(clamp_scroll_speed(0.25), 0.75);
+        assert_eq!(clamp_scroll_speed(0.75), 0.75);
+        assert_eq!(clamp_scroll_speed(4.0), 4.0);
+        assert_eq!(clamp_scroll_speed(9.5), 4.0);
+        assert_eq!(clamp_scroll_speed(0.0), 2.0);
+        assert_eq!(clamp_scroll_speed(-1.0), 2.0);
+        assert_eq!(clamp_scroll_speed(f32::NAN), 2.0);
+        assert_eq!(clamp_scroll_speed(f32::NEG_INFINITY), 2.0);
+
+        // Stepping clamps on Left/Right and wraps on A (delta > 1) without mutating desktop zoom.
+        let mut prefs = crate::app::Prefs::default();
+        prefs.zoom = 1.25;
+        prefs.bigpicture_scale = 0.2;
+        prefs.bigpicture_scale = step_bp_scale(prefs.bigpicture_scale, -1);
+        assert_eq!(prefs.bigpicture_scale, 0.85);
+        assert_eq!(prefs.zoom, 1.25);
+        for expected in [1.0, 1.15, 1.3, 1.5, 1.5] {
+            prefs.bigpicture_scale = step_bp_scale(prefs.bigpicture_scale, 1);
+            assert_eq!(prefs.bigpicture_scale, expected);
+            assert_eq!(prefs.zoom, 1.25);
+        }
+        prefs.bigpicture_scale = step_bp_scale(prefs.bigpicture_scale, 2);
+        assert_eq!(prefs.bigpicture_scale, 0.85);
+        assert_eq!(prefs.zoom, 1.25);
+
+        // Scroll speed stepping bounds.
+        assert_eq!(step_scroll_speed(0.5, -1), 0.75);
+        assert_eq!(step_scroll_speed(0.75, 1), 1.0);
+        assert_eq!(step_scroll_speed(4.0, 1), 4.0);
+        assert_eq!(step_scroll_speed(4.0, 2), 0.75);
+    }
+
+    #[test]
+    fn reduced_motion_themes_and_button_hints_persist_and_preserve_focus() {
+        let mut prefs = crate::app::Prefs::default();
+        prefs.zoom = 1.35;
+        prefs.bigpicture_scale = 1.5;
+        prefs.bigpicture_instant_menus = true;
+        prefs.smooth_scroll = false;
+        prefs.active_theme_id = Some("odin-oled".into());
+        prefs.bigpicture_hints = step_button_hints(ButtonHintMode::Auto, 1);
+        assert_eq!(prefs.bigpicture_hints, ButtonHintMode::Controller);
+        assert_eq!(step_button_hints(ButtonHintMode::Controller, 1), ButtonHintMode::Keyboard);
+        assert_eq!(step_button_hints(ButtonHintMode::Keyboard, 1), ButtonHintMode::Keyboard);
+        assert_eq!(step_button_hints(ButtonHintMode::Keyboard, 2), ButtonHintMode::Auto);
+        assert_eq!(step_button_hints(ButtonHintMode::Auto, -1), ButtonHintMode::Auto);
+
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: crate::app::Prefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.zoom, 1.35);
+        assert_eq!(decoded.bigpicture_scale, 1.5);
+        assert!(decoded.bigpicture_instant_menus);
+        assert!(!decoded.smooth_scroll);
+        assert_eq!(decoded.active_theme_id.as_deref(), Some("odin-oled"));
+        assert_eq!(decoded.bigpicture_hints, ButtonHintMode::Controller);
+
+        // Gamepad focus remains on the exact row across theme/hint/scale edits,
+        // and recovers to the nearest surviving row if a theme-option row vanishes.
+        let r0 = Id::unique(("bp-set-row", APPEARANCE, "theme-default"));
+        let r1 = Id::unique(("bp-set-row", APPEARANCE, "theme-odin-oled"));
+        let r_opt = Id::unique(("bp-set-row", APPEARANCE, "theme-opt-odin-oled-glow"));
+        let r2 = Id::unique(("bp-set-row", APPEARANCE, "theme-reload"));
+        assert_eq!(resolve_row_focus(Some(r1), &[r0, r1, r_opt, r2], Some(1)), Some(r1));
+        assert_eq!(resolve_row_focus(Some(r_opt), &[r0, r1, r2], Some(2)), Some(r2));
+        assert_eq!(resolve_row_focus(Some(r_opt), &[r0, r1], Some(5)), Some(r1));
+        assert_eq!(resolve_row_focus(Some(r_opt), &[], Some(0)), None);
+    }
+
+    #[test]
+    fn high_scale_layout_preserves_room_and_wraps_chinese_labels_at_150_percent() {
+        for (viewport_w, s) in [(1280.0_f32, 1.38_f32), (1280.0, 1.5), (1920.0, 1.5)] {
+            let pad = (48.0 * s).min(viewport_w * 0.1);
+            let total_w = viewport_w - 2.0 * pad;
+            let nav_w = nav_column_width(total_w, s);
+            let right_w = (total_w - nav_w - 30.0 * s).min(1120.0 * s);
+            // Left rail stays wide enough for Chinese section labels without starving the right pane.
+            assert!(nav_w >= 240.0 * s * 0.95 && nav_w <= total_w * 0.32 + 0.5);
+            assert!(right_w >= total_w * 0.58, "right pane too narrow ({right_w}) at {viewport_w} / {s}");
+            let val_max = choice_value_max_width(right_w, s);
+            let label_room = right_w - 48.0 * s - (val_max + 66.0 * s);
+            assert!(label_room >= 200.0, "label room too narrow ({label_room}) at {viewport_w} / {s}");
+        }
+        // Multi-line Chinese label + note at 150% expands row height instead of clipping.
+        let s = 1.5_f32;
+        let single_line_h = compute_row_height(26.0 * s, 0.0, false, s);
+        let wrapped_cjk_h = compute_row_height(64.0 * s, 72.0 * s, true, s);
+        assert!(single_line_h >= 76.0 * s);
+        assert!(wrapped_cjk_h > 98.0 * s);
+        assert!(wrapped_cjk_h >= 16.0 * s + 64.0 * s + 6.0 * s + 72.0 * s + 16.0 * s);
     }
 }

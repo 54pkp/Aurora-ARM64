@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/odin3_compositor_bench.py (stdlib unittest only)."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+# Allow running from repository root or tools/ directory.
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import odin3_compositor_bench as bench  # noqa: E402
+
+
+class PlaneClassificationTests(unittest.TestCase):
+    def test_sway_vulkan_real_sample_is_hardware_direct_scanout(self) -> None:
+        sample = {
+            "t_ns": 123456789000,
+            "plane": 42,
+            "type": "primary",
+            "crtc": 118,
+            "fb": 201,
+            "stable": True,
+            "rotation_mask": 8,
+            "source_xywh": [0.0, 0.0, 1920.0, 1080.0],
+            "destination": [1080, 1920],
+            "origin": [0, 0],
+            "panel_crtc": 118,
+            "zpos": 0,
+            "alpha": 65535,
+            "pixel_blend_mode": 0,
+            "buffer": [1920, 1080],
+            "fourcc": "XR24",
+            "modifier": "0x0800000000000001",
+            "qcom_compressed": True,
+        }
+        self.assertEqual(bench.classify_plane_sample(sample), "hardware_direct_scanout")
+
+    def test_kwin_wayland_real_sample_is_gpu_rotated_composite(self) -> None:
+        sample = {
+            "t_ns": 123456800000,
+            "plane": 42,
+            "type": "primary",
+            "crtc": 118,
+            "fb": 305,
+            "stable": True,
+            "rotation_mask": 1,
+            "destination": [1080, 1920],
+            "panel_crtc": 118,
+            "buffer": [1080, 1920],
+            "fourcc": "AR30",
+            "modifier": "0x0",
+            "qcom_compressed": False,
+        }
+        self.assertEqual(bench.classify_plane_sample(sample), "gpu_rotated_composite")
+
+    def test_other_scanout_edge_cases(self) -> None:
+        # Unstable plane
+        self.assertEqual(
+            bench.classify_plane_sample(
+                {
+                    "type": "primary",
+                    "stable": False,
+                    "rotation_mask": 8,
+                    "buffer": [1920, 1080],
+                    "destination": [1080, 1920],
+                }
+            ),
+            "other_scanout",
+        )
+        # Overlay plane must not be classified as primary direct scanout
+        self.assertEqual(
+            bench.classify_plane_sample(
+                {
+                    "type": "overlay",
+                    "stable": True,
+                    "rotation_mask": 8,
+                    "buffer": [1920, 1080],
+                    "destination": [1080, 1920],
+                }
+            ),
+            "other_scanout",
+        )
+        # External 4K display or unexpected rotation/buffer
+        self.assertEqual(
+            bench.classify_plane_sample(
+                {
+                    "type": "primary",
+                    "stable": True,
+                    "rotation_mask": 1,
+                    "buffer": [3840, 2160],
+                    "destination": [3840, 2160],
+                }
+            ),
+            "other_scanout",
+        )
+        # Wrong destination for rotation_mask == 8
+        self.assertEqual(
+            bench.classify_plane_sample(
+                {
+                    "type": "primary",
+                    "stable": True,
+                    "rotation_mask": 8,
+                    "buffer": [1920, 1080],
+                    "destination": [1920, 1080],
+                }
+            ),
+            "other_scanout",
+        )
+        # Empty dict
+        self.assertEqual(bench.classify_plane_sample({}), "other_scanout")
+
+    def test_parse_planes_output_ndjson_and_array(self) -> None:
+        ndjson = (
+            '{"plane":42,"type":"primary","crtc":118,"fb":201,"panel_crtc":118,"rotation_mask":8,"buffer":[1920,1080],"destination":[1080,1920]}\n'
+            '{"plane":48,"type":"overlay","crtc":118,"fb":210,"panel_crtc":118,"rotation_mask":1,"buffer":[360,1920],"destination":[360,1920]}\n'
+        )
+        records = bench.parse_planes_output(ndjson)
+        self.assertEqual(len(records), 2)
+        primary, has_overlay = bench.select_primary_panel_plane(records)
+        self.assertIsNotNone(primary)
+        assert primary is not None
+        self.assertEqual(primary["plane"], 42)
+        self.assertTrue(has_overlay)
+
+        arr = json.dumps([records[0]])
+        parsed_arr = bench.parse_planes_output(arr)
+        self.assertEqual(len(parsed_arr), 1)
+        primary2, has_overlay2 = bench.select_primary_panel_plane(parsed_arr)
+        self.assertIsNotNone(primary2)
+        self.assertFalse(has_overlay2)
+
+
+class FrametimeStatsTests(unittest.TestCase):
+    def test_edge_cases_empty_single_and_two_samples(self) -> None:
+        empty = bench.compute_frametime_stats([], 60.0)
+        self.assertEqual(empty["count"], 0)
+        self.assertIsNone(empty["p50_ms"])
+        self.assertIsNone(empty["p95_ms"])
+        self.assertIsNone(empty["p99_ms"])
+        self.assertIsNone(empty["max_ms"])
+        self.assertEqual(empty["effective_fps"], 0.0)
+        self.assertEqual(empty["dropped_frames"], 0)
+        self.assertEqual(empty["drop_pct"], 0.0)
+
+        single = bench.compute_frametime_stats([1_000_000_000], 60.0)
+        self.assertEqual(single["count"], 0)
+        self.assertIsNone(single["p50_ms"])
+        self.assertEqual(single["dropped_frames"], 0)
+
+        two = bench.compute_frametime_stats([1_000_000_000, 1_016_666_667], 60.0)
+        self.assertEqual(two["count"], 1)
+        self.assertAlmostEqual(two["p50_ms"], 16.666667, places=4)
+        self.assertAlmostEqual(two["p95_ms"], 16.666667, places=4)
+        self.assertAlmostEqual(two["p99_ms"], 16.666667, places=4)
+        self.assertAlmostEqual(two["max_ms"], 16.666667, places=4)
+        self.assertAlmostEqual(two["effective_fps"], 60.0, places=2)
+        self.assertEqual(two["dropped_frames"], 0)
+        self.assertEqual(two["drop_pct"], 0.0)
+
+    def test_60hz_percentiles_and_dropped_frames(self) -> None:
+        # 100 intervals: 92 frames at 16.67 ms, 6 frames at 20.0 ms (not dropped),
+        # 2 frames at 33.33 ms (> 25.0 ms drop threshold for 60 Hz).
+        intervals_ns = (
+            [16_670_000] * 92
+            + [20_000_000] * 6
+            + [33_330_000] * 2
+        )
+        timestamps = [0]
+        for dt_ns in intervals_ns:
+            timestamps.append(timestamps[-1] + dt_ns)
+
+        stats = bench.compute_frametime_stats(timestamps, 60.0)
+        self.assertEqual(stats["count"], 100)
+        self.assertAlmostEqual(stats["p50_ms"], 16.67, places=2)
+        self.assertAlmostEqual(stats["p95_ms"], 20.0, places=1)
+        self.assertAlmostEqual(stats["p99_ms"], 33.33, places=2)
+        self.assertAlmostEqual(stats["max_ms"], 33.33, places=2)
+        self.assertEqual(stats["dropped_frames"], 2)
+        self.assertAlmostEqual(stats["drop_pct"], 2.0, places=3)
+        self.assertGreater(stats["effective_fps"], 55.0)
+        self.assertLess(stats["effective_fps"], 60.0)
+
+    def test_120hz_percentiles_and_dropped_frames(self) -> None:
+        # 120 Hz frame budget = 8.333 ms, drop threshold = 12.5 ms.
+        # 90 frames at 8.333 ms, 6 frames at 10.0 ms (not dropped), 4 frames at 16.667 ms (dropped).
+        intervals_ns = (
+            [8_333_333] * 90
+            + [10_000_000] * 6
+            + [16_666_667] * 4
+        )
+        timestamps = [100_000_000]
+        for dt_ns in intervals_ns:
+            timestamps.append(timestamps[-1] + dt_ns)
+
+        stats = bench.compute_frametime_stats(timestamps, 120.0)
+        self.assertEqual(stats["count"], 100)
+        self.assertAlmostEqual(stats["p50_ms"], 8.333333, places=3)
+        self.assertAlmostEqual(stats["p95_ms"], 10.0, places=2)
+        self.assertAlmostEqual(stats["p99_ms"], 16.666667, places=3)
+        self.assertAlmostEqual(stats["max_ms"], 16.666667, places=3)
+        self.assertEqual(stats["dropped_frames"], 4)
+        self.assertAlmostEqual(stats["drop_pct"], 4.0, places=3)
+        self.assertGreater(stats["effective_fps"], 110.0)
+        self.assertLess(stats["effective_fps"], 120.0)
+
+    def test_ignores_duplicate_and_non_increasing_timestamps(self) -> None:
+        timestamps = [1_000_000_000, 1_000_000_000, 999_000_000, 1_008_333_333, 1_016_666_666]
+        stats = bench.compute_frametime_stats(timestamps, 120.0)
+        self.assertEqual(stats["count"], 2)
+        self.assertAlmostEqual(stats["p50_ms"], 8.333333, places=3)
+        self.assertEqual(stats["dropped_frames"], 0)
+
+
+class QcomBattmgrPowerTests(unittest.TestCase):
+    def test_odin3_full_idle_filters_bogus_72w_power_now(self) -> None:
+        # Real AYN Odin 3 qcom,sm8750-pmic-glink uevent fixture at Full/idle.
+        uevent = "\n".join(
+            [
+                "POWER_SUPPLY_NAME=battery",
+                "POWER_SUPPLY_TYPE=Battery",
+                "POWER_SUPPLY_STATUS=Full",
+                "POWER_SUPPLY_CAPACITY=100",
+                "POWER_SUPPLY_TEMP=295",
+                "POWER_SUPPLY_VOLTAGE_NOW=4376839",
+                "POWER_SUPPLY_CURRENT_NOW=-610",
+                "POWER_SUPPLY_POWER_NOW=72433729",
+            ]
+        )
+        parsed = bench.parse_battery_uevent(uevent)
+        self.assertEqual(parsed["capacity_pct"], 100)
+        self.assertEqual(parsed["status"], "Full")
+        self.assertAlmostEqual(parsed["temp_c"], 29.5, places=2)
+        self.assertAlmostEqual(parsed["vi_w"], 0.00267, places=4)
+        self.assertAlmostEqual(parsed["raw_power_w"], 72.433729, places=4)
+        self.assertIsNone(parsed["power_w"])
+        self.assertTrue(parsed["idle_full"])
+        self.assertTrue(parsed["bogus_power_filtered"])
+        self.assertEqual(parsed["power_source"], "filtered_bogus_idle")
+
+    def test_odin3_discharging_bogus_70w_falls_back_to_vi(self) -> None:
+        uevent = "\n".join(
+            [
+                "POWER_SUPPLY_NAME=battery",
+                "POWER_SUPPLY_STATUS=Discharging",
+                "POWER_SUPPLY_CAPACITY=84",
+                "POWER_SUPPLY_TEMP=342",
+                "POWER_SUPPLY_VOLTAGE_NOW=3900000",
+                "POWER_SUPPLY_CURRENT_NOW=1500000",
+                "POWER_SUPPLY_POWER_NOW=70000000",
+            ]
+        )
+        parsed = bench.parse_battery_uevent(uevent)
+        self.assertEqual(parsed["capacity_pct"], 84)
+        self.assertEqual(parsed["status"], "Discharging")
+        self.assertAlmostEqual(parsed["temp_c"], 34.2, places=2)
+        self.assertAlmostEqual(parsed["vi_w"], 5.85, places=3)
+        self.assertAlmostEqual(parsed["power_w"], 5.85, places=3)
+        self.assertFalse(parsed["idle_full"])
+        self.assertTrue(parsed["bogus_power_filtered"])
+        self.assertEqual(parsed["power_source"], "vi_fallback")
+
+    def test_plausible_power_now_is_preserved(self) -> None:
+        uevent = "\n".join(
+            [
+                "POWER_SUPPLY_STATUS=Discharging",
+                "POWER_SUPPLY_CAPACITY=65",
+                "POWER_SUPPLY_TEMP=360",
+                "POWER_SUPPLY_VOLTAGE_NOW=3850000",
+                "POWER_SUPPLY_CURRENT_NOW=-2100000",
+                "POWER_SUPPLY_POWER_NOW=8100000",
+            ]
+        )
+        parsed = bench.parse_battery_uevent(uevent)
+        self.assertAlmostEqual(parsed["power_w"], 8.1, places=3)
+        self.assertFalse(parsed["bogus_power_filtered"])
+        self.assertFalse(parsed["idle_full"])
+        self.assertEqual(parsed["power_source"], "power_now")
+
+
+class CompareAndRubricTests(unittest.TestCase):
+    def _make_report(
+        self,
+        compositor: str,
+        *,
+        scenario: str = "vulkan-120hz",
+        hz: float = 120.0,
+        direct_pct: float = 100.0,
+        fourcc: str = "XR24",
+        modifier: str = "0x0",
+        qcom_compressed: bool = True,
+        p50: float = 8.33,
+        p95: float = 8.50,
+        p99: float = 8.70,
+        drop_pct: float = 0.0,
+        cpu_pct: float = 3.2,
+        rss_mb: float = 64.0,
+        power_w: float = 6.2,
+        cpu_c: float = 51.0,
+        gpu_c: float = 47.0,
+        functional_checks: dict[str, bool] | None = None,
+    ) -> dict[str, object]:
+        rep: dict[str, object] = {
+            "schema_version": 1,
+            "compositor": compositor,
+            "scenario": scenario,
+            "target_hz": hz,
+            "duration_s": 30.0,
+            "scanout": {
+                "total_samples": 300,
+                "hardware_direct_scanout": int(3 * direct_pct),
+                "gpu_rotated_composite": int(3 * (100.0 - direct_pct)),
+                "other_scanout": 0,
+                "direct_scanout_pct": direct_pct,
+                "fourcc": fourcc,
+                "modifier": modifier,
+                "qcom_compressed": qcom_compressed,
+            },
+            "frametime": {
+                "count": 3600,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "p99_ms": p99,
+                "max_ms": p99 + 1.0,
+                "effective_fps": 1000.0 / p50,
+                "dropped_frames": int(36 * drop_pct),
+                "drop_pct": drop_pct,
+            },
+            "process": {
+                "compositor": {
+                    "name": compositor,
+                    "samples": 300,
+                    "avg_cpu_pct": cpu_pct,
+                    "max_cpu_pct": cpu_pct + 2.0,
+                    "avg_rss_mb": rss_mb,
+                    "max_rss_mb": rss_mb + 4.0,
+                },
+                "game": None,
+            },
+            "power": {
+                "samples": 300,
+                "valid_power_samples": 300,
+                "bogus_filtered_samples": 0,
+                "idle_full_samples": 0,
+                "avg_power_w": power_w,
+            },
+            "thermals": {
+                "samples": 300,
+                "avg_cpu_c": cpu_c,
+                "max_cpu_c": cpu_c + 2.0,
+                "avg_gpu_c": gpu_c,
+                "max_gpu_c": gpu_c + 2.0,
+                "max_soc_c": max(cpu_c, gpu_c) + 2.0,
+            },
+        }
+        if functional_checks is not None:
+            rep["functional_checks"] = functional_checks
+        return rep
+
+    def test_rubric_tier1_functionality_beats_frametime_and_power(self) -> None:
+        complete = self._make_report(
+            "sway-vulkan",
+            p99=9.2,
+            power_w=7.5,
+            functional_checks={"direct_scanout": True, "hdr": True, "input": True},
+        )
+        incomplete = self._make_report(
+            "gamescope",
+            p99=8.4,
+            power_w=5.1,
+            functional_checks={"direct_scanout": True, "hdr": False, "input": True},
+        )
+        ranking = bench.rank_reports([incomplete, complete])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("Functionality completeness", ranking["deciding_tier"])
+
+    def test_rubric_tier2_frametime_beats_power_when_functionality_tied(self) -> None:
+        sway = self._make_report(
+            "sway-vulkan",
+            direct_pct=100.0,
+            p50=8.33,
+            p95=8.55,
+            p99=8.80,
+            drop_pct=0.1,
+            power_w=6.8,
+            functional_checks={"input": True, "audio": True},
+        )
+        kwin = self._make_report(
+            "kwin_wayland",
+            direct_pct=0.0,
+            fourcc="AR30",
+            qcom_compressed=False,
+            p50=8.45,
+            p95=10.80,
+            p99=14.90,
+            drop_pct=3.5,
+            power_w=5.9,
+            functional_checks={"input": True, "audio": True},
+        )
+        ranking = bench.rank_reports([kwin, sway])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("Frametime & latency", ranking["deciding_tier"])
+
+    def test_rubric_tier3_lower_power_breaks_frametime_tie(self) -> None:
+        low_power = self._make_report(
+            "sway-vulkan",
+            direct_pct=100.0,
+            p50=8.33,
+            p95=8.50,
+            p99=8.70,
+            drop_pct=0.0,
+            power_w=5.4,
+        )
+        high_power = self._make_report(
+            "gamescope",
+            direct_pct=98.0,
+            p50=8.34,
+            p95=8.52,
+            p99=8.85,
+            drop_pct=0.1,
+            power_w=6.9,
+        )
+        ranking = bench.rank_reports([high_power, low_power])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("Lower power consumption", ranking["deciding_tier"])
+
+    def test_compare_markdown_table_and_cli_output(self) -> None:
+        sway = self._make_report(
+            "sway-vulkan",
+            scenario="hollow-knight-120hz",
+            hz=120.0,
+            direct_pct=99.5,
+            fourcc="XR24",
+            modifier="0x0800000000000001",
+            qcom_compressed=True,
+            p50=8.33,
+            p95=8.60,
+            p99=9.10,
+            drop_pct=0.2,
+            cpu_pct=2.8,
+            rss_mb=58.5,
+            power_w=5.85,
+            cpu_c=48.2,
+            gpu_c=44.6,
+        )
+        kwin = self._make_report(
+            "kwin_wayland",
+            scenario="hollow-knight-120hz",
+            hz=120.0,
+            direct_pct=0.0,
+            fourcc="AR30",
+            modifier="0x0",
+            qcom_compressed=False,
+            p50=8.42,
+            p95=11.20,
+            p99=16.80,
+            drop_pct=4.5,
+            cpu_pct=8.4,
+            rss_mb=142.0,
+            power_w=6.95,
+            cpu_c=54.0,
+            gpu_c=50.5,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            a_path = tmp / "sway.json"
+            b_path = tmp / "kwin.json"
+            md_path = tmp / "ab_report.md"
+            a_path.write_text(json.dumps(sway), encoding="utf-8")
+            b_path.write_text(json.dumps(kwin), encoding="utf-8")
+
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = bench.main(
+                    ["--compare", str(a_path), str(b_path), "--markdown", str(md_path)]
+                )
+
+            self.assertEqual(rc, 0)
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertEqual(md_text, stdout_buf.getvalue())
+
+            # Verify required columns and key values
+            for expected in (
+                "| Compositor | Scenario | Refresh Hz | Direct Scanout % | FourCC / Modifier | Frametime P50 / P95 / P99 (ms) | Dropped Frames % | Compositor CPU / RSS | Real Battery Power (W) | Thermal (C) |",
+                "sway-vulkan",
+                "kwin_wayland",
+                "hollow-knight-120hz",
+                "99.5%",
+                "0.0%",
+                "XR24 / 0x0800000000000001 / UBWC",
+                "AR30 / 0x0",
+                "5.85 W",
+                "6.95 W",
+                "CPU 48.2 / GPU 44.6",
+                "Functionality completeness > Frametime & latency > Lower power consumption",
+                "**Winner:** **sway-vulkan**",
+            ):
+                self.assertIn(expected, md_text)
+
+
+class HelperParsingTests(unittest.TestCase):
+    def test_parse_ps_output_matches_compositor_and_game(self) -> None:
+        ps_text = "\n".join(
+            [
+                "sway             2.4  58368",
+                "kwin_wayland     7.5 145408",
+                "HollowKnight.x8 45.2 912384",
+            ]
+        )
+        sway_stat = bench.parse_ps_output(ps_text, ("sway",))
+        self.assertIsNotNone(sway_stat)
+        assert sway_stat is not None
+        self.assertAlmostEqual(sway_stat["cpu_pct"], 2.4, places=2)
+        self.assertAlmostEqual(sway_stat["rss_mb"], 57.0, places=2)
+
+        self.assertIsNone(bench.parse_ps_output(ps_text, ("nonexistent",)))
+
+    def test_parse_frametime_csv_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ns_csv = tmp / "vblank.csv"
+            ns_csv.write_text("t_ns\n1000000000\n1008333333\n1016666666\n", encoding="utf-8")
+            self.assertEqual(
+                bench.parse_frametime_csv(ns_csv),
+                [1000000000, 1008333333, 1016666666],
+            )
+
+            ms_csv = tmp / "dt.csv"
+            ms_csv.write_text("frametime_ms\n8.333\n16.667\n", encoding="utf-8")
+            ts = bench.parse_frametime_csv(ms_csv)
+            self.assertEqual(len(ts), 3)
+            stats = bench.compute_frametime_stats(ts, 120.0)
+            self.assertEqual(stats["count"], 2)
+            self.assertEqual(stats["dropped_frames"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

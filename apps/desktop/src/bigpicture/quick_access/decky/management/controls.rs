@@ -1,11 +1,11 @@
 use super::super::{
     error_text,
-    inventory::{Plugin, displayable},
+    inventory::{Inventory, Plugin, displayable},
     paint,
 };
 use super::{
     CANCEL, Catalog, DrawerRows, Failure, GRANTS_BTN, GrantItem, GrantNotice, GrantReview, Notice,
-    Plan, Review, manage, qa_id,
+    Plan, Review, StageFailure, StageReview, manage, qa_id, staging,
 };
 use egui::{Align2, Id, pos2};
 use i18n::t;
@@ -25,6 +25,15 @@ pub(super) enum Intent {
     Refresh,
     Grants,
     Review(Choice),
+    Rollback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PluginControls {
+    pub read_only: bool,
+    pub actions: Vec<Action>,
+    pub rollback_version: Option<String>,
+    pub staging_unverified: bool,
 }
 
 pub(super) enum GrantIntent {
@@ -112,23 +121,62 @@ fn status(entry: &Entry) -> &'static str {
     }
 }
 
-fn loader_supported(state: &manage::Snapshot) -> bool {
-    matches!(state.loader_version(), "v3.3.1" | "3.3.1")
+fn loader_version_supported(version: &str) -> bool {
+    matches!(version, "v3.3.1" | "3.3.1")
 }
 
-fn message(notice: Notice) -> Option<&'static str> {
+fn loader_supported(state: &manage::Snapshot) -> bool {
+    loader_version_supported(state.loader_version())
+}
+
+fn stage_failure_message(failure: StageFailure) -> &'static str {
+    match failure {
+        StageFailure::NoRollbackBackup => t!("No verified rollback backup is available for this plugin."),
+        StageFailure::BackupMissing => {
+            t!("The rollback backup is missing or could not be verified. Other plugins were not changed.")
+        }
+        StageFailure::DigestMismatch => t!("Package digest verification failed. No plugins were changed."),
+        StageFailure::PreconditionChanged => {
+            t!("The plugin changed before confirmation completed. Refresh and try again.")
+        }
+        StageFailure::CorruptPackage => t!("The staged package is invalid or unsafe. No plugins were changed."),
+        StageFailure::NoChange => t!("The staged package matches the installed version. No changes were made."),
+        StageFailure::StateCorrupt => {
+            t!("Staged package state could not be verified. Upgrade and rollback are unavailable.")
+        }
+        StageFailure::Other => {
+            t!("The staged package change could not be completed. Other plugins were not changed.")
+        }
+    }
+}
+
+pub(super) fn message(notice: Notice) -> Option<&'static str> {
     Some(match notice {
         Notice::Expired => t!("Refresh to check the plugin list again."),
         Notice::Verified => t!("Decky Loader confirmed the change."),
         Notice::Queued => t!("Reload queued. Refresh manually to check the result."),
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
+        Notice::ReadOnlyLocked => {
+            t!("Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled.")
+        }
+        Notice::StageApplied { operation, grants } => match grants {
+            staging::GrantInvalidation::Incomplete { .. } => {
+                t!("Plugin package updated, but some saved permissions still need cleanup. Refresh Saved permissions.")
+            }
+            _ => match operation {
+                staging::Operation::Install => t!("Plugin installed. Refresh to verify Loader state."),
+                staging::Operation::Upgrade => t!("Plugin upgraded. Previous version backed up for rollback."),
+                staging::Operation::Rollback => t!("Plugin rolled back to the verified backup."),
+            },
+        },
+        Notice::StageFailed(failure) => stage_failure_message(failure),
         Notice::Failed(Failure::Rejected | Failure::Unavailable | Failure::Invalid | Failure::Version) => {
             t!("The plugin or its settings could not be verified. Refresh the list.")
         }
         // The management page discards local entries on a failed read.
         Notice::Failed(Failure::NoLoader | Failure::Unreachable) => t!("Decky Loader is unavailable. Refresh to reconnect."),
         Notice::Failed(error) => error_text(error),
-        _ => return None,
+        Notice::Start | Notice::Ready => return None,
     })
 }
 
@@ -184,15 +232,23 @@ pub(super) fn list(
         rows.note(t!("The local plugin list is incomplete. Some actions are unavailable."));
     }
     for (index, entry) in state.plugins().iter().enumerate() {
-        let icon = if entry.disabled {
+        let read_only = staging::is_npu_locked(&entry.name);
+        let icon = if read_only {
+            icons::LOCK
+        } else if entry.disabled {
             icons::STOP
         } else if entry.hidden {
             icons::EYE_SLASH
         } else {
             icons::PUZZLE
         };
+        let row_status = if read_only && !entry.disabled && !entry.hidden {
+            t!("Read-only")
+        } else {
+            status(entry)
+        };
         let data = catalog.facts(entry);
-        if summary(rows, selected_id(entry), icon, &entry.name, status(entry), &data.summary()) {
+        if summary(rows, selected_id(entry), icon, &entry.name, row_status, &data.summary()) {
             return Some(Intent::Select(Selection::Loader(index)));
         }
     }
@@ -200,13 +256,14 @@ pub(super) fn list(
         if state.plugins().iter().any(|entry| entry.name == plugin.name) {
             continue;
         }
+        let read_only = staging::is_npu_locked(&plugin.name);
         let data = catalog.local_facts(plugin);
         if summary(
             rows,
             local_id(plugin),
-            icons::PUZZLE,
+            if read_only { icons::LOCK } else { icons::PUZZLE },
             &plugin.name,
-            t!("Not listed by Loader"),
+            if read_only { t!("Read-only") } else { t!("Not listed by Loader") },
             &data.summary(),
         ) {
             return Some(Intent::Select(Selection::Local(i)));
@@ -276,95 +333,261 @@ impl Facts<'_> {
     }
 }
 
+fn inventory_complete(local: &Inventory) -> bool {
+    !local.unavailable && !local.truncated && local.unreadable == 0
+}
+
+fn local_plugin_facts<'a>(local: &'a Inventory, plugin: &'a Plugin) -> Facts<'a> {
+    let version = plugin.version.as_deref().filter(|v| displayable(v));
+    if !inventory_complete(local) || !displayable(&plugin.name) {
+        return Facts {
+            local: None,
+            author: None,
+            problem: Some(t!("Local metadata could not be verified.")),
+        };
+    }
+    if version.is_none() {
+        return Facts {
+            local: None,
+            author: None,
+            problem: Some(t!("Installed version unknown.")),
+        };
+    }
+    Facts {
+        local: version,
+        author: local.authors.get(&plugin.name).map(String::as_str),
+        problem: None,
+    }
+}
+
+fn entry_facts<'a>(local: &'a Inventory, entry: &Entry) -> Facts<'a> {
+    let mut matches = local.plugins.iter().filter(|p| p.name == entry.name);
+    let Some(p) = matches.next() else {
+        let problem = if inventory_complete(local) {
+            t!("No matching local installation.")
+        } else {
+            t!("Local metadata could not be verified.")
+        };
+        return Facts {
+            local: None,
+            author: None,
+            problem: Some(problem),
+        };
+    };
+    if matches.next().is_some() {
+        return Facts {
+            local: None,
+            author: None,
+            problem: Some(t!("Local metadata could not be verified.")),
+        };
+    }
+    let mut facts = local_plugin_facts(local, p);
+    if facts.problem.is_none() {
+        facts.problem = match entry.version.as_deref().filter(|v| displayable(v)) {
+            None => Some(t!("Loader did not report a usable version.")),
+            Some(v) if Some(v) != facts.local => Some(t!("Installed and Loader versions differ.")),
+            _ => None,
+        };
+    }
+    if facts.problem.is_some() {
+        facts.author = None;
+    }
+    facts
+}
+
+fn verified_plugin<'a>(entries: &'a [Entry], local: &'a Inventory, index: usize) -> Result<(&'a Entry, &'a Plugin), Failure> {
+    let entry = entries.get(index).ok_or(Failure::Unavailable)?;
+    if entry_facts(local, entry).problem.is_some() {
+        return Err(Failure::Unavailable);
+    }
+    let plugin = local
+        .plugins
+        .iter()
+        .find(|p| p.name == entry.name)
+        .ok_or(Failure::Unavailable)?;
+    if plugin.version.is_none() || plugin.version != entry.version {
+        return Err(Failure::Version);
+    }
+    Ok((entry, plugin))
+}
+
+fn rollback_backup_for<'a>(
+    staging_state: Option<&'a staging::StagingState>,
+    name: &str,
+) -> Option<&'a staging::BackupRecord> {
+    if staging::is_npu_locked(name) {
+        return None;
+    }
+    let record = staging_state?.plugins.get(name)?;
+    let backup = record.backup.as_ref()?;
+    if staging::is_npu_locked(&backup.identity.name) || staging::is_npu_locked(&backup.dir_name) {
+        return None;
+    }
+    Some(backup)
+}
+
+pub(super) fn plugin_controls(
+    loader_version: &str,
+    alphabetical: bool,
+    entries: &[Entry],
+    local: &Inventory,
+    staging_state: Option<&staging::StagingState>,
+    index: usize,
+) -> Option<PluginControls> {
+    let entry = entries.get(index)?;
+    if staging::is_npu_locked(&entry.name) {
+        return Some(PluginControls {
+            read_only: true,
+            actions: Vec::new(),
+            rollback_version: None,
+            staging_unverified: false,
+        });
+    }
+    if !loader_version_supported(loader_version) || verified_plugin(entries, local, index).is_err() {
+        return None;
+    }
+    let complete = inventory_complete(local);
+    let mut actions = Vec::new();
+    for (action, show) in [
+        (Action::MoveUp, !alphabetical && index > 0),
+        (Action::MoveDown, !alphabetical && index + 1 < entries.len()),
+        (Action::Hide, !entry.disabled && !entry.hidden),
+        (Action::Show, !entry.disabled && entry.hidden),
+        (Action::Enable, entry.disabled),
+        (Action::Disable, !entry.disabled),
+        (Action::Reload, !entry.disabled),
+    ] {
+        let choice = Choice::Plugin(action);
+        if show && (!choice.lifecycle() || complete) {
+            actions.push(action);
+        }
+    }
+    let staging_unverified = complete && staging_state.is_none();
+    let rollback_version = if complete {
+        rollback_backup_for(staging_state, &entry.name).map(|b| {
+            if displayable(&b.identity.version) {
+                b.identity.version.clone()
+            } else {
+                t!("Unknown").to_owned()
+            }
+        })
+    } else {
+        None
+    };
+    Some(PluginControls {
+        read_only: false,
+        actions,
+        rollback_version,
+        staging_unverified,
+    })
+}
+
+pub(super) fn validate_plugin_action(
+    loader_version: &str,
+    alphabetical: bool,
+    entries: &[Entry],
+    local: &Inventory,
+    index: usize,
+    action: Action,
+) -> Result<(), Failure> {
+    let entry = entries.get(index).ok_or(Failure::Unavailable)?;
+    if staging::is_npu_locked(&entry.name) {
+        return Err(Failure::Rejected);
+    }
+    if !loader_version_supported(loader_version) {
+        return Err(Failure::Version);
+    }
+    let (_, plugin) = verified_plugin(entries, local, index)?;
+    if staging::is_npu_locked(&plugin.name) {
+        return Err(Failure::Rejected);
+    }
+    if Choice::Plugin(action).lifecycle() && !inventory_complete(local) {
+        return Err(Failure::Unavailable);
+    }
+    if matches!(action, Action::MoveUp | Action::MoveDown) && alphabetical {
+        return Err(Failure::Unavailable);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_rollback_target(
+    loader_version: &str,
+    entries: &[Entry],
+    local: &Inventory,
+    staging_state: Option<&staging::StagingState>,
+    index: usize,
+) -> Result<String, staging::StageError> {
+    let entry = entries.get(index).ok_or(staging::StageError::NotInstalled)?;
+    if staging::is_npu_locked(&entry.name) {
+        return Err(staging::StageError::ReadOnlyLocked);
+    }
+    if !inventory_complete(local) || !loader_version_supported(loader_version) {
+        return Err(staging::StageError::PreconditionChanged);
+    }
+    let (_, plugin) =
+        verified_plugin(entries, local, index).map_err(|_| staging::StageError::PreconditionChanged)?;
+    if staging::is_npu_locked(&plugin.name) {
+        return Err(staging::StageError::ReadOnlyLocked);
+    }
+    let state = staging_state.ok_or(staging::StageError::StateCorrupt)?;
+    if rollback_backup_for(Some(state), &entry.name).is_none() {
+        return Err(staging::StageError::NoRollbackBackup);
+    }
+    Ok(entry.name.clone())
+}
+
 impl Catalog {
-    fn complete(&self) -> bool {
-        !self.local.unavailable && !self.local.truncated && self.local.unreadable == 0
+    pub(super) fn complete(&self) -> bool {
+        inventory_complete(&self.local)
     }
 
     fn local_facts<'a>(&'a self, plugin: &'a Plugin) -> Facts<'a> {
-        let local = plugin.version.as_deref().filter(|v| displayable(v));
-        if !self.complete() || !displayable(&plugin.name) {
-            return Facts {
-                local: None,
-                author: None,
-                problem: Some(t!("Local metadata could not be verified.")),
-            };
-        }
-        if local.is_none() {
-            return Facts {
-                local: None,
-                author: None,
-                problem: Some(t!("Installed version unknown.")),
-            };
-        }
-        Facts {
-            local,
-            author: self.local.authors.get(&plugin.name).map(String::as_str),
-            problem: None,
-        }
+        local_plugin_facts(&self.local, plugin)
     }
 
     fn facts(&self, entry: &Entry) -> Facts<'_> {
-        let mut matches = self.local.plugins.iter().filter(|p| p.name == entry.name);
-        let Some(p) = matches.next() else {
-            let problem = if self.complete() {
-                t!("No matching local installation.")
-            } else {
-                t!("Local metadata could not be verified.")
-            };
-            return Facts {
-                local: None,
-                author: None,
-                problem: Some(problem),
-            };
-        };
-        if matches.next().is_some() {
-            return Facts {
-                local: None,
-                author: None,
-                problem: Some(t!("Local metadata could not be verified.")),
-            };
-        }
-        let mut facts = self.local_facts(p);
-        if facts.problem.is_none() {
-            facts.problem = match entry.version.as_deref().filter(|v| displayable(v)) {
-                None => Some(t!("Loader did not report a usable version.")),
-                Some(v) if Some(v) != facts.local => Some(t!("Installed and Loader versions differ.")),
-                _ => None,
-            };
-        }
-        if facts.problem.is_some() {
-            facts.author = None;
-        }
-        facts
+        entry_facts(&self.local, entry)
     }
 
     fn plugin(&self, index: usize) -> Result<(&Entry, &Plugin), Failure> {
-        let entry = self.state.plugins().get(index).ok_or(Failure::Unavailable)?;
-        if self.facts(entry).problem.is_some() {
-            return Err(Failure::Unavailable);
+        verified_plugin(self.state.plugins(), &self.local, index)
+    }
+
+    fn staging_record(&self, name: &str) -> Option<&staging::PluginRecord> {
+        if staging::is_npu_locked(name) {
+            return None;
         }
-        let plugin = self
-            .local
-            .plugins
-            .iter()
-            .find(|p| p.name == entry.name)
-            .ok_or(Failure::Unavailable)?;
-        if plugin.version.is_none() || plugin.version != entry.version {
-            return Err(Failure::Version);
-        }
-        Ok((entry, plugin))
+        self.staging.as_ref()?.plugins.get(name)
     }
 
     pub(super) fn prepare(&self, choice: Choice, selected: Option<usize>) -> Result<Plan, Failure> {
         match (choice, selected) {
             (Choice::Sort(value), None) => self.state.set_alphabetical(value),
             (Choice::Plugin(action), Some(index)) => {
+                validate_plugin_action(
+                    self.state.loader_version(),
+                    self.state.alphabetical(),
+                    self.state.plugins(),
+                    &self.local,
+                    index,
+                    action,
+                )?;
                 let (_, plugin) = self.plugin(index)?;
                 self.state.prepare(plugin, action)
             }
             _ => Err(Failure::Invalid),
         }
+    }
+
+    pub(super) fn rollback_target(&self, selected: Option<usize>) -> Result<String, staging::StageError> {
+        let index = selected.ok_or(staging::StageError::NotInstalled)?;
+        validate_rollback_target(
+            self.state.loader_version(),
+            self.state.plugins(),
+            &self.local,
+            self.staging.as_ref(),
+            index,
+        )
     }
 
     pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {
@@ -385,6 +608,11 @@ impl Catalog {
                 detail_text(rows, if displayable(&p.name) { &p.name } else { t!("Unknown") });
                 rows.note(t!("Not listed by Loader"));
                 self.local_facts(p).show(rows);
+                if staging::is_npu_locked(&p.name) {
+                    rows.note(t!(
+                        "Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled."
+                    ));
+                }
                 return None;
             }
         };
@@ -412,6 +640,12 @@ impl Catalog {
         rows.note(t!("Running state unknown."));
         let data = self.facts(entry);
         data.show(rows);
+        if staging::is_npu_locked(&entry.name) {
+            rows.note(t!(
+                "Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled."
+            ));
+            return None;
+        }
         if data.problem.is_some() {
             return None;
         }
@@ -429,37 +663,60 @@ impl Catalog {
         if self.state.alphabetical() {
             rows.note(t!("Select manual order to move plugins."));
         }
-        let frozen = super::staging::is_npu_locked(&entry.name);
-        if frozen {
-            rows.note(t!("NPU controls are read-only. Only list preferences can change."));
+        let controls = plugin_controls(
+            self.state.loader_version(),
+            self.state.alphabetical(),
+            self.state.plugins(),
+            &self.local,
+            self.staging.as_ref(),
+            index,
+        )?;
+        if controls.read_only {
+            rows.note(t!(
+                "Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled."
+            ));
+            return None;
         }
-        for (action, icon, key, show) in [
-            (
-                Action::MoveUp,
-                icons::CARET_UP,
-                "move-up",
-                !self.state.alphabetical() && index > 0,
-            ),
-            (
-                Action::MoveDown,
-                icons::CARET_DOWN,
-                "move-down",
-                !self.state.alphabetical() && index + 1 < self.state.plugins().len(),
-            ),
-            (Action::Hide, icons::EYE_SLASH, "hide", !entry.disabled && !entry.hidden),
-            (Action::Show, icons::EYE, "show", !entry.disabled && entry.hidden),
-            (Action::Enable, icons::POWER, "enable", entry.disabled),
-            (Action::Disable, icons::STOP, "disable", !entry.disabled),
-            (Action::Reload, icons::REFRESH, "reload", !entry.disabled),
-        ] {
+        for action in controls.actions {
             let choice = Choice::Plugin(action);
-            if !show
-                || (choice.lifecycle() && (frozen || self.local.unreadable > 0 || self.local.truncated || self.local.unavailable))
-            {
-                continue;
-            }
+            let (icon, key) = match action {
+                Action::MoveUp => (icons::CARET_UP, "move-up"),
+                Action::MoveDown => (icons::CARET_DOWN, "move-down"),
+                Action::Hide => (icons::EYE_SLASH, "hide"),
+                Action::Show => (icons::EYE, "show"),
+                Action::Enable => (icons::POWER, "enable"),
+                Action::Disable => (icons::STOP, "disable"),
+                Action::Reload => (icons::REFRESH, "reload"),
+            };
             if rows.button(selected_id(entry).with(key), icon, choice.label(), "", false) {
                 return Some(Intent::Review(choice));
+            }
+        }
+        if self.complete() {
+            if controls.staging_unverified {
+                rows.note(t!(
+                    "Staged package state could not be verified. Upgrade and rollback are unavailable."
+                ));
+            } else {
+                if let Some(record) = self.staging_record(&entry.name)
+                    && entry.version.as_deref() == Some(record.active.version.as_str())
+                {
+                    rows.note(&t!("Verified package #{hash}", hash = short_hash(&record.active.sha256)));
+                }
+                if let Some(backup_ver) = controls.rollback_version.as_deref() {
+                    rows.note(&t!("Rollback backup available: {version}", version = backup_ver));
+                    if rows.button(
+                        selected_id(entry).with("rollback"),
+                        icons::RESTORE,
+                        t!("Roll back plugin"),
+                        backup_ver,
+                        false,
+                    ) {
+                        return Some(Intent::Rollback);
+                    }
+                } else if self.staging_record(&entry.name).is_some() {
+                    rows.note(t!("No rollback backup saved yet."));
+                }
             }
         }
         None
@@ -503,6 +760,9 @@ impl Review {
                 let Ok((entry, plugin)) = catalog.plugin(index) else {
                     return Decision::Cancel;
                 };
+                if staging::is_npu_locked(&entry.name) || staging::is_npu_locked(&plugin.name) {
+                    return Decision::Cancel;
+                }
                 // Show the full approved identity even if the list tile was clipped.
                 let text = t!(
                     "{name} · {version}",
@@ -555,6 +815,81 @@ impl Review {
             "",
             self.choice.lifecycle(),
         );
+        if declined {
+            return Decision::Cancel;
+        }
+        if confirmed
+            && first < frame
+            && ctx.current_pass_index() == 0
+            && !rows.focus.moved
+            && !rows.focus.by_pointer
+            && rows.focus.current == Some(self.confirm_id)
+            && Instant::now() < self.until
+        {
+            return Decision::Confirm;
+        }
+        ctx.request_repaint_after(self.until.saturating_duration_since(now));
+        Decision::Wait
+    }
+}
+
+impl StageReview {
+    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>) -> Decision {
+        let now = Instant::now();
+        let cancel = qa_id(CANCEL);
+        let current = rows.focus.current;
+        let preview = self.plan.preview();
+        if now >= self.until
+            || (current != Some(cancel) && current != Some(self.confirm_id))
+            || staging::is_npu_locked(&preview.plugin_name)
+            || staging::is_npu_locked(&preview.dir_name)
+        {
+            return Decision::Cancel;
+        }
+        let (heading, confirm_label, confirm_icon) = match preview.operation {
+            staging::Operation::Install => (t!("Confirm install"), t!("Install plugin"), icons::DOWNLOAD),
+            staging::Operation::Upgrade => (t!("Confirm upgrade"), t!("Upgrade plugin"), icons::DOWNLOAD),
+            staging::Operation::Rollback => (t!("Confirm rollback"), t!("Roll back plugin"), icons::RESTORE),
+        };
+        rows.heading(heading);
+        let name = if displayable(&preview.plugin_name) {
+            preview.plugin_name.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let target_ver = if displayable(&preview.target.version) {
+            preview.target.version.as_str()
+        } else {
+            t!("Unknown")
+        };
+        let identity = if let Some(current_pkg) = &preview.current {
+            let from_ver = if displayable(&current_pkg.version) {
+                current_pkg.version.as_str()
+            } else {
+                t!("Unknown")
+            };
+            t!("{name} · {from} -> {to}", name = name, from = from_ver, to = target_ver)
+        } else {
+            t!("{name} · {version}", name = name, version = target_ver)
+        };
+        detail_text(rows, &identity);
+        if preview.root_escalated {
+            rows.note(t!("This version newly requests root access."));
+        } else if preview.requests_root {
+            rows.note(t!("This plugin requests root access."));
+        }
+        if preview.will_create_backup {
+            rows.note(t!("The current version will be backed up for rollback."));
+        }
+        if preview.will_invalidate_grants {
+            rows.note(t!("Saved permissions for this plugin will be cleared."));
+        }
+        rows.note(t!("Only this plugin is modified. Other plugins are untouched."));
+        let ctx = rows.ui.ctx().clone();
+        let frame = ctx.cumulative_frame_nr();
+        let first = *self.shown_at.get_or_insert(frame);
+        let declined = rows.button(cancel, icons::BACK, t!("Cancel"), "", false);
+        let confirmed = rows.button(self.confirm_id, confirm_icon, confirm_label, "", true);
         if declined {
             return Decision::Cancel;
         }

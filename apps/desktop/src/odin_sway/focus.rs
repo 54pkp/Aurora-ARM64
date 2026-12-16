@@ -116,12 +116,16 @@ pub(super) enum Reason {
     Console { game: View, console: View },
     Return { game: View },
     XwaylandGame { game: View },
+    SteamHandoffGame { game: View },
 }
 
 impl Reason {
     fn game(self) -> View {
         match self {
-            Self::Console { game, .. } | Self::Return { game } | Self::XwaylandGame { game } => game,
+            Self::Console { game, .. }
+            | Self::Return { game }
+            | Self::XwaylandGame { game }
+            | Self::SteamHandoffGame { game } => game,
         }
     }
 }
@@ -184,7 +188,15 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 if self.mapped.len() >= MAX_WINDOWS {
                     return None;
                 }
-                let process = (self.identify)(view.pid)?;
+                let Some(process) = (self.identify)(view.pid) else {
+                    if window["shell"] == "xwayland"
+                        && is_steam_handoff_class(window)
+                        && !is_placeholder_surface(window)
+                    {
+                        return Some(Reason::SteamHandoffGame { game: view });
+                    }
+                    return None;
+                };
                 let covered = self
                     .mapped
                     .values()
@@ -221,6 +233,24 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     && now.saturating_duration_since(only.mapped) <= STARTUP
                 {
                     return Some(Reason::XwaylandGame { game: view });
+                }
+                if self.mapped.is_empty()
+                    && window["shell"] == "xwayland"
+                    && is_steam_handoff_class(window)
+                    && !is_placeholder_surface(window)
+                {
+                    return Some(Reason::SteamHandoffGame { game: view });
+                }
+                return None;
+            }
+            "title" => {
+                if self.mapped.is_empty()
+                    && window["shell"] == "xwayland"
+                    && window["fullscreen_mode"] == 0
+                    && is_steam_handoff_class(window)
+                    && !is_placeholder_surface(window)
+                {
+                    return Some(Reason::SteamHandoffGame { game: view });
                 }
                 return None;
             }
@@ -292,6 +322,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         if let Reason::XwaylandGame { game } = reason {
             return self.select_xwayland_game(root, game);
         }
+        if let Reason::SteamHandoffGame { game } = reason {
+            return self.select_steam_handoff_game(root, game);
+        }
         let game = reason.game();
         let main = self.still_owned(game)?;
         let console = match reason {
@@ -303,7 +336,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 Some(console)
             }
             Reason::Return { .. } if self.returning == Some(game) => None,
-            Reason::Return { .. } | Reason::XwaylandGame { .. } => return None,
+            Reason::Return { .. } | Reason::XwaylandGame { .. } | Reason::SteamHandoffGame { .. } => return None,
         };
         let mut views = Vec::new();
         scene(root, None, &mut views)?;
@@ -413,6 +446,55 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         Some(game)
     }
 
+    /// Promote a real (non-placeholder) XWayland game window launched via
+    /// approved official Steam handoff (`steam_app_<appid>`) to borderless
+    /// fullscreen even when Aurora itself is currently fullscreen.
+    fn select_steam_handoff_game(&self, root: &Value, game: View) -> Option<View> {
+        if !self.mapped.is_empty() {
+            return None;
+        }
+        let mut views = Vec::new();
+        scene_all(root, None, &mut views)?;
+        if views.len() != 2 {
+            return None;
+        }
+        let (workspace, _) = *views.first()?;
+        let output = workspace["output"].as_str()?;
+        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
+            return None;
+        }
+        let mut launcher = false;
+        let mut target = None;
+        for (ws, view) in views {
+            if !std::ptr::eq(ws, workspace) {
+                return None;
+            }
+            let key = View::from(view)?;
+            if key.pid == self.launcher
+                && !launcher
+                && eligible(view)
+                && view["shell"] == "xdg_shell"
+                && view["app_id"] == self.launcher_app_id()
+            {
+                launcher = true;
+            } else if key == game
+                && target.is_none()
+                && eligible_xwayland_game(view)
+                && is_steam_handoff_class(view)
+                && !is_placeholder_surface(view)
+            {
+                target = Some(view);
+            } else {
+                return None;
+            }
+        }
+        let target = target?;
+        if !launcher || target["fullscreen_mode"] != 0 {
+            return None;
+        }
+        Some(game)
+    }
+
     pub(super) fn launcher_app_id(&self) -> &'static str {
         #[cfg(test)]
         if self.fixture_launcher {
@@ -434,7 +516,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.xwayland_promoted = true;
                 }
             }
-            Reason::Return { .. } => {}
+            Reason::Return { .. } | Reason::SteamHandoffGame { .. } => {}
         }
     }
 }
@@ -486,6 +568,16 @@ fn is_full_output_surface(v: &Value) -> bool {
     ["geometry", "rect"]
         .iter()
         .any(|field| size(&v[field]).is_some_and(|(w, h)| w == 1920 && (1000..=1080).contains(&h)))
+}
+
+fn is_steam_handoff_class(v: &Value) -> bool {
+    let Some(class) = v["window_properties"]["class"].as_str() else {
+        return false;
+    };
+    let Some(id) = class.strip_prefix("steam_app_") else {
+        return false;
+    };
+    !id.is_empty() && id != "0" && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn eligible_xwayland_game(v: &Value) -> bool {

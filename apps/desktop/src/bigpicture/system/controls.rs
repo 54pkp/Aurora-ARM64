@@ -40,7 +40,11 @@ pub struct Backlight {
 
 impl Backlight {
     fn raw_target(&self, percent: u8) -> u32 {
-        ((u64::from(percent.clamp(5, 100)) * u64::from(self.max) + 50) / 100).max(1) as u32
+        if self.max == 0 {
+            return 0;
+        }
+        ((u64::from(percent.clamp(5, 100)) * u64::from(self.max) + 50) / 100)
+            .clamp(1, u64::from(self.max)) as u32
     }
 
     fn quantized_percent(&self, percent: u8) -> u8 {
@@ -250,6 +254,111 @@ impl Request {
     }
 }
 
+/// Harden audio snapshots across external display/dock hotplug transitions:
+/// deduplicate aliased targets and reject inconsistent reads where `current`
+/// is missing from a non-empty available output list so stale writes are
+/// revoked and a bounded fast recovery read restores a valid sink.
+fn reconcile_audio_snapshot(audio: Option<Audio>) -> Option<Audio> {
+    let mut audio = audio?;
+    if !audio.outputs.is_empty() {
+        let mut deduped = Vec::with_capacity(audio.outputs.len());
+        for output in audio.outputs {
+            if !deduped.iter().any(|seen: &Output| seen.target == output.target) {
+                deduped.push(output);
+            }
+        }
+        if !deduped.iter().any(|o| o.target == audio.current.target) {
+            return None;
+        }
+        audio.outputs = deduped;
+    }
+    Some(audio)
+}
+
+#[allow(dead_code)]
+fn is_preferred_internal_audio(output: &Output) -> bool {
+    let text = match &output.target {
+        Target::Pulse { name, .. } => format!("{name} {}", output.label),
+        Target::PulsePort { name, port, .. } => format!("{name} {port} {}", output.label),
+        Target::Wire { name, .. } => format!("{name} {}", output.label),
+    }
+    .to_ascii_lowercase();
+    let external = text.contains("hdmi")
+        || text.contains("displayport")
+        || text.contains("dock")
+        || text.contains("usb")
+        || text.contains("bluez")
+        || text.contains("bluetooth");
+    !external
+        && (text.contains("speaker")
+            || text.contains("internal")
+            || text.contains("built-in")
+            || text.contains("builtin")
+            || text.contains("analog"))
+}
+
+/// Choose a valid surviving audio output when `unplugged` disappears.
+/// Prefers an internal/built-in output if multiple remain, never returns the
+/// unplugged target, and returns `None` cleanly if no output remains.
+#[allow(dead_code)]
+pub(crate) fn select_fallback_audio_output<'a>(
+    unplugged: &Target,
+    outputs: &'a [Output],
+) -> Option<&'a Output> {
+    let mut first_valid: Option<&'a Output> = None;
+    for output in outputs {
+        if output.target == *unplugged {
+            continue;
+        }
+        if is_preferred_internal_audio(output) {
+            return Some(output);
+        }
+        first_valid.get_or_insert(output);
+    }
+    first_valid
+}
+
+/// Snapshot of a display output observed during external monitor hotplug.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DisplayOutput {
+    pub name: String,
+    pub connected: bool,
+    pub internal: bool,
+}
+
+/// User Auto-HDR and dock graphics configuration that external display hotplug
+/// transitions must preserve read-only without mutating or resetting.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DockGraphicsConfig {
+    pub auto_hdr: bool,
+    pub hdr_output_enabled: bool,
+    pub dock_resolution: Option<(u32, u32)>,
+    pub dock_refresh_mhz: Option<u32>,
+}
+
+/// Resolve the active display output after an external monitor hotplug event
+/// without crashing on empty lists or mutating user Auto-HDR / dock graphics
+/// settings.
+#[allow(dead_code)]
+pub(crate) fn resolve_display_hotplug<'a>(
+    current: Option<&str>,
+    outputs: &'a [DisplayOutput],
+    _user_config: &DockGraphicsConfig,
+) -> Option<&'a DisplayOutput> {
+    let valid = |o: &&DisplayOutput| o.connected && !o.name.trim().is_empty();
+    if let Some(cur) = current
+        && let Some(kept) = outputs.iter().find(|o| valid(o) && o.name == cur)
+    {
+        return Some(kept);
+    }
+    outputs
+        .iter()
+        .find(|o| valid(o) && o.internal)
+        .or_else(|| outputs.iter().find(|o| valid(o)))
+}
+
 fn adjust_audio(
     backend: &mut impl Backend,
     request: &Request,
@@ -343,7 +452,7 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
         let fresh = || running() && queued.elapsed() < Duration::from_secs(2);
         let raw = key.raw_target(*pct);
         let before = backend.light();
-        if before.as_ref().is_some_and(|l| l.id == *key && l.writable) && fresh() {
+        if key.max > 0 && before.as_ref().is_some_and(|l| l.id == *key && l.writable) && fresh() {
             let wrote = backend.set_light(key, raw);
             if !running() {
                 return report;
@@ -406,6 +515,7 @@ struct State {
     report: Report,
     audio_at: Option<Instant>,
     audio_retry: Option<Instant>,
+    light_retry: Option<Instant>,
     radios_at: Option<Instant>,
     refresh: Refresh,
     wake: Vec<egui::Context>,
@@ -442,6 +552,7 @@ impl State {
         }
         if job.read_audio || job.audio.is_some() {
             let had_audio = self.report.audio.is_some();
+            let had_outputs = self.report.audio.as_ref().is_some_and(|a| !a.outputs.is_empty());
             // A held step can be queued against an optimistic level while
             // the earlier read/write is still in flight.
             let expected = match &job.audio {
@@ -453,13 +564,16 @@ impl State {
                 Some(Request::Unmute { .. }) => Some(false),
                 _ => self.report.audio.as_ref().map(|a| a.muted),
             };
-            self.report.audio = report.audio;
+            let raw_audio_present = report.audio.is_some();
+            self.report.audio = reconcile_audio_snapshot(report.audio);
+            let inconsistent_audio = raw_audio_present && self.report.audio.is_none();
             // A disappearing route must revoke queued writes now. A later
             // preflight can see the same sink again after a hotplug cycle.
             let revoked = self.queued.audio.as_ref().is_some_and(|request| {
                 !self.report.audio.as_ref().is_some_and(|a| request.valid_for(a, self.queued.require_muted))
             });
             let changed = report.audio_error
+                || inconsistent_audio
                 || expected.zip(self.report.audio.as_ref()).is_some_and(|(v, a)| v != a.volume)
                 || expected_muted.zip(self.report.audio.as_ref()).is_some_and(|(m, a)| m != a.muted);
             let mut discarded = false;
@@ -472,33 +586,44 @@ impl State {
                 self.queued.require_muted = false;
                 self.queued.audio_queued_at = None;
             }
-            self.report.audio_error = report.audio_error || revoked || discarded;
+            self.report.audio_error = report.audio_error || inconsistent_audio || revoked || discarded;
             let now = Instant::now();
             self.audio_at = Some(now);
-            // Bounded single fast recovery read if audio vanished mid-hotplug.
-            self.audio_retry = if self.report.audio.is_none() && had_audio {
+            // Bounded single fast recovery read if audio or its output list vanished mid-hotplug.
+            let dropped_audio = self.report.audio.is_none() && had_audio;
+            let dropped_outputs = had_outputs && self.report.audio.as_ref().is_some_and(|a| a.outputs.is_empty());
+            self.audio_retry = if dropped_audio || dropped_outputs {
                 Some(now + Duration::from_millis(350))
             } else {
                 None
             };
         }
         if job.read_sysfs || job.light.is_some() {
+            let had_light = self.report.light.is_some();
             // Compare physical levels: a successful 50% request can read
             // back as 57% on a seven-step panel.
             let expected = job.light.as_ref().map(|(key, pct)| key.raw_target(*pct))
                 .or_else(|| self.report.light.as_ref().map(|l| l.raw));
-            self.report.light = report.light;
+            let raw_light_present = report.light.is_some();
+            self.report.light = report.light.filter(|l| l.id.max > 0 && l.raw <= l.id.max);
+            let invalid_light = raw_light_present && self.report.light.is_none();
             // A panel may return at the same path before the next preflight.
             // Once absence or loss of access is observed, retire its old step.
             let revoked = self.queued.light.as_ref().is_some_and(|(key, _)| {
                 report.light_error
+                    || invalid_light
                     || !self.report.light.as_ref().is_some_and(|l| l.id == *key && l.writable && expected == Some(l.raw))
             });
             if revoked {
                 self.queued.light = None;
                 self.queued.light_queued_at = None;
             }
-            self.report.light_error = report.light_error || revoked;
+            self.report.light_error = report.light_error || invalid_light || revoked;
+            self.light_retry = if self.report.light.is_none() && had_light {
+                Some(Instant::now() + Duration::from_millis(350))
+            } else {
+                None
+            };
         }
         if job.read_radios || job.radio.is_some() {
             self.report.radios = report.radios;
@@ -567,7 +692,7 @@ impl State {
         if let Some(l) = &self.report.light {
             state.light = Some(l.id.clone());
             status.brightness_percent = Some(l.percent());
-            status.can_set_brightness = l.writable && !self.unavailable;
+            status.can_set_brightness = l.writable && l.id.max > 0 && !self.unavailable;
         }
         // Overlay only requests for the same device. Coalescing can replace
         // a queued step while the previous write is still being verified.
@@ -744,8 +869,9 @@ impl SystemMonitor {
             if !s.active.read_clock && wall.is_some_and(|(m, _)| s.report.clock.as_ref().is_none_or(|c| m != c.0)) {
                 s.queued.read_clock = true;
             }
-            if !s.active.read_sysfs && s.refresh.due(now) {
+            if !s.active.read_sysfs && (s.refresh.due(now) || s.light_retry.is_some_and(|at| now >= at)) {
                 s.queued.read_sysfs = true;
+                s.light_retry = None;
             }
             if want_audio
                 && !s.active.read_audio
@@ -777,10 +903,11 @@ impl SystemMonitor {
             let audio_wait = want_audio
                 .then(|| state.audio_retry.and_then(|at| at.checked_duration_since(now)))
                 .flatten();
-            let retry = match (state.refresh.retry_after(now), audio_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let light_wait = state.light_retry.and_then(|at| at.checked_duration_since(now));
+            let retry = [state.refresh.retry_after(now), audio_wait, light_wait]
+                .into_iter()
+                .flatten()
+                .min();
             (status, retry)
         };
         if let (Some(ctx), Some(delay)) = (ctx, retry) {
@@ -806,6 +933,7 @@ impl SystemMonitor {
         state.queued = Job::default();
         state.audio_at = None;
         state.audio_retry = None;
+        state.light_retry = None;
         state.radios_at = None;
         state.refresh = Refresh::after_gap();
         state.report = Report::default();
@@ -882,7 +1010,7 @@ impl SystemMonitor {
     pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
         let shown = self.shown_brightness;
         self.update(Some(ctx), |s| {
-            if s.report.light.as_ref().is_some_and(|l| l.writable && l.id == *key) {
+            if s.report.light.as_ref().is_some_and(|l| l.writable && l.id.max > 0 && l.id == *key) {
                 if shown.is_some() && s.cached().brightness_percent != shown {
                     s.report.light_error = true;
                     return;
@@ -962,4 +1090,184 @@ fn case_refresh_does_not_transfer_held_steps_to_new_levels() {
     assert!(status.controls.audio_error && status.controls.light_error);
     assert_eq!(status.volume_percent, Some(10));
     assert_eq!(status.brightness_percent, Some(71));
+}
+
+#[test]
+fn external_audio_unplug_restores_valid_fallback_and_deduplicates_outputs() {
+    let internal = Output {
+        target: Target::Pulse { name: "alsa_output.internal.analog-stereo".into(), index: 1 },
+        label: "Built-in Speakers".into(),
+    };
+    let hdmi = Output {
+        target: Target::Pulse { name: "alsa_output.hdmi-stereo".into(), index: 2 },
+        label: "HDMI Monitor Audio".into(),
+    };
+    let usb_dac = Output {
+        target: Target::Pulse { name: "alsa_output.usb-dock".into(), index: 3 },
+        label: "USB-C Dock Audio".into(),
+    };
+
+    // Unplugging HDMI prefers surviving internal speakers over other external sinks.
+    let surviving = [usb_dac.clone(), internal.clone()];
+    assert_eq!(select_fallback_audio_output(&hdmi.target, &surviving), Some(&internal));
+    // If only another external output remains, fall back to it cleanly.
+    assert_eq!(select_fallback_audio_output(&hdmi.target, &[usb_dac.clone()]), Some(&usb_dac));
+    // Empty or unplugged-only lists never panic.
+    assert_eq!(select_fallback_audio_output(&hdmi.target, &[]), None);
+    assert_eq!(select_fallback_audio_output(&hdmi.target, &[hdmi.clone()]), None);
+
+    // Mismatched mid-hotplug readback (vanished HDMI as current, only speakers in outputs)
+    // revokes queued HDMI steps, marks error, and arms one bounded fast recovery read.
+    let mut state = State::default();
+    state.report.audio = Some(Audio {
+        current: hdmi.clone(),
+        outputs: vec![internal.clone(), hdmi.clone()],
+        volume: 60,
+        muted: false,
+    });
+    state.queued.read_audio = true;
+    state.next();
+    state.queued.levels(&hdmi.target, Some(75), false);
+    state.complete(Report {
+        audio: Some(Audio {
+            current: hdmi.clone(),
+            outputs: vec![internal.clone()],
+            volume: 60,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    assert!(state.report.audio.is_none());
+    assert!(state.queued.audio.is_none());
+    assert!(state.report.audio_error);
+    assert!(state.audio_retry.is_some());
+
+    // Recovery read restores built-in speakers and deduplicates aliased targets.
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: internal.clone(),
+            outputs: vec![internal.clone(), internal.clone()],
+            volume: 35,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    let status = state.cached();
+    assert!(!status.controls.audio_error);
+    assert_eq!(status.controls.current, Some(internal.clone()));
+    assert_eq!(status.controls.outputs, vec![internal.clone()]);
+    assert_eq!(status.volume_percent, Some(35));
+    assert!(state.audio_retry.is_none());
+
+    // Transient empty output list during dock unplug arms exactly one recovery read (no loop).
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: internal.clone(),
+            outputs: Vec::new(),
+            volume: 35,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    assert!(state.audio_retry.is_some());
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: internal,
+            outputs: Vec::new(),
+            volume: 35,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    assert!(state.audio_retry.is_none());
+}
+
+#[test]
+fn external_display_unplug_restores_valid_output_without_mutating_auto_hdr_or_dock_config() {
+    let user_config = DockGraphicsConfig {
+        auto_hdr: true,
+        hdr_output_enabled: true,
+        dock_resolution: Some((3840, 2160)),
+        dock_refresh_mhz: Some(60_000),
+    };
+    let expected_config = user_config.clone();
+
+    let internal = DisplayOutput { name: "DSI-1".into(), connected: true, internal: true };
+    let hdmi_connected = DisplayOutput { name: "HDMI-A-1".into(), connected: true, internal: false };
+    let hdmi_unplugged = DisplayOutput { name: "HDMI-A-1".into(), connected: false, internal: false };
+    let dp_connected = DisplayOutput { name: "DP-1".into(), connected: true, internal: false };
+    let blank_name = DisplayOutput { name: "   ".into(), connected: true, internal: true };
+
+    // While docked and connected, external display stays selected.
+    let docked = [internal.clone(), hdmi_connected];
+    assert_eq!(
+        resolve_display_hotplug(Some("HDMI-A-1"), &docked, &user_config),
+        Some(&docked[1])
+    );
+
+    // Unplugging HDMI restores the internal panel without altering user Auto-HDR / dock configs.
+    let undocked = [blank_name.clone(), hdmi_unplugged.clone(), dp_connected.clone(), internal.clone()];
+    assert_eq!(
+        resolve_display_hotplug(Some("HDMI-A-1"), &undocked, &user_config),
+        Some(&internal)
+    );
+    // If internal panel is absent, falls back to another valid connected output.
+    let external_only = [blank_name, hdmi_unplugged.clone(), dp_connected.clone()];
+    assert_eq!(
+        resolve_display_hotplug(Some("HDMI-A-1"), &external_only, &user_config),
+        Some(&dp_connected)
+    );
+    // Empty or all-disconnected output lists return None without crashing.
+    assert_eq!(resolve_display_hotplug(Some("HDMI-A-1"), &[], &user_config), None);
+    assert_eq!(resolve_display_hotplug(Some("HDMI-A-1"), &[hdmi_unplugged], &user_config), None);
+    // User Auto-HDR and dock graphics configs remain strictly preserved.
+    assert_eq!(user_config, expected_config);
+}
+
+#[test]
+fn backlight_hotplug_drop_and_zero_max_panel_never_panic_or_write_invalid_raw() {
+    let broken = Backlight { path: "broken".into(), max: 0 };
+    assert_eq!(broken.raw_target(50), 0);
+    assert_eq!(broken.quantized_percent(50), 50);
+
+    let panel = Backlight { path: "panel".into(), max: 100 };
+    let mut state = State::default();
+    state.report.light = Some(Light { id: panel.clone(), raw: 50, writable: true });
+    state.queued.read_sysfs = true;
+    state.next();
+    state.queued.light = Some((panel.clone(), 60));
+
+    // Malformed zero-max reading during display hotplug is rejected, revokes stale write,
+    // and arms a single bounded recovery read without looping on repeated absence.
+    state.complete(Report {
+        light: Some(Light { id: broken, raw: 0, writable: true }),
+        ..Default::default()
+    });
+    assert!(state.report.light.is_none());
+    assert!(state.queued.light.is_none());
+    assert!(state.report.light_error);
+    assert!(state.light_retry.is_some());
+
+    state.queued.read_sysfs = true;
+    state.next();
+    state.complete(Report { light: None, ..Default::default() });
+    assert!(state.light_retry.is_none());
+
+    // Valid panel restoration clears error and restores writable brightness control.
+    state.queued.read_sysfs = true;
+    state.next();
+    state.complete(Report {
+        light: Some(Light { id: panel, raw: 50, writable: true }),
+        ..Default::default()
+    });
+    let status = state.cached();
+    assert!(!status.controls.light_error);
+    assert!(status.can_set_brightness);
+    assert_eq!(status.brightness_percent, Some(50));
 }

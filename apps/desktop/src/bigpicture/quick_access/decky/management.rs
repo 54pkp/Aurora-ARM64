@@ -27,6 +27,19 @@ const REVIEW_LIMIT: Duration = Duration::from_secs(30);
 struct Catalog {
     local: Inventory,
     state: manage::Snapshot,
+    staging: Option<staging::StagingState>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum StageFailure {
+    NoRollbackBackup,
+    BackupMissing,
+    DigestMismatch,
+    PreconditionChanged,
+    CorruptPackage,
+    NoChange,
+    StateCorrupt,
+    Other,
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
@@ -39,6 +52,12 @@ enum Notice {
     Queued,
     Unknown,
     Failed(Failure),
+    ReadOnlyLocked,
+    StageApplied {
+        operation: staging::Operation,
+        grants: staging::GrantInvalidation,
+    },
+    StageFailed(StageFailure),
 }
 
 struct Review {
@@ -47,6 +66,29 @@ struct Review {
     confirm_id: Id,
     until: Instant,
     shown_at: Option<u64>,
+}
+
+struct StageReview {
+    plan: staging::StagedPlan,
+    confirm_id: Id,
+    until: Instant,
+    shown_at: Option<u64>,
+}
+
+enum StageReply {
+    Prepared(Result<staging::StagedPlan, staging::StageError>),
+    Committed {
+        operation: staging::Operation,
+        result: Result<staging::CommitOutcome, staging::StageError>,
+        catalog: Option<Catalog>,
+    },
+    Unknown,
+}
+
+struct StagePending {
+    task: JoinHandle<()>,
+    rx: Receiver<StageReply>,
+    writing: bool,
 }
 
 enum Reply {
@@ -136,6 +178,8 @@ struct Grants {
     pending: Option<GrantPending>,
     notice: GrantNotice,
     refresh_error: bool,
+    revoking_id: Option<String>,
+    post_revoke_focus: Option<Id>,
 }
 
 #[derive(Default)]
@@ -145,7 +189,9 @@ pub(super) struct Management {
     selected: Option<Selection>,
     list: Option<SectionState>,
     review: Option<Review>,
+    stage_review: Option<StageReview>,
     pending: Option<Pending>,
+    stage_pending: Option<StagePending>,
     grants: Grants,
     notice: Notice,
     refresh_error: Option<Failure>,
@@ -167,6 +213,38 @@ async fn scan_local() -> Result<Inventory, Failure> {
         .await
         .map_err(|_| Failure::Interrupted)?
         .map_err(|_| Failure::Interrupted)
+}
+
+async fn scan_staging() -> Option<staging::StagingState> {
+    let task = tokio::task::spawn_blocking(|| {
+        staging::PluginLifecycle::default_local().and_then(|lifecycle| lifecycle.load_state().ok())
+    });
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+}
+
+fn notice_for_stage_error(err: &staging::StageError) -> Notice {
+    match err {
+        staging::StageError::ReadOnlyLocked => Notice::ReadOnlyLocked,
+        staging::StageError::NoRollbackBackup => Notice::StageFailed(StageFailure::NoRollbackBackup),
+        staging::StageError::BackupMissing => Notice::StageFailed(StageFailure::BackupMissing),
+        staging::StageError::DigestMismatch => Notice::StageFailed(StageFailure::DigestMismatch),
+        staging::StageError::PreconditionChanged => Notice::StageFailed(StageFailure::PreconditionChanged),
+        staging::StageError::NoChange => Notice::StageFailed(StageFailure::NoChange),
+        staging::StageError::StateCorrupt => Notice::StageFailed(StageFailure::StateCorrupt),
+        staging::StageError::CorruptManifest(_)
+        | staging::StageError::UnsafeFileType(_)
+        | staging::StageError::LimitExceeded(_)
+        | staging::StageError::InvalidDirName
+        | staging::StageError::PluginIdentityMismatch
+        | staging::StageError::DuplicatePluginName => Notice::StageFailed(StageFailure::CorruptPackage),
+        staging::StageError::AlreadyInstalled | staging::StageError::NotInstalled | staging::StageError::Io(_) => {
+            Notice::StageFailed(StageFailure::Other)
+        }
+    }
 }
 
 fn available() -> bool {
@@ -215,6 +293,17 @@ fn normalize_entries(entries: Vec<grants::Entry>) -> Vec<GrantItem> {
     out
 }
 
+fn next_focus_after_revoke(entries: &[GrantItem], target_id: &str) -> Option<Id> {
+    let pos = entries.iter().position(|e| e.id == target_id)?;
+    if let Some(next) = entries.get(pos + 1) {
+        Some(controls::grant_id(&next.id))
+    } else if pos > 0 {
+        entries.get(pos - 1).map(|prev| controls::grant_id(&prev.id))
+    } else {
+        None
+    }
+}
+
 impl Grants {
     fn sync_owner(&mut self, owner: Option<u64>) -> bool {
         if self.owner == owner {
@@ -228,6 +317,8 @@ impl Grants {
         self.review = None;
         self.saved_list = None;
         self.refresh_error = false;
+        self.revoking_id = None;
+        self.post_revoke_focus = None;
         self.notice = GrantNotice::Start;
         true
     }
@@ -239,6 +330,8 @@ impl Grants {
         self.review = None;
         self.saved_list = None;
         self.refresh_error = false;
+        self.revoking_id = None;
+        self.post_revoke_focus = None;
         if self.notice != GrantNotice::Unknown {
             self.notice = GrantNotice::Start;
         }
@@ -252,6 +345,8 @@ impl Grants {
         self.abort();
         self.entries = None;
         self.saved_list = None;
+        self.revoking_id = None;
+        self.post_revoke_focus = None;
         if matches!(self.notice, GrantNotice::Ready | GrantNotice::Revoked) {
             self.notice = GrantNotice::Expired;
         }
@@ -263,10 +358,14 @@ impl Grants {
         self.saved_list = None;
         self.entries = None;
         self.refresh_error = false;
+        self.revoking_id = None;
+        self.post_revoke_focus = None;
         self.abort();
     }
 
     fn abort(&mut self) {
+        self.revoking_id = None;
+        self.post_revoke_focus = None;
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
             if pending.writing {
@@ -274,6 +373,23 @@ impl Grants {
                 self.notice = GrantNotice::Unknown;
             }
         }
+    }
+
+    fn prepare_revoke_focus(&mut self, id: &str) {
+        self.post_revoke_focus = self
+            .entries
+            .as_deref()
+            .and_then(|list| next_focus_after_revoke(list, id));
+        self.revoking_id = Some(id.to_owned());
+    }
+
+    fn take_restored_focus(&mut self) -> Option<Id> {
+        let id = self.post_revoke_focus.take()?;
+        let exists = self
+            .entries
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|e| controls::grant_id(&e.id) == id));
+        exists.then_some(id)
     }
 
     fn launch_list(&mut self, f: &Frame<'_>, ctx: egui::Context, owner: u64) {
@@ -284,6 +400,8 @@ impl Grants {
         self.entries = None;
         self.saved_list = None;
         self.refresh_error = false;
+        self.revoking_id = None;
+        self.post_revoke_focus = None;
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
             let entries = if available() {
@@ -314,6 +432,15 @@ impl Grants {
         if self.pending.is_some() || !self.open || !available() {
             return;
         }
+        if id.trim().is_empty() {
+            self.review = None;
+            self.saved_list = None;
+            self.revoking_id = None;
+            self.post_revoke_focus = None;
+            self.notice = GrantNotice::RevokeFailed;
+            return;
+        }
+        self.prepare_revoke_focus(&id);
         self.review = None;
         self.entries = None;
         self.saved_list = None;
@@ -362,6 +489,8 @@ impl Grants {
             Err(TryRecvError::Disconnected) if pending.writing => {
                 let owner = pending.owner;
                 self.pending = None;
+                self.revoking_id = None;
+                self.post_revoke_focus = None;
                 if current_owner == Some(owner) {
                     self.entries = None;
                     self.notice = GrantNotice::Unknown;
@@ -372,6 +501,8 @@ impl Grants {
             Err(TryRecvError::Disconnected) => {
                 let owner = pending.owner;
                 self.pending = None;
+                self.revoking_id = None;
+                self.post_revoke_focus = None;
                 if current_owner == Some(owner) {
                     self.entries = None;
                     if self.notice == GrantNotice::Unknown {
@@ -388,17 +519,21 @@ impl Grants {
         let owner = pending.owner;
         let writing = pending.writing;
         self.pending = None;
+        let revoked_id = self.revoking_id.take();
         if current_owner != Some(owner) {
+            self.post_revoke_focus = None;
             return false;
         }
         match reply {
             GrantReply::Listed(Some(entries)) => {
                 self.entries = Some(entries);
                 self.refresh_error = false;
+                self.post_revoke_focus = None;
                 self.notice = GrantNotice::Ready;
             }
             GrantReply::Listed(None) => {
                 self.entries = None;
+                self.post_revoke_focus = None;
                 if !writing && self.notice == GrantNotice::Unknown {
                     self.refresh_error = true;
                 } else {
@@ -409,9 +544,25 @@ impl Grants {
                 outcome: grants::RevokeOutcome::Removed | grants::RevokeOutcome::NotFound,
                 entries: Some(entries),
             } => {
-                self.entries = Some(entries);
-                self.refresh_error = false;
-                self.notice = GrantNotice::Revoked;
+                if revoked_id
+                    .as_deref()
+                    .is_some_and(|id| entries.iter().any(|entry| entry.id == id))
+                {
+                    // Fail closed if the revoked entry still appears in the refreshed list.
+                    self.entries = Some(entries);
+                    self.refresh_error = false;
+                    self.post_revoke_focus = None;
+                    self.notice = GrantNotice::RevokeFailed;
+                } else {
+                    if let Some(target) = self.post_revoke_focus
+                        && !entries.iter().any(|entry| controls::grant_id(&entry.id) == target)
+                    {
+                        self.post_revoke_focus = None;
+                    }
+                    self.entries = Some(entries);
+                    self.refresh_error = false;
+                    self.notice = GrantNotice::Revoked;
+                }
             }
             GrantReply::Revoked {
                 outcome: grants::RevokeOutcome::Removed | grants::RevokeOutcome::NotFound,
@@ -419,6 +570,7 @@ impl Grants {
             } => {
                 self.entries = None;
                 self.refresh_error = false;
+                self.post_revoke_focus = None;
                 self.notice = GrantNotice::RevokedUnverified;
             }
             GrantReply::Revoked {
@@ -427,6 +579,7 @@ impl Grants {
             } => {
                 self.entries = entries;
                 self.refresh_error = false;
+                self.post_revoke_focus = None;
                 self.notice = GrantNotice::RevokeFailed;
             }
         }
@@ -467,6 +620,7 @@ impl Management {
         section.focus.current = Some(qa_id(BACK));
         self.returned = false;
         self.catalog = None;
+        self.stage_review = None;
         self.suppress = true;
         if !matches!(self.notice, Notice::Unknown | Notice::Queued) {
             self.notice = Notice::Start;
@@ -479,6 +633,7 @@ impl Management {
             self.grants.saved_list = Some(std::mem::take(section));
         } else if (self.selected.is_some() || self.grants.open)
             && self.review.is_none()
+            && self.stage_review.is_none()
             && self.grants.review.is_none()
             && self.list.is_none()
         {
@@ -491,7 +646,7 @@ impl Management {
             return false;
         }
         self.suppress = true;
-        if self.review.take().is_some() {
+        if self.review.take().is_some() || self.stage_review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
         } else if let Some(review) = self.grants.review.take() {
@@ -509,7 +664,11 @@ impl Management {
             section.focus.current = Some(qa_id(GRANTS_BTN));
         } else if let Some(selected) = self.selected.take() {
             *section = self.list.take().unwrap_or_default();
-            section.focus.current = self.catalog.as_ref().and_then(|c| selected.id(c));
+            section.focus.current = self
+                .catalog
+                .as_ref()
+                .and_then(|c| selected.id(c))
+                .or(Some(qa_id(BACK)));
         } else {
             *section = self.parent.take().unwrap_or_default();
             self.leave();
@@ -519,16 +678,23 @@ impl Management {
 
     pub(super) fn blur(&mut self) {
         self.review = None;
+        self.stage_review = None;
         self.grants.blur();
         self.suppress = true;
-        if self.pending.as_ref().is_some_and(|p| !p.writing) && !matches!(self.notice, Notice::Unknown | Notice::Queued) {
+        if (self.pending.as_ref().is_some_and(|p| !p.writing)
+            || self.stage_pending.as_ref().is_some_and(|p| !p.writing))
+            && !matches!(self.notice, Notice::Unknown | Notice::Queued)
+        {
             self.notice = Notice::Expired;
         }
         self.abort();
         self.catalog = None;
         self.selected = None;
         self.list = None;
-        if matches!(self.notice, Notice::Ready | Notice::Verified) {
+        if matches!(
+            self.notice,
+            Notice::Ready | Notice::Verified | Notice::StageApplied { .. }
+        ) {
             self.notice = Notice::Expired;
         }
     }
@@ -545,6 +711,7 @@ impl Management {
 
     fn leave(&mut self) {
         self.review = None;
+        self.stage_review = None;
         self.selected = None;
         self.list = None;
         self.grants.close();
@@ -562,6 +729,17 @@ impl Management {
                 self.notice = Notice::Unknown;
             }
         }
+        if let Some(pending) = self.stage_pending.take() {
+            pending.task.abort();
+            if pending.writing {
+                self.catalog = None;
+                self.notice = Notice::Unknown;
+            }
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        self.pending.is_some() || self.stage_pending.is_some()
     }
 
     /// Called by the picker before processing input. On true still draw the
@@ -571,7 +749,7 @@ impl Management {
         if !std::mem::take(&mut self.returned) {
             return false;
         }
-        if let Some(Catalog { mut local, state }) = self.catalog.take() {
+        if let Some(Catalog { mut local, state, .. }) = self.catalog.take() {
             apply_to_picker(&mut local, &state);
             *picker = Some(super::Snapshot { local, runtime: Ok(()) });
         } else if let Some(picker) = picker {
@@ -587,11 +765,31 @@ impl Management {
         true
     }
 
+    fn accept_staged_plan(&mut self, plan: staging::StagedPlan, frame_nr: u64) -> &'static str {
+        let locked = {
+            let preview = plan.preview();
+            staging::is_npu_locked(&preview.plugin_name) || staging::is_npu_locked(&preview.dir_name)
+        };
+        if locked {
+            drop(plan);
+            self.notice = Notice::ReadOnlyLocked;
+            return BACK;
+        }
+        self.stage_review = Some(StageReview {
+            plan,
+            confirm_id: qa_id("decky-manage-stage-confirm").with(frame_nr),
+            until: Instant::now() + REVIEW_LIMIT,
+            shown_at: None,
+        });
+        CANCEL
+    }
+
     fn launch(&mut self, f: &Frame<'_>, ctx: egui::Context, plan: Option<Plan>) {
-        if self.pending.is_some() || !self.is_open() || !available() {
+        if self.has_in_flight() || !self.is_open() || !available() {
             return;
         }
         self.review = None;
+        self.stage_review = None;
         self.selected = None;
         let writing = plan.is_some();
         self.refresh_error = None;
@@ -618,11 +816,13 @@ impl Management {
                         unavailable: true,
                         ..Default::default()
                     });
-                    return Ok(Reply::Read(Catalog { local, state }));
+                    let staging = scan_staging().await;
+                    return Ok(Reply::Read(Catalog { local, state, staging }));
                 }
                 let local = scan_local().await?;
                 let state = manage::inspect().await?;
-                Ok(Reply::Read(Catalog { local, state }))
+                let staging = scan_staging().await;
+                Ok(Reply::Read(Catalog { local, state, staging }))
             }
             .await;
             if tx.send(result).is_ok() {
@@ -630,6 +830,165 @@ impl Management {
             }
         });
         self.pending = Some(Pending { task, rx, writing });
+    }
+
+    fn launch_stage_rollback(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
+        if self.has_in_flight() || !self.is_open() || !available() {
+            return;
+        }
+        if staging::is_npu_locked(&plugin_name) {
+            self.notice = Notice::ReadOnlyLocked;
+            return;
+        }
+        self.review = None;
+        self.stage_review = None;
+        self.refresh_error = None;
+        self.suppress = true;
+        let (tx, rx) = mpsc::channel();
+        let task = f.app._rt.spawn(async move {
+            let reply = if !available() {
+                StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
+            } else {
+                let res = tokio::task::spawn_blocking(move || {
+                    let lifecycle = staging::PluginLifecycle::default_local()
+                        .ok_or(staging::StageError::PreconditionChanged)?;
+                    lifecycle.preview_rollback(&plugin_name)
+                });
+                match tokio::time::timeout(Duration::from_secs(10), res).await {
+                    Ok(Ok(result)) => StageReply::Prepared(result),
+                    _ => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                }
+            };
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.stage_pending = Some(StagePending {
+            task,
+            rx,
+            writing: false,
+        });
+    }
+
+    fn launch_stage_commit(
+        &mut self,
+        f: &Frame<'_>,
+        ctx: egui::Context,
+        owner: Option<u64>,
+        plan: staging::StagedPlan,
+    ) {
+        if self.has_in_flight() || !self.is_open() || !available() {
+            return;
+        }
+        let (locked, operation) = {
+            let preview = plan.preview();
+            (
+                staging::is_npu_locked(&preview.plugin_name) || staging::is_npu_locked(&preview.dir_name),
+                preview.operation,
+            )
+        };
+        if locked {
+            drop(plan);
+            self.notice = Notice::ReadOnlyLocked;
+            return;
+        }
+        self.review = None;
+        self.stage_review = None;
+        self.selected = None;
+        self.refresh_error = None;
+        self.suppress = true;
+        self.catalog = None;
+        self.list = None;
+        let (tx, rx) = mpsc::channel();
+        let task = f.app._rt.spawn(async move {
+            let reply = if !available() {
+                StageReply::Committed {
+                    operation,
+                    result: Err(staging::StageError::PreconditionChanged),
+                    catalog: None,
+                }
+            } else {
+                let commit = tokio::task::spawn_blocking(move || plan.commit(owner));
+                match tokio::time::timeout(Duration::from_secs(20), commit).await {
+                    Ok(Ok(result)) => {
+                        let catalog = match (scan_local().await, manage::inspect().await) {
+                            (Ok(local), Ok(state)) => Some(Catalog {
+                                local,
+                                state,
+                                staging: scan_staging().await,
+                            }),
+                            _ => None,
+                        };
+                        StageReply::Committed {
+                            operation,
+                            result,
+                            catalog,
+                        }
+                    }
+                    _ => StageReply::Unknown,
+                }
+            };
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.stage_pending = Some(StagePending {
+            task,
+            rx,
+            writing: true,
+        });
+    }
+
+    fn collect_stage(&mut self, frame_nr: u64) -> Option<&'static str> {
+        let Some(pending) = &self.stage_pending else {
+            return None;
+        };
+        let reply = match pending.rx.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) if pending.writing => StageReply::Unknown,
+            Err(TryRecvError::Disconnected) => {
+                self.stage_pending = None;
+                self.notice = Notice::StageFailed(StageFailure::Other);
+                return Some(BACK);
+            }
+            Ok(reply) => reply,
+        };
+        self.stage_pending = None;
+        match reply {
+            StageReply::Prepared(Ok(plan)) => Some(self.accept_staged_plan(plan, frame_nr)),
+            StageReply::Prepared(Err(err)) => {
+                self.notice = notice_for_stage_error(&err);
+                Some(BACK)
+            }
+            StageReply::Committed {
+                operation,
+                result,
+                catalog,
+            } => {
+                self.catalog = catalog;
+                self.selected = None;
+                self.list = None;
+                match result {
+                    Ok(outcome) => {
+                        self.notice = Notice::StageApplied {
+                            operation,
+                            grants: outcome.grants,
+                        };
+                    }
+                    Err(err) => {
+                        self.notice = notice_for_stage_error(&err);
+                    }
+                }
+                Some(BACK)
+            }
+            StageReply::Unknown => {
+                self.catalog = None;
+                self.selected = None;
+                self.list = None;
+                self.notice = Notice::Unknown;
+                Some(BACK)
+            }
+        }
     }
 
     fn collect(&mut self) -> bool {
@@ -725,11 +1084,18 @@ impl Management {
             }
             FrameAction::Protected | FrameAction::Proceed => {}
         }
-        let loader_done = self.collect();
-        let grants_done = self.grants.collect(owner);
-        if (loader_done || grants_done) && !protected {
-            self.suppress = true;
-            return Some(Navigation::Focus(BACK));
+        if !protected {
+            let loader_done = self.collect();
+            let stage_focus = self.collect_stage(ctx.cumulative_frame_nr());
+            let grants_done = self.grants.collect(owner);
+            if let Some(target) = stage_focus {
+                self.suppress = true;
+                return Some(Navigation::Focus(target));
+            }
+            if loader_done || grants_done {
+                self.suppress = true;
+                return Some(Navigation::Focus(BACK));
+            }
         }
         if self.grants.open {
             if !protected
@@ -760,6 +1126,12 @@ impl Management {
                         Some(Navigation::Focus(BACK))
                     }
                 };
+            }
+            if !protected
+                && self.grants.pending.is_none()
+                && let Some(id) = self.grants.take_restored_focus()
+            {
+                rows.focus.current = Some(id);
             }
             let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
             if rows.button(qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
@@ -803,7 +1175,7 @@ impl Management {
             };
         }
         if !protected
-            && self.pending.is_none()
+            && !self.has_in_flight()
             && let Some(id) = self.moved_row.take()
             && self.notice == Notice::Verified
             && self
@@ -814,8 +1186,27 @@ impl Management {
             // Resolve the moved row against the new snapshot, never the old index.
             rows.focus.current = Some(id);
         }
-        if !protected && self.notice == Notice::Start && self.pending.is_none() {
+        if !protected && self.notice == Notice::Start && !self.has_in_flight() {
             self.launch(f, ctx.clone(), None);
+        }
+        if let Some(review) = &mut self.stage_review {
+            let outcome = review.show(rows);
+            if protected {
+                return None;
+            }
+            return match outcome {
+                controls::Decision::Wait => None,
+                controls::Decision::Cancel => {
+                    self.stage_review = None;
+                    self.suppress = true;
+                    Some(Navigation::Focus(BACK))
+                }
+                controls::Decision::Confirm => {
+                    let review = self.stage_review.take()?;
+                    self.launch_stage_commit(f, ctx, owner, review.plan);
+                    Some(Navigation::Focus(BACK))
+                }
+            };
         }
         if let Some(review) = &mut self.review {
             let outcome = review.show(rows, self.catalog.as_ref(), self.selected.and_then(Selection::runtime));
@@ -857,6 +1248,14 @@ impl Management {
         {
             return Some(Navigation::Back);
         }
+        if let Some(job) = &self.stage_pending {
+            rows.note(if job.writing {
+                t!("Applying staged package change…")
+            } else {
+                t!("Verifying staged plugin package…")
+            });
+            return None;
+        }
         if let Some(job) = &self.pending {
             rows.note(if job.writing {
                 t!("Applying the confirmed change…")
@@ -893,7 +1292,18 @@ impl Management {
             }
             controls::Intent::Review(choice) => {
                 let catalog = self.catalog.as_ref()?;
-                match catalog.prepare(choice, self.selected.and_then(Selection::runtime)) {
+                let runtime_index = self.selected.and_then(Selection::runtime);
+                if matches!(choice, Choice::Plugin(_))
+                    && runtime_index
+                        .and_then(|i| catalog.state.plugins().get(i))
+                        .is_some_and(|e| staging::is_npu_locked(&e.name))
+                {
+                    self.notice = Notice::ReadOnlyLocked;
+                    self.selected = None;
+                    self.list = None;
+                    return Some(Navigation::Focus(BACK));
+                }
+                match catalog.prepare(choice, runtime_index) {
                     Ok(plan) => {
                         self.review = Some(Review {
                             plan,
@@ -907,6 +1317,22 @@ impl Management {
                     Err(error) => {
                         self.notice = Notice::Failed(error);
                         self.catalog = None;
+                        self.selected = None;
+                        self.list = None;
+                        Some(Navigation::Focus(BACK))
+                    }
+                }
+            }
+            controls::Intent::Rollback => {
+                let catalog = self.catalog.as_ref()?;
+                let runtime_index = self.selected.and_then(Selection::runtime);
+                match catalog.rollback_target(runtime_index) {
+                    Ok(plugin_name) => {
+                        self.launch_stage_rollback(f, ctx, plugin_name);
+                        Some(Navigation::Focus(BACK))
+                    }
+                    Err(err) => {
+                        self.notice = notice_for_stage_error(&err);
                         self.selected = None;
                         self.list = None;
                         Some(Navigation::Focus(BACK))
@@ -1265,5 +1691,482 @@ mod grants_tests {
         assert_eq!(page.prepare_frame(None, true, false, true), FrameAction::FocusBack);
         assert!(!page.grants.open);
         assert_eq!(page.grants.owner, None);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::super::inventory::Plugin;
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::Path;
+
+    struct TestGrantStore {
+        entries: RefCell<Vec<grants::Entry>>,
+    }
+
+    impl TestGrantStore {
+        fn new(entries: Vec<grants::Entry>) -> Self {
+            Self {
+                entries: RefCell::new(entries),
+            }
+        }
+    }
+
+    impl staging::GrantStore for TestGrantStore {
+        fn list(&self, _owner: u64) -> Option<Vec<grants::Entry>> {
+            Some(self.entries.borrow().clone())
+        }
+
+        fn revoke_outcome(&self, _owner: u64, id: &str) -> grants::RevokeOutcome {
+            let mut list = self.entries.borrow_mut();
+            let before = list.len();
+            list.retain(|entry| entry.id != id);
+            if list.len() < before {
+                grants::RevokeOutcome::Removed
+            } else {
+                grants::RevokeOutcome::NotFound
+            }
+        }
+    }
+
+    fn write_package(dir: &Path, name: &str, version: &str, code: &str, root: bool) {
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        let flags = if root { r#"["root"]"# } else { "[]" };
+        fs::write(
+            dir.join("plugin.json"),
+            format!(r#"{{"name":"{name}","api_version":1,"flags":{flags},"author":"Aurora QA"}}"#),
+        )
+        .unwrap();
+        fs::write(dir.join("package.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
+        fs::write(dir.join("dist/index.js"), code).unwrap();
+    }
+
+    fn local_plugin(name: &str, version: &str) -> Plugin {
+        Plugin {
+            name: name.into(),
+            version: Some(version.into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some(version.into()),
+        }
+    }
+
+    fn loader_entry(name: &str, version: &str, hidden: bool, disabled: bool) -> manage::Entry {
+        manage::Entry {
+            name: name.into(),
+            version: Some(version.into()),
+            hidden,
+            disabled,
+        }
+    }
+
+    fn stage_job(writing: bool) -> (StagePending, mpsc::Sender<StageReply>) {
+        let (tx, rx) = mpsc::channel();
+        let task = tokio::spawn(std::future::pending::<()>());
+        (StagePending { task, rx, writing }, tx)
+    }
+
+    fn grant_item(id: &str, plugin: &str) -> GrantItem {
+        GrantItem::from(grants::Entry {
+            name: plugin.into(),
+            version: "1.0.0".into(),
+            method: "apply_profile".into(),
+            root: false,
+            id: id.into(),
+        })
+    }
+
+    fn grant_job(owner: u64, writing: bool) -> (GrantPending, mpsc::Sender<GrantReply>) {
+        let (tx, rx) = mpsc::channel();
+        let task = tokio::spawn(std::future::pending::<()>());
+        (GrantPending { owner, task, rx, writing }, tx)
+    }
+
+    #[test]
+    fn odin3_npu_power_is_strictly_read_only_across_all_controls_and_validations() {
+        let entries = vec![
+            loader_entry("Alpha", "1.0.0", false, false),
+            loader_entry("Odin3 NPU Power", "0.1.1", false, false),
+            loader_entry("Beta", "2.0.0", true, false),
+        ];
+        let local = Inventory {
+            plugins: vec![
+                local_plugin("Alpha", "1.0.0"),
+                local_plugin("Odin3 NPU Power", "0.1.1"),
+                local_plugin("Beta", "2.0.0"),
+            ],
+            ..Default::default()
+        };
+
+        let npu_controls = controls::plugin_controls("v3.3.1", false, &entries, &local, None, 1).unwrap();
+        assert!(npu_controls.read_only);
+        assert!(npu_controls.actions.is_empty());
+        assert!(npu_controls.rollback_version.is_none());
+
+        for action in [
+            manage::Action::MoveUp,
+            manage::Action::MoveDown,
+            manage::Action::Hide,
+            manage::Action::Show,
+            manage::Action::Enable,
+            manage::Action::Disable,
+            manage::Action::Reload,
+        ] {
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &entries, &local, 1, action),
+                Err(Failure::Rejected),
+                "expected read-only rejection for {action:?}"
+            );
+        }
+
+        assert_eq!(
+            controls::validate_rollback_target("v3.3.1", &entries, &local, None, 1),
+            Err(staging::StageError::ReadOnlyLocked)
+        );
+
+        let notice = controls::message(Notice::ReadOnlyLocked);
+        assert_eq!(
+            notice,
+            Some(t!(
+                "Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled."
+            ))
+        );
+
+        // Sibling plugins remain fully manageable with expected lifecycle/reorder/visibility controls.
+        let alpha_controls = controls::plugin_controls("v3.3.1", false, &entries, &local, None, 0).unwrap();
+        assert!(!alpha_controls.read_only);
+        assert!(alpha_controls.staging_unverified);
+        assert_eq!(
+            alpha_controls.actions,
+            vec![
+                manage::Action::MoveDown,
+                manage::Action::Hide,
+                manage::Action::Disable,
+                manage::Action::Reload,
+            ]
+        );
+        let beta_controls = controls::plugin_controls("v3.3.1", false, &entries, &local, None, 2).unwrap();
+        assert_eq!(
+            beta_controls.actions,
+            vec![
+                manage::Action::MoveUp,
+                manage::Action::Show,
+                manage::Action::Disable,
+                manage::Action::Reload,
+            ]
+        );
+        // Alphabetical mode disables reorder while keeping visibility and lifecycle actions intact.
+        let alpha_sorted = controls::plugin_controls("v3.3.1", true, &entries, &local, None, 0).unwrap();
+        assert!(!alpha_sorted.actions.contains(&manage::Action::MoveDown));
+        assert_eq!(
+            controls::validate_plugin_action("v3.3.1", true, &entries, &local, 0, manage::Action::MoveDown),
+            Err(Failure::Unavailable)
+        );
+    }
+
+    #[test]
+    fn version_mismatch_and_incomplete_inventory_fail_closed_without_enabling_mutations() {
+        let entries = vec![loader_entry("Alpha", "1.0.0", false, false)];
+        let mismatched = Inventory {
+            plugins: vec![local_plugin("Alpha", "1.0.1")],
+            ..Default::default()
+        };
+        assert!(controls::plugin_controls("v3.3.1", false, &entries, &mismatched, None, 0).is_none());
+        assert!(controls::validate_plugin_action("v3.3.1", false, &entries, &mismatched, 0, manage::Action::Reload).is_err());
+
+        let incomplete = Inventory {
+            plugins: vec![local_plugin("Alpha", "1.0.0")],
+            unreadable: 1,
+            ..Default::default()
+        };
+        assert!(controls::plugin_controls("v3.3.1", false, &entries, &incomplete, None, 0).is_none());
+        assert_eq!(
+            controls::validate_rollback_target("v3.3.1", &entries, &incomplete, None, 0),
+            Err(staging::StageError::PreconditionChanged)
+        );
+
+        let matching = Inventory {
+            plugins: vec![local_plugin("Alpha", "1.0.0")],
+            ..Default::default()
+        };
+        assert!(controls::plugin_controls("v3.4.0", false, &entries, &matching, None, 0).is_none());
+        assert_eq!(
+            controls::validate_plugin_action("v3.4.0", false, &entries, &matching, 0, manage::Action::Hide),
+            Err(Failure::Version)
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_upgrade_rollback_default_cancel_and_sibling_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let homebrew = tmp.path().join("homebrew");
+        let plugins_root = homebrew.join("plugins");
+        let sources = tmp.path().join("sources");
+        fs::create_dir_all(&plugins_root).unwrap();
+
+        // Install sibling Beta and read-only Odin3 NPU Power 0.1.1 alongside Alpha.
+        write_package(
+            &plugins_root.join("alpha-plugin"),
+            "Alpha",
+            "1.0.0",
+            "export default function alphaV1() { return 1; }",
+            false,
+        );
+        write_package(
+            &plugins_root.join("beta-plugin"),
+            "Beta",
+            "3.0.0",
+            "export default function betaStable() { return 3; }",
+            false,
+        );
+        write_package(
+            &plugins_root.join("odin3-npu-power"),
+            "Odin3 NPU Power",
+            "0.1.1",
+            "export default function npuReadOnly() { return 0; }",
+            false,
+        );
+        let beta_before = staging::compute_package_digest(&plugins_root.join("beta-plugin")).unwrap();
+        assert_eq!(
+            staging::compute_package_digest(&plugins_root.join("odin3-npu-power")),
+            Err(staging::StageError::ReadOnlyLocked)
+        );
+        let npu_snapshot = || {
+            (
+                fs::read(plugins_root.join("odin3-npu-power/plugin.json")).unwrap(),
+                fs::read(plugins_root.join("odin3-npu-power/package.json")).unwrap(),
+                fs::read(plugins_root.join("odin3-npu-power/dist/index.js")).unwrap(),
+            )
+        };
+        let npu_before = npu_snapshot();
+
+        let alpha_v2_src = sources.join("alpha-v2");
+        write_package(
+            &alpha_v2_src,
+            "Alpha",
+            "2.0.0",
+            "export default function alphaV2() { return 2; }",
+            true,
+        );
+        let alpha_v2_digest = staging::compute_package_digest(&alpha_v2_src).unwrap();
+
+        let lifecycle = staging::PluginLifecycle::for_homebrew(&homebrew);
+
+        // Odin3 NPU Power refuses staged upgrade and rollback at the lifecycle boundary too.
+        let npu_v2_src = sources.join("npu-v2");
+        write_package(
+            &npu_v2_src,
+            "Odin3 NPU Power",
+            "0.1.2",
+            "export default function npuV2() { return 9; }",
+            false,
+        );
+        assert_eq!(
+            lifecycle.preview_upgrade(&npu_v2_src, "odin3-npu-power", &"0".repeat(64)).err(),
+            Some(staging::StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle.preview_rollback("Odin3 NPU Power").err(),
+            Some(staging::StageError::ReadOnlyLocked)
+        );
+
+        // 1. Staged upgrade preview enters default-Cancel review; Back cancels cleanly without mutating anything.
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+
+        let upgrade_plan = lifecycle
+            .preview_upgrade(&alpha_v2_src, "alpha-plugin", &alpha_v2_digest)
+            .unwrap();
+        assert_eq!(upgrade_plan.preview().operation, staging::Operation::Upgrade);
+        assert!(upgrade_plan.preview().will_create_backup);
+        assert!(upgrade_plan.preview().will_invalidate_grants);
+        assert!(upgrade_plan.preview().root_escalated);
+
+        let focus = page.accept_staged_plan(upgrade_plan, 10);
+        assert_eq!(focus, CANCEL);
+        assert!(page.stage_review.is_some());
+
+        assert!(page.back(&mut section));
+        assert!(page.stage_review.is_none());
+        assert_eq!(section.focus.current, Some(qa_id(BACK)));
+        // Live Alpha stayed at v1.0.0, sibling Beta and NPU stayed untouched.
+        assert!(fs::read_to_string(plugins_root.join("alpha-plugin/package.json")).unwrap().contains("1.0.0"));
+        assert_eq!(staging::compute_package_digest(&plugins_root.join("beta-plugin")).unwrap(), beta_before);
+        assert_eq!(npu_snapshot(), npu_before);
+
+        // 2. Commit staged upgrade and verify sibling grants/files remain isolated.
+        let grant_store = TestGrantStore::new(vec![
+            grants::Entry {
+                name: "Alpha".into(),
+                version: "1.0.0".into(),
+                method: "apply".into(),
+                root: false,
+                id: "aaaa".repeat(16),
+            },
+            grants::Entry {
+                name: "Beta".into(),
+                version: "3.0.0".into(),
+                method: "apply".into(),
+                root: false,
+                id: "bbbb".repeat(16),
+            },
+        ]);
+        let upgrade_plan = lifecycle
+            .preview_upgrade(&alpha_v2_src, "alpha-plugin", &alpha_v2_digest)
+            .unwrap();
+        let outcome = upgrade_plan.commit_with_grants(Some(42), &grant_store).unwrap();
+        assert_eq!(outcome.active.version, "2.0.0");
+        assert_eq!(outcome.grants, staging::GrantInvalidation::Cleared { revoked: 1 });
+        // Beta's grant and files are completely unaffected.
+        assert_eq!(grant_store.entries.borrow().len(), 1);
+        assert_eq!(grant_store.entries.borrow()[0].name, "Beta");
+        assert_eq!(staging::compute_package_digest(&plugins_root.join("beta-plugin")).unwrap(), beta_before);
+        assert_eq!(npu_snapshot(), npu_before);
+
+        // 3. Controls surface the verified rollback backup version for Alpha only.
+        let stage_state = lifecycle.load_state().unwrap();
+        let entries = vec![
+            loader_entry("Alpha", "2.0.0", false, false),
+            loader_entry("Beta", "3.0.0", false, false),
+            loader_entry("Odin3 NPU Power", "0.1.1", false, false),
+        ];
+        let local = Inventory {
+            plugins: vec![
+                local_plugin("Alpha", "2.0.0"),
+                local_plugin("Beta", "3.0.0"),
+                local_plugin("Odin3 NPU Power", "0.1.1"),
+            ],
+            ..Default::default()
+        };
+        let alpha_after = controls::plugin_controls("v3.3.1", false, &entries, &local, Some(&stage_state), 0).unwrap();
+        assert_eq!(alpha_after.rollback_version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            controls::validate_rollback_target("v3.3.1", &entries, &local, Some(&stage_state), 0),
+            Ok("Alpha".into())
+        );
+        assert_eq!(
+            controls::validate_rollback_target("v3.3.1", &entries, &local, Some(&stage_state), 1),
+            Err(staging::StageError::NoRollbackBackup)
+        );
+        assert_eq!(
+            controls::validate_rollback_target("v3.3.1", &entries, &local, Some(&stage_state), 2),
+            Err(staging::StageError::ReadOnlyLocked)
+        );
+
+        // 4. Failed staged upgrade (digest mismatch) produces clear failure notice and corrupts nothing.
+        let (job, tx) = stage_job(false);
+        page.stage_pending = Some(job);
+        let bad_err = lifecycle
+            .preview_upgrade(&alpha_v2_src, "alpha-plugin", &"f".repeat(64))
+            .err()
+            .unwrap();
+        assert!(tx.send(StageReply::Prepared(Err(bad_err))).is_ok());
+        assert_eq!(page.collect_stage(11), Some(BACK));
+        assert_eq!(page.notice, Notice::StageFailed(StageFailure::DigestMismatch));
+        assert!(controls::message(page.notice).is_some());
+        assert!(fs::read_to_string(plugins_root.join("alpha-plugin/package.json")).unwrap().contains("2.0.0"));
+        assert_eq!(staging::compute_package_digest(&plugins_root.join("beta-plugin")).unwrap(), beta_before);
+
+        // 5. Staged rollback enters default-Cancel review and restores Alpha v1.0.0 cleanly.
+        let rollback_plan = lifecycle.preview_rollback("Alpha").unwrap();
+        assert_eq!(rollback_plan.preview().operation, staging::Operation::Rollback);
+        let (job, tx) = stage_job(false);
+        page.stage_pending = Some(job);
+        assert!(tx.send(StageReply::Prepared(Ok(rollback_plan))).is_ok());
+        assert_eq!(page.collect_stage(12), Some(CANCEL));
+        let staged_review = page.stage_review.take().unwrap();
+        let rollback_outcome = staged_review.plan.commit_with_grants(Some(42), &grant_store).unwrap();
+        assert_eq!(rollback_outcome.active.version, "1.0.0");
+        assert!(fs::read_to_string(plugins_root.join("alpha-plugin/package.json")).unwrap().contains("1.0.0"));
+        assert_eq!(staging::compute_package_digest(&plugins_root.join("beta-plugin")).unwrap(), beta_before);
+        assert_eq!(npu_snapshot(), npu_before);
+
+        // 6. Abandoning an in-flight staged write sets Notice::Unknown without auto-retry.
+        let (job, tx) = stage_job(true);
+        page.stage_pending = Some(job);
+        page.blur();
+        assert!(page.stage_pending.is_none());
+        assert!(tx.send(StageReply::Unknown).is_err());
+        assert_eq!(page.notice, Notice::Unknown);
+    }
+
+    #[tokio::test]
+    async fn per_entry_grant_revocation_updates_immediately_and_keeps_gamepad_focus_safe() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.grants.enter(Some(77));
+
+        let a = grant_item("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", "Alpha");
+        let b = grant_item("bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "Beta");
+        let c = grant_item("cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333", "Gamma");
+
+        // Revoking middle entry B focuses surviving neighbor C immediately.
+        page.grants.entries = Some(vec![a.clone(), b.clone(), c.clone()]);
+        page.grants.prepare_revoke_focus(&b.id);
+        let (job, tx) = grant_job(77, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![a.clone(), c.clone()]),
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(77)));
+        assert_eq!(page.grants.notice, GrantNotice::Revoked);
+        assert_eq!(page.grants.entries.as_ref().map(Vec::len), Some(2));
+        assert_eq!(page.grants.take_restored_focus(), Some(controls::grant_id(&c.id)));
+        assert_eq!(page.grants.take_restored_focus(), None);
+
+        // Revoking last entry C focuses previous surviving neighbor A.
+        page.grants.prepare_revoke_focus(&c.id);
+        let (job, tx) = grant_job(77, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![a.clone()]),
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(77)));
+        assert_eq!(page.grants.notice, GrantNotice::Revoked);
+        assert_eq!(page.grants.take_restored_focus(), Some(controls::grant_id(&a.id)));
+
+        // Revoking the final entry A falls back safely to None (so focus remains on Back).
+        page.grants.prepare_revoke_focus(&a.id);
+        let (job, tx) = grant_job(77, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![]),
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(77)));
+        assert_eq!(page.grants.notice, GrantNotice::Revoked);
+        assert_eq!(page.grants.take_restored_focus(), None);
+
+        // Fail closed if a revoked entry unexpectedly reappears in the refreshed snapshot.
+        page.grants.entries = Some(vec![a.clone(), b.clone()]);
+        page.grants.prepare_revoke_focus(&a.id);
+        let (job, tx) = grant_job(77, true);
+        page.grants.pending = Some(job);
+        assert!(
+            tx.send(GrantReply::Revoked {
+                outcome: grants::RevokeOutcome::Removed,
+                entries: Some(vec![a.clone(), b.clone()]),
+            })
+            .is_ok()
+        );
+        assert!(page.grants.collect(Some(77)));
+        assert_eq!(page.grants.notice, GrantNotice::RevokeFailed);
+        assert_eq!(page.grants.take_restored_focus(), None);
     }
 }

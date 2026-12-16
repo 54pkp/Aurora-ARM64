@@ -23,6 +23,14 @@ pub(super) const NO_PROTON: &str = "No compatible Proton installation was found.
 const NO_BUILD: &str = "No installed game executable matches the available launch options. Check the library drive and verify the game files.";
 pub(super) const NO_OPTION: &str = "no launch option for this system";
 const WORKING_DIR: &str = "The game working folder is unavailable. Verify the game files.";
+const STALE_PREFERENCE: &str =
+    "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.";
+const MISSING_MANIFEST: &str =
+    "The game library manifest is missing or the library drive is unmounted. Reconnect the SD card or verify the game files.";
+const OFFLINE_UNAVAILABLE: &str =
+    "Network services are unavailable while offline. Ordinary local launches do not switch to official Steam.";
+const EXTERNAL_URL_ERROR: &str =
+    "Could not open the requested external URL or non-DRM launch target. Check the launch target and try again.";
 
 pub(super) fn library(app_id: u32, dir: &Path) -> Result<(), String> {
     // App 0 is not a game. In particular, never prepare compatdata/0 for it.
@@ -85,18 +93,31 @@ pub(super) fn validate_choice(choice: Option<&str>, native: bool, windows: bool)
     if !native && !windows && choice.is_some_and(|name| !name.is_empty()) {
         return Err(NO_BUILD.into());
     }
-    match choice {
-        // A deliberate choice in Aurora is different from an inherited Steam
-        // mapping. Only the automatic choice may follow the installed build.
-        Some(super::NATIVE) if !native => Err(CHOICE.into()),
-        Some(tool) if !tool.is_empty() && tool != super::NATIVE && !windows => Err(CHOICE.into()),
-        _ => Ok(()),
+    let Some(raw) = choice.filter(|name| !name.is_empty()) else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || raw.chars().any(char::is_control) {
+        return Err(STALE_PREFERENCE.into());
     }
+    // A deliberate choice in Aurora is different from an inherited Steam
+    // mapping. Only the automatic choice may follow the installed build.
+    if trimmed.eq_ignore_ascii_case(super::NATIVE) {
+        if !native {
+            return Err(CHOICE.into());
+        }
+    } else if !windows {
+        return Err(CHOICE.into());
+    }
+    Ok(())
 }
 
 /// Read-only. A disconnected SD card must not create a second prefix
 /// under the game directory or write over an unavailable linked prefix.
 pub(super) fn prefix(install_dir: &Path, app_id: u32) -> Result<std::path::PathBuf, String> {
+    if app_id == 0 {
+        return Err(NO_OPTION.into());
+    }
     let data = local::compat::compat_data(install_dir, app_id).ok_or(PREFIX)?;
     // The outer app directory may be healthy while its actual Wine prefix
     // is a file or a dangling link to a disconnected second library.
@@ -117,9 +138,17 @@ pub(super) fn tool(
     lookup: impl FnOnce(&str) -> Option<local::compat::CompatTool>,
     automatic: impl FnOnce() -> Option<local::compat::CompatTool>,
 ) -> Result<local::compat::CompatTool, String> {
-    let selected = if let Some(name) = local {
+    let selected = if let Some(raw) = local {
+        let name = raw.trim();
+        if name.is_empty() || name.len() > 256 || raw.chars().any(char::is_control) {
+            return Err(MISSING_TOOL.into());
+        }
         lookup(name).ok_or(MISSING_TOOL)?
-    } else if let Some(name) = global {
+    } else if let Some(raw) = global {
+        let name = raw.trim();
+        if name.is_empty() || name.len() > 256 || raw.chars().any(char::is_control) {
+            return Err(MISSING_GLOBAL.into());
+        }
         lookup(name).ok_or(MISSING_GLOBAL)?
     } else {
         automatic().ok_or(NO_PROTON)?
@@ -340,6 +369,96 @@ pub(super) fn scrub_non_gamescope_wsi(
     cmd.env_remove("ENABLE_GAMESCOPE_WSI");
     if inherited_disable_wsi.is_none() {
         cmd.env("DISABLE_GAMESCOPE_WSI", "1");
+    }
+}
+
+/// Read-only `G02a` library and SD-card manifest preflight.
+/// Never creates directories, never falls back across drives, and never escalates to Steam.
+pub(super) fn check_library_preflight(
+    app_id: u32,
+    install_dir: &Path,
+    require_manifest: bool,
+) -> Result<(), super::runtime_config::LaunchFailureDiagnostic> {
+    use super::runtime_config::{LaunchFailureDiagnostic, OrdinaryLaunchFault, is_removable_library_path};
+    if let Err(err) = library(app_id, install_dir) {
+        if app_id == 0 {
+            return Err(LaunchFailureDiagnostic::ordinary(
+                OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
+                err,
+                "Select a valid installed game before launching.",
+            ));
+        }
+        let recovery = if is_removable_library_path(install_dir) {
+            "Remount the SD card or removable drive and retry. Aurora will not fall back to another library copy or official Steam."
+        } else {
+            "Reconnect the library drive or SD card and check folder permissions."
+        };
+        return Err(LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::UnmountedLibraryOrManifest,
+            err,
+            recovery,
+        ));
+    }
+    if require_manifest {
+        let manifest = library_root_of(install_dir)
+            .map(|apps| apps.join(format!("appmanifest_{app_id}.acf")));
+        let valid = manifest
+            .as_deref()
+            .is_some_and(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+        if !valid {
+            return Err(LaunchFailureDiagnostic::ordinary(
+                OrdinaryLaunchFault::UnmountedLibraryOrManifest,
+                MISSING_MANIFEST,
+                "Reconnect the library drive or verify the game files in Aurora. Do not switch to another drive copy.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Map an `odin_launch` or ordinary local launch error into an actionable `G02a` diagnostic.
+/// Guarantees `should_request_steam_handoff == false`, `may_start_steam_or_host == false`,
+/// and `mutates_steam_vdf == false`.
+pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::LaunchFailureDiagnostic {
+    use super::runtime_config::{LaunchFailureDiagnostic, OrdinaryLaunchFault};
+    match error {
+        LIBRARY | MISSING_MANIFEST => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::UnmountedLibraryOrManifest,
+            error,
+            "Reconnect the SD card or library drive and verify the game files.",
+        ),
+        MISSING_TOOL | PROTON_PERMISSION | PROTON_ACCESS | MISSING_GLOBAL | ROOT | RUNTIME
+        | RUNTIME_PERMISSION | NO_PROTON => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::MissingCompatTool,
+            error,
+            "Reconnect the library drive containing the compatibility tool or choose an installed Proton version in Compatibility.",
+        ),
+        PREFIX => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::UnavailablePrefix,
+            error,
+            "Check free space, write permissions, and library mount health before retrying.",
+        ),
+        GAME_FILE | WORKING_DIR | NO_BUILD | NO_OPTION | GAME_ACCESS => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::MissingExecutable,
+            error,
+            "Verify the game files and check library drive permissions.",
+        ),
+        CHOICE | STALE_PREFERENCE => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
+            error,
+            "Open Compatibility and choose a valid installed platform or Proton version.",
+        ),
+        OFFLINE_UNAVAILABLE => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::OfflineUnavailable,
+            error,
+            "Reconnect to the network or continue launching installed local files offline.",
+        ),
+        EXTERNAL_URL_ERROR => LaunchFailureDiagnostic::ordinary(
+            OrdinaryLaunchFault::ExternalUrlOrNonDrmError,
+            error,
+            "Check the external URL or non-DRM launch target and try again.",
+        ),
+        _ => super::runtime_config::classify_launch_error_core(error),
     }
 }
 
@@ -907,5 +1026,381 @@ mod tests {
             assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
         }
         assert_eq!(fs::read(&cfg_path).unwrap(), cfg_bytes);
+    }
+
+    #[test]
+    fn g02a_missing_selected_proton_tool_never_escalates_or_mutates_other_configs() {
+        use super::super::runtime_config::{
+            AppRuntimeConfig, OrdinaryLaunchFault, SCHEMA_VERSION, load_from, save_to,
+            should_request_steam_handoff_for_mode,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let aurora_cfg = tmp.path().join("aurora");
+        let steam_cfg = tmp.path().join("steam/config/config.vdf");
+        let local_cfg = tmp.path().join("steam/userdata/100/config/localconfig.vdf");
+        fs::create_dir_all(steam_cfg.parent().unwrap()).unwrap();
+        fs::create_dir_all(local_cfg.parent().unwrap()).unwrap();
+        let steam_bytes = b"\"InstallConfigStore\" { \"CompatToolMapping\" {} }";
+        let local_bytes = b"\"UserLocalConfigStore\" { \"apps\" {} }";
+        fs::write(&steam_cfg, steam_bytes).unwrap();
+        fs::write(&local_cfg, local_bytes).unwrap();
+
+        let other_cfg = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("proton_11-arm64".into()),
+            arm_guest_steamclient: false,
+            prefer_wayland_proton: true,
+        };
+        save_to(&aurora_cfg, 1145360, &other_cfg).unwrap();
+
+        let lookup = |name: &str| {
+            (name == "Installed").then(|| local::compat::CompatTool {
+                name: name.to_string(),
+                display: name.to_string(),
+                app_id: None,
+                runtime_app: Some(1),
+                dir: tmp.path().join("custom"),
+            })
+        };
+
+        for bad_local in ["Deleted-Proton", "   ", "proton\0bad"] {
+            let err = tool(Some(bad_local), Some("Installed"), lookup, || panic!("must not fall back"))
+                .unwrap_err();
+            assert_eq!(err, MISSING_TOOL, "local: {bad_local:?}");
+            let diag = diagnose_launch_error(&err);
+            assert_eq!(diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+            assert!(!should_request_steam_handoff_for_mode(&Err(err)));
+        }
+
+        let global_err = tool(None, Some("Removed-Global"), lookup, || panic!("must not fall back"))
+            .unwrap_err();
+        assert_eq!(global_err, MISSING_GLOBAL);
+        let global_diag = diagnose_launch_error(&global_err);
+        assert_eq!(global_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(!global_diag.should_request_steam_handoff);
+
+        let script = tmp.path().join("broken-proton/proton");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_err = check_tool_script(&script, true).unwrap_err();
+        assert_eq!(perm_err, PROTON_PERMISSION);
+        let perm_diag = diagnose_launch_error(perm_err);
+        assert_eq!(perm_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(!perm_diag.should_request_steam_handoff);
+
+        assert_eq!(load_from(&aurora_cfg, 1145360), other_cfg);
+        assert_eq!(fs::read(&steam_cfg).unwrap(), steam_bytes);
+        assert_eq!(fs::read(&local_cfg).unwrap(), local_bytes);
+    }
+
+    #[test]
+    fn g02a_unmounted_sd_card_and_missing_manifest_stop_cleanly_without_cross_drive_fallback() {
+        use super::super::runtime_config::OrdinaryLaunchFault;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Healthy internal copy on another drive must never be silently substituted.
+        let internal_game = tmp.path().join("internal/steamapps/common/Arcade");
+        fs::create_dir_all(&internal_game).unwrap();
+        fs::write(
+            tmp.path().join("internal/steamapps/appmanifest_42.acf"),
+            "\"AppState\" { \"appid\" \"42\" \"installdir\" \"Arcade\" }",
+        )
+        .unwrap();
+
+        let sd_path = Path::new("/run/media/mmcblk0p1/SteamLibrary/steamapps/common/Arcade");
+        let sd_diag = check_library_preflight(42, sd_path, true).unwrap_err();
+        assert_eq!(sd_diag.fault, OrdinaryLaunchFault::UnmountedLibraryOrManifest);
+        assert!(!sd_diag.should_request_steam_handoff);
+        assert!(!sd_diag.may_start_steam_or_host);
+        assert!(!sd_diag.mutates_steam_vdf);
+        assert!(sd_diag.recovery.contains("SD card"));
+
+        // Present folder without appmanifest_<id>.acf in that library fails closed.
+        let stub_game = tmp.path().join("sd_stub/steamapps/common/Arcade");
+        fs::create_dir_all(&stub_game).unwrap();
+        let manifest_diag = check_library_preflight(42, &stub_game, true).unwrap_err();
+        assert_eq!(manifest_diag.fault, OrdinaryLaunchFault::UnmountedLibraryOrManifest);
+        assert_eq!(manifest_diag.message, MISSING_MANIFEST);
+        assert!(!manifest_diag.should_request_steam_handoff);
+        assert!(!tmp.path().join("sd_stub/steamapps/compatdata").exists());
+
+        // App 0 is always rejected before touching compatdata/0.
+        assert_eq!(prefix(&internal_game, 0).unwrap_err(), NO_OPTION);
+        assert!(!tmp.path().join("internal/steamapps/compatdata").exists());
+        assert!(check_library_preflight(42, &internal_game, true).is_ok());
+    }
+
+    #[test]
+    fn g02a_stale_preferences_broken_wrappers_invalid_env_offline_and_url_errors_never_escalate() {
+        use super::super::runtime_config::{OrdinaryLaunchFault, validate_per_game_launch_options};
+
+        // Case-insensitive @NATIVE works; corrupt/blank preferences fail with STALE_PREFERENCE.
+        validate_choice(Some("@NATIVE"), true, false).unwrap();
+        assert_eq!(validate_choice(Some("@NATIVE"), false, true).unwrap_err(), CHOICE);
+        let long_pref = "x".repeat(257);
+        for corrupt in ["   ", "proton\0bad", long_pref.as_str()] {
+            let err = validate_choice(Some(corrupt), true, true).unwrap_err();
+            assert_eq!(err, STALE_PREFERENCE, "choice: {corrupt:?}");
+            let diag = diagnose_launch_error(&err);
+            assert_eq!(diag.fault, OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+        }
+
+        // Every ordinary odin_launch fault maps to should_request_steam_handoff == false.
+        for (err, expected) in [
+            (LIBRARY, OrdinaryLaunchFault::UnmountedLibraryOrManifest),
+            (MISSING_MANIFEST, OrdinaryLaunchFault::UnmountedLibraryOrManifest),
+            (MISSING_TOOL, OrdinaryLaunchFault::MissingCompatTool),
+            (MISSING_GLOBAL, OrdinaryLaunchFault::MissingCompatTool),
+            (PROTON_PERMISSION, OrdinaryLaunchFault::MissingCompatTool),
+            (PROTON_ACCESS, OrdinaryLaunchFault::MissingCompatTool),
+            (RUNTIME, OrdinaryLaunchFault::MissingCompatTool),
+            (RUNTIME_PERMISSION, OrdinaryLaunchFault::MissingCompatTool),
+            (ROOT, OrdinaryLaunchFault::MissingCompatTool),
+            (NO_PROTON, OrdinaryLaunchFault::MissingCompatTool),
+            (PREFIX, OrdinaryLaunchFault::UnavailablePrefix),
+            (GAME_FILE, OrdinaryLaunchFault::MissingExecutable),
+            (WORKING_DIR, OrdinaryLaunchFault::MissingExecutable),
+            (NO_BUILD, OrdinaryLaunchFault::MissingExecutable),
+            (GAME_ACCESS, OrdinaryLaunchFault::MissingExecutable),
+            (CHOICE, OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions),
+            (STALE_PREFERENCE, OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions),
+            (OFFLINE_UNAVAILABLE, OrdinaryLaunchFault::OfflineUnavailable),
+            (EXTERNAL_URL_ERROR, OrdinaryLaunchFault::ExternalUrlOrNonDrmError),
+        ] {
+            let diag = diagnose_launch_error(err);
+            assert_eq!(diag.fault, expected, "err: {err}");
+            assert!(!diag.should_request_steam_handoff, "err: {err}");
+            assert!(!diag.may_start_steam_or_host, "err: {err}");
+            assert!(!diag.mutates_steam_vdf, "err: {err}");
+        }
+
+        // Broken wrapper / invalid env returns a clear diagnostic without Steam escalation.
+        for bad in ["steam %command%", "unknown-wrapper %command%", "LD_PRELOAD=/tmp/x.so %command%"] {
+            let diag = validate_per_game_launch_options(bad).unwrap_err();
+            assert_eq!(diag.fault, OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+        }
+    }
+
+    #[test]
+    fn g05_two_app_ids_isolate_proton_args_env_and_wayland_preferences_without_mutating_steam_vdf() {
+        use super::super::UserOptions;
+        use super::super::runtime_config::{
+            AppRuntimeConfig, BinaryKind, CompatToolOrigin, DiscoveredTool,
+            ENV_DISABLE_WINE_WAYLAND_OVERLAY, ENV_PROTON_ENABLE_WAYLAND, ProtonWaylandContext,
+            ProtonWaylandPreference, ResolveInput, SCHEMA_VERSION,
+            apply_proton_wayland_to_command, load_from, resolve_runtime, save_to,
+        };
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let aurora_cfg = tmp.path().join("aurora");
+        let steam_cfg = tmp.path().join("steam/config/config.vdf");
+        let local_cfg = tmp.path().join("steam/userdata/1/config/localconfig.vdf");
+        fs::create_dir_all(steam_cfg.parent().unwrap()).unwrap();
+        fs::create_dir_all(local_cfg.parent().unwrap()).unwrap();
+        let steam_bytes = b"\"InstallConfigStore\" { \"CompatToolMapping\" {} }";
+        let local_bytes = b"\"UserLocalConfigStore\" { \"apps\" {} }";
+        fs::write(&steam_cfg, steam_bytes).unwrap();
+        fs::write(&local_cfg, local_bytes).unwrap();
+
+        let cfg_a = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("proton_11-arm64".into()),
+            arm_guest_steamclient: false,
+            prefer_wayland_proton: true,
+        };
+        let cfg_b = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("proton_11".into()),
+            arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
+        };
+        save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
+        save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
+
+        let discovered = vec![
+            DiscoveredTool {
+                name: "proton_11-arm64".into(),
+                display: "Proton 11.0 (ARM64)".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: "proton_11".into(),
+                display: "Proton 11.0".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: false,
+            },
+        ];
+        let resolve_for = |cfg: &AppRuntimeConfig| {
+            resolve_runtime(
+                &ResolveInput {
+                    binary: BinaryKind::WindowsX64ViaProtonFex,
+                    has_native_build: false,
+                    has_windows_build: true,
+                    config: cfg,
+                    global_proton: None,
+                    discovered_tools: &discovered,
+                    steam_default_tool: None,
+                    steam_forced_tool: false,
+                    has_steam_drm: false,
+                    anti_cheat: None,
+                    verified_guest_pair_present: false,
+                },
+                true,
+            )
+        };
+        let res_a = resolve_for(&cfg_a);
+        let res_b = resolve_for(&cfg_b);
+
+        let steam_root = Path::new("/internal/Steam");
+        let wayland_ctx = ProtonWaylandContext {
+            wayland_display: Some("wayland-1"),
+            gamescope_active: false,
+            steam_input_active: false,
+        };
+
+        let arm_tool = local::compat::CompatTool {
+            app_id: Some(4_628_740),
+            name: "proton_11-arm64".into(),
+            display: "Proton 11.0 (ARM64)".into(),
+            dir: PathBuf::from("/internal/Steam/steamapps/common/Proton 11.0 (ARM64)"),
+            runtime_app: Some(4_185_400),
+        };
+        let x86_tool = local::compat::CompatTool {
+            app_id: Some(4_628_710),
+            name: "proton_11".into(),
+            display: "Proton 11.0".into(),
+            dir: PathBuf::from("/internal/Steam/steamapps/common/Proton 11.0"),
+            runtime_app: Some(4_183_110),
+        };
+
+        // Game A: Proton 11 ARM64 + PreferWayland + custom env & args.
+        let mut cmd_a = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
+        configure_proton_env_with(
+            &mut cmd_a,
+            &arm_tool,
+            None,
+            steam_root,
+            Path::new("/sd/SteamLibrary/steamapps/compatdata/553420"),
+            Path::new("/sd/SteamLibrary/steamapps/common/TUNIC"),
+            Some(Path::new("/sd/SteamLibrary/steamapps")),
+            553420,
+            None,
+            None,
+            None,
+        );
+        apply_proton_wayland_to_command(
+            &mut cmd_a,
+            ProtonWaylandPreference::PreferWayland,
+            &res_a,
+            &discovered,
+            &wayland_ctx,
+        );
+        let opts_a = UserOptions::parse("FEX_TSOENABLED=1 DXVK_HDR=1 %command% -windowed");
+        cmd_a.args(&opts_a.args);
+        let cmd_a = opts_a.wrap(cmd_a);
+
+        // Game B: Proton 11 (x86) + UseXwayland + distinct custom env & args.
+        let mut cmd_b = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point");
+        configure_proton_env_with(
+            &mut cmd_b,
+            &x86_tool,
+            None,
+            steam_root,
+            Path::new("/internal/Steam/steamapps/compatdata/1145360"),
+            Path::new("/internal/Steam/steamapps/common/Hades"),
+            Some(Path::new("/internal/Steam/steamapps")),
+            1145360,
+            None,
+            None,
+            None,
+        );
+        apply_proton_wayland_to_command(
+            &mut cmd_b,
+            ProtonWaylandPreference::UseXwayland,
+            &res_b,
+            &discovered,
+            &wayland_ctx,
+        );
+        let opts_b = UserOptions::parse("PROTON_LOG=1 %command% -novid");
+        cmd_b.args(&opts_b.args);
+        let cmd_b = opts_b.wrap(cmd_b);
+
+        // Game B with GameDefault leaves PROTON_ENABLE_WAYLAND unset.
+        let mut cmd_b_default = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point");
+        configure_proton_env_with(
+            &mut cmd_b_default,
+            &x86_tool,
+            None,
+            steam_root,
+            Path::new("/internal/Steam/steamapps/compatdata/1145360"),
+            Path::new("/internal/Steam/steamapps/common/Hades"),
+            Some(Path::new("/internal/Steam/steamapps")),
+            1145360,
+            None,
+            None,
+            None,
+        );
+        apply_proton_wayland_to_command(
+            &mut cmd_b_default,
+            ProtonWaylandPreference::GameDefault,
+            &res_b,
+            &discovered,
+            &wayland_ctx,
+        );
+        let opts_b_def = UserOptions::parse("PROTON_LOG=1 %command% -skipintro");
+        cmd_b_default.args(&opts_b_def.args);
+        let cmd_b_default = opts_b_def.wrap(cmd_b_default);
+
+        let env_map = |cmd: &Command| -> HashMap<OsString, Option<OsString>> {
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+                .collect()
+        };
+        let envs_a = env_map(&cmd_a);
+        let envs_b = env_map(&cmd_b);
+        let envs_b_def = env_map(&cmd_b_default);
+
+        assert_eq!(envs_a.get(OsStr::new("STEAM_COMPAT_APP_ID")), Some(&Some(OsString::from("553420"))));
+        assert_eq!(envs_a.get(OsStr::new("PROTON_USE_ARM64")), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_a.get(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_a.get(OsStr::new(ENV_DISABLE_WINE_WAYLAND_OVERLAY)), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_a.get(OsStr::new("FEX_TSOENABLED")), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_a.get(OsStr::new("DXVK_HDR")), Some(&Some(OsString::from("1"))));
+        assert!(!envs_a.contains_key(OsStr::new("PROTON_LOG")));
+        assert_eq!(cmd_a.get_args().collect::<Vec<_>>(), vec![OsStr::new("-windowed")]);
+
+        assert_eq!(envs_b.get(OsStr::new("STEAM_COMPAT_APP_ID")), Some(&Some(OsString::from("1145360"))));
+        assert!(!envs_b.contains_key(OsStr::new("PROTON_USE_ARM64")));
+        assert_eq!(envs_b.get(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)), Some(&Some(OsString::from("0"))));
+        assert_eq!(envs_b.get(OsStr::new("PROTON_USE_WAYLAND")), Some(&Some(OsString::from("0"))));
+        assert_eq!(envs_b.get(OsStr::new("WINE_GRAPHICS_DRIVER")), Some(&Some(OsString::from("x11"))));
+        assert!(!envs_b.contains_key(OsStr::new(ENV_DISABLE_WINE_WAYLAND_OVERLAY)));
+        assert_eq!(envs_b.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
+        assert!(!envs_b.contains_key(OsStr::new("FEX_TSOENABLED")));
+        assert_eq!(cmd_b.get_args().collect::<Vec<_>>(), vec![OsStr::new("-novid")]);
+
+        assert!(!envs_b_def.contains_key(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)));
+        assert!(!envs_b_def.contains_key(OsStr::new("WINE_GRAPHICS_DRIVER")));
+        assert_eq!(envs_b_def.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
+        assert_eq!(cmd_b_default.get_args().collect::<Vec<_>>(), vec![OsStr::new("-skipintro")]);
+
+        assert_eq!(load_from(&aurora_cfg, 553420), cfg_a);
+        assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b);
+        assert_eq!(fs::read(&steam_cfg).unwrap(), steam_bytes);
+        assert_eq!(fs::read(&local_cfg).unwrap(), local_bytes);
     }
 }

@@ -2122,6 +2122,33 @@ fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {
     let lean = ["-silent", "-nofriendsui", "-nochatui", "-cef-single-process", "-cef-disable-gpu", "-cef-disable-gpu-compositing"];
     let mut cmd = Command::new(exe);
     cmd.args(lean);
+    // In standalone Wayland sessions (no active Gamescope compositor), strip
+    // stale Gamescope-only session variables inherited from gamescope-session-plus
+    // so official Steam handoff launches games onto our live XWayland/Wayland display.
+    if std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
+        for var in [
+            "STEAM_MULTIPLE_XWAYLANDS",
+            "STEAM_USE_MANGOAPP",
+            "STEAM_MANGOAPP_PRESETS_SUPPORTED",
+            "STEAM_MANGOAPP_HORIZONTAL_SUPPORTED",
+            "STEAM_GAMESCOPE_COLOR_MANAGED",
+            "STEAM_GAMESCOPE_HDR_SUPPORTED",
+            "STEAM_GAMESCOPE_VRR_SUPPORTED",
+            "STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER",
+            "STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT",
+            "STEAM_GAMESCOPE_NIS_SUPPORTED",
+            "STEAM_GAMESCOPE_HAS_TEARING_SUPPORT",
+            "STEAM_GAMESCOPE_TEARING_SUPPORTED",
+            "STEAM_GAMESCOPE_VIRTUAL_WHITE",
+            "GAMESCOPE_LIMITER_FILE",
+            "GAMESCOPE_MODE_SAVE_FILE",
+            "GAMESCOPE_PATCHED_EDID_FILE",
+            "MANGOHUD_CONFIGFILE",
+            "RADV_FORCE_VRS_CONFIG_FILE",
+        ] {
+            cmd.env_remove(var);
+        }
+    }
     send_steam_request(cmd).map_err(|e| format!("Couldn't start Steam: {e}"))?;
     if !wait_until(Duration::from_secs(90), steam_running) {
         return Err("Steam didn't start. Open Steam yourself, then press Play again.".into());

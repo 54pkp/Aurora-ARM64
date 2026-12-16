@@ -59,6 +59,13 @@ pub(super) fn title(s: &str) -> Option<&str> {
             "bearer ",
             "token:",
             "password:",
+            "passwd:",
+            "refresh_token",
+            "access_token",
+            "authorization:",
+            "api_key:",
+            "apikey:",
+            "sessionid:",
             " -token ",
             " -password ",
             " -auth ",
@@ -274,6 +281,60 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
     .unwrap_or_else(|| build(None, playback, detail, screen(content, scale, None), MAX_BYTES))
 }
 
+/// Read-only runtime classification of the currently running game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by D03 runtime context projections and unit tests.
+pub(super) enum RunningGameKind {
+    SteamNative,
+    SteamProton,
+    NonSteamShortcut,
+}
+
+/// Sanitized read-only running-game summary derived strictly from the host's
+/// allowlisted snapshot. Never carries account tokens, credentials, or paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by D03 runtime context projections and unit tests.
+pub(super) struct RunningGameContext {
+    pub app_id: AppId,
+    pub display_name: String,
+    pub kind: RunningGameKind,
+}
+
+#[allow(dead_code)]
+impl RunningGameContext {
+    pub(super) fn from_snapshot(snapshot: &Value) -> Option<Self> {
+        if snapshot.get("readOnly") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        if snapshot.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let game = snapshot.get("game")?.as_object()?;
+        let app_id = u32::try_from(game.get("appid")?.as_u64()?).ok().filter(|&id| id != 0)?;
+        let display_name = title(game.get("display_name")?.as_str()?)?.to_owned();
+        let app_type = game.get("app_type").and_then(Value::as_u64);
+        let kind = if app_type == Some(u64::from(SHORTCUT)) {
+            RunningGameKind::NonSteamShortcut
+        } else {
+            let has_compat_pin = game
+                .get("compat_tool")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let windows_only_flag = game.get("global_compat_tools").and_then(Value::as_bool) == Some(true);
+            if has_compat_pin || windows_only_flag {
+                RunningGameKind::SteamProton
+            } else {
+                RunningGameKind::SteamNative
+            }
+        };
+        Some(Self {
+            app_id,
+            display_name,
+            kind,
+        })
+    }
+}
+
 /// Canonical identity for the active D03 game-switch boundary: running
 /// playback target, selected detail-page game, and signed-in account state.
 /// Any change invalidates active subscriptions and in-flight RPC generations.
@@ -298,22 +359,48 @@ impl GameScope {
         }
     }
 
+    pub(super) fn running_app_id(&self) -> Option<AppId> {
+        match self.playback {
+            Playback::Steam(id) if id != 0 => Some(id),
+            Playback::Shortcut { profile: Some(id), .. } if id != 0 => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn account_changed(&self, other: &Self) -> bool {
+        self.logged_in != other.logged_in || self.steam_id != other.steam_id
+    }
+
+    pub(super) fn running_game_changed(&self, other: &Self) -> bool {
+        self.playback != other.playback
+    }
+
     /// Verify that a serialized snapshot belongs to this game-switch boundary
     /// and never leaks metadata from another running game, detail page, or
     /// signed-in account.
     pub(super) fn matches_snapshot(&self, snapshot: &Value) -> bool {
+        if snapshot.get("readOnly") != Some(&Value::Bool(true)) {
+            return false;
+        }
         let expected_running = match self.playback {
-            Playback::Steam(id) => Some(Some(id)),
-            Playback::Shortcut { profile: Some(id), .. } => Some(Some(id)),
+            Playback::Steam(id) => Some(Some((id, false))),
+            Playback::Shortcut { profile: Some(id), .. } => Some(Some((id, true))),
             Playback::Idle => Some(None),
             Playback::Shortcut { profile: None, .. } | Playback::Multiple => None,
         };
-        let snap_game = snapshot.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64);
+        let snap_game_obj = snapshot.get("game").and_then(Value::as_object);
+        let snap_game = snap_game_obj.and_then(|g| g.get("appid")).and_then(Value::as_u64);
+        let snap_app_type = snap_game_obj.and_then(|g| g.get("app_type")).and_then(Value::as_u64);
         let snap_viewed = snapshot.get("viewedAppId").and_then(Value::as_u64);
         let snap_running = snapshot.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool);
 
         if !self.logged_in {
-            return snap_game.is_none() && snap_viewed.is_none();
+            return snap_game.is_none() && snap_viewed.is_none() && snapshot.get("apps").is_none();
+        }
+        if let Some(game) = snap_game_obj
+            && game.get("display_name").and_then(Value::as_str).and_then(title).is_none()
+        {
+            return false;
         }
         if let Some(viewed) = snap_viewed
             && self.detail.map(u64::from) != Some(viewed)
@@ -321,8 +408,15 @@ impl GameScope {
             return false;
         }
         match expected_running {
-            Some(Some(id)) => match snap_game {
-                Some(g) => g == u64::from(id) && snap_running == Some(true),
+            Some(Some((id, expect_shortcut))) => match snap_game {
+                Some(g) => {
+                    let type_ok = if expect_shortcut {
+                        snap_app_type == Some(u64::from(SHORTCUT))
+                    } else {
+                        snap_app_type != Some(u64::from(SHORTCUT))
+                    };
+                    g == u64::from(id) && snap_running == Some(true) && type_ok
+                }
                 None => snap_running.is_none(),
             },
             Some(None) => snap_game.is_none() && snap_running == Some(false),
@@ -341,14 +435,16 @@ pub(super) struct SubscriptionToken {
 
 /// Enforces D03 game-switch isolation: any transition in running game,
 /// selected detail-page game, signed-in account, or plugin close immediately
-/// advances the epoch and drops all active subscriptions so slow replies from
-/// game A can never write or display against game B.
+/// advances the epoch and drops all active subscriptions and pending one-shot
+/// approvals so slow replies from game A can never write or display against
+/// game B.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(super) struct ContextTracker {
     epoch: u64,
     scope: Option<GameScope>,
     subscriptions: BTreeSet<u64>,
+    pending_approvals: BTreeSet<u64>,
     next_sub: u64,
 }
 
@@ -359,6 +455,7 @@ impl ContextTracker {
             epoch: 1,
             scope: None,
             subscriptions: BTreeSet::new(),
+            pending_approvals: BTreeSet::new(),
             next_sub: 0,
         }
     }
@@ -375,23 +472,30 @@ impl ContextTracker {
         self.subscriptions.len()
     }
 
+    pub(super) fn pending_approvals(&self) -> usize {
+        self.pending_approvals.len()
+    }
+
     /// Bind or transition the active game scope. Returns `true` when the scope
-    /// changed and all prior subscriptions and pending RPC epochs were dropped.
+    /// changed and all prior subscriptions, pending one-shot approvals, and
+    /// in-flight RPC epochs were dropped.
     pub(super) fn sync(&mut self, next: GameScope) -> bool {
         if self.scope == Some(next) {
             return false;
         }
         self.epoch = self.epoch.saturating_add(1);
         self.subscriptions.clear();
+        self.pending_approvals.clear();
         self.scope = Some(next);
         true
     }
 
-    /// Close the plugin view, immediately dropping all subscriptions and
-    /// invalidating every pending RPC epoch.
+    /// Close the plugin view, immediately dropping all subscriptions, pending
+    /// one-shot approvals, and invalidating every pending RPC epoch.
     pub(super) fn close(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
         self.subscriptions.clear();
+        self.pending_approvals.clear();
         self.scope = None;
     }
 
@@ -405,6 +509,22 @@ impl ContextTracker {
 
     pub(super) fn unsubscribe(&mut self, token: SubscriptionToken) -> bool {
         token.epoch == self.epoch && self.subscriptions.remove(&token.id)
+    }
+
+    /// Register a pending one-shot approval bound to the current game/account
+    /// epoch. Any game switch, account switch, or plugin close drops it.
+    pub(super) fn register_pending_approval(&mut self, request_id: u64) -> Option<u64> {
+        self.scope?;
+        if request_id == 0 || !self.pending_approvals.insert(request_id) {
+            return None;
+        }
+        Some(self.epoch)
+    }
+
+    /// Consume a pending one-shot approval strictly once, only if the game
+    /// and account epoch have not changed since it was created.
+    pub(super) fn consume_pending_approval(&mut self, request_id: u64, issued_epoch: u64) -> bool {
+        self.is_current(issued_epoch) && self.pending_approvals.remove(&request_id)
     }
 
     pub(super) fn is_current(&self, epoch: u64) -> bool {
@@ -825,5 +945,208 @@ mod tests {
         assert!(!logged_out.matches_snapshot(&snap_idle));
         let snap_out = build(None, Playback::Idle, Some(10), json!({}), MAX_BYTES);
         assert!(logged_out.matches_snapshot(&snap_out));
+        // Even an idle snapshot with no viewedAppId is rejected if it still carries apps.
+        let leaked_apps = json!({
+            "readOnly": true,
+            "game": null,
+            "viewedAppId": null,
+            "runtime": {"running": false},
+            "apps": [{"appid": 10, "display_name": "Game"}]
+        });
+        assert!(!logged_out.matches_snapshot(&leaked_apps));
+    }
+
+    #[test]
+    fn running_game_transition_sequence_553420_70300_none_updates_context_and_invalidates_approvals() {
+        let mut state = client::State::default();
+        state.steam_id = 76561198000000101;
+        state.phase = client::state::Phase::LoggedIn;
+        state.apps = Some(BTreeMap::from([
+            (
+                553420,
+                OwnedApp {
+                    app_id: 553420,
+                    kind: "game".into(),
+                    name: "TUNIC".into(),
+                    install_dir: "/private/steam/tunic".into(),
+                    launch: vec![model::LaunchOption {
+                        executable: "TUNIC.exe".into(),
+                        os_list: "windows".into(),
+                        arguments: "--token=do-not-leak".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                70300,
+                OwnedApp {
+                    app_id: 70300,
+                    kind: "game".into(),
+                    name: "VVVVVV".into(),
+                    install_dir: "/private/steam/vvvvvv".into(),
+                    launch: vec![model::LaunchOption {
+                        executable: "VVVVVV".into(),
+                        os_list: "linux".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ]));
+        let mut local = local::LocalState::default();
+        local.libraries.push("/private/library".into());
+        local.games = vec![
+            installed(553420, "TUNIC", InstallState::Installed),
+            installed(70300, "VVVVVV", InstallState::Installed),
+        ];
+        let lib = Library::default();
+        let rows = catalog(&lib, &state, &local);
+
+        let mut tracker = ContextTracker::new();
+
+        // Phase 1: Idle (None)
+        let scope_none = GameScope::from_state(Playback::Idle, None, &state);
+        assert_eq!(scope_none.running_app_id(), None);
+        assert!(tracker.sync(scope_none));
+        let epoch_idle = tracker.epoch();
+        let snap_none = build(Some(&rows), Playback::Idle, None, json!({}), MAX_BYTES);
+        assert!(scope_none.matches_snapshot(&snap_none));
+        assert_eq!(RunningGameContext::from_snapshot(&snap_none), None);
+        let approval_idle = tracker.register_pending_approval(10).unwrap();
+        assert_eq!(approval_idle, epoch_idle);
+        assert_eq!(tracker.pending_approvals(), 1);
+
+        // Phase 2: None -> 553420 (Proton / Windows-only)
+        let scope_553420 = GameScope::from_state(Playback::Steam(553420), Some(553420), &state);
+        assert!(scope_none.running_game_changed(&scope_553420));
+        assert_eq!(scope_553420.running_app_id(), Some(553420));
+        assert!(tracker.sync(scope_553420));
+        assert_eq!(tracker.pending_approvals(), 0);
+        assert!(!tracker.consume_pending_approval(10, approval_idle));
+        let snap_553420 = build(Some(&rows), Playback::Steam(553420), Some(553420), json!({}), MAX_BYTES);
+        assert!(scope_553420.matches_snapshot(&snap_553420));
+        assert!(!scope_553420.matches_snapshot(&snap_none));
+        assert_eq!(
+            RunningGameContext::from_snapshot(&snap_553420),
+            Some(RunningGameContext {
+                app_id: 553420,
+                display_name: "TUNIC".into(),
+                kind: RunningGameKind::SteamProton,
+            })
+        );
+        let serialized_553420 = snap_553420.to_string();
+        assert!(!serialized_553420.contains("/private/"));
+        assert!(!serialized_553420.contains("do-not-leak"));
+        assert!(!serialized_553420.contains("76561198000000101"));
+
+        let epoch_553420 = tracker.epoch();
+        let sub_553420 = tracker.subscribe().unwrap();
+        let approval_553420 = tracker.register_pending_approval(11).unwrap();
+        assert_eq!(approval_553420, epoch_553420);
+
+        // Phase 3: 553420 -> 70300 (Native Linux)
+        let scope_70300 = GameScope::from_state(Playback::Steam(70300), Some(70300), &state);
+        assert!(scope_553420.running_game_changed(&scope_70300));
+        assert!(tracker.sync(scope_70300));
+        assert!(!tracker.is_subscription_active(sub_553420));
+        assert_eq!(tracker.pending_approvals(), 0);
+        assert!(!tracker.consume_pending_approval(11, approval_553420));
+        assert_eq!(tracker.accept_reply(epoch_553420, "stale-553420"), None);
+        let snap_70300 = build(Some(&rows), Playback::Steam(70300), Some(70300), json!({}), MAX_BYTES);
+        assert!(scope_70300.matches_snapshot(&snap_70300));
+        assert!(!scope_70300.matches_snapshot(&snap_553420));
+        assert_eq!(
+            RunningGameContext::from_snapshot(&snap_70300),
+            Some(RunningGameContext {
+                app_id: 70300,
+                display_name: "VVVVVV".into(),
+                kind: RunningGameKind::SteamNative,
+            })
+        );
+        let approval_70300 = tracker.register_pending_approval(12).unwrap();
+        // Single-use consumption works once in current epoch and fails on replay.
+        assert!(tracker.consume_pending_approval(12, approval_70300));
+        assert!(!tracker.consume_pending_approval(12, approval_70300));
+        let approval_70300_b = tracker.register_pending_approval(13).unwrap();
+
+        // Phase 4: 70300 -> None
+        let scope_back_idle = GameScope::from_state(Playback::Idle, None, &state);
+        assert!(tracker.sync(scope_back_idle));
+        assert_eq!(tracker.pending_approvals(), 0);
+        assert!(!tracker.consume_pending_approval(13, approval_70300_b));
+        assert!(scope_back_idle.matches_snapshot(&snap_none));
+        assert!(!scope_back_idle.matches_snapshot(&snap_70300));
+    }
+
+    #[test]
+    fn account_switch_invalidates_pending_approvals_and_running_game_projection_stays_sanitized() {
+        let mut state_a = client::State::default();
+        state_a.steam_id = 76561198000000111;
+        state_a.phase = client::state::Phase::LoggedIn;
+        let mut state_b = client::State::default();
+        state_b.steam_id = 76561198000000222;
+        state_b.phase = client::state::Phase::LoggedIn;
+
+        let scope_a = GameScope::from_state(Playback::Steam(553420), Some(553420), &state_a);
+        let scope_b = GameScope::from_state(Playback::Steam(553420), Some(553420), &state_b);
+        assert!(scope_a.account_changed(&scope_b));
+        assert!(!scope_a.running_game_changed(&scope_b));
+
+        let mut tracker = ContextTracker::new();
+        assert!(tracker.sync(scope_a));
+        let epoch_a = tracker.epoch();
+        let sub_a = tracker.subscribe().unwrap();
+        let approval_a = tracker.register_pending_approval(100).unwrap();
+
+        // Even with the same running app_id, switching accounts invalidates everything.
+        assert!(tracker.sync(scope_b));
+        assert!(!tracker.is_subscription_active(sub_a));
+        assert_eq!(tracker.pending_approvals(), 0);
+        assert!(!tracker.consume_pending_approval(100, approval_a));
+        assert_eq!(tracker.accept_reply(epoch_a, "account-a-reply"), None);
+
+        // Non-Steam shortcut classification and credential/path rejection in RunningGameContext.
+        let rows = sample();
+        let shortcut_snap = build(
+            Some(&rows),
+            Playback::Shortcut {
+                serial: 99,
+                profile: Some(0x9000_0123),
+            },
+            None,
+            json!({}),
+            MAX_BYTES,
+        );
+        assert_eq!(
+            RunningGameContext::from_snapshot(&shortcut_snap),
+            Some(RunningGameContext {
+                app_id: 0x9000_0123,
+                display_name: "自选游戏".into(),
+                kind: RunningGameKind::NonSteamShortcut,
+            })
+        );
+        for unsafe_name in [
+            "refresh_token=abc",
+            "access_token_xyz",
+            "authorization: bearer 123",
+            "api_key: secret",
+            "/home/user/private/game",
+        ] {
+            assert_eq!(title(unsafe_name), None, "{unsafe_name}");
+            let bad_snap = json!({
+                "readOnly": true,
+                "runtime": {"running": true},
+                "game": {"appid": 553420, "display_name": unsafe_name, "app_type": GAME}
+            });
+            assert_eq!(RunningGameContext::from_snapshot(&bad_snap), None);
+        }
+        // Non-readOnly snapshot is rejected.
+        let writable = json!({
+            "readOnly": false,
+            "runtime": {"running": true},
+            "game": {"appid": 553420, "display_name": "TUNIC", "app_type": GAME}
+        });
+        assert_eq!(RunningGameContext::from_snapshot(&writable), None);
     }
 }

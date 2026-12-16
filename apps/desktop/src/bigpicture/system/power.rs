@@ -273,7 +273,11 @@ pub(crate) fn classify_error_name(name: &str, detail: Option<&str>) -> Failure {
     {
         return Failure::Blocked(Blocked::Unsupported);
     }
-    if name.contains("accessdenied") || name.contains("authfailed") || name.contains("notauthorized") {
+    if name.contains("accessdenied")
+        || name.contains("authfailed")
+        || name.contains("notauthorized")
+        || name.contains("insufficientpermissions")
+    {
         return Failure::NotAuthorized;
     }
     if name.contains("timeout") || name.contains("timedout") {
@@ -288,6 +292,204 @@ pub(crate) fn classify_error_name(name: &str, detail: Option<&str>) -> Failure {
         return Failure::Blocked(Blocked::LoginUnavailable);
     }
     Failure::Failed
+}
+
+/// Active or queued download identifier that invalidates stale destructive
+/// confirmations when a new download starts or changes.
+pub(crate) fn active_download_id(state: &client::State) -> Option<model::AppId> {
+    state
+        .downloads
+        .values()
+        .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+        .map(|d| d.app_id)
+        .min()
+        .or_else(|| state.download_queue.first().copied())
+}
+
+/// Every destructive system or session action that requires an explicit
+/// confirmation modal defaulting focus to Cancel.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DestructiveAction {
+    Sleep,
+    Restart,
+    PowerOff,
+    ExitAurora,
+    SignOut,
+}
+
+impl DestructiveAction {
+    #[allow(dead_code)]
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Sleep,
+        Self::Restart,
+        Self::PowerOff,
+        Self::ExitAurora,
+        Self::SignOut,
+    ];
+
+    pub(crate) const fn power_action(self) -> Option<PowerAction> {
+        match self {
+            Self::Sleep => Some(PowerAction::Sleep),
+            Self::Restart => Some(PowerAction::Restart),
+            Self::PowerOff => Some(PowerAction::ShutDown),
+            Self::ExitAurora | Self::SignOut => None,
+        }
+    }
+}
+
+/// Focus target inside a destructive confirmation modal. Every destructive
+/// modal always opens on `Cancel` and snaps back to `Cancel` on invalidation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ConfirmFocus {
+    #[default]
+    Cancel,
+    Confirm,
+}
+
+/// Live session, download, and capability context bound to an open destructive
+/// confirmation modal. Any change revokes the modal so a stale confirmation
+/// can never execute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConfirmContext {
+    pub account: model::SteamId,
+    pub active_download: Option<model::AppId>,
+    pub playing: Option<model::AppId>,
+    pub power_availability: Option<Availability>,
+}
+
+impl ConfirmContext {
+    #[allow(dead_code)]
+    pub(crate) fn for_action(
+        action: DestructiveAction,
+        state: &client::State,
+        power: &PowerStatus,
+    ) -> Self {
+        Self {
+            account: state.steam_id,
+            active_download: active_download_id(state),
+            playing: state.playing,
+            power_availability: action
+                .power_action()
+                .and_then(|kind| power.confirm_availability(kind)),
+        }
+    }
+}
+
+/// Portable safety guard for destructive confirmation modals (Sleep, Restart,
+/// Power off, Exit Aurora, Sign out).
+///
+/// Invariants:
+/// - Always opens with focus on [`ConfirmFocus::Cancel`].
+/// - Requires at least one reviewed frame before confirmation is armed.
+/// - Immediately invalidates and forces focus back to `Cancel` if a new active
+///   download starts, the active download/account/running game changes, or the
+///   underlying power capability ceases to be available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmModal {
+    action: DestructiveAction,
+    focus: ConfirmFocus,
+    reviewed: Option<ConfirmContext>,
+    invalidated: bool,
+}
+
+impl ConfirmModal {
+    /// Open a destructive confirmation modal. Focus ALWAYS defaults to Cancel.
+    pub(crate) fn open(action: DestructiveAction) -> Self {
+        Self {
+            action,
+            focus: ConfirmFocus::Cancel,
+            reviewed: None,
+            invalidated: false,
+        }
+    }
+
+    /// Open a modal only when the action is honestly available in `status`.
+    /// System power actions that are blocked, loading, in flight, or
+    /// indeterminate return `None` instead of presenting a fake prompt.
+    #[allow(dead_code)]
+    pub(crate) fn open_for_status(action: DestructiveAction, status: &PowerStatus) -> Option<Self> {
+        if let Some(power_action) = action.power_action() {
+            let avail = status.confirm_availability(power_action)?;
+            if !avail.is_available() {
+                return None;
+            }
+        }
+        Some(Self::open(action))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn action(&self) -> DestructiveAction {
+        self.action
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn focus(&self) -> ConfirmFocus {
+        self.focus
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn is_invalidated(&self) -> bool {
+        self.invalidated
+    }
+
+    /// Move focus inside the modal; once invalidated, focus remains on Cancel.
+    pub(crate) fn set_focus(&mut self, focus: ConfirmFocus) {
+        if self.invalidated {
+            self.focus = ConfirmFocus::Cancel;
+        } else {
+            self.focus = focus;
+        }
+    }
+
+    /// Cancel or blur the modal: revokes review state and restores Cancel focus.
+    pub(crate) fn cancel(&mut self) {
+        self.focus = ConfirmFocus::Cancel;
+        self.reviewed = None;
+        self.invalidated = true;
+    }
+
+    /// Validate the live context against the modal.
+    ///
+    /// Returns `true` only once the same valid context has been reviewed across
+    /// frames. If a new active download starts (or download, account, running
+    /// game, or power availability changes), the modal is invalidated
+    /// immediately and focus is forced back to `Cancel`.
+    pub(crate) fn review(&mut self, context: ConfirmContext) -> bool {
+        if self.invalidated {
+            self.focus = ConfirmFocus::Cancel;
+            return false;
+        }
+        if let Some(power_action) = self.action.power_action() {
+            let honest = context
+                .power_availability
+                .map(|avail| effective_availability(power_action, avail));
+            if !honest.is_some_and(Availability::is_available) {
+                self.cancel();
+                return false;
+            }
+        }
+        if let Some(previous) = self.reviewed {
+            if previous != context {
+                self.cancel();
+                return false;
+            }
+            true
+        } else {
+            self.reviewed = Some(context);
+            false
+        }
+    }
+
+    /// Attempt to confirm the destructive action under `context`. Succeeds only
+    /// when reviewed, still valid, and explicitly focused on `Confirm`.
+    pub(crate) fn try_confirm(&mut self, context: ConfirmContext) -> Option<DestructiveAction> {
+        if !self.review(context) || self.focus != ConfirmFocus::Confirm {
+            return None;
+        }
+        self.cancel();
+        Some(self.action)
+    }
 }
 
 fn availability_from_failure(action: PowerAction, failure: Failure) -> Availability {
@@ -600,7 +802,7 @@ impl PowerMonitor {
         let Some(capabilities) = state.published.capabilities else {
             return false;
         };
-        if !capabilities.actions[action.index()].is_available() {
+        if !effective_availability(action, capabilities.actions[action.index()]).is_available() {
             return false;
         }
         let gate = state.gate.generation;
@@ -793,7 +995,7 @@ fn execute(bus: &mut impl Bus, job: Job, allowed: &dyn Fn(u64) -> bool) -> JobRe
             }
             // Re-check immediately before sending. The earlier snapshot came
             // from a user confirmation that may now be stale.
-            let availability = bus.availability(action);
+            let availability = effective_availability(action, bus.availability(action));
             if !availability.is_available() {
                 let blocked = match availability {
                     Availability::Blocked(blocked) => blocked,
@@ -1771,5 +1973,159 @@ mod tests {
         release.send(()).unwrap();
         let status = wait_for(&monitor, "accepted", |status| status.outcome.is_some());
         assert_eq!(status.outcome, Some(Outcome::Accepted(PowerAction::Restart)));
+    }
+
+    #[test]
+    fn destructive_modals_always_default_focus_to_cancel() {
+        for action in DestructiveAction::ALL {
+            let ctx = ConfirmContext {
+                account: 76561198000000001,
+                active_download: None,
+                playing: None,
+                power_availability: action.power_action().map(|_| Availability::Ready),
+            };
+            let mut modal = ConfirmModal::open(action);
+            assert_eq!(modal.action(), action);
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel, "{action:?} must default focus to Cancel");
+            assert!(!modal.is_invalidated());
+
+            // First frame records the reviewed snapshot; still cannot confirm.
+            assert!(!modal.review(ctx));
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+            assert_eq!(modal.try_confirm(ctx), None, "{action:?} must not confirm while focused on Cancel");
+
+            // Explicit move to Confirm allows confirmation once reviewed.
+            modal.set_focus(ConfirmFocus::Confirm);
+            assert_eq!(modal.try_confirm(ctx), Some(action));
+            assert!(modal.is_invalidated());
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+            // A consumed modal cannot be confirmed twice.
+            modal.set_focus(ConfirmFocus::Confirm);
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+            assert_eq!(modal.try_confirm(ctx), None);
+        }
+    }
+
+    #[test]
+    fn new_active_download_invalidates_stale_confirmation_modals() {
+        for action in DestructiveAction::ALL {
+            let idle = ConfirmContext {
+                account: 42,
+                active_download: None,
+                playing: None,
+                power_availability: action.power_action().map(|_| Availability::Ready),
+            };
+            let mut modal = ConfirmModal::open(action);
+            assert!(!modal.review(idle));
+            assert!(modal.review(idle));
+            modal.set_focus(ConfirmFocus::Confirm);
+
+            // A newly started active download invalidates the stale modal and
+            // snaps focus back to Cancel immediately.
+            let with_download = ConfirmContext { active_download: Some(730), ..idle };
+            assert!(!modal.review(with_download));
+            assert!(modal.is_invalidated());
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+            assert_eq!(modal.try_confirm(with_download), None);
+
+            // Switching from one active download to another also invalidates.
+            let mut modal = ConfirmModal::open(action);
+            assert!(!modal.review(with_download));
+            assert!(modal.review(with_download));
+            modal.set_focus(ConfirmFocus::Confirm);
+            let next_download = ConfirmContext { active_download: Some(570), ..idle };
+            assert_eq!(modal.try_confirm(next_download), None);
+            assert!(modal.is_invalidated());
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+        }
+
+        // Verify live client::State extraction tracks active downloads and queue.
+        let mut state = client::State::default();
+        assert_eq!(active_download_id(&state), None);
+        state.download_queue = vec![900, 800];
+        assert_eq!(active_download_id(&state), Some(900));
+        state.downloads.insert(
+            730,
+            model::DownloadStatus {
+                app_id: 730,
+                phase: model::DownloadPhase::Downloading,
+                ..Default::default()
+            },
+        );
+        assert_eq!(active_download_id(&state), Some(730));
+        state.downloads.get_mut(&730).unwrap().phase = model::DownloadPhase::Done;
+        assert_eq!(active_download_id(&state), Some(900));
+        state.downloads.insert(
+            570,
+            model::DownloadStatus {
+                app_id: 570,
+                phase: model::DownloadPhase::Failed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(active_download_id(&state), Some(900));
+    }
+
+    #[test]
+    fn power_modals_and_worker_enforce_honest_lock_and_capability_restrictions() {
+        let mut status = PowerStatus {
+            supported: true,
+            loading: false,
+            capabilities: Some(Capabilities {
+                actions: [
+                    Availability::Ready,
+                    Availability::Challenge,
+                    Availability::Blocked(Blocked::Inhibited),
+                    Availability::Ready,
+                ],
+            }),
+            in_flight: None,
+            indeterminate: None,
+            outcome: None,
+        };
+        // Lock is never honestly available without a verified handler.
+        assert_eq!(
+            status.confirm_availability(PowerAction::Lock),
+            Some(Availability::Blocked(Blocked::LockHandlerMissing))
+        );
+        // Blocked Restart cannot open a modal; Challenge Sleep and Ready PowerOff can,
+        // both defaulting to Cancel.
+        assert_eq!(ConfirmModal::open_for_status(DestructiveAction::Restart, &status), None);
+        let sleep_modal = ConfirmModal::open_for_status(DestructiveAction::Sleep, &status).unwrap();
+        assert_eq!(sleep_modal.focus(), ConfirmFocus::Cancel);
+        let poweroff_modal = ConfirmModal::open_for_status(DestructiveAction::PowerOff, &status).unwrap();
+        assert_eq!(poweroff_modal.focus(), ConfirmFocus::Cancel);
+
+        // Capability downgrade while open revokes the modal without faking execution.
+        let mut state = client::State::default();
+        state.steam_id = 99;
+        let ready_ctx = ConfirmContext::for_action(DestructiveAction::PowerOff, &state, &status);
+        let mut modal = ConfirmModal::open_for_status(DestructiveAction::PowerOff, &status).unwrap();
+        assert!(!modal.review(ready_ctx));
+        assert!(modal.review(ready_ctx));
+        modal.set_focus(ConfirmFocus::Confirm);
+        status.capabilities.as_mut().unwrap().actions[PowerAction::ShutDown.index()] =
+            Availability::Blocked(Blocked::NotPermitted);
+        let blocked_ctx = ConfirmContext::for_action(DestructiveAction::PowerOff, &state, &status);
+        assert_eq!(modal.try_confirm(blocked_ctx), None);
+        assert!(modal.is_invalidated());
+        assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+
+        // Defense-in-depth inside execute(): even a direct Lock job never calls bus.perform().
+        let mut fake = Fake::ready();
+        let result = execute(&mut fake, Job::Perform { action: PowerAction::Lock, gate: 0 }, &|_| true);
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+        match result {
+            JobResult::Perform { action, result, attempted, .. } => {
+                assert_eq!(action, PowerAction::Lock);
+                assert_eq!(result, Err(Failure::Blocked(Blocked::LockHandlerMissing)));
+                assert!(!attempted);
+            }
+            _ => panic!("expected blocked Perform result for Lock"),
+        }
+        assert_eq!(
+            classify_error_name("org.freedesktop.login1.InsufficientPermissions", None),
+            Failure::NotAuthorized
+        );
     }
 }
