@@ -46,6 +46,7 @@ pub(crate) mod notif_rules;
 pub(crate) mod accessibility;
 pub(crate) mod armada_power;
 pub(crate) mod bluez_manager;
+pub(crate) mod clock_recovery;
 
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
