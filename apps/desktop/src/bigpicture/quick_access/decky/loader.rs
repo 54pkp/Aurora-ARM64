@@ -1,4 +1,4 @@
-//! Decky Loader 3.3.x transport. Inventory and standard plugin sessions share
+//! Decky Loader 3.x transport. Inventory and standard plugin sessions share
 //! one foreground frontend slot. Never reconnect or replay a lost request.
 
 pub(super) mod manage;
@@ -9,7 +9,7 @@ use super::inventory::valid_label;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
@@ -21,7 +21,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 #[cfg(test)]
 use tracing::instrument::WithSubscriber;
 
-const LIMIT: usize = 256 * 1024;
+const LIMIT: usize = 8 * 1024 * 1024;
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(50);
 pub(super) const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub(super) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const BACKOFF_MAX_SHIFT: u32 = 8;
@@ -161,16 +162,46 @@ pub(super) fn is_read_only_probe_route(route: &str) -> bool {
     )
 }
 
+/// Accept any Decky Loader v3.x semver string (`>= 3.0.0 && < 4.0.0`), with
+/// optional leading `v`/`V` and optional pre-release/build metadata.
+#[allow(dead_code)]
+pub(super) fn is_compatible_loader_version(version: &str) -> bool {
+    let raw = version.trim();
+    if raw.is_empty() || raw.len() > 64 || !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) {
+        return false;
+    }
+    let stripped = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);
+    let core = stripped.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(patch) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    parts.next().is_none() && major == 3 && minor <= 999 && patch <= 999
+}
+
+fn classify_process_name(name: &str) -> Option<Result<bool, Failure>> {
+    match name.trim() {
+        "steam" | "steam.sh" | "steamwebhelper" | "steamhost" | "steam-jupiter" => {
+            Some(Err(Failure::Steam))
+        }
+        "PluginLoader" => Some(Ok(true)),
+        other if other.starts_with("Decky Loader") => Some(Ok(true)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn process_gate<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Failure> {
     let mut found = false;
     for name in names {
-        match name.trim() {
-            "steam" | "steam.sh" | "steamwebhelper" | "steamhost" | "steam-jupiter" => {
-                return Err(Failure::Steam);
-            }
-            "PluginLoader" => found = true,
-            other if other.starts_with("Decky Loader") => found = true,
-            _ => {}
+        if let Some(decision) = classify_process_name(name) {
+            found |= decision?;
         }
     }
     found.then_some(()).ok_or(Failure::NoLoader)
@@ -181,20 +212,31 @@ async fn check_session() -> Result<(), Failure> {
         return Err(Failure::Session);
     }
     tokio::task::spawn_blocking(|| {
+        use std::io::Read;
         let entries = std::fs::read_dir("/proc").map_err(|_| Failure::Session)?;
-        let mut names = Vec::new();
+        let mut found = false;
+        let mut buf = [0u8; 64];
         for entry in entries {
             let entry = entry.map_err(|_| Failure::Session)?;
             if entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-                // Linux truncates comm by byte and can cut a UTF-8 character.
-                match std::fs::read(entry.path().join("comm")) {
-                    Ok(bytes) => names.push(String::from_utf8_lossy(&bytes).into_owned()),
+                // Linux truncates comm to 15 bytes (+ newline) and can cut a UTF-8 character.
+                match std::fs::File::open(entry.path().join("comm")) {
+                    Ok(mut file) => match file.read(&mut buf) {
+                        Ok(n) => {
+                            let name = String::from_utf8_lossy(&buf[..n]);
+                            if let Some(decision) = classify_process_name(&name) {
+                                found |= decision?;
+                            }
+                        }
+                        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+                        Err(_) => return Err(Failure::Session),
+                    },
                     Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {} // Process just exited.
                     Err(_) => return Err(Failure::Session),
                 }
             }
         }
-        process_gate(names.iter().map(String::as_str))
+        found.then_some(()).ok_or(Failure::NoLoader)
     })
     .await
     .map_err(|_| Failure::Session)?
@@ -241,13 +283,23 @@ fn classify_ws_handshake_error(err: tokio_tungstenite::tungstenite::Error) -> Fa
     }
 }
 
+fn auth_client() -> Result<&'static reqwest::Client, Failure> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_millis(1200))
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or(Failure::Unreachable)
+}
+
 async fn authentication() -> Result<String, Failure> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(1200))
-        .build()
-        .map_err(|_| Failure::Unreachable)?;
+    let client = auth_client()?;
     let mut response = client
         .get("http://127.0.0.1:1337/auth/token")
         .header(reqwest::header::CONNECTION, "close")
@@ -367,6 +419,24 @@ async fn check_slot(own_port: u16) -> Result<(), Failure> {
     .map_err(|_| Failure::Session)?
 }
 
+/// Retry a transient `Failure::Busy` once after `delay` (e.g. when a previous
+/// short-lived loopback frontend socket is still tearing down). Never retries
+/// `Failure::Steam` or any non-`Busy` error.
+async fn retry_transient_busy<F, Fut>(delay: Duration, mut op: F) -> Result<(), Failure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), Failure>>,
+{
+    match op().await {
+        Ok(()) => Ok(()),
+        Err(Failure::Busy) => {
+            tokio::time::sleep(delay).await;
+            op().await
+        }
+        Err(other) => Err(other),
+    }
+}
+
 async fn connect() -> Result<Socket, Failure> {
     check_session().await?;
     let auth = authentication().await?;
@@ -376,7 +446,12 @@ async fn connect() -> Result<Socket, Failure> {
         .await
         .map_err(|_| Failure::Unreachable)?;
     let _ = stream.set_nodelay(true);
-    check_slot(stream.local_addr().map_err(|_| Failure::Session)?.port()).await?;
+    let own_port = stream.local_addr().map_err(|_| Failure::Session)?.port();
+    retry_transient_busy(BUSY_RETRY_DELAY, || async move {
+        check_session().await?;
+        check_slot(own_port).await
+    })
+    .await?;
     let config = WebSocketConfig::default()
         .max_frame_size(Some(LIMIT))
         .max_message_size(Some(LIMIT));
@@ -560,5 +635,50 @@ mod tests {
             reply(r#"{"id":7,"type":1,"result":[{"name":"Vela"}]}"#, 7).map(|r| r.and_then(decode_inventory)),
             Some(Err(Failure::Invalid))
         );
+    }
+
+    #[test]
+    fn ws_payload_limit_is_8mib_and_semver_3x_is_accepted() {
+        assert_eq!(LIMIT, 8 * 1024 * 1024);
+        for ok in ["v3.3.1", "3.3.1", "v3.3.2", "3.4.0", "v3.0.0", "V3.9.12-beta.1", "3.3.1+build.4"] {
+            assert!(is_compatible_loader_version(ok), "expected {ok} to be compatible");
+        }
+        for bad in ["", "v2.12.0", "2.12.0", "v4.0.0", "4.0.0", "3.3", "3.3.1.0", "3.x.1", "v3.3.1/evil"] {
+            assert!(!is_compatible_loader_version(bad), "expected {bad} to be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_busy_retries_once_without_retrying_steam_or_auth() {
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = AtomicUsize::new(0);
+        let res = retry_transient_busy(Duration::from_millis(1), || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move { if n == 0 { Err(Failure::Busy) } else { Ok(()) } }
+        })
+        .await;
+        assert_eq!(res, Ok(()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let persistent = AtomicUsize::new(0);
+        let res = retry_transient_busy(Duration::from_millis(1), || {
+            persistent.fetch_add(1, Ordering::SeqCst);
+            async { Err(Failure::Busy) }
+        })
+        .await;
+        assert_eq!(res, Err(Failure::Busy));
+        assert_eq!(persistent.load(Ordering::SeqCst), 2);
+
+        for non_retryable in [Failure::Steam, Failure::Auth, Failure::NoLoader] {
+            let count = AtomicUsize::new(0);
+            let res = retry_transient_busy(Duration::from_millis(1), || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move { Err(non_retryable) }
+            })
+            .await;
+            assert_eq!(res, Err(non_retryable));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
     }
 }

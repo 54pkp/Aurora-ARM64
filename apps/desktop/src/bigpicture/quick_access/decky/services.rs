@@ -1,12 +1,98 @@
-//! Read-only SteamUI requests. The host owns the snapshot. JavaScript may
-//! supply a method and arguments, never a source of inventory or settings.
+//! Host-owned SteamUI services, read-only snapshots, and validated Aurora-local
+//! action parsers. JavaScript may supply a method and arguments, never a source
+//! of inventory or settings, and NO handler ever mutates Steam VDF files.
 use super::context::{DEMO, GAME, MAX_BYTES, SHORTCUT, title};
+use super::loader::standard::HostSafetyPolicy;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 const MAX_TOOLS: usize = 128;
 const TOOLS: &str = "compatTools";
+const MAX_LAUNCH_OPTIONS_BYTES: usize = 2048;
+#[allow(dead_code)]
+const MAX_FETCH_HEADERS: usize = 32;
+#[allow(dead_code)]
+const MAX_FETCH_HEADER_BYTES: usize = 8 * 1024;
+#[allow(dead_code)]
+const MAX_FETCH_BODY_BYTES: usize = 1024 * 1024;
+#[allow(dead_code)]
+const MAX_FETCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+#[allow(dead_code)]
+const MAX_URL_BYTES: usize = 4096;
+#[allow(dead_code)]
+const MAX_PATH_BYTES: usize = 1024;
+
+/// Shared `reqwest::Client` reused across Decky host `fetchNoCors` requests so
+/// TLS sessions and connection pools are not rebuilt per call.
+#[allow(dead_code)]
+fn shared_http_client() -> Result<&'static reqwest::Client, ServiceError> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or(ServiceError::Unavailable)
+}
+
+/// Sanitize a launch-options command string so plugins like Vela, LSFG, and
+/// Armada Control can inspect real launch wrappers (`lsfg %command%`,
+/// `MANGOHUD=1 %command%`) while credential-bearing flags or control characters
+/// are never leaked.
+fn sanitize_launch_options(raw: &str) -> Option<&str> {
+    if raw.len() > MAX_LAUNCH_OPTIONS_BYTES {
+        return None;
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+    }) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for sensitive in [
+        "--login=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "authorization:",
+        "bearer ",
+        "/run/vela-npu/power",
+    ] {
+        if lower.contains(sensitive) {
+            return None;
+        }
+    }
+    Some(raw)
+}
+
+fn validate_resolution_str(text: &str) -> bool {
+    let dimension = |d: &str| {
+        !d.starts_with('0')
+            && d.len() <= 5
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && d.parse::<u16>().is_ok_and(|v| v != 0)
+    };
+    matches!(text, "Default" | "Native")
+        || text.split_once('x').is_some_and(|(x, y)| dimension(x) && dimension(y))
+}
 
 fn app_id(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|id| *id != 0)
@@ -35,21 +121,13 @@ fn requested_app<'a>(snapshot: &'a Value, args: &Value) -> Option<&'a Value> {
 }
 
 fn resolution(row: &Value) -> Option<Value> {
-    // Aurora does not currently persist a Gamescope resolution override.
     // Only an explicit value from a trusted snapshot can answer this API.
     let raw = row.get("resolution")?;
     if raw.is_null() {
         return Some(Value::Null);
     }
     let text = raw.as_str()?;
-    let dimension = |d: &str| {
-        !d.starts_with('0') && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()) && d.parse::<u16>().is_ok_and(|v| v != 0)
-    };
-    if matches!(text, "Default" | "Native") || text.split_once('x').is_some_and(|(x, y)| dimension(x) && dimension(y)) {
-        Some(json!(text))
-    } else {
-        None
-    }
+    validate_resolution_str(text).then(|| json!(text))
 }
 
 fn tool(name: &str, display: &str) -> Option<Value> {
@@ -94,9 +172,11 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
     if let Some(installed) = row["installed"].as_bool() {
         value["installed"] = json!(installed);
     }
-    // Never return a non-empty command, even if a future producer adds one.
-    if row["launch_options"].as_str() == Some("") {
-        value["launch_options"] = json!("");
+    if let Some(opts) = row["launch_options"].as_str().and_then(sanitize_launch_options) {
+        value["launch_options"] = json!(opts);
+    }
+    if let Some(res) = resolution(row) {
+        value["resolution"] = res;
     }
     if let Some(name) = row["compat_tool"].as_str()
         && let Some(tool) = find_tool(snapshot.get(TOOLS), name)
@@ -113,6 +193,45 @@ pub(super) fn answer(snapshot: &Value, method: &str, args: &Value) -> Option<Val
     match method {
         "get_app_details" => details(snapshot, requested_app(snapshot, args)?),
         "get_resolution" => resolution(requested_app(snapshot, args)?),
+        "get_launch_options" => {
+            let row = requested_app(snapshot, args)?;
+            let opts = row["launch_options"].as_str().and_then(sanitize_launch_options)?;
+            Some(json!(opts))
+        }
+        "get_collections" => {
+            if !args.as_object()?.is_empty() {
+                return None;
+            }
+            snapshot.get("collections").filter(|v| v.is_array()).cloned()
+        }
+        "get_settings" => {
+            let map = args.as_object()?;
+            let settings = snapshot.get("settings")?.as_object()?;
+            if map.is_empty() {
+                Some(Value::Object(settings.clone()))
+            } else if map.len() == 1 {
+                let key = map.get("key")?.as_str()?;
+                settings.get(key).cloned()
+            } else {
+                None
+            }
+        }
+        "get_downloads" => {
+            if !args.as_object()?.is_empty() {
+                return None;
+            }
+            snapshot.get("downloads").filter(|v| v.is_object() || v.is_array()).cloned()
+        }
+        "get_power_status" => {
+            if !args.as_object()?.is_empty() {
+                return None;
+            }
+            snapshot
+                .get("batteryState")
+                .or_else(|| snapshot.get("power"))
+                .filter(|v| v.is_object())
+                .cloned()
+        }
         "get_compat_tools" => {
             if !args.as_object()?.is_empty() {
                 let row = requested_app(snapshot, args)?;
@@ -235,6 +354,302 @@ fn extend_with(
     if let Some(tools) = registered(builds, verified_root) {
         add_tools(snapshot, tools, pins, limit);
     }
+}
+
+/// Validation/execution error for host-owned Decky service actions.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ServiceError {
+    InvalidArgs,
+    ForbiddenTarget,
+    Unavailable,
+    Timeout,
+    Network,
+    ResponseTooLarge,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FetchNoCorsRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FetchNoCorsResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FilePickerRequest {
+    pub start_path: String,
+    pub include_files: bool,
+    pub file_regex: Option<String>,
+    pub max_depth: Option<u8>,
+}
+
+/// Validated, Aurora-local host service actions for `SteamClient.Apps.*`,
+/// `Router.Navigate`, `fetchNoCors`, and `openFilePicker`.
+///
+/// Safety invariant: `SetCompatTool`, `SetResolutionOverride`, and
+/// `SetLaunchOptions` target ONLY Aurora-local overrides and NEVER mutate
+/// Steam VDF files (`localconfig.vdf`, `config.vdf`, `shortcuts.vdf`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HostServiceAction {
+    SetCompatTool { appid: u32, tool_name: String },
+    SetResolutionOverride { appid: u32, resolution: Option<String> },
+    SetLaunchOptions { appid: u32, options: String },
+    RunGame { appid: u32 },
+    NavigateApp { appid: u32 },
+    NavigateExternalUrl { url: String },
+    OpenFilePicker(FilePickerRequest),
+    FetchNoCors(FetchNoCorsRequest),
+}
+
+#[allow(dead_code)]
+fn validate_http_url(raw: &str, block_loader_port: bool) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.chars().any(char::is_control) {
+        return Err(ServiceError::InvalidArgs);
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or(ServiceError::ForbiddenTarget)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    if block_loader_port {
+        let lower = authority.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "127.0.0.1:1337" | "localhost:1337" | "[::1]:1337" | "0.0.0.0:1337"
+        ) {
+            return Err(ServiceError::ForbiddenTarget);
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[allow(dead_code)]
+fn validate_picker_path(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PATH_BYTES
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains("..")
+    {
+        return Err(ServiceError::InvalidArgs);
+    }
+    if HostSafetyPolicy::is_forbidden_write_path(trimmed) {
+        return Err(ServiceError::ForbiddenTarget);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parse and validate a host service action (`SteamClient.Apps.*`,
+/// `Router.Navigate`, `fetchNoCors`, `openFilePicker`).
+#[allow(dead_code)]
+pub(super) fn parse_host_action(method: &str, args: &Value) -> Result<HostServiceAction, ServiceError> {
+    let obj = args.as_object().ok_or(ServiceError::InvalidArgs)?;
+    match method {
+        "set_compat_tool" => {
+            let appid = obj.get("appid").and_then(app_id).ok_or(ServiceError::InvalidArgs)?;
+            let name = obj
+                .get("tool_name")
+                .or_else(|| obj.get("strToolName"))
+                .and_then(Value::as_str)
+                .ok_or(ServiceError::InvalidArgs)?;
+            if !name.is_empty() && tool(name, name).is_none() {
+                return Err(ServiceError::InvalidArgs);
+            }
+            Ok(HostServiceAction::SetCompatTool {
+                appid,
+                tool_name: name.to_owned(),
+            })
+        }
+        "set_resolution" => {
+            let appid = obj.get("appid").and_then(app_id).ok_or(ServiceError::InvalidArgs)?;
+            let res = match obj.get("resolution") {
+                Some(Value::Null) | None => None,
+                Some(Value::String(s)) if validate_resolution_str(s) => Some(s.clone()),
+                _ => return Err(ServiceError::InvalidArgs),
+            };
+            Ok(HostServiceAction::SetResolutionOverride {
+                appid,
+                resolution: res,
+            })
+        }
+        "set_launch_options" => {
+            let appid = obj.get("appid").and_then(app_id).ok_or(ServiceError::InvalidArgs)?;
+            let raw = obj
+                .get("options")
+                .or_else(|| obj.get("launch_options"))
+                .and_then(Value::as_str)
+                .ok_or(ServiceError::InvalidArgs)?;
+            let safe = sanitize_launch_options(raw).ok_or(ServiceError::InvalidArgs)?;
+            Ok(HostServiceAction::SetLaunchOptions {
+                appid,
+                options: safe.to_owned(),
+            })
+        }
+        "run_game" => {
+            let appid = obj.get("appid").and_then(app_id).ok_or(ServiceError::InvalidArgs)?;
+            Ok(HostServiceAction::RunGame { appid })
+        }
+        "navigate_app" | "router_navigate" => {
+            if let Some(appid) = obj.get("appid").and_then(app_id) {
+                return Ok(HostServiceAction::NavigateApp { appid });
+            }
+            let route = obj.get("route").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
+            let id_str = route
+                .strip_prefix("/library/app/")
+                .and_then(|rest| rest.split('/').next())
+                .ok_or(ServiceError::InvalidArgs)?;
+            let appid = id_str
+                .parse::<u32>()
+                .ok()
+                .filter(|&id| id != 0)
+                .ok_or(ServiceError::InvalidArgs)?;
+            Ok(HostServiceAction::NavigateApp { appid })
+        }
+        "open_external_url" => {
+            let raw = obj.get("url").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
+            let url = validate_http_url(raw, true)?;
+            Ok(HostServiceAction::NavigateExternalUrl { url })
+        }
+        "open_file_picker" => {
+            let start_path = validate_picker_path(
+                obj.get("start_path")
+                    .or_else(|| obj.get("startPath"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("/home"),
+            )?;
+            let include_files = obj
+                .get("include_files")
+                .or_else(|| obj.get("includeFiles"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let file_regex = match obj.get("file_regex").or_else(|| obj.get("fileRegex")) {
+                Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) => {
+                    Some(s.clone())
+                }
+                Some(Value::Null) | None => None,
+                _ => return Err(ServiceError::InvalidArgs),
+            };
+            let max_depth = obj
+                .get("max_depth")
+                .or_else(|| obj.get("maxDepth"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok());
+            Ok(HostServiceAction::OpenFilePicker(FilePickerRequest {
+                start_path,
+                include_files,
+                file_regex,
+                max_depth,
+            }))
+        }
+        "fetch_no_cors" => {
+            let raw_url = obj.get("url").and_then(Value::as_str).ok_or(ServiceError::InvalidArgs)?;
+            let url = validate_http_url(raw_url, true)?;
+            let method = obj
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                return Err(ServiceError::InvalidArgs);
+            }
+            let mut headers = Vec::new();
+            let mut header_bytes = 0usize;
+            if let Some(hdrs) = obj.get("headers").and_then(Value::as_object) {
+                if hdrs.len() > MAX_FETCH_HEADERS {
+                    return Err(ServiceError::InvalidArgs);
+                }
+                for (k, v) in hdrs {
+                    let val = v.as_str().ok_or(ServiceError::InvalidArgs)?;
+                    if k.is_empty()
+                        || k.chars().any(|c| c.is_control() || c == ':')
+                        || val.chars().any(char::is_control)
+                    {
+                        return Err(ServiceError::InvalidArgs);
+                    }
+                    header_bytes = header_bytes.saturating_add(k.len()).saturating_add(val.len());
+                    if header_bytes > MAX_FETCH_HEADER_BYTES {
+                        return Err(ServiceError::InvalidArgs);
+                    }
+                    headers.push((k.clone(), val.to_owned()));
+                }
+            }
+            let body = match obj.get("body") {
+                Some(Value::String(s)) if s.len() <= MAX_FETCH_BODY_BYTES => Some(s.clone()),
+                Some(Value::Null) | None => None,
+                _ => return Err(ServiceError::InvalidArgs),
+            };
+            Ok(HostServiceAction::FetchNoCors(FetchNoCorsRequest {
+                url,
+                method,
+                headers,
+                body,
+            }))
+        }
+        _ => Err(ServiceError::Unavailable),
+    }
+}
+
+/// Execute a validated `fetchNoCors` request using the shared `OnceLock<reqwest::Client>`
+/// with a strict 4 MiB response body cap.
+#[allow(dead_code)]
+pub(super) async fn execute_fetch_no_cors(req: &FetchNoCorsRequest) -> Result<FetchNoCorsResponse, ServiceError> {
+    let client = shared_http_client()?;
+    let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|_| ServiceError::InvalidArgs)?;
+    let mut builder = client.request(method, &req.url);
+    for (k, v) in &req.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if let Some(body) = &req.body {
+        builder = builder.body(body.clone());
+    }
+    let mut resp = builder.send().await.map_err(|e| {
+        if e.is_timeout() {
+            ServiceError::Timeout
+        } else {
+            ServiceError::Network
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let mut headers = BTreeMap::new();
+    for (name, val) in resp.headers() {
+        if let Ok(s) = val.to_str() {
+            headers.insert(name.as_str().to_owned(), s.to_owned());
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            ServiceError::Timeout
+        } else {
+            ServiceError::Network
+        }
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_FETCH_RESPONSE_BYTES {
+            return Err(ServiceError::ResponseTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(FetchNoCorsResponse {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
 }
 
 /// Call once on the host's blocking worker before exposing a real plugin.
@@ -503,5 +918,108 @@ mod tests {
         let mut existing = full.clone();
         add_tools(&mut existing, json!([]), &BTreeMap::new(), MAX_BYTES);
         assert_eq!(existing, full);
+    }
+
+    #[test]
+    fn benign_launch_options_are_preserved_while_secrets_are_stripped() {
+        let mut ctx = base();
+        ctx["apps"][0]["launch_options"] = json!("lsfg %command%");
+        ctx["game"]["launch_options"] = json!("lsfg %command%");
+        assert_eq!(
+            answer(&ctx, "get_launch_options", &json!({"appid": 10})),
+            Some(json!("lsfg %command%"))
+        );
+        let det = answer(&ctx, "get_app_details", &json!({"appid": 10})).unwrap();
+        assert_eq!(det["launch_options"], json!("lsfg %command%"));
+
+        // Credential-bearing or NPU-power-path launch options are rejected/stripped.
+        ctx["apps"][1]["launch_options"] = json!("--login=secret %command%");
+        assert!(answer(&ctx, "get_launch_options", &json!({"appid": 20})).is_none());
+        ctx["apps"][1]["launch_options"] = json!("echo 1 > /run/vela-npu/power/mode");
+        assert!(answer(&ctx, "get_launch_options", &json!({"appid": 20})).is_none());
+    }
+
+    #[test]
+    fn snapshot_collections_settings_downloads_and_power_answers_are_read_only() {
+        let mut ctx = base();
+        ctx["collections"] = json!([{"id": "local-1", "name": "Favorites", "appids": [10]}]);
+        ctx["settings"] = json!({"language": "schinese"});
+        ctx["downloads"] = json!({"active": []});
+        ctx["batteryState"] = json!({"percent": 82, "charging": false});
+
+        assert_eq!(
+            answer(&ctx, "get_collections", &json!({})),
+            Some(json!([{"id": "local-1", "name": "Favorites", "appids": [10]}]))
+        );
+        assert!(answer(&ctx, "get_collections", &json!({"extra": 1})).is_none());
+        assert_eq!(answer(&ctx, "get_settings", &json!({"key": "language"})), Some(json!("schinese")));
+        assert_eq!(answer(&ctx, "get_downloads", &json!({})), Some(json!({"active": []})));
+        assert_eq!(
+            answer(&ctx, "get_power_status", &json!({})),
+            Some(json!({"percent": 82, "charging": false}))
+        );
+    }
+
+    #[test]
+    fn host_service_actions_validate_apps_router_fetch_and_file_picker() {
+        assert_eq!(
+            parse_host_action("set_compat_tool", &json!({"appid": 10, "tool_name": "GE-Proton10-34"})),
+            Ok(HostServiceAction::SetCompatTool {
+                appid: 10,
+                tool_name: "GE-Proton10-34".into(),
+            })
+        );
+        assert_eq!(
+            parse_host_action("set_resolution", &json!({"appid": 10, "resolution": "1920x1080"})),
+            Ok(HostServiceAction::SetResolutionOverride {
+                appid: 10,
+                resolution: Some("1920x1080".into()),
+            })
+        );
+        assert_eq!(
+            parse_host_action("set_launch_options", &json!({"appid": 10, "options": "MANGOHUD=1 %command%"})),
+            Ok(HostServiceAction::SetLaunchOptions {
+                appid: 10,
+                options: "MANGOHUD=1 %command%".into(),
+            })
+        );
+        assert_eq!(
+            parse_host_action("run_game", &json!({"appid": 10})),
+            Ok(HostServiceAction::RunGame { appid: 10 })
+        );
+        assert_eq!(
+            parse_host_action("router_navigate", &json!({"route": "/library/app/400"})),
+            Ok(HostServiceAction::NavigateApp { appid: 400 })
+        );
+        assert_eq!(
+            parse_host_action("open_external_url", &json!({"url": "https://example.org/docs"})),
+            Ok(HostServiceAction::NavigateExternalUrl {
+                url: "https://example.org/docs".into(),
+            })
+        );
+        // Never allow fetchNoCors or open_external_url to target Decky Loader's port 1337 or file://.
+        assert_eq!(
+            parse_host_action("fetch_no_cors", &json!({"url": "http://127.0.0.1:1337/auth/token"})),
+            Err(ServiceError::ForbiddenTarget)
+        );
+        assert_eq!(
+            parse_host_action("open_external_url", &json!({"url": "file:///etc/passwd"})),
+            Err(ServiceError::ForbiddenTarget)
+        );
+        assert!(parse_host_action(
+            "fetch_no_cors",
+            &json!({"url": "http://127.0.0.1:9090/version", "method": "GET"})
+        )
+        .is_ok());
+        // File picker blocks traversal, NPU power path, and Steam VDFs.
+        assert_eq!(
+            parse_host_action("open_file_picker", &json!({"start_path": "/run/vela-npu/power/mode"})),
+            Err(ServiceError::ForbiddenTarget)
+        );
+        assert_eq!(
+            parse_host_action("open_file_picker", &json!({"start_path": "/home/deck/../etc"})),
+            Err(ServiceError::InvalidArgs)
+        );
+        assert!(parse_host_action("open_file_picker", &json!({"start_path": "/home/deck/Downloads"})).is_ok());
     }
 }

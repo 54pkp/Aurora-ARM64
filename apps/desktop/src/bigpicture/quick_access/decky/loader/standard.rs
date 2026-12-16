@@ -1,4 +1,4 @@
-//! Decky 3.3.1 ESM backend API. A session is bound to one native-verified
+//! Decky 3.x ESM backend API. A session is bound to one native-verified
 //! plugin. JavaScript supplies only a method and positional JSON arguments.
 //! See upstream frontend/src/plugin-loader.tsx and backend/decky_loader/{loader,wsrouter}.py.
 
@@ -23,7 +23,186 @@ use tracing::instrument::WithSubscriber;
 const OPEN_TIME: Duration = Duration::from_secs(3);
 const CALL_TIME: Duration = Duration::from_secs(10);
 const CLOSE_TIME: Duration = Duration::from_millis(300);
+const VERIFY_CACHE_TTL: Duration = Duration::from_secs(30);
 const NPU: &str = "Odin3 NPU Power";
+
+/// Maximum serialized byte size for reviewable RPC arguments (64 KiB).
+/// Replaces the legacy 512-char hard rejection while keeping previews bounded.
+#[allow(dead_code)]
+pub(in super::super) const MAX_REVIEWABLE_ARGS_BYTES: usize = 64 * 1024;
+#[allow(dead_code)]
+pub(in super::super) const REVIEW_PREVIEW_CHARS: usize = 512;
+
+/// Single consolidated host safety policy for Decky plugin RPCs and host paths.
+///
+/// Enforces the Stage 2 safety redlines without global `npu` substring bans or
+/// blanket per-plugin RPC blocks:
+/// - `Odin3 NPU Power` is strictly read-only (`get_npu_status` with empty args,
+///   pinned to audited version `0.1.1`; zero `/run/vela-npu/power/` writes).
+/// - Explicit NPU hardware write methods (`set_npu_power_mode`, `set_npu_profile`,
+///   `set_vela_service_enabled`) remain denied across all plugins, while benign
+///   Vela or third-party methods (e.g. `npu_update_status`, `check_npu_update`)
+///   are allowed.
+/// - Steam VDF files (`localconfig.vdf`, `sharedconfig.vdf`, `config.vdf`,
+///   `shortcuts.vdf`) are strictly read-only.
+/// - Wine Cellar, Vela, LSFG, Clash, Armada Control/Store/Emulation, Tech
+///   Collections, and any third-party Decky v3 plugin operate uniformly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in super::super) struct HostSafetyPolicy;
+
+impl HostSafetyPolicy {
+    pub(in super::super) const NPU_PLUGIN: &'static str = NPU;
+    pub(in super::super) const NPU_AUDITED_VERSION: &'static str = "0.1.1";
+    pub(in super::super) const NPU_ALLOWED_METHOD: &'static str = "get_npu_status";
+    const NPU_FORBIDDEN_WRITE_METHODS: &'static [&'static str] = &[
+        "set_npu_power_mode",
+        "set_npu_profile",
+        "set_vela_service_enabled",
+    ];
+    #[allow(dead_code)]
+    const FORBIDDEN_WRITE_PATH_PREFIXES: &'static [&'static str] = &["/run/vela-npu/power"];
+    #[allow(dead_code)]
+    const FORBIDDEN_STEAM_VDF_NAMES: &'static [&'static str] = &[
+        "localconfig.vdf",
+        "sharedconfig.vdf",
+        "config.vdf",
+        "shortcuts.vdf",
+    ];
+    #[allow(dead_code)]
+    const SENSITIVE_METHOD_TOKENS: &'static [&'static str] = &[
+        "uninstall",
+        "delete",
+        "remove",
+        "reset",
+        "wipe",
+        "format",
+        "reboot",
+        "shutdown",
+        "restart",
+        "kill",
+        "terminate",
+        "exec",
+        "shell",
+        "command",
+    ];
+
+    pub(in super::super) fn valid_method_name(method: &str) -> bool {
+        method.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && method.len() <= 96
+            && method.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }
+
+    pub(in super::super) fn is_npu_plugin(plugin_name: &str) -> bool {
+        plugin_name == Self::NPU_PLUGIN
+    }
+
+    /// True if writing to `path` would violate a host safety redline
+    /// (`/run/vela-npu/power/` or Steam VDF files).
+    #[allow(dead_code)]
+    pub(in super::super) fn is_forbidden_write_path(path: &str) -> bool {
+        let normalized = path.replace('\\', "/").to_ascii_lowercase();
+        if Self::FORBIDDEN_WRITE_PATH_PREFIXES
+            .iter()
+            .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
+        {
+            return true;
+        }
+        let file_name = normalized.rsplit('/').next().unwrap_or("");
+        Self::FORBIDDEN_STEAM_VDF_NAMES.contains(&file_name)
+    }
+
+    /// Sensitive destructive, privileged lifecycle, update/upgrade, or outbound
+    /// report methods that must ALWAYS remain confirmation-gated even when a
+    /// plugin session is trusted.
+    #[allow(dead_code)]
+    pub(in super::super) fn is_sensitive_method(method: &str) -> bool {
+        if super::super::redaction::is_outbound_report_method(method)
+            || super::super::redaction::is_update_or_upgrade_method(method)
+        {
+            return true;
+        }
+        let lower = method.to_ascii_lowercase();
+        lower
+            .split('_')
+            .any(|token| Self::SENSITIVE_METHOD_TOKENS.contains(&token))
+    }
+
+    /// Base per-call access decision (before session trust or reviewed reads).
+    pub(in super::super) fn base_access(plugin_name: &str, method: &str, args: &[Value]) -> Access {
+        if !Self::valid_method_name(method) {
+            return Access::Denied;
+        }
+        if Self::is_npu_plugin(plugin_name) {
+            return if method == Self::NPU_ALLOWED_METHOD && args.is_empty() {
+                Access::ReadOnly
+            } else {
+                Access::Denied
+            };
+        }
+        if Self::NPU_FORBIDDEN_WRITE_METHODS.contains(&method) {
+            return Access::Denied;
+        }
+        Access::Confirm
+    }
+
+    /// Access decision for a call when the user has explicitly trusted this
+    /// plugin for the current session (or version). Eliminates per-call consent
+    /// fatigue for normal reads/state calls while keeping NPU redlines and
+    /// sensitive destructive/outbound/upgrade methods gated.
+    #[allow(dead_code)]
+    pub(in super::super) fn session_access(
+        plugin_name: &str,
+        method: &str,
+        args: &[Value],
+        session_trusted: bool,
+    ) -> Access {
+        let base = Self::base_access(plugin_name, method, args);
+        if base != Access::Confirm {
+            return base;
+        }
+        if session_trusted && !Self::is_sensitive_method(method) {
+            return Access::ReadOnly;
+        }
+        Access::Confirm
+    }
+
+    /// Known side-effecting getters that must not be silently promoted through
+    /// the static reviewed-reads table without explicit session trust.
+    fn is_non_readonly_getter(plugin_name: &str, method: &str) -> bool {
+        matches!(
+            (plugin_name, method),
+            ("LSFG-VK + SGSR", "get_panel_state") | ("Armada Control", "get_initial_config")
+        )
+    }
+}
+
+/// Format RPC arguments for native review with a 64 KiB cap (replacing the
+/// legacy 512-char hard rejection). Bidi and zero-width characters are still
+/// rejected; payloads longer than 512 chars are truncated cleanly with their
+/// exact byte length appended.
+#[allow(dead_code)]
+pub(in super::super) fn format_reviewable_args(args: &[Value]) -> Option<String> {
+    let text = serde_json::to_string(args).ok()?;
+    if text.len() > MAX_REVIEWABLE_ARGS_BYTES
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+        })
+    {
+        return None;
+    }
+    if text.chars().count() <= REVIEW_PREVIEW_CHARS {
+        return Some(text);
+    }
+    let preview: String = text.chars().take(REVIEW_PREVIEW_CHARS).collect();
+    Some(format!("{preview}... ({} bytes)", text.len()))
+}
 
 /// Passive local installation facts observed without network, process, or
 /// socket side-effect probes.
@@ -190,7 +369,8 @@ impl Identity {
         // adds visibility handling and uses the same positional wire format.
         let version = plugin.version.as_deref().filter(|v| displayable(v)).ok_or(Failure::Version)?;
         if plugin.api_version != Some(1)
-            || (plugin.name == NPU && version != "0.1.1")
+            || (HostSafetyPolicy::is_npu_plugin(&plugin.name)
+                && version != HostSafetyPolicy::NPU_AUDITED_VERSION)
             || plugin.loaded_version.as_deref().is_some_and(|loaded| loaded != version)
         {
             return Err(Failure::Version);
@@ -203,32 +383,7 @@ impl Identity {
     }
 
     fn access(&self, method: &str, args: &[Value]) -> Access {
-        if !method.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            || method.len() > 96
-            || !method.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
-            return Access::Denied;
-        }
-        if self.name == NPU {
-            return if method == "get_npu_status" && args.is_empty() {
-                Access::ReadOnly
-            } else {
-                Access::Denied
-            };
-        }
-        // K09 first phase: Wine Cellar's unmodified 0.1.7 frontend uses only
-        // its own local WebSocket and never calls a Decky backend method.
-        // Refuse every RPC (restart_backend, settings writes, etc.) instead of
-        // offering a confirmation that could restart the backend.
-        if self.name == "Wine Cellar" {
-            return Access::Denied;
-        }
-        if matches!(method, "set_npu_power_mode" | "set_npu_profile" | "set_vela_service_enabled") {
-            return Access::Denied;
-        }
-        // A get_* prefix is not a read capability. LSFG and Armada getters
-        // can write state. Never infer permission from an on-mount call.
-        Access::Confirm
+        HostSafetyPolicy::base_access(&self.name, method, args)
     }
 
     fn verify(&self, result: Value) -> Result<(), Failure> {
@@ -280,7 +435,7 @@ impl Session {
             && args.is_empty()
             && !super::super::redaction::is_outbound_report_method(method)
             && !super::super::redaction::is_update_or_upgrade_method(method)
-            && !matches!(plugin.name.as_str(), "LSFG-VK + SGSR" | "Armada Control")
+            && !HostSafetyPolicy::is_non_readonly_getter(&plugin.name, method)
             && self
                 .reads
                 .iter()
@@ -289,6 +444,18 @@ impl Session {
             return Access::ReadOnly;
         }
         access
+    }
+
+    /// Evaluate access for a session that the user has explicitly trusted
+    /// (eliminating per-call consent fatigue for non-sensitive reads/calls
+    /// while preserving NPU read-only and sensitive-method confirmation gates).
+    #[allow(dead_code)]
+    pub(in super::super) fn access_with_trust(&self, method: &str, args: &[Value], session_trusted: bool) -> Access {
+        let base = self.access(method, args);
+        if base != Access::Confirm {
+            return base;
+        }
+        HostSafetyPolicy::session_access(&self.identity.name, method, args, session_trusted)
     }
 
     pub(in super::super) async fn call(&self, method: &str, args: Vec<Value>, approval: Approval) -> Result<Value, Failure> {
@@ -415,6 +582,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         socket,
         events: tx,
         bound: false,
+        post_bind_verified_at: None,
     };
     let mut revoked = Box::pin(revoked);
     tokio::select! {
@@ -444,19 +612,34 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         let _ = call.response.send(Err(Failure::Timeout));
                         continue;
                     }
-                    let check = async {
-                        gate().await?;
-                        wire.verify().await
-                    };
-                    let verified = tokio::select! {
-                        biased;
-                        _ = &mut revoked => break,
-                        _ = call.response.closed() => break,
-                        result = timeout_at(call.deadline, check) => result.unwrap_or(Err(Failure::Timeout)),
+                    let needs_verify = wire
+                        .post_bind_verified_at
+                        .is_none_or(|at| Instant::now().saturating_duration_since(at) >= VERIFY_CACHE_TTL);
+                    let verified = if needs_verify {
+                        let check = async {
+                            gate().await?;
+                            wire.verify().await
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = &mut revoked => break,
+                            _ = call.response.closed() => break,
+                            result = timeout_at(call.deadline, check) => result.unwrap_or(Err(Failure::Timeout)),
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut revoked => break,
+                            _ = call.response.closed() => break,
+                            result = timeout_at(call.deadline, gate()) => result.unwrap_or(Err(Failure::Timeout)),
+                        }
                     };
                     if let Err(error) = verified {
                         let _ = call.response.send(Err(error));
                         break;
+                    }
+                    if needs_verify {
+                        wire.post_bind_verified_at = Some(Instant::now());
                     }
                     // Recheck cancellation and the original deadline after
                     // preflight, before polling the first write to the socket.
@@ -486,7 +669,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
     let worker = tokio::spawn(task.with_subscriber(tracing::subscriber::NoSubscriber::default()));
     Ok(Session {
         identity,
-        reads: &[("Tech Collections", "0.1.3", "dataset")],
+        reads: &[],
         commands,
         events: Mutex::new(events),
         worker,
@@ -499,6 +682,7 @@ struct Wire {
     socket: Socket,
     events: mpsc::Sender<Event>,
     bound: bool,
+    post_bind_verified_at: Option<Instant>,
 }
 
 impl Wire {
@@ -808,5 +992,166 @@ mod resilience_tests {
         plugin.version = Some("0.1.2".into());
         plugin.loaded_version = Some("0.1.2".into());
         assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    }
+
+    #[test]
+    fn host_safety_policy_allows_universal_plugins_and_protects_redlines() {
+        // Vela NPU-update methods are NOT blocked by a global `npu` substring ban.
+        assert_eq!(
+            HostSafetyPolicy::base_access("Vela", "npu_update_status", &[]),
+            Access::Confirm
+        );
+        assert_eq!(
+            HostSafetyPolicy::session_access("Vela", "npu_update_status", &[], true),
+            Access::ReadOnly
+        );
+        // Wine Cellar is no longer blanket-banned from standard Decky RPCs.
+        assert_eq!(
+            HostSafetyPolicy::base_access("Wine Cellar", "get_installed_tools", &[]),
+            Access::Confirm
+        );
+        assert_eq!(
+            HostSafetyPolicy::session_access("Wine Cellar", "get_installed_tools", &[], true),
+            Access::ReadOnly
+        );
+        // Sensitive destructive / outbound / upgrade methods stay confirmation-gated even when trusted.
+        for sensitive in [
+            "restart_backend",
+            "uninstall_plugin",
+            "delete_profile",
+            "upgrade_core",
+            "upload_diagnostic_report",
+        ] {
+            assert_eq!(
+                HostSafetyPolicy::session_access("Wine Cellar", sensitive, &[], true),
+                Access::Confirm,
+                "{sensitive} must remain confirmation-gated"
+            );
+        }
+        // Explicit NPU hardware writes stay denied everywhere.
+        for forbidden in [
+            "set_npu_power_mode",
+            "set_npu_profile",
+            "set_vela_service_enabled",
+        ] {
+            assert_eq!(
+                HostSafetyPolicy::session_access("Vela", forbidden, &[], true),
+                Access::Denied,
+                "{forbidden}"
+            );
+        }
+        // Path-level write bans protect NPU sysfs/run and Steam VDFs.
+        assert!(HostSafetyPolicy::is_forbidden_write_path("/run/vela-npu/power/mode"));
+        assert!(HostSafetyPolicy::is_forbidden_write_path("/run/vela-npu/power"));
+        assert!(HostSafetyPolicy::is_forbidden_write_path(
+            "/home/deck/.steam/steam/userdata/12345/config/localconfig.vdf"
+        ));
+        assert!(HostSafetyPolicy::is_forbidden_write_path(
+            "/home/deck/.steam/steam/userdata/12345/config/shortcuts.vdf"
+        ));
+        assert!(!HostSafetyPolicy::is_forbidden_write_path(
+            "/home/deck/.config/aurora/launch_overrides.json"
+        ));
+    }
+
+    #[test]
+    fn reviewable_args_supports_up_to_64kib_and_truncates_safely() {
+        let small = vec![json!({"preset": "balanced"})];
+        assert_eq!(
+            format_reviewable_args(&small).as_deref(),
+            Some(r#"[{"preset":"balanced"}]"#)
+        );
+        // 2 KiB payload was previously rejected at 512 chars; now accepted with bounded preview.
+        let medium = vec![json!("a".repeat(2048))];
+        let preview = format_reviewable_args(&medium).expect("2 KiB args must be reviewable");
+        assert!(preview.contains("... ("));
+        assert!(preview.ends_with(" bytes)"));
+        // Over 64 KiB is still rejected.
+        let huge = vec![json!("a".repeat(MAX_REVIEWABLE_ARGS_BYTES + 1))];
+        assert!(format_reviewable_args(&huge).is_none());
+        // Bidi/zero-width characters remain rejected.
+        assert!(format_reviewable_args(&[json!("ok\u{202e}bad")]).is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_verification_eliminates_redundant_per_call_round_trips() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let client_ws = Socket::from_raw_socket(client.unwrap(), Role::Client, None).await;
+        let mut server_ws = Socket::from_raw_socket(server.unwrap().0, Role::Server, None).await;
+        let identity = Identity {
+            name: "Vela".into(),
+            version: "0.25.1".into(),
+            root: false,
+        };
+        let list = json!([{"name": "Vela", "version": "0.25.1", "disabled": false, "load_type": 1}]);
+        async fn allow() -> Result<(), Failure> {
+            Ok(())
+        }
+        async fn read_json(ws: &mut Socket) -> Value {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("expected text frame");
+            };
+            serde_json::from_str(&text).unwrap()
+        }
+        async fn reply_and_ack(ws: &mut Socket, id: u64, result: Value) {
+            ws.send(Message::Text(
+                json!({"type": 1, "id": id, "result": result}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(read_json(ws).await, acknowledge(id));
+        }
+
+        let lease = CONNECTION.lock().await;
+        let (session, ()) = tokio::join!(
+            start(identity, client_ws, lease, allow, std::future::pending()),
+            async {
+                let inv = read_json(&mut server_ws).await;
+                assert_eq!(inv["route"], "loader/get_plugins");
+                reply_and_ack(&mut server_ws, inv["id"].as_u64().unwrap(), list.clone()).await;
+                let dis = read_json(&mut server_ws).await;
+                assert_eq!(dis["route"], "utilities/settings/get");
+                reply_and_ack(&mut server_ws, dis["id"].as_u64().unwrap(), json!([])).await;
+            }
+        );
+        let session = session.unwrap();
+
+        // Call 1 performs one post-bind verify + RPC.
+        let (r1, ()) = tokio::join!(
+            session.call("npu_update_status", vec![], Approval::Confirmed(1)),
+            async {
+                let inv = read_json(&mut server_ws).await;
+                assert_eq!(inv["route"], "loader/get_plugins");
+                reply_and_ack(&mut server_ws, inv["id"].as_u64().unwrap(), list.clone()).await;
+                let dis = read_json(&mut server_ws).await;
+                assert_eq!(dis["route"], "utilities/settings/get");
+                reply_and_ack(&mut server_ws, dis["id"].as_u64().unwrap(), json!([])).await;
+                let c1 = read_json(&mut server_ws).await;
+                assert_eq!(c1["route"], "loader/call_plugin_method");
+                assert_eq!(c1["args"], json!(["Vela", "npu_update_status"]));
+                reply_and_ack(&mut server_ws, c1["id"].as_u64().unwrap(), json!({"ok": 1})).await;
+            }
+        );
+        assert_eq!(r1, Ok(json!({"ok": 1})));
+
+        // Call 2 goes DIRECTLY to loader/call_plugin_method with zero verify round-trips!
+        let (r2, ()) = tokio::join!(
+            session.call("get_presets", vec![], Approval::Confirmed(2)),
+            async {
+                let c2 = read_json(&mut server_ws).await;
+                assert_eq!(c2["route"], "loader/call_plugin_method");
+                assert_eq!(c2["args"], json!(["Vela", "get_presets"]));
+                reply_and_ack(&mut server_ws, c2["id"].as_u64().unwrap(), json!({"ok": 2})).await;
+            }
+        );
+        assert_eq!(r2, Ok(json!({"ok": 2})));
+        session.close().await;
     }
 }
