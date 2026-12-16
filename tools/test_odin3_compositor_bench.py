@@ -540,6 +540,235 @@ class HelperParsingTests(unittest.TestCase):
             stats = bench.compute_frametime_stats(ts, 120.0)
             self.assertEqual(stats["count"], 2)
             self.assertEqual(stats["dropped_frames"], 1)
+            self.assertAlmostEqual(stats["dropped_frame_pct"], 50.0, places=3)
+
+
+class VblankAndPresentationLogTests(unittest.TestCase):
+    def test_drm_vblank_ioctl_pack_unpack_and_delta_calculation(self) -> None:
+        # Verify CRTC flag encoding for primary (0), secondary (1), and high CRTC (2).
+        self.assertEqual(bench.drm_vblank_request_type(0), bench.DRM_VBLANK_RELATIVE)
+        self.assertEqual(
+            bench.drm_vblank_request_type(1),
+            bench.DRM_VBLANK_RELATIVE | bench.DRM_VBLANK_SECONDARY,
+        )
+        self.assertEqual(
+            bench.drm_vblank_request_type(2),
+            bench.DRM_VBLANK_RELATIVE | (2 << bench.DRM_VBLANK_HIGH_CRTC_SHIFT),
+        )
+
+        # Simulate 64-bit ARM64 (LP64: =IIqq, 24 bytes) DRM_IOCTL_WAIT_VBLANK replies at 120 Hz.
+        import struct
+
+        req_buf = bench.pack_drm_vblank_request(crtc_index=0, sequence=1, fmt="=IIqq")
+        self.assertEqual(len(req_buf), 24)
+
+        # 5 frames at ~8.333 ms + 1 dropped frame at 16.667 ms.
+        replies_sec_usec = [
+            (100, 0),
+            (100, 8333),
+            (100, 16667),
+            (100, 25000),
+            (100, 33333),
+            (100, 50000),  # 16.667 ms > 12.5 ms threshold at 120 Hz -> dropped
+        ]
+        timestamps_ns: list[int] = []
+        for seq, (sec, usec) in enumerate(replies_sec_usec, start=10):
+            raw = struct.pack("=IIqq", 0, seq, sec, usec)
+            decoded = bench.unpack_drm_vblank_reply(raw, fmt="=IIqq")
+            self.assertEqual(decoded["sequence"], seq)
+            timestamps_ns.append(decoded["timestamp_ns"])
+
+        stats = bench.compute_frametime_stats(timestamps_ns, 120.0)
+        self.assertEqual(stats["count"], 5)
+        self.assertAlmostEqual(stats["p50_ms"], 8.333, places=2)
+        self.assertAlmostEqual(stats["max_ms"], 16.667, places=2)
+        self.assertEqual(stats["dropped_frames"], 1)
+        self.assertAlmostEqual(stats["drop_pct"], 20.0, places=2)
+        self.assertAlmostEqual(stats["dropped_frame_pct"], 20.0, places=2)
+
+    def test_parse_wp_presentation_and_compositor_logs_60hz_and_120hz(self) -> None:
+        # WAYLAND_DEBUG=1 wp_presentation_feedback.presented log with discarded & noise lines.
+        wp_log = "\n".join(
+            [
+                "[1000.001] wl_surface@12.commit()",
+                "[1000.010] wp_presentation_feedback@40.presented(0, 500, 0, 16666667, 0, 1, 7)",
+                "[1000.026] wp_presentation_feedback@41.presented(0, 500, 16666667, 16666667, 0, 2, 7)",
+                "[1000.030] wp_presentation_feedback@42.discarded()",
+                "[1000.060] wp_presentation_feedback@43.presented(0, 500, 50000000, 16666667, 0, 4, 7)",
+                "[1000.076] wp_presentation_feedback@44.presented(0, 500, 66666667, 16666667, 0, 5, 7)",
+            ]
+        )
+        ts_60 = bench.parse_frametime_log_text(wp_log)
+        self.assertEqual(len(ts_60), 4)
+        stats_60 = bench.compute_frametime_stats(ts_60, 60.0)
+        self.assertEqual(stats_60["count"], 3)
+        self.assertEqual(stats_60["dropped_frames"], 1)  # 33.33 ms > 25.0 ms at 60 Hz
+        self.assertAlmostEqual(stats_60["dropped_frame_pct"], 100.0 / 3.0, places=2)
+        self.assertAlmostEqual(stats_60["p50_ms"], 16.6667, places=2)
+        self.assertAlmostEqual(stats_60["max_ms"], 33.3333, places=2)
+
+        # Key-value & NDJSON compositor frame-event log at 120 Hz.
+        kv_log = "\n".join(
+            [
+                '{"event":"presented","tv_sec":10,"tv_nsec":0}',
+                '{"event":"discarded","tv_sec":10,"tv_nsec":4000000}',
+                '{"event":"presented","tv_sec":10,"tv_nsec":8333333}',
+                "presented tv_sec=10 tv_nsec=16666666 refresh=8333333",
+                "vblank seq=4 tv_sec=10 tv_usec=33333",  # 16.666 ms > 12.5 ms -> dropped
+            ]
+        )
+        ts_120 = bench.parse_frametime_log_text(kv_log)
+        self.assertEqual(len(ts_120), 4)
+        stats_120 = bench.compute_frametime_stats(ts_120, 120.0)
+        self.assertEqual(stats_120["count"], 3)
+        self.assertEqual(stats_120["dropped_frames"], 1)
+        self.assertAlmostEqual(stats_120["p50_ms"], 8.333, places=2)
+
+    def test_sysfs_vblank_parser_and_graceful_degradation(self) -> None:
+        self.assertEqual(bench.parse_drm_vblank_sysfs_text("4210\n"), (4210, None))
+        self.assertEqual(
+            bench.parse_drm_vblank_sysfs_text("crtc 0: vblank 9876 tv_sec=12 tv_usec=345678"),
+            (9876, 12_345_678_000),
+        )
+
+        # Non-existent /dev/dri device must degrade gracefully without crashing.
+        sampler = bench.DrmVblankSampler(
+            0.02,
+            vblank_device="/nonexistent/dri/card99",
+            vblank_crtc=0,
+        )
+        sampler.start()
+        ts, src, dev = sampler.stop_and_collect()
+        self.assertEqual(ts, [])
+        self.assertIsNone(src)
+        self.assertIsNone(dev)
+
+    def test_collect_live_report_with_frametime_log_populates_schema_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            log_path = tmp / "wp_presentation.log"
+            log_path.write_text(
+                "\n".join(
+                    [
+                        "[1.000] wp_presentation_feedback@1.presented(0, 10, 0, 8333333, 0, 1, 7)",
+                        "[1.008] wp_presentation_feedback@2.presented(0, 10, 8333333, 8333333, 0, 2, 7)",
+                        "[1.016] wp_presentation_feedback@3.presented(0, 10, 16666666, 8333333, 0, 3, 7)",
+                        "[1.025] wp_presentation_feedback@4.presented(0, 10, 25000000, 8333333, 0, 4, 7)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            out_path = tmp / "report.json"
+            rc = bench.main(
+                [
+                    "--collect",
+                    "--compositor",
+                    "sway-vulkan",
+                    "--scenario",
+                    "vblank-test",
+                    "--seconds",
+                    "0",
+                    "--hz",
+                    "120",
+                    "--planes-bin",
+                    str(tmp / "missing-planes-bin"),
+                    "--frametime-log",
+                    str(log_path),
+                    "--battery-uevent",
+                    str(tmp / "missing-uevent"),
+                    "--thermal-root",
+                    str(tmp / "missing-thermal"),
+                    "--out",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["schema_version"], 1)
+            ft = rep["frametime"]
+            self.assertEqual(ft["source"], "frametime_log")
+            self.assertEqual(ft["count"], 3)
+            self.assertIsNotNone(ft["p50_ms"])
+            self.assertIsNotNone(ft["p95_ms"])
+            self.assertIsNotNone(ft["p99_ms"])
+            self.assertIsNotNone(ft["max_ms"])
+            self.assertEqual(ft["dropped_frame_pct"], 0.0)
+
+
+class CompareFrametimeTieBreakTests(unittest.TestCase):
+    def _base_report(
+        self,
+        compositor: str,
+        *,
+        p50: float = 8.33,
+        p95: float = 8.50,
+        p99: float = 8.80,
+        drop_pct: float = 0.2,
+        power_w: float = 6.0,
+        direct_pct: float = 100.0,
+        count: int = 3600,
+    ) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "compositor": compositor,
+            "scenario": "120hz-tie-test",
+            "target_hz": 120.0,
+            "scanout": {"direct_scanout_pct": direct_pct},
+            "frametime": {
+                "count": count,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "p99_ms": p99,
+                "max_ms": p99 + 0.5,
+                "drop_pct": drop_pct,
+                "dropped_frame_pct": drop_pct,
+            },
+            "process": {"compositor": {"avg_cpu_pct": 3.0, "avg_rss_mb": 60.0}},
+            "power": {"avg_power_w": power_w},
+            "thermals": {"avg_cpu_c": 50.0, "avg_gpu_c": 46.0},
+        }
+
+    def test_p99_breaks_dropped_frame_tie_before_power(self) -> None:
+        # drop_pct diff = 0.2 <= 0.5 (tied), but p99 diff = 2.4 ms > 1.0 ms.
+        # Even with higher power, lower P99 must win under Tier 2.
+        better_p99 = self._base_report("sway-vulkan", p99=8.9, drop_pct=0.2, power_w=7.2)
+        worse_p99 = self._base_report("gamescope", p99=11.3, drop_pct=0.0, power_w=5.5)
+        ranking = bench.rank_reports([worse_p99, better_p99])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("P99 frametime", ranking["deciding_tier"])
+
+    def test_p95_breaks_p99_and_drop_tie(self) -> None:
+        # drop_pct and p99 are within tolerance; p95 differs by 1.8 ms > 1.0 ms.
+        better_p95 = self._base_report("sway-vulkan", p95=8.6, p99=10.5, drop_pct=0.1, power_w=6.8)
+        worse_p95 = self._base_report("kwin_wayland", p95=10.4, p99=10.9, drop_pct=0.1, power_w=5.9)
+        ranking = bench.rank_reports([worse_p95, better_p95])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("P95 frametime", ranking["deciding_tier"])
+
+    def test_fine_grained_p99_tie_break_when_all_tiers_within_tolerance(self) -> None:
+        # Everything within tolerance (drop_pct identical, p99 diff 0.35 ms <= 1.0, power diff 0.05 W <= 0.2).
+        a = self._base_report("sway-vulkan", p99=8.60, drop_pct=0.0, power_w=6.05)
+        b = self._base_report("gamescope", p99=8.95, drop_pct=0.0, power_w=6.00)
+        ranking = bench.rank_reports([b, a])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("P99 tie-break", ranking["deciding_tier"])
+
+    def test_dropped_frame_pct_alias_and_empty_count_ignored(self) -> None:
+        # Report with only `dropped_frame_pct` (no `drop_pct`) is still compared cleanly.
+        real_a = self._base_report("sway-vulkan", drop_pct=0.5, power_w=6.5)
+        del real_a["frametime"]["drop_pct"]  # type: ignore[index]
+        real_b = self._base_report("kwin_wayland", drop_pct=2.5, power_w=5.5)
+        del real_b["frametime"]["drop_pct"]  # type: ignore[index]
+        ranking = bench.rank_reports([real_b, real_a])
+        self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("dropped frames", ranking["deciding_tier"])
+
+        # An empty frametime report (count == 0) must not beat a real report on dropped frames.
+        empty_ft = self._base_report("kwin_wayland", drop_pct=0.0, power_w=6.5, count=0)
+        real_ft = self._base_report("sway-vulkan", drop_pct=1.5, power_w=5.5, count=3600)
+        ranking2 = bench.rank_reports([empty_ft, real_ft])
+        self.assertEqual(ranking2["winner"]["compositor"], "sway-vulkan")
+        self.assertIn("Lower power consumption", ranking2["deciding_tier"])
 
 
 if __name__ == "__main__":
