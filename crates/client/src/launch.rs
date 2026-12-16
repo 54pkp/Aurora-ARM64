@@ -3831,6 +3831,7 @@ pub(crate) fn in_prefix(app: &OwnedApp, install_dir: &Path, program: &str, args:
 pub mod device_emulation;
 pub mod proton_preflight;
 pub mod runtime_config;
+pub mod armada_session;
 
 #[cfg(target_os = "linux")]
 #[path = "launch_colon.rs"]
