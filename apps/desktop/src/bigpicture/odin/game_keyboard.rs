@@ -14,11 +14,244 @@ use ui::{Theme, widgets as w};
 
 // Even 1000 four-byte characters fit in the Wayland 4000 byte payload.
 const MAX_CHARS: usize = 1000;
+// Brief settle window before assuming an XWayland/Proton window does not
+// expose zwp_text_input_v3 and switching to InputPlumber virtual keyboard
+// fallback dispatch.
+const FALLBACK_WAIT_SECS: f64 = 0.18;
+const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
+const INPUTPLUMBER_DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+const INPUTPLUMBER_COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
+
+/// Map a printable ASCII character (or newline) to an InputPlumber virtual
+/// keyboard capability name and whether LeftShift must be held.
+fn inputplumber_key_for_char(ch: char) -> Option<(&'static str, bool)> {
+    let pair = match ch {
+        'a' => ("Keyboard:KeyA", false),
+        'b' => ("Keyboard:KeyB", false),
+        'c' => ("Keyboard:KeyC", false),
+        'd' => ("Keyboard:KeyD", false),
+        'e' => ("Keyboard:KeyE", false),
+        'f' => ("Keyboard:KeyF", false),
+        'g' => ("Keyboard:KeyG", false),
+        'h' => ("Keyboard:KeyH", false),
+        'i' => ("Keyboard:KeyI", false),
+        'j' => ("Keyboard:KeyJ", false),
+        'k' => ("Keyboard:KeyK", false),
+        'l' => ("Keyboard:KeyL", false),
+        'm' => ("Keyboard:KeyM", false),
+        'n' => ("Keyboard:KeyN", false),
+        'o' => ("Keyboard:KeyO", false),
+        'p' => ("Keyboard:KeyP", false),
+        'q' => ("Keyboard:KeyQ", false),
+        'r' => ("Keyboard:KeyR", false),
+        's' => ("Keyboard:KeyS", false),
+        't' => ("Keyboard:KeyT", false),
+        'u' => ("Keyboard:KeyU", false),
+        'v' => ("Keyboard:KeyV", false),
+        'w' => ("Keyboard:KeyW", false),
+        'x' => ("Keyboard:KeyX", false),
+        'y' => ("Keyboard:KeyY", false),
+        'z' => ("Keyboard:KeyZ", false),
+        'A' => ("Keyboard:KeyA", true),
+        'B' => ("Keyboard:KeyB", true),
+        'C' => ("Keyboard:KeyC", true),
+        'D' => ("Keyboard:KeyD", true),
+        'E' => ("Keyboard:KeyE", true),
+        'F' => ("Keyboard:KeyF", true),
+        'G' => ("Keyboard:KeyG", true),
+        'H' => ("Keyboard:KeyH", true),
+        'I' => ("Keyboard:KeyI", true),
+        'J' => ("Keyboard:KeyJ", true),
+        'K' => ("Keyboard:KeyK", true),
+        'L' => ("Keyboard:KeyL", true),
+        'M' => ("Keyboard:KeyM", true),
+        'N' => ("Keyboard:KeyN", true),
+        'O' => ("Keyboard:KeyO", true),
+        'P' => ("Keyboard:KeyP", true),
+        'Q' => ("Keyboard:KeyQ", true),
+        'R' => ("Keyboard:KeyR", true),
+        'S' => ("Keyboard:KeyS", true),
+        'T' => ("Keyboard:KeyT", true),
+        'U' => ("Keyboard:KeyU", true),
+        'V' => ("Keyboard:KeyV", true),
+        'W' => ("Keyboard:KeyW", true),
+        'X' => ("Keyboard:KeyX", true),
+        'Y' => ("Keyboard:KeyY", true),
+        'Z' => ("Keyboard:KeyZ", true),
+        '0' => ("Keyboard:Key0", false),
+        '1' => ("Keyboard:Key1", false),
+        '2' => ("Keyboard:Key2", false),
+        '3' => ("Keyboard:Key3", false),
+        '4' => ("Keyboard:Key4", false),
+        '5' => ("Keyboard:Key5", false),
+        '6' => ("Keyboard:Key6", false),
+        '7' => ("Keyboard:Key7", false),
+        '8' => ("Keyboard:Key8", false),
+        '9' => ("Keyboard:Key9", false),
+        ')' => ("Keyboard:Key0", true),
+        '!' => ("Keyboard:Key1", true),
+        '@' => ("Keyboard:Key2", true),
+        '#' => ("Keyboard:Key3", true),
+        '$' => ("Keyboard:Key4", true),
+        '%' => ("Keyboard:Key5", true),
+        '^' => ("Keyboard:Key6", true),
+        '&' => ("Keyboard:Key7", true),
+        '*' => ("Keyboard:Key8", true),
+        '(' => ("Keyboard:Key9", true),
+        ' ' => ("Keyboard:KeySpace", false),
+        '-' => ("Keyboard:KeyMinus", false),
+        '_' => ("Keyboard:KeyMinus", true),
+        '=' => ("Keyboard:KeyEqual", false),
+        '+' => ("Keyboard:KeyEqual", true),
+        '[' => ("Keyboard:KeyLeftBrace", false),
+        '{' => ("Keyboard:KeyLeftBrace", true),
+        ']' => ("Keyboard:KeyRightBrace", false),
+        '}' => ("Keyboard:KeyRightBrace", true),
+        '\\' => ("Keyboard:KeyBackslash", false),
+        '|' => ("Keyboard:KeyBackslash", true),
+        ';' => ("Keyboard:KeySemicolon", false),
+        ':' => ("Keyboard:KeySemicolon", true),
+        '\'' => ("Keyboard:KeyApostrophe", false),
+        '"' => ("Keyboard:KeyApostrophe", true),
+        '`' => ("Keyboard:KeyGrave", false),
+        '~' => ("Keyboard:KeyGrave", true),
+        ',' => ("Keyboard:KeyComma", false),
+        '<' => ("Keyboard:KeyComma", true),
+        '.' => ("Keyboard:KeyDot", false),
+        '>' => ("Keyboard:KeyDot", true),
+        '/' => ("Keyboard:KeySlash", false),
+        '?' => ("Keyboard:KeySlash", true),
+        '\n' | '\r' => ("Keyboard:KeyEnter", false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Encode UTF-8 text into a sequence of `(capability, pressed_value)` events
+/// for InputPlumber's virtual keyboard. Returns `None` if any character cannot
+/// be represented as an InputPlumber keystroke (e.g. non-ASCII/CJK).
+fn encode_inputplumber_text(text: &str) -> Option<Vec<(&'static str, f64)>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        let (key, shift) = inputplumber_key_for_char(ch)?;
+        if shift {
+            ops.push(("Keyboard:KeyLeftShift", 1.0));
+        }
+        ops.push((key, 1.0));
+        ops.push((key, 0.0));
+        if shift {
+            ops.push(("Keyboard:KeyLeftShift", 0.0));
+        }
+    }
+    Some(ops)
+}
+
+fn xwayland_fallback_allowed() -> bool {
+    std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
+        && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+async fn send_inputplumber_ops(ops: &[(&'static str, f64)]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use zbus::{
+        Connection, Proxy,
+        proxy::{CacheProperties, MethodFlags},
+        zvariant::Value,
+    };
+    let bus = Connection::system().await?;
+    let dbus = zbus::proxy::Builder::<Proxy>::new(&bus)
+        .destination("org.freedesktop.DBus")?
+        .path("/org/freedesktop/DBus")?
+        .interface("org.freedesktop.DBus")?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let unique = dbus
+        .call_with_flags::<_, _, String>(
+            "GetNameOwner",
+            MethodFlags::NoAutoStart.into(),
+            &(INPUTPLUMBER_BUS,),
+        )
+        .await?
+        .ok_or("InputPlumber unavailable")?;
+    if !unique.starts_with(':') {
+        return Err("unexpected InputPlumber bus owner".into());
+    }
+    let composite = zbus::proxy::Builder::<Proxy>::new(&bus)
+        .destination(unique.as_str())?
+        .path(INPUTPLUMBER_DEVICE)?
+        .interface(INPUTPLUMBER_COMPOSITE)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    for &(cap, value) in ops {
+        let _ = composite
+            .call_with_flags::<_, _, ()>(
+                "SendEvent",
+                MethodFlags::NoAutoStart.into(),
+                &(cap, Value::F64(value)),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    Ok(())
+}
+
+fn dispatch_x11_tool_fallback(text: &str) {
+    let Ok(display) = std::env::var("DISPLAY") else {
+        return;
+    };
+    if display.is_empty() || !std::path::Path::new("/usr/bin/xdotool").is_file() {
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/xdotool")
+        .env("DISPLAY", display)
+        .args(["type", "--clearmodifiers", "--delay", "12", "--", text])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Dispatch confirmed game-keyboard text to an XWayland/Proton window off the
+/// UI thread via InputPlumber's virtual keyboard (with safe X11 fallback for
+/// non-ASCII text or when InputPlumber is unavailable).
+fn dispatch_fallback_text(text: String) {
+    if text.is_empty() || text.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("odin-vkbd".into())
+        .spawn(move || {
+            // Let the overlay surface unmap before synthesizing keystrokes so
+            // the XWayland game window receives every event cleanly.
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            if let Some(ops) = encode_inputplumber_text(&text)
+                && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+            {
+                let budget = std::time::Duration::from_secs(5);
+                if matches!(
+                    rt.block_on(tokio::time::timeout(budget, send_inputplumber_ops(&ops))),
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+            }
+            dispatch_x11_tool_fallback(&text);
+        });
+}
 
 pub(super) struct Editor {
     osk: OskState,
     draft: String,
     status: Status,
+    fallback: bool,
     since: Option<f64>,
     closed: bool,
     submit: bool,
@@ -34,6 +267,7 @@ impl Editor {
             osk: OskState::game_draft(),
             draft: String::new(),
             status: Status::Waiting,
+            fallback: false,
             since: None,
             closed: false,
             submit: false,
@@ -42,10 +276,31 @@ impl Editor {
             budget: 0,
         }
     }
+    fn can_edit(&self) -> bool {
+        self.status == Status::Active || self.fallback
+    }
+
+    fn try_enable_fallback(&mut self, elapsed: f64, allowed: bool) -> bool {
+        if self.closed || self.fallback || !allowed {
+            return false;
+        }
+        let ready = match self.status {
+            Status::Unsupported => true,
+            Status::Waiting => elapsed >= FALLBACK_WAIT_SECS,
+            Status::Active | Status::Busy | Status::Protected | Status::Lost => false,
+        };
+        if ready {
+            self.fallback = true;
+            self.since = None;
+        }
+        ready
+    }
+
     fn discard_draft(&mut self) {
         self.draft = String::new();
         self.osk = OskState::game_draft();
         self.osk.discard_presses();
+        self.fallback = false;
         self.too_long = false;
         self.submit = false;
         self.exercise = None;
@@ -62,9 +317,11 @@ impl Editor {
             return;
         }
         self.since = None;
-        if self.status == Status::Active && status != Status::Active {
+        if self.can_edit() && status != Status::Active {
             // The new field must not see the previous field's draft, even
             // momentarily, and must not inherit a pending button release.
+            self.discard_draft();
+        } else if self.fallback && status == Status::Active {
             self.discard_draft();
         }
         self.status = status;
@@ -74,6 +331,9 @@ impl Editor {
     pub(super) fn label(&self) -> Option<&'static str> {
         if self.closed {
             return None;
+        }
+        if self.fallback {
+            return Some("text-ready");
         }
         Some(match self.status {
             Status::Waiting => "text-waiting",
@@ -89,21 +349,32 @@ impl Editor {
         })
     }
 
-    pub(super) fn take_submission(&mut self) -> Option<String> {
-        if self.submit && self.closed && self.status == Status::Active && !self.too_long
+    fn take_confirmed_draft(&mut self) -> Option<(String, bool)> {
+        if self.submit && self.closed && self.can_edit() && !self.too_long
             && !self.osk.composing() && !self.draft.is_empty() && self.draft.chars().count() <= MAX_CHARS
         {
             let text = std::mem::take(&mut self.draft);
+            let via_fallback = self.fallback;
             self.discard_draft();
-            Some(text)
+            Some((text, via_fallback))
         } else {
             None
         }
     }
 
+    pub(super) fn take_submission(&mut self) -> Option<String> {
+        let (text, via_fallback) = self.take_confirmed_draft()?;
+        if via_fallback {
+            dispatch_fallback_text(text);
+            None
+        } else {
+            Some(text)
+        }
+    }
+
     fn apply_actions(&mut self, actions: &[osk::OverlayAction]) -> bool {
         use osk::OverlayAction::Char;
-        if self.closed || self.status != Status::Active {
+        if self.closed || !self.can_edit() {
             return false;
         }
         if actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
@@ -209,39 +480,46 @@ impl Editor {
             return;
         }
         let p = ui.painter();
-        if self.status != Status::Active {
+        if !self.can_edit() {
             let elapsed = now - *self.since.get_or_insert(now);
-            if elapsed >= 2.3
-                || keys
-                    .iter()
-                    .any(|k| matches!(k, Press::B | Press::ToggleOsk | Press::Guide | Press::QuickAccess))
-            {
+            if !self.try_enable_fallback(elapsed, xwayland_fallback_allowed()) {
+                if elapsed >= 2.3
+                    || keys
+                        .iter()
+                        .any(|k| matches!(k, Press::B | Press::ToggleOsk | Press::Guide | Press::QuickAccess))
+                {
+                    keys.clear();
+                    self.cancel();
+                    return;
+                }
                 keys.clear();
-                self.cancel();
+                let msg = match self.status {
+                    Status::Busy => t!("Another input method is already active."),
+                    Status::Protected => t!("Use the game keyboard for this protected field."),
+                    Status::Unsupported => t!("This window does not support Wayland text input."),
+                    _ => t!("Select a text field in the game, then press Guide + X."),
+                };
+                let size = vec2((840.0 * s).min(screen.width() * 0.94), 78.0 * s);
+                let box_ = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 94.0 * s), size);
+                p.rect_filled(box_, paint::radius(16.0 * s), t.surface);
+                paint::line(
+                    p,
+                    box_.center(),
+                    Align2::CENTER_CENTER,
+                    msg,
+                    w::font_semibold(22.0 * s),
+                    t.text,
+                    box_.width() - 30.0 * s,
+                );
+                let next_wait = if self.status == Status::Waiting && xwayland_fallback_allowed() {
+                    (FALLBACK_WAIT_SECS - elapsed).max(0.01)
+                } else {
+                    (2.3 - elapsed).max(0.01)
+                };
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(next_wait));
                 return;
             }
-            keys.clear();
-            let msg = match self.status {
-                Status::Busy => t!("Another input method is already active."),
-                Status::Protected => t!("Use the game keyboard for this protected field."),
-                Status::Unsupported => t!("This window does not support Wayland text input."),
-                _ => t!("Select a text field in the game, then press Guide + X."),
-            };
-            let size = vec2((840.0 * s).min(screen.width() * 0.94), 78.0 * s);
-            let box_ = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 94.0 * s), size);
-            p.rect_filled(box_, paint::radius(16.0 * s), t.surface);
-            paint::line(
-                p,
-                box_.center(),
-                Align2::CENTER_CENTER,
-                msg,
-                w::font_semibold(22.0 * s),
-                t.text,
-                box_.width() - 30.0 * s,
-            );
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64((2.3 - elapsed).max(0.01)));
-            return;
         }
         self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
         self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
@@ -544,5 +822,59 @@ mod tests {
             assert!(keys.is_empty() && e.closed && e.label().is_none());
             assert!(e.draft.is_empty() && e.take_submission().is_none());
         }
+    }
+
+    #[test]
+    fn inputplumber_key_mapping_covers_ascii_and_shifted_symbols() {
+        let ops = encode_inputplumber_text("Hi!").expect("ASCII text should encode");
+        assert_eq!(
+            ops,
+            vec![
+                ("Keyboard:KeyLeftShift", 1.0),
+                ("Keyboard:KeyH", 1.0),
+                ("Keyboard:KeyH", 0.0),
+                ("Keyboard:KeyLeftShift", 0.0),
+                ("Keyboard:KeyI", 1.0),
+                ("Keyboard:KeyI", 0.0),
+                ("Keyboard:KeyLeftShift", 1.0),
+                ("Keyboard:Key1", 1.0),
+                ("Keyboard:Key1", 0.0),
+                ("Keyboard:KeyLeftShift", 0.0),
+            ]
+        );
+        assert!(encode_inputplumber_text("").is_none());
+        assert!(encode_inputplumber_text("你好").is_none());
+    }
+
+    #[test]
+    fn xwayland_fallback_composes_and_respects_protected_or_lost_fields() {
+        use osk::OverlayAction::{Char, Submit};
+
+        // Protected, Busy, and Lost fields never enter fallback mode.
+        for blocked in [Status::Protected, Status::Busy, Status::Lost] {
+            let mut e = Editor::new();
+            e.change(blocked);
+            assert!(!e.try_enable_fallback(1.0, true));
+            assert!(!e.can_edit());
+        }
+
+        // Waiting stays in native wait during the initial settle window, then enters fallback.
+        let mut e = Editor::new();
+        assert!(!e.try_enable_fallback(0.05, true));
+        assert!(!e.can_edit());
+        assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+        assert!(e.can_edit());
+        assert_eq!(e.label(), Some("text-ready"));
+
+        assert!(e.apply_actions(&[Char('G'), Char('G'), Submit]));
+        assert!(e.closed);
+        assert_eq!(e.take_confirmed_draft(), Some(("GG".into(), true)));
+        assert_eq!(e.take_confirmed_draft(), None);
+
+        // Unsupported XWayland window enters fallback immediately when allowed.
+        let mut u = Editor::new();
+        u.change(Status::Unsupported);
+        assert!(u.try_enable_fallback(0.0, true));
+        assert!(u.can_edit());
     }
 }

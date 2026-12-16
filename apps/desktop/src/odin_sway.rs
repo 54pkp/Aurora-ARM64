@@ -37,6 +37,44 @@ const EXE: &str = "AURORA_SWAY_EXECUTABLE";
 const PROBE: &str = "AURORA_ISOLATED_PROBE";
 const DEFER_PLACEHOLDER: &str = "AURORA_SWAY_DEFER_PLACEHOLDER";
 const PARK_SPLIT: &str = "AURORA_SWAY_PARK_SPLIT";
+const DISPLAY_PPI_ENV: &str = "AURORA_DISPLAY_PPI";
+/// AYN Odin 3 6" 1080p OLED (~367 PPI) -> 150% logical scaling (1280x720)
+/// while Sway keeps physical `scale 1` for 1:1 game direct scanout.
+const ODIN3_PANEL_PPI: &str = "367";
+/// Fallback restore delay when a game window closes while its launch scope
+/// still has live child processes.
+#[allow(dead_code)]
+pub(crate) const FALLBACK_RESTORE_DELAY: Duration = Duration::from_millis(150);
+
+/// Skip the 150 ms `RESTORE_DELAY` when the launched game scope has already
+/// exited cleanly (`scope_populated == Some(false)` or `!scope_open`),
+/// making return to Aurora Home instant.
+#[allow(dead_code)]
+pub(crate) const fn restore_delay_for_scope(scope_populated: Option<bool>, scope_open: bool) -> Duration {
+    if matches!(scope_populated, Some(false)) || !scope_open {
+        Duration::ZERO
+    } else {
+        FALLBACK_RESTORE_DELAY
+    }
+}
+
+fn display_ppi_env(headless: bool, value: Option<&OsStr>) -> Option<std::ffi::OsString> {
+    if headless {
+        return None;
+    }
+    match value {
+        Some(existing) if !existing.is_empty() => Some(existing.to_os_string()),
+        _ => Some(std::ffi::OsString::from(ODIN3_PANEL_PPI)),
+    }
+}
+
+fn apply_display_scale_handoff(cmd: &mut Command, headless: bool, value: Option<&OsStr>) {
+    if let Some(ppi) = display_ppi_env(headless, value) {
+        cmd.env(DISPLAY_PPI_ENV, ppi);
+    } else {
+        cmd.env_remove(DISPLAY_PPI_ENV);
+    }
+}
 
 fn drm_default_enabled(headless: bool, value: Option<&OsStr>) -> bool {
     if headless {
@@ -490,6 +528,7 @@ async fn run_once(
             .env_remove("QT_IM_MODULE")
             .env_remove("GTK_IM_MODULE");
         apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
+        apply_display_scale_handoff(&mut client, settings.headless, env::var_os(DISPLAY_PPI_ENV).as_deref());
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);
         }
@@ -668,5 +707,36 @@ mod tests {
             let cfg = Settings::parse(&args).unwrap().config();
             assert!(cfg.contains("bindsym --no-repeat F12 nop aurora-screenshot\n"), "{cfg}");
         }
+    }
+
+    #[test]
+    fn zero_delay_restore_skips_150ms_wait_when_game_scope_has_exited() {
+        assert_eq!(restore_delay_for_scope(Some(false), true), Duration::ZERO);
+        assert_eq!(restore_delay_for_scope(Some(false), false), Duration::ZERO);
+        assert_eq!(restore_delay_for_scope(None, false), Duration::ZERO);
+        assert_eq!(restore_delay_for_scope(Some(true), false), Duration::ZERO);
+        assert_eq!(restore_delay_for_scope(Some(true), true), FALLBACK_RESTORE_DELAY);
+        assert_eq!(restore_delay_for_scope(None, true), FALLBACK_RESTORE_DELAY);
+    }
+
+    #[test]
+    fn drm_hands_off_odin3_150_percent_dpi_while_sway_keeps_physical_scale_1() {
+        let cfg = Settings::parse(&["--drm"]).unwrap().config();
+        assert!(cfg.contains("DSI-1 mode 1080x1920@120Hz transform 90 scale 1\n"));
+        assert!(!command_toggles_dpms(&cfg));
+
+        let env_entry = |headless, value| {
+            let mut cmd = Command::new("launch-aurora");
+            apply_display_scale_handoff(&mut cmd, headless, value);
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new(DISPLAY_PPI_ENV))
+                .map(|(_, v)| v.map(OsStr::to_os_string))
+        };
+        assert_eq!(env_entry(false, None), Some(Some(OsStr::new("367").to_os_string())));
+        assert_eq!(env_entry(false, Some(OsStr::new(""))), Some(Some(OsStr::new("367").to_os_string())));
+        assert_eq!(env_entry(false, Some(OsStr::new("300"))), Some(Some(OsStr::new("300").to_os_string())));
+        assert_eq!(env_entry(true, None), Some(None));
+        assert_eq!(env_entry(true, Some(OsStr::new("367"))), Some(None));
     }
 }

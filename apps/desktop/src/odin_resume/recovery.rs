@@ -29,6 +29,26 @@ pub(crate) const MAX_RECONNECT_RETRIES: usize = 5;
 /// Non-blocking route poll cadence (matches `odin_boot_net::CHECK`).
 pub(crate) const ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Fast initial post-wake probe cadence (`100 ms × 3`) immediately following
+/// the `t = 0` probe on `PrepareForSleep(false)` before stepping to 250 ms.
+pub(crate) const FAST_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Number of fast `100 ms` probe intervals before stepping to the steady 250 ms cadence.
+pub(crate) const FAST_PROBE_COUNT: usize = 3;
+
+/// Compute the next post-wake probe wait after `completed_probes` probes have run:
+/// probes 1..=3 wait `100 ms`, then subsequent probes step to `steady` (`250 ms`).
+pub(crate) const fn fast_then_steady_interval(
+    completed_probes: usize,
+    steady: Duration,
+) -> Duration {
+    if completed_probes <= FAST_PROBE_COUNT {
+        FAST_PROBE_INTERVAL
+    } else {
+        steady
+    }
+}
+
 /// Quiet settle window when Steam still reports `Link::Online` immediately on wake
 /// (gives a stale TCP socket a brief window to drop without firing an error toast).
 pub(crate) const ONLINE_SETTLE_GRACE: Duration = Duration::from_secs(4);
@@ -742,6 +762,7 @@ struct ReconnectGrace {
     deadline: Instant,
     settle_deadline: Instant,
     next_action_at: Instant,
+    route_probes: usize,
     seen_route: bool,
     route_settled: bool,
     saw_disconnect: bool,
@@ -773,7 +794,8 @@ impl ReconnectGrace {
         Self {
             deadline: now + budget,
             settle_deadline: now + settle_grace.min(budget),
-            next_action_at: now + ROUTE_POLL_INTERVAL,
+            next_action_at: now,
+            route_probes: 0,
             seen_route: false,
             route_settled: false,
             saw_disconnect: already_disconnected,
@@ -831,11 +853,13 @@ impl ReconnectGrace {
 
         if !self.route_settled {
             let ready = route_ready();
+            self.route_probes += 1;
             if ready && self.seen_route {
                 self.route_settled = true;
             } else {
                 self.seen_route = ready;
-                self.next_action_at = now + ROUTE_POLL_INTERVAL;
+                self.next_action_at =
+                    now + fast_then_steady_interval(self.route_probes, ROUTE_POLL_INTERVAL);
                 return ReconnectStep::Wait(
                     self.next_action_at
                         .min(self.deadline)
@@ -845,9 +869,11 @@ impl ReconnectGrace {
         } else if !route_ready() {
             // Route disappeared again between retries; wait for it to re-settle
             // without burning a retry slot (still bounded by `self.deadline`).
+            self.route_probes += 1;
             self.route_settled = false;
             self.seen_route = false;
-            self.next_action_at = now + ROUTE_POLL_INTERVAL;
+            self.next_action_at =
+                now + fast_then_steady_interval(self.route_probes, ROUTE_POLL_INTERVAL);
             return ReconnectStep::Wait(
                 self.next_action_at
                     .min(self.deadline)
@@ -920,7 +946,8 @@ impl DisplayWakeReconciler {
 
         let sample = probe();
         self.probes += 1;
-        self.next_probe_at = now + DISPLAY_VERIFY_INTERVAL;
+        self.next_probe_at =
+            now + fast_then_steady_interval(self.probes, DISPLAY_VERIFY_INTERVAL);
 
         if !sample.compositor_connected
             || !sample.drm_connector_ready
@@ -1009,6 +1036,7 @@ struct AudioWakeReconciler {
     external_grace_until: Instant,
     deadline: Instant,
     next_probe_at: Instant,
+    probes: usize,
     attempts: usize,
 }
 
@@ -1021,6 +1049,7 @@ impl AudioWakeReconciler {
             external_grace_until: now + AUDIO_EXTERNAL_RECONNECT_GRACE.min(AUDIO_SETTLE_BUDGET),
             deadline: now + AUDIO_SETTLE_BUDGET,
             next_probe_at: now,
+            probes: 0,
             attempts: 0,
         }
     }
@@ -1057,7 +1086,8 @@ impl AudioWakeReconciler {
         if observed_epoch != self.pre_sleep_epoch {
             self.reenumeration_detected = true;
         }
-        self.next_probe_at = now + AUDIO_POLL_INTERVAL;
+        self.probes += 1;
+        self.next_probe_at = now + fast_then_steady_interval(self.probes, AUDIO_POLL_INTERVAL);
         if !sample.pipewire_connected {
             return (
                 AudioWakeStep::Wait(
@@ -1329,6 +1359,7 @@ struct PadRebindReconciler {
     last_bindings: Vec<PadSlotBinding>,
     deadline: Instant,
     next_probe_at: Instant,
+    probes: usize,
     attempts: usize,
 }
 
@@ -1339,6 +1370,7 @@ impl PadRebindReconciler {
             last_bindings: Vec::new(),
             deadline: now + PAD_REBIND_BUDGET,
             next_probe_at: now,
+            probes: 0,
             attempts: 0,
         }
     }
@@ -1364,7 +1396,8 @@ impl PadRebindReconciler {
         }
 
         let sample = observed();
-        self.next_probe_at = now + PAD_POLL_INTERVAL;
+        self.probes += 1;
+        self.next_probe_at = now + fast_then_steady_interval(self.probes, PAD_POLL_INTERVAL);
         let bindings = assign_pad_slots(&self.pre_sleep_bindings, &sample);
         self.last_bindings = bindings.clone();
 
@@ -2298,27 +2331,33 @@ mod tests {
         assert!(wake.reconnect_grace_started);
         assert!(recovery.network_popups_paused());
 
-        // Early tick before first 250ms poll interval must not invoke route probe.
+        // Immediate t = 0 probe: route still down -> waits 100ms fast cadence.
         assert_eq!(
-            recovery.tick_reconnect(start, || panic!("early route probe"), false, true, false),
-            Some(ReconnectTick::Wait(ROUTE_POLL_INTERVAL))
+            recovery.tick_reconnect(start, || false, false, true, false),
+            Some(ReconnectTick::Wait(FAST_PROBE_INTERVAL))
         );
 
-        // Route still down at +250ms.
+        // Early tick before 100ms fast interval must not invoke route probe.
         assert_eq!(
-            recovery.tick_reconnect(start + ROUTE_POLL_INTERVAL, || false, false, true, false),
-            Some(ReconnectTick::Wait(ROUTE_POLL_INTERVAL))
+            recovery.tick_reconnect(
+                start + Duration::from_millis(50),
+                || panic!("early route probe"),
+                false,
+                true,
+                false,
+            ),
+            Some(ReconnectTick::Wait(Duration::from_millis(50)))
         );
 
-        // Route comes up at +500ms -> requires two consecutive ready ticks to settle.
+        // Route comes up at +100ms -> requires two consecutive ready ticks to settle.
         assert_eq!(
-            recovery.tick_reconnect(start + ROUTE_POLL_INTERVAL * 2, || true, false, true, false),
-            Some(ReconnectTick::Wait(ROUTE_POLL_INTERVAL))
+            recovery.tick_reconnect(start + FAST_PROBE_INTERVAL, || true, false, true, false),
+            Some(ReconnectTick::Wait(FAST_PROBE_INTERVAL))
         );
 
-        // Route settled at +750ms -> triggers attempt 1 with 1500ms backoff.
+        // Route settled at +200ms -> triggers attempt 1 with 1500ms backoff.
         assert_eq!(
-            recovery.tick_reconnect(start + ROUTE_POLL_INTERVAL * 3, || true, false, true, false),
+            recovery.tick_reconnect(start + FAST_PROBE_INTERVAL * 2, || true, false, true, false),
             Some(ReconnectTick::TriggerReconnect {
                 attempt: 1,
                 next_wait: Duration::from_millis(1500),
@@ -2670,25 +2709,25 @@ mod tests {
             }
         );
 
-        // Compositor still reconnecting at t1 -> bounded wait, no busy loop, no DPMS.
+        // Compositor still reconnecting at t1 -> immediate t=0 probe + 100ms fast wait, no busy loop, no DPMS.
         assert_eq!(
             recovery.tick_display_reconciliation(t1, || CompositorWakeProbe {
                 compositor_connected: false,
                 ..ready_aurora
             }),
-            Some(DisplayWakeStep::Wait(DISPLAY_VERIFY_INTERVAL))
+            Some(DisplayWakeStep::Wait(FAST_PROBE_INTERVAL))
         );
-        // Too-early tick before 250ms must not probe again.
+        // Too-early tick before 100ms must not probe again.
         assert_eq!(
             recovery.tick_display_reconciliation(
                 t1 + Duration::from_millis(50),
                 || panic!("display probe must not busy-loop"),
             ),
-            Some(DisplayWakeStep::Wait(Duration::from_millis(200)))
+            Some(DisplayWakeStep::Wait(Duration::from_millis(50)))
         );
-        // At +250ms compositor is up, but Aurora lost fullscreen and has a duplicate -> single restore.
+        // At +100ms compositor is up, but Aurora lost fullscreen and has a duplicate -> single restore.
         assert_eq!(
-            recovery.tick_display_reconciliation(t1 + DISPLAY_VERIFY_INTERVAL, || CompositorWakeProbe {
+            recovery.tick_display_reconciliation(t1 + FAST_PROBE_INTERVAL, || CompositorWakeProbe {
                 aurora_focused: false,
                 aurora_fullscreen: false,
                 duplicate_fullscreen_windows: true,
@@ -2699,9 +2738,9 @@ mod tests {
                 deduplicate_fullscreen: true,
             })
         );
-        // At +500ms Aurora is focused & fullscreen cleanly -> settled.
+        // At +200ms Aurora is focused & fullscreen cleanly -> settled.
         assert_eq!(
-            recovery.tick_display_reconciliation(t1 + DISPLAY_VERIFY_INTERVAL * 2, || ready_aurora),
+            recovery.tick_display_reconciliation(t1 + FAST_PROBE_INTERVAL * 2, || ready_aurora),
             Some(DisplayWakeStep::Settled {
                 ownership: DisplayOwnership::AuroraBigPicture {
                     preserve_fullscreen: true,
@@ -2982,13 +3021,13 @@ mod tests {
                 default_sink: Some(dummy.clone()),
                 available_sinks: vec![dummy.clone(), speaker(12)],
             }),
-            Some(AudioWakeStep::Wait(AUDIO_POLL_INTERVAL))
+            Some(AudioWakeStep::Wait(FAST_PROBE_INTERVAL))
         );
         assert!(recovery.audio_reenumeration_detected());
 
-        // At +250ms BT sink re-appears with new node_id 77 while default is still internal speaker.
+        // At +100ms BT sink re-appears with new node_id 77 while default is still internal speaker.
         assert_eq!(
-            recovery.tick_audio_reconciliation(start + AUDIO_POLL_INTERVAL, || AudioWakeProbe {
+            recovery.tick_audio_reconciliation(start + FAST_PROBE_INTERVAL, || AudioWakeProbe {
                 pipewire_connected: true,
                 enumeration_epoch: 12,
                 default_sink: Some(speaker(12)),
@@ -2998,13 +3037,13 @@ mod tests {
                 node_id: 77,
                 name: "bluez_output.AA_BB_CC".into(),
                 reason: AudioSwitchReason::PreferredSinkReenumerated,
-                next_wait: AUDIO_POLL_INTERVAL,
+                next_wait: FAST_PROBE_INTERVAL,
             })
         );
 
-        // At +500ms default sink is confirmed on node 77 -> settled cleanly.
+        // At +200ms default sink is confirmed on node 77 -> settled cleanly.
         assert_eq!(
-            recovery.tick_audio_reconciliation(start + AUDIO_POLL_INTERVAL * 2, || AudioWakeProbe {
+            recovery.tick_audio_reconciliation(start + FAST_PROBE_INTERVAL * 2, || AudioWakeProbe {
                 pipewire_connected: true,
                 enumeration_epoch: 12,
                 default_sink: Some(bt(77)),
@@ -3033,7 +3072,7 @@ mod tests {
                 node_id: 14,
                 name: "alsa_output.sm8750.speaker".into(),
                 reason: AudioSwitchReason::FallbackFromNullOrMissingSink,
-                next_wait: AUDIO_POLL_INTERVAL,
+                next_wait: FAST_PROBE_INTERVAL,
             })
         );
 
@@ -3251,17 +3290,17 @@ mod tests {
             DownloadWakeAction::WaitForNetwork
         );
 
-        // Route comes up after 2 consecutive 250ms polls -> triggers reconnect -> resolves online.
+        // Route comes up after immediate t=0 probe + 2 consecutive 100ms polls -> triggers reconnect -> resolves online.
         assert_eq!(
-            recovery.tick_reconnect(start + ROUTE_POLL_INTERVAL, || false, false, true, false),
-            Some(ReconnectTick::Wait(ROUTE_POLL_INTERVAL))
+            recovery.tick_reconnect(start, || false, false, true, false),
+            Some(ReconnectTick::Wait(FAST_PROBE_INTERVAL))
         );
         assert_eq!(
-            recovery.tick_reconnect(start + ROUTE_POLL_INTERVAL * 2, || true, false, true, false),
-            Some(ReconnectTick::Wait(ROUTE_POLL_INTERVAL))
+            recovery.tick_reconnect(start + FAST_PROBE_INTERVAL, || true, false, true, false),
+            Some(ReconnectTick::Wait(FAST_PROBE_INTERVAL))
         );
         assert!(matches!(
-            recovery.tick_reconnect(start + ROUTE_POLL_INTERVAL * 3, || true, false, true, false),
+            recovery.tick_reconnect(start + FAST_PROBE_INTERVAL * 2, || true, false, true, false),
             Some(ReconnectTick::TriggerReconnect { attempt: 1, .. })
         ));
         assert_eq!(
@@ -3333,6 +3372,103 @@ mod tests {
         assert_eq!(recovery.download_queue()[0].verified_chunks, 610);
         assert_eq!(recovery.download_queue()[0].verified_bytes, 610_000_000);
         assert_eq!(recovery.download_queue()[0].in_flight_unverified_chunks, 0);
+        assert_eq!(recovery.dpms_toggles(), 0);
+    }
+
+    #[test]
+    fn resume_probes_run_immediately_at_t0_then_100ms_x3_before_stepping_to_250ms() {
+        let start = Instant::now();
+        let mut recovery = Recovery::default();
+        let home_online = big_picture_state(None, true);
+        recovery.observe_connected_pads(&[PadDeviceSnapshot {
+            device_id: "inputplumber-virtual-0".into(),
+            transport: PadTransport::InputPlumber,
+            connected: true,
+        }]);
+        recovery.on_prepare_for_sleep(home_online.as_snapshot());
+
+        let mut wake_offline = home_online;
+        wake_offline.is_online = false;
+        wake_offline.is_reconnecting = true;
+        let wake = recovery.on_wake(start, wake_offline, false);
+        assert!(!wake.display.allow_dpms_toggle);
+
+        // Route, display, audio, and pad probes all fire immediately at t = 0,
+        // wait 100 ms for the first 3 intervals, then step to 250 ms.
+        let expected = [
+            FAST_PROBE_INTERVAL,
+            FAST_PROBE_INTERVAL,
+            FAST_PROBE_INTERVAL,
+            ROUTE_POLL_INTERVAL,
+            ROUTE_POLL_INTERVAL,
+        ];
+
+        let mut t_route = start;
+        let mut route_waits = Vec::new();
+        for _ in 0..expected.len() {
+            let Some(ReconnectTick::Wait(d)) =
+                recovery.tick_reconnect(t_route, || false, false, true, false)
+            else {
+                panic!("expected route Wait");
+            };
+            route_waits.push(d);
+            t_route += d;
+        }
+        assert_eq!(route_waits, expected);
+
+        let mut t_disp = start;
+        let mut disp_waits = Vec::new();
+        for _ in 0..expected.len() {
+            let Some(DisplayWakeStep::Wait(d)) =
+                recovery.tick_display_reconciliation(t_disp, || CompositorWakeProbe {
+                    compositor_connected: false,
+                    drm_connector_ready: false,
+                    active_output_powered: false,
+                    direct_scanout_eligible: false,
+                    aurora_focused: false,
+                    aurora_fullscreen: false,
+                    duplicate_fullscreen_windows: false,
+                })
+            else {
+                panic!("expected display Wait");
+            };
+            disp_waits.push(d);
+            t_disp += d;
+        }
+        assert_eq!(disp_waits, expected);
+
+        let mut t_audio = start;
+        let mut audio_waits = Vec::new();
+        for _ in 0..expected.len() {
+            let Some(AudioWakeStep::Wait(d)) =
+                recovery.tick_audio_reconciliation(t_audio, || AudioWakeProbe {
+                    pipewire_connected: false,
+                    enumeration_epoch: 0,
+                    default_sink: None,
+                    available_sinks: Vec::new(),
+                })
+            else {
+                panic!("expected audio Wait");
+            };
+            audio_waits.push(d);
+            t_audio += d;
+        }
+        assert_eq!(audio_waits, expected);
+
+        let mut t_pad = start;
+        let mut pad_waits = Vec::new();
+        for _ in 0..expected.len() {
+            let step = recovery
+                .tick_pad_rebind(t_pad, false, false, Vec::new)
+                .expect("expected pad step");
+            let d = match step {
+                PadRebindStep::Rebind { next_wait, .. } | PadRebindStep::Wait(next_wait) => next_wait,
+                other => panic!("unexpected pad step: {other:?}"),
+            };
+            pad_waits.push(d);
+            t_pad += d;
+        }
+        assert_eq!(pad_waits, expected);
         assert_eq!(recovery.dpms_toggles(), 0);
     }
 }
