@@ -139,6 +139,7 @@ pub(super) struct Watch<F> {
     mapped: HashMap<u64, Mapped>,
     returning: Option<View>,
     launcher_focused: bool,
+    last_steam_handoff: Option<View>,
     // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
     // tests inject a lease so the event loop and restore policy can run
     // without systemd or compositor access.
@@ -156,11 +157,16 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             mapped: HashMap::new(),
             returning: None,
             launcher_focused: false,
+            last_steam_handoff: None,
             #[cfg(test)]
             pin_override: None,
             #[cfg(test)]
             fixture_launcher: false,
         }
+    }
+
+    pub(super) fn has_mapped_games(&self) -> bool {
+        !self.mapped.is_empty()
     }
 
     /// Only a new mapping or a fullscreen transition during that mapping's
@@ -196,6 +202,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 }
                 let Some(process) = (self.identify)(view.pid) else {
                     if window["shell"] == "xwayland"
+                        && window["fullscreen_mode"] != 1
+                        && self.last_steam_handoff != Some(view)
                         && is_steam_handoff_class(window)
                         && !is_placeholder_surface(window)
                     {
@@ -203,6 +211,10 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     }
                     return None;
                 };
+                let is_fullscreen = window["fullscreen_mode"] == 1;
+                if is_fullscreen {
+                    self.launcher_focused = false;
+                }
                 let covered = self
                     .mapped
                     .values()
@@ -214,15 +226,16 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         view,
                         process,
                         mapped: now,
-                        fullscreen: false,
-                        ever_fullscreen: false,
+                        fullscreen: is_fullscreen,
+                        ever_fullscreen: is_fullscreen,
                         covered,
                         corrected: false,
                         split_spent: false,
-                        xwayland_promoted: false,
+                        xwayland_promoted: is_fullscreen,
                     },
                 );
-                if self.mapped.len() == 1
+                if !is_fullscreen
+                    && self.mapped.len() == 1
                     && window["shell"] == "xwayland"
                     && let Some(only) = self.mapped.get(&view.id)
                     && !only.process.console
@@ -242,7 +255,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     return Some(Reason::XwaylandGame { game: view });
                 }
                 if self.mapped.is_empty()
+                    && self.last_steam_handoff != Some(view)
                     && window["shell"] == "xwayland"
+                    && window["fullscreen_mode"] != 1
                     && is_steam_handoff_class(window)
                     && !is_placeholder_surface(window)
                 {
@@ -252,6 +267,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             }
             "title" => {
                 if self.mapped.is_empty()
+                    && self.last_steam_handoff != Some(view)
                     && window["shell"] == "xwayland"
                     && window["fullscreen_mode"] == 0
                     && is_steam_handoff_class(window)
@@ -263,14 +279,22 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             }
             "focus" => {
                 let from_launcher = std::mem::take(&mut self.launcher_focused);
-                if from_launcher
-                    && window["fullscreen_mode"] == 0
-                    && let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
-                    && !w.process.console
-                    && w.ever_fullscreen
-                {
-                    w.fullscreen = false;
-                    return Some(Reason::RefocusGame { game: view });
+                if from_launcher && window["fullscreen_mode"] == 0 {
+                    if let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
+                        && !w.process.console
+                        && w.ever_fullscreen
+                    {
+                        w.fullscreen = false;
+                        return Some(Reason::RefocusGame { game: view });
+                    }
+                    if self.mapped.is_empty()
+                        && self.last_steam_handoff == Some(view)
+                        && window["shell"] == "xwayland"
+                        && is_steam_handoff_class(window)
+                        && !is_placeholder_surface(window)
+                    {
+                        return Some(Reason::SteamHandoffGame { game: view });
+                    }
                 }
                 return None;
             }
@@ -280,6 +304,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     previous.fullscreen = true;
                     previous.ever_fullscreen = true;
                     previous.xwayland_promoted = true;
+                    self.launcher_focused = false;
                     self.returning = None;
                     // Once the interrupted game has recovered, closing its
                     // old companion must not undo a later user resize.
@@ -295,6 +320,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 }
             }
             "close" => {
+                if self.last_steam_handoff == Some(view) {
+                    self.last_steam_handoff = None;
+                }
                 let old = self.mapped.remove(&view.id).filter(|w| w.view == view)?;
                 let mut rest = self.mapped.values();
                 let game = rest.next()?;
@@ -594,7 +622,10 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.xwayland_promoted = true;
                 }
             }
-            Reason::Return { .. } | Reason::RefocusGame { .. } | Reason::SteamHandoffGame { .. } => {}
+            Reason::SteamHandoffGame { game } => {
+                self.last_steam_handoff = Some(game);
+            }
+            Reason::Return { .. } | Reason::RefocusGame { .. } => {}
         }
     }
 }
@@ -732,3 +763,100 @@ pub(super) mod split;
 #[cfg(test)]
 #[path = "focus/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+    use serde_json::json;
+
+    const APP: u32 = 57;
+    const LAUNCHER: View = View { id: 7, pid: APP };
+    const GAME: View = View { id: 216, pid: 201 };
+
+    fn game_process(pid: u32) -> Option<Process> {
+        (pid == GAME.pid).then(|| Process {
+            scope: "app.slice/app-aurora-game42-57.scope".to_string(),
+            started: pid as u64,
+            console: false,
+        })
+    }
+
+    #[test]
+    fn rapid_launch_overlay_resume_and_sigkill_tracks_foreground_state() {
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, game_process);
+
+        // Rapid launch where Sway already applied fullscreen_mode=1 on "new".
+        let new_fs = json!({
+            "change": "new",
+            "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 1}
+        });
+        assert_eq!(watch.event(&new_fs, now), None);
+        assert!(watch.has_mapped_games());
+
+        // Overlay opens -> launcher gains focus.
+        let focus_launcher = json!({
+            "change": "focus",
+            "container": {"id": LAUNCHER.id, "pid": LAUNCHER.pid, "fullscreen_mode": 0}
+        });
+        assert_eq!(watch.event(&focus_launcher, now), None);
+
+        // Resume game -> RefocusGame triggers once; duplicate focus is ignored.
+        let focus_game = json!({
+            "change": "focus",
+            "container": {"id": GAME.id, "pid": GAME.pid, "fullscreen_mode": 0}
+        });
+        assert_eq!(watch.event(&focus_game, now), Some(Reason::RefocusGame { game: GAME }));
+        assert_eq!(watch.event(&focus_game, now), None);
+
+        // Game exits abruptly (SIGKILL): mapped table drains cleanly.
+        let close_game = json!({
+            "change": "close",
+            "container": {"id": GAME.id, "pid": GAME.pid, "fullscreen_mode": 0}
+        });
+        assert_eq!(watch.event(&close_game, now), None);
+        assert!(!watch.has_mapped_games());
+    }
+
+    #[test]
+    fn steam_handoff_deduplicates_title_and_floating_bursts_and_recovers_on_refocus() {
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, |_| None);
+        let handoff_event = |change: &str, mode: u8| {
+            json!({
+                "change": change,
+                "container": {
+                    "id": GAME.id,
+                    "pid": GAME.pid,
+                    "shell": "xwayland",
+                    "fullscreen_mode": mode,
+                    "window_properties": {"class": "steam_app_553420"},
+                    "rect": {"width": 1920, "height": 1080},
+                    "geometry": {"width": 1920, "height": 1080}
+                }
+            })
+        };
+
+        // Initial promotion triggers once.
+        let reason = Reason::SteamHandoffGame { game: GAME };
+        assert_eq!(watch.event(&handoff_event("new", 0), now), Some(reason));
+        watch.consume(reason);
+
+        // Subsequent title/floating bursts must not flood IPC.
+        assert_eq!(watch.event(&handoff_event("title", 0), now), None);
+        assert_eq!(watch.event(&handoff_event("floating", 0), now), None);
+
+        // Switching to Aurora and back to the handoff game re-triggers promotion once.
+        let focus_launcher = json!({
+            "change": "focus",
+            "container": {"id": LAUNCHER.id, "pid": LAUNCHER.pid, "fullscreen_mode": 0}
+        });
+        assert_eq!(watch.event(&focus_launcher, now), None);
+        assert_eq!(watch.event(&handoff_event("focus", 0), now), Some(reason));
+        assert_eq!(watch.event(&handoff_event("focus", 0), now), None);
+
+        // Closing clears handoff state so a fresh launch can promote again.
+        assert_eq!(watch.event(&handoff_event("close", 0), now), None);
+        assert_eq!(watch.event(&handoff_event("new", 0), now), Some(reason));
+    }
+}

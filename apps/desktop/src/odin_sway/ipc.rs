@@ -33,6 +33,40 @@ const RESTORE_DELAY: Duration = Duration::from_millis(20);
 #[cfg(not(test))]
 const RESTORE_DELAY: Duration = Duration::from_millis(150);
 const ACTION_TIMEOUT: Duration = Duration::from_millis(800);
+#[cfg(target_os = "linux")]
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+#[cfg(not(test))]
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(400);
+#[cfg(test)]
+const IPC_READ_TIMEOUT: Duration = Duration::from_millis(300);
+#[cfg(not(test))]
+const IPC_READ_TIMEOUT: Duration = Duration::from_millis(600);
+#[cfg(test)]
+const REFOCUS_DEDUPE_WINDOW: Duration = Duration::from_millis(120);
+#[cfg(not(test))]
+const REFOCUS_DEDUPE_WINDOW: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct RefocusDedupe {
+    last: Option<(View, Instant)>,
+}
+
+impl RefocusDedupe {
+    fn is_duplicate(&self, target: View, now: Instant) -> bool {
+        self.last
+            .is_some_and(|(view, at)| view == target && now.saturating_duration_since(at) < REFOCUS_DEDUPE_WINDOW)
+    }
+
+    fn record(&mut self, target: View, now: Instant) {
+        self.last = Some((target, now));
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -64,7 +98,7 @@ enum RestoreFlow {
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 
-async fn recv<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u32, Value)> {
+async fn recv_header<S: AsyncRead + Unpin>(s: &mut S) -> Result<(usize, u32)> {
     let mut header = [0; 14];
     s.read_exact(&mut header).await?;
     if &header[..6] != MAGIC {
@@ -75,23 +109,57 @@ async fn recv<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u32, Value)> {
     if len > 2 * 1024 * 1024 {
         return Err("unexpected IPC payload size".into());
     }
-    let mut body = vec![0; len];
-    s.read_exact(&mut body).await?;
-    Ok((kind, serde_json::from_slice(&body)?))
+    Ok((len, kind))
 }
 
-async fn request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, kind: u32, body: &str) -> Result<Value> {
+async fn recv_body<S: AsyncRead + Unpin>(s: &mut S, len: usize) -> Result<Value> {
+    let mut body = vec![0; len];
+    s.read_exact(&mut body).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+async fn recv<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u32, Value)> {
+    let (len, kind) = recv_header(s).await?;
+    Ok((kind, recv_body(s, len).await?))
+}
+
+async fn recv_event<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u32, Value)> {
+    let (len, kind) = recv_header(s).await?;
+    let value = tokio::time::timeout(IPC_READ_TIMEOUT, recv_body(s, len))
+        .await
+        .map_err(|_| "Sway IPC event payload read timed out")??;
+    Ok((kind, value))
+}
+
+async fn request_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    kind: u32,
+    body: &str,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Value> {
     let mut bytes = Vec::with_capacity(14 + body.len());
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&u32::try_from(body.len())?.to_ne_bytes());
     bytes.extend_from_slice(&kind.to_ne_bytes());
     bytes.extend_from_slice(body.as_bytes());
-    s.write_all(&bytes).await?;
-    let (response, value) = recv(s).await?;
+    tokio::time::timeout(write_timeout, async {
+        s.write_all(&bytes).await?;
+        s.flush().await
+    })
+    .await
+    .map_err(|_| "Sway IPC write timed out")??;
+    let (response, value) = tokio::time::timeout(read_timeout, recv(s))
+        .await
+        .map_err(|_| "Sway IPC read timed out")??;
     if response != kind {
         return Err("unexpected IPC response".into());
     }
     Ok(value)
+}
+
+async fn request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, kind: u32, body: &str) -> Result<Value> {
+    request_with_timeout(s, kind, body, IPC_WRITE_TIMEOUT, IPC_READ_TIMEOUT).await
 }
 
 async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, cmd: &str) -> Result<Value> {
@@ -124,8 +192,12 @@ impl<S> Events<S> {
 #[cfg(target_os = "linux")]
 impl Events<UnixStream> {
     pub(super) async fn connect(path: &str, pid: u32) -> Result<Self> {
-        let mut stream = UnixStream::connect(path).await?;
-        let commands = UnixStream::connect(path).await?;
+        let mut stream = tokio::time::timeout(IPC_CONNECT_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| "Sway IPC event socket connect timed out")??;
+        let commands = tokio::time::timeout(IPC_CONNECT_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| "Sway IPC command socket connect timed out")??;
         for fd in [&stream, &commands] {
             let cred = fd.peer_cred()?;
             // SAFETY: geteuid has no preconditions.
@@ -180,10 +252,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
         let mut pending: Option<(tokio::time::Instant, Action)> = None;
         let mut parked: Option<Lease> = None;
         let mut restore: Option<Restore> = None;
+        let mut launcher_dedupe = RefocusDedupe::default();
+        let mut launcher_restore_pending = false;
         loop {
-            // recv() uses read_exact. Keep the partially read frame across
+            // recv_event() uses read_exact. Keep the partially read frame across
             // timer firings instead of losing bytes to select cancellation.
-            let packet = recv(&mut self.stream);
+            let packet = recv_event(&mut self.stream);
             tokio::pin!(packet);
             let (kind, event) = loop {
                 let Some((deadline, reason)) = pending else {
@@ -250,7 +324,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                                     event["change"].as_str(),
                                     Some("focus" | "init" | "empty" | "move" | "rename")
                                 ));
-                        if relevant {
+                        if relevant && !matches!(pending, Some((_, Action::Restore))) {
                             pending = Some((tokio::time::Instant::now(), Action::Restore));
                         }
                     } else if kind == OUTPUT
@@ -270,11 +344,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     }
                 }
                 if kind == OUTPUT && pending.is_none() {
-                    let tree = window_tree(&mut self.commands).await?;
-                    if let Some(id) = restore_target(&tree, pid, watch.launcher_app_id())
-                        && !fullscreen(&mut self.commands, View { id, pid }).await?
-                    {
-                        eprintln!("aurora-sway: launcher no longer eligible after output wake");
+                    let restored = tokio::time::timeout(
+                        ACTION_TIMEOUT,
+                        restore_launcher_if_needed(
+                            &mut self.commands,
+                            pid,
+                            watch.launcher_app_id(),
+                            &mut launcher_dedupe,
+                            Instant::now(),
+                            "aurora-sway: launcher no longer eligible after output wake",
+                        ),
+                    )
+                    .await
+                    .map_err(|_| "Sway IPC launcher restore timed out")??;
+                    if restored {
+                        launcher_restore_pending = false;
                     }
                 }
                 continue;
@@ -294,7 +378,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     // The user may have returned to the launcher's workspace,
                     // or another window may have appeared or closed. Re-read
                     // the tree instead of interpreting each event.
-                    pending = Some((tokio::time::Instant::now(), Action::Restore));
+                    if matches!(
+                        event["change"].as_str(),
+                        Some("close" | "new" | "focus" | "fullscreen_mode" | "floating" | "move")
+                    ) && !matches!(pending, Some((_, Action::Restore)))
+                    {
+                        pending = Some((tokio::time::Instant::now(), Action::Restore));
+                    }
                 } else if close && view == Some(pair.game()) {
                     // Window destruction can precede the last process in the
                     // launch scope. Wait briefly, then watch the scope retire.
@@ -302,6 +392,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     pending = Some((tokio::time::Instant::now() + RESTORE_DELAY, Action::Restore));
                 }
                 continue;
+            }
+            if event["change"] == "new" && view.is_some_and(|v| v.pid != pid) {
+                launcher_dedupe.clear();
+                launcher_restore_pending = false;
+            } else if view.is_some_and(|v| v.pid == pid) {
+                if event["change"] == "fullscreen_mode" {
+                    if event["container"]["fullscreen_mode"] == 0 {
+                        launcher_dedupe.clear();
+                    } else if event["container"]["fullscreen_mode"] == 1 {
+                        launcher_restore_pending = false;
+                    }
+                } else if event["change"] == "focus" && matches!(pending, Some((_, Action::Focus(_)))) {
+                    pending = None;
+                }
             }
             if close || event["change"] == "new" {
                 let cancel = match pending {
@@ -332,11 +436,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                 pending = Some((tokio::time::Instant::now() + DEBOUNCE, reason));
             }
             if close {
-                let tree = window_tree(&mut self.commands).await?;
-                if let Some(id) = restore_target(&tree, pid, watch.launcher_app_id())
-                    && !fullscreen(&mut self.commands, View { id, pid }).await?
-                {
-                    eprintln!("aurora-sway: launcher no longer eligible");
+                let restored = tokio::time::timeout(
+                    ACTION_TIMEOUT,
+                    restore_launcher_if_needed(
+                        &mut self.commands,
+                        pid,
+                        watch.launcher_app_id(),
+                        &mut launcher_dedupe,
+                        now,
+                        "aurora-sway: launcher no longer eligible",
+                    ),
+                )
+                .await
+                .map_err(|_| "Sway IPC launcher restore timed out")??;
+                if restored {
+                    launcher_restore_pending = false;
+                } else if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
+                    launcher_restore_pending = true;
+                }
+            } else if launcher_restore_pending
+                && view.is_some_and(|v| v.pid == pid)
+                && event["change"] == "focus"
+                && event["container"]["fullscreen_mode"] == 0
+            {
+                let restored = tokio::time::timeout(
+                    ACTION_TIMEOUT,
+                    restore_launcher_if_needed(
+                        &mut self.commands,
+                        pid,
+                        watch.launcher_app_id(),
+                        &mut launcher_dedupe,
+                        now,
+                        "aurora-sway: launcher no longer eligible after focus return",
+                    ),
+                )
+                .await
+                .map_err(|_| "Sway IPC launcher restore timed out")??;
+                if restored {
+                    launcher_restore_pending = false;
                 }
             }
         }
@@ -459,6 +596,31 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     Ok(())
 }
 
+async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S,
+    pid: u32,
+    launcher: &str,
+    dedupe: &mut RefocusDedupe,
+    now: Instant,
+    ineligible_msg: &str,
+) -> Result<bool> {
+    let tree = window_tree(commands).await?;
+    let Some(id) = restore_target(&tree, pid, launcher) else {
+        return Ok(false);
+    };
+    let target = View { id, pid };
+    if dedupe.is_duplicate(target, now) {
+        return Ok(true);
+    }
+    if fullscreen(commands, target).await? {
+        dedupe.record(target, now);
+        Ok(true)
+    } else {
+        eprintln!("{ineligible_msg}");
+        Ok(false)
+    }
+}
+
 fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
     // A dialog or another game might still be present. Restrict restoration
     // to one focused native launcher on the active workspace.
@@ -576,5 +738,219 @@ mod tests {
                     assert!(buf.is_empty(), "must not transmit forbidden IPC command: {forbidden}");
                 }
             });
+    }
+
+    fn ipc_packet(kind: u32, v: &Value) -> Vec<u8> {
+        let raw = serde_json::to_vec(v).unwrap();
+        [
+            MAGIC.as_slice(),
+            &(raw.len() as u32).to_ne_bytes(),
+            &kind.to_ne_bytes(),
+            &raw,
+        ]
+        .concat()
+    }
+
+    async fn ipc_exchange(
+        command: &mut tokio::io::DuplexStream,
+        kind: u32,
+        want: &str,
+        response: &Value,
+    ) {
+        let mut header = [0u8; 14];
+        tokio::time::timeout(Duration::from_secs(2), command.read_exact(&mut header))
+            .await
+            .expect("timed out waiting for Sway IPC")
+            .unwrap();
+        assert_eq!(&header[..6], MAGIC);
+        assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), kind);
+        assert_eq!(u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize, want.len());
+        let mut body = vec![0u8; want.len()];
+        command.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, want.as_bytes());
+        command.write_all(&ipc_packet(kind, response)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_with_timeout_bounds_stalled_read_and_write() {
+        // Stalled read: peer accepts request bytes but never replies.
+        let (mut client, _stalled_server) = tokio::io::duplex(256);
+        let err = request_with_timeout(
+            &mut client,
+            GET_TREE,
+            "",
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("read timed out"), "unexpected error: {err}");
+
+        // Stalled write: payload exceeds duplex buffer and peer never reads.
+        let (mut client, _stalled_server) = tokio::io::duplex(16);
+        let large_body = "x".repeat(256);
+        let err = request_with_timeout(
+            &mut client,
+            RUN_COMMAND,
+            &large_body,
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("write timed out"), "unexpected error: {err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recv_event_times_out_on_stalled_payload() {
+        let (mut tx, mut rx) = tokio::io::duplex(256);
+        tx.write_all(MAGIC).await.unwrap();
+        tx.write_all(&32u32.to_ne_bytes()).await.unwrap();
+        tx.write_all(&WINDOW.to_ne_bytes()).await.unwrap();
+        let err = recv_event(&mut rx).await.unwrap_err();
+        assert!(
+            err.to_string().contains("event payload read timed out"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn refocus_dedupe_suppresses_duplicates_until_cleared_or_expired() {
+        let mut dedupe = RefocusDedupe::default();
+        let target = View { id: 7, pid: 57 };
+        let other = View { id: 8, pid: 57 };
+        let now = Instant::now();
+
+        assert!(!dedupe.is_duplicate(target, now));
+        dedupe.record(target, now);
+        assert!(dedupe.is_duplicate(target, now));
+        assert!(!dedupe.is_duplicate(other, now));
+        assert!(!dedupe.is_duplicate(target, now + REFOCUS_DEDUPE_WINDOW));
+
+        dedupe.record(target, now);
+        dedupe.clear();
+        assert!(!dedupe.is_duplicate(target, now));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn game_sigkill_with_delayed_launcher_focus_restores_and_deduplicates() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(APP, |_| None);
+
+        let unfocused_tree = json!({
+            "type": "workspace",
+            "nodes": [{
+                "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": false, "fullscreen_mode": 0
+            }]
+        });
+        let focused_tree = json!({
+            "type": "workspace",
+            "nodes": [{
+                "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": true, "fullscreen_mode": 0
+            }]
+        });
+
+        let scenario = async {
+            // Game dies via SIGKILL before Sway updates focus to Aurora.
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"close","container":{"id":216,"pid":201,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &unfocused_tree).await;
+
+            // Sway transfers focus to Aurora moments later: must restore fullscreen once.
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"focus","container":{"id":7,"pid":APP,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &focused_tree).await;
+            ipc_exchange(
+                &mut control,
+                RUN_COMMAND,
+                "[con_id=7 pid=57 tiling] fullscreen enable",
+                &json!([{"success":true}]),
+            )
+            .await;
+
+            // Companion window closes immediately after: dedupe suppresses redundant fullscreen IPC.
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"close","container":{"id":217,"pid":202,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &focused_tree).await;
+            let mut probe = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), control.read(&mut probe))
+                    .await
+                    .is_err(),
+                "must not flood duplicate fullscreen enable commands"
+            );
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(2), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn launcher_focus_cancels_pending_focus_action_without_redundant_ipc() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(APP, |_| None);
+
+        let scenario = async {
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({
+                        "change": "new",
+                        "container": {
+                            "id": 216, "pid": 201, "shell": "xwayland", "fullscreen_mode": 0,
+                            "window_properties": {"class": "steam_app_553420"},
+                            "rect": {"width": 1920, "height": 1080},
+                            "geometry": {"width": 1920, "height": 1080}
+                        }
+                    }),
+                ))
+                .await
+                .unwrap();
+            // Aurora immediately regains focus during DEBOUNCE: queued Focus action must cancel.
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"focus","container":{"id":7,"pid":APP,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            let mut probe = [0u8; 1];
+            assert!(
+                tokio::time::timeout(DEBOUNCE + Duration::from_millis(60), control.read(&mut probe))
+                    .await
+                    .is_err(),
+                "launcher focus must cancel pending Focus action before issuing GET_TREE"
+            );
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(2), scenario) => done.unwrap(),
+        }
     }
 }
