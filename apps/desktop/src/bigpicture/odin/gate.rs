@@ -59,6 +59,17 @@ impl Key {
     fn mask(self) -> u32 {
         1 << (self as u8)
     }
+
+    fn is_down(self, value: f64, held: u32) -> bool {
+        // RT picks a Pinyin candidate, then submits on the next press.
+        // Keep the current press threshold, but require the same return
+        // to neutral as the Big Picture pad before allowing another press.
+        if self == Self::R2 && held & self.mask() != 0 {
+            value > 0.20
+        } else {
+            value >= 0.5
+        }
+    }
 }
 
 /// Minimum interval between repeated `Back` (`ui_back`) activations within an
@@ -104,7 +115,7 @@ impl Gate {
         if let Some(key) = Key::from_action(action)
             && (0.0..=1.0).contains(&value)
         {
-            if value >= 0.5 {
+            if key.is_down(value, self.blocked) {
                 self.blocked |= key.mask();
             } else {
                 self.blocked &= !key.mask();
@@ -119,7 +130,7 @@ impl Gate {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Step::Ignore;
         }
-        let down = value >= 0.5;
+        let down = key.is_down(value, self.held | self.blocked);
         let mask = key.mask();
         if down && self.blocked & Key::Guide.mask() != 0 && matches!(key, Key::South | Key::East | Key::West) {
             self.blocked |= mask;
@@ -539,7 +550,7 @@ impl MultiPadRouter {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Step::Ignore;
         }
-        let down = value >= 0.5;
+        let down = key.is_down(value, self.pads[pad_idx].held);
         let mask = key.mask();
         let other_held = self.other_pads_held_mask(pad_idx);
 
@@ -657,6 +668,41 @@ mod tests {
         g.mapped();
         assert_eq!(g.deadline(), None);
     }
+
+    #[test]
+    fn held_rt_cannot_confirm_in_a_reopened_drawer_until_neutral() {
+        let t = Instant::now();
+        let mut gate = Gate::default();
+        open(&mut gate, t);
+        assert_eq!(gate.event("ui_r2", 1.0, t), Step::Key(Key::R2));
+        gate.invalidate();
+        gate.discard("ui_r2", 0.49);
+        open(&mut gate, t);
+        for value in [0.52, 0.21, 0.8, 0.20, 0.49] {
+            assert_eq!(gate.event("ui_r2", value, t), Step::Ignore);
+        }
+        assert_eq!(gate.event("ui_r2", 0.5, t), Step::Key(Key::R2));
+    }
+
+    #[test]
+    fn partially_released_rt_stays_owned_by_its_pad_until_disconnect() {
+        let t = Instant::now();
+        let mut router = MultiPadRouter::default();
+        assert!(router.connect(PadStream {
+            stream_id: "pad".into(),
+            physical_id: "builtin".into(),
+            target_kind: "native".into(),
+            builtin: true,
+        }));
+        open(router.gate_mut(), t);
+        assert_eq!(router.event("pad", "ui_r2", 0.6, t), Step::Key(Key::R2));
+        assert_eq!(router.event("pad", "ui_r2", 0.4, t), Step::Ignore);
+        assert_eq!(router.pad_held_mask("builtin"), Key::R2.mask());
+        assert_eq!(router.gate_mut().closed(t), Step::Ignore);
+        assert_eq!(router.disconnect("pad"), Step::Release);
+        assert!(router.gate().deadline().is_none());
+    }
+
     #[test]
     fn stale_ack_cannot_leave_the_controller_diverted() {
         let mut gate = Gate::default();

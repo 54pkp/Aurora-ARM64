@@ -408,19 +408,17 @@ mod tests {
         assert!(e.closed && e.draft.is_empty() && e.take_submission().is_none());
     }
 
-    #[test]
-    fn cancelling_rejected_pinyin_syllable_clears_limit_and_preserves_draft() {
+    fn composing_nihao(draft: String) -> (Editor, impl Fn(&mut Editor, OskInput, f64) -> bool) {
         let ctx = egui::Context::default();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut e = Editor::new();
         e.change(Status::Active);
         e.osk.allow_pinyin(true);
-        let expected = format!("{}！", "甲".repeat(MAX_CHARS - 2));
-        e.draft = expected.clone();
-        e.osk.caret = MAX_CHARS - 1;
+        e.osk.caret = draft.chars().count();
+        e.draft = draft;
 
-        let step = |e: &mut Editor, input, now| {
+        let step = move |e: &mut Editor, input, now| {
             let mut changed = false;
             let mut pending = Some(input);
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -446,6 +444,62 @@ mod tests {
             assert!(!step(&mut e, OskInput { confirm: true, ..Default::default() }, 1.3 + i as f64 * 0.1));
         }
         assert_eq!(e.osk.demo_composition(), Some(("nihao", 1)));
+        (e, step)
+    }
+
+    #[test]
+    fn one_rt_squeeze_selects_pinyin_without_submitting_across_frames() {
+        use super::super::{bridge, gate::{Gate, Key, Step}};
+        use std::time::Instant;
+
+        for cancel in [false, true] {
+            let t = Instant::now();
+            let mut gate = Gate::default();
+            assert_eq!(gate.event("ui_guide", 1.0, t), Step::Acquire);
+            assert_eq!(gate.event("ui_action", 1.0, t), Step::Key(Key::Keyboard));
+            gate.mapped();
+            assert_eq!(gate.event("ui_action", 0.0, t), Step::Ignore);
+            assert_eq!(gate.event("ui_guide", 0.0, t), Step::Ignore);
+
+            let (mut e, step) = composing_nihao(String::new());
+            let mut frame = |e: &mut Editor, action, value, now| {
+                let mut input = OskInput::default();
+                if let Step::Key(key) = gate.event(action, value, t) {
+                    input.handle_press(bridge::decode(key as u8, false).unwrap(), false);
+                    gate.ack();
+                }
+                step(e, input, now);
+            };
+            // A slightly uneven squeeze crosses 0.5 twice, on separate frames.
+            for (i, value) in [0.50, 0.49, 0.52, 0.21, 1.0].into_iter().enumerate() {
+                frame(&mut e, "ui_r2", value, 1.8 + i as f64 * 0.02);
+                assert_eq!(e.draft, "你好");
+                assert!(!e.osk.composing() && !e.closed && e.take_submission().is_none());
+            }
+            let finish = if cancel { "ui_back" } else { "ui_r2" };
+            if !cancel {
+                frame(&mut e, "ui_r2", 0.20, 1.9);
+            }
+            frame(&mut e, finish, 1.0, 2.0);
+            assert!(e.closed);
+            assert_eq!(e.take_submission().as_deref(), (!cancel).then_some("你好"));
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+
+            // A held trigger must not leak into the game after dismissal.
+            assert_eq!(gate.closed(t), Step::Ignore);
+            if cancel {
+                assert_eq!(gate.event("ui_back", 0.0, t), Step::Ignore);
+            }
+            assert_eq!(gate.event("ui_r2", 0.49, t), Step::Ignore);
+            assert_eq!(gate.event("ui_r2", 0.0, t), Step::Release);
+            assert!(gate.deadline().is_none());
+        }
+    }
+
+    #[test]
+    fn cancelling_rejected_pinyin_syllable_clears_limit_and_preserves_draft() {
+        let expected = format!("{}！", "甲".repeat(MAX_CHARS - 2));
+        let (mut e, step) = composing_nihao(expected.clone());
 
         // Committing "你好" exceeds MAX_CHARS: rejected and restored to preedit.
         assert!(step(&mut e, OskInput { rt: true, ..Default::default() }, 1.8));

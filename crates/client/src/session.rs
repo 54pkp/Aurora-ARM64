@@ -49,7 +49,7 @@ fn family_request(command: &Command) -> bool {
 fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
-        | Command::CancelDownload { .. } | Command::ReorderDownloads(_)
+        | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
         | Command::CancelMove { .. } | Command::CancelVerify { .. }
         | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
         | Command::BackupGame { .. } | Command::CancelBackup { .. }
@@ -95,6 +95,10 @@ fn download_commands_are_bound_to_their_original_login() {
     let old = Queued::new(Command::CancelDownload { app_id: 17 }, &inbox);
     let start = crate::download::held::ticket();
     let current = Queued::new(Command::CancelDownload { app_id: 17 }, &inbox);
+    let reviewed = Queued::new(Command::CancelReviewedDownload {
+        owner: 42, app_id: 17, expected: crate::download::held::CancelTarget::Queued { revision: 7 }, online: true,
+    }, &inbox);
+    assert!(download_action(&reviewed.command) && reviewed.issued > start);
     assert!(download_action(&old.command) && old.issued < start);
     assert!(download_action(&current.command) && current.issued > start);
     assert!(!download_action(&Command::SetAutoDownloads(true)));
@@ -3481,29 +3485,20 @@ async fn online(
                         st.restore_downloads(sink, &dl_tx);
                     }
                 }
-                Some(Command::CancelDownload { app_id }) => {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Some((id, progress)) = &st.active
-                        && *id == app_id && st.active_req.as_ref().is_some_and(|req| req.app_id == app_id)
-                        && !crate::odin_install_finish::cancel_transfer(progress)
-                    {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::CancelReviewedDownload { owner, app_id, expected, online }) => {
+                    if owner == 0 || owner != st.me || online != (st.link == Link::Online) { continue; }
+                    use std::sync::atomic::Ordering::Acquire;
+                    if st.active.as_ref().is_some_and(|(id, p)| *id == app_id && (p.ended.load(Acquire) || p.cancel.load(Acquire))) {
                         continue;
                     }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Some(req) = st.active_req.iter().chain(st.queue.iter()).find(|r| r.app_id == app_id) {
-                        st.held.dismiss(req);
-                        st.held.manual_control(app_id, false);
-                        if st.held.paused.is_some_and(|(id, _)| id == app_id) { st.held.paused = None; }
+                    let active = st.active.as_ref().map(|(id, p)| (*id, p.paused.load(Acquire)));
+                    if st.held.matches_cancel(app_id, expected, active, st.active_req.as_ref().map(|r| r.app_id), &st.queue) {
+                        // No await between checking the snapshot and cancel_transfer's phase lock.
+                        st.cancel_download(app_id, sink);
                     }
-                    st.queue.retain(|q| q.app_id != app_id);
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    st.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
-                    if st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
-                        st.active_req = None;
-                    }
-                    st.save_downloads(sink);
-                    sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
+                Some(Command::CancelDownload { app_id }) => st.cancel_download(app_id, sink),
                 Some(Command::ReorderDownloads(order)) => {
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
                     st.save_downloads(sink);
@@ -4518,6 +4513,30 @@ impl Online {
         }
     }
 
+    fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some((id, progress)) = &self.active
+            && *id == app_id && self.active_req.as_ref().is_some_and(|req| req.app_id == app_id)
+            && !crate::odin_install_finish::cancel_transfer(progress)
+        {
+            return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(req) = self.active_req.iter().chain(self.queue.iter()).find(|r| r.app_id == app_id) {
+            self.held.dismiss(req);
+            self.held.manual_control(app_id, false);
+            if self.held.paused.is_some_and(|(id, _)| id == app_id) { self.held.paused = None; }
+        }
+        self.queue.retain(|q| q.app_id != app_id);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        self.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
+        if self.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
+            self.active_req = None;
+        }
+        self.save_downloads(sink);
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+    }
+
     fn resume_download(&mut self, app_id: AppId, _sink: &Sink) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -4728,6 +4747,7 @@ impl Online {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn save_downloads(&mut self, sink: &Sink) {
+        self.held.refresh_queue_revision();
         self.held.unsaved = self.persist_held().is_err();
         self.publish_held(sink);
     }

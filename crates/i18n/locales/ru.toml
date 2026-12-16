@@ -4109,3 +4109,7 @@
 "Switch between the modern 2023+ neutral-cool Steam palette, Classic 2018 Blue, and nostalgic VGUI 2010 Olive." = "Переключение между современной палитрой Steam 2023+, классическим синим 2018 и ностальгическим оливковым VGUI 2010."
 "Standard|theme" = "Стандартный"
 "System|theme" = "Системная"
+"Details not cached" = "Подробностей нет в кэше"
+"Required by item #{parent}. No other details are cached." = "Этот предмет необходим для предмета №{parent}. Других сведений в кэше нет."
+"Removing this task may stop automatic updates for this version." = "После удаления задачи автоматическое обновление до этой версии может быть пропущено."
+"Canceling may delete partial files and stop automatic updates for this version." = "При отмене могут быть удалены недокачанные файлы и пропущено автоматическое обновление до этой версии."

@@ -1,6 +1,6 @@
 //! A side choice belongs to one observed set of saves. Only an opaque,
 //! process-local receipt leaves the engine. Never log or persist this table.
-use super::{CloudConflict, CloudReport, Mode, RemoteFile, Target};
+use super::{CloudConflict, CloudReport, Mode, RemoteFile, Target, Tombstone};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ struct Version {
     remote: String,
     base: Option<String>,
     metadata: [u64; 4],
+    tombstones: BTreeSet<Tombstone>,
 }
 
 type Files = BTreeMap<String, Version>;
@@ -169,10 +170,11 @@ impl Review {
     }
 
     // A missing remote file is a separate observation. Never invent a
-    // remote digest. A later appearance, even with the same local bytes,
-    // changes the receipt and invalidates the old answer.
+    // remote digest. Bind deletion history separately so a newly deleted
+    // slot cannot be restored by an answer given before the deletion.
     pub(super) fn observe_local(
         &mut self, row: &CloudConflict, path: &Path, local: &str, base: Option<&String>,
+        tombstones: &[Tombstone],
     ) -> bool {
         if !is_valid_sha1(local) {
             return false;
@@ -181,6 +183,7 @@ impl Review {
             path: path.to_owned(), raw: String::new(), local: local.to_owned(),
             remote: String::new(), base: base.cloned(),
             metadata: [row.local_time, row.local_size, 0, 0],
+            tombstones: tombstones.iter().cloned().collect(),
         }).is_none()
     }
 
@@ -207,6 +210,7 @@ impl Review {
                     remote: remote.sha.clone(),
                     base: base.cloned(),
                     metadata: [c.local_time, c.local_size, c.cloud_time, c.cloud_size],
+                    tombstones: BTreeSet::new(),
                 },
             )
             .is_none()
@@ -1042,6 +1046,62 @@ mod cloud_policy {
     }
 
     #[test]
+    fn local_only_answer_cannot_restore_a_slot_deleted_during_review() {
+        use proto::ECloudStoragePersistState::{
+            KECloudStoragePersistStateDeleted as Deleted,
+            KECloudStoragePersistStateForgotten as Forgotten,
+        };
+        let slot = CloudConflict {
+            name: "saves/slot".into(), local_time: 10, local_size: 8, ..Default::default()
+        };
+        let observe = |review: &mut Review, history: &[Tombstone]| {
+            review.bind_pending(&crate::offline::Claim::Legacy);
+            assert!(review.observe_local(&slot, Path::new("shared/slot"), &"a".repeat(40), None, history));
+            add(review, "index", "shared/index", "b", "c", "index")
+        };
+        let deleted = Tombstone {
+            raw: slot.name.clone(), state: Deleted, time: Some(11), size: Some(8), sha: Some(vec![1; 20]),
+        };
+        let legacy = Tombstone { raw: "saves//slot".into(), ..deleted.clone() };
+        let local = [slot.name.clone()];
+        let cloud = ["index".to_owned()];
+        let check = |before: &[Tombstone], after: &[Tombstone], expected: Decision| {
+            let mut preview = Review::new(&target(), None, None);
+            let index = observe(&mut preview, before);
+            let mut report = CloudReport {
+                app_id: 7, conflicts: vec![slot.clone(), index], ..Default::default()
+            };
+            let old = preview.publish(&mut report).unwrap();
+            let mut answer = Review::new(&target(), Some(old), report.review.as_ref());
+            observe(&mut answer, after);
+            // A stale local choice must also block the companion index download.
+            assert_eq!(answer.decide(Mode::Sync, &local, &cloud), expected);
+            if expected == Decision::Refresh {
+                let refreshed = answer.publish(&mut report).unwrap();
+                let mut retry = Review::new(&target(), Some(refreshed), report.review.as_ref());
+                observe(&mut retry, after);
+                assert_eq!(retry.decide(Mode::Sync, &local, &cloud), Decision::Apply);
+            }
+        };
+        let one = std::slice::from_ref(&deleted);
+        check(&[], one, Decision::Refresh);
+        check(one, &[], Decision::Refresh);
+        for changed in [
+            Tombstone { state: Forgotten, ..deleted.clone() },
+            Tombstone { time: Some(12), ..deleted.clone() },
+            Tombstone { sha: Some(vec![2; 20]), ..deleted.clone() },
+            Tombstone { size: None, ..deleted.clone() },
+            legacy.clone(),
+        ] {
+            check(one, &[changed], Decision::Refresh);
+        }
+        let aliases = [deleted.clone(), legacy.clone()];
+        check(one, &aliases, Decision::Refresh);
+        check(&aliases, &[legacy, deleted], Decision::Apply);
+        check(&[], &[], Decision::Apply);
+    }
+
+    #[test]
     fn changed_uncontested_slot_cannot_ride_an_earlier_answer() {
         use super::super::Plan;
         let transfer = |review: &mut Review, version: &str| {
@@ -1399,7 +1459,7 @@ mod cloud_policy {
             local_size: size_local1,
             cloud_size: 0,
         };
-        assert!(local_only_initial.observe_local(&lo_row, &slot1, &sha_local1, None));
+        assert!(local_only_initial.observe_local(&lo_row, &slot1, &sha_local1, None, &[]));
         let lo_summary = local_only_initial.summary();
         assert_eq!(lo_summary.local_summary.file_count, 1);
         assert_eq!(lo_summary.cloud_summary.file_count, 0);
@@ -1412,7 +1472,7 @@ mod cloud_policy {
         };
         let lo_pub = local_only_initial.publish(&mut lo_report).unwrap();
         let mut lo_ans = Review::new(&target(), Some(lo_pub), lo_report.review.as_ref());
-        assert!(lo_ans.observe_local(&lo_row, &slot1, &sha_local1, None));
+        assert!(lo_ans.observe_local(&lo_row, &slot1, &sha_local1, None, &[]));
         assert_eq!(
             lo_ans.resolve_choice(Mode::Sync, &ConflictChoice::KeepCloud),
             ResolutionPlan::Refresh

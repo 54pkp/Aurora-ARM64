@@ -20,6 +20,13 @@ pub enum Action {
     Back,
 }
 
+/// A queued removal never authorizes canceling a worker, even for the same app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelTarget {
+    Queued { revision: u64 },
+    Active { job: u64, paused: bool },
+}
+
 #[derive(Clone, Debug)]
 pub enum Reason {
     Saved,
@@ -160,6 +167,8 @@ pub struct Queue {
     // Deduplicate non-storage failures for this login only.
     failed: BTreeMap<AppId, Option<Release>>,
     worker: Option<Worker>,
+    // Ephemeral, like worker tickets. Never trust an AppId alone after requeue.
+    queue_revision: u64,
     // Only this transient counter is shared between session and UI snapshots.
     visit: Arc<AtomicU64>,
     pub catalog_ready: bool,
@@ -339,6 +348,29 @@ impl Queue {
             } else {
                 self.failed.insert(id, frozen(req).cloned());
             }
+        }
+    }
+
+    pub(crate) fn refresh_queue_revision(&mut self) {
+        self.queue_revision = ticket();
+    }
+
+    pub fn queued_target(&self) -> Option<CancelTarget> {
+        (self.queue_revision != 0).then_some(CancelTarget::Queued { revision: self.queue_revision })
+    }
+
+    pub(crate) fn matches_cancel(
+        &self, id: AppId, expected: CancelTarget, active: Option<(AppId, bool)>,
+        request: Option<AppId>, queue: &VecDeque<InstallRequest>,
+    ) -> bool {
+        if self.has(id) { return false; }
+        let queued = queue.iter().filter(|r| r.app_id == id).count();
+        match expected {
+            CancelTarget::Queued { .. } => self.queued_target() == Some(expected) && queued == 1
+                && request != Some(id) && !active.is_some_and(|(app, _)| app == id)
+                && !self.worker().is_some_and(|(app, _)| app == id),
+            CancelTarget::Active { job, paused } => queued == 0 && request == Some(id)
+                && self.worker() == Some((id, job)) && active == Some((id, paused)),
         }
     }
 
@@ -564,6 +596,8 @@ impl Queue {
                 } else {
                     row.request.target = Some(candidate.clone());
                     queue.push_back(self.rows.remove(index).request);
+                    // The caller commits this path without save_downloads.
+                    self.refresh_queue_revision();
                     return true;
                 }
                 row.step = Step::Idle;
@@ -601,6 +635,37 @@ mod tests {
 
     fn live() -> Queue {
         Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    #[test]
+    fn reviewed_cancel_cannot_follow_dequeue_requeue_or_replacement_worker() {
+        let mut q = live();
+        let mut pending = VecDeque::from([request("public")]);
+        assert_eq!(q.queued_target(), None);
+        q.refresh_queue_revision();
+        let remove = q.queued_target().unwrap();
+        assert!(q.matches_cancel(17, remove, Some((99, false)), Some(99), &pending));
+        q.refresh_queue_revision();
+        assert!(!q.matches_cancel(17, remove, None, None, &pending));
+        let remove = q.queued_target().unwrap();
+        let mut req = pending.pop_front().unwrap();
+        assert!(!q.matches_cancel(17, remove, None, None, &pending));
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        let active = Some((17, false));
+        assert!(!q.matches_cancel(17, remove, active, Some(17), &pending));
+        let cancel = CancelTarget::Active { job: q.worker().unwrap().1, paused: false };
+        assert!(q.matches_cancel(17, cancel, active, Some(17), &pending));
+        assert!(!q.matches_cancel(17, cancel, active, None, &pending));
+        assert!(!q.matches_cancel(17, cancel, Some((17, true)), Some(17), &pending));
+        pending.push_back(req.clone());
+        assert!(!q.matches_cancel(17, cancel, active, Some(17), &pending));
+        assert!(!q.matches_cancel(17, remove, active, Some(17), &pending));
+        pending.clear();
+        q.complete(17, Some(&req), Ok(()));
+        assert!(!q.matches_cancel(17, cancel, None, None, &pending));
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        assert!(!q.matches_cancel(17, cancel, active, Some(17), &pending));
+        assert!(q.worker().is_some() && !q.has_skip(17));
     }
 
     #[test]

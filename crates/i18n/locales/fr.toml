@@ -4000,3 +4000,7 @@
 "Switch between the modern 2023+ neutral-cool Steam palette, Classic 2018 Blue, and nostalgic VGUI 2010 Olive." = "Basculez entre la palette Steam moderne 2023+, le bleu classique 2018 et l'olive nostalgique VGUI 2010."
 "Standard|theme" = "Standard"
 "System|theme" = "Système"
+"Details not cached" = "Détails non disponibles en cache"
+"Required by item #{parent}. No other details are cached." = "Cet élément est requis par l’élément nº {parent}. Aucune autre information n’est en cache."
+"Removing this task may stop automatic updates for this version." = "Retirer cette tâche peut empêcher la mise à jour automatique vers cette version."
+"Canceling may delete partial files and stop automatic updates for this version." = "L’annulation peut supprimer les fichiers partiels et empêcher la mise à jour automatique vers cette version."

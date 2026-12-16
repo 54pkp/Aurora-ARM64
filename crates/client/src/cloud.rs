@@ -770,6 +770,18 @@ struct RemoteFile {
     size: u64,
 }
 
+// A forgotten or deleted file has no downloadable copy, but a new deletion
+// must invalidate a pending "keep local" answer. Several raw names may
+// normalize to one slot. Their order in the changelist is immaterial.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Tombstone {
+    raw: String,
+    state: ECloudStoragePersistState,
+    time: Option<u64>,
+    size: Option<u32>,
+    sha: Option<Vec<u8>>,
+}
+
 // Clean keys identify local paths and snapshot entries. Updating an existing
 // legacy cloud file must not create a second file under the cleaned key.
 fn upload_name(key: &str, remote: Option<&RemoteFile>) -> String {
@@ -993,7 +1005,7 @@ pub(crate) async fn sync_reviewed(
     if list.is_only_delta() {
         return ownership::pause(report, ownership::PAUSED);
     }
-    let mut unavailable = std::collections::HashSet::new();
+    let mut unavailable: HashMap<String, Vec<Tombstone>> = HashMap::new();
     let mut remote: HashMap<String, RemoteFile> = HashMap::new();
     for f in &list.files {
         let prefix = match f.path_prefix_index {
@@ -1006,7 +1018,13 @@ pub(crate) async fn sync_reviewed(
         let name = format!("{prefix}{}", f.file_name());
         let key = clean_name(&name);
         if f.persist_state() != ECloudStoragePersistState::KECloudStoragePersistStatePersisted {
-            unavailable.insert(key);
+            unavailable.entry(key).or_default().push(Tombstone {
+                raw: name,
+                state: f.persist_state(),
+                time: f.time_stamp,
+                size: f.raw_file_size,
+                sha: f.sha_file.clone(),
+            });
             continue;
         }
         if remote.get(&key).is_some_and(|r| r.sha != hex(f.sha_file())) {
@@ -1099,14 +1117,15 @@ pub(crate) async fn sync_reviewed(
         let r = remote.get(name);
         let plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
         let twin = plan == Plan::Upload && r.is_none() && documents_twin(name, path, &local, |key| {
-            remote.contains_key(key) || unavailable.contains(key) || snap.files.contains_key(key)
+            remote.contains_key(key) || unavailable.contains_key(key) || snap.files.contains_key(key)
         });
         if (plan == Plan::Same || twin) && let Some((queued, scope)) = &pending_sync
             && !queued.unreviewed_slot_matches(scope, name, path, local_sha.as_deref(), local_size)
         {
             return ownership::pause(report, ownership::PAUSED);
         }
-        if automatic && (unavailable.contains(name) && matches!(plan, Plan::Upload | Plan::Skip)
+        let tombstones = unavailable.get(name).map(Vec::as_slice).unwrap_or_default();
+        if automatic && (!tombstones.is_empty() && matches!(plan, Plan::Upload | Plan::Skip)
             || twin && !documents_twin(name, path, &local, |key| remote.contains_key(key)))
         {
             return ownership::pause(report, ownership::PAUSED);
@@ -1118,12 +1137,12 @@ pub(crate) async fn sync_reviewed(
         // Keep all receipt and ownership checks above, even for aliases.
         if twin { continue; }
         let review_upload = !automatic && needs_upload_review(
-            mode, plan, !path.starts_with(t.remote_dir()), unavailable.contains(name) && r.is_none(),
+            mode, plan, !path.starts_with(t.remote_dir()), !tombstones.is_empty() && r.is_none(),
         );
         let plan = if (manual_pending || review_upload) && plan != Plan::Same && let Some(local) = &local_sha {
             if r.is_none() {
                 let row = CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: 0, local_size, cloud_size: 0 };
-                if !review.observe_local(&row, path, local, snap.files.get(name)) {
+                if !review.observe_local(&row, path, local, snap.files.get(name), tombstones) {
                     return ownership::pause(report, ownership::PAUSED);
                 }
                 local_only.push((name.clone(), path.clone(), local.clone(), local_size));

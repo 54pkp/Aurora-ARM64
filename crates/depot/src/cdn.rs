@@ -43,6 +43,16 @@ pub fn valid_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
+// Manifest paths contain a request code. Strip the URL before retaining a
+// failure for a retry or passing it to the client (including Debug output).
+fn http_error(error: reqwest::Error) -> Error {
+    Error::Http(error.without_url())
+}
+
+fn access_denied(status: Option<reqwest::StatusCode>) -> bool {
+    matches!(status, Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN))
+}
+
 impl Cdn {
     pub fn new(servers: Vec<Server>) -> Self {
         let http = reqwest::Client::builder()
@@ -182,7 +192,7 @@ const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
                             }
                             Ok(None) => break,
                             Err(e) => {
-                                stream_err = Some(e);
+                                stream_err = Some(http_error(e));
                                 break;
                             }
                         }
@@ -195,16 +205,16 @@ const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
                     }
                 }
                 Err(e) => {
-                    if e.status().map(|s| s.as_u16()) == Some(401) || e.status().map(|s| s.as_u16()) == Some(403) {
-                        return Err(Error::Http(e));
+                    if access_denied(e.status()) {
+                        return Err(http_error(e));
                     }
-                    last = Some(e);
+                    last = Some(http_error(e));
                 }
             }
             self.demote(&s.host);
             tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
         }
-        Err(last.map(Error::Http).unwrap_or(Error::NoServers))
+        Err(last.unwrap_or(Error::NoServers))
     }
 
     pub async fn manifest(&self, depot: u32, gid: u64, request_code: u64) -> Result<Vec<u8>> {
@@ -224,6 +234,34 @@ const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_errors_never_retain_manifest_or_chunk_urls() {
+        // Attach a synthetic URL to a local builder error. No socket or server.
+        for path in ["manifest/2/5/private-code", "chunk/private-hash"] {
+            let url = format!("https://cdn.invalid/depot/1/{path}?private-query");
+            let raw = reqwest::Client::builder().user_agent("\n").build().unwrap_err()
+                .with_url(url.parse().unwrap());
+            assert!(raw.url().is_some());
+            let err = http_error(raw);
+            let Error::Http(inner) = &err else { panic!("expected HTTP error") };
+            assert!(inner.url().is_none());
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(!text.contains("cdn.invalid") && !text.contains("/depot/") && !text.contains("private-"));
+            }
+        }
+    }
+
+    #[test]
+    fn access_denial_stops_failover_but_transport_failures_do_not() {
+        use reqwest::StatusCode as Code;
+        for code in [Code::UNAUTHORIZED, Code::FORBIDDEN] {
+            assert!(access_denied(Some(code)));
+        }
+        for status in [None, Some(Code::NOT_FOUND), Some(Code::TOO_MANY_REQUESTS), Some(Code::SERVICE_UNAVAILABLE)] {
+            assert!(!access_denied(status));
+        }
+    }
 
     fn cdn(hosts: &[&str]) -> Cdn {
         Cdn::new(hosts.iter().map(|h| Server { host: h.to_string(), https: true, load: 0.0 }).collect())

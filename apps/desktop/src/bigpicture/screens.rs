@@ -57,6 +57,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Tab(Tab::Library) => library_tab(bp, ui, f, top),
         Page::Tab(Tab::Store) => store_tab(bp, ui, f, top),
         Page::Tab(Tab::Downloads) => downloads(bp, ui, f, top),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::CancelDownload(review) => download_queue::confirm(bp, ui, f, top, review),
         Page::Tab(Tab::Friends) => friends(bp, ui, f, top),
         Page::Game(id) => game(bp, ui, f, top, id),
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
@@ -2159,9 +2161,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         return y - top + 100.0 * s;
     }
     if let MainAction::Busy { verifying, .. } = action
-        && !shared_job && place_btn(bp, ui, f, Id::unique(("bp-game-cancel", id)), icons::X, t!("Cancel"), Kind::Secondary, &mut x, &mut y)
+        && !shared_job && place_btn(bp, ui, f, Id::unique(("bp-game-cancel", id, verifying)), icons::X, t!("Cancel"), Kind::Secondary, &mut x, &mut y)
     {
-        f.app.client.send(if verifying { Command::CancelVerify { app_id: id } } else { Command::CancelDownload { app_id: id } });
+        cancel_transfer(bp, ui, f, id, verifying);
     }
     if place_btn(bp, ui, f, Id::unique(("bp-game-manage", id)), icons::SLIDERS, t!("Manage"), Kind::Secondary, &mut x, &mut y) {
         bp.open(Page::GameManage(id), f.now);
@@ -3623,6 +3625,23 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 // ---------- Downloads ----------
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod download_queue;
+
+fn cancel_transfer(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, verifying: bool) {
+    if verifying {
+        f.app.client.send(Command::CancelVerify { app_id: id });
+        return;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    download_queue::review(bp, ui, f, id, false);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (bp, ui);
+        f.app.client.send(Command::CancelDownload { app_id: id });
+    }
+}
+
 fn with_downloads<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOnce(&mut crate::builtin::downloads::Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
     let env = extensions::Env { state: &app.state, local: &app.local, theme: &app.prefs.theme, zoom: app.prefs.zoom, client: &app.client, actions };
     app.registry.with_ext::<crate::builtin::downloads::Downloads, R>("downloads", env, f)
@@ -3641,11 +3660,16 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         .filter(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
             && !f.app.state.download_held(d.app_id))
         .collect();
-    if history.len() > 8 {
-        history.select_nth_unstable_by_key(8, |d| d.app_id);
-        history.truncate(8);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    download_queue::select_results(&mut history);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        if history.len() > 8 {
+            history.select_nth_unstable_by_key(8, |d| d.app_id);
+            history.truncate(8);
+        }
+        history.sort_unstable_by_key(|d| d.app_id);
     }
-    history.sort_unstable_by_key(|d| d.app_id);
     let completed: Vec<_> = history.into_iter().cloned().collect();
     let queue = f.app.state.download_queue.clone();
     let updates = with_library(f.app, f.actions, |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
@@ -3716,7 +3740,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let label = t!("Cancel");
             let wdt = paint::pill_width(ui, true, label, s);
             bx -= wdt;
-            button(bp, &c, f, Id::unique(("bp-dl-cancel", id)), pos2(bx, card.center().y - 36.0 * s), wdt, Some(icons::X), label, Kind::Secondary, None)
+            button(bp, &c, f, Id::unique(("bp-dl-cancel", id, d.verifying())), pos2(bx, card.center().y - 36.0 * s), wdt, Some(icons::X), label, Kind::Secondary, None)
         };
         if !d.verifying() {
             let (label, icon) = if d.paused { (t!("Resume"), icons::PLAY) } else { (t!("Pause"), icons::STOP) };
@@ -3731,7 +3755,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
         }
         if cancel.activated {
-            f.app.client.send(if d.verifying() { Command::CancelVerify { app_id: id } } else { Command::CancelDownload { app_id: id } });
+            cancel_transfer(bp, ui, f, id, d.verifying());
         }
         bp.bg_want = bp.bg_want.or(Some(id));
         y += 210.0 * s + 22.0 * s;
@@ -3811,6 +3835,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             bx -= rm_w;
             let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(bx, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
             if rm_hit.activated {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                download_queue::review(bp, ui, f, *id, true);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 f.app.client.send(Command::CancelDownload { app_id: *id });
             }
             if n + 1 < queue.len() {
@@ -3905,7 +3932,12 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if !completed.is_empty() {
         y += 18.0 * s;
         heading(ui, f, &mut y, t!("Download results"));
-        for d in completed.iter().take(8) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        for d in &completed {
+            download_queue::result_row(bp, ui, f, d, &mut y);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        for d in &completed {
             let name = f.app.state.app_name(d.app_id).unwrap_or_default().to_string();
             let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
             let status = if failed {

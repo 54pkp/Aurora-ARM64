@@ -26,6 +26,10 @@ struct Record {
 }
 
 impl Record {
+    fn display_title<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.title.is_empty() { fallback } else { &self.title }
+    }
+
     fn subscription(&self) -> Option<bool> {
         self.change.or(self.detail_subscribed.then_some(true))
     }
@@ -73,6 +77,15 @@ struct ListAnchor {
     neighbor: Option<u64>,
 }
 
+// Remember only the edge we followed. The parent's title for a dependency
+// is not an independent Workshop record or evidence of a subscription.
+#[derive(Clone, Copy)]
+struct DependencyLink {
+    app: AppId,
+    parent: u64,
+    child: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     owner: SteamId,
@@ -81,6 +94,7 @@ pub(crate) struct History {
     errors: ReadCache<AppId, bool, 32>,
     blocked: ReadCache<(AppId, u64), (), 96>,
     list_anchor: Option<ListAnchor>,
+    dependency: Option<DependencyLink>,
     restore_on_list: bool,
 }
 
@@ -344,16 +358,28 @@ impl History {
         ids.into_iter().map(|(_, id)| id).collect()
     }
 
-    fn related_rows(&self, app: AppId, id: u64) -> Vec<(u64, String, &'static str, bool)> {
-        let Some(item) = self.detail(app, id) else { return Vec::new(); };
-        item.related.iter()
-            .filter(|&(child, _)| !self.blocked.contains_key(&(app, *child))
+    fn visible_dependencies(&self, app: AppId, parent: u64) -> impl Iterator<Item = (u64, &str)> {
+        self.detail(app, parent).into_iter().flat_map(|item| &item.related)
+            .filter(move |&(child, _)| !self.blocked.contains_key(&(app, *child))
                 && !self.items.get(child).is_some_and(|r| r.app != 0 && r.app != app))
+            .map(|(child, name)| (*child, name.as_str()))
+    }
+
+    fn dependency_context(&self, app: AppId, id: u64) -> Option<(u64, &str)> {
+        let link = self.dependency.filter(|link| link.app == app && link.child == id)?;
+        // Revalidate on every frame, including after a refresh or eviction.
+        self.visible_dependencies(app, link.parent)
+            .find(|&(child, _)| child == id)
+            .map(|(_, name)| (link.parent, name))
+    }
+
+    fn related_rows(&self, app: AppId, id: u64) -> Vec<(u64, String, &'static str)> {
+        self.visible_dependencies(app, id)
             .map(|(child, name)| {
-                let cached = self.detail(app, *child);
-                let label = cached.filter(|r| !r.title.is_empty()).map_or(name.as_str(), |r| r.title.as_str()).to_string();
-                let state = cached.map_or(t!("Subscription unknown"), Record::summary);
-                (*child, label, state, cached.is_some())
+                let cached = self.detail(app, child);
+                let label = cached.map_or(name, |r| r.display_title(name)).to_owned();
+                let state = cached.map_or(t!("Details not cached"), Record::summary);
+                (child, label, state)
             })
             .collect()
     }
@@ -372,6 +398,12 @@ fn item_row_id(owner: SteamId, app: AppId, id: u64) -> Id {
 fn anchor_item(bp: &mut BigPicture, owner: SteamId, app: AppId, id: u64) {
     bp.focus.current = Some(item_row_id(owner, app, id));
     bp.focus.by_pointer = false;
+}
+
+fn open_dependency(bp: &mut BigPicture, link: DependencyLink, now: f64) {
+    // Dependencies can form cycles. Keep a single detail page above the list.
+    bp.workshop.dependency = Some(link);
+    bp.replace_top(Page::Workshop(bp.workshop.owner, link.app, Some(link.child)), now);
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
@@ -424,8 +456,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         caption(ui, f, &mut y, t!("Last Workshop check failed."));
     }
     if let Some(id) = selected {
+        let dependency = bp.workshop.dependency_context(app, id);
         if let Some(item) = bp.workshop.detail(app, id) {
-            let header = format_detail_header(id, item.status(), &item.title);
+            let name = item.display_title(dependency.map_or("", |(_, name)| name));
+            let header = format_detail_header(id, item.status(), name);
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
             let related = bp.workshop.related_rows(app, id);
@@ -437,28 +471,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
             caption(ui, f, &mut y, t!("Known related items only. Missing dependencies cannot be verified."));
-            for (child, name, state, navigable) in related {
+            for (child, name, state) in related {
                 let bounds = rect(y);
                 let key = Id::unique(("ws-related", owner, app, id, child));
                 let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
-                if hit.activated && navigable && active {
-                    // Dependencies can form cycles. Keep a single detail page above the list.
-                    let target = Page::Workshop(owner, app, Some(child));
-                    bp.replace_top(target, f.now);
+                if hit.activated && active {
+                    open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
                     return 0.0;
                 }
                 if hit.focused { bp.focus.ring_around(bounds, 8.0 * s); }
                 let row_text = format_detail_header(child, state, &name);
                 paint::wrapped(ui.painter(), pos2(bounds.left() + 10.0 * s, y + 6.0 * s),
-                    &row_text, w::font(19.0 * s), if navigable { f.t.accent } else { f.t.text },
+                    &row_text, w::font(19.0 * s), f.t.accent,
                     bounds.width() - 20.0 * s, 2);
                 y += 72.0 * s;
             }
+        } else if let Some((parent, name)) = dependency {
+            caption(ui, f, &mut y, &format_detail_header(id, t!("Subscription unknown"), name));
+            caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
         } else {
             // Keep Back reachable on eviction but never echo a stale or foreign ID.
             caption(ui, f, &mut y, t!("No cached Workshop records."));
         }
     } else {
+        bp.workshop.dependency = None;
         let ids = bp.workshop.listed_ids(app);
         let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
         let focused_vanished = bp.workshop.list_anchor.is_some_and(|a| {
@@ -748,7 +784,7 @@ mod tests {
             required: vec![file(10, 11), blank_nine(), file(9, 11), file(8, 11)],
             ..Default::default()
         }) }));
-        let rows: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, name, _, _)| (id, name)).collect();
+        let rows: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, name, _)| (id, name)).collect();
         assert_eq!(rows, vec![(10, "项目 10".into()), (9, "项目 9".into())]);
 
         // A subsequent reorder changes order but preserves the cached display title.
@@ -757,7 +793,7 @@ mod tests {
             required: vec![blank_nine(), file(10, 11)],
             ..Default::default()
         }) }));
-        let rows: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, name, _, _)| (id, name)).collect();
+        let rows: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, name, _)| (id, name)).collect();
         assert_eq!(rows, vec![(9, "项目 9".into()), (10, "项目 10".into())]);
     }
 
@@ -820,6 +856,91 @@ mod tests {
         h.event(&Event::LoggedIn { steam_id: 41, account: "demo".into() });
         h.event(&detail());
         assert!(!h.has(11));
+    }
+
+    #[test]
+    fn uncached_dependency_opens_offline_without_creating_a_record_and_returns_to_list() {
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.event(&detail());
+        bp.workshop.event(&Event::Link(client::Link::Offline));
+        let list = Page::Workshop(41, 11, None);
+        bp.open(list.clone(), 1.0);
+        anchor_item(&mut bp, 41, 11, 7);
+        bp.scroller("page").pos = 180.0;
+        bp.open(Page::Workshop(41, 11, Some(7)), 2.0);
+
+        let rows = bp.workshop.related_rows(11, 7);
+        assert_eq!(rows, vec![(8, "项目 8".into(), t!("Details not cached"))]);
+        open_dependency(&mut bp, DependencyLink { app: 11, parent: 7, child: rows[0].0 }, 3.0);
+        assert_eq!(bp.page(), Page::Workshop(41, 11, Some(8)));
+        assert_eq!(bp.workshop.dependency_context(11, 8), Some((7, "项目 8")));
+        assert!(bp.workshop.detail(11, 8).is_none());
+        assert_eq!(bp.workshop.listed_ids(11), vec![7]);
+
+        bp.back(4.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(item_row_id(41, 11, 7)));
+        assert_eq!(bp.scroller("page").pos, 180.0);
+    }
+
+    #[test]
+    fn dependency_preview_rechecks_the_parent_and_child_visibility() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        assert!(h.dependency_context(11, 8).is_none());
+        h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
+        assert!(h.dependency_context(12, 8).is_none());
+        assert!(h.dependency_context(11, 9).is_none());
+
+        // The parent no longer lists this child, even though the page is still open.
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+            entry: file(7, 11), ..Default::default()
+        }) }));
+        assert!(h.dependency_context(11, 8).is_none());
+        h.event(&detail());
+        assert_eq!(h.dependency_context(11, 8), Some((7, "项目 8")));
+        h.event(&Event::WorkshopSync { app_id: 12, result: Ok(client::workshop::Report {
+            downloaded: vec![(8, "other game".into())], failed: vec![],
+        }) });
+        assert!(h.dependency_context(11, 8).is_none());
+        assert!(h.related_rows(11, 7).is_empty());
+
+        h.bind(42);
+        h.event(&detail());
+        assert!(h.dependency_context(11, 8).is_none());
+        h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
+        h.items.retain(|id, _| *id != 7);
+        assert!(h.dependency_context(11, 8).is_none());
+
+        h.event(&detail());
+        h.hide(11, 8);
+        assert!(h.dependency_context(11, 8).is_none());
+    }
+
+    #[test]
+    fn dependency_title_falls_back_for_sync_only_then_prefers_child_detail() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![], failed: vec![(8, "child".into(), "offline".into())],
+        }) });
+        let child = h.detail(11, 8).unwrap();
+        assert_eq!(child.subscription(), None);
+        assert_eq!(child.display_title(h.dependency_context(11, 8).unwrap().1), "项目 8");
+        assert!(child.title.is_empty());
+        assert_eq!(h.related_rows(11, 7)[0].2, t!("Last download failed"));
+
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+            entry: FileEntry { title: "Updated".into(), ..file(8, 11) }, subscribed: true, ..Default::default()
+        }) }));
+        let child = h.detail(11, 8).unwrap();
+        assert_eq!(child.subscription(), Some(true));
+        assert_eq!(child.display_title(h.dependency_context(11, 8).unwrap().1), "Updated");
+        assert_eq!(h.related_rows(11, 7)[0].1, "Updated");
     }
 
     #[test]

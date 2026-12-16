@@ -395,6 +395,8 @@ pub enum Command {
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
     CancelDownload { app_id: AppId },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    CancelReviewedDownload { owner: SteamId, app_id: AppId, expected: download::held::CancelTarget, online: bool },
     /// Put the queued downloads in this order (games left out keep their
     /// place after the ones listed). The running download isn't touched.
     ReorderDownloads(Vec<AppId>),
@@ -638,6 +640,9 @@ impl std::fmt::Debug for Command {
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::CancelReviewedDownload { app_id, expected, .. } => f.debug_struct("CancelReviewedDownload")
+                .field("app_id", app_id).field("expected", expected).finish(),
             Command::ReorderDownloads(ids) => f.debug_tuple("ReorderDownloads").field(ids).finish(),
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),

@@ -100,6 +100,8 @@ pub(crate) enum Page {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Workshop(SteamId, AppId, Option<u64>),
     LanguageUpdate(game_language::Update),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    CancelDownload(screens::download_queue::Review),
     Controller(AppId),
     Notifications,
     #[cfg(target_os = "linux")]
@@ -571,6 +573,10 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account(my_id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(Page::CancelDownload(review)) = self.stack.last_mut() {
+            review.observe(event);
+        }
         if let client::Event::Achievements { app_id, .. } = event {
             self.asked.remove(app_id);
         }

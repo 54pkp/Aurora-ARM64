@@ -3970,3 +3970,7 @@
 "Switch between the modern 2023+ neutral-cool Steam palette, Classic 2018 Blue, and nostalgic VGUI 2010 Olive." = "在 2023+ 现代冷灰 Steam 配色、经典 2018 蓝和怀旧的 VGUI 2010 橄榄绿之间切换。"
 "Standard|theme" = "标准"
 "System|theme" = "跟随系统"
+"Details not cached" = "暂无详情缓存"
+"Required by item #{parent}. No other details are cached." = "项目 #{parent} 依赖此项。缓存中没有更多详情。"
+"Removing this task may stop automatic updates for this version." = "移除此任务后，可能会跳过该版本的自动更新。"
+"Canceling may delete partial files and stop automatic updates for this version." = "取消下载可能会删除未完成的文件，并跳过该版本的自动更新。"

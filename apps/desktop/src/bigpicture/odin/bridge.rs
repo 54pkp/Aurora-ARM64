@@ -241,7 +241,7 @@ impl Drop for Bridge {
     }
 }
 
-fn decode(code: u8, swap: bool) -> Option<Press> {
+pub(super) fn decode(code: u8, swap: bool) -> Option<Press> {
     let button = match code {
         k if k == Key::Guide as u8 => Press::Guide,
         k if k == Key::Quick as u8 => Press::QuickAccess,
