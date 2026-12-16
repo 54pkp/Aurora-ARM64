@@ -191,7 +191,7 @@ mod tests {
         use crate::Command;
         let cloud = CloudInbox::default();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut cmds = Cmds { rx, cloud: cloud.clone(), auto_downloads: true, deferred: Default::default() };
+        let mut cmds = Cmds { rx, cloud: cloud.clone(), auto_downloads: true, remember_login: true, deferred: Default::default() };
         let cancel = |app_id| Queued::new(Command::CancelVerify { app_id }, &cloud);
         cmds.deferred.push_back(cancel(7));
         let login = crate::download::held::ticket();

@@ -248,9 +248,10 @@ mod login_wait_tests {
         let _ = tx.send(Queued::new(Command::SetRememberLogin(false), &inbox));
         let mut next = None;
         let mut cx = Context::from_waker(Waker::noop());
-        let mut fut = std::pin::pin!(cmds.login_wait(&mut next, ready(42u32)));
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(42))));
-        drop(fut);
+        {
+            let mut fut = std::pin::pin!(cmds.login_wait(&mut next, ready(42u32)));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(42))));
+        }
         assert!(!cmds.remember_login);
         assert!(next.is_none());
     }
