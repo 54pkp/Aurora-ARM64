@@ -23,6 +23,7 @@ pub use shm::{
 
 mod inspection;
 pub mod action_layers;
+pub mod emulation;
 pub mod reorder;
 
 use model::AppId;

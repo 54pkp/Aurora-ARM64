@@ -1793,8 +1793,10 @@ impl BigPicture {
             self.chat_nudge += stick_scroll / (180.0 * s).max(1.0);
             stick_scroll = 0.0;
         }
-        if let Page::Embedded(..) = self.page() {
-            if let Some(d @ (Dir::Up | Dir::Down)) = dir {
+        if let Page::Embedded(page, _) = self.page() {
+            if page != "inventory"
+                && let Some(d @ (Dir::Up | Dir::Down)) = dir
+            {
                 self.wheel += if d == Dir::Up { 120.0 } else { -120.0 } * s;
                 ctx.request_repaint();
                 dir = None;

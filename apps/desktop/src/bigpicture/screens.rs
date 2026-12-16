@@ -5383,6 +5383,298 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     f.view.height()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InventoryTarget {
+    owner: model::SteamId,
+    app_id: Option<AppId>,
+    listings: bool,
+}
+
+fn parse_inventory_arg(arg: Option<&str>, self_id: model::SteamId) -> InventoryTarget {
+    if arg == Some("listings") {
+        return InventoryTarget { owner: self_id, app_id: None, listings: true };
+    }
+    let mut parts = arg.unwrap_or_default().split('/');
+    let owner = parts
+        .next()
+        .and_then(|s| s.parse::<model::SteamId>().ok())
+        .filter(|id| *id != 0)
+        .unwrap_or(self_id);
+    let app_id = parts.next().and_then(|s| s.parse::<AppId>().ok()).filter(|a| *a != 0);
+    InventoryTarget { owner, app_id, listings: false }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InventoryControlAction {
+    TradeOffers(String),
+    CommunityMarket,
+    ToggleListings,
+    SelectApp(AppId),
+    SelectItem { app_id: AppId, name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InventoryControl {
+    id: Id,
+    icon: Option<&'static str>,
+    label: String,
+    active: bool,
+    action: InventoryControlAction,
+}
+
+fn build_inventory_controls(
+    target: &InventoryTarget,
+    self_id: model::SteamId,
+    is_friend: bool,
+    apps: &[model::InventoryApp],
+    active_app: Option<AppId>,
+    items: &[model::InventoryItem],
+) -> (Vec<InventoryControl>, Vec<InventoryControl>) {
+    let mine = target.owner != 0 && target.owner == self_id;
+    let mut primary = Vec::new();
+    if mine {
+        primary.push(InventoryControl {
+            id: Id::unique("bp-inv-trade-offers"),
+            icon: Some(icons::SWAP),
+            label: t!("Trade offers").into(),
+            active: false,
+            action: InventoryControlAction::TradeOffers(format!(
+                "https://steamcommunity.com/profiles/{}/tradeoffers/",
+                target.owner
+            )),
+        });
+    } else if target.owner != 0 && is_friend {
+        let account = target.owner & 0xFFFF_FFFF;
+        primary.push(InventoryControl {
+            id: Id::unique("bp-inv-offer-trade"),
+            icon: Some(icons::SWAP),
+            label: t!("Offer a trade").into(),
+            active: false,
+            action: InventoryControlAction::TradeOffers(format!(
+                "https://steamcommunity.com/tradeoffer/new/?partner={account}"
+            )),
+        });
+    }
+    primary.push(InventoryControl {
+        id: Id::unique("bp-inv-market"),
+        icon: Some(icons::STOREFRONT),
+        label: t!("Community Market").into(),
+        active: false,
+        action: InventoryControlAction::CommunityMarket,
+    });
+    if mine {
+        primary.push(InventoryControl {
+            id: Id::unique("bp-inv-listings"),
+            icon: Some(icons::BACKPACK),
+            label: t!("My listings").into(),
+            active: target.listings,
+            action: InventoryControlAction::ToggleListings,
+        });
+    }
+    for app in apps.iter().take(4) {
+        primary.push(InventoryControl {
+            id: Id::unique(("bp-inv-app", app.app_id)),
+            icon: None,
+            label: app.name.clone(),
+            active: !target.listings && active_app == Some(app.app_id),
+            action: InventoryControlAction::SelectApp(app.app_id),
+        });
+    }
+
+    let mut item_controls = Vec::new();
+    if !target.listings
+        && let Some(app_id) = active_app
+    {
+        for item in items.iter().take(6) {
+            item_controls.push(InventoryControl {
+                id: Id::unique(("bp-inv-item", app_id, item.asset_id)),
+                icon: None,
+                label: item.name.clone(),
+                active: false,
+                action: InventoryControlAction::SelectItem {
+                    app_id,
+                    name: item.name.clone(),
+                },
+            });
+        }
+    }
+    (primary, item_controls)
+}
+
+fn draw_inventory_focus_strip(
+    focus: &mut super::focus::Focus,
+    ui: &Ui,
+    t: &ui::Theme,
+    s: f32,
+    area: Rect,
+    primary: &[InventoryControl],
+    items: &[InventoryControl],
+) -> (f32, Option<InventoryControlAction>) {
+    let pad_x = 18.0 * s;
+    let pad_y = 12.0 * s;
+    let gap_x = 10.0 * s;
+    let gap_y = 8.0 * s;
+    let row_h = 44.0 * s;
+    let item_h = 36.0 * s;
+    let clip = area.intersect(ui.clip_rect());
+    let mut activated: Option<InventoryControlAction> = None;
+
+    let draw_chip = |focus: &mut super::focus::Focus,
+                     ctrl: &InventoryControl,
+                     rect: Rect,
+                     font_size: f32|
+     -> bool {
+        let hit = focus.item(ui, ctrl.id, rect, clip, Place::Page);
+        let p = ui.painter();
+        let r = rect.height() / 2.0;
+        let base_bg = if ctrl.active { t.accent } else { w::mix(t.raised, Color32::WHITE, 0.06) };
+        let fill = w::mix(base_bg, Color32::WHITE, 0.14 * hit.glow);
+        let fg = if ctrl.active { t.on_accent } else { t.text };
+        p.rect_filled(rect, paint::radius(r), fill);
+        let mut text_x = rect.left() + 16.0 * s;
+        if let Some(icon) = ctrl.icon {
+            p.text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, icon, w::font(font_size), fg);
+            text_x += font_size + 6.0 * s;
+        }
+        let max_w = (rect.right() - text_x - 14.0 * s).max(16.0 * s);
+        paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, &ctrl.label, w::font_semibold(font_size), fg, max_w);
+        if hit.focused {
+            focus.ring_around(rect, r);
+        }
+        hit.activated
+    };
+
+    let mut x = area.left() + pad_x;
+    let mut y = area.top() + pad_y;
+    let max_x = area.right() - pad_x;
+    let font_primary = 18.0 * s;
+    for ctrl in primary {
+        let icon_w = if ctrl.icon.is_some() { font_primary + 6.0 * s } else { 0.0 };
+        let text_w = paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font_primary));
+        let chip_w = (text_w + icon_w + 32.0 * s).min((max_x - area.left() - pad_x).max(80.0 * s));
+        if x > area.left() + pad_x && x + chip_w > max_x {
+            x = area.left() + pad_x;
+            y += row_h + gap_y;
+        }
+        let rect = Rect::from_min_size(pos2(x, y), vec2(chip_w, row_h));
+        if draw_chip(focus, ctrl, rect, font_primary) && activated.is_none() {
+            activated = Some(ctrl.action.clone());
+        }
+        x += chip_w + gap_x;
+    }
+    let mut used = (y + row_h - area.top()) + gap_y;
+
+    if !items.is_empty() {
+        let item_y = area.top() + used;
+        let mut ix = area.left() + pad_x;
+        let font_item = 15.0 * s;
+        for item in items {
+            let text_w = paint::text_width(ui.painter(), &item.label, w::font_semibold(font_item));
+            let chip_w = (text_w + 28.0 * s).min(240.0 * s);
+            if ix > area.left() + pad_x && ix + chip_w > max_x {
+                break;
+            }
+            let rect = Rect::from_min_size(pos2(ix, item_y), vec2(chip_w, item_h));
+            if draw_chip(focus, item, rect, font_item) && activated.is_none() {
+                activated = Some(item.action.clone());
+            }
+            ix += chip_w + gap_x;
+        }
+        used += item_h + gap_y;
+    }
+
+    (used, activated)
+}
+
+fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area: Rect, arg: Option<&str>) -> f32 {
+    let target = parse_inventory_arg(arg, f.app.state.steam_id);
+    let is_friend = f.app.state.friends.get(&target.owner) == Some(&model::Relationship::Friend);
+    let apps = match f.app.state.inventory_apps.get(&target.owner) {
+        Some(Ok(list)) => list.as_slice(),
+        _ => &[],
+    };
+    let active_app_ctx = target
+        .app_id
+        .map(|app_id| {
+            let ctx = apps
+                .iter()
+                .find(|a| a.app_id == app_id)
+                .and_then(|a| a.contexts.first().map(|c| c.0))
+                .unwrap_or(if app_id == 753 { 6 } else { 2 });
+            (app_id, ctx)
+        })
+        .or_else(|| {
+            apps.first().map(|a| {
+                let ctx = a.contexts.first().map(|c| c.0).unwrap_or(if a.app_id == 753 { 6 } else { 2 });
+                (a.app_id, ctx)
+            })
+        });
+    let active_items = active_app_ctx
+        .and_then(|(app_id, ctx)| f.app.state.inventories.get(&(target.owner, app_id, ctx)))
+        .filter(|inv| inv.error.is_none())
+        .map(|inv| inv.items.as_slice())
+        .unwrap_or(&[]);
+
+    let (primary, item_controls) = build_inventory_controls(
+        &target,
+        f.app.state.steam_id,
+        is_friend,
+        apps,
+        active_app_ctx.map(|(a, _)| a),
+        active_items,
+    );
+    bp.preferred = primary.first().map(|c| c.id);
+    let (used_h, activated) = draw_inventory_focus_strip(
+        &mut bp.focus,
+        ui,
+        &f.t,
+        f.s,
+        area,
+        &primary,
+        &item_controls,
+    );
+    if let Some(action) = activated {
+        match action {
+            InventoryControlAction::TradeOffers(url) => {
+                crate::links::open_http(&url);
+            }
+            InventoryControlAction::CommunityMarket => {
+                crate::links::open_http("https://steamcommunity.com/market/");
+            }
+            InventoryControlAction::ToggleListings => {
+                let next_arg = if target.listings {
+                    (target.owner != 0).then(|| target.owner.to_string())
+                } else {
+                    Some("listings".to_owned())
+                };
+                if let Some(Page::Embedded(_, cur_arg)) = bp.stack.last_mut() {
+                    *cur_arg = next_arg.clone();
+                }
+                f.app.registry.navigate("inventory", next_arg.as_deref());
+                bp.embedded = Some(("inventory".to_owned(), next_arg));
+            }
+            InventoryControlAction::SelectApp(app_id) => {
+                let next_arg = Some(format!("{}/{}", target.owner, app_id));
+                if let Some(Page::Embedded(_, cur_arg)) = bp.stack.last_mut() {
+                    *cur_arg = next_arg.clone();
+                }
+                f.app.registry.navigate("inventory", next_arg.as_deref());
+                bp.embedded = Some(("inventory".to_owned(), next_arg));
+            }
+            InventoryControlAction::SelectItem { app_id, name } => {
+                let next_arg = Some(format!("{}/{}", target.owner, app_id));
+                if let Some(Page::Embedded(_, cur_arg)) = bp.stack.last_mut() {
+                    *cur_arg = next_arg.clone();
+                }
+                f.app.registry.navigate("inventory", next_arg.as_deref());
+                bp.embedded = Some(("inventory".to_owned(), next_arg));
+                f.actions.push(Action::Toast(name));
+            }
+        }
+    }
+    used_h
+}
+
 fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Option<&str>) -> f32 {
     let want = (page.to_owned(), arg.map(str::to_owned));
     if bp.embedded.as_ref() != Some(&want) {
@@ -5391,12 +5683,21 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
     }
     let area = f.view.shrink2(vec2(f.pad * 0.5, 6.0 * f.s));
     ui.painter().rect_filled(area, paint::radius(14.0 * f.s), f.t.bg);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
-    child.set_clip_rect(area.intersect(ui.clip_rect()));
+    let content_area = if page == "inventory" {
+        let strip_h = embedded_inventory_controls(bp, ui, f, area, arg);
+        Rect::from_min_max(
+            pos2(area.left(), (area.top() + strip_h).min(area.bottom())),
+            area.max,
+        )
+    } else {
+        area
+    };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_area).layout(egui::Layout::top_down(egui::Align::Min)));
+    child.set_clip_rect(content_area.intersect(ui.clip_rect()));
     let app = &mut *f.app;
     let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
     if !app.registry.show_page(page, &mut child, env) {
-        ui.painter().text(area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), f.t.text_dim);
+        ui.painter().text(content_area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), f.t.text_dim);
     }
     f.view.height()
 }
@@ -5706,5 +6007,109 @@ mod compatibility_tests {
         assert_eq!(choices.iter().map(|row| row.0).collect::<Vec<_>>(), [
             None, Some(client::NATIVE), Some(client::DEFAULT_PROTON), Some("proton_10"),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod inventory_focus_tests {
+    use super::{
+        InventoryControlAction, InventoryTarget, build_inventory_controls, draw_inventory_focus_strip,
+        parse_inventory_arg,
+    };
+    use super::super::focus::{Dir, Focus, Place};
+    use super::super::{BigPicture, Page};
+    use egui::{Id, Rect, pos2, vec2};
+
+    #[test]
+    fn parse_inventory_arg_handles_owner_app_and_listings() {
+        let self_id = 76561198000000001;
+        assert_eq!(
+            parse_inventory_arg(None, self_id),
+            InventoryTarget { owner: self_id, app_id: None, listings: false }
+        );
+        assert_eq!(
+            parse_inventory_arg(Some("listings"), self_id),
+            InventoryTarget { owner: self_id, app_id: None, listings: true }
+        );
+        assert_eq!(
+            parse_inventory_arg(Some("76561198000000002/753"), self_id),
+            InventoryTarget { owner: 76561198000000002, app_id: Some(753), listings: false }
+        );
+    }
+
+    #[test]
+    fn dpad_down_from_top_bar_enters_inventory_controls_and_items() {
+        let owner = 76561198000000001;
+        let target = InventoryTarget { owner, app_id: Some(753), listings: false };
+        let apps = vec![model::InventoryApp {
+            app_id: 753,
+            name: "Steam".into(),
+            icon: None,
+            contexts: vec![(6, "Community".into(), 2)],
+        }];
+        let items = vec![
+            model::InventoryItem { asset_id: 101, name: "Trading Card A".into(), ..Default::default() },
+            model::InventoryItem { asset_id: 102, name: "Trading Card B".into(), ..Default::default() },
+        ];
+        let (primary, item_controls) = build_inventory_controls(&target, owner, false, &apps, Some(753), &items);
+        assert!(matches!(primary[0].action, InventoryControlAction::TradeOffers(_)));
+        assert_eq!(primary[1].action, InventoryControlAction::CommunityMarket);
+        assert_eq!(item_controls.len(), 2);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
+        let bar_id = Id::unique("bp-test-top-bar");
+        let bar_rect = Rect::from_min_size(pos2(40.0, 16.0), vec2(180.0, 48.0));
+        let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
+        let theme = ui::Theme::default();
+        let mut focus = Focus { current: Some(bar_id), ..Default::default() };
+
+        let mut step = |dir: Option<Dir>, time: f64| {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, dir, false);
+                    focus.item(ui, bar_id, bar_rect, screen, Place::Bar);
+                    let (used_h, _) = draw_inventory_focus_strip(
+                        &mut focus,
+                        ui,
+                        &theme,
+                        1.0,
+                        area,
+                        &primary,
+                        &item_controls,
+                    );
+                    assert!(used_h > 0.0);
+                },
+            );
+            out.textures_delta.clear();
+            focus.current
+        };
+
+        // Frame 1: seed focus tree while top bar is focused.
+        assert_eq!(step(None, 1.0), Some(bar_id));
+        // Frame 2: D-pad Down from top bar immediately enters Inventory primary controls (Trade offers).
+        assert_eq!(step(Some(Dir::Down), 1.2), Some(primary[0].id));
+        // Frame 3: D-pad Right moves to Community Market.
+        assert_eq!(step(Some(Dir::Right), 1.4), Some(primary[1].id));
+        // Frame 4: D-pad Down enters the Inventory items row.
+        let on_item = step(Some(Dir::Down), 1.6);
+        assert!(item_controls.iter().any(|c| Some(c.id) == on_item));
+        // Frame 5-6: D-pad Up returns to the primary controls and then back to the top bar.
+        let back_to_primary = step(Some(Dir::Up), 1.8);
+        assert!(primary.iter().any(|c| Some(c.id) == back_to_primary));
+        assert_eq!(step(Some(Dir::Up), 2.0), Some(bar_id));
+    }
+
+    #[test]
+    fn back_from_inventory_returns_cleanly_to_profile() {
+        let owner = 76561198000000001;
+        let mut bp = BigPicture::default();
+        bp.open(Page::Profile(owner), 1.0);
+        bp.open(Page::Embedded("inventory".into(), Some(owner.to_string())), 2.0);
+        assert_eq!(bp.page(), Page::Embedded("inventory".into(), Some(owner.to_string())));
+
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Profile(owner));
     }
 }
