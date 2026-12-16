@@ -32,6 +32,8 @@ pub(crate) mod process_guard;
 /// Hardware-reported display mode filtering and baseline exit/unplug restoration.
 pub(crate) mod display_mode;
 
+pub(crate) mod net_diag;
+
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
