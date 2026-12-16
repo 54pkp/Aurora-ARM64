@@ -1,0 +1,1391 @@
+//! SteamOS / Steam Deck Game Mode in-game non-web UI skin:
+//! 1. Left slide-in Steam Overlay drawer (`InGameOverlaySpec` & `paint_ingame_overlay_drawer`)
+//! 2. Bottom-right non-focus-stealing SteamOS toasts (`SteamToastSpec`, `compute_toast_rect`, `paint_steam_toast`)
+//! 3. Hold-Guide shortcut chord cheat-sheet overlay (`ChordSheetLayout` & `paint_chord_sheet`)
+//!
+//! All painters operate purely on `&egui::Painter` and never allocate focusable
+//! widgets, ensuring toasts and overlays never steal input focus from a running game.
+
+#![allow(dead_code)]
+
+use egui::epaint::Shadow;
+use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use ui::widgets as w;
+
+use super::paint;
+
+// ---------------------------------------------------------------------------
+// SteamOS Game Mode Palette
+// ---------------------------------------------------------------------------
+
+/// Translucent dark scrim (`#0e141b`).
+pub(crate) const COLOR_SCRIM_BASE: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+/// SteamOS drawer & card surface (`#1b2838`).
+pub(crate) const COLOR_PANEL_BG: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
+/// Elevated row / card fill (`#233346`).
+pub(crate) const COLOR_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x33, 0x46);
+/// SteamOS primary accent blue (`#1a9fff`).
+pub(crate) const COLOR_STEAM_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+/// Focused crisp white fill/text.
+pub(crate) const COLOR_FOCUS_WHITE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+/// Dark text on bright focused surface (`#0e141b`).
+pub(crate) const COLOR_TEXT_ON_FOCUS: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+/// Primary light text (`#eef3f8`).
+pub(crate) const COLOR_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xee, 0xf3, 0xf8);
+/// Secondary muted text (`#9ab0c7`).
+pub(crate) const COLOR_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9a, 0xb0, 0xc7);
+/// Danger cue for Exit Game hover/focus (`#d94141`).
+pub(crate) const COLOR_DANGER: Color32 = Color32::from_rgb(0xd9, 0x41, 0x41);
+/// Rare achievement gold glow (`#f5c542`).
+pub(crate) const COLOR_RARE_GOLD: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
+/// Battery low warning amber (`#f0a52b`).
+pub(crate) const COLOR_WARNING_AMBER: Color32 = Color32::from_rgb(0xf0, 0xa5, 0x2b);
+/// Subtle panel border (`#2d4158`).
+pub(crate) const COLOR_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x2d, 0x41, 0x58);
+
+// ---------------------------------------------------------------------------
+// 1. In-Game Left Steam Overlay Drawer
+// ---------------------------------------------------------------------------
+
+/// Nominal logical width of the SteamOS left in-game overlay drawer.
+pub(crate) const DRAWER_WIDTH: f32 = 320.0;
+
+/// Exact SteamOS in-game menu entries below the primary "继续游戏" button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OverlayMenuItem {
+    Achievements,
+    Guides,
+    Notes,
+    ControllerSettings,
+    Screenshots,
+    ExitGame,
+}
+
+impl OverlayMenuItem {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Achievements,
+        Self::Guides,
+        Self::Notes,
+        Self::ControllerSettings,
+        Self::Screenshots,
+        Self::ExitGame,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Achievements => "成就",
+            Self::Guides => "指南",
+            Self::Notes => "笔记",
+            Self::ControllerSettings => "控制器设置",
+            Self::Screenshots => "屏幕截图",
+            Self::ExitGame => "退出游戏",
+        }
+    }
+
+    pub(crate) const fn badge_glyph(self) -> &'static str {
+        match self {
+            Self::Achievements => "★",
+            Self::Guides => "☰",
+            Self::Notes => "✎",
+            Self::ControllerSettings => "🎮",
+            Self::Screenshots => "▣",
+            Self::ExitGame => "⏻",
+        }
+    }
+
+    pub(crate) const fn is_danger(self) -> bool {
+        matches!(self, Self::ExitGame)
+    }
+}
+
+/// Focus target inside the in-game left Steam overlay drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OverlayFocusTarget {
+    #[default]
+    ResumeGame,
+    MenuItem(OverlayMenuItem),
+}
+
+/// Specification for rendering the SteamOS in-game left overlay drawer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InGameOverlaySpec {
+    /// Running game title shown in the drawer header.
+    pub game_title: String,
+    /// Formatted session elapsed time (e.g. `"已游玩 01:24"`).
+    pub session_elapsed: String,
+    /// Currently focused entry (gamepad / keyboard navigation).
+    pub focused: OverlayFocusTarget,
+    /// Optional pointer-hovered entry.
+    pub hovered: Option<OverlayFocusTarget>,
+    /// Slide-in animation progress in `0.0..=1.0` (`0.0` hidden, `1.0` open).
+    pub slide_progress: f32,
+}
+
+impl InGameOverlaySpec {
+    pub(crate) fn new(game_title: impl Into<String>, session_elapsed: impl Into<String>) -> Self {
+        Self {
+            game_title: game_title.into(),
+            session_elapsed: session_elapsed.into(),
+            focused: OverlayFocusTarget::ResumeGame,
+            hovered: None,
+            slide_progress: 1.0,
+        }
+    }
+}
+
+/// Computed, non-overlapping layout rectangles for the in-game left drawer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InGameOverlayLayout {
+    pub scrim_rect: Rect,
+    pub panel_rect: Rect,
+    pub header_rect: Rect,
+    pub resume_rect: Rect,
+    pub divider_y: f32,
+    pub item_rects: Vec<(OverlayMenuItem, Rect)>,
+}
+
+/// Compute deterministic, clamped, non-overlapping geometry for the 320px left drawer.
+pub(crate) fn compute_ingame_overlay_layout(
+    viewport: Rect,
+    spec: &InGameOverlaySpec,
+) -> InGameOverlayLayout {
+    let vp_w = viewport.width().max(0.0);
+    let vp_h = viewport.height().max(0.0);
+    let progress = if spec.slide_progress.is_finite() {
+        spec.slide_progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let panel_w = DRAWER_WIDTH.min(vp_w);
+    // Slide smoothly from `-panel_w` to `0.0` relative to `viewport.left()`.
+    let slide_x = viewport.left() - panel_w * (1.0 - progress);
+    let panel_rect = Rect::from_min_size(pos2(slide_x, viewport.top()), vec2(panel_w, vp_h));
+
+    let pad_x = (20.0_f32).min(panel_w * 0.12);
+    let inner_w = (panel_w - 2.0 * pad_x).max(0.0);
+    let inner_left = panel_rect.left() + pad_x;
+
+    // Distribute vertical budget safely so header, resume button, divider, and 6 menu items
+    // never overlap even on very short viewports.
+    let pad_top = (24.0_f32).min(vp_h * 0.06);
+    let pad_bottom = (20.0_f32).min(vp_h * 0.05);
+    let usable_h = (vp_h - pad_top - pad_bottom).max(0.0);
+
+    // Nominal heights: header 76, gap 14, resume 48, divider_gap 18, 6 items * (44 + 6 gap) = 294.
+    // Total nominal = 76 + 14 + 48 + 18 + 294 = 450.
+    let nominal_total = 450.0_f32;
+    let v_scale = if usable_h < nominal_total && nominal_total > 0.0 {
+        (usable_h / nominal_total).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let header_h = 76.0 * v_scale;
+    let gap_after_header = 14.0 * v_scale;
+    let resume_h = 48.0 * v_scale;
+    let divider_pad = 9.0 * v_scale;
+    let item_h = 44.0 * v_scale;
+    let item_gap = 6.0 * v_scale;
+
+    let mut y = panel_rect.top() + pad_top;
+
+    let header_rect = Rect::from_min_size(pos2(inner_left, y), vec2(inner_w, header_h));
+    y = header_rect.bottom() + gap_after_header;
+
+    let resume_rect = Rect::from_min_size(pos2(inner_left, y), vec2(inner_w, resume_h));
+    let divider_y = resume_rect.bottom() + divider_pad;
+    y = divider_y + divider_pad;
+
+    let mut item_rects = Vec::with_capacity(OverlayMenuItem::ALL.len());
+    for (idx, item) in OverlayMenuItem::ALL.iter().copied().enumerate() {
+        let remaining = (panel_rect.bottom() - pad_bottom - y).max(0.0);
+        let h = item_h.min(remaining);
+        let rect = Rect::from_min_size(pos2(inner_left, y), vec2(inner_w, h));
+        item_rects.push((item, rect));
+        y = rect.bottom();
+        if idx + 1 < OverlayMenuItem::ALL.len() {
+            y = (y + item_gap).min(panel_rect.bottom() - pad_bottom);
+        }
+    }
+
+    InGameOverlayLayout {
+        scrim_rect: viewport,
+        panel_rect,
+        header_rect,
+        resume_rect,
+        divider_y,
+        item_rects,
+    }
+}
+
+/// Paint the SteamOS 320px left in-game overlay drawer onto `painter`.
+pub(crate) fn paint_ingame_overlay_drawer(
+    painter: &Painter,
+    viewport: Rect,
+    spec: &InGameOverlaySpec,
+) -> InGameOverlayLayout {
+    let layout = compute_ingame_overlay_layout(viewport, spec);
+    let progress = if spec.slide_progress.is_finite() {
+        spec.slide_progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if progress <= 0.001 || !viewport.is_positive() {
+        return layout;
+    }
+
+    let vp_painter = painter.with_clip_rect(viewport.intersect(painter.clip_rect()));
+
+    // 1. Translucent #0e141b scrim covering the game viewport.
+    let scrim_alpha = (0.68 * progress * 255.0).round().clamp(0.0, 255.0) as u8;
+    vp_painter.rect_filled(
+        layout.scrim_rect,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(
+            COLOR_SCRIM_BASE.r(),
+            COLOR_SCRIM_BASE.g(),
+            COLOR_SCRIM_BASE.b(),
+            scrim_alpha,
+        ),
+    );
+
+    // 2. Soft right-edge drop shadow behind the #1b2838 drawer panel.
+    let shadow = Shadow {
+        offset: [8, 0],
+        blur: 32,
+        spread: 0,
+        color: Color32::from_black_alpha((150.0 * progress) as u8),
+    };
+    vp_painter.add(shadow.as_shape(layout.panel_rect, CornerRadius::ZERO));
+
+    // 3. #1b2838 panel fill + subtle right border highlight.
+    vp_painter.rect_filled(layout.panel_rect, CornerRadius::ZERO, COLOR_PANEL_BG);
+    vp_painter.line_segment(
+        [layout.panel_rect.right_top(), layout.panel_rect.right_bottom()],
+        Stroke::new(1.0, COLOR_BORDER_SUBTLE),
+    );
+
+    let panel_painter = vp_painter.with_clip_rect(layout.panel_rect.intersect(vp_painter.clip_rect()));
+
+    // 4. Running game header (title + session elapsed time).
+    if layout.header_rect.is_positive() {
+        let pill_h = (20.0_f32).min(layout.header_rect.height() * 0.3);
+        if pill_h >= 12.0 {
+            let status_pos = pos2(layout.header_rect.left(), layout.header_rect.top() + pill_h * 0.5);
+            panel_painter.circle_filled(pos2(status_pos.x + 4.0, status_pos.y), 3.5, COLOR_STEAM_BLUE);
+            paint::line(
+                &panel_painter,
+                pos2(status_pos.x + 14.0, status_pos.y),
+                Align2::LEFT_CENTER,
+                "正在运行",
+                w::font_semibold((12.0_f32).min(pill_h * 0.72)),
+                COLOR_STEAM_BLUE,
+                (layout.header_rect.width() - 14.0).max(1.0),
+            );
+        }
+
+        let title_y = layout.header_rect.top() + layout.header_rect.height() * 0.54;
+        let title_size = (20.0_f32).min((layout.header_rect.height() * 0.30).max(10.0));
+        paint::line(
+            &panel_painter,
+            pos2(layout.header_rect.left(), title_y),
+            Align2::LEFT_CENTER,
+            &spec.game_title,
+            w::font_bold(title_size),
+            COLOR_TEXT_PRIMARY,
+            layout.header_rect.width().max(1.0),
+        );
+
+        let elapsed_y = layout.header_rect.bottom() - (layout.header_rect.height() * 0.14);
+        let elapsed_size = (13.0_f32).min((layout.header_rect.height() * 0.20).max(9.0));
+        paint::line(
+            &panel_painter,
+            pos2(layout.header_rect.left(), elapsed_y),
+            Align2::LEFT_CENTER,
+            &spec.session_elapsed,
+            w::font(elapsed_size),
+            COLOR_TEXT_SECONDARY,
+            layout.header_rect.width().max(1.0),
+        );
+    }
+
+    // 5. Primary "继续游戏" button (#1a9fff idle / crisp white on focus).
+    if layout.resume_rect.is_positive() {
+        let is_focused = spec.focused == OverlayFocusTarget::ResumeGame;
+        let is_hovered = spec.hovered == Some(OverlayFocusTarget::ResumeGame);
+        let (fill, fg) = if is_focused {
+            (COLOR_FOCUS_WHITE, COLOR_TEXT_ON_FOCUS)
+        } else if is_hovered {
+            (w::mix(COLOR_STEAM_BLUE, COLOR_FOCUS_WHITE, 0.16), COLOR_FOCUS_WHITE)
+        } else {
+            (COLOR_STEAM_BLUE, COLOR_FOCUS_WHITE)
+        };
+        let corner = paint::radius(6.0);
+        panel_painter.rect_filled(layout.resume_rect, corner, fill);
+        if is_focused {
+            panel_painter.rect_stroke(
+                layout.resume_rect,
+                corner,
+                Stroke::new(2.0, COLOR_STEAM_BLUE),
+                StrokeKind::Inside,
+            );
+        }
+        let font_sz = (16.0_f32).min((layout.resume_rect.height() * 0.42).max(10.0));
+        paint::line(
+            &panel_painter,
+            layout.resume_rect.center(),
+            Align2::CENTER_CENTER,
+            "继续游戏",
+            w::font_bold(font_sz),
+            fg,
+            (layout.resume_rect.width() - 16.0).max(1.0),
+        );
+    }
+
+    // Divider line between primary CTA and SteamOS menu list.
+    panel_painter.line_segment(
+        [
+            pos2(layout.header_rect.left(), layout.divider_y),
+            pos2(layout.header_rect.right(), layout.divider_y),
+        ],
+        Stroke::new(1.0, COLOR_BORDER_SUBTLE),
+    );
+
+    // 6. SteamOS in-game menu entries.
+    for (item, rect) in &layout.item_rects {
+        if !rect.is_positive() {
+            continue;
+        }
+        let target = OverlayFocusTarget::MenuItem(*item);
+        let is_focused = spec.focused == target;
+        let is_hovered = spec.hovered == Some(target);
+        let is_danger = item.is_danger();
+
+        let (fill, fg, accent_bar) = match (is_danger, is_focused, is_hovered) {
+            (true, true, _) => (COLOR_DANGER, COLOR_FOCUS_WHITE, Some(COLOR_FOCUS_WHITE)),
+            (true, false, true) => (
+                w::mix(COLOR_SURFACE_ELEVATED, COLOR_DANGER, 0.35),
+                COLOR_FOCUS_WHITE,
+                Some(COLOR_DANGER),
+            ),
+            (true, false, false) => (Color32::TRANSPARENT, COLOR_DANGER, None),
+            (false, true, _) => (COLOR_FOCUS_WHITE, COLOR_TEXT_ON_FOCUS, Some(COLOR_STEAM_BLUE)),
+            (false, false, true) => (COLOR_SURFACE_ELEVATED, COLOR_TEXT_PRIMARY, None),
+            (false, false, false) => (Color32::TRANSPARENT, COLOR_TEXT_PRIMARY, None),
+        };
+
+        let corner = paint::radius(6.0);
+        if fill != Color32::TRANSPARENT {
+            panel_painter.rect_filled(*rect, corner, fill);
+        }
+        if let Some(bar_color) = accent_bar {
+            let bar_rect = Rect::from_min_size(
+                pos2(rect.left() + 3.0, rect.top() + rect.height() * 0.2),
+                vec2(3.0, rect.height() * 0.6),
+            );
+            panel_painter.rect_filled(bar_rect, paint::radius(2.0), bar_color);
+        }
+
+        let font_sz = (15.0_f32).min((rect.height() * 0.42).max(10.0));
+        let glyph_x = rect.left() + 18.0;
+        let label_x = rect.left() + 42.0;
+
+        panel_painter.text(
+            pos2(glyph_x, rect.center().y),
+            Align2::CENTER_CENTER,
+            item.badge_glyph(),
+            w::font(font_sz),
+            fg,
+        );
+        paint::line(
+            &panel_painter,
+            pos2(label_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            item.label(),
+            if is_focused { w::font_bold(font_sz) } else { w::font_medium(font_sz) },
+            fg,
+            (rect.right() - label_x - 10.0).max(1.0),
+        );
+    }
+
+    layout
+}
+
+// ---------------------------------------------------------------------------
+// 2. SteamOS Achievement Unlock & Screenshot Toasts
+// ---------------------------------------------------------------------------
+
+/// Nominal logical width of a SteamOS bottom-right toast card.
+pub(crate) const TOAST_WIDTH: f32 = 340.0;
+/// Nominal logical height of a SteamOS bottom-right toast card.
+pub(crate) const TOAST_HEIGHT: f32 = 76.0;
+/// Viewport safe margin for bottom-right toast placement.
+pub(crate) const TOAST_MARGIN: f32 = 20.0;
+/// SteamOS rare achievement threshold (`rare_percent <= 10.0%`).
+pub(crate) const RARE_ACHIEVEMENT_THRESHOLD: f32 = 10.0;
+
+/// Privacy redaction placeholders used when `hide_preview` is enabled on friend notifications.
+pub(crate) const REDACTED_FRIEND_TITLE: &str = "好友通知";
+pub(crate) const REDACTED_FRIEND_BODY: &str = "通知内容已隐藏";
+
+/// Toast notification variants matching SteamOS Game Mode.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SteamToastKind {
+    AchievementUnlock {
+        title: String,
+        description: String,
+        rare_percent: f32,
+    },
+    ScreenshotSaved {
+        caption: String,
+        count_label: String,
+    },
+    FriendStatus {
+        display_name_redacted: String,
+        status_text: String,
+    },
+    BatteryLow {
+        percent: u8,
+    },
+}
+
+/// Complete specification for a non-focus-stealing SteamOS toast.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SteamToastSpec {
+    pub kind: SteamToastKind,
+    /// Elapsed display time in milliseconds.
+    pub elapsed_ms: u32,
+    /// Total lifetime in milliseconds (e.g. `4000`).
+    pub duration_ms: u32,
+    /// When true, redacts sensitive friend notification preview text.
+    pub hide_preview: bool,
+}
+
+impl SteamToastSpec {
+    /// Returns true if this toast is an achievement unlock meeting the rare threshold (`<= 10.0%`).
+    pub(crate) fn is_rare_achievement(&self) -> bool {
+        match &self.kind {
+            SteamToastKind::AchievementUnlock { rare_percent, .. } => {
+                is_rare_achievement(*rare_percent)
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve display `(header_tag, title, subtitle)` applying `hide_preview` privacy redaction.
+    pub(crate) fn resolved_copy(&self) -> (&'static str, String, String) {
+        match &self.kind {
+            SteamToastKind::AchievementUnlock {
+                title,
+                description,
+                rare_percent,
+            } => {
+                let tag = if is_rare_achievement(*rare_percent) {
+                    "稀有成就已解锁"
+                } else {
+                    "成就已解锁"
+                };
+                (tag, title.clone(), description.clone())
+            }
+            SteamToastKind::ScreenshotSaved { caption, count_label } => {
+                ("屏幕截图已保存", caption.clone(), count_label.clone())
+            }
+            SteamToastKind::FriendStatus {
+                display_name_redacted,
+                status_text,
+            } => {
+                if self.hide_preview {
+                    (
+                        "好友",
+                        REDACTED_FRIEND_TITLE.to_string(),
+                        REDACTED_FRIEND_BODY.to_string(),
+                    )
+                } else {
+                    let name = if display_name_redacted.trim().is_empty() {
+                        REDACTED_FRIEND_TITLE.to_string()
+                    } else {
+                        display_name_redacted.clone()
+                    };
+                    ("好友", name, status_text.clone())
+                }
+            }
+            SteamToastKind::BatteryLow { percent } => (
+                "电量不足",
+                format!("电池电量剩余 {}%", percent),
+                "请连接电源适配器".to_string(),
+            ),
+        }
+    }
+}
+
+/// Returns true iff `rare_percent` is finite and within `0.0..=10.0`.
+pub(crate) fn is_rare_achievement(rare_percent: f32) -> bool {
+    rare_percent.is_finite() && (0.0..=RARE_ACHIEVEMENT_THRESHOLD).contains(&rare_percent)
+}
+
+/// Deterministic slide-in / hold / fade-out opacity curve in `0.0..=1.0`.
+///
+/// - `elapsed_ms == 0` or `elapsed_ms >= duration_ms` or `duration_ms == 0` -> `0.0`
+/// - Fade-in: first `min(250, duration_ms / 3)` ms smoothly ramps `0.0 -> 1.0`
+/// - Hold: steady `1.0`
+/// - Fade-out: final `min(400, duration_ms / 3)` ms smoothly ramps `1.0 -> 0.0`
+pub(crate) fn toast_opacity(elapsed_ms: u32, duration_ms: u32) -> f32 {
+    if duration_ms == 0 || elapsed_ms == 0 || elapsed_ms >= duration_ms {
+        return 0.0;
+    }
+
+    let max_phase = (duration_ms / 3).max(1);
+    let fade_in_ms = 250_u32.min(max_phase);
+    let fade_out_ms = 400_u32.min(max_phase);
+    let fade_out_start = duration_ms.saturating_sub(fade_out_ms);
+
+    if elapsed_ms < fade_in_ms {
+        let t = (elapsed_ms as f32 / fade_in_ms as f32).clamp(0.0, 1.0);
+        // Smooth ease-out cubic: monotonic 0 -> 1.
+        1.0 - (1.0 - t).powi(3)
+    } else if elapsed_ms <= fade_out_start {
+        1.0
+    } else {
+        let remaining = duration_ms.saturating_sub(elapsed_ms);
+        let t = (remaining as f32 / fade_out_ms as f32).clamp(0.0, 1.0);
+        // Smooth ease-in cubic toward 0: monotonic 1 -> 0.
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Compute the resting bottom-right toast rectangle (`340x76` logical px, `20px` margin),
+/// clamped safely inside `viewport` so it never has negative dimensions or overflows.
+pub(crate) fn compute_toast_rect(viewport: Rect) -> Rect {
+    let vp_w = viewport.width().max(0.0);
+    let vp_h = viewport.height().max(0.0);
+
+    let margin_x = TOAST_MARGIN.min(vp_w * 0.10);
+    let margin_y = TOAST_MARGIN.min(vp_h * 0.10);
+
+    let max_w = (vp_w - 2.0 * margin_x).max(0.0);
+    let max_h = (vp_h - 2.0 * margin_y).max(0.0);
+
+    let w = TOAST_WIDTH.min(max_w);
+    let h = TOAST_HEIGHT.min(max_h);
+
+    let right = (viewport.right() - margin_x).max(viewport.left() + w);
+    let bottom = (viewport.bottom() - margin_y).max(viewport.top() + h);
+    let left = (right - w).max(viewport.left());
+    let top = (bottom - h).max(viewport.top());
+
+    Rect::from_min_size(pos2(left, top), vec2(w, h))
+}
+
+/// Resolve the toast border color (gold/blue rare glow for rare achievements `<= 10.0%`).
+pub(crate) fn toast_border_color(spec: &SteamToastSpec) -> Color32 {
+    match &spec.kind {
+        SteamToastKind::AchievementUnlock { rare_percent, .. } => {
+            if is_rare_achievement(*rare_percent) {
+                COLOR_RARE_GOLD
+            } else {
+                COLOR_BORDER_SUBTLE
+            }
+        }
+        SteamToastKind::ScreenshotSaved { .. } => COLOR_STEAM_BLUE,
+        SteamToastKind::FriendStatus { .. } => COLOR_BORDER_SUBTLE,
+        SteamToastKind::BatteryLow { .. } => COLOR_WARNING_AMBER,
+    }
+}
+
+/// Paint a non-focus-stealing SteamOS bottom-right toast card onto `painter`.
+/// Returns the painted rect (or `None` when fully transparent / expired).
+pub(crate) fn paint_steam_toast(
+    painter: &Painter,
+    viewport: Rect,
+    spec: &SteamToastSpec,
+) -> Option<Rect> {
+    let alpha = toast_opacity(spec.elapsed_ms, spec.duration_ms);
+    if alpha <= 0.001 || !viewport.is_positive() {
+        return None;
+    }
+
+    let base_rect = compute_toast_rect(viewport);
+    if !base_rect.is_positive() {
+        return None;
+    }
+
+    // Subtle upward slide-in during entry, clamped strictly inside viewport.
+    let slide_dy = ((1.0 - alpha) * 14.0).min((viewport.bottom() - base_rect.bottom()).max(0.0));
+    let rect = base_rect.translate(vec2(0.0, slide_dy));
+
+    let vp_painter = painter.with_clip_rect(viewport.intersect(painter.clip_rect()));
+    let corner = paint::radius(8.0);
+    let is_rare = spec.is_rare_achievement();
+    let border_col = toast_border_color(spec);
+
+    // Drop shadow / rare achievement outer glow.
+    let glow_color = if is_rare {
+        w::mix(COLOR_RARE_GOLD, COLOR_STEAM_BLUE, 0.35).gamma_multiply(0.55 * alpha)
+    } else {
+        Color32::from_black_alpha((160.0 * alpha) as u8)
+    };
+    let shadow = Shadow {
+        offset: [0, 4],
+        blur: if is_rare { 22 } else { 16 },
+        spread: if is_rare { 2 } else { 0 },
+        color: glow_color,
+    };
+    vp_painter.add(shadow.as_shape(rect, corner));
+
+    // Card background (#1b2838).
+    let bg = COLOR_PANEL_BG.gamma_multiply(alpha);
+    vp_painter.rect_filled(rect, corner, bg);
+
+    // Rare achievement subtle gold-to-blue top accent bar.
+    if is_rare {
+        let strip = Rect::from_min_size(rect.min, vec2(rect.width(), 3.0_f32.min(rect.height())));
+        w::gradient(
+            &vp_painter.with_clip_rect(strip),
+            strip,
+            COLOR_RARE_GOLD.gamma_multiply(alpha),
+            COLOR_STEAM_BLUE.gamma_multiply(alpha),
+            true,
+        );
+    }
+
+    // Card border stroke.
+    let stroke_w = if is_rare { 2.0 } else { 1.0 };
+    vp_painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(stroke_w, border_col.gamma_multiply(alpha)),
+        StrokeKind::Inside,
+    );
+
+    let card_painter = vp_painter.with_clip_rect(rect.intersect(vp_painter.clip_rect()));
+
+    // Left badge icon box.
+    let icon_pad = (12.0_f32).min(rect.height() * 0.16);
+    let icon_side = (rect.height() - 2.0 * icon_pad).clamp(0.0, 48.0).min(rect.width() * 0.25);
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.left() + icon_pad, rect.center().y - icon_side * 0.5),
+        vec2(icon_side, icon_side),
+    );
+
+    let (glyph, badge_bg, badge_fg) = match &spec.kind {
+        SteamToastKind::AchievementUnlock { rare_percent, .. } => {
+            if is_rare_achievement(*rare_percent) {
+                ("★", w::mix(COLOR_RARE_GOLD, COLOR_PANEL_BG, 0.72), COLOR_RARE_GOLD)
+            } else {
+                ("★", COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE)
+            }
+        }
+        SteamToastKind::ScreenshotSaved { .. } => ("▣", COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
+        SteamToastKind::FriendStatus { .. } => ("●", COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
+        SteamToastKind::BatteryLow { .. } => ("!", COLOR_SURFACE_ELEVATED, COLOR_WARNING_AMBER),
+    };
+
+    if icon_rect.is_positive() {
+        card_painter.rect_filled(icon_rect, paint::radius(6.0), badge_bg.gamma_multiply(alpha));
+        card_painter.text(
+            icon_rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            w::font_bold((22.0_f32).min(icon_side * 0.6).max(10.0)),
+            badge_fg.gamma_multiply(alpha),
+        );
+    }
+
+    // Text column.
+    let text_left = icon_rect.right() + (12.0_f32).min(rect.width() * 0.04);
+    let text_w = (rect.right() - text_left - icon_pad).max(1.0);
+    let (tag, title, subtitle) = spec.resolved_copy();
+
+    let tag_color = if is_rare {
+        COLOR_RARE_GOLD
+    } else if matches!(spec.kind, SteamToastKind::BatteryLow { .. }) {
+        COLOR_WARNING_AMBER
+    } else {
+        COLOR_STEAM_BLUE
+    };
+
+    let h = rect.height();
+    paint::line(
+        &card_painter,
+        pos2(text_left, rect.top() + h * 0.22),
+        Align2::LEFT_CENTER,
+        tag,
+        w::font_semibold((11.0_f32).min(h * 0.18).max(8.0)),
+        tag_color.gamma_multiply(alpha),
+        text_w,
+    );
+    paint::line(
+        &card_painter,
+        pos2(text_left, rect.top() + h * 0.50),
+        Align2::LEFT_CENTER,
+        &title,
+        w::font_bold((15.0_f32).min(h * 0.24).max(9.0)),
+        COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
+        text_w,
+    );
+    paint::line(
+        &card_painter,
+        pos2(text_left, rect.top() + h * 0.78),
+        Align2::LEFT_CENTER,
+        &subtitle,
+        w::font((12.0_f32).min(h * 0.19).max(8.0)),
+        COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+        text_w,
+    );
+
+    Some(rect)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Hold-Guide Shortcut Chord Cheat-Sheet Overlay
+// ---------------------------------------------------------------------------
+
+/// A single SteamOS Guide-chord shortcut entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChordEntry {
+    pub key_glyph: &'static str,
+    pub round_glyph: bool,
+    pub action_label: &'static str,
+}
+
+/// Exact Steam Deck / Odin 3 hold-Guide shortcut chords.
+pub(crate) const GUIDE_CHORDS: [ChordEntry; 7] = [
+    ChordEntry {
+        key_glyph: "A",
+        round_glyph: true,
+        action_label: "打开快速访问菜单",
+    },
+    ChordEntry {
+        key_glyph: "X",
+        round_glyph: true,
+        action_label: "显示屏幕键盘",
+    },
+    ChordEntry {
+        key_glyph: "RB",
+        round_glyph: false,
+        action_label: "截取屏幕截图",
+    },
+    ChordEntry {
+        key_glyph: "LB",
+        round_glyph: false,
+        action_label: "切换屏幕放大镜",
+    },
+    ChordEntry {
+        key_glyph: "方向键",
+        round_glyph: false,
+        action_label: "调节亮度 / 快捷导航",
+    },
+    ChordEntry {
+        key_glyph: "Start",
+        round_glyph: false,
+        action_label: "打开游戏内菜单",
+    },
+    ChordEntry {
+        key_glyph: "长按 B",
+        round_glyph: false,
+        action_label: "强制退出当前游戏",
+    },
+];
+
+/// Positioned cell inside the chord cheat-sheet modal grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChordCellLayout {
+    pub entry: ChordEntry,
+    pub rect: Rect,
+}
+
+/// Complete computed layout for the centered hold-Guide chord cheat-sheet overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChordSheetLayout {
+    pub scrim_rect: Rect,
+    pub modal_rect: Rect,
+    pub header_rect: Rect,
+    pub cells: Vec<ChordCellLayout>,
+    pub footer_rect: Rect,
+    pub columns: usize,
+}
+
+/// Compute centered, clamped, non-overlapping modal grid geometry for the chord cheat-sheet.
+pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
+    let vp_w = viewport.width().max(0.0);
+    let vp_h = viewport.height().max(0.0);
+
+    let outer_margin_x = (32.0_f32).min(vp_w * 0.08);
+    let outer_margin_y = (28.0_f32).min(vp_h * 0.08);
+
+    let max_modal_w = (vp_w - 2.0 * outer_margin_x).max(0.0);
+    let max_modal_h = (vp_h - 2.0 * outer_margin_y).max(0.0);
+
+    // 2 columns on standard Deck / 1080p viewports; collapse to 1 column on narrow viewports.
+    let columns: usize = if max_modal_w >= 540.0 { 2 } else { 1 };
+    let rows: usize = GUIDE_CHORDS.len().div_ceil(columns);
+
+    let desired_w = if columns == 2 { 760.0 } else { 420.0 };
+    let desired_h = if columns == 2 { 410.0 } else { 480.0 };
+
+    let modal_w = desired_w.min(max_modal_w);
+    let modal_h = desired_h.min(max_modal_h);
+    let modal_rect = Rect::from_center_size(viewport.center(), vec2(modal_w, modal_h));
+
+    let pad_x = (24.0_f32).min(modal_w * 0.08);
+    let pad_y = (20.0_f32).min(modal_h * 0.08);
+    let inner_w = (modal_w - 2.0 * pad_x).max(0.0);
+    let inner_h = (modal_h - 2.0 * pad_y).max(0.0);
+    let inner_left = modal_rect.left() + pad_x;
+    let inner_top = modal_rect.top() + pad_y;
+
+    // Proportional vertical allocation guarantees zero overlap even on tiny viewports.
+    let header_h = (52.0_f32).min(inner_h * 0.22);
+    let footer_h = (28.0_f32).min(inner_h * 0.14);
+    let gap_header = (12.0_f32).min(inner_h * 0.04);
+    let gap_footer = (12.0_f32).min(inner_h * 0.04);
+
+    let header_rect = Rect::from_min_size(pos2(inner_left, inner_top), vec2(inner_w, header_h));
+    let footer_top = (modal_rect.bottom() - pad_y - footer_h).max(header_rect.bottom());
+    let footer_rect = Rect::from_min_size(pos2(inner_left, footer_top), vec2(inner_w, footer_h));
+
+    let grid_top = (header_rect.bottom() + gap_header).min(footer_rect.top());
+    let grid_bottom = (footer_rect.top() - gap_footer).max(grid_top);
+    let grid_h = (grid_bottom - grid_top).max(0.0);
+
+    let col_gap = if columns > 1 { (14.0_f32).min(inner_w * 0.04) } else { 0.0 };
+    let row_gap = if rows > 1 {
+        (10.0_f32).min(grid_h / (rows as f32 * 4.0))
+    } else {
+        0.0
+    };
+
+    let cell_w = if columns > 0 {
+        ((inner_w - col_gap * (columns.saturating_sub(1)) as f32) / columns as f32).max(0.0)
+    } else {
+        0.0
+    };
+    let cell_h = if rows > 0 {
+        ((grid_h - row_gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut cells = Vec::with_capacity(GUIDE_CHORDS.len());
+    for (idx, entry) in GUIDE_CHORDS.iter().copied().enumerate() {
+        let col = idx % columns;
+        let row = idx / columns;
+        let x = inner_left + col as f32 * (cell_w + col_gap);
+        let y = grid_top + row as f32 * (cell_h + row_gap);
+        let rect = Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h));
+        cells.push(ChordCellLayout { entry, rect });
+    }
+
+    ChordSheetLayout {
+        scrim_rect: viewport,
+        modal_rect,
+        header_rect,
+        cells,
+        footer_rect,
+        columns,
+    }
+}
+
+/// Paint a crisp SteamOS button glyph pill or circle centered vertically at `(left_x, center_y)`.
+/// Returns the painted glyph rect.
+fn paint_chord_glyph(
+    painter: &Painter,
+    left_x: f32,
+    center_y: f32,
+    label: &str,
+    round: bool,
+    height: f32,
+    alpha: f32,
+    accent: bool,
+) -> Rect {
+    let h = height.max(12.0);
+    let font = w::font_bold((h * 0.48).clamp(8.0, 15.0));
+    let wdt = if round {
+        h
+    } else {
+        (paint::text_width(painter, label, font.clone()) + h * 0.65).max(h)
+    };
+    let rect = Rect::from_min_size(pos2(left_x, center_y - h * 0.5), vec2(wdt, h));
+
+    let fill = if accent {
+        COLOR_STEAM_BLUE.gamma_multiply(alpha)
+    } else {
+        COLOR_SURFACE_ELEVATED.gamma_multiply(alpha)
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if accent {
+            COLOR_FOCUS_WHITE.gamma_multiply(0.55 * alpha)
+        } else {
+            COLOR_FOCUS_WHITE.gamma_multiply(0.42 * alpha)
+        },
+    );
+
+    if round {
+        painter.circle_filled(rect.center(), h * 0.5, fill);
+        painter.circle_stroke(rect.center(), (h * 0.5 - 0.5).max(0.0), stroke);
+    } else {
+        let r = paint::radius(h * 0.28);
+        painter.rect_filled(rect, r, fill);
+        painter.rect_stroke(rect, r, stroke, StrokeKind::Inside);
+    }
+
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        COLOR_FOCUS_WHITE.gamma_multiply(alpha),
+    );
+    rect
+}
+
+/// Paint the centered semi-transparent `#0e141b` hold-Guide shortcut chord cheat-sheet overlay.
+pub(crate) fn paint_chord_sheet(
+    painter: &Painter,
+    viewport: Rect,
+    opacity: f32,
+) -> ChordSheetLayout {
+    let layout = compute_chord_sheet_layout(viewport);
+    let alpha = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if alpha <= 0.001 || !viewport.is_positive() {
+        return layout;
+    }
+
+    let vp_painter = painter.with_clip_rect(viewport.intersect(painter.clip_rect()));
+
+    // Soft full-viewport backdrop.
+    vp_painter.rect_filled(
+        layout.scrim_rect,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(
+            COLOR_SCRIM_BASE.r(),
+            COLOR_SCRIM_BASE.g(),
+            COLOR_SCRIM_BASE.b(),
+            (0.45 * alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+        ),
+    );
+
+    if !layout.modal_rect.is_positive() {
+        return layout;
+    }
+
+    let modal_corner = paint::radius(12.0);
+    let shadow = Shadow {
+        offset: [0, 8],
+        blur: 36,
+        spread: 0,
+        color: Color32::from_black_alpha((180.0 * alpha) as u8),
+    };
+    vp_painter.add(shadow.as_shape(layout.modal_rect, modal_corner));
+
+    // Centered semi-transparent #0e141b modal panel.
+    vp_painter.rect_filled(
+        layout.modal_rect,
+        modal_corner,
+        Color32::from_rgba_unmultiplied(
+            COLOR_SCRIM_BASE.r(),
+            COLOR_SCRIM_BASE.g(),
+            COLOR_SCRIM_BASE.b(),
+            (0.92 * alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+        ),
+    );
+    vp_painter.rect_stroke(
+        layout.modal_rect,
+        modal_corner,
+        Stroke::new(1.5, COLOR_BORDER_SUBTLE.gamma_multiply(alpha)),
+        StrokeKind::Inside,
+    );
+
+    let modal_painter = vp_painter.with_clip_rect(layout.modal_rect.intersect(vp_painter.clip_rect()));
+
+    // Header.
+    if layout.header_rect.is_positive() {
+        let title_sz = (20.0_f32).min((layout.header_rect.height() * 0.48).max(10.0));
+        let sub_sz = (12.0_f32).min((layout.header_rect.height() * 0.28).max(8.0));
+        paint::line(
+            &modal_painter,
+            pos2(layout.header_rect.left(), layout.header_rect.top() + layout.header_rect.height() * 0.34),
+            Align2::LEFT_CENTER,
+            "STEAM 快捷组合键",
+            w::font_bold(title_sz),
+            COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
+            layout.header_rect.width().max(1.0),
+        );
+        paint::line(
+            &modal_painter,
+            pos2(layout.header_rect.left(), layout.header_rect.bottom() - layout.header_rect.height() * 0.18),
+            Align2::LEFT_CENTER,
+            "按住 STEAM / Guide 键并按下以下按键",
+            w::font(sub_sz),
+            COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+            layout.header_rect.width().max(1.0),
+        );
+    }
+
+    // Chord cells.
+    for cell in &layout.cells {
+        if !cell.rect.is_positive() {
+            continue;
+        }
+        let cell_corner = paint::radius(8.0);
+        modal_painter.rect_filled(
+            cell.rect,
+            cell_corner,
+            Color32::from_rgba_unmultiplied(
+                COLOR_PANEL_BG.r(),
+                COLOR_PANEL_BG.g(),
+                COLOR_PANEL_BG.b(),
+                (0.88 * alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ),
+        );
+        modal_painter.rect_stroke(
+            cell.rect,
+            cell_corner,
+            Stroke::new(1.0, COLOR_BORDER_SUBTLE.gamma_multiply(0.75 * alpha)),
+            StrokeKind::Inside,
+        );
+
+        let cell_painter = modal_painter.with_clip_rect(cell.rect.intersect(modal_painter.clip_rect()));
+        let pad = (12.0_f32).min(cell.rect.width() * 0.05);
+        let glyph_h = (28.0_f32).min(cell.rect.height() * 0.62);
+        let cy = cell.rect.center().y;
+
+        let steam_rect = paint_chord_glyph(
+            &cell_painter,
+            cell.rect.left() + pad,
+            cy,
+            "STEAM",
+            false,
+            glyph_h,
+            alpha,
+            true,
+        );
+
+        let plus_x = steam_rect.right() + 8.0;
+        cell_painter.text(
+            pos2(plus_x, cy),
+            Align2::CENTER_CENTER,
+            "+",
+            w::font_bold((14.0_f32).min(glyph_h * 0.55).max(8.0)),
+            COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+        );
+
+        let key_rect = paint_chord_glyph(
+            &cell_painter,
+            plus_x + 8.0,
+            cy,
+            cell.entry.key_glyph,
+            cell.entry.round_glyph,
+            glyph_h,
+            alpha,
+            false,
+        );
+
+        let label_left = key_rect.right() + 12.0;
+        let label_w = (cell.rect.right() - label_left - pad).max(1.0);
+        paint::line(
+            &cell_painter,
+            pos2(label_left, cy),
+            Align2::LEFT_CENTER,
+            cell.entry.action_label,
+            w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0))),
+            COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
+            label_w,
+        );
+    }
+
+    // Footer hint.
+    if layout.footer_rect.is_positive() {
+        paint::line(
+            &modal_painter,
+            layout.footer_rect.center(),
+            Align2::CENTER_CENTER,
+            "松开 STEAM 键以关闭",
+            w::font((12.0_f32).min((layout.footer_rect.height() * 0.55).max(8.0))),
+            COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+            layout.footer_rect.width().max(1.0),
+        );
+    }
+
+    layout
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewport(w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
+    }
+
+    fn assert_non_negative(r: Rect, label: &str) {
+        assert!(
+            r.width() >= 0.0 && r.height() >= 0.0,
+            "{label} has negative dimensions: {r:?}"
+        );
+    }
+
+    fn rects_overlap_strict(a: Rect, b: Rect) -> bool {
+        let inter = a.intersect(b);
+        inter.width() > 0.01 && inter.height() > 0.01
+    }
+
+    fn assert_inside(inner: Rect, outer: Rect, label: &str) {
+        assert!(
+            inner.left() >= outer.left() - 0.01
+                && inner.top() >= outer.top() - 0.01
+                && inner.right() <= outer.right() + 0.01
+                && inner.bottom() <= outer.bottom() + 0.01,
+            "{label} ({inner:?}) escapes outer ({outer:?})"
+        );
+    }
+
+    #[test]
+    fn ingame_drawer_geometry_across_viewports() {
+        // 1080p@150% (1280x720), 800p@100% (1280x800), and tiny viewports.
+        let viewports = [
+            ("1080p@150%", viewport(1280.0, 720.0)),
+            ("800p@100%", viewport(1280.0, 800.0)),
+            ("tiny-320x240", viewport(320.0, 240.0)),
+            ("tiny-200x160", viewport(200.0, 160.0)),
+            ("tiny-80x60", viewport(80.0, 60.0)),
+        ];
+
+        let spec = InGameOverlaySpec::new("Cyberpunk 2077", "已游玩 01:42");
+        for (name, vp) in viewports {
+            let layout = compute_ingame_overlay_layout(vp, &spec);
+            assert_non_negative(layout.panel_rect, name);
+            assert_inside(layout.panel_rect, vp, name);
+            assert!((layout.panel_rect.width() - DRAWER_WIDTH.min(vp.width())).abs() < 0.01);
+
+            assert_non_negative(layout.header_rect, name);
+            assert_non_negative(layout.resume_rect, name);
+            assert_inside(layout.header_rect, layout.panel_rect, name);
+            assert_inside(layout.resume_rect, layout.panel_rect, name);
+
+            assert_eq!(layout.item_rects.len(), 6);
+            let mut all_rects = vec![layout.header_rect, layout.resume_rect];
+            for (_, r) in &layout.item_rects {
+                assert_non_negative(*r, name);
+                assert_inside(*r, layout.panel_rect, name);
+                all_rects.push(*r);
+            }
+
+            // Ensure zero pairwise overlap among header, resume CTA, and all 6 menu items.
+            for i in 0..all_rects.len() {
+                for j in (i + 1)..all_rects.len() {
+                    assert!(
+                        !rects_overlap_strict(all_rects[i], all_rects[j]),
+                        "{name}: rects {i} ({:?}) and {j} ({:?}) overlap",
+                        all_rects[i],
+                        all_rects[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ingame_drawer_slide_progress_and_menu_entries() {
+        let vp = viewport(1280.0, 720.0);
+        let mut spec = InGameOverlaySpec::new("Elden Ring", "已游玩 00:35");
+
+        spec.slide_progress = 0.0;
+        let hidden = compute_ingame_overlay_layout(vp, &spec);
+        assert!((hidden.panel_rect.right() - 0.0).abs() < 0.01);
+
+        spec.slide_progress = 0.5;
+        let mid = compute_ingame_overlay_layout(vp, &spec);
+        assert!((mid.panel_rect.left() - (-160.0)).abs() < 0.01);
+
+        spec.slide_progress = 1.0;
+        let open = compute_ingame_overlay_layout(vp, &spec);
+        assert!((open.panel_rect.left() - 0.0).abs() < 0.01);
+        assert!((open.panel_rect.width() - 320.0).abs() < 0.01);
+
+        let labels: Vec<&str> = OverlayMenuItem::ALL.iter().map(|i| i.label()).collect();
+        assert_eq!(
+            labels,
+            vec!["成就", "指南", "笔记", "控制器设置", "屏幕截图", "退出游戏"]
+        );
+        for item in OverlayMenuItem::ALL {
+            assert_eq!(item.is_danger(), item == OverlayMenuItem::ExitGame);
+        }
+    }
+
+    #[test]
+    fn toast_rect_across_viewports() {
+        // Standard 1080p@150% and 800p@100%: exact 340x76 with 20px margin.
+        for vp in [viewport(1280.0, 720.0), viewport(1280.0, 800.0)] {
+            let r = compute_toast_rect(vp);
+            assert!((r.width() - TOAST_WIDTH).abs() < 0.01);
+            assert!((r.height() - TOAST_HEIGHT).abs() < 0.01);
+            assert!((vp.right() - r.right() - TOAST_MARGIN).abs() < 0.01);
+            assert!((vp.bottom() - r.bottom() - TOAST_MARGIN).abs() < 0.01);
+            assert_inside(r, vp, "standard toast");
+        }
+
+        // Tiny viewports: safely clamped inside viewport with zero negative dimensions.
+        for vp in [
+            viewport(300.0, 120.0),
+            viewport(180.0, 70.0),
+            viewport(40.0, 20.0),
+            viewport(0.0, 0.0),
+        ] {
+            let r = compute_toast_rect(vp);
+            assert_non_negative(r, "tiny toast");
+            assert_inside(r, vp, "tiny toast");
+        }
+    }
+
+    #[test]
+    fn toast_opacity_curve_boundaries() {
+        // Degenerate and boundary cases.
+        assert_eq!(toast_opacity(0, 4000), 0.0);
+        assert_eq!(toast_opacity(4000, 4000), 0.0);
+        assert_eq!(toast_opacity(5000, 4000), 0.0);
+        assert_eq!(toast_opacity(0, 0), 0.0);
+        assert_eq!(toast_opacity(100, 0), 0.0);
+
+        // Fade-in strictly increasing inside (0, 250).
+        let a1 = toast_opacity(50, 4000);
+        let a2 = toast_opacity(150, 4000);
+        assert!(a1 > 0.0 && a1 < a2 && a2 < 1.0);
+
+        // Hold plateau at 1.0.
+        assert_eq!(toast_opacity(250, 4000), 1.0);
+        assert_eq!(toast_opacity(2000, 4000), 1.0);
+        assert_eq!(toast_opacity(3600, 4000), 1.0);
+
+        // Fade-out strictly decreasing inside (3600, 4000).
+        let b1 = toast_opacity(3700, 4000);
+        let b2 = toast_opacity(3900, 4000);
+        assert!(b1 < 1.0 && b1 > b2 && b2 > 0.0);
+
+        // Short duration (< 750ms) stays bounded and smooth.
+        let short_mid = toast_opacity(150, 300);
+        assert_eq!(short_mid, 1.0);
+        let short_in = toast_opacity(50, 300);
+        let short_out = toast_opacity(250, 300);
+        assert!(short_in > 0.0 && short_in < 1.0);
+        assert!(short_out > 0.0 && short_out < 1.0);
+    }
+
+    #[test]
+    fn rare_achievement_threshold_and_border() {
+        assert!(is_rare_achievement(0.0));
+        assert!(is_rare_achievement(0.4));
+        assert!(is_rare_achievement(9.99));
+        assert!(is_rare_achievement(10.0));
+
+        assert!(!is_rare_achievement(10.01));
+        assert!(!is_rare_achievement(45.0));
+        assert!(!is_rare_achievement(-0.1));
+        assert!(!is_rare_achievement(f32::NAN));
+        assert!(!is_rare_achievement(f32::INFINITY));
+
+        let rare_toast = SteamToastSpec {
+            kind: SteamToastKind::AchievementUnlock {
+                title: "无伤通关".to_string(),
+                description: "仅 2.3% 的玩家拥有".to_string(),
+                rare_percent: 2.3,
+            },
+            elapsed_ms: 1000,
+            duration_ms: 4000,
+            hide_preview: false,
+        };
+        let common_toast = SteamToastSpec {
+            kind: SteamToastKind::AchievementUnlock {
+                title: "初入江湖".to_string(),
+                description: "完成序章".to_string(),
+                rare_percent: 62.5,
+            },
+            elapsed_ms: 1000,
+            duration_ms: 4000,
+            hide_preview: false,
+        };
+
+        assert!(rare_toast.is_rare_achievement());
+        assert!(!common_toast.is_rare_achievement());
+        assert_eq!(toast_border_color(&rare_toast), COLOR_RARE_GOLD);
+        assert_eq!(toast_border_color(&common_toast), COLOR_BORDER_SUBTLE);
+        assert_eq!(rare_toast.resolved_copy().0, "稀有成就已解锁");
+        assert_eq!(common_toast.resolved_copy().0, "成就已解锁");
+    }
+
+    #[test]
+    fn friend_toast_privacy_redaction() {
+        let mut toast = SteamToastSpec {
+            kind: SteamToastKind::FriendStatus {
+                display_name_redacted: "Alice_Secret".to_string(),
+                status_text: "正在玩 秘密测试版".to_string(),
+            },
+            elapsed_ms: 1000,
+            duration_ms: 4000,
+            hide_preview: false,
+        };
+
+        let (_, title_visible, body_visible) = toast.resolved_copy();
+        assert_eq!(title_visible, "Alice_Secret");
+        assert_eq!(body_visible, "正在玩 秘密测试版");
+
+        toast.hide_preview = true;
+        let (_, title_hidden, body_hidden) = toast.resolved_copy();
+        assert_eq!(title_hidden, REDACTED_FRIEND_TITLE);
+        assert_eq!(body_hidden, REDACTED_FRIEND_BODY);
+        assert!(!title_hidden.contains("Alice_Secret"));
+        assert!(!body_hidden.contains("秘密测试版"));
+    }
+
+    #[test]
+    fn chord_sheet_geometry_across_viewports() {
+        let viewports = [
+            ("1080p@150%", viewport(1280.0, 720.0), 2usize),
+            ("800p@100%", viewport(1280.0, 800.0), 2usize),
+            ("tiny-360x280", viewport(360.0, 280.0), 1usize),
+            ("tiny-200x160", viewport(200.0, 160.0), 1usize),
+        ];
+
+        for (name, vp, expected_cols) in viewports {
+            let layout = compute_chord_sheet_layout(vp);
+            assert_eq!(layout.columns, expected_cols, "{name} column count");
+            assert_non_negative(layout.modal_rect, name);
+            assert_inside(layout.modal_rect, vp, name);
+            assert!((layout.modal_rect.center().x - vp.center().x).abs() < 0.01);
+            assert!((layout.modal_rect.center().y - vp.center().y).abs() < 0.01);
+
+            assert_eq!(layout.cells.len(), 7);
+            let mut all_rects = vec![layout.header_rect, layout.footer_rect];
+            for cell in &layout.cells {
+                assert_non_negative(cell.rect, name);
+                assert_inside(cell.rect, layout.modal_rect, name);
+                all_rects.push(cell.rect);
+            }
+
+            for i in 0..all_rects.len() {
+                for j in (i + 1)..all_rects.len() {
+                    assert!(
+                        !rects_overlap_strict(all_rects[i], all_rects[j]),
+                        "{name}: rects {i} ({:?}) and {j} ({:?}) overlap",
+                        all_rects[i],
+                        all_rects[j]
+                    );
+                }
+            }
+        }
+
+        // Verify all required SteamOS hold-Guide chords are present.
+        let keys: Vec<&str> = GUIDE_CHORDS.iter().map(|c| c.key_glyph).collect();
+        assert_eq!(keys, vec!["A", "X", "RB", "LB", "方向键", "Start", "长按 B"]);
+    }
+}
