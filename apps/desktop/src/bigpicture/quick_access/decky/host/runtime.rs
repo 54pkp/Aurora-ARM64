@@ -44,6 +44,163 @@ const FAULT_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const FAULT_BACKOFF_MAX_SHIFT: u32 = 6;
 const MAX_TRACKED_PLUGINS: usize = 256;
 
+pub(super) type ServiceDispatchFuture = Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send>>;
+pub(super) type ServiceDispatchFn = Arc<dyn Fn(&str, &Value) -> Option<ServiceDispatchFuture> + Send + Sync>;
+pub(super) type FaultReportFn = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(super) struct RuntimeHooks {
+    pub service_dispatch: Option<ServiceDispatchFn>,
+    pub on_fault: Option<FaultReportFn>,
+}
+
+const MAX_STORAGE_BYTES: usize = 256 * 1024;
+const MAX_STORAGE_KEYS: usize = 512;
+const MAX_STORAGE_KEY_LEN: usize = 256;
+static STORAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sanitize_storage_filename(plugin_name: &str) -> Option<String> {
+    let trimmed = plugin_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut safe = String::with_capacity(trimmed.len().min(96) + 5);
+    for ch in trimmed.chars() {
+        if safe.len() >= 96 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    let safe = safe.trim_matches('.');
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return None;
+    }
+    Some(format!("{safe}.json"))
+}
+
+fn default_storage_dir() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg).join("aurora").join("decky-storage"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("aurora")
+                .join("decky-storage"),
+        );
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(appdata).join("aurora").join("decky-storage"));
+    }
+    None
+}
+
+fn load_plugin_storage(dir: &std::path::Path, plugin_name: &str) -> serde_json::Map<String, Value> {
+    let Some(file_name) = sanitize_storage_filename(plugin_name) else {
+        return serde_json::Map::new();
+    };
+    let path = dir.join(file_name);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return serde_json::Map::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_STORAGE_BYTES as u64 {
+        return serde_json::Map::new();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return serde_json::Map::new();
+    };
+    if bytes.len() > MAX_STORAGE_BYTES {
+        return serde_json::Map::new();
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) if map.len() <= MAX_STORAGE_KEYS => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+fn write_plugin_storage_atomic(
+    dir: &std::path::Path,
+    plugin_name: &str,
+    map: &serde_json::Map<String, Value>,
+) -> bool {
+    let Some(file_name) = sanitize_storage_filename(plugin_name) else {
+        return false;
+    };
+    if map.len() > MAX_STORAGE_KEYS {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(map) else {
+        return false;
+    };
+    if bytes.len() > MAX_STORAGE_BYTES {
+        return false;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let seq = STORAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    let dst = dir.join(file_name);
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, &dst).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn apply_storage_sync(dir: &std::path::Path, plugin_name: &str, msg: &Value) -> bool {
+    let Some(op) = msg["op"].as_str() else {
+        return false;
+    };
+    let mut map = load_plugin_storage(dir, plugin_name);
+    match op {
+        "set" => {
+            let Some(key) = msg["key"]
+                .as_str()
+                .filter(|k| !k.is_empty() && k.len() <= MAX_STORAGE_KEY_LEN && !k.chars().any(char::is_control))
+            else {
+                return false;
+            };
+            if !map.contains_key(key) && map.len() >= MAX_STORAGE_KEYS {
+                return false;
+            }
+            let value = msg.get("value").cloned().unwrap_or(Value::Null);
+            map.insert(key.to_owned(), value);
+        }
+        "remove" => {
+            let Some(key) = msg["key"].as_str().filter(|k| !k.is_empty() && k.len() <= MAX_STORAGE_KEY_LEN) else {
+                return false;
+            };
+            map.remove(key);
+        }
+        "clear" => {
+            map.clear();
+        }
+        _ => return false,
+    }
+    write_plugin_storage_atomic(dir, plugin_name, &map)
+}
+
 enum CallError {
     Loader(loader::Failure),
     Service(&'static str),
@@ -594,17 +751,10 @@ impl Approvals {
     }
 }
 
-// A confirmation must show the entire request on the trusted surface. Do not
-// clip hidden parameters after a benign-looking prefix, or render bidi markup.
+// Format RPC arguments for native review with a 64 KiB cap (replacing the
+// legacy 512-char hard rejection) while still rejecting bidi/zero-width chars.
 fn reviewable(args: &[Value]) -> Option<String> {
-    let text = serde_json::to_string(args).ok()?;
-    (text.chars().count() <= 512
-        && !text.chars().any(|c| {
-            matches!(c,
-                '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'
-            )
-        }))
-    .then_some(text)
+    standard::format_reviewable_args(args)
 }
 
 async fn send(tx: &mpsc::Sender<Value>, msg: Value) -> R<()> {
@@ -673,7 +823,7 @@ fn can_dispatch_confirm(
     npu_locked: bool,
 ) -> bool {
     if npu_locked
-        || grants::is_forbidden_npu_method(&req.method)
+        || standard::HostSafetyPolicy::is_forbidden_npu_write(&req.method, &req.args)
         || process_guard::is_protected_termination_rpc(
             &req.method,
             &req.args,
@@ -1218,15 +1368,57 @@ pub(super) async fn run(
     client: &Client,
     owner: Option<u64>,
 ) -> R<()> {
+    run_with_hooks(
+        plugin,
+        info,
+        preview,
+        fixture,
+        bridge_ok,
+        size,
+        actions,
+        client,
+        owner,
+        RuntimeHooks::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_with_hooks(
+    plugin: Plugin,
+    info: Value,
+    preview: Option<super::super::collection_preview::Preview>,
+    fixture: bool,
+    bridge_ok: bool,
+    size: [u32; 2],
+    actions: mpsc::Receiver<Action>,
+    client: &Client,
+    owner: Option<u64>,
+    hooks: RuntimeHooks,
+) -> R<()> {
     if !fixture {
         check_plugin_attach(&plugin.name)?;
     }
     let plugin_name = plugin.name.clone();
-    let result = run_inner(plugin, info, preview, fixture, bridge_ok, size, actions, client, owner).await;
+    let npu_locked = grants::is_npu_plugin(&plugin_name);
+    let on_fault = hooks.on_fault.clone();
+    let result = run_inner(
+        plugin, info, preview, fixture, bridge_ok, size, actions, client, owner, hooks,
+    )
+    .await;
     if let Err(fault) = result
         && !fixture
     {
         record_plugin_fault(&plugin_name, fault);
+        if !npu_locked
+            && let Some(report) = on_fault.as_ref()
+        {
+            match fault {
+                Fault::Renderer => report(&plugin_name, false),
+                Fault::Loader(loader::Failure::Timeout) => report(&plugin_name, true),
+                _ => {}
+            }
+        }
     }
     result
 }
@@ -1242,6 +1434,7 @@ async fn run_inner(
     mut actions: mpsc::Receiver<Action>,
     client: &Client,
     owner: Option<u64>,
+    hooks: RuntimeHooks,
 ) -> R<()> {
     let owner = owner.filter(|&id| id != 0 && !fixture);
     let npu_locked = grants::is_npu_plugin(&plugin.name);
@@ -1252,6 +1445,14 @@ async fn run_inner(
             services::extend(&mut info);
             if let Some(view) = preview {
                 view.extend(&mut info);
+            }
+            if !npu_locked
+                && let Some(storage_dir) = default_storage_dir()
+            {
+                let saved = load_plugin_storage(&storage_dir, &copy.name);
+                if !saved.is_empty() {
+                    info["storage"] = Value::Object(saved);
+                }
             }
         }
         let source = bundle::load(&copy).map_err(|_| Fault::Source)?;
@@ -1360,6 +1561,7 @@ async fn run_inner(
             grants,
             bridge,
             shortcut_ctx,
+            hooks,
         )=>result,
     };
     drop(write);
@@ -1419,6 +1621,7 @@ async fn serve<'a>(
     mut grants: Option<GrantState>,
     bridge: Prepared,
     shortcut_ctx: Option<shortcuts::Context>,
+    hooks: RuntimeHooks,
 ) -> R<()> {
     // K09 bridge manager: one per plugin view. `bridge_cmd` drives it and
     // `bridge_out` carries page events, native status and authorization sheets
@@ -1490,7 +1693,7 @@ async fn serve<'a>(
                         call_gens.insert(next_call, fence.generation());
                         calls.insert(next_call, rpc(s, req, approval));
                     } else {
-                        reply(write, req.id, Err("Not approved")).await?;
+                        reply(write, req.id, Err(t!("Not approved"))).await?;
                     }
                 }
                 RequestTarget::Shortcut(op) => {
@@ -1500,7 +1703,7 @@ async fn serve<'a>(
                         call_gens.insert(next_call, fence.generation());
                         calls.insert(next_call, run_shortcut_op(ctx, req.id, op));
                     } else {
-                        reply(write, req.id, Err("Aurora service unavailable")).await?;
+                        reply(write, req.id, Err(t!("Aurora service unavailable"))).await?;
                     }
                 }
             }
@@ -1685,20 +1888,20 @@ async fn serve<'a>(
                                                         approvals.start(dup_req.id, dseq, dup_req, da);
                                                     } else {
                                                         approvals.skip(dseq);
-                                                        reply(write, dup_req.id, Err("Too many outstanding calls"))
+                                                        reply(write, dup_req.id, Err(t!("Too many outstanding calls")))
                                                             .await?;
                                                     }
                                                 } else {
-                                                    reply(write, dup_req.id, Err("Not approved")).await?;
+                                                    reply(write, dup_req.id, Err(t!("Not approved"))).await?;
                                                 }
                                             }
                                         }
                                     }else{
                                         approvals.skip(seq);
-                                        reply(write,id,Err("Not approved")).await?;
+                                        reply(write,id,Err(t!("Not approved"))).await?;
                                     }
                                 }else{
-                                    reply(write,id,Err("Not approved")).await?;
+                                    reply(write,id,Err(t!("Not approved"))).await?;
                                 }
                             }
                         } else if let Some((req,_))=requests.decide(id,false,Instant::now()){
@@ -1766,13 +1969,13 @@ async fn serve<'a>(
                             if cleanup_error && !client.events.is_closed(){
                                 let _=client.post(Notice::SaveFailed(id));
                             }
-                            reply(write,id,Err("Not approved")).await?;
+                            reply(write,id,Err(t!("Not approved"))).await?;
                             for rid in reply_ids{
-                                if rid!=id{reply(write,rid,Err("Not approved")).await?;}
+                                if rid!=id{reply(write,rid,Err(t!("Not approved"))).await?;}
                             }
                             for dup_id in duplicates{
                                 client.post(Notice::Expired(dup_id))?;
-                                reply(write,dup_id,Err("Not approved")).await?;
+                                reply(write,dup_id,Err(t!("Not approved"))).await?;
                             }
                         }
                     }
@@ -1782,21 +1985,21 @@ async fn serve<'a>(
                             if let Some(tx)=&bridge_cmd { let _=tx.try_send(BridgeCommand::Remember); }
                         } else if let Some((req,fresh))=requests.take_remember(id,Instant::now()){
                             let Some((deadline,persistent,basis))=fresh else{
-                                reply(write,id,Err("Not approved")).await?;
+                                reply(write,id,Err(t!("Not approved"))).await?;
                                 continue;
                             };
                             if !persistent{
-                                reply(write,id,Err("Not approved")).await?;
+                                reply(write,id,Err(t!("Not approved"))).await?;
                                 continue;
                             }
                             let Some(basis)=basis else{
                                 client.post(Notice::SaveFailed(id))?;
-                                reply(write,id,Err("Not approved")).await?;
+                                reply(write,id,Err(t!("Not approved"))).await?;
                                 continue;
                             };
                             let Some(grant)=grants.clone() else{
                                 client.post(Notice::SaveFailed(id))?;
-                                reply(write,id,Err("Not approved")).await?;
+                                reply(write,id,Err(t!("Not approved"))).await?;
                                 continue;
                             };
                             let target_ready = match &req.target {
@@ -1805,7 +2008,7 @@ async fn serve<'a>(
                             };
                             if !target_ready {
                                 client.post(Notice::SaveFailed(id))?;
-                                reply(write,id,Err("Not approved")).await?;
+                                reply(write,id,Err(t!("Not approved"))).await?;
                                 continue;
                             }
                             if !can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked)
@@ -1813,11 +2016,11 @@ async fn serve<'a>(
                                 || requests.is_denied(&req.method,&req.args)
                                 || !grant.scope.bindable(&req.method,&req.args)
                             {
-                                reply(write,id,Err("Not approved")).await?;
+                                reply(write,id,Err(t!("Not approved"))).await?;
                                 continue;
                             }
                             if calls.len()+approvals.pending_len()>=PENDING{
-                                reply(write,id,Err("Too many outstanding calls")).await?;
+                                reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
                             let (seq,approval)=requests.next_approval();
@@ -1936,14 +2139,30 @@ async fn serve<'a>(
                             reply(write,id,Ok(value)).await?;
                             continue;
                         }
+                        if let Some(dispatch) = hooks.service_dispatch.as_ref()
+                            && let Some(fut) = dispatch(method, &msg["args"])
+                        {
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move { (id, fut.await.map_err(CallError::Service)) }),
+                            );
+                            continue;
+                        }
                         if !shortcuts::is_shortcut_method(method,&msg["args"]){
                             if client.events.is_closed(){return Ok(())}
-                            reply(write,id,Err("Aurora service unavailable")).await?;
+                            reply(write,id,Err(t!("Aurora service unavailable"))).await?;
                             continue;
                         }
                         let Some(ctx)=shortcut_ctx.as_ref() else{
                             if client.events.is_closed(){return Ok(())}
-                            reply(write,id,Err("Aurora service unavailable")).await?;
+                            reply(write,id,Err(t!("Aurora service unavailable"))).await?;
                             continue;
                         };
                         let op=match shortcuts::parse_request(method,&msg["args"]){
@@ -1956,7 +2175,7 @@ async fn serve<'a>(
                         };
                         if !op.is_mutating(){
                             if calls.len()>=PENDING{
-                                reply(write,id,Err("Too many outstanding calls")).await?;
+                                reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
                             next_call+=1;
@@ -1972,15 +2191,15 @@ async fn serve<'a>(
                             target:RequestTarget::Shortcut(op),
                         };
                         if requests.is_denied(&req.method,&req.args){
-                            reply(write,id,Err("Not approved")).await?;
+                            reply(write,id,Err(t!("Not approved"))).await?;
                             continue;
                         }
                         let Some(pretty)=reviewable(&req.args) else{
-                            reply(write,id,Err("Cannot review this request")).await?;
+                            reply(write,id,Err(t!("Cannot review this request"))).await?;
                             continue;
                         };
                         if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
-                            reply(write,id,Err("Cannot review this request")).await?;
+                            reply(write,id,Err(t!("Cannot review this request"))).await?;
                             continue;
                         }
                         let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
@@ -2004,7 +2223,7 @@ async fn serve<'a>(
                             }
                             client.post(Notice::Ask(review))?;
                         }else{
-                            reply(write,id,Err("Cannot review this request")).await?;
+                            reply(write,id,Err(t!("Cannot review this request"))).await?;
                         }
                     }
                     Some("call")=>{
@@ -2012,11 +2231,11 @@ async fn serve<'a>(
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?.to_owned();
                         let Value::Array(args)=msg["args"].take() else{return Err(Fault::Renderer)};
                         let Some(s)=session else{
-                            reply(write,id,Err("Isolated preview")).await?;
+                            reply(write,id,Err(t!("Isolated preview"))).await?;
                             continue;
                         };
                         if calls.len()>=PENDING{
-                            reply(write,id,Err("Too many outstanding calls")).await?;
+                            reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                             continue;
                         }
                         let req=Request{id,method,args,target:RequestTarget::Loader};
@@ -2032,15 +2251,15 @@ async fn serve<'a>(
                             } else {
                                 Access::Denied
                             }
-                        } else if grants::is_forbidden_npu_method(&req.method)
+                        } else if standard::HostSafetyPolicy::is_forbidden_npu_write(&req.method, &req.args)
                             || process_guard::is_protected_termination_rpc(&req.method, &req.args, &process_ctx).is_some()
                         {
                             Access::Denied
                         } else {
-                            s.access(&req.method, &req.args)
+                            s.access_with_trust(&req.method, &req.args, false)
                         };
                         match access{
-                            Access::Denied=>reply(write,id,Err("Permission denied")).await?,
+                            Access::Denied=>reply(write,id,Err(t!("Permission denied"))).await?,
                             Access::ReadOnly=>{
                                 next_call+=1;
                                 call_ids.insert(id,next_call);
@@ -2054,7 +2273,7 @@ async fn serve<'a>(
                                     // per-action confirmation defaulting to Cancel (never
                                     // auto-approved by saved or session grants).
                                     if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
-                                        reply(write,id,Err("Cannot review this request")).await?;
+                                        reply(write,id,Err(t!("Cannot review this request"))).await?;
                                         continue;
                                     }
                                     if let Some(review)=requests.ask_report_preview(req,Instant::now()){
@@ -2064,20 +2283,20 @@ async fn serve<'a>(
                                         }
                                         client.post(Notice::Ask(review))?;
                                     }else{
-                                        reply(write,id,Err("Cannot review this request")).await?;
+                                        reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     }
                                     continue;
                                 }
                                 if requests.is_denied(&req.method,&req.args){
-                                    reply(write,id,Err("Not approved")).await?;
+                                    reply(write,id,Err(t!("Not approved"))).await?;
                                     continue;
                                 }
                                 let Some(pretty)=reviewable(&req.args) else{
-                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     continue;
                                 };
                                 if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
-                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     continue;
                                 }
                                 let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
@@ -2111,12 +2330,23 @@ async fn serve<'a>(
                                     }
                                     client.post(Notice::Ask(review))?;
                                 }else{
-                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    reply(write,id,Err(t!("Cannot review this request"))).await?;
                                 }
                             }
                         }
                     }
-                    Some("storage_sync") if matches!(msg["op"].as_str(), Some("set" | "remove" | "clear")) => {}
+                    Some("storage_sync") if matches!(msg["op"].as_str(), Some("set" | "remove" | "clear")) => {
+                        if !fixture
+                            && !npu_locked
+                            && let Some(storage_dir) = default_storage_dir()
+                        {
+                            let plugin_key = plugin_name.to_owned();
+                            let payload = msg.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = apply_storage_sync(&storage_dir, &plugin_key, &payload);
+                            });
+                        }
+                    }
                     _=>{
                         teardown_view(
                             &mut fence,
@@ -2207,7 +2437,7 @@ async fn serve<'a>(
                     GrantOp::Check{req,pretty,generation,basis,outcome}=>{
                         let request_id=req.id;
                         if requests.is_denied(&req.method,&req.args){
-                            reply(write,request_id,Err("Not approved")).await?;
+                            reply(write,request_id,Err(t!("Not approved"))).await?;
                             continue;
                         }
                         if matches!(outcome,CheckOutcome::Invalidated){
@@ -2233,13 +2463,13 @@ async fn serve<'a>(
                             CheckOutcome::Allowed | CheckOutcome::Ask if fresh_gen && allowed_now=>{
                                 if can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked){
                                     if calls.len()+approvals.pending_len()>=PENDING{
-                                        reply(write,request_id,Err("Too many outstanding calls")).await?;
+                                        reply(write,request_id,Err(t!("Too many outstanding calls"))).await?;
                                     }else{
                                         let (seq,approval)=requests.next_approval();
                                         approvals.start(request_id,seq,req,approval);
                                     }
                                 }else{
-                                    reply(write,request_id,Err("Not approved")).await?;
+                                    reply(write,request_id,Err(t!("Not approved"))).await?;
                                 }
                             }
                             CheckOutcome::Allowed|CheckOutcome::Ask|CheckOutcome::Invalidated=>{
@@ -2253,7 +2483,7 @@ async fn serve<'a>(
                                     }
                                     client.post(Notice::Ask(review))?;
                                 }else{
-                                    reply(write,request_id,Err("Cannot review this request")).await?;
+                                    reply(write,request_id,Err(t!("Cannot review this request"))).await?;
                                 }
                             }
                         }
@@ -2285,7 +2515,7 @@ async fn serve<'a>(
                                     if (cleanup_error||!denied)&&!client.events.is_closed(){
                                         let _=client.post(Notice::SaveFailed(request_id));
                                     }
-                                    reply(write,request_id,Err("Not approved")).await?;
+                                    reply(write,request_id,Err(t!("Not approved"))).await?;
                                 }else{
                                     let read_poll = if matches!(req.target, RequestTarget::Loader)
                                         && grants::is_read_poll_method(&req.method)
@@ -2307,11 +2537,11 @@ async fn serve<'a>(
                                                     approvals.start(dup_req.id, dseq, dup_req, da);
                                                 } else {
                                                     approvals.skip(dseq);
-                                                    reply(write, dup_req.id, Err("Too many outstanding calls"))
+                                                    reply(write, dup_req.id, Err(t!("Too many outstanding calls")))
                                                         .await?;
                                                 }
                                             } else {
-                                                reply(write, dup_req.id, Err("Not approved")).await?;
+                                                reply(write, dup_req.id, Err(t!("Not approved"))).await?;
                                             }
                                         }
                                     }
@@ -2320,14 +2550,14 @@ async fn serve<'a>(
                             SaveOutcome::Failed|SaveOutcome::Stale|SaveOutcome::Invalidated=>{
                                 approvals.cancel_id(request_id);
                                 client.post(Notice::SaveFailed(request_id))?;
-                                reply(write,request_id,Err("Not approved")).await?;
+                                reply(write,request_id,Err(t!("Not approved"))).await?;
                             }
                             SaveOutcome::Revoked=>{
                                 approvals.cancel_id(request_id);
                                 if fresh_gen&&!client.events.is_closed(){
                                     let _=client.post(Notice::SaveFailed(request_id));
                                 }
-                                reply(write,request_id,Err("Not approved")).await?;
+                                reply(write,request_id,Err(t!("Not approved"))).await?;
                             }
                             SaveOutcome::CleanupFailed=>{
                                 // The record this approval created may still
@@ -2339,7 +2569,7 @@ async fn serve<'a>(
                                 if !client.events.is_closed(){
                                     let _=client.post(Notice::SaveFailed(request_id));
                                 }
-                                reply(write,request_id,Err("Not approved")).await?;
+                                reply(write,request_id,Err(t!("Not approved"))).await?;
                             }
                         }
                     }
@@ -2358,7 +2588,15 @@ async fn serve<'a>(
                 };
                 let result=match answer{
                     Ok(v)=>Ok(v),
-                    Err(CallError::Loader(loader::Failure::Timeout))=>Err(t!("Plugin timed out. Check the result before retrying.")),
+                    Err(CallError::Loader(loader::Failure::Timeout))=>{
+                        if !fixture
+                            && !npu_locked
+                            && let Some(report) = hooks.on_fault.as_ref()
+                        {
+                            report(plugin_name, true);
+                        }
+                        Err(t!("Plugin timed out. Check the result before retrying."))
+                    }
                     Err(CallError::Loader(_))=>Err(t!("Plugin call failed")),
                     Err(CallError::Service(msg))=>Err(msg),
                 };
@@ -2481,7 +2719,10 @@ mod tests {
 
     #[test]
     fn no_confirmation_for_clipped_or_bidi_parameters() {
-        assert!(reviewable(&[json!("x".repeat(512))]).is_none());
+        // 2 KiB JSON payload passes reviewable with bounded preview; >64 KiB & bidi rejected.
+        let payload_2k = reviewable(&[json!("x".repeat(2048))]).expect("2 KiB payload must be reviewable");
+        assert!(payload_2k.contains("bytes)"));
+        assert!(reviewable(&[json!("x".repeat(standard::MAX_REVIEWABLE_ARGS_BYTES + 1))]).is_none());
         assert!(reviewable(&[json!("\u{202e}ok")]).is_none());
         assert_eq!(reviewable(&[json!("画面")]).unwrap(), r#"["画面"]"#);
     }
@@ -3337,5 +3578,82 @@ mod tests {
         for leaked in ["/home/odin/", "10.0.0.42", "76561198099999999", "tok123"] {
             assert!(!confirmed_args.contains(leaked), "confirmed payload leaked {leaked}: {confirmed_args}");
         }
+    }
+
+    #[test]
+    fn storage_sync_set_remove_clear_round_trips_in_tempdir() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("decky-storage");
+        let plugin = "Vela / Test Plugin";
+
+        assert!(load_plugin_storage(&dir, plugin).is_empty());
+
+        assert!(apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "set", "key": "theme", "value": "steam"})
+        ));
+        assert!(apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "set", "key": "count", "value": 42})
+        ));
+        let loaded = load_plugin_storage(&dir, plugin);
+        assert_eq!(loaded.get("theme"), Some(&json!("steam")));
+        assert_eq!(loaded.get("count"), Some(&json!(42)));
+
+        assert!(apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "remove", "key": "theme"})
+        ));
+        let after_remove = load_plugin_storage(&dir, plugin);
+        assert!(!after_remove.contains_key("theme"));
+        assert_eq!(after_remove.get("count"), Some(&json!(42)));
+
+        assert!(apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "clear"})
+        ));
+        assert!(load_plugin_storage(&dir, plugin).is_empty());
+
+        // Oversize value (> 256 KiB) is rejected without corrupting existing storage.
+        assert!(!apply_storage_sync(
+            &dir,
+            plugin,
+            &json!({"type": "storage_sync", "op": "set", "key": "huge", "value": "x".repeat(MAX_STORAGE_BYTES + 16)})
+        ));
+        assert!(load_plugin_storage(&dir, plugin).is_empty());
+    }
+
+    #[test]
+    fn localized_rejection_keys_and_npu_policy_match_wave19_contract() {
+        assert!(!t!("Not approved").is_empty());
+        assert!(!t!("Permission denied").is_empty());
+        assert!(!t!("Cannot review this request").is_empty());
+        assert!(!t!("Too many outstanding calls").is_empty());
+        assert!(!t!("Isolated preview").is_empty());
+        assert!(!t!("Aurora service unavailable").is_empty());
+
+        // Non-NPU-Power plugins may confirm benign Vela reads like npu_update_status,
+        // while NPU hardware write methods and /run/vela-npu/power/ args are always blocked.
+        let benign = Request {
+            id: 1,
+            method: "npu_update_status".into(),
+            args: vec![],
+            target: RequestTarget::Loader,
+        };
+        assert!(!standard::HostSafetyPolicy::is_forbidden_npu_write(&benign.method, &benign.args));
+        assert!(!can_dispatch_confirm(&benign, None, None, true));
+
+        let npu_write = Request {
+            id: 2,
+            method: "set_npu_power_mode".into(),
+            args: vec![json!("max")],
+            target: RequestTarget::Loader,
+        };
+        assert!(standard::HostSafetyPolicy::is_forbidden_npu_write(&npu_write.method, &npu_write.args));
+        assert!(!can_dispatch_confirm(&npu_write, None, None, false));
     }
 }

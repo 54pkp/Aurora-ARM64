@@ -17,6 +17,7 @@ use controls::{Choice, Selection};
 use egui::Id;
 use i18n::t;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -131,6 +132,45 @@ fn is_zh_cn() -> bool {
 
 pub(super) fn is_npu_protected(name: &str) -> bool {
     staging::is_npu_locked(name) || rollback_plan::is_protected_read_only_plugin(name)
+}
+
+fn shared_health_guard() -> &'static Mutex<HealthGuard> {
+    static GUARD: OnceLock<Mutex<HealthGuard>> = OnceLock::new();
+    GUARD.get_or_init(|| Mutex::new(HealthGuard::new()))
+}
+
+/// Record a WebKit/renderer crash reported by `host/runtime.rs` into the
+/// process-wide `HealthGuard`, strictly skipping `Odin3 NPU Power` write-lock.
+pub(super) fn record_runtime_crash(plugin: &str) -> PluginHealth {
+    if is_npu_protected(plugin) {
+        return PluginHealth {
+            crashes_in_window: 0,
+            rpc_timeouts_in_window: 0,
+            quarantined: false,
+            notice: None,
+        };
+    }
+    match shared_health_guard().lock() {
+        Ok(mut guard) => guard.record_crash(plugin),
+        Err(poisoned) => poisoned.into_inner().record_crash(plugin),
+    }
+}
+
+/// Record a backend RPC timeout reported by `host/runtime.rs` into the
+/// process-wide `HealthGuard`, strictly skipping `Odin3 NPU Power` write-lock.
+pub(super) fn record_runtime_rpc_timeout(plugin: &str) -> PluginHealth {
+    if is_npu_protected(plugin) {
+        return PluginHealth {
+            crashes_in_window: 0,
+            rpc_timeouts_in_window: 0,
+            quarantined: false,
+            notice: None,
+        };
+    }
+    match shared_health_guard().lock() {
+        Ok(mut guard) => guard.record_rpc_timeout(plugin),
+        Err(poisoned) => poisoned.into_inner().record_rpc_timeout(plugin),
+    }
 }
 
 fn selected_plugin_name(catalog: &Catalog, selected: Selection) -> Option<String> {
@@ -746,29 +786,54 @@ impl Management {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn record_plugin_crash(&mut self, plugin: &str) -> PluginHealth {
+        if is_npu_protected(plugin) {
+            return self.health.health(plugin);
+        }
+        let _ = record_runtime_crash(plugin);
         self.health.record_crash(plugin)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn record_plugin_rpc_timeout(&mut self, plugin: &str) -> PluginHealth {
+        if is_npu_protected(plugin) {
+            return self.health.health(plugin);
+        }
+        let _ = record_runtime_rpc_timeout(plugin);
         self.health.record_rpc_timeout(plugin)
     }
 
     #[allow(dead_code)]
     pub(crate) fn plugin_health(&mut self, plugin: &str) -> PluginHealth {
-        self.health.health(plugin)
+        let local = self.health.health(plugin);
+        if local.quarantined {
+            return local;
+        }
+        if let Ok(mut shared) = shared_health_guard().lock() {
+            let global = shared.health(plugin);
+            if global.quarantined
+                || global.crashes_in_window > local.crashes_in_window
+                || global.rpc_timeouts_in_window > local.rpc_timeouts_in_window
+            {
+                return global;
+            }
+        }
+        local
     }
 
     #[allow(dead_code)]
     pub(crate) fn is_plugin_quarantined(&self, plugin: &str) -> bool {
         self.health.is_quarantined(plugin)
+            || shared_health_guard()
+                .lock()
+                .is_ok_and(|shared| shared.is_quarantined(plugin))
     }
 
     #[allow(dead_code)]
     pub(crate) fn reset_plugin_quarantine(&mut self, plugin: &str) -> bool {
-        self.health.on_user_retry(plugin)
+        let shared_cleared = shared_health_guard()
+            .lock()
+            .is_ok_and(|mut shared| shared.on_user_retry(plugin));
+        self.health.on_user_retry(plugin) || shared_cleared
     }
 
     /// Stage and verify a plugin upgrade preview via `rollback_plan.rs`,

@@ -280,6 +280,28 @@ fn prepare_for(
     })
 }
 
+/// Verify a loopback target URL for any Decky v3 plugin using the generalized
+/// procfs-verified `LoopbackPolicy`. Strictly rejects `Odin3 NPU Power`,
+/// Decky Loader port `1337`, privileged ports `< 1024`, non-loopback hosts,
+/// and `/run/vela-npu/power/` paths.
+pub(in super::super) fn verify_plugin_loopback(
+    plugin_name: &str,
+    raw_url: &str,
+    user_approved_port: Option<u16>,
+) -> Result<(super::LoopbackTarget, super::VerifiedLoopbackListener), super::LoopbackVerifyError> {
+    if grants::is_npu_plugin(plugin_name) {
+        return Err(super::LoopbackVerifyError::ForbiddenPort);
+    }
+    let parsed = super::parse_loopback_target(raw_url)?;
+    let policy = match user_approved_port {
+        Some(port) if port == parsed.port => super::LoopbackPolicy::UserApprovedDaemon { port },
+        _ => super::LoopbackPolicy::PluginOwned {
+            plugin_name: plugin_name.to_owned(),
+        },
+    };
+    super::verify_loopback_target(raw_url, &policy)
+}
+
 /// Decide whether this plugin gets a read-only local bridge. On real Odin 3
 /// sessions the verified bridge is enabled by default and can be disabled with
 /// `AURORA_DECKY_LOCAL_BRIDGE=0`; the target and identities are compiled
@@ -493,7 +515,9 @@ impl Manager {
         if id == 0 || id > MAX_ID || self.handles.contains_key(&id) {
             return;
         }
-        if !declaration::matches_url(self.config.declaration, &url) {
+        if !declaration::matches_url(self.config.declaration, &url)
+            || super::parse_loopback_target(&url).is_err()
+        {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
             return;

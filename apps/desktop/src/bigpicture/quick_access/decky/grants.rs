@@ -697,18 +697,33 @@ pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
 
 /// Explicit allowlist of read/polling methods eligible for in-view session
 /// reuse after explicit user approval ("Allow once"). Default-deny: every
-/// write, save, apply, patch, install, restart, or NPU method stays strictly
-/// one-shot on "Allow once".
+/// write, save, apply, patch, install, restart, sensitive, report, upgrade, or
+/// NPU method stays strictly one-shot on "Allow once".
 pub(super) fn is_read_poll_method(method: &str) -> bool {
     if !valid_method(method) {
         return false;
     }
-    method.starts_with("get_")
-        || method.starts_with("list_")
-        || method.starts_with("read_")
-        || method.starts_with("query_")
-        || method.starts_with("poll_")
-        || matches!(method, "game_state" | "update_state" | "dataset" | "status" | "state")
+    if super::loader::standard::HostSafetyPolicy::is_sensitive_method(method) {
+        return false;
+    }
+    const SNAKE_PREFIXES: &[&str] = &[
+        "get_", "list_", "read_", "query_", "poll_", "fetch_", "check_", "is_", "has_", "load_",
+    ];
+    if SNAKE_PREFIXES.iter().any(|prefix| method.starts_with(prefix)) {
+        return true;
+    }
+    const CAMEL_PREFIXES: &[&str] = &[
+        "get", "list", "read", "query", "poll", "fetch", "check", "is", "has", "load",
+    ];
+    if CAMEL_PREFIXES.iter().any(|prefix| {
+        method
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.as_bytes().first())
+            .is_some_and(u8::is_ascii_uppercase)
+    }) {
+        return true;
+    }
+    matches!(method, "game_state" | "update_state" | "dataset" | "status" | "state")
 }
 
 /// Ephemeral in-view approvals for read/poll methods. Never persisted to disk,
@@ -2455,5 +2470,32 @@ mod tests {
         }
         // Benign status polling remains allowed.
         assert!(scope.bindable("update_state", &[]));
+    }
+
+    #[test]
+    fn universal_read_poll_prefixes_accept_v3_reads_and_block_mutations() {
+        for allowed in [
+            "fetch_profiles",
+            "check_ready",
+            "is_enabled",
+            "has_feature",
+            "load_config",
+            "getSettings",
+            "getState",
+            "getStatus",
+            "listApps",
+        ] {
+            assert!(is_read_poll_method(allowed), "expected {allowed} to be a read/poll method");
+        }
+        for blocked in [
+            "get_delete_all",
+            "check_update",
+            "fetch_upload_report",
+            "setSettings",
+            "deleteApps",
+            "set_npu_power_mode",
+        ] {
+            assert!(!is_read_poll_method(blocked), "expected {blocked} to be blocked");
+        }
     }
 }
