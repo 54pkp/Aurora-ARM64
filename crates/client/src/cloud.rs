@@ -706,23 +706,20 @@ fn create_rollback_dir(base: &Path, stamp: u64) -> Result<PathBuf, String> {
     Err("could not allocate rollback backup directory".into())
 }
 
-/// Copy every existing local save slated for overwrite into a unique,
-/// timestamped rollback directory under `base` before any cloud download
-/// modifies local files. Returns `Ok(None)` when no local file will be
-/// overwritten.
+/// Every confirmed overwrite target requires a matching rollback copy.
+/// Only an empty plan may return without creating a backup directory.
 pub(crate) fn backup_files_before_overwrite<'a>(
     base: &Path,
     stamp: u64,
-    files: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    files: impl IntoIterator<Item = (&'a str, &'a Path, &'a str)>,
 ) -> Result<Option<PathBuf>, String> {
-    let mut to_back_up: Vec<(&'a str, &'a Path)> = Vec::new();
-    for (name, path) in files {
+    let mut to_back_up = Vec::new();
+    for (name, path, expected) in files {
         match std::fs::symlink_metadata(path) {
             Ok(m) if is_symlink_or_reparse(&m) || !m.is_file() => {
                 return Err("refusing to back up symlink or non-regular file".into());
             }
-            Ok(_) => to_back_up.push((name, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => to_back_up.push((name, path, expected)),
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -730,8 +727,13 @@ pub(crate) fn backup_files_before_overwrite<'a>(
         return Ok(None);
     }
     let dir = create_rollback_dir(base, stamp)?;
-    for (name, path) in to_back_up {
-        backup_into(&dir, name, path)?;
+    for (name, path, expected) in to_back_up {
+        let dest = backup_into(&dir, name, path)?;
+        // Verify the actual rollback bytes, not a second read of the source.
+        // A failed batch leaves all copies intact and authorizes no downloads.
+        if hash_local(&dest).map_err(|e| e.to_string())?.0 != expected {
+            return Err("save changed during sync".into());
+        }
     }
     Ok(Some(dir))
 }
@@ -747,14 +749,15 @@ fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String>
         Err(e) => return Err(e.to_string()),
     }
     let dir = backups_dir(t.app_id).join(format!("rollback-{}", format_rollback_timestamp(stamp)));
-    backup_into(&dir, name, path)
+    backup_into(&dir, name, path).map(|_| ())
 }
 
-fn backup_into(dir: &Path, name: &str, path: &Path) -> Result<(), String> {
+fn backup_into(dir: &Path, name: &str, path: &Path) -> Result<PathBuf, String> {
     let segs = safe_rel_segments(&clean_name(name)).ok_or("invalid cloud backup path")?;
     crate::store::ensure_private_dir(dir).map_err(|e| e.to_string())?;
     let dest = prepare_parent_under_root(dir, &segs)?;
-    crate::store::copy_private(path, &dest).map_err(|e| e.to_string())
+    crate::store::copy_private(path, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
 }
 
 /// Timestamped pre-overwrite rollback backups under Aurora's local data dir.
@@ -1277,10 +1280,11 @@ pub(crate) async fn sync_reviewed(
         // Before overwriting any local save, copy every local file slated for
         // replacement into a single timestamped rollback backup directory under
         // Aurora's local data dir. If backup fails, abort before touching disk.
-        let overwrite_targets: Vec<(String, PathBuf)> = downloads
+        let overwrite_targets: Vec<(String, PathBuf, String)> = downloads
             .iter()
-            .filter(|(_, _, _, local_sha)| local_sha.is_some())
-            .map(|(_, path, remote, _)| (remote.raw.clone(), (*path).clone()))
+            .filter_map(|(_, path, remote, local_sha)| {
+                Some((remote.raw.clone(), (*path).clone(), local_sha.as_ref()?.clone()))
+            })
             .collect();
         let pre_backed_up = if !overwrite_targets.is_empty() {
             if let Err(e) = storage.verify() {
@@ -1295,7 +1299,7 @@ pub(crate) async fn sync_reviewed(
                 backup_files_before_overwrite(
                     &backup_base,
                     stamp,
-                    overwrite_targets.iter().map(|(name, path)| (name.as_str(), path.as_path())),
+                    overwrite_targets.iter().map(|(name, path, sha)| (name.as_str(), path.as_path(), sha.as_str())),
                 )
             })
             .await
@@ -2409,6 +2413,62 @@ mod tests {
     }
 
     #[test]
+    fn cloud_batch_missing_reviewed_target_aborts_before_copying_any_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("backups");
+        let index = root.path().join("index");
+        let slot = root.path().join("slot");
+        std::fs::write(&index, b"index").unwrap();
+        std::fs::write(&slot, b"slot").unwrap();
+        let index_sha = hash_local(&index).unwrap().0;
+        let slot_sha = hash_local(&slot).unwrap().0;
+        let targets = [
+            ("index", index.as_path(), index_sha.as_str()),
+            ("slot", slot.as_path(), slot_sha.as_str()),
+        ];
+        std::fs::rename(&slot, root.path().join("offline")).unwrap();
+        assert!(backup_files_before_overwrite(&base, 1, targets).is_err());
+        assert!(backup_files_before_overwrite(&base, 1, [targets[1]]).is_err());
+        assert!(!base.exists());
+        assert_eq!(std::fs::read(&index).unwrap(), b"index");
+    }
+
+    #[test]
+    fn cloud_batch_equal_length_change_stops_copy_and_preserves_previous_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("backups");
+        let index = root.path().join("index");
+        let slot = root.path().join("slot");
+        let last = root.path().join("last");
+        std::fs::write(&index, b"index").unwrap();
+        std::fs::write(&slot, b"first").unwrap();
+        std::fs::write(&last, b"last").unwrap();
+        let index_sha = hash_local(&index).unwrap().0;
+        let slot_sha = hash_local(&slot).unwrap().0;
+        let last_sha = hash_local(&last).unwrap().0;
+        let targets = [
+            ("index", index.as_path(), index_sha.as_str()),
+            ("saves//slot", slot.as_path(), slot_sha.as_str()),
+            ("last", last.as_path(), last_sha.as_str()),
+        ];
+        let backup = || backup_files_before_overwrite(&base, 1, targets);
+        let original = backup().unwrap().unwrap();
+        std::fs::write(&slot, b"other").unwrap();
+        assert!(backup().is_err());
+        let partial = base.join(format!("rollback-{}-1", format_rollback_timestamp(1)));
+        assert_eq!(std::fs::read(partial.join("index")).unwrap(), b"index");
+        assert_eq!(std::fs::read(partial.join("saves/slot")).unwrap(), b"other");
+        assert!(!partial.join("last").exists());
+        assert_eq!(std::fs::read(&slot).unwrap(), b"other");
+        std::fs::write(&slot, b"first").unwrap();
+        let retry = backup().unwrap().unwrap();
+        assert_ne!(original, retry);
+        assert_eq!(std::fs::read(original.join("saves/slot")).unwrap(), b"first");
+        assert_eq!(std::fs::read(retry.join("saves/slot")).unwrap(), b"first");
+        assert_eq!(std::fs::read(retry.join("last")).unwrap(), b"last");
+    }
+
+    #[test]
     fn pre_overwrite_rollback_backup_copies_conflicting_files_into_unique_timestamped_dir() {
         let root = tempfile::tempdir().unwrap();
         let save_root = root.path().join("saves");
@@ -2421,11 +2481,13 @@ mod tests {
         std::fs::write(&slot1, b"local-progress-v1").unwrap();
         std::fs::write(&profile, b"local-profile-v1").unwrap();
 
-        // Missing local files produce no empty rollback directory.
-        assert_eq!(
-            backup_files_before_overwrite(&backup_base, 1_767_225_600, [("missing.sav", missing.as_path())]).unwrap(),
-            None
-        );
+        let slot_sha = hash_local(&slot1).unwrap().0;
+        let profile_sha = hash_local(&profile).unwrap().0;
+        // An empty plan is valid, a missing confirmed target is not.
+        assert_eq!(backup_files_before_overwrite(&backup_base, 1_767_225_600, []).unwrap(), None);
+        assert!(backup_files_before_overwrite(
+            &backup_base, 1_767_225_600, [("missing.sav", missing.as_path(), slot_sha.as_str())],
+        ).is_err());
         assert!(!backup_base.exists());
 
         // Conflicting local files are copied into a timestamped rollback dir before overwrite.
@@ -2433,9 +2495,8 @@ mod tests {
             &backup_base,
             1_767_225_600,
             [
-                ("slots/slot1.sav", slot1.as_path()),
-                ("profile.dat", profile.as_path()),
-                ("missing.sav", missing.as_path()),
+                ("slots/slot1.sav", slot1.as_path(), slot_sha.as_str()),
+                ("profile.dat", profile.as_path(), profile_sha.as_str()),
             ],
         )
         .unwrap()
@@ -2447,10 +2508,11 @@ mod tests {
 
         // A second rollback in the same second allocates a unique suffix and preserves the first.
         std::fs::write(&slot1, b"local-progress-v2").unwrap();
+        let updated_sha = hash_local(&slot1).unwrap().0;
         let second = backup_files_before_overwrite(
             &backup_base,
             1_767_225_600,
-            [("slots/slot1.sav", slot1.as_path())],
+            [("slots/slot1.sav", slot1.as_path(), updated_sha.as_str())],
         )
         .unwrap()
         .expect("should create second unique rollback dir");
@@ -2468,7 +2530,9 @@ mod tests {
             assert_eq!(std::fs::metadata(first.join("profile.dat")).unwrap().permissions().mode() & 0o777, 0o600);
             let sym = save_root.join("symlink.sav");
             std::os::unix::fs::symlink(&profile, &sym).unwrap();
-            assert!(backup_files_before_overwrite(&backup_base, 1_767_225_601, [("symlink.sav", sym.as_path())]).is_err());
+            assert!(backup_files_before_overwrite(
+                &backup_base, 1_767_225_601, [("symlink.sav", sym.as_path(), profile_sha.as_str())],
+            ).is_err());
         }
     }
 }
