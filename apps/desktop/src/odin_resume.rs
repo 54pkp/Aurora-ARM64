@@ -4,6 +4,96 @@ mod input;
 pub(crate) mod recovery;
 mod state;
 
+use std::time::{Duration, Instant};
+
+/// Debounce window for coalescing rapid back-to-back `PrepareForSleep(true/false)`
+/// transitions before firing post-wake audio/network/controller recovery.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) const WAKE_DEBOUNCE: Duration = Duration::from_millis(350);
+
+/// Coalesces rapid back-to-back `PrepareForSleep(true/false)` cycles so that
+/// input remains invalidated during bounces while post-wake recovery runs once
+/// per settled wake.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+#[derive(Debug)]
+struct WakeDebouncer {
+    window: Duration,
+    sleeping_emitted: bool,
+    pending_resume_at: Option<Instant>,
+    coalesced_bounces: usize,
+}
+
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+impl Default for WakeDebouncer {
+    fn default() -> Self {
+        Self::new(WAKE_DEBOUNCE)
+    }
+}
+
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+impl WakeDebouncer {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            sleeping_emitted: false,
+            pending_resume_at: None,
+            coalesced_bounces: 0,
+        }
+    }
+
+    fn on_action(&mut self, action: Action, now: Instant) -> Option<Action> {
+        match action {
+            Action::PrepareForSleep => {
+                if self.pending_resume_at.take().is_some() {
+                    self.coalesced_bounces += 1;
+                    if self.sleeping_emitted {
+                        return None;
+                    }
+                    self.sleeping_emitted = true;
+                    return Some(Action::PrepareForSleep);
+                }
+                if self.sleeping_emitted {
+                    return None;
+                }
+                self.sleeping_emitted = true;
+                self.coalesced_bounces = 0;
+                Some(Action::PrepareForSleep)
+            }
+            Action::Resume => {
+                self.pending_resume_at = Some(now + self.window);
+                None
+            }
+            Action::MonitorLost | Action::Reconnected => {
+                self.pending_resume_at = None;
+                self.sleeping_emitted = false;
+                self.coalesced_bounces = 0;
+                Some(action)
+            }
+        }
+    }
+
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.pending_resume_at
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn poll_settled(&mut self, now: Instant) -> Option<Action> {
+        let deadline = self.pending_resume_at?;
+        if now >= deadline {
+            self.pending_resume_at = None;
+            self.sleeping_emitted = false;
+            Some(Action::Resume)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn coalesced_bounces(&self) -> usize {
+        self.coalesced_bounces
+    }
+}
+
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_imports))]
 pub(crate) use input::{Input, InputStamp};
 pub(crate) use state::Action;
@@ -48,7 +138,7 @@ pub(crate) use live::start_test;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod live {
-    use super::{Action, Input, InputStamp, Transition, TransitionTracker, state::State};
+    use super::{Action, Input, InputStamp, Transition, TransitionTracker, WakeDebouncer, state::State};
     use futures_util::StreamExt;
     use std::{env, time::Duration};
     use tokio::{
@@ -186,6 +276,7 @@ mod live {
         let (tx, pending) = watch::channel(InputStamp::default());
         let task = handle.spawn(async move {
             let mut state = State::default();
+            let mut debouncer = WakeDebouncer::default();
             let mut retry = Duration::from_secs(1);
             let mut warned = false;
             let mut emit = |action| {
@@ -197,14 +288,38 @@ mod live {
                     let since = Instant::now();
                     // A full sleep/wake pair may have been queued during setup.
                     if let Some(action) = state.snapshot(session.saw_prepare || session.preparing) {
-                        emit(action);
+                        if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                            emit(immediate);
+                        }
                     }
                     if let Some(action) = state.signal(session.preparing) {
-                        emit(action);
+                        if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                            emit(immediate);
+                        }
                     }
-                    while let Ok(preparing) = session.next().await {
-                        if let Some(action) = state.signal(preparing) {
-                            emit(action);
+                    loop {
+                        let next_signal = match debouncer.remaining(std::time::Instant::now()) {
+                            Some(wait) => tokio::select! {
+                                biased;
+                                res = session.next() => Some(res),
+                                _ = sleep(wait) => None,
+                            },
+                            None => Some(session.next().await),
+                        };
+                        match next_signal {
+                            Some(Ok(preparing)) => {
+                                if let Some(action) = state.signal(preparing) {
+                                    if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                                        emit(immediate);
+                                    }
+                                }
+                            }
+                            Some(Err(_)) => break,
+                            None => {
+                                if let Some(settled) = debouncer.poll_settled(std::time::Instant::now()) {
+                                    emit(settled);
+                                }
+                            }
                         }
                     }
                     if since.elapsed() >= MAX_RETRY {
@@ -213,7 +328,9 @@ mod live {
                     }
                 }
                 if let Some(action) = state.disconnected() {
-                    emit(action);
+                    if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                        emit(immediate);
+                    }
                 }
                 if !warned {
                     eprintln!("aurora-resume: logind sleep notifications unavailable, retrying");
@@ -430,5 +547,146 @@ mod transition_tests {
         );
         // Polling again without a new edge returns None.
         assert_eq!(tracker.observe(false, stamp), None);
+    }
+
+    #[test]
+    fn rapid_suspend_resume_bounces_coalesce_and_never_duplicate_launch_running_game() {
+        use super::{
+            Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer,
+            recovery::{
+                AudioSinkClass, AudioSinkInfo, AudioWakeProbe, AudioWakeStep, CurrentState,
+                GameLaunchDecision, GameReconciliation, LaunchBlockReason, PadDeviceSnapshot,
+                PadRebindStep, PadTransport, PreSleepSnapshot, ReconnectTick, Recovery,
+            },
+            state::State,
+        };
+
+        let mut state = State::default();
+        assert_eq!(state.snapshot(false), None);
+        let mut debouncer = WakeDebouncer::new(WAKE_DEBOUNCE);
+        let mut recovery = Recovery::default();
+
+        let playing = CurrentState {
+            playing_app: Some(730),
+            shortcut_running: false,
+            shortcut_profile: None,
+            bigpicture_active: true,
+            launcher_hidden: true,
+            is_online: true,
+            is_reconnecting: false,
+            wants_offline: false,
+            demo: false,
+        };
+        let speaker = AudioSinkInfo {
+            node_id: 41,
+            name: "alsa_output.internal".into(),
+            class: AudioSinkClass::InternalSpeaker,
+            available: true,
+        };
+        let built_in_pad = PadDeviceSnapshot {
+            device_id: "odin-pad-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        };
+        recovery.observe_awake(playing.as_snapshot());
+        recovery.observe_audio_sink(speaker.clone(), 1);
+        recovery.observe_connected_pads(&[built_in_pad.clone()]);
+
+        let t0 = Instant::now();
+        let mut sleep_emissions = 0usize;
+        let mut wake_emissions = 0usize;
+
+        // First PrepareForSleep(true) emits immediately so held input is cleared and launches are blocked.
+        let s1 = state.signal(true).unwrap();
+        assert_eq!(debouncer.on_action(s1, t0), Some(Action::PrepareForSleep));
+        sleep_emissions += 1;
+        recovery.on_prepare_for_sleep(PreSleepSnapshot::capture(Some(730), false, None, true, true, true, false));
+
+        // Three rapid back-to-back PrepareForSleep(false) -> PrepareForSleep(true) bounces inside WAKE_DEBOUNCE.
+        let mut now = t0;
+        for _ in 0..3 {
+            now += Duration::from_millis(60);
+            let w = state.signal(false).unwrap();
+            assert_eq!(debouncer.on_action(w, now), None, "wake must wait for debounce window");
+            assert_eq!(debouncer.poll_settled(now), None);
+
+            // Launch guard must block any duplicate launch while bouncing.
+            assert_eq!(
+                recovery.guard_game_launch(730, playing),
+                GameLaunchDecision::Block {
+                    active_app: Some(730),
+                    reason: LaunchBlockReason::SystemSleeping,
+                }
+            );
+
+            now += Duration::from_millis(60);
+            let s = state.signal(true).unwrap();
+            assert_eq!(debouncer.on_action(s, now), None, "bounced sleep coalesces into active sleep");
+        }
+        assert_eq!(debouncer.coalesced_bounces(), 3);
+
+        // Final PrepareForSleep(false) arrives and settles cleanly after WAKE_DEBOUNCE.
+        now += Duration::from_millis(60);
+        let final_w = state.signal(false).unwrap();
+        assert_eq!(debouncer.on_action(final_w, now), None);
+        assert!(debouncer.remaining(now).is_some());
+        assert_eq!(debouncer.poll_settled(now + WAKE_DEBOUNCE - Duration::from_millis(1)), None);
+
+        let settled_at = now + WAKE_DEBOUNCE;
+        assert_eq!(debouncer.poll_settled(settled_at), Some(Action::Resume));
+        wake_emissions += 1;
+        assert_eq!(debouncer.poll_settled(settled_at + Duration::from_secs(1)), None);
+        assert_eq!(sleep_emissions, 1);
+        assert_eq!(wake_emissions, 1);
+
+        // Run recovery ONCE for the settled wake: audio, network, and controller checks run once.
+        let wake_state = CurrentState { is_online: false, is_reconnecting: false, ..playing };
+        let effects = recovery.on_wake(settled_at, wake_state, false);
+        assert_eq!(effects.reconciliation, GameReconciliation::GameSurvived { app_id: Some(730) });
+
+        // Running game must NEVER be duplicate-launched during post-wake reconciliation.
+        assert_eq!(
+            recovery.guard_game_launch(730, playing),
+            GameLaunchDecision::Block {
+                active_app: Some(730),
+                reason: LaunchBlockReason::ReconciliationPending,
+            }
+        );
+
+        let audio_step = recovery.tick_audio_reconciliation(settled_at, || AudioWakeProbe {
+            pipewire_connected: true,
+            enumeration_epoch: 2,
+            default_sink: Some(speaker.clone()),
+            available_sinks: vec![speaker.clone()],
+        });
+        assert!(matches!(audio_step, Some(AudioWakeStep::Settled { .. })));
+        assert_eq!(recovery.tick_audio_reconciliation(settled_at + Duration::from_secs(1), || unreachable!()), None);
+
+        let pad_step = recovery.tick_pad_rebind(settled_at, true, false, || vec![built_in_pad.clone()]);
+        assert!(matches!(pad_step, Some(PadRebindStep::Settled { .. })));
+        assert_eq!(recovery.tick_pad_rebind(settled_at + Duration::from_secs(1), true, false, || unreachable!()), None);
+
+        let net_step = recovery.tick_reconnect(settled_at, || true, true, false, false);
+        assert_eq!(net_step, Some(ReconnectTick::Resolved));
+        assert_eq!(recovery.tick_reconnect(settled_at + Duration::from_secs(1), || true, true, false, false), None);
+    }
+
+    #[test]
+    fn monitor_loss_cancels_pending_debounced_wake() {
+        use super::{Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer};
+
+        let t0 = Instant::now();
+        let mut debouncer = WakeDebouncer::new(WAKE_DEBOUNCE);
+        assert_eq!(debouncer.on_action(Action::PrepareForSleep, t0), Some(Action::PrepareForSleep));
+        assert_eq!(debouncer.on_action(Action::Resume, t0 + Duration::from_millis(50)), None);
+        assert!(debouncer.remaining(t0 + Duration::from_millis(50)).is_some());
+
+        // Bus disconnect cancels the pending debounced wake immediately.
+        assert_eq!(
+            debouncer.on_action(Action::MonitorLost, t0 + Duration::from_millis(100)),
+            Some(Action::MonitorLost)
+        );
+        assert_eq!(debouncer.remaining(t0 + Duration::from_millis(100)), None);
+        assert_eq!(debouncer.poll_settled(t0 + Duration::from_secs(5)), None);
     }
 }

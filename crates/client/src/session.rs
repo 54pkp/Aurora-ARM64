@@ -1906,12 +1906,169 @@ struct Online {
     prefix_setups: launch::odin_helper::PrefixSetups,
 }
 
+const RECONNECT_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+const RECONNECT_STABLE_WINDOW: Duration = Duration::from_secs(30);
+const RECONNECT_MANUAL_MIN_GAP: Duration = Duration::from_millis(500);
+
 /// Seconds before reconnect attempt `n` (1, 2, …), like Steam: quick at
 /// first, then at most once a minute.
 fn backoff(attempt: u32) -> u32 {
     match attempt {
         0 | 1 => 2,
-        n => (5u32 << (n - 2).min(4)).min(60),
+        n => (5u32 << (n - 2).min(4)).min(RECONNECT_BACKOFF_MAX.as_secs() as u32),
+    }
+}
+
+/// Bounded exponential backoff with jitter for the session reconnect loop.
+/// Guarantees strictly positive delays (never CPU busy-wait) and escalates
+/// across rapid connect/disconnect flaps until a connection stays stable.
+#[derive(Debug)]
+struct ReconnectBackoff {
+    attempt: u32,
+    connected_at: Option<tokio::time::Instant>,
+    last_attempt_at: Option<tokio::time::Instant>,
+    jitter_state: u64,
+}
+
+impl ReconnectBackoff {
+    fn new(seed: u64) -> Self {
+        Self {
+            attempt: 0,
+            connected_at: None,
+            last_attempt_at: None,
+            jitter_state: seed ^ 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = if self.jitter_state == 0 { 0x9e37_79b9_7f4a_7c15 } else { self.jitter_state };
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.jitter_state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn jittered_delay(&mut self, attempt: u32) -> Duration {
+        let base_ms = (backoff(attempt) as u64).saturating_mul(1000);
+        // Apply up to 20% negative jitter so retries spread out while staying
+        // strictly within [RECONNECT_BACKOFF_MIN, RECONNECT_BACKOFF_MAX].
+        let span = (base_ms / 5).max(1);
+        let sub = self.next_u64() % span;
+        let ms = base_ms.saturating_sub(sub).clamp(
+            RECONNECT_BACKOFF_MIN.as_millis() as u64,
+            RECONNECT_BACKOFF_MAX.as_millis() as u64,
+        );
+        Duration::from_millis(ms)
+    }
+
+    fn on_connected(&mut self, now: tokio::time::Instant) {
+        self.connected_at = Some(now);
+    }
+
+    fn on_offline(&mut self) {
+        self.attempt = 0;
+        self.connected_at = None;
+    }
+
+    fn note_attempt_started(&mut self, now: tokio::time::Instant) {
+        self.last_attempt_at = Some(now);
+    }
+
+    fn on_disconnect(&mut self, now: tokio::time::Instant) -> (u32, Duration) {
+        if self.connected_at.take().is_some_and(|t| now >= t && now - t >= RECONNECT_STABLE_WINDOW) {
+            self.attempt = 0;
+        }
+        self.next_retry()
+    }
+
+    fn on_transient_failure(&mut self) -> (u32, Duration) {
+        self.next_retry()
+    }
+
+    fn next_retry(&mut self) -> (u32, Duration) {
+        self.attempt = self.attempt.saturating_add(1);
+        let delay = self.jittered_delay(self.attempt);
+        (self.attempt, delay)
+    }
+
+    /// Rate-limit repeated manual `GoOnline` requests so rapid retries cannot busy-spin.
+    fn manual_retry_at(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        match self.last_attempt_at {
+            Some(last) => (last + RECONNECT_MANUAL_MIN_GAP).max(now),
+            None => now,
+        }
+    }
+}
+
+#[cfg(test)]
+mod reconnect_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_failures_grow_exponentially_with_jitter_and_cap() {
+        let mut b = ReconnectBackoff::new(42);
+        let mut prev_base = 0u32;
+        for step in 1..=12u32 {
+            let (attempt, delay) = b.on_transient_failure();
+            assert_eq!(attempt, step);
+            assert!(delay >= RECONNECT_BACKOFF_MIN, "delay must never busy-wait: {delay:?}");
+            assert!(delay <= RECONNECT_BACKOFF_MAX, "delay must never exceed cap: {delay:?}");
+            let base_secs = backoff(attempt);
+            assert!(base_secs >= prev_base);
+            prev_base = base_secs;
+            let base = Duration::from_secs(base_secs as u64);
+            let floor = Duration::from_millis((base.as_millis() as u64 * 4) / 5);
+            assert!(delay <= base && delay >= floor.max(RECONNECT_BACKOFF_MIN));
+        }
+        // Different seeds produce varied jittered delays at cap.
+        let distinct: std::collections::HashSet<Duration> = (1u64..=8)
+            .map(|seed| {
+                let mut r = ReconnectBackoff::new(seed);
+                for _ in 0..6 {
+                    r.on_transient_failure();
+                }
+                r.on_transient_failure().1
+            })
+            .collect();
+        assert!(distinct.len() > 1, "jitter should spread reconnects across seeds");
+    }
+
+    #[test]
+    fn rapid_flapping_escalates_and_stable_session_resets() {
+        let start = tokio::time::Instant::now();
+        let mut b = ReconnectBackoff::new(7);
+        b.on_connected(start);
+
+        // Disconnect after only 2s -> rapid flap, attempt increments from 0 -> 1.
+        let (a1, d1) = b.on_disconnect(start + Duration::from_secs(2));
+        assert_eq!(a1, 1);
+        assert!(d1 >= RECONNECT_BACKOFF_MIN);
+
+        // Reconnect, then flap again 1s later -> must escalate to attempt 2, not reset to 1.
+        b.on_connected(start + Duration::from_secs(5));
+        let (a2, d2) = b.on_disconnect(start + Duration::from_secs(6));
+        assert_eq!(a2, 2);
+        assert!(d2 > d1);
+
+        // Reconnect and stay stable past RECONNECT_STABLE_WINDOW -> resets to attempt 1.
+        let stable_start = start + Duration::from_secs(10);
+        b.on_connected(stable_start);
+        let (a3, _) = b.on_disconnect(stable_start + RECONNECT_STABLE_WINDOW);
+        assert_eq!(a3, 1);
+    }
+
+    #[test]
+    fn manual_go_online_is_immediate_first_time_and_rate_limited_on_spam() {
+        let start = tokio::time::Instant::now();
+        let mut b = ReconnectBackoff::new(9);
+        assert_eq!(b.manual_retry_at(start), start);
+        b.note_attempt_started(start);
+        let next = b.manual_retry_at(start + Duration::from_millis(50));
+        assert_eq!(next, start + RECONNECT_MANUAL_MIN_GAP);
+        let later = start + RECONNECT_MANUAL_MIN_GAP + Duration::from_millis(10);
+        assert_eq!(b.manual_retry_at(later), later);
     }
 }
 
@@ -2082,6 +2239,15 @@ async fn online(
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(u64, bool)>();
     let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<()>();
     let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut reconnect_backoff = ReconnectBackoff::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1),
+    );
+    if !offline_start {
+        reconnect_backoff.on_connected(tokio::time::Instant::now());
+    }
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
 
@@ -2119,10 +2285,15 @@ async fn online(
             tracing::warn!("lost the connection to Steam: {}", $why);
             chat_window.disconnect(chat_sink);
             chat_window = crate::chat_delivery::Window::new();
-            let (tx, rx) = st.drop_connection(sink, false);
+            let now = tokio::time::Instant::now();
+            let (attempt, wait) = reconnect_backoff.on_disconnect(now);
+            let (tx, rx) = st.drop_connection(
+                sink,
+                Link::Reconnecting { attempt, retry_in: wait.as_secs().max(1) as u32 },
+            );
             events = rx;
             quiet_tx = Some(tx);
-            retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(backoff(1) as u64));
+            retry_at = Some(now + wait);
         }};
     }
 
@@ -2457,18 +2628,19 @@ async fn online(
                             continue;
                         }
                         st.from_offline = st.link == Link::Offline;
-                        retry_at = Some(tokio::time::Instant::now());
+                        retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
                     }
                 }
                 Some(Command::GoOffline) => {
                     reconnecting = None;
                     st.from_offline = false;
                     retry_at = None;
+                    reconnect_backoff.on_offline();
                     if st.link == Link::Online {
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                         chat_window.disconnect(chat_sink);
                         chat_window = crate::chat_delivery::Window::new();
-                        let (tx, rx) = st.drop_connection(sink, true);
+                        let (tx, rx) = st.drop_connection(sink, Link::Offline);
                         events = rx;
                         quiet_tx = Some(tx);
                     } else {
@@ -4002,6 +4174,7 @@ async fn online(
                     Link::Reconnecting { attempt, .. } => attempt,
                     _ => 1,
                 };
+                reconnect_backoff.note_attempt_started(tokio::time::Instant::now());
                 st.set_link(Link::Reconnecting { attempt, retry_in: 0 }, sink);
                 // Keep the name, id and credential from a single confirmed sign-in.
                 reconnecting = Some(Box::pin(reconnect(account.clone())));
@@ -4016,6 +4189,7 @@ async fn online(
                     Ok((c, e, info)) => {
                         events = e;
                         quiet_tx = None;
+                        reconnect_backoff.on_connected(tokio::time::Instant::now());
                         hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
                         hb.tick().await;
                         chat_window = crate::chat_delivery::Window::new();
@@ -4033,11 +4207,14 @@ async fn online(
                                 st.set_link(Link::Offline, sink);
                                 sink(Event::Error(format!("Couldn't connect to Steam: {e}")));
                             }
-                            Link::Reconnecting { attempt, .. } => {
-                                let next = attempt + 1;
-                                let wait = backoff(next);
-                                st.set_link(Link::Reconnecting { attempt: next, retry_in: wait }, sink);
-                                retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait as u64));
+                            Link::Reconnecting { .. } => {
+                                let now = tokio::time::Instant::now();
+                                let (next, wait) = reconnect_backoff.on_transient_failure();
+                                st.set_link(
+                                    Link::Reconnecting { attempt: next, retry_in: wait.as_secs().max(1) as u32 },
+                                    sink,
+                                );
+                                retry_at = Some(now + wait);
                             }
                             _ => {}
                         }
@@ -6484,7 +6661,8 @@ impl Online {
 
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
-    fn drop_connection(&mut self, sink: &Sink, offline_mode: bool) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+    fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
+        let offline_mode = next_link == Link::Offline;
         self.quote_events = None;
         self.wallet_currency = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6534,7 +6712,7 @@ impl Online {
                 self.auto_paused = true;
             }
         }
-        self.set_link(if offline_mode { Link::Offline } else { Link::Reconnecting { attempt: 1, retry_in: backoff(1) } }, sink);
+        self.set_link(next_link, sink);
         quiet_events()
     }
 

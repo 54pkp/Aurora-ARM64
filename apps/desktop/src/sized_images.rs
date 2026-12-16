@@ -17,6 +17,13 @@ use std::time::{Duration, Instant};
 
 /// Decoded pictures nobody picked up for this long are dropped.
 const UNCLAIMED_FOR: Duration = Duration::from_secs(10);
+/// Cap decoded in-memory `Entry::Ready` pixel bytes and count so rapid scrolling
+/// cannot accumulate unbounded decoded images before upload/sweep.
+const MAX_READY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_READY_ENTRIES: usize = 128;
+/// Failed decode entries expire after this TTL and are capped in count.
+const FAILED_TTL: Duration = Duration::from_secs(120);
+const MAX_FAILED_ENTRIES: usize = 1024;
 const MAX_IMAGE_DIM: u32 = 32768;
 const MAX_IMAGE_ALLOC: u64 = 64 << 20;
 const MAX_QUEUED_JOBS: usize = 32;
@@ -41,7 +48,76 @@ pub fn inline_url(url: &str, max_w: f32, max_h: f32, ppp: f32) -> String {
 enum Entry {
     Pending,
     Ready(Arc<ColorImage>, Instant),
-    Failed(String),
+    Failed(String, Instant),
+}
+
+fn evict_sized_entries(
+    map: &mut HashMap<String, Entry>,
+    keep_uri: Option<&str>,
+    now: Instant,
+    max_ready_bytes: usize,
+    max_ready_entries: usize,
+    max_failed_entries: usize,
+) {
+    map.retain(|k, e| {
+        if keep_uri == Some(k.as_str()) {
+            return true;
+        }
+        match e {
+            Entry::Pending => true,
+            Entry::Ready(_, at) => now.saturating_duration_since(*at) <= UNCLAIMED_FOR,
+            Entry::Failed(_, at) => now.saturating_duration_since(*at) < FAILED_TTL,
+        }
+    });
+
+    let failed_count = map.values().filter(|e| matches!(e, Entry::Failed(_, _))).count();
+    if failed_count > max_failed_entries {
+        let mut oldest_failed: Vec<(Instant, String)> = map
+            .iter()
+            .filter_map(|(k, e)| match e {
+                Entry::Failed(_, at) if keep_uri != Some(k.as_str()) => Some((*at, k.clone())),
+                _ => None,
+            })
+            .collect();
+        oldest_failed.sort_unstable_by_key(|(at, _)| *at);
+        let drop_n = failed_count.saturating_sub(max_failed_entries / 2);
+        for (_, k) in oldest_failed.into_iter().take(drop_n) {
+            map.remove(&k);
+        }
+    }
+
+    let mut ready_bytes = 0usize;
+    let mut ready_count = 0usize;
+    for e in map.values() {
+        if let Entry::Ready(img, _) = e {
+            ready_bytes = ready_bytes.saturating_add(img.pixels.len().saturating_mul(4));
+            ready_count += 1;
+        }
+    }
+    if ready_bytes <= max_ready_bytes && ready_count <= max_ready_entries {
+        return;
+    }
+    let target_bytes = if ready_bytes > max_ready_bytes { max_ready_bytes / 2 } else { max_ready_bytes };
+    let target_entries = if ready_count > max_ready_entries { max_ready_entries / 2 } else { max_ready_entries };
+    let mut oldest_ready: Vec<(Instant, usize, String)> = map
+        .iter()
+        .filter_map(|(k, e)| match e {
+            Entry::Ready(img, at) if keep_uri != Some(k.as_str()) => {
+                Some((*at, img.pixels.len().saturating_mul(4), k.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    oldest_ready.sort_unstable_by_key(|(at, _, _)| *at);
+    for (_, bytes, k) in oldest_ready {
+        if ready_bytes <= target_bytes && ready_count <= target_entries {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            ready_bytes = ready_bytes.saturating_sub(bytes);
+            ready_count = ready_count.saturating_sub(1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,14 +160,17 @@ impl SizedLoader {
         ctx.add_image_loader(Arc::new(SizedLoader { entries, jobs: Mutex::new(tx), swept: Mutex::new(Instant::now()) }));
     }
 
-    /// Drop decoded pictures that were never uploaded (scrolled past while decoding).
+    /// Drop decoded pictures that were never uploaded (scrolled past while decoding)
+    /// and enforce bounded LRU / failed-entry caps.
     fn sweep(&self) {
         let mut swept = self.swept.lock().unwrap();
         if swept.elapsed() < Duration::from_secs(5) {
             return;
         }
-        *swept = Instant::now();
-        self.entries.lock().unwrap().retain(|_, e| !matches!(e, Entry::Ready(_, at) if at.elapsed() > UNCLAIMED_FOR));
+        let now = Instant::now();
+        *swept = now;
+        let mut map = self.entries.lock().unwrap();
+        evict_sized_entries(&mut map, None, now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
     }
 }
 
@@ -114,10 +193,13 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
         let mut map = entries.lock().unwrap();
         // Forgotten meanwhile (another page): don't keep it.
         if matches!(map.get(&job.uri), Some(Entry::Pending)) {
+            let now = Instant::now();
+            let keep = job.uri.clone();
             map.insert(job.uri, match result {
-                Ok(image) => Entry::Ready(Arc::new(image), Instant::now()),
-                Err(e) => Entry::Failed(e),
+                Ok(image) => Entry::Ready(Arc::new(image), now),
+                Err(e) => Entry::Failed(e, now),
             });
+            evict_sized_entries(&mut map, Some(&keep), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
             drop(map);
             job.ctx.request_repaint();
         }
@@ -223,11 +305,27 @@ impl ImageLoader for SizedLoader {
         let Some((url, cover, w, h)) = ui::widgets::parse_sized(plain) else {
             return Err(LoadError::NotSupported);
         };
-        match self.entries.lock().unwrap().get(uri) {
-            Some(Entry::Pending) => return Ok(ImagePoll::Pending { size: None }),
-            Some(Entry::Ready(image, _)) => return Ok(ImagePoll::Ready { image: image.clone() }),
-            Some(Entry::Failed(e)) => return Err(LoadError::Loading(e.clone())),
-            None => {}
+        {
+            let now = Instant::now();
+            let mut map = self.entries.lock().unwrap();
+            let mut expired_failed = false;
+            match map.get_mut(uri) {
+                Some(Entry::Pending) => return Ok(ImagePoll::Pending { size: None }),
+                Some(Entry::Ready(image, at)) => {
+                    *at = now;
+                    return Ok(ImagePoll::Ready { image: image.clone() });
+                }
+                Some(Entry::Failed(e, at)) => {
+                    if now.saturating_duration_since(*at) < FAILED_TTL {
+                        return Err(LoadError::Loading(e.clone()));
+                    }
+                    expired_failed = true;
+                }
+                None => {}
+            }
+            if expired_failed {
+                map.remove(uri);
+            }
         }
         match ctx.try_load_bytes(url) {
             Ok(BytesPoll::Ready { bytes, .. }) => {
@@ -253,7 +351,10 @@ impl ImageLoader for SizedLoader {
                         ctx.request_repaint_after(Duration::from_millis(33));
                     }
                     Err(TrySendError::Disconnected(_)) => {
-                        self.entries.lock().unwrap().insert(uri.to_string(), Entry::Failed("no decoder".into()));
+                        let now = Instant::now();
+                        let mut map = self.entries.lock().unwrap();
+                        map.insert(uri.to_string(), Entry::Failed("no decoder".into(), now));
+                        evict_sized_entries(&mut map, Some(uri), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
                     }
                 }
                 Ok(ImagePoll::Pending { size: None })
@@ -402,5 +503,39 @@ mod tests {
         // Animations and non-HTTP URIs remain untouched.
         assert_eq!(inline_url("https://cdn.example/anim.gif", 900.0, 700.0, 1.0), "https://cdn.example/anim.gif");
         assert_eq!(inline_url("file:///tmp/x.png", 900.0, 700.0, 1.0), "file:///tmp/x.png");
+    }
+
+    #[test]
+    fn sized_cache_evicts_expired_and_lru_ready_and_failed_entries() {
+        let base = Instant::now();
+        let mut map = HashMap::new();
+        // 5 decoded 10x10 images = 400 bytes each (2000 bytes total).
+        for i in 0..5usize {
+            let img = Arc::new(ColorImage::filled([10, 10], egui::Color32::WHITE));
+            map.insert(format!("img-{i}"), Entry::Ready(img, base + Duration::from_millis((i as u64) * 10)));
+        }
+        // Touch img-0 so it becomes most recently used.
+        if let Some(Entry::Ready(_, at)) = map.get_mut("img-0") {
+            *at = base + Duration::from_millis(100);
+        }
+        // Byte cap 1800 -> trims down to <= 900 bytes (2 entries) while keeping img-4 (keep_uri) and img-0 (newest).
+        evict_sized_entries(&mut map, Some("img-4"), base + Duration::from_millis(100), 1800, 16, 16);
+        assert!(map.contains_key("img-0"), "most-recently-used decoded image should survive");
+        assert!(map.contains_key("img-4"), "kept decoded image should survive");
+        assert!(!map.contains_key("img-1"), "oldest LRU decoded image should be evicted");
+        assert!(!map.contains_key("img-2"), "second-oldest LRU decoded image should be evicted");
+        assert!(!map.contains_key("img-3"), "third-oldest LRU decoded image should be evicted");
+
+        // Expired failed entries are removed and excess failed entries are capped.
+        map.clear();
+        map.insert("expired-fail".into(), Entry::Failed("err".into(), base));
+        let later = base + FAILED_TTL + Duration::from_secs(1);
+        for i in 0..10usize {
+            map.insert(format!("fail-{i}"), Entry::Failed("err".into(), later + Duration::from_millis(i as u64)));
+        }
+        evict_sized_entries(&mut map, Some("fail-9"), later + Duration::from_millis(20), MAX_READY_BYTES, MAX_READY_ENTRIES, 6);
+        assert!(!map.contains_key("expired-fail"), "expired failed entry must be evicted");
+        assert!(map.len() <= 3, "failed entries must be capped to <= max/2, got {}", map.len());
+        assert!(map.contains_key("fail-9"));
     }
 }

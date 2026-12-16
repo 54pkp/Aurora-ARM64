@@ -30,14 +30,18 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const PARALLEL: usize = 8;
 /// Textures not drawn (or prefetched) for this long are unloaded.
 const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// Cap on simultaneously retained GPU texture handles so rapid browsing /
+/// repeated menu open-close sessions cannot accumulate unbounded texture handles.
+const MAX_TEXTURE_ENTRIES: usize = 384;
 const UNUSED_FOR: Duration = Duration::from_secs(5);
 /// Failed in-memory entries expire after this TTL so transient errors can retry,
 /// and the failed-entry set is capped to avoid unbounded growth in long sessions.
 const FAILED_TTL: Duration = Duration::from_secs(120);
 const MAX_FAILED_ENTRIES: usize = 2048;
-/// Cap retained in-memory `Entry::Ready` bytes (e.g. animated WebP/GIF) so
-/// long sessions do not grow unboundedly.
+/// Cap retained in-memory `Entry::Ready` bytes and count (e.g. animated WebP/GIF)
+/// so long sessions do not grow unboundedly.
 const MAX_READY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_READY_ENTRIES: usize = 512;
 static WRITES_SINCE_TRIM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -180,6 +184,78 @@ fn age(path: &PathBuf) -> Option<Duration> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok())
 }
 
+fn insert_cache_entry(
+    map: &mut HashMap<String, Entry>,
+    uri: String,
+    entry: Entry,
+    now: std::time::Instant,
+) {
+    if matches!(entry, Entry::Failed { .. }) {
+        let failed_count = map.values().filter(|v| matches!(v, Entry::Failed { .. })).count();
+        if failed_count >= MAX_FAILED_ENTRIES {
+            map.retain(|_, v| {
+                !matches!(v, Entry::Failed { at, disk_cached, .. }
+                    if now.saturating_duration_since(*at) >= if *disk_cached { FRESH_FOR } else { FAILED_TTL })
+            });
+            let remaining_failed = map.values().filter(|v| matches!(v, Entry::Failed { .. })).count();
+            if remaining_failed >= MAX_FAILED_ENTRIES {
+                let mut oldest: Vec<(std::time::Instant, String)> = map
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        Entry::Failed { at, .. } => Some((*at, k.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                oldest.sort_unstable_by_key(|(at, _)| *at);
+                let drop_n = remaining_failed - (MAX_FAILED_ENTRIES / 2);
+                for (_, k) in oldest.into_iter().take(drop_n) {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+    map.insert(uri.clone(), entry);
+    evict_ready_lru(map, Some(&uri), MAX_READY_BYTES, MAX_READY_ENTRIES);
+}
+
+fn evict_ready_lru(
+    map: &mut HashMap<String, Entry>,
+    keep_uri: Option<&str>,
+    max_bytes: usize,
+    max_entries: usize,
+) {
+    let mut ready_bytes = 0usize;
+    let mut ready_count = 0usize;
+    for v in map.values() {
+        if let Entry::Ready(b, _, _) = v {
+            ready_bytes = ready_bytes.saturating_add(b.len());
+            ready_count += 1;
+        }
+    }
+    if ready_bytes <= max_bytes && ready_count <= max_entries {
+        return;
+    }
+    let target_bytes = if ready_bytes > max_bytes { max_bytes / 2 } else { max_bytes };
+    let target_entries = if ready_count > max_entries { max_entries / 2 } else { max_entries };
+    let mut oldest: Vec<(std::time::Instant, usize, String)> = map
+        .iter()
+        .filter_map(|(k, v)| match v {
+            Entry::Ready(b, _, at) if keep_uri != Some(k.as_str()) => Some((*at, b.len(), k.clone())),
+            _ => None,
+        })
+        .collect();
+    oldest.sort_unstable_by_key(|(at, _, _)| *at);
+    for (_, len, k) in oldest {
+        if ready_bytes <= target_bytes && ready_count <= target_entries {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            ready_bytes = ready_bytes.saturating_sub(len);
+            ready_count = ready_count.saturating_sub(1);
+        }
+    }
+}
+
 impl BytesLoader for ImageCache {
     fn id(&self) -> &str {
         egui::generate_loader_id!(ImageCache)
@@ -190,29 +266,42 @@ impl BytesLoader for ImageCache {
             return Err(LoadError::NotSupported);
         }
         let trusted_cdn = {
+            let now = std::time::Instant::now();
             let mut map = self.entries.lock().unwrap();
-            if let Some(e) = map.get(uri) {
+            let mut expired_failed = false;
+            if let Some(e) = map.get_mut(uri) {
                 match e {
                     Entry::Pending => return Ok(BytesPoll::Pending { size: None }),
-                    Entry::Ready(bytes, mime, _) => return Ok(BytesPoll::Ready { size: None, bytes: bytes.clone(), mime: mime.clone() }),
+                    Entry::Ready(bytes, mime, at) => {
+                        *at = now;
+                        return Ok(BytesPoll::Ready { size: None, bytes: bytes.clone(), mime: mime.clone() });
+                    }
                     Entry::Failed { err, at, disk_cached } => {
                         let ttl = if *disk_cached { FRESH_FOR } else { FAILED_TTL };
-                        let elapsed = at.elapsed();
+                        let elapsed = now.saturating_duration_since(*at);
                         if elapsed < ttl {
                             if !*disk_cached {
                                 ctx.request_repaint_after(ttl.saturating_sub(elapsed).max(Duration::from_millis(100)));
                             }
                             return Err(LoadError::Loading(err.clone()));
                         }
-                        map.remove(uri);
+                        expired_failed = true;
                     }
                 }
+            }
+            if expired_failed {
+                map.remove(uri);
             }
             let parsed = match validate_image_url(uri) {
                 Ok(u) => u,
                 Err(err) => {
                     tracing::warn!("image_cache: blocked image URL {uri}: {err}");
-                    map.insert(uri.to_string(), Entry::Failed { err: err.clone(), at: std::time::Instant::now(), disk_cached: false });
+                    insert_cache_entry(
+                        &mut map,
+                        uri.to_string(),
+                        Entry::Failed { err: err.clone(), at: now, disk_cached: false },
+                        now,
+                    );
                     return Err(LoadError::Loading(err));
                 }
             };
@@ -227,53 +316,7 @@ impl BytesLoader for ImageCache {
         self.rt.spawn(async move {
             let done = |e: Entry| {
                 let mut map = entries.lock().unwrap();
-                if matches!(e, Entry::Failed { .. }) {
-                    let failed_count = map.values().filter(|v| matches!(v, Entry::Failed { .. })).count();
-                    if failed_count >= MAX_FAILED_ENTRIES {
-                        let now = std::time::Instant::now();
-                        map.retain(|_, v| {
-                            !matches!(v, Entry::Failed { at, disk_cached, .. }
-                                if now.duration_since(*at) >= if *disk_cached { FRESH_FOR } else { FAILED_TTL })
-                        });
-                        let remaining_failed = map.values().filter(|v| matches!(v, Entry::Failed { .. })).count();
-                        if remaining_failed >= MAX_FAILED_ENTRIES {
-                            let mut oldest: Vec<(std::time::Instant, String)> = map
-                                .iter()
-                                .filter_map(|(k, v)| match v {
-                                    Entry::Failed { at, .. } => Some((*at, k.clone())),
-                                    _ => None,
-                                })
-                                .collect();
-                            oldest.sort_unstable_by_key(|(at, _)| *at);
-                            let drop_n = remaining_failed - (MAX_FAILED_ENTRIES / 2);
-                            for (_, k) in oldest.into_iter().take(drop_n) {
-                                map.remove(&k);
-                            }
-                        }
-                    }
-                }
-                map.insert(uri.clone(), e);
-                let mut ready_bytes: usize = map
-                    .values()
-                    .map(|v| if let Entry::Ready(b, _, _) = v { b.len() } else { 0 })
-                    .sum();
-                if ready_bytes > MAX_READY_BYTES {
-                    let mut oldest: Vec<(std::time::Instant, usize, String)> = map
-                        .iter()
-                        .filter_map(|(k, v)| match v {
-                            Entry::Ready(b, _, at) if k != &uri => Some((*at, b.len(), k.clone())),
-                            _ => None,
-                        })
-                        .collect();
-                    oldest.sort_unstable_by_key(|(at, _, _)| *at);
-                    for (_, len, k) in oldest {
-                        if ready_bytes <= MAX_READY_BYTES / 2 {
-                            break;
-                        }
-                        map.remove(&k);
-                        ready_bytes = ready_bytes.saturating_sub(len);
-                    }
-                }
+                insert_cache_entry(&mut map, uri.clone(), e, std::time::Instant::now());
                 ctx.request_repaint();
             };
             // 1. Check disk cache off the async worker threads so bursts of cached
@@ -423,13 +466,87 @@ impl BytesLoader for ImageCache {
     }
 }
 
-/// The standard texture cache, plus unloading: a texture that hasn't been
-/// drawn for [`UNUSED_FOR`] is dropped (scrolled away, another page open).
+#[derive(Clone, Copy, Debug)]
+struct TextureUse {
+    last_used: std::time::Instant,
+    last_pass: u64,
+}
+
+#[derive(Default)]
+struct TextureLru {
+    used: HashMap<String, TextureUse>,
+    current_pass: u64,
+}
+
+impl TextureLru {
+    fn touch(&mut self, uri: &str, now: std::time::Instant) {
+        let pass = self.current_pass;
+        match self.used.get_mut(uri) {
+            Some(entry) => {
+                entry.last_used = now;
+                entry.last_pass = pass;
+            }
+            None => {
+                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass });
+            }
+        }
+    }
+
+    fn remove(&mut self, uri: &str) -> bool {
+        self.used.remove(uri).is_some()
+    }
+
+    fn clear(&mut self) {
+        self.used.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.used.len()
+    }
+
+    /// Collect textures idle longer than `unused_for` (and not used in the active pass)
+    /// and advance the pass counter.
+    fn finish_pass_and_take_expired(
+        &mut self,
+        now: std::time::Instant,
+        pass_index: u64,
+        unused_for: Duration,
+    ) -> (u64, Vec<String>) {
+        let active_pass = self.current_pass;
+        self.current_pass = pass_index.saturating_add(1);
+        let stale: Vec<String> = self
+            .used
+            .iter()
+            .filter(|(_, u)| u.last_pass < active_pass && now.saturating_duration_since(u.last_used) > unused_for)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in &stale {
+            self.used.remove(uri);
+        }
+        (active_pass, stale)
+    }
+
+    /// Return evictable textures (not drawn in `active_pass`) ordered least-recently-used first.
+    fn lru_candidates(&self, active_pass: u64) -> Vec<String> {
+        let mut candidates: Vec<(std::time::Instant, u64, String)> = self
+            .used
+            .iter()
+            .filter(|(_, u)| u.last_pass < active_pass)
+            .map(|(uri, u)| (u.last_used, u.last_pass, uri.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(t, pass, _)| (*t, *pass));
+        candidates.into_iter().map(|(_, _, uri)| uri).collect()
+    }
+}
+
+/// The standard texture cache, plus bounded LRU unloading: textures unused for
+/// [`UNUSED_FOR`] or exceeding [`MAX_TEXTURE_BYTES`] / [`MAX_TEXTURE_ENTRIES`]
+/// are dropped cleanly without touching textures drawn in the current pass.
 #[derive(Default)]
 struct UnloadUnused {
     inner: egui::load::DefaultTextureLoader,
-    /// When each loaded texture was last asked for.
-    used: Mutex<HashMap<String, std::time::Instant>>,
+    /// When and on which pass each loaded texture was last asked for.
+    lru: Mutex<TextureLru>,
     last_sweep: Mutex<Option<std::time::Instant>>,
 }
 
@@ -441,62 +558,50 @@ impl egui::load::TextureLoader for UnloadUnused {
     fn load(&self, ctx: &egui::Context, uri: &str, texture_options: egui::TextureOptions, size_hint: egui::SizeHint) -> egui::load::TextureLoadResult {
         let result = self.inner.load(ctx, uri, texture_options, size_hint);
         if matches!(result, Ok(egui::load::TexturePoll::Ready { .. })) {
-            let now = std::time::Instant::now();
-            let mut used = self.used.lock().unwrap();
-            match used.get_mut(uri) {
-                Some(t) => *t = now,
-                None => {
-                    used.insert(uri.to_owned(), now);
-                }
-            }
+            self.lru.lock().unwrap().touch(uri, std::time::Instant::now());
         }
         result
     }
 
     fn forget(&self, uri: &str) {
-        self.used.lock().unwrap().remove(uri);
+        self.lru.lock().unwrap().remove(uri);
         self.inner.forget(uri);
     }
 
     fn forget_all(&self) {
-        self.used.lock().unwrap().clear();
+        self.lru.lock().unwrap().clear();
         self.inner.forget_all();
     }
 
     fn end_pass(&self, pass_index: u64) {
         self.inner.end_pass(pass_index);
         let now = std::time::Instant::now();
-        {
+        let (active_pass, stale, over_entries) = {
+            let mut lru = self.lru.lock().unwrap();
             let mut last = self.last_sweep.lock().unwrap();
-            if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            let over_entries = lru.len() > MAX_TEXTURE_ENTRIES;
+            let due = last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+            if !due && !over_entries {
+                lru.current_pass = pass_index.saturating_add(1);
                 return;
             }
             *last = Some(now);
-        }
-        let stale: Vec<String> = {
-            let mut used = self.used.lock().unwrap();
-            let stale: Vec<String> = used.iter().filter(|(_, t)| now.duration_since(**t) > UNUSED_FOR).map(|(uri, _)| uri.clone()).collect();
-            for uri in &stale {
-                used.remove(uri);
-            }
-            stale
+            let (active_pass, stale) = lru.finish_pass_and_take_expired(now, pass_index, UNUSED_FOR);
+            let still_over = lru.len() > MAX_TEXTURE_ENTRIES;
+            (active_pass, stale, still_over)
         };
         for uri in stale {
             self.inner.forget(&uri);
         }
-        if self.inner.byte_size() > MAX_TEXTURE_BYTES {
-            let mut used = self.used.lock().unwrap();
-            // Keep textures used in the current pass. Evict older ones first.
-            let mut candidates: Vec<_> = used.iter()
-                .filter(|(_, t)| now.duration_since(**t) > Duration::from_millis(200))
-                .map(|(uri, t)| (*t, uri.clone()))
-                .collect();
-            candidates.sort_unstable_by_key(|(t, _)| *t);
-            for (_, uri) in candidates {
-                if self.inner.byte_size() <= MAX_TEXTURE_BYTES {
+        if over_entries || self.inner.byte_size() > MAX_TEXTURE_BYTES {
+            let candidates = self.lru.lock().unwrap().lru_candidates(active_pass);
+            for uri in candidates {
+                let over_cap = self.lru.lock().unwrap().len() > MAX_TEXTURE_ENTRIES
+                    || self.inner.byte_size() > MAX_TEXTURE_BYTES;
+                if !over_cap {
                     break;
                 }
-                used.remove(&uri);
+                self.lru.lock().unwrap().remove(&uri);
                 self.inner.forget(&uri);
             }
         }
@@ -958,5 +1063,91 @@ mod tests {
             let ip: std::net::IpAddr = blocked_ip.parse().unwrap();
             assert!(!is_allowed_trusted_cdn_ip(ip), "must reject disallowed trusted CDN IP: {blocked_ip}");
         }
+    }
+
+    #[test]
+    fn ready_cache_evicts_lru_by_bytes_and_entry_cap() {
+        let base = std::time::Instant::now();
+        let mut map = HashMap::new();
+        // Insert 5 entries of 100 bytes each (500 bytes total) at increasing timestamps.
+        for i in 0..5usize {
+            let at = base + Duration::from_millis((i as u64) * 10);
+            map.insert(
+                format!("https://cdn.example/{i}.png"),
+                Entry::Ready(Bytes::from(vec![0u8; 100]), None, at),
+            );
+        }
+        // Touch entry 0 so it becomes most-recently-used.
+        if let Some(Entry::Ready(_, _, at)) = map.get_mut("https://cdn.example/0.png") {
+            *at = base + Duration::from_millis(100);
+        }
+        // Byte cap 450 -> trims down to <= 225 bytes (2 entries), preserving newest (0) and keep_uri (4).
+        evict_ready_lru(&mut map, Some("https://cdn.example/4.png"), 450, 100);
+        assert!(map.contains_key("https://cdn.example/0.png"), "most-recently-used entry should survive");
+        assert!(map.contains_key("https://cdn.example/4.png"), "kept entry should survive");
+        assert!(!map.contains_key("https://cdn.example/1.png"), "oldest LRU entry should be evicted");
+        assert!(!map.contains_key("https://cdn.example/2.png"), "second-oldest LRU entry should be evicted");
+        assert!(!map.contains_key("https://cdn.example/3.png"), "third-oldest LRU entry should be evicted");
+
+        // Entry-count cap test with tiny 1-byte entries.
+        let mut tiny = HashMap::new();
+        for i in 0..6usize {
+            let at = base + Duration::from_millis(i as u64);
+            tiny.insert(format!("https://cdn.example/t{i}.png"), Entry::Ready(Bytes::from(vec![1u8]), None, at));
+        }
+        evict_ready_lru(&mut tiny, Some("https://cdn.example/t5.png"), 1024 * 1024, 4);
+        assert!(tiny.len() <= 2, "expected count eviction down to <= max_entries/2, got {}", tiny.len());
+        assert!(tiny.contains_key("https://cdn.example/t5.png"));
+        assert!(tiny.contains_key("https://cdn.example/t4.png"));
+    }
+
+    #[test]
+    fn failed_cache_entries_stay_bounded_across_long_sessions() {
+        let base = std::time::Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..(MAX_FAILED_ENTRIES + 50) {
+            let now = base + Duration::from_millis(i as u64);
+            insert_cache_entry(
+                &mut map,
+                format!("https://cdn.example/missing-{i}.jpg"),
+                Entry::Failed { err: "HTTP 404".into(), at: now, disk_cached: false },
+                now,
+            );
+        }
+        assert!(map.len() <= MAX_FAILED_ENTRIES, "failed entries must stay capped, got {}", map.len());
+        assert!(map.contains_key(&format!("https://cdn.example/missing-{}.jpg", MAX_FAILED_ENTRIES + 49)));
+    }
+
+    #[test]
+    fn texture_lru_protects_active_pass_and_evicts_oldest_unused() {
+        let base = std::time::Instant::now();
+        let mut lru = TextureLru::default();
+
+        // Pass 0: draw cover-a and cover-b.
+        lru.touch("cover-a", base);
+        lru.touch("cover-b", base + Duration::from_millis(5));
+        let (active0, stale0) = lru.finish_pass_and_take_expired(base + Duration::from_millis(16), 0, UNUSED_FOR);
+        assert!(stale0.is_empty());
+        assert!(lru.lru_candidates(active0).is_empty(), "textures used in current pass must not be evicted");
+
+        // Pass 1 (1s later): only cover-b is drawn; cover-a is off-screen.
+        let t1 = base + Duration::from_secs(1);
+        lru.touch("cover-b", t1);
+        let (active1, stale1) = lru.finish_pass_and_take_expired(t1, 1, UNUSED_FOR);
+        assert!(stale1.is_empty());
+        assert_eq!(lru.lru_candidates(active1), vec!["cover-a".to_string()]);
+
+        // Pass 2 (after UNUSED_FOR): cover-a expires, cover-b is drawn again and stays live.
+        let t2 = base + UNUSED_FOR + Duration::from_secs(1);
+        lru.touch("cover-b", t2);
+        let (active2, stale2) = lru.finish_pass_and_take_expired(t2, 2, UNUSED_FOR);
+        assert_eq!(stale2, vec!["cover-a".to_string()]);
+        assert_eq!(lru.len(), 1);
+        assert!(lru.lru_candidates(active2).is_empty());
+
+        // Explicit forget removes cleanly without leaving stale tracking entries.
+        assert!(lru.remove("cover-b"));
+        assert!(!lru.remove("cover-b"));
+        assert_eq!(lru.len(), 0);
     }
 }
