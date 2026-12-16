@@ -918,7 +918,7 @@ pub fn spawn(
     let opts = UserOptions::for_game(&args.user)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
+    let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let config = "SDL_GAMECONTROLLERCONFIG";
@@ -946,7 +946,7 @@ pub fn spawn(
         cmd.env_remove("AURORA_ODIN_SESSION");
         cmd.env_remove(runtime_config::ENV_ARM_GUEST_STEAMCLIENT);
     }
-    let mut cmd = finish(app, install_dir, &opts, cmd);
+    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     #[cfg(target_os = "linux")]
@@ -955,7 +955,10 @@ pub fn spawn(
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    cmd.spawn().map_err(|e| {
+        device_emulation::clear_after_exit(app.app_id);
+        format!("could not start {}: {e}", app.name)
+    })
 }
 
 /// Environment variables controlling Steam Input and controller bridging for
@@ -1023,7 +1026,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     let opts = UserOptions::for_game(&args.user)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    let mut cmd = command(app, install_dir, &opts, &connect, args.controller)?;
+    let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     let id = app.app_id.to_string();
     let overlay_on = app_overlay_enabled(app.app_id);
     cmd.env(crate::ipc::protocol::ENV_IPC, ipc_env)
@@ -1069,7 +1072,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
             tracing::info!("{}: new Proton prefix, Steam features from our steamclient from the next launch", app.name);
         }
     }
-    let mut cmd = finish(app, install_dir, &opts, cmd);
+    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
@@ -1079,7 +1082,10 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    cmd.spawn().map_err(|e| {
+        device_emulation::clear_after_exit(app.app_id);
+        format!("could not start {}: {e}", app.name)
+    })
 }
 
 /// Start a non-Steam game the player added (program path, launch options).
@@ -1116,7 +1122,7 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         if !cwd.is_dir() {
             return Err(format!("working directory not found: {}", cwd.display()));
         }
-        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id)?;
+        let mut cmd = linux::non_steam(&exe, &opts.args, args, steam_app_id)?;
         if STANDALONE_ARM {
             apply_sdl_controller_env(&mut cmd, false);
             cmd.env_remove("AURORA_ODIN_SESSION");
@@ -1137,22 +1143,44 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         let cmd = odin_scope(cmd, steam_app_id);
         let mut cmd = cmd;
         crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
-        return cmd.spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
+        if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+            let emulation_policy = device_emulation::effective_policy(id);
+            device_emulation::apply_for_launch(id, &emulation_policy, args, &mut cmd);
+        }
+        return cmd.spawn().map(Some).map_err(|e| {
+            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                device_emulation::clear_after_exit(id);
+            }
+            format!("couldn't start {}: {e}", exe.display())
+        });
     }
     #[cfg(windows)]
     {
-        let _ = (steam_app_id, start_dir);
+        let _ = start_dir;
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
             cmd.args(&opts.args).current_dir(&dir);
             let mut cmd = opts.wrap(cmd);
             crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
+            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                let emulation_policy = device_emulation::effective_policy(id);
+                device_emulation::apply_for_launch(id, &emulation_policy, args, &mut cmd);
+            }
             match cmd.spawn() {
                 Ok(child) => return Ok(Some(child)),
                 // ERROR_ELEVATION_REQUIRED: the shell asks for admin rights.
-                Err(e) if e.raw_os_error() == Some(740) => {}
-                Err(e) => return Err(format!("couldn't start {}: {e}", exe.display())),
+                Err(e) if e.raw_os_error() == Some(740) => {
+                    if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                        device_emulation::clear_after_exit(id);
+                    }
+                }
+                Err(e) => {
+                    if let Some(id) = steam_app_id.filter(|&id| id != 0) {
+                        device_emulation::clear_after_exit(id);
+                    }
+                    return Err(format!("couldn't start {}: {e}", exe.display()));
+                }
             }
         }
         if !opts.args_only() {
@@ -1191,12 +1219,14 @@ pub fn previous_shortcut_prefix(exe: &str, id: u32) -> bool {
 /// (`UserOptions::wrap`), then, for a native game under a path with a colon,
 /// the private mount that lets it start (see `colon`), which must come last:
 /// rebuilding the command for a wrapper would drop it.
-fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, cmd: Command) -> Command {
+fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command) -> Command {
     let cmd = opts.wrap(cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let cmd = odin_scope(cmd, Some(app.app_id));
     let mut cmd = cmd;
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
+    let emulation_policy = device_emulation::effective_policy(app.app_id);
+    device_emulation::apply_for_launch(app.app_id, &emulation_policy, user_launch_options, &mut cmd);
     #[cfg(target_os = "linux")]
     if colon::colon_folder(install_dir).is_some() && linux::plan(app, install_dir).is_ok_and(|p| !p.uses_proton()) {
         return colon::redirect(cmd, install_dir);
@@ -1270,12 +1300,70 @@ fn odin_scoped_command(cmd: Command, app_id: Option<AppId>, owner: u32) -> Comma
     }.wrap(cmd)
 }
 
+/// Validate a Proton/Wine compatibility tool with [`proton_preflight`] before
+/// creating prefixes or spawning a game process. Strictly read-only: never
+/// mutates Steam VDFs or other games' compatibility preferences.
+#[cfg(any(test, not(windows)))]
+pub(crate) fn preflight_proton_tool_with_probe(
+    tool_name: &str,
+    tool_display: &str,
+    tool_dir: &Path,
+    script: &Path,
+    runtime_entry: Option<&Path>,
+    target_exe: &Path,
+    user_launch_options: &str,
+    probe: proton_preflight::HostTranslationProbe,
+) -> Result<proton_preflight::ToolPreflightReport, proton_preflight::ToolPreflightError> {
+    let label = if tool_display.trim().is_empty() {
+        tool_name.to_string()
+    } else {
+        tool_display.to_string()
+    };
+    if runtime_entry.is_some() && !script.is_file() {
+        return Err(proton_preflight::ToolPreflightError::MissingEntryBinary {
+            tool_name: label,
+            tool_dir: tool_dir.to_path_buf(),
+            expected_paths: vec![script.to_path_buf()],
+        });
+    }
+    let name_lower = tool_name.to_ascii_lowercase();
+    let display_lower = tool_display.to_ascii_lowercase();
+    let tool_arch = if name_lower.contains("arm64")
+        || name_lower.contains("aarch64")
+        || display_lower.contains("arm64")
+        || display_lower.contains("aarch64")
+    {
+        proton_preflight::CompatToolArch::Arm64Native
+    } else {
+        proton_preflight::CompatToolArch::Auto
+    };
+    let mut input = proton_preflight::ToolPreflightInput::new(label, tool_dir.to_path_buf());
+    input.entry_binary = Some(
+        runtime_entry
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| script.to_path_buf()),
+    );
+    input.tool_arch = tool_arch;
+    input.target_binary = Some(target_exe.to_path_buf());
+    input.launch_options = user_launch_options.to_string();
+    input.host_probe = probe;
+    proton_preflight::validate_compat_tool_launch(&input)
+}
+
 /// The game's own command plus the player's arguments; their variables and
 /// wrapper come last, with `UserOptions::wrap`.
-fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[String], _controller: u8) -> Result<Command, String> {
+fn command(
+    app: &OwnedApp,
+    install_dir: &Path,
+    opts: &UserOptions,
+    connect: &[String],
+    _controller: u8,
+    user_launch_options: &str,
+) -> Result<Command, String> {
     #[cfg(not(windows))]
     {
         let plan = linux::plan(app, install_dir)?;
+        plan.preflight(install_dir, user_launch_options)?;
         let mut cmd = plan.command(app, install_dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -1285,6 +1373,8 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
         cmd.args(&opts.args).args(connect);
         return Ok(cmd);
     }
+    #[allow(unreachable_code)]
+    let _ = user_launch_options;
     #[allow(unreachable_code)]
     let opt = launch_option(app, install_dir)
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
@@ -1617,6 +1707,7 @@ pub(crate) fn wait_in_dir_cancellable(
     }
     #[cfg(not(windows))]
     let _ = install_dir;
+    device_emulation::clear_after_exit(app_id);
     app_id
 }
 
@@ -2768,14 +2859,14 @@ fn spawn_for_host(
     ignore_physical_pads: bool,
 ) -> Result<Child, String> {
     let opts = UserOptions::parse(user_args);
-    let mut cmd = command(app, install_dir, &opts, connect, 0)?;
+    let mut cmd = command(app, install_dir, &opts, connect, 0, user_args)?;
     let id = app.app_id.to_string();
     cmd.env("SteamOverlayGameId", &id)
         .env("SteamClientLaunch", "1")
         .env("SteamEnv", "1")
         .env("SteamAppUser", account)
         .env("SteamUser", account);
-    let mut cmd = finish(app, install_dir, &opts, cmd);
+    let mut cmd = finish(app, install_dir, &opts, user_args, cmd);
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
     {
@@ -2784,7 +2875,10 @@ fn spawn_for_host(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    cmd.spawn().map_err(|e| {
+        device_emulation::clear_after_exit(app.app_id);
+        format!("could not start {}: {e}", app.name)
+    })
 }
 
 static OVERLAY_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -4084,7 +4178,7 @@ mod linux {
     }
 
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
-    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>) -> Result<Command, String> {
+    pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<Command, String> {
         use std::os::unix::process::CommandExt;
         let mut cmd = if is_windows_program(exe) {
             let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
@@ -4104,6 +4198,20 @@ mod linux {
                     .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
             };
             let runtime = runtime_for(&tool, &root)?;
+            super::preflight_proton_tool_with_probe(
+                &tool.name,
+                &tool.display,
+                &tool.dir,
+                &tool.script(),
+                runtime.as_deref(),
+                exe,
+                raw_args,
+                super::proton_preflight::HostTranslationProbe::system(),
+            )
+            .map_err(|err| {
+                tracing::warn!(code = err.code(), tool = %tool.name, "non-steam proton preflight failed");
+                err.to_string()
+            })?;
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
             let mut c = proton_base(&tool, runtime.as_deref());
@@ -4403,6 +4511,37 @@ mod linux {
     impl Plan {
         pub fn uses_proton(&self) -> bool {
             self.tool.is_some()
+        }
+
+        /// Run read-only Proton/Wine preflight validation before prefix creation
+        /// or process spawn so corrupt/missing tools surface an actionable error.
+        pub fn preflight(
+            &self,
+            install_dir: &Path,
+            user_launch_options: &str,
+        ) -> Result<Option<super::proton_preflight::ToolPreflightReport>, String> {
+            let Some(tool) = &self.tool else {
+                return Ok(None);
+            };
+            let exe = self.exe(install_dir);
+            let report = super::preflight_proton_tool_with_probe(
+                &tool.name,
+                &tool.display,
+                &tool.dir,
+                &tool.script(),
+                self.runtime.as_deref(),
+                &exe,
+                user_launch_options,
+                super::proton_preflight::HostTranslationProbe::system(),
+            )
+            .map_err(|err| {
+                tracing::warn!(code = err.code(), tool = %tool.name, "proton preflight validation failed");
+                err.to_string()
+            })?;
+            for warning in &report.warnings {
+                tracing::warn!(tool = %tool.name, "{warning}");
+            }
+            Ok(Some(report))
         }
 
         /// A pending installer can outlive a removable library or runtime.
@@ -6503,6 +6642,170 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert!(body.contains("恢复 Aurora 默认独立运行边界"));
         assert!(body.contains("重新弹出确认"));
     }
+
+    #[test]
+    fn device_emulation_env_injection_preserves_auto_hdr_and_graphics_vars() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+
+        let mut cmd = Command::new("/not-run");
+        cmd.env("DXVK_HDR", "1")
+            .env("PROTON_ENABLE_HDR", "1")
+            .env("ENABLE_HDR_WSI", "1")
+            .env("WINE_ENABLE_HDR", "1")
+            .env("VK_HDR_ENABLE", "1")
+            .env("PROTON_USE_WINED3D", "1")
+            .env("ENABLE_LSFG_VK", "1")
+            .env("ENABLE_VELA", "1")
+            .env("ODIN_NPU_ENABLE", "1")
+            .env("SteamAppId", "553420")
+            .env("SteamClientLaunch", "1");
+
+        let mut state = device_emulation::DeviceEmulationState::new();
+        let oled = device_emulation::DeviceEmulationPolicy::from_preset(
+            device_emulation::DeviceEmulationPreset::SteamDeckOled,
+        );
+        let injected = state.apply_to_command("app:553420", &oled, "", &mut cmd);
+        assert_eq!(injected.get(device_emulation::ENV_STEAM_DECK).map(String::as_str), Some("1"));
+        assert_eq!(injected.get(device_emulation::ENV_STEAM_OS).map(String::as_str), Some("1"));
+        assert_eq!(injected.get(device_emulation::ENV_STEAM_DECK_UPPER).map(String::as_str), Some("1"));
+        assert_eq!(injected.get(device_emulation::ENV_SDL_BUTTON_LABELS).map(String::as_str), Some("0"));
+
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        for (k, expected) in [
+            ("DXVK_HDR", "1"),
+            ("PROTON_ENABLE_HDR", "1"),
+            ("ENABLE_HDR_WSI", "1"),
+            ("WINE_ENABLE_HDR", "1"),
+            ("VK_HDR_ENABLE", "1"),
+            ("PROTON_USE_WINED3D", "1"),
+            ("ENABLE_LSFG_VK", "1"),
+            ("ENABLE_VELA", "1"),
+            ("ODIN_NPU_ENABLE", "1"),
+            ("SteamAppId", "553420"),
+            ("SteamClientLaunch", "1"),
+            ("SteamDeck", "1"),
+            ("SteamOS", "1"),
+            ("STEAM_DECK", "1"),
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(k)).and_then(|v| v.as_deref()),
+                Some(OsStr::new(expected)),
+                "env var {k} mismatch"
+            );
+        }
+
+        // User Launch Options override (`SteamDeck=0`) must never be clobbered.
+        let mut user_cmd = Command::new("/not-run");
+        user_cmd.env("DXVK_HDR", "1");
+        let mut user_state = device_emulation::DeviceEmulationState::new();
+        let user_injected = user_state.apply_to_command("app:553420", &oled, "SteamDeck=0 %command%", &mut user_cmd);
+        assert!(!user_injected.contains_key(device_emulation::ENV_STEAM_DECK));
+        assert_eq!(user_injected.get(device_emulation::ENV_STEAM_OS).map(String::as_str), Some("1"));
+
+        // Post-exit cleanup removes injected emulation keys while preserving Auto-HDR & graphics vars.
+        state.clear_from_command(&mut cmd);
+        let after: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(after.get(OsStr::new("DXVK_HDR")).and_then(|v| v.as_deref()), Some(OsStr::new("1")));
+        assert_eq!(after.get(OsStr::new("PROTON_ENABLE_HDR")).and_then(|v| v.as_deref()), Some(OsStr::new("1")));
+        assert_eq!(after.get(OsStr::new("ENABLE_HDR_WSI")).and_then(|v| v.as_deref()), Some(OsStr::new("1")));
+        assert_eq!(after.get(OsStr::new("SteamAppId")).and_then(|v| v.as_deref()), Some(OsStr::new("553420")));
+        assert_eq!(after.get(OsStr::new("SteamDeck")).and_then(|v| v.as_deref()), None);
+        assert_eq!(after.get(OsStr::new("SteamOS")).and_then(|v| v.as_deref()), None);
+        assert_eq!(after.get(OsStr::new("STEAM_DECK")).and_then(|v| v.as_deref()), None);
+    }
+
+    #[test]
+    fn proton_preflight_surfaces_actionable_errors_for_missing_or_corrupt_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = proton_preflight::HostTranslationProbe::for_arm64_linux(
+            vec![],
+            dir.path().join("no-binfmt"),
+        );
+        let target_exe = dir.path().join("Game.exe");
+        std::fs::write(&target_exe, b"MZ").unwrap();
+
+        // Missing tool directory surfaces MissingToolDir without mutating Steam VDF.
+        let missing_dir = dir.path().join("missing-proton");
+        let err = preflight_proton_tool_with_probe(
+            "proton_11-arm64",
+            "Proton 11 ARM64",
+            &missing_dir,
+            &missing_dir.join("proton"),
+            None,
+            &target_exe,
+            "",
+            probe.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, proton_preflight::ToolPreflightError::MissingToolDir { .. }));
+        assert!(err.diagnostic_zh().contains("config.vdf"));
+
+        // Existing tool directory with missing proton script surfaces MissingEntryBinary.
+        let tool_dir = dir.path().join("proton-arm64");
+        std::fs::create_dir_all(&tool_dir).unwrap();
+        let script = tool_dir.join("proton");
+        let err = preflight_proton_tool_with_probe(
+            "proton_11-arm64",
+            "Proton 11 ARM64",
+            &tool_dir,
+            &script,
+            None,
+            &target_exe,
+            "",
+            probe.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, proton_preflight::ToolPreflightError::MissingEntryBinary { .. }));
+
+        // Valid executable ARM64-native Proton passes preflight cleanly.
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let report = preflight_proton_tool_with_probe(
+            "proton_11-arm64",
+            "Proton 11",
+            &tool_dir,
+            &script,
+            None,
+            &target_exe,
+            "MANGOHUD=1 %command% -novid",
+            probe,
+        )
+        .expect("valid ARM64 Proton tool must pass preflight");
+        assert_eq!(report.tool_arch, proton_preflight::CompatToolArch::Arm64Native);
+        assert_eq!(report.translation, proton_preflight::TranslationStatus::Arm64NativeTool);
+    }
+
+    #[test]
+    fn device_emulation_per_game_persistence_is_isolated_in_aurora_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join(device_emulation::STORE_FILE_NAME);
+        let oled = device_emulation::DeviceEmulationPolicy::from_preset(
+            device_emulation::DeviceEmulationPreset::SteamDeckOled,
+        );
+        let generic = device_emulation::DeviceEmulationPolicy::from_preset(
+            device_emulation::DeviceEmulationPreset::GenericLinuxHandheld,
+        );
+
+        assert!(device_emulation::persist_policy_at(&json_path, 553420, oled.clone()).unwrap());
+        assert!(device_emulation::persist_policy_at(&json_path, 1245620, generic.clone()).unwrap());
+        assert_eq!(device_emulation::persisted_policy_at(&json_path, 553420), oled);
+        assert_eq!(device_emulation::persisted_policy_at(&json_path, 1245620), generic);
+        assert_eq!(
+            device_emulation::persisted_policy_at(&json_path, 400),
+            device_emulation::DeviceEmulationPolicy::native_odin3()
+        );
+    }
 }
 
 /// Prints how a game would start on this machine, without starting it:
@@ -6525,7 +6828,7 @@ mod dry_run {
             ..Default::default()
         };
         println!("mode: {:?}", super::mode(&app, &dir));
-        let cmd = super::command(&app, &dir, &super::UserOptions::default(), &[], 0).expect("a command");
+        let cmd = super::command(&app, &dir, &super::UserOptions::default(), &[], 0, "").expect("a command");
         println!("program: {}", cmd.get_program().to_string_lossy());
         println!("args: {:?}", cmd.get_args().collect::<Vec<_>>());
         println!("cwd: {:?}", cmd.get_current_dir());

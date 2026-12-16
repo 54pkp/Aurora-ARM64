@@ -11,8 +11,10 @@
 use super::{UserOptions, is_env_name};
 use model::AppId;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ENV_STEAM_DECK: &str = "SteamDeck";
 pub const ENV_STEAM_OS: &str = "SteamOS";
@@ -516,9 +518,95 @@ impl PolicyStore {
     }
 }
 
+/// Aurora-owned JSON filename for per-game device emulation policies.
+/// Stored strictly inside Aurora's own config directory (never Steam VDFs).
+pub const STORE_FILE_NAME: &str = "device-emulation.json";
+
+/// Path to Aurora's per-game device emulation JSON store.
+pub fn store_path() -> PathBuf {
+    crate::store::config_dir().join(STORE_FILE_NAME)
+}
+
+/// Read persisted per-game device emulation policies from an Aurora JSON file.
+/// Missing or unreadable files gracefully yield an empty map.
+pub fn load_policies_from_path(path: &Path) -> BTreeMap<AppId, DeviceEmulationPolicy> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<BTreeMap<AppId, DeviceEmulationPolicy>>(&bytes) else {
+        return BTreeMap::new();
+    };
+    parsed
+        .into_iter()
+        .filter(|(id, p)| *id != 0 && !p.is_default())
+        .collect()
+}
+
+/// Atomically persist per-game device emulation policies to an Aurora JSON file.
+/// Never touches Steam VDF files.
+pub fn save_policies_to_path(
+    path: &Path,
+    policies: &BTreeMap<AppId, DeviceEmulationPolicy>,
+) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let filtered: BTreeMap<AppId, &DeviceEmulationPolicy> = policies
+        .iter()
+        .filter(|(id, p)| **id != 0 && !p.is_default())
+        .map(|(id, p)| (*id, p))
+        .collect();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_vec_pretty(&filtered)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{STORE_FILE_NAME}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let write_res = std::fs::write(&tmp, payload);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Read a single game's persisted policy from `path`, defaulting to `NativeOdin3`.
+pub fn persisted_policy_at(path: &Path, app_id: AppId) -> DeviceEmulationPolicy {
+    if app_id == 0 {
+        return DeviceEmulationPolicy::native_odin3();
+    }
+    load_policies_from_path(path)
+        .remove(&app_id)
+        .unwrap_or_default()
+}
+
+/// Update and persist a single game's policy in `path`. Returns `Ok(true)` if
+/// the stored policy changed.
+pub fn persist_policy_at(
+    path: &Path,
+    app_id: AppId,
+    value: DeviceEmulationPolicy,
+) -> std::io::Result<bool> {
+    let mut store = PolicyStore::default();
+    store.load(load_policies_from_path(path));
+    let changed = store.set(app_id, value);
+    if changed || !path.is_file() {
+        save_policies_to_path(path, &store.save())?;
+    }
+    Ok(changed)
+}
+
 static POLICIES: Mutex<PolicyStore> = Mutex::new(PolicyStore {
     policies: BTreeMap::new(),
 });
+
+static ACTIVE_EMULATION: Mutex<Option<DeviceEmulationState>> = Mutex::new(None);
 
 pub fn load(values: BTreeMap<AppId, DeviceEmulationPolicy>) {
     POLICIES.lock().unwrap().load(values);
@@ -532,11 +620,31 @@ pub fn policy(app_id: AppId) -> DeviceEmulationPolicy {
     POLICIES.lock().unwrap().get(app_id)
 }
 
+/// Resolve the effective policy for `app_id` at launch time, preferring
+/// Aurora's persisted JSON store when present and falling back to the
+/// in-memory store.
+pub fn effective_policy(app_id: AppId) -> DeviceEmulationPolicy {
+    if app_id == 0 {
+        return DeviceEmulationPolicy::native_odin3();
+    }
+    let path = store_path();
+    if path.is_file() {
+        return persisted_policy_at(&path, app_id);
+    }
+    policy(app_id)
+}
+
 pub fn set_policy(app_id: AppId, value: DeviceEmulationPolicy) {
-    let changed = POLICIES.lock().unwrap().set(app_id, value);
-    if changed {
+    let (changed, snapshot) = {
+        let mut guard = POLICIES.lock().unwrap();
+        let changed = guard.set(app_id, value);
+        (changed, changed.then(|| guard.save()))
+    };
+    if let Some(snapshot) = snapshot {
+        let _ = save_policies_to_path(&store_path(), &snapshot);
         crate::preferences_changed();
     }
+    let _ = changed;
 }
 
 pub fn set_preset(app_id: AppId, preset: DeviceEmulationPreset) {
@@ -545,6 +653,48 @@ pub fn set_preset(app_id: AppId, preset: DeviceEmulationPreset) {
 
 pub fn clear_policy(app_id: AppId) {
     set_policy(app_id, DeviceEmulationPolicy::native_odin3());
+}
+
+/// Apply `policy` onto a game spawn `Command` and record active emulation state
+/// for post-exit cleanup. Respects existing `cmd` envs, user Launch Options,
+/// and all protected graphics / Auto-HDR / LSFG / Vela / NPU variables.
+pub fn apply_for_launch(
+    app_id: AppId,
+    policy: &DeviceEmulationPolicy,
+    user_launch_options: &str,
+    cmd: &mut Command,
+) -> BTreeMap<String, String> {
+    let mut state = DeviceEmulationState::new();
+    let injected = state.apply_to_command(
+        format!("app:{app_id}"),
+        policy,
+        user_launch_options,
+        cmd,
+    );
+    *ACTIVE_EMULATION.lock().unwrap() = Some(state);
+    injected
+}
+
+/// Clear active device-emulation launch state after `app_id` exits (or fails to
+/// spawn), guaranteeing zero cross-game state bleed.
+pub fn clear_after_exit(app_id: AppId) {
+    let expected = format!("app:{app_id}");
+    let mut guard = ACTIVE_EMULATION.lock().unwrap();
+    if guard
+        .as_ref()
+        .is_some_and(|state| state.active_game() == Some(expected.as_str()))
+    {
+        *guard = None;
+    }
+}
+
+/// Return a snapshot of the currently active device-emulation launch state.
+pub fn active_state_snapshot() -> DeviceEmulationState {
+    ACTIVE_EMULATION
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -940,5 +1090,116 @@ mod tests {
         // Resetting back to default removes the entry from storage.
         assert!(restored.set(100, DeviceEmulationPolicy::native_odin3()));
         assert_eq!(restored.save().len(), 1);
+    }
+
+    #[test]
+    fn aurora_json_store_persists_per_game_presets_without_touching_vdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join(STORE_FILE_NAME);
+        let vdf_file = dir.path().join("config.vdf");
+        let vdf_original = b"\"InstallConfigStore\" { \"Software\" {} }\n";
+        std::fs::write(&vdf_file, vdf_original).unwrap();
+
+        // Missing file defaults to NativeOdin3.
+        assert_eq!(
+            persisted_policy_at(&store_file, 553420),
+            DeviceEmulationPolicy::native_odin3()
+        );
+
+        let oled = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        let lcd = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckLcd);
+        let generic =
+            DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::GenericLinuxHandheld);
+
+        assert!(persist_policy_at(&store_file, 553420, oled.clone()).unwrap());
+        assert!(!persist_policy_at(&store_file, 553420, oled.clone()).unwrap());
+        assert!(persist_policy_at(&store_file, 1091500, lcd.clone()).unwrap());
+        assert!(persist_policy_at(&store_file, 2002, generic.clone()).unwrap());
+
+        assert_eq!(persisted_policy_at(&store_file, 553420), oled);
+        assert_eq!(persisted_policy_at(&store_file, 1091500), lcd);
+        assert_eq!(persisted_policy_at(&store_file, 2002), generic);
+        assert_eq!(
+            persisted_policy_at(&store_file, 999999),
+            DeviceEmulationPolicy::native_odin3()
+        );
+
+        // Resetting a game back to NativeOdin3 removes only that game's override.
+        assert!(
+            persist_policy_at(&store_file, 553420, DeviceEmulationPolicy::native_odin3()).unwrap()
+        );
+        assert_eq!(
+            persisted_policy_at(&store_file, 553420),
+            DeviceEmulationPolicy::native_odin3()
+        );
+        assert_eq!(persisted_policy_at(&store_file, 1091500), lcd);
+        assert_eq!(load_policies_from_path(&store_file).len(), 2);
+
+        // Steam VDF remains byte-for-byte untouched.
+        assert_eq!(std::fs::read(&vdf_file).unwrap(), vdf_original);
+    }
+
+    #[test]
+    fn all_preserved_graphics_and_auto_hdr_vars_are_protected() {
+        for var in [
+            "DXVK_HDR",
+            "PROTON_ENABLE_HDR",
+            "ENABLE_HDR_WSI",
+            "WINE_ENABLE_HDR",
+            "VK_HDR_ENABLE",
+            "WAYLANDDRV_PRIMARY_MONITOR",
+            "MESA_VK_WSI_PRESENT_MODE",
+            "DXVK_FRAME_RATE",
+            "DXVK_CONFIG",
+            "VKD3D_CONFIG",
+            "WINE_FULLSCREEN_FSR",
+            "WINE_FULLSCREEN_FSR_STRENGTH",
+            "WINE_FULLSCREEN_INTEGER_SCALING",
+            "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
+            "TU_DEBUG",
+            "PROTON_USE_WINED3D",
+        ] {
+            assert!(
+                is_protected_env_var(var),
+                "expected {var} to be protected from device emulation"
+            );
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        for var in super::super::odin_display::PRESERVED_GRAPHICS_VARS {
+            assert!(
+                is_protected_env_var(var),
+                "PRESERVED_GRAPHICS_VARS entry {var} must be protected"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_for_launch_and_clear_after_exit_tracks_and_resets_state() {
+        let mut cmd = Command::new("/not-run");
+        cmd.env("DXVK_HDR", "1")
+            .env("PROTON_ENABLE_HDR", "1")
+            .env("ENABLE_HDR_WSI", "1");
+
+        let policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        let injected = apply_for_launch(553420, &policy, "", &mut cmd);
+        assert_eq!(injected.get(ENV_STEAM_DECK).map(String::as_str), Some("1"));
+        assert_eq!(injected.get(ENV_STEAM_OS).map(String::as_str), Some("1"));
+        assert_eq!(
+            injected.get(ENV_STEAM_DECK_UPPER).map(String::as_str),
+            Some("1")
+        );
+
+        let snap = active_state_snapshot();
+        assert_eq!(snap.active_game(), Some("app:553420"));
+        assert_eq!(snap.active_preset(), Some(DeviceEmulationPreset::SteamDeckOled));
+
+        // Unrelated app exit does not clear active game's state.
+        clear_after_exit(999);
+        assert_eq!(active_state_snapshot().active_game(), Some("app:553420"));
+
+        // Matching app exit clears active state cleanly.
+        clear_after_exit(553420);
+        assert!(!active_state_snapshot().is_active());
     }
 }
