@@ -1,0 +1,1128 @@
+//! Steam Game Mode Storage Manager & cross-drive move preflight.
+//!
+//! Pure, read-only planning and safety guards matching Steam Game Mode
+//! Settings -> Storage together with Odin/Aurora invariants:
+//! - **L07.05**: Never silently fall back to internal storage if a microSD or
+//!   external USB target is unmounted, read-only, or out of space.
+//! - **L10.05**: Cross-drive move preflight enforces headroom, same-drive
+//!   rejection, mount/write readiness, and explicit preservation of local saves
+//!   and Steam VDF files.
+//! - **L10.09**: Scoped cache/prefix cleanup strictly excludes local saves,
+//!   base game files, DLC, Workshop content, and Steam VDF configuration.
+//! - MicroSD formatting is gated behind [`MicroSdFormatGuard`] and produces
+//!   only a non-destructive read-only preview plan.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+/// Minimum free-space headroom required on the destination drive (512 MiB).
+pub const MOVE_MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Percentage of total game payload size required as headroom (10%).
+pub const MOVE_HEADROOM_PERCENT: u64 = 10;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// Supported locales for human-readable storage formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StorageLocale {
+    En,
+    ZhCn,
+}
+
+/// Physical/bus class of a storage drive shown in Steam Game Mode Storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StorageDriveKind {
+    InternalUfsNvme,
+    MicroSd,
+    ExternalUsb,
+}
+
+impl StorageDriveKind {
+    /// Returns `true` for removable media (microSD or external USB).
+    pub const fn is_removable(self) -> bool {
+        matches!(self, Self::MicroSd | Self::ExternalUsb)
+    }
+
+    /// Localized display label for the drive kind.
+    pub const fn display_name(self, locale: StorageLocale) -> &'static str {
+        match (self, locale) {
+            (Self::InternalUfsNvme, StorageLocale::En) => "Internal Drive (UFS/NVMe)",
+            (Self::InternalUfsNvme, StorageLocale::ZhCn) => "内置存储 (UFS/NVMe)",
+            (Self::MicroSd, StorageLocale::En) => "microSD Card",
+            (Self::MicroSd, StorageLocale::ZhCn) => "microSD 存储卡",
+            (Self::ExternalUsb, StorageLocale::En) => "External USB Drive",
+            (Self::ExternalUsb, StorageLocale::ZhCn) => "外接 USB 存储",
+        }
+    }
+}
+
+/// Snapshot metadata for a single storage drive / Steam library volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDriveInfo {
+    pub id: String,
+    pub label: String,
+    pub mount_point: PathBuf,
+    pub kind: StorageDriveKind,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub writable: bool,
+    pub mounted: bool,
+    pub filesystem: String,
+}
+
+impl StorageDriveInfo {
+    /// Used capacity in bytes (`total_bytes - available_bytes`, saturating at 0).
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.available_bytes)
+    }
+
+    /// Returns `true` only when the drive is both mounted and writable.
+    pub fn is_ready_for_write(&self) -> bool {
+        self.mounted && self.writable
+    }
+}
+
+/// Per-game storage footprint breakdown on a specific drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameStorageEntry {
+    pub app_id: u32,
+    pub name: String,
+    pub drive_id: String,
+    pub base_bytes: u64,
+    pub shader_cache_bytes: u64,
+    pub compatdata_bytes: u64,
+    pub workshop_bytes: u64,
+    pub dlc_bytes: u64,
+}
+
+impl GameStorageEntry {
+    /// Base game + DLC installation bytes (never targeted by cache cleanup).
+    pub fn game_content_bytes(&self) -> u64 {
+        self.base_bytes.saturating_add(self.dlc_bytes)
+    }
+
+    /// Total bytes occupied by this game across base, DLC, shader cache,
+    /// compatdata, and workshop content.
+    pub fn total_bytes(&self) -> u64 {
+        self.base_bytes
+            .saturating_add(self.dlc_bytes)
+            .saturating_add(self.shader_cache_bytes)
+            .saturating_add(self.compatdata_bytes)
+            .saturating_add(self.workshop_bytes)
+    }
+}
+
+/// Per-category storage breakdown for one drive (for Steam Game Mode's
+/// segmented storage bar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveStorageSummary {
+    pub total_bytes: u64,
+    pub games_bytes: u64,
+    pub shader_bytes: u64,
+    pub compat_bytes: u64,
+    pub workshop_bytes: u64,
+    pub other_bytes: u64,
+    pub free_bytes: u64,
+}
+
+impl DriveStorageSummary {
+    /// Compute per-category byte totals for `drive` from all known `games`.
+    /// Only entries whose `drive_id == drive.id` are counted toward this drive.
+    pub fn compute(drive: &StorageDriveInfo, games: &[GameStorageEntry]) -> Self {
+        let mut games_bytes: u64 = 0;
+        let mut shader_bytes: u64 = 0;
+        let mut compat_bytes: u64 = 0;
+        let mut workshop_bytes: u64 = 0;
+
+        for game in games.iter().filter(|g| g.drive_id == drive.id) {
+            games_bytes = games_bytes.saturating_add(game.game_content_bytes());
+            shader_bytes = shader_bytes.saturating_add(game.shader_cache_bytes);
+            compat_bytes = compat_bytes.saturating_add(game.compatdata_bytes);
+            workshop_bytes = workshop_bytes.saturating_add(game.workshop_bytes);
+        }
+
+        let free_bytes = drive.available_bytes.min(drive.total_bytes);
+        let used_total = drive.total_bytes.saturating_sub(free_bytes);
+        let accounted = games_bytes
+            .saturating_add(shader_bytes)
+            .saturating_add(compat_bytes)
+            .saturating_add(workshop_bytes);
+        let other_bytes = used_total.saturating_sub(accounted);
+
+        Self {
+            total_bytes: drive.total_bytes,
+            games_bytes,
+            shader_bytes,
+            compat_bytes,
+            workshop_bytes,
+            other_bytes,
+            free_bytes,
+        }
+    }
+
+    /// Total used bytes (`total_bytes - free_bytes`).
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.free_bytes)
+    }
+
+    /// Used fraction of the drive, strictly clamped to `0.0..=1.0`.
+    pub fn usage_fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        let ratio = self.used_bytes() as f64 / self.total_bytes as f64;
+        (ratio.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0)
+    }
+
+    /// Fraction of the drive occupied by a single category, clamped to `0.0..=1.0`.
+    pub fn category_fraction(&self, category_bytes: u64) -> f32 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        let ratio = category_bytes as f64 / self.total_bytes as f64;
+        (ratio.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Reason why a cross-drive move preflight was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum MoveRejectionReason {
+    #[error("source and destination refer to the same drive ({drive_id})")]
+    SameDrive { drive_id: String },
+
+    #[error("game is on drive '{game_drive_id}', not source drive '{src_drive_id}'")]
+    SourceDriveMismatch {
+        game_drive_id: String,
+        src_drive_id: String,
+    },
+
+    #[error("drive '{drive_id}' has an invalid or unsafe mount path")]
+    InvalidMountPath { drive_id: String },
+
+    #[error("source drive '{drive_id}' is not mounted")]
+    SourceNotMounted { drive_id: String },
+
+    #[error("destination drive '{drive_id}' ({kind:?}) is not mounted (silent fallback forbidden)")]
+    DestinationNotMounted {
+        drive_id: String,
+        kind: StorageDriveKind,
+    },
+
+    #[error("destination drive '{drive_id}' ({kind:?}) is read-only (silent fallback forbidden)")]
+    DestinationReadOnly {
+        drive_id: String,
+        kind: StorageDriveKind,
+    },
+
+    #[error(
+        "insufficient space on destination drive '{drive_id}' ({kind:?}): need {required_bytes} bytes, have {available_bytes} bytes (short by {shortfall_bytes} bytes; silent fallback forbidden)"
+    )]
+    InsufficientSpace {
+        drive_id: String,
+        kind: StorageDriveKind,
+        required_bytes: u64,
+        available_bytes: u64,
+        shortfall_bytes: u64,
+    },
+}
+
+/// Result of cross-drive move preflight validation (L07.05 / L10.05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovePreflightResult {
+    pub allowed: bool,
+    pub app_id: u32,
+    pub game_name: String,
+    pub src_drive_id: String,
+    pub dst_drive_id: String,
+    pub dst_drive_kind: StorageDriveKind,
+    pub payload_bytes: u64,
+    pub headroom_bytes: u64,
+    pub required_bytes: u64,
+    pub available_bytes: u64,
+    /// L07.05: Never silently redirect a failed removable-media move to internal storage.
+    pub silent_fallback_forbidden: bool,
+    /// Local save data is explicitly preserved across moves.
+    pub preserves_local_saves: bool,
+    /// Steam VDF configuration files are never modified by this preflight/plan.
+    pub steam_vdf_untouched: bool,
+    pub rejection: Option<MoveRejectionReason>,
+}
+
+impl MovePreflightResult {
+    /// Returns `true` when preflight passed with no rejection reason.
+    pub fn is_allowed(&self) -> bool {
+        self.allowed && self.rejection.is_none()
+    }
+
+    /// Returns `true` when a removable destination was rejected and L07.05
+    /// prevented any silent fallback to internal storage.
+    pub fn blocked_without_fallback(&self) -> bool {
+        !self.allowed && self.dst_drive_kind.is_removable() && self.silent_fallback_forbidden
+    }
+}
+
+/// Compute required free-space headroom for moving `payload_bytes`:
+/// `max(10% of payload_bytes, 512 MiB)`.
+pub fn required_move_headroom(payload_bytes: u64) -> u64 {
+    let percent_headroom =
+        ((payload_bytes as u128).saturating_mul(MOVE_HEADROOM_PERCENT as u128) / 100) as u64;
+    percent_headroom.max(MOVE_MIN_HEADROOM_BYTES)
+}
+
+/// Validate a mount path cross-platform (Linux POSIX paths and Windows paths)
+/// without touching the filesystem.
+fn is_valid_mount_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    path.is_absolute() || raw.starts_with('/')
+}
+
+/// Plan and validate a cross-drive game move from `src_drive` to `dst_drive`.
+///
+/// Strictly enforces **L07.05**: if `dst_drive` (e.g. a microSD card) is
+/// unmounted, read-only, or lacks `game.total_bytes() + headroom`, preflight
+/// fails with the exact [`MoveRejectionReason`] and NEVER substitutes internal
+/// storage. Always flags `preserves_local_saves: true` and
+/// `steam_vdf_untouched: true`.
+pub fn plan_game_move(
+    game: &GameStorageEntry,
+    src_drive: &StorageDriveInfo,
+    dst_drive: &StorageDriveInfo,
+) -> MovePreflightResult {
+    let payload_bytes = game.total_bytes();
+    let headroom_bytes = required_move_headroom(payload_bytes);
+    let required_bytes = payload_bytes.saturating_add(headroom_bytes);
+    let available_bytes = dst_drive.available_bytes;
+
+    let mut result = MovePreflightResult {
+        allowed: false,
+        app_id: game.app_id,
+        game_name: game.name.clone(),
+        src_drive_id: src_drive.id.clone(),
+        dst_drive_id: dst_drive.id.clone(),
+        dst_drive_kind: dst_drive.kind,
+        payload_bytes,
+        headroom_bytes,
+        required_bytes,
+        available_bytes,
+        silent_fallback_forbidden: true,
+        preserves_local_saves: true,
+        steam_vdf_untouched: true,
+        rejection: None,
+    };
+
+    if src_drive.id == dst_drive.id
+        || (!src_drive.mount_point.as_os_str().is_empty()
+            && src_drive.mount_point == dst_drive.mount_point)
+    {
+        result.rejection = Some(MoveRejectionReason::SameDrive {
+            drive_id: dst_drive.id.clone(),
+        });
+        return result;
+    }
+
+    if game.drive_id != src_drive.id {
+        result.rejection = Some(MoveRejectionReason::SourceDriveMismatch {
+            game_drive_id: game.drive_id.clone(),
+            src_drive_id: src_drive.id.clone(),
+        });
+        return result;
+    }
+
+    if !is_valid_mount_path(&src_drive.mount_point) {
+        result.rejection = Some(MoveRejectionReason::InvalidMountPath {
+            drive_id: src_drive.id.clone(),
+        });
+        return result;
+    }
+
+    if !src_drive.mounted {
+        result.rejection = Some(MoveRejectionReason::SourceNotMounted {
+            drive_id: src_drive.id.clone(),
+        });
+        return result;
+    }
+
+    if !is_valid_mount_path(&dst_drive.mount_point) {
+        result.rejection = Some(MoveRejectionReason::InvalidMountPath {
+            drive_id: dst_drive.id.clone(),
+        });
+        return result;
+    }
+
+    if !dst_drive.mounted {
+        result.rejection = Some(MoveRejectionReason::DestinationNotMounted {
+            drive_id: dst_drive.id.clone(),
+            kind: dst_drive.kind,
+        });
+        return result;
+    }
+
+    if !dst_drive.writable {
+        result.rejection = Some(MoveRejectionReason::DestinationReadOnly {
+            drive_id: dst_drive.id.clone(),
+            kind: dst_drive.kind,
+        });
+        return result;
+    }
+
+    if available_bytes < required_bytes {
+        result.rejection = Some(MoveRejectionReason::InsufficientSpace {
+            drive_id: dst_drive.id.clone(),
+            kind: dst_drive.kind,
+            required_bytes,
+            available_bytes,
+            shortfall_bytes: required_bytes.saturating_sub(available_bytes),
+        });
+        return result;
+    }
+
+    result.allowed = true;
+    result
+}
+
+/// Scoped cache/prefix cleanup selector (L10.09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CleanupScope {
+    ImageCacheOnly,
+    ShaderCacheForApp(u32),
+    AllShaderCaches,
+    CompatPrefixForApp(u32),
+}
+
+/// Category of a cleanup target produced by [`plan_scoped_cleanup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CleanupTargetKind {
+    ImageCache,
+    ShaderCache,
+    CompatPrefix,
+}
+
+/// Single relative target scheduled in a [`ScopedCleanupPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupTargetEntry {
+    pub app_id: Option<u32>,
+    pub kind: CleanupTargetKind,
+    pub relative_path: PathBuf,
+    pub estimated_bytes: u64,
+}
+
+/// Asset categories explicitly protected from all cleanup scopes (L10.09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProtectedAssetKind {
+    LocalSaves,
+    BaseGameFiles,
+    DlcFiles,
+    WorkshopContent,
+    SteamVdfConfig,
+}
+
+/// Non-destructive plan describing which cache/prefix directories can be
+/// reclaimed for a [`CleanupScope`] while guaranteeing saves and base game
+/// files are never touched (L10.09).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedCleanupPlan {
+    pub scope: CleanupScope,
+    pub targets: Vec<CleanupTargetEntry>,
+    pub reclaimable_bytes: u64,
+    /// L10.09 invariant: local saves are never included in cleanup.
+    pub excludes_local_saves: bool,
+    /// L10.09 invariant: base game files are never included in cleanup.
+    pub excludes_base_game_files: bool,
+    /// Steam VDF configuration files are never touched.
+    pub steam_vdf_untouched: bool,
+    /// True when cleaning a Proton/Wine compatdata prefix, signaling that
+    /// save subtrees under `pfx/drive_c/users/steamuser` must be preserved.
+    pub requires_save_preservation_guard: bool,
+    pub protected_assets: Vec<ProtectedAssetKind>,
+    pub excluded_save_patterns: Vec<String>,
+}
+
+const PROTECTED_PATTERNS: &[&str] = &[
+    "steamapps/common/**",
+    "userdata/*/remote/**",
+    "pfx/drive_c/users/steamuser/Saved Games/**",
+    "pfx/drive_c/users/steamuser/Documents/My Games/**",
+    "pfx/drive_c/users/steamuser/AppData/**",
+    "*.vdf",
+];
+
+/// Returns `true` if `path` matches a protected save, base-game, VDF, or
+/// unsafe traversal path that must NEVER be deleted by cache cleanup.
+pub fn is_path_protected_from_cleanup(path: &Path) -> bool {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return true;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.ends_with(".vdf")
+        || normalized.contains("steamapps/common")
+        || normalized.contains("steamapps/workshop")
+        || normalized.contains("userdata/")
+        || normalized.contains("saved games")
+        || normalized.contains("my games")
+        || normalized.contains("appdata")
+        || normalized.contains("/saves")
+        || normalized.ends_with("/saves")
+    {
+        return true;
+    }
+    false
+}
+
+/// Build a read-only scoped cleanup plan for `scope`.
+///
+/// Guarantees **L10.09**: base game installations, DLC, Workshop content,
+/// Steam VDF files, and local saves are never included in cleanup targets.
+pub fn plan_scoped_cleanup(
+    scope: CleanupScope,
+    games: &[GameStorageEntry],
+    image_cache_bytes: u64,
+) -> ScopedCleanupPlan {
+    let mut targets = Vec::new();
+    let mut requires_save_preservation_guard = false;
+
+    match scope {
+        CleanupScope::ImageCacheOnly => {
+            if image_cache_bytes > 0 {
+                targets.push(CleanupTargetEntry {
+                    app_id: None,
+                    kind: CleanupTargetKind::ImageCache,
+                    relative_path: PathBuf::from("cache/images"),
+                    estimated_bytes: image_cache_bytes,
+                });
+            }
+        }
+        CleanupScope::ShaderCacheForApp(app_id) => {
+            let bytes = games
+                .iter()
+                .filter(|g| g.app_id == app_id)
+                .fold(0u64, |acc, g| acc.saturating_add(g.shader_cache_bytes));
+            if bytes > 0 {
+                targets.push(CleanupTargetEntry {
+                    app_id: Some(app_id),
+                    kind: CleanupTargetKind::ShaderCache,
+                    relative_path: PathBuf::from(format!("steamapps/shadercache/{app_id}")),
+                    estimated_bytes: bytes,
+                });
+            }
+        }
+        CleanupScope::AllShaderCaches => {
+            let mut per_app: BTreeMap<u32, u64> = BTreeMap::new();
+            for game in games {
+                if game.shader_cache_bytes > 0 {
+                    let entry = per_app.entry(game.app_id).or_insert(0);
+                    *entry = entry.saturating_add(game.shader_cache_bytes);
+                }
+            }
+            for (app_id, bytes) in per_app {
+                targets.push(CleanupTargetEntry {
+                    app_id: Some(app_id),
+                    kind: CleanupTargetKind::ShaderCache,
+                    relative_path: PathBuf::from(format!("steamapps/shadercache/{app_id}")),
+                    estimated_bytes: bytes,
+                });
+            }
+        }
+        CleanupScope::CompatPrefixForApp(app_id) => {
+            requires_save_preservation_guard = true;
+            let bytes = games
+                .iter()
+                .filter(|g| g.app_id == app_id)
+                .fold(0u64, |acc, g| acc.saturating_add(g.compatdata_bytes));
+            if bytes > 0 {
+                targets.push(CleanupTargetEntry {
+                    app_id: Some(app_id),
+                    kind: CleanupTargetKind::CompatPrefix,
+                    relative_path: PathBuf::from(format!("steamapps/compatdata/{app_id}")),
+                    estimated_bytes: bytes,
+                });
+            }
+        }
+    }
+
+    // Defense-in-depth: strip any target that could ever touch a protected path.
+    targets.retain(|entry| !is_path_protected_from_cleanup(&entry.relative_path));
+
+    let reclaimable_bytes = targets
+        .iter()
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.estimated_bytes));
+
+    ScopedCleanupPlan {
+        scope,
+        targets,
+        reclaimable_bytes,
+        excludes_local_saves: true,
+        excludes_base_game_files: true,
+        steam_vdf_untouched: true,
+        requires_save_preservation_guard,
+        protected_assets: vec![
+            ProtectedAssetKind::LocalSaves,
+            ProtectedAssetKind::BaseGameFiles,
+            ProtectedAssetKind::DlcFiles,
+            ProtectedAssetKind::WorkshopContent,
+            ProtectedAssetKind::SteamVdfConfig,
+        ],
+        excluded_save_patterns: PROTECTED_PATTERNS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect(),
+    }
+}
+
+/// Validation errors from [`MicroSdFormatGuard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum MicroSdFormatGuardError {
+    #[error("drive '{drive_id}' is {actual_kind:?}, not a microSD card")]
+    NotMicroSd {
+        drive_id: String,
+        actual_kind: StorageDriveKind,
+    },
+
+    #[error("explicit user confirmation is required before building a microSD format preview")]
+    ConfirmationRequired,
+
+    #[error("block device path must be explicitly verified before building a microSD format preview")]
+    DevicePathNotVerified,
+
+    #[error("unsafe or invalid microSD device path: '{path}'")]
+    UnsafeDevicePath { path: String },
+}
+
+/// Non-destructive read-only preview plan returned by [`MicroSdFormatGuard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicroSdFormatPreviewPlan {
+    pub drive_id: String,
+    pub device_path: PathBuf,
+    pub target_filesystem: String,
+    pub volume_label: String,
+    /// Always `true`: read-only preview only.
+    pub read_only_preview: bool,
+    /// Always `false`: no formatting or block device writes are performed.
+    pub destructive_execution_performed: bool,
+    pub preview_steps: Vec<String>,
+}
+
+/// Safety guard for microSD format previews.
+///
+/// Requires `drive_kind == StorageDriveKind::MicroSd`,
+/// `explicit_user_confirmation == true`, and `device_path_verified == true`
+/// before returning a non-destructive read-only [`MicroSdFormatPreviewPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicroSdFormatGuard {
+    pub drive_id: String,
+    pub drive_kind: StorageDriveKind,
+    pub device_path: PathBuf,
+    pub target_filesystem: String,
+    pub volume_label: String,
+    pub explicit_user_confirmation: bool,
+    pub device_path_verified: bool,
+}
+
+impl MicroSdFormatGuard {
+    /// Validate guard preconditions and produce a non-destructive read-only
+    /// preview plan. Never executes any formatting command or writes to disk.
+    pub fn build_preview_plan(&self) -> Result<MicroSdFormatPreviewPlan, MicroSdFormatGuardError> {
+        if self.drive_kind != StorageDriveKind::MicroSd {
+            return Err(MicroSdFormatGuardError::NotMicroSd {
+                drive_id: self.drive_id.clone(),
+                actual_kind: self.drive_kind,
+            });
+        }
+
+        if !self.explicit_user_confirmation {
+            return Err(MicroSdFormatGuardError::ConfirmationRequired);
+        }
+
+        if !self.device_path_verified {
+            return Err(MicroSdFormatGuardError::DevicePathNotVerified);
+        }
+
+        if !is_safe_device_path(&self.device_path) {
+            return Err(MicroSdFormatGuardError::UnsafeDevicePath {
+                path: self.device_path.to_string_lossy().into_owned(),
+            });
+        }
+
+        let fs_name = if self.target_filesystem.trim().is_empty() {
+            "ext4".to_string()
+        } else {
+            self.target_filesystem.trim().to_string()
+        };
+
+        let label = if self.volume_label.trim().is_empty() {
+            "STEAMSD".to_string()
+        } else {
+            self.volume_label.trim().to_string()
+        };
+
+        let dev_display = self.device_path.to_string_lossy();
+        let preview_steps = vec![
+            format!("[PREVIEW ONLY] Verify removable microSD device path: {dev_display}"),
+            format!("[PREVIEW ONLY] Unmount all mounted partitions on {dev_display}"),
+            format!("[PREVIEW ONLY] Create {fs_name} filesystem with label '{label}' on {dev_display}"),
+            format!("[PREVIEW ONLY] Remount {dev_display} and verify writable steamapps/ directory"),
+        ];
+
+        Ok(MicroSdFormatPreviewPlan {
+            drive_id: self.drive_id.clone(),
+            device_path: self.device_path.clone(),
+            target_filesystem: fs_name,
+            volume_label: label,
+            read_only_preview: true,
+            destructive_execution_performed: false,
+            preview_steps,
+        })
+    }
+}
+
+fn is_safe_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if matches!(normalized.as_str(), "/" | "/dev" | "/dev/") {
+        return false;
+    }
+    path.is_absolute() || normalized.starts_with('/')
+}
+
+/// Format a byte count into a human-readable string for `en` or `zh-CN`.
+pub fn format_bytes(bytes: u64, locale: StorageLocale) -> String {
+    if bytes < KIB {
+        return match locale {
+            StorageLocale::En => format!("{bytes} B"),
+            StorageLocale::ZhCn => format!("{bytes} 字节"),
+        };
+    }
+    if bytes < MIB {
+        return format!("{:.1} KB", bytes as f64 / KIB as f64);
+    }
+    if bytes < GIB {
+        return format!("{:.1} MB", bytes as f64 / MIB as f64);
+    }
+    if bytes < TIB {
+        return format!("{:.2} GB", bytes as f64 / GIB as f64);
+    }
+    format!("{:.2} TB", bytes as f64 / TIB as f64)
+}
+
+/// Convenience wrapper for English human-readable byte formatting.
+pub fn format_bytes_en(bytes: u64) -> String {
+    format_bytes(bytes, StorageLocale::En)
+}
+
+/// Convenience wrapper for Simplified Chinese (`zh-CN`) human-readable byte formatting.
+pub fn format_bytes_zh_cn(bytes: u64) -> String {
+    format_bytes(bytes, StorageLocale::ZhCn)
+}
+
+/// Format a localized drive capacity summary (`free` of `total`).
+pub fn format_drive_capacity(summary: &DriveStorageSummary, locale: StorageLocale) -> String {
+    let free = format_bytes(summary.free_bytes, locale);
+    let total = format_bytes(summary.total_bytes, locale);
+    match locale {
+        StorageLocale::En => format!("{free} free of {total}"),
+        StorageLocale::ZhCn => format!("可用 {free} / 共 {total}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn internal_drive(total_gib: u64, avail_gib: u64) -> StorageDriveInfo {
+        StorageDriveInfo {
+            id: "internal-ufs".to_string(),
+            label: "Internal UFS".to_string(),
+            mount_point: PathBuf::from("/home/deck/.local/share/Steam"),
+            kind: StorageDriveKind::InternalUfsNvme,
+            total_bytes: total_gib * GIB,
+            available_bytes: avail_gib * GIB,
+            writable: true,
+            mounted: true,
+            filesystem: "btrfs".to_string(),
+        }
+    }
+
+    fn sd_drive(total_gib: u64, avail_gib: u64, mounted: bool, writable: bool) -> StorageDriveInfo {
+        StorageDriveInfo {
+            id: "microsd-0".to_string(),
+            label: "SanDisk 512G".to_string(),
+            mount_point: PathBuf::from("/run/media/mmcblk0p1"),
+            kind: StorageDriveKind::MicroSd,
+            total_bytes: total_gib * GIB,
+            available_bytes: avail_gib * GIB,
+            writable,
+            mounted,
+            filesystem: "ext4".to_string(),
+        }
+    }
+
+    fn sample_game(app_id: u32, drive_id: &str, base_gib: u64) -> GameStorageEntry {
+        GameStorageEntry {
+            app_id,
+            name: format!("Game {app_id}"),
+            drive_id: drive_id.to_string(),
+            base_bytes: base_gib * GIB,
+            shader_cache_bytes: 256 * MIB,
+            compatdata_bytes: 512 * MIB,
+            workshop_bytes: 128 * MIB,
+            dlc_bytes: GIB,
+        }
+    }
+
+    #[test]
+    fn drive_storage_summary_computes_categories_and_clamps_usage() {
+        let drive = internal_drive(500, 300);
+        let g1 = sample_game(1091500, "internal-ufs", 60);
+        let g2 = sample_game(1245620, "internal-ufs", 40);
+        let other_drive_game = sample_game(730, "microsd-0", 30);
+
+        let summary = DriveStorageSummary::compute(&drive, &[g1, g2, other_drive_game]);
+
+        assert_eq!(summary.total_bytes, 500 * GIB);
+        assert_eq!(summary.free_bytes, 300 * GIB);
+        assert_eq!(summary.games_bytes, (60 + 1 + 40 + 1) * GIB);
+        assert_eq!(summary.shader_bytes, 512 * MIB);
+        assert_eq!(summary.compat_bytes, GIB);
+        assert_eq!(summary.workshop_bytes, 256 * MIB);
+
+        let accounted = summary.games_bytes
+            + summary.shader_bytes
+            + summary.compat_bytes
+            + summary.workshop_bytes;
+        assert_eq!(summary.other_bytes, 200 * GIB - accounted);
+        assert!((summary.usage_fraction() - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn drive_storage_summary_handles_zero_and_overflow_capacities() {
+        let zero_drive = StorageDriveInfo {
+            total_bytes: 0,
+            available_bytes: 0,
+            ..internal_drive(0, 0)
+        };
+        let zero_summary = DriveStorageSummary::compute(&zero_drive, &[]);
+        assert_eq!(zero_summary.usage_fraction(), 0.0);
+        assert_eq!(zero_summary.category_fraction(1024), 0.0);
+
+        let full_drive = internal_drive(100, 0);
+        let full_summary = DriveStorageSummary::compute(&full_drive, &[]);
+        assert_eq!(full_summary.usage_fraction(), 1.0);
+
+        // Available > total should clamp free_bytes to total_bytes and usage to 0.0.
+        let weird_drive = StorageDriveInfo {
+            total_bytes: 100 * GIB,
+            available_bytes: 150 * GIB,
+            ..internal_drive(100, 100)
+        };
+        let weird_summary = DriveStorageSummary::compute(&weird_drive, &[]);
+        assert_eq!(weird_summary.free_bytes, 100 * GIB);
+        assert_eq!(weird_summary.usage_fraction(), 0.0);
+    }
+
+    #[test]
+    fn move_preflight_succeeds_with_sufficient_headroom_and_safety_flags() {
+        let src = internal_drive(512, 200);
+        let dst = sd_drive(512, 100, true, true);
+        let game = sample_game(1245620, "internal-ufs", 40);
+
+        let plan = plan_game_move(&game, &src, &dst);
+
+        assert!(plan.is_allowed());
+        assert_eq!(plan.rejection, None);
+        assert_eq!(plan.dst_drive_id, "microsd-0");
+        assert_eq!(plan.dst_drive_kind, StorageDriveKind::MicroSd);
+        assert!(plan.silent_fallback_forbidden);
+        assert!(plan.preserves_local_saves);
+        assert!(plan.steam_vdf_untouched);
+        assert!(!plan.blocked_without_fallback());
+
+        let expected_headroom = required_move_headroom(game.total_bytes());
+        assert_eq!(plan.headroom_bytes, expected_headroom);
+        assert_eq!(plan.required_bytes, game.total_bytes() + expected_headroom);
+    }
+
+    #[test]
+    fn move_preflight_enforces_minimum_512_mib_headroom_for_small_games() {
+        let src = internal_drive(512, 200);
+        let small_game = GameStorageEntry {
+            app_id: 400,
+            name: "Portal".to_string(),
+            drive_id: "internal-ufs".to_string(),
+            base_bytes: 200 * MIB,
+            shader_cache_bytes: 0,
+            compatdata_bytes: 0,
+            workshop_bytes: 0,
+            dlc_bytes: 0,
+        };
+
+        // 200 MiB payload -> 10% is 20 MiB, so min headroom 512 MiB applies -> 712 MiB required.
+        assert_eq!(required_move_headroom(small_game.total_bytes()), 512 * MIB);
+
+        let tight_dst = StorageDriveInfo {
+            available_bytes: 700 * MIB,
+            ..sd_drive(64, 1, true, true)
+        };
+        let rejected = plan_game_move(&small_game, &src, &tight_dst);
+        assert!(!rejected.is_allowed());
+        assert!(rejected.blocked_without_fallback());
+        assert!(matches!(
+            rejected.rejection,
+            Some(MoveRejectionReason::InsufficientSpace {
+                shortfall_bytes,
+                ..
+            }) if shortfall_bytes == 12 * MIB
+        ));
+
+        let exact_dst = StorageDriveInfo {
+            available_bytes: 712 * MIB,
+            ..sd_drive(64, 1, true, true)
+        };
+        let accepted = plan_game_move(&small_game, &src, &exact_dst);
+        assert!(accepted.is_allowed());
+    }
+
+    #[test]
+    fn move_preflight_rejects_same_drive_by_id_or_mount_point() {
+        let src = internal_drive(512, 200);
+        let same_mount_other_id = StorageDriveInfo {
+            id: "alias-internal".to_string(),
+            ..src.clone()
+        };
+        let game = sample_game(620, "internal-ufs", 10);
+
+        let by_id = plan_game_move(&game, &src, &src);
+        assert!(!by_id.is_allowed());
+        assert!(matches!(by_id.rejection, Some(MoveRejectionReason::SameDrive { .. })));
+
+        let by_mount = plan_game_move(&game, &src, &same_mount_other_id);
+        assert!(!by_mount.is_allowed());
+        assert!(matches!(by_mount.rejection, Some(MoveRejectionReason::SameDrive { .. })));
+    }
+
+    #[test]
+    fn move_preflight_enforces_l07_05_sd_no_fallback_when_unmounted_readonly_or_full() {
+        let src = internal_drive(512, 400);
+        let game = sample_game(1091500, "internal-ufs", 50);
+
+        // 1. Unmounted SD card -> must fail, never redirect to internal-ufs.
+        let unmounted_sd = sd_drive(512, 400, false, true);
+        let r1 = plan_game_move(&game, &src, &unmounted_sd);
+        assert!(!r1.is_allowed());
+        assert!(r1.blocked_without_fallback());
+        assert_eq!(r1.dst_drive_id, "microsd-0");
+        assert!(r1.preserves_local_saves);
+        assert!(r1.steam_vdf_untouched);
+        assert!(matches!(
+            r1.rejection,
+            Some(MoveRejectionReason::DestinationNotMounted {
+                kind: StorageDriveKind::MicroSd,
+                ..
+            })
+        ));
+
+        // 2. Read-only SD card -> must fail, never redirect to internal-ufs.
+        let readonly_sd = sd_drive(512, 400, true, false);
+        let r2 = plan_game_move(&game, &src, &readonly_sd);
+        assert!(!r2.is_allowed());
+        assert!(r2.blocked_without_fallback());
+        assert_eq!(r2.dst_drive_id, "microsd-0");
+        assert!(matches!(
+            r2.rejection,
+            Some(MoveRejectionReason::DestinationReadOnly {
+                kind: StorageDriveKind::MicroSd,
+                ..
+            })
+        ));
+
+        // 3. Full SD card -> must fail, never redirect to internal-ufs.
+        let full_sd = sd_drive(512, 10, true, true);
+        let r3 = plan_game_move(&game, &src, &full_sd);
+        assert!(!r3.is_allowed());
+        assert!(r3.blocked_without_fallback());
+        assert_eq!(r3.dst_drive_id, "microsd-0");
+        assert!(matches!(
+            r3.rejection,
+            Some(MoveRejectionReason::InsufficientSpace {
+                kind: StorageDriveKind::MicroSd,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scoped_cleanup_never_includes_saves_base_games_or_vdf_files() {
+        let games = vec![
+            sample_game(1091500, "internal-ufs", 60),
+            sample_game(1245620, "microsd-0", 40),
+        ];
+
+        // ImageCacheOnly
+        let img_plan = plan_scoped_cleanup(CleanupScope::ImageCacheOnly, &games, 180 * MIB);
+        assert_eq!(img_plan.reclaimable_bytes, 180 * MIB);
+        assert_eq!(img_plan.targets.len(), 1);
+        assert_eq!(img_plan.targets[0].kind, CleanupTargetKind::ImageCache);
+        assert!(img_plan.excludes_local_saves);
+        assert!(img_plan.excludes_base_game_files);
+        assert!(img_plan.steam_vdf_untouched);
+        assert!(!img_plan.requires_save_preservation_guard);
+
+        // ShaderCacheForApp
+        let one_shader = plan_scoped_cleanup(CleanupScope::ShaderCacheForApp(1091500), &games, 0);
+        assert_eq!(one_shader.reclaimable_bytes, 256 * MIB);
+        assert_eq!(one_shader.targets.len(), 1);
+        assert_eq!(one_shader.targets[0].app_id, Some(1091500));
+        assert!(one_shader.excludes_local_saves);
+        assert!(one_shader.excludes_base_game_files);
+
+        // AllShaderCaches
+        let all_shaders = plan_scoped_cleanup(CleanupScope::AllShaderCaches, &games, 0);
+        assert_eq!(all_shaders.reclaimable_bytes, 512 * MIB);
+        assert_eq!(all_shaders.targets.len(), 2);
+        assert!(all_shaders.excludes_local_saves);
+        assert!(all_shaders.excludes_base_game_files);
+
+        // CompatPrefixForApp
+        let compat_plan = plan_scoped_cleanup(CleanupScope::CompatPrefixForApp(1245620), &games, 0);
+        assert_eq!(compat_plan.reclaimable_bytes, 512 * MIB);
+        assert!(compat_plan.requires_save_preservation_guard);
+        assert!(compat_plan.excludes_local_saves);
+        assert!(compat_plan.excludes_base_game_files);
+        assert!(compat_plan.steam_vdf_untouched);
+
+        // Verify none of the planned targets match protected paths.
+        for plan in [&img_plan, &one_shader, &all_shaders, &compat_plan] {
+            assert!(plan.protected_assets.contains(&ProtectedAssetKind::LocalSaves));
+            assert!(plan.protected_assets.contains(&ProtectedAssetKind::BaseGameFiles));
+            assert!(plan.protected_assets.contains(&ProtectedAssetKind::SteamVdfConfig));
+            for target in &plan.targets {
+                assert!(!is_path_protected_from_cleanup(&target.relative_path));
+            }
+        }
+
+        // Verify protected path detector catches saves, base games, VDFs, and traversal.
+        assert!(is_path_protected_from_cleanup(Path::new("steamapps/common/EldenRing")));
+        assert!(is_path_protected_from_cleanup(Path::new("userdata/12345/remote/save.dat")));
+        assert!(is_path_protected_from_cleanup(Path::new(
+            "steamapps/compatdata/1245620/pfx/drive_c/users/steamuser/AppData/Roaming/EldenRing"
+        )));
+        assert!(is_path_protected_from_cleanup(Path::new("steamapps/libraryfolders.vdf")));
+        assert!(is_path_protected_from_cleanup(Path::new("../escape")));
+    }
+
+    #[test]
+    fn microsd_format_guard_requires_both_flags_and_microsd_kind() {
+        let base_guard = MicroSdFormatGuard {
+            drive_id: "microsd-0".to_string(),
+            drive_kind: StorageDriveKind::MicroSd,
+            device_path: PathBuf::from("/dev/mmcblk1"),
+            target_filesystem: "ext4".to_string(),
+            volume_label: "ODIN_SD".to_string(),
+            explicit_user_confirmation: false,
+            device_path_verified: false,
+        };
+
+        assert_eq!(
+            base_guard.build_preview_plan(),
+            Err(MicroSdFormatGuardError::ConfirmationRequired)
+        );
+
+        let confirmed_only = MicroSdFormatGuard {
+            explicit_user_confirmation: true,
+            ..base_guard.clone()
+        };
+        assert_eq!(
+            confirmed_only.build_preview_plan(),
+            Err(MicroSdFormatGuardError::DevicePathNotVerified)
+        );
+
+        let internal_rejected = MicroSdFormatGuard {
+            drive_kind: StorageDriveKind::InternalUfsNvme,
+            explicit_user_confirmation: true,
+            device_path_verified: true,
+            ..base_guard.clone()
+        };
+        assert!(matches!(
+            internal_rejected.build_preview_plan(),
+            Err(MicroSdFormatGuardError::NotMicroSd {
+                actual_kind: StorageDriveKind::InternalUfsNvme,
+                ..
+            })
+        ));
+
+        let unsafe_path = MicroSdFormatGuard {
+            device_path: PathBuf::from("/dev/../etc/passwd"),
+            explicit_user_confirmation: true,
+            device_path_verified: true,
+            ..base_guard.clone()
+        };
+        assert!(matches!(
+            unsafe_path.build_preview_plan(),
+            Err(MicroSdFormatGuardError::UnsafeDevicePath { .. })
+        ));
+
+        let ready = MicroSdFormatGuard {
+            explicit_user_confirmation: true,
+            device_path_verified: true,
+            ..base_guard
+        };
+        let preview = ready.build_preview_plan().expect("valid microSD preview");
+        assert!(preview.read_only_preview);
+        assert!(!preview.destructive_execution_performed);
+        assert_eq!(preview.target_filesystem, "ext4");
+        assert_eq!(preview.volume_label, "ODIN_SD");
+        assert!(!preview.preview_steps.is_empty());
+        assert!(preview.preview_steps.iter().all(|s| s.starts_with("[PREVIEW ONLY]")));
+    }
+
+    #[test]
+    fn byte_formatters_support_en_and_zh_cn() {
+        assert_eq!(format_bytes_en(0), "0 B");
+        assert_eq!(format_bytes_zh_cn(0), "0 字节");
+        assert_eq!(format_bytes_en(512), "512 B");
+        assert_eq!(format_bytes_zh_cn(512), "512 字节");
+        assert_eq!(format_bytes_en(1536), "1.5 KB");
+        assert_eq!(format_bytes_zh_cn(1536), "1.5 KB");
+        assert_eq!(format_bytes_en(512 * MIB), "512.0 MB");
+        assert_eq!(format_bytes_zh_cn(512 * MIB), "512.0 MB");
+        assert_eq!(format_bytes_en(3 * GIB / 2), "1.50 GB");
+        assert_eq!(format_bytes_zh_cn(3 * GIB / 2), "1.50 GB");
+        assert_eq!(format_bytes_en(2 * TIB), "2.00 TB");
+        assert_eq!(format_bytes_zh_cn(2 * TIB), "2.00 TB");
+
+        let summary = DriveStorageSummary::compute(&sd_drive(512, 128, true, true), &[]);
+        assert_eq!(
+            format_drive_capacity(&summary, StorageLocale::En),
+            "128.00 GB free of 512.00 GB"
+        );
+        assert_eq!(
+            format_drive_capacity(&summary, StorageLocale::ZhCn),
+            "可用 128.00 GB / 共 512.00 GB"
+        );
+        assert_eq!(
+            StorageDriveKind::MicroSd.display_name(StorageLocale::ZhCn),
+            "microSD 存储卡"
+        );
+        assert_eq!(
+            StorageDriveKind::InternalUfsNvme.display_name(StorageLocale::En),
+            "Internal Drive (UFS/NVMe)"
+        );
+    }
+}
