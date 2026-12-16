@@ -833,8 +833,20 @@ fn linux_read_backlight() -> Option<(std::path::PathBuf, u8, bool)> {
     let entries = std::fs::read_dir("/sys/class/backlight").ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        let cur: u64 = std::fs::read_to_string(path.join("brightness")).ok()?.trim().parse().ok()?;
-        let max: u64 = std::fs::read_to_string(path.join("max_brightness")).ok()?.trim().parse().ok()?;
+        let Ok(cur) = std::fs::read_to_string(path.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or(())
+        else {
+            continue;
+        };
+        let Ok(max) = std::fs::read_to_string(path.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or(())
+        else {
+            continue;
+        };
         if max == 0 {
             continue;
         }
@@ -869,7 +881,9 @@ pub(crate) fn scale_brightness_percent(current: u64, max: u64) -> u8 {
     if max == 0 {
         return 100;
     }
-    ((current.min(max) * 100 + max / 2) / max).min(100) as u8
+    let cur = u128::from(current.min(max));
+    let max = u128::from(max);
+    ((cur * 100 + max / 2) / max).min(100) as u8
 }
 
 #[cfg(target_os = "linux")]
@@ -952,6 +966,9 @@ pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     let rest = line.strip_prefix("Volume:")?.trim();
     let mut parts = rest.split_whitespace();
     let ratio: f32 = parts.next()?.parse().ok()?;
+    if !ratio.is_finite() || ratio < 0.0 {
+        return None;
+    }
     let pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
     let muted = rest.to_ascii_uppercase().contains("MUTED");
     Some((pct, muted))
@@ -1059,5 +1076,57 @@ mod tests {
         // Invalid header rejected
         edid[0] = 0xFF;
         assert!(parse_edid_ppi(&edid).is_none());
+    }
+
+    #[test]
+    fn s01_volume_and_brightness_clamping_and_malformed_input_fallbacks() {
+        // Malformed / non-finite / negative wpctl readings fall back cleanly to None.
+        assert_eq!(parse_wpctl_volume("Volume: NaN\n"), None);
+        assert_eq!(parse_wpctl_volume("Volume: inf\n"), None);
+        assert_eq!(parse_wpctl_volume("Volume: -0.25\n"), None);
+        assert_eq!(parse_wpctl_volume(""), None);
+        // Valid readings clamp to 0..=100 and preserve mute.
+        assert_eq!(parse_wpctl_volume("Volume: 0.00"), Some((0, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.85 [MUTED]"), Some((100, true)));
+
+        // pactl parsing clamps to 0..=100 and rejects missing percentages.
+        assert_eq!(parse_pactl_volume("Volume: front-left: 0 / 0%"), Some(0));
+        assert_eq!(parse_pactl_volume("Volume: front-left: 99999 / 250%"), Some(100));
+        assert_eq!(parse_pactl_volume("Volume: invalid"), None);
+        assert_eq!(parse_pactl_volume(""), None);
+
+        // Brightness scaling is overflow-safe and handles zero/extreme max values.
+        assert_eq!(scale_brightness_percent(0, 100), 0);
+        assert_eq!(scale_brightness_percent(u64::MAX, u64::MAX), 100);
+        assert_eq!(scale_brightness_percent(u64::MAX / 2, u64::MAX), 50);
+        assert_eq!(scale_brightness_percent(0, 0), 100);
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn s01_legacy_monitor_clamps_volume_and_enforces_brightness_min_floor() {
+        let mut monitor = SystemMonitor::default();
+        // Brightness never goes below the 5% safe floor or above 100%.
+        monitor.set_brightness(0, None);
+        assert_eq!(monitor.brightness_percent, Some(5));
+        monitor.set_brightness(4, None);
+        assert_eq!(monitor.brightness_percent, Some(5));
+        monitor.set_brightness(42, None);
+        assert_eq!(monitor.brightness_percent, Some(42));
+        monitor.set_brightness(255, None);
+        assert_eq!(monitor.brightness_percent, Some(100));
+
+        // Volume clamps cleanly to 0..=100 and mute toggles without panicking.
+        monitor.set_volume(200, None);
+        assert_eq!(monitor.audio.lock().unwrap().volume_percent, Some(100));
+        assert!(!monitor.audio.lock().unwrap().volume_muted);
+        monitor.toggle_mute(None);
+        assert!(monitor.audio.lock().unwrap().volume_muted);
+        monitor.set_volume(0, None);
+        assert_eq!(monitor.audio.lock().unwrap().volume_percent, Some(0));
+        assert!(monitor.audio.lock().unwrap().volume_muted);
+        monitor.set_volume(30, None);
+        assert_eq!(monitor.audio.lock().unwrap().volume_percent, Some(30));
+        assert!(!monitor.audio.lock().unwrap().volume_muted);
     }
 }

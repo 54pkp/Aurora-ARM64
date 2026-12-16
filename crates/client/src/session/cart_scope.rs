@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn every_transaction_preconfirm_defaults_to_cancel_and_never_fires_on_cancel() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let sink: Sink = Arc::new(move |e| tx.send(e).unwrap());
+        let _sink: Sink = Arc::new(move |e| tx.send(e).unwrap());
         let ticket = Arc::new(());
         let mut scope = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
 

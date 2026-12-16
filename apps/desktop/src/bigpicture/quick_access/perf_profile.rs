@@ -493,11 +493,17 @@ fn is_falsy(value: &str) -> bool {
 }
 
 /// Returns `true` for any environment key owned by Auto-HDR, Armada Control,
-/// LSFG-VK, Vela, or Odin 3 NPU Power controls that must never be mutated.
+/// LSFG-VK, Vela, or Odin 3 NPU / vela-npu Power controls that must never be mutated.
 pub fn is_protected_env_key(key: &str) -> bool {
-    PROTECTED_AUTO_HDR_VARS.contains(&key)
-        || PROTECTED_PLUGIN_VARS.contains(&key)
-        || PROTECTED_KEY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+    if PROTECTED_AUTO_HDR_VARS.contains(&key) || PROTECTED_PLUGIN_VARS.contains(&key) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    PROTECTED_KEY_PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+        || upper.contains("VELA-NPU")
+        || upper.contains("VELA_NPU")
+        || upper.contains("_NPU_")
+        || upper.ends_with("_NPU")
 }
 
 /// Detects whether LSFG-VK/SGSR or Vela frame generation is active in `existing_env`,
@@ -1224,5 +1230,42 @@ mod tests {
         // Resetting while Global is active resets Global.
         assert!(store.reset_active(None));
         assert_eq!(store.global, PerformanceProfile::default());
+    }
+
+    #[test]
+    fn s03_npu_and_vela_npu_env_knobs_are_strictly_excluded_and_preserved() {
+        for protected in [
+            "VELA_NPU_POWER",
+            "vela-npu-mode",
+            "VELA_NPU_FREQ",
+            "ODIN_NPU_TDP",
+            "NPU_POWER_LIMIT",
+            "npu_governor",
+            "TDP_LIMIT",
+            "POWER_LIMIT_W",
+            "aurora_npu_override",
+            "CUSTOM_NPU",
+        ] {
+            assert!(is_protected_env_key(protected), "must protect NPU/power key: {protected}");
+        }
+        assert!(!is_protected_env_key("MANGOHUD"));
+        assert!(!is_protected_env_key("AURORA_PERF_FPS_LIMIT"));
+
+        let mut baseline = BTreeMap::new();
+        baseline.insert("VELA_NPU_POWER".into(), "stock".into());
+        baseline.insert("vela-npu-mode".into(), "readonly".into());
+        baseline.insert("ODIN_NPU_POWER_MODE".into(), "auto".into());
+        baseline.insert("NPU_POWER_LIMIT".into(), "default".into());
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60,
+            refresh_target: RefreshTarget::Hz120,
+            allow_tearing: true,
+            overlay_level: OverlayLevel::Detailed,
+            scaling_filter: ScalingFilter::Fsr,
+        };
+        let merged = merge_runtime_env(&profile, &baseline);
+        for (k, v) in &baseline {
+            assert_eq!(merged.get(k), Some(v), "NPU knob {k} must remain read-only");
+        }
     }
 }
