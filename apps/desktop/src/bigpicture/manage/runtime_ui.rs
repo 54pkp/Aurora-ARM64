@@ -11,7 +11,7 @@
 
 use client::runtime_config::{
     BinaryKind, CompatToolOrigin, DiscoveredTool, EffectiveRuntime, GameRuntimeSnapshot,
-    GuestSteamclientState, tool_name_matches,
+    GuestSteamclientState, ProtonWaylandState, tool_name_matches,
 };
 use i18n::t;
 
@@ -285,6 +285,42 @@ pub(super) fn guest_status_notice(state: &GuestSteamclientState) -> Option<Strin
     }
 }
 
+/// Whether the user can toggle the per-game Proton Wayland driver opt-in.
+/// Turning OFF is always allowed; turning ON requires a Proton/Windows runtime.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn can_toggle_wayland_proton(opted_in: bool, state: ProtonWaylandState) -> bool {
+    opted_in || !matches!(state, ProtonWaylandState::NotApplicable)
+}
+
+/// Status text shown on the right of the per-game Proton Wayland opt-in row.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn wayland_proton_status(opted_in: bool, state: ProtonWaylandState) -> &'static str {
+    match state {
+        ProtonWaylandState::Enabled => t!("On (Wayland)"),
+        ProtonWaylandState::UnsupportedTool => t!("On (Xwayland fallback)"),
+        ProtonWaylandState::NotApplicable => t!("Proton games only"),
+        ProtonWaylandState::Off => {
+            if opted_in {
+                t!("On (Wayland)")
+            } else {
+                t!("Off (Xwayland)")
+            }
+        }
+    }
+}
+
+/// Optional notice when Proton Wayland opt-in is enabled for an older/unrecognized Proton build.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn wayland_proton_notice(state: ProtonWaylandState) -> Option<String> {
+    match state {
+        ProtonWaylandState::UnsupportedTool => Some(
+            t!("The selected Proton version may not support native Wayland; Xwayland remains available.")
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
     match (saved, option) {
@@ -548,7 +584,65 @@ pub(super) fn show(
     .bottom()
         + 10.0 * s;
 
-    // 4. Link to Display & full Compatibility page (Wayland/Xwayland + review flow).
+    // 4. Per-game opt-in toggle for Proton's native Wayland driver (PROTON_ENABLE_WAYLAND=1).
+    let wayland_opted_in = snap.config.prefer_wayland_proton;
+    let wayland_state = snap.resolution.proton_wayland;
+    let wayland_icon = match wayland_state {
+        ProtonWaylandState::Enabled => icons::CHECK,
+        ProtonWaylandState::UnsupportedTool => icons::WARNING,
+        _ => icons::MONITOR,
+    };
+    let wayland_status = wayland_proton_status(wayland_opted_in, wayland_state);
+    if compact_row(
+        bp,
+        ui,
+        f,
+        Id::unique(("bp-manage-proton-wayland", id)),
+        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+        wayland_icon,
+        t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
+        wayland_status,
+    )
+    .activated
+        && !busy
+        && can_toggle_wayland_proton(wayland_opted_in, wayland_state)
+    {
+        let _ = runtime_config::set_prefer_wayland_proton(id, !wayland_opted_in);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            bp.odin_display_cache = None;
+            client::odin_display::forget_launch_preview(id, &installed.install_dir);
+        }
+        bp.manage.runtime.invalidate();
+    }
+    *y += row_step;
+
+    if let Some(notice) = wayland_proton_notice(wayland_state) {
+        *y = paint::wrapped(
+            ui.painter(),
+            pos2(left + 4.0 * s, *y),
+            &notice,
+            w::font_medium(17.5 * s),
+            f.t.away,
+            width - 8.0 * s,
+            usize::MAX,
+        )
+        .bottom()
+            + 8.0 * s;
+    }
+    *y = paint::wrapped(
+        ui.painter(),
+        pos2(left + 4.0 * s, *y),
+        t!("Opt-in per game (default Off). Enables PROTON_ENABLE_WAYLAND=1 for compatible Proton builds such as Proton 11 ARM64 while preserving Auto-HDR, game language, and Xwayland fallback."),
+        w::font(17.0 * s),
+        f.t.text_dim,
+        width - 8.0 * s,
+        usize::MAX,
+    )
+    .bottom()
+        + 10.0 * s;
+
+    // 5. Link to Display & full Compatibility page (Wayland/Xwayland + review flow).
     if compact_row(
         bp,
         ui,
@@ -605,6 +699,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: tool.map(str::to_owned),
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         }
     }
 
@@ -625,6 +720,7 @@ mod tests {
                 binary,
                 effective,
                 guest_steamclient: GuestSteamclientState::Off,
+                proton_wayland: ProtonWaylandState::Off,
                 selected_tool_valid: true,
             },
         }
@@ -897,5 +993,41 @@ mod tests {
         assert_eq!(binary_label(BinaryKind::WindowsX86ViaProtonFex), t!("Windows x86 via Proton + FEX"));
         assert_eq!(binary_label(BinaryKind::WindowsArm64ViaProton), t!("Windows ARM64 via Proton"));
         assert_eq!(binary_label(BinaryKind::LinuxScript), t!("Linux script launcher"));
+    }
+
+    #[test]
+    fn wayland_proton_helpers_cover_every_state_and_guard_native_games() {
+        assert_eq!(
+            wayland_proton_status(false, ProtonWaylandState::Off),
+            t!("Off (Xwayland)")
+        );
+        assert_eq!(
+            wayland_proton_status(true, ProtonWaylandState::Off),
+            t!("On (Wayland)")
+        );
+        assert_eq!(
+            wayland_proton_status(true, ProtonWaylandState::Enabled),
+            t!("On (Wayland)")
+        );
+        assert_eq!(
+            wayland_proton_status(true, ProtonWaylandState::UnsupportedTool),
+            t!("On (Xwayland fallback)")
+        );
+        assert_eq!(
+            wayland_proton_status(false, ProtonWaylandState::NotApplicable),
+            t!("Proton games only")
+        );
+
+        assert!(can_toggle_wayland_proton(false, ProtonWaylandState::Off));
+        assert!(can_toggle_wayland_proton(true, ProtonWaylandState::Enabled));
+        assert!(can_toggle_wayland_proton(true, ProtonWaylandState::UnsupportedTool));
+        assert!(!can_toggle_wayland_proton(false, ProtonWaylandState::NotApplicable));
+        // Turning a previously-enabled flag OFF stays allowed even if switched to Native.
+        assert!(can_toggle_wayland_proton(true, ProtonWaylandState::NotApplicable));
+
+        assert!(wayland_proton_notice(ProtonWaylandState::Off).is_none());
+        assert!(wayland_proton_notice(ProtonWaylandState::Enabled).is_none());
+        assert!(wayland_proton_notice(ProtonWaylandState::NotApplicable).is_none());
+        assert!(wayland_proton_notice(ProtonWaylandState::UnsupportedTool).is_some());
     }
 }

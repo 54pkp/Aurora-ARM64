@@ -16,6 +16,8 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 const DRM_MODE_ROTATE_0: u64 = 1 << 0;
 const DRM_MODE_ROTATE_90: u64 = 1 << 1;
@@ -609,6 +611,114 @@ pub(crate) fn read_system_wake_display_status() -> WakeDisplayStatus {
     read_wake_display_status(Path::new("/sys/class/drm"))
 }
 
+/// Upper bound on stdout bytes read from the read-only `libexec/odin3-planes` helper.
+pub(crate) const MAX_PLANES_JSON_BYTES: usize = 64 * 1024;
+/// Bounded timeout for one-shot live DRM plane inspection (never blocks QAM UI).
+const LIVE_SCANOUT_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Strictly read-only result of probing live DRM plane state via `libexec/odin3-planes`.
+/// Never opens DRM for writing, never claims DRM master, and never toggles DPMS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiveScanoutProbe {
+    /// Session is running on a headless/virtual output (no physical DRM panel).
+    VirtualOutput,
+    /// Bounded read-only stdout payload from `libexec/odin3-planes`.
+    Snapshot(Vec<u8>),
+    /// Helper did not finish within the bounded timeout (child terminated on drop).
+    TimedOut,
+    /// Helper missing, symlinked, unreadable, oversized, or exited non-zero.
+    Unavailable,
+}
+
+/// Detect headless/virtual/isolated probe environments where physical DRM probing
+/// must be skipped so virtual outputs are clearly reported without touching `/dev/dri`.
+pub(crate) fn is_virtual_display_env(
+    wayland_session: Option<&str>,
+    wlr_backends: Option<&str>,
+    isolated_probe: Option<&str>,
+) -> bool {
+    wayland_session.is_some_and(|v| v.trim().eq_ignore_ascii_case("probe"))
+        || wlr_backends.is_some_and(|v| v.to_ascii_lowercase().contains("headless"))
+        || isolated_probe.is_some_and(|v| v.trim() == "1")
+}
+
+async fn run_planes_helper_bounded(helper: &Path, limit: Duration) -> LiveScanoutProbe {
+    use tokio::io::AsyncReadExt;
+
+    let Ok(meta) = fs::symlink_metadata(helper) else {
+        return LiveScanoutProbe::Unavailable;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return LiveScanoutProbe::Unavailable;
+    }
+    let mut cmd = tokio::process::Command::new(helper);
+    cmd.kill_on_drop(true)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return LiveScanoutProbe::Unavailable;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        return LiveScanoutProbe::Unavailable;
+    };
+
+    let timed = tokio::time::timeout(limit, async {
+        let mut buf = Vec::with_capacity(4096);
+        let read_res = {
+            let mut limited = stdout.take((MAX_PLANES_JSON_BYTES as u64) + 1);
+            limited.read_to_end(&mut buf).await
+        };
+        if read_res.is_err() || buf.len() > MAX_PLANES_JSON_BYTES {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return LiveScanoutProbe::Unavailable;
+        }
+        match child.wait().await {
+            Ok(status) if status.success() => LiveScanoutProbe::Snapshot(buf),
+            _ => LiveScanoutProbe::Unavailable,
+        }
+    })
+    .await;
+
+    match timed {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let _ = child.start_kill();
+            LiveScanoutProbe::TimedOut
+        }
+    }
+}
+
+/// Strictly read-only, bounded live DRM plane snapshot probe via `libexec/odin3-planes`.
+///
+/// - Returns [`LiveScanoutProbe::VirtualOutput`] immediately in headless/virtual/isolated
+///   sessions without touching `/dev/dri`.
+/// - Zero DRM writes, zero DRM master claims, and zero DPMS toggles.
+pub(crate) async fn probe_live_planes_snapshot(virtual_hint: bool) -> LiveScanoutProbe {
+    let wayland_session = std::env::var("AURORA_WAYLAND_SESSION").ok();
+    let wlr_backends = std::env::var("WLR_BACKENDS").ok();
+    let isolated_probe = std::env::var("AURORA_ISOLATED_PROBE").ok();
+    if virtual_hint
+        || is_virtual_display_env(
+            wayland_session.as_deref(),
+            wlr_backends.as_deref(),
+            isolated_probe.as_deref(),
+        )
+    {
+        return LiveScanoutProbe::VirtualOutput;
+    }
+    let Some(helper) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("libexec/odin3-planes")))
+    else {
+        return LiveScanoutProbe::Unavailable;
+    };
+    run_planes_helper_bounded(&helper, LIVE_SCANOUT_TIMEOUT).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +936,77 @@ mod tests {
         assert!(warning.contains("card1-DSI-1"));
         assert!(warning.contains("skipping DPMS toggle"));
         assert_eq!(fs::read_to_string(sys_drm.join("card1-DSI-1/dpms")).unwrap(), "Off\n");
+    }
+
+    #[test]
+    fn virtual_display_env_detection_distinguishes_probe_headless_and_drm() {
+        assert!(is_virtual_display_env(Some("probe"), None, None));
+        assert!(is_virtual_display_env(Some(" PROBE "), None, None));
+        assert!(is_virtual_display_env(None, Some("headless"), None));
+        assert!(is_virtual_display_env(Some("drm"), Some("drm,headless"), None));
+        assert!(is_virtual_display_env(Some("drm"), None, Some("1")));
+        assert!(!is_virtual_display_env(Some("drm"), Some("drm"), Some("0")));
+        assert!(!is_virtual_display_env(None, None, None));
+    }
+
+    #[test]
+    fn bounded_planes_helper_handles_snapshot_timeout_symlink_and_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing helper -> Unavailable.
+        assert_eq!(
+            rt.block_on(run_planes_helper_bounded(
+                &tmp.path().join("missing"),
+                Duration::from_millis(200),
+            )),
+            LiveScanoutProbe::Unavailable
+        );
+
+        // Valid one-shot JSON output -> Snapshot.
+        let ok_script = tmp.path().join("ok-planes");
+        fs::write(
+            &ok_script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"plane\":42,\"type\":\"primary\",\"crtc\":118,\"fb\":201,\"stable\":true,\"rotation_mask\":8,\"destination\":[1080,1920],\"panel_crtc\":118,\"buffer\":[1920,1080]}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o700)).unwrap();
+        match rt.block_on(run_planes_helper_bounded(&ok_script, Duration::from_secs(2))) {
+            LiveScanoutProbe::Snapshot(bytes) => {
+                assert!(String::from_utf8_lossy(&bytes).contains("\"rotation_mask\":8"));
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // Symlinked helper -> refused (Unavailable).
+        let link_script = tmp.path().join("link-planes");
+        symlink(&ok_script, &link_script).unwrap();
+        assert_eq!(
+            rt.block_on(run_planes_helper_bounded(&link_script, Duration::from_secs(1))),
+            LiveScanoutProbe::Unavailable
+        );
+
+        // Non-zero exit -> Unavailable.
+        let fail_script = tmp.path().join("fail-planes");
+        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            rt.block_on(run_planes_helper_bounded(&fail_script, Duration::from_secs(1))),
+            LiveScanoutProbe::Unavailable
+        );
+
+        // Slow helper -> TimedOut (bounded, non-blocking).
+        let slow_script = tmp.path().join("slow-planes");
+        fs::write(&slow_script, "#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 5 || while :; do :; done\n").unwrap();
+        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            rt.block_on(run_planes_helper_bounded(&slow_script, Duration::from_millis(80))),
+            LiveScanoutProbe::TimedOut
+        );
     }
 }

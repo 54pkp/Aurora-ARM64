@@ -15,6 +15,14 @@ use std::sync::Mutex;
 /// 32/64-bit Steamworks compatibility layer on ARM64. Default is OFF.
 pub const ENV_ARM_GUEST_STEAMCLIENT: &str = "AURORA_ARM_GUEST_STEAMCLIENT";
 
+/// Environment variable opting a compatible Proton game (e.g. Proton 11 ARM64)
+/// into Proton's native Wayland display driver. Default is OFF (Xwayland intact).
+pub const ENV_PROTON_ENABLE_WAYLAND: &str = "PROTON_ENABLE_WAYLAND";
+
+/// Companion variable disabling Wine's Wayland Steam overlay layer when running
+/// under `PROTON_ENABLE_WAYLAND=1` (matching `odin_display`).
+pub const ENV_DISABLE_WINE_WAYLAND_OVERLAY: &str = "DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER";
+
 /// Schema version for per-app runtime config files.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -97,6 +105,11 @@ pub struct AppRuntimeConfig {
     /// Always defaults to `false` (OFF). Never bypasses DRM or anti-cheat.
     #[serde(default)]
     pub arm_guest_steamclient: bool,
+    /// Per-game opt-in for Proton's native Wayland driver (`PROTON_ENABLE_WAYLAND=1`).
+    /// Always defaults to `false` (OFF) so Xwayland fallback remains intact unless
+    /// explicitly enabled for a compatible Proton build (such as Proton 11 ARM64).
+    #[serde(default)]
+    pub prefer_wayland_proton: bool,
 }
 
 impl Default for AppRuntimeConfig {
@@ -105,13 +118,14 @@ impl Default for AppRuntimeConfig {
             schema: SCHEMA_VERSION,
             compat_tool: None,
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         }
     }
 }
 
 impl AppRuntimeConfig {
     pub fn is_default(&self) -> bool {
-        self.compat_tool.is_none() && !self.arm_guest_steamclient
+        self.compat_tool.is_none() && !self.arm_guest_steamclient && !self.prefer_wayland_proton
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -236,13 +250,47 @@ impl GuestSteamclientState {
     }
 }
 
+/// Resolved status of per-game `PROTON_ENABLE_WAYLAND=1` opt-in for a game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtonWaylandState {
+    /// Default safe state: per-game opt-in is OFF (Xwayland fallback intact).
+    Off,
+    /// Opt-in is ON and the resolved Proton build supports native Wayland
+    /// (e.g. Proton 11 ARM64, Proton Experimental, Proton 10+, or Wine Cellar ARM64).
+    Enabled,
+    /// Opt-in is ON, but the selected Proton version may not support native Wayland;
+    /// Xwayland fallback remains available.
+    UnsupportedTool,
+    /// Not applicable (native Linux build or unavailable runtime).
+    NotApplicable,
+}
+
+impl ProtonWaylandState {
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// Complete runtime inspection result for UI display and preflight resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeResolution {
     pub binary: BinaryKind,
     pub effective: EffectiveRuntime,
     pub guest_steamclient: GuestSteamclientState,
+    pub proton_wayland: ProtonWaylandState,
     pub selected_tool_valid: bool,
+}
+
+/// Session context governing whether `PROTON_ENABLE_WAYLAND=1` can be safely
+/// emitted for a per-game opt-in without conflicting with Gamescope or Steam Input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProtonWaylandContext<'a> {
+    /// Active Wayland display socket (`WAYLAND_DISPLAY`), if present.
+    pub wayland_display: Option<&'a str>,
+    /// True when launching under Gamescope (manages its own WSI/Xwayland pipeline).
+    pub gamescope_active: bool,
+    /// True when Steam Input requires Xwayland routing for this launch.
+    pub steam_input_active: bool,
 }
 
 /// Inputs for pure [`resolve_runtime`].
@@ -551,6 +599,31 @@ pub fn set_arm_guest_steamclient(app_id: AppId, enabled: bool) -> std::io::Resul
 /// Defaults to `false` (OFF).
 pub fn arm_guest_steamclient_opted_in(app_id: AppId) -> bool {
     get(app_id).arm_guest_steamclient
+}
+
+/// Update and persist only the per-game Proton Wayland driver opt-in (`PROTON_ENABLE_WAYLAND=1`).
+/// On Odin 3 ARM64, also synchronizes the per-title display preference so Xwayland fallback
+/// remains immediately selectable. Never modifies Steam's global config.
+pub fn set_prefer_wayland_proton(app_id: AppId, enabled: bool) -> std::io::Result<AppRuntimeConfig> {
+    let mut cfg = get(app_id);
+    cfg.prefer_wayland_proton = enabled;
+    let saved = save(app_id, cfg)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    super::odin_display::set(
+        app_id,
+        if saved.prefer_wayland_proton {
+            super::odin_display::Choice::PreferWayland
+        } else {
+            super::odin_display::Choice::Xwayland
+        },
+    );
+    Ok(saved)
+}
+
+/// Whether the user has explicitly opted this game into `PROTON_ENABLE_WAYLAND=1`.
+/// Defaults to `false` (OFF).
+pub fn prefer_wayland_proton_opted_in(app_id: AppId) -> bool {
+    get(app_id).prefer_wayland_proton
 }
 
 // ------------------------------------------------------------ verified guest DLL pair
@@ -864,6 +937,101 @@ fn native_runtime(binary: BinaryKind) -> EffectiveRuntime {
     }
 }
 
+fn proton_major_version(canonical_lower: &str) -> Option<u32> {
+    let idx = canonical_lower.find("proton")?;
+    let after = &canonical_lower[idx + "proton".len()..];
+    let leading_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !leading_digits.is_empty() {
+        return leading_digits.parse::<u32>().ok();
+    }
+    for token in after.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty()
+            || matches!(
+                token,
+                "ge" | "wc" | "valve" | "arm64" | "aarch64" | "x86" | "x64" | "linux" | "custom" | "hotfix"
+            )
+        {
+            continue;
+        }
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            return token.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Whether a discovered compatibility tool supports Valve/Wine's native Wayland
+/// display driver (`PROTON_ENABLE_WAYLAND=1`), such as Proton 11 ARM64, Proton
+/// Experimental, Proton 10+, or modern ARM64 Wine Cellar Proton builds.
+pub fn tool_supports_proton_wayland(tool_name: &str, arm64: bool) -> bool {
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() || is_reserved_tool_name(trimmed) {
+        return false;
+    }
+    let canonical = canonical_tool_alias(trimmed)
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if !canonical.contains("proton") {
+        return false;
+    }
+    if canonical.contains("experimental") {
+        return true;
+    }
+    if let Some(major) = proton_major_version(&canonical) {
+        return major >= 10;
+    }
+    arm64
+}
+
+/// Compute the additive Proton Wayland driver environment variables for a game launch.
+///
+/// Safety invariants:
+/// - Default OFF (`prefer_wayland_proton == false`) returns an empty map (Xwayland fallback intact).
+/// - Only activates when `resolution.proton_wayland == ProtonWaylandState::Enabled`.
+/// - Requires a valid non-empty `WAYLAND_DISPLAY`, no Gamescope session, and no conflicting Steam Input hook.
+/// - Never alters Auto-HDR variables, game language (`LANG`/`LC_ALL`/`STEAM_APP_LANGUAGE`),
+///   `DISPLAY` (Xwayland fallback), or existing Steam runtime variables.
+pub fn build_proton_wayland_env(
+    resolution: &RuntimeResolution,
+    ctx: &ProtonWaylandContext<'_>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if !resolution.proton_wayland.is_enabled() {
+        return env;
+    }
+    let has_wayland = ctx
+        .wayland_display
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && !v.chars().any(char::is_control));
+    if !has_wayland || ctx.gamescope_active || ctx.steam_input_active {
+        return env;
+    }
+    env.insert(ENV_PROTON_ENABLE_WAYLAND.to_owned(), "1".to_owned());
+    env.insert(ENV_DISABLE_WINE_WAYLAND_OVERLAY.to_owned(), "1".to_owned());
+    env
+}
+
+/// Merge per-game Proton Wayland driver variables into an existing launch environment
+/// without clobbering Auto-HDR, game language, `DISPLAY` (Xwayland fallback), Steam settings,
+/// or an explicit user `PROTON_ENABLE_WAYLAND` override already present in `base_env`.
+pub fn merge_proton_wayland_env(
+    base_env: &BTreeMap<String, String>,
+    resolution: &RuntimeResolution,
+    ctx: &ProtonWaylandContext<'_>,
+) -> BTreeMap<String, String> {
+    let mut merged = base_env.clone();
+    if merged
+        .get(ENV_PROTON_ENABLE_WAYLAND)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return merged;
+    }
+    for (key, value) in build_proton_wayland_env(resolution, ctx) {
+        merged.entry(key).or_insert(value);
+    }
+    merged
+}
+
 /// Pure, deterministic per-game runtime and guest-DLL safety resolver.
 pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeResolution {
     let choice = sanitize_tool_name(input.config.compat_tool.as_deref());
@@ -1014,10 +1182,27 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
         GuestSteamclientState::Active
     };
 
+    let proton_wayland = match &effective {
+        EffectiveRuntime::WindowsViaProton { tool_name, .. } => {
+            if !input.config.prefer_wayland_proton {
+                ProtonWaylandState::Off
+            } else {
+                let arm64 = find_discovered(input.discovered_tools, tool_name).is_some_and(|t| t.arm64);
+                if tool_supports_proton_wayland(tool_name, arm64) {
+                    ProtonWaylandState::Enabled
+                } else {
+                    ProtonWaylandState::UnsupportedTool
+                }
+            }
+        }
+        _ => ProtonWaylandState::NotApplicable,
+    };
+
     RuntimeResolution {
         binary: input.binary,
         effective,
         guest_steamclient,
+        proton_wayland,
         selected_tool_valid,
     }
 }
@@ -1238,6 +1423,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some("  WC-Proton-GE-10  ".into()),
             arm_guest_steamclient: true,
+            prefer_wayland_proton: false,
         };
         save_to(&aurora_cfg, 1145360, &custom).unwrap();
         let file = config_path_in(&aurora_cfg, 1145360);
@@ -1279,6 +1465,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some("proton\0bad".into()),
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         };
         assert_eq!(bad.sanitized().compat_tool, None);
     }
@@ -1303,6 +1490,7 @@ mod tests {
                     schema: SCHEMA_VERSION,
                     compat_tool: Some("proton_11-arm64".into()),
                     arm_guest_steamclient: false,
+                    prefer_wayland_proton: false,
                 },
             )
             .is_err()
@@ -1318,6 +1506,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: None,
             arm_guest_steamclient: true,
+            prefer_wayland_proton: false,
         };
 
         // 1. Default OFF: even on clean Windows x64 with verified DLL pair present, guest layer stays OFF.
@@ -1510,6 +1699,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some("WC-Proton-GE-10".into()),
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         };
         let win_wc = resolve_runtime(
             &ResolveInput {
@@ -1541,6 +1731,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some("Removed-Proton".into()),
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         };
         let win_stale = resolve_runtime(
             &ResolveInput {
@@ -1586,6 +1777,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some("proton11_arm64".into()),
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         };
         let alias_res = resolve_runtime(
             &ResolveInput {
@@ -1620,6 +1812,7 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some("proton_11-arm64".into()),
             arm_guest_steamclient: true,
+            prefer_wayland_proton: false,
         };
         save_to(base, 570, &neighbor).unwrap();
         assert_eq!(load_from(base, 570), neighbor);
@@ -1683,6 +1876,7 @@ mod tests {
             schema: 42,
             compat_tool: Some("@NATIVE".into()),
             arm_guest_steamclient: true,
+            prefer_wayland_proton: false,
         }
         .sanitized();
         assert_eq!(clean.schema, SCHEMA_VERSION);
@@ -1987,11 +2181,13 @@ mod tests {
             schema: SCHEMA_VERSION,
             compat_tool: Some(NATIVE.into()),
             arm_guest_steamclient: false,
+            prefer_wayland_proton: false,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
             compat_tool: None,
             arm_guest_steamclient: true,
+            prefer_wayland_proton: false,
         };
         let shortcut_like = 0x8000_0010u32;
         save_to(base, 730, &cfg_a).unwrap();
@@ -2104,5 +2300,176 @@ mod tests {
         let res = resolve_runtime(&forced, true);
         assert_eq!(res.effective, EffectiveRuntime::LinuxScript);
         assert!(res.selected_tool_valid);
+    }
+
+    #[test]
+    fn proton_wayland_opt_in_persists_per_game_and_defaults_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+
+        // Default config has prefer_wayland_proton = false.
+        let def = AppRuntimeConfig::default();
+        assert!(!def.prefer_wayland_proton);
+        assert!(def.is_default());
+
+        // Legacy JSON without prefer_wayland_proton loads safely as false.
+        let legacy_path = config_path_in(base, 1091500);
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, r#"{"compat_tool":"proton_11-arm64"}"#).unwrap();
+        let legacy = load_from(base, 1091500);
+        assert!(!legacy.prefer_wayland_proton);
+
+        // Enabling only prefer_wayland_proton marks config non-default and persists locally.
+        let opted = AppRuntimeConfig {
+            prefer_wayland_proton: true,
+            ..AppRuntimeConfig::default()
+        };
+        assert!(!opted.is_default());
+        save_to(base, 1145360, &opted).unwrap();
+        let loaded = load_from(base, 1145360);
+        assert!(loaded.prefer_wayland_proton);
+        assert!(!loaded.arm_guest_steamclient);
+        assert!(loaded.compat_tool.is_none());
+
+        // Neighboring apps remain at safe default OFF.
+        assert!(!load_from(base, 620).prefer_wayland_proton);
+
+        // Disabling returns to default and removes the per-app file.
+        save_to(base, 1145360, &AppRuntimeConfig::default()).unwrap();
+        assert!(!config_path_in(base, 1145360).exists());
+    }
+
+    #[test]
+    fn proton_wayland_tool_support_and_runtime_resolution_rules() {
+        assert!(tool_supports_proton_wayland("proton_11-arm64", true));
+        assert!(tool_supports_proton_wayland("proton11_arm64", true));
+        assert!(tool_supports_proton_wayland("4628740", true));
+        assert!(tool_supports_proton_wayland("proton-experimental-arm64", true));
+        assert!(tool_supports_proton_wayland("proton_experimental", false));
+        assert!(tool_supports_proton_wayland("proton_10", false));
+        assert!(tool_supports_proton_wayland("WC-Proton-GE-10", true));
+        assert!(tool_supports_proton_wayland("GE-Proton10-4", false));
+        assert!(!tool_supports_proton_wayland("proton_9", false));
+        assert!(!tool_supports_proton_wayland("proton_8", false));
+        assert!(!tool_supports_proton_wayland("WC-Proton-9", true));
+        assert!(!tool_supports_proton_wayland("GE-Proton9-20", false));
+        assert!(!tool_supports_proton_wayland("wine-9.0", false));
+        assert!(!tool_supports_proton_wayland(NATIVE, false));
+        assert!(!tool_supports_proton_wayland(DEFAULT_PROTON, false));
+        assert!(!tool_supports_proton_wayland("", false));
+
+        let mut tools = sample_tools();
+        tools.push(tool("proton_9", "Proton 9.0", CompatToolOrigin::ValveProton, false));
+        let binary = BinaryKind::WindowsX64ViaProtonFex;
+
+        // Default OFF on Proton 11 ARM64.
+        let off = resolve_runtime(&windows_input(binary, &AppRuntimeConfig::default(), &tools), true);
+        assert_eq!(off.proton_wayland, ProtonWaylandState::Off);
+        assert!(!off.proton_wayland.is_enabled());
+
+        // Opt-in ON on Proton 11 ARM64 -> Enabled.
+        let opted = AppRuntimeConfig {
+            prefer_wayland_proton: true,
+            ..AppRuntimeConfig::default()
+        };
+        let on = resolve_runtime(&windows_input(binary, &opted, &tools), true);
+        assert_eq!(on.proton_wayland, ProtonWaylandState::Enabled);
+        assert!(on.proton_wayland.is_enabled());
+
+        // Opt-in ON with legacy Proton 9 -> UnsupportedTool (Xwayland fallback stays available).
+        let legacy_cfg = AppRuntimeConfig {
+            compat_tool: Some("proton_9".into()),
+            prefer_wayland_proton: true,
+            ..AppRuntimeConfig::default()
+        };
+        let legacy = resolve_runtime(&windows_input(binary, &legacy_cfg, &tools), true);
+        assert_eq!(legacy.proton_wayland, ProtonWaylandState::UnsupportedTool);
+        assert!(!legacy.proton_wayland.is_enabled());
+
+        // Native Linux build -> NotApplicable even if flag was previously set.
+        let native_res = resolve_runtime(
+            &ResolveInput {
+                binary: BinaryKind::NativeArm64,
+                has_native_build: true,
+                has_windows_build: false,
+                config: &opted,
+                global_proton: None,
+                discovered_tools: &tools,
+                steam_default_tool: None,
+                steam_forced_tool: false,
+                has_steam_drm: false,
+                anti_cheat: None,
+                verified_guest_pair_present: false,
+            },
+            true,
+        );
+        assert_eq!(native_res.proton_wayland, ProtonWaylandState::NotApplicable);
+    }
+
+    #[test]
+    fn proton_wayland_env_preserves_hdr_language_xwayland_and_respects_guards() {
+        let tools = sample_tools();
+        let binary = BinaryKind::WindowsX64ViaProtonFex;
+        let wayland_ctx = ProtonWaylandContext {
+            wayland_display: Some("wayland-1"),
+            gamescope_active: false,
+            steam_input_active: false,
+        };
+
+        let mut base = BTreeMap::new();
+        base.insert("DISPLAY".into(), ":0".into());
+        base.insert("DXVK_HDR".into(), "1".into());
+        base.insert("PROTON_ENABLE_HDR".into(), "1".into());
+        base.insert("ENABLE_HDR_WSI".into(), "1".into());
+        base.insert("LANG".into(), "ja_JP.UTF-8".into());
+        base.insert("STEAM_APP_LANGUAGE".into(), "japanese".into());
+        base.insert("SteamAppId".into(), "1145360".into());
+        base.insert("STEAM_COMPAT_DATA_PATH".into(), "/home/user/.steam/compatdata/1145360".into());
+
+        // 1. Default OFF emits nothing and leaves base env untouched (Xwayland fallback intact).
+        let off_res = resolve_runtime(&windows_input(binary, &AppRuntimeConfig::default(), &tools), true);
+        assert!(build_proton_wayland_env(&off_res, &wayland_ctx).is_empty());
+        assert_eq!(merge_proton_wayland_env(&base, &off_res, &wayland_ctx), base);
+
+        // 2. Opt-in ON on Proton 11 ARM64 sets PROTON_ENABLE_WAYLAND=1 + overlay guard
+        //    while preserving Auto-HDR, game language, DISPLAY (Xwayland fallback), and Steam vars.
+        let opted = AppRuntimeConfig {
+            prefer_wayland_proton: true,
+            ..AppRuntimeConfig::default()
+        };
+        let on_res = resolve_runtime(&windows_input(binary, &opted, &tools), true);
+        let merged = merge_proton_wayland_env(&base, &on_res, &wayland_ctx);
+        assert_eq!(merged.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
+        assert_eq!(merged.get(ENV_DISABLE_WINE_WAYLAND_OVERLAY).map(String::as_str), Some("1"));
+        assert_eq!(merged.get("DISPLAY").map(String::as_str), Some(":0"));
+        assert_eq!(merged.get("DXVK_HDR").map(String::as_str), Some("1"));
+        assert_eq!(merged.get("PROTON_ENABLE_HDR").map(String::as_str), Some("1"));
+        assert_eq!(merged.get("ENABLE_HDR_WSI").map(String::as_str), Some("1"));
+        assert_eq!(merged.get("LANG").map(String::as_str), Some("ja_JP.UTF-8"));
+        assert_eq!(merged.get("STEAM_APP_LANGUAGE").map(String::as_str), Some("japanese"));
+        assert_eq!(merged.get("SteamAppId").map(String::as_str), Some("1145360"));
+        assert_eq!(
+            merged.get("STEAM_COMPAT_DATA_PATH").map(String::as_str),
+            Some("/home/user/.steam/compatdata/1145360")
+        );
+
+        // 3. Explicit user PROTON_ENABLE_WAYLAND=0 override is never overwritten.
+        let mut user_override = base.clone();
+        user_override.insert(ENV_PROTON_ENABLE_WAYLAND.into(), "0".into());
+        let kept = merge_proton_wayland_env(&user_override, &on_res, &wayland_ctx);
+        assert_eq!(kept.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("0"));
+        assert!(!kept.contains_key(ENV_DISABLE_WINE_WAYLAND_OVERLAY));
+
+        // 4. Missing/invalid WAYLAND_DISPLAY, Gamescope, or Steam Input suppresses activation safely.
+        for blocked_ctx in [
+            ProtonWaylandContext { wayland_display: None, gamescope_active: false, steam_input_active: false },
+            ProtonWaylandContext { wayland_display: Some("   "), gamescope_active: false, steam_input_active: false },
+            ProtonWaylandContext { wayland_display: Some("wayland\x07-1"), gamescope_active: false, steam_input_active: false },
+            ProtonWaylandContext { wayland_display: Some("wayland-1"), gamescope_active: true, steam_input_active: false },
+            ProtonWaylandContext { wayland_display: Some("wayland-1"), gamescope_active: false, steam_input_active: true },
+        ] {
+            assert!(build_proton_wayland_env(&on_res, &blocked_ctx).is_empty());
+            assert_eq!(merge_proton_wayland_env(&base, &on_res, &blocked_ctx), base);
+        }
     }
 }

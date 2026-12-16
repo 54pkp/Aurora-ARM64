@@ -144,8 +144,18 @@ pub(super) enum DirectScanoutStatus {
     #[default]
     Unavailable,
     NoRecentFrames,
+    /// Headless or virtual display session (no physical DRM panel).
+    VirtualOutput,
     Virtual(u8),
     Unconfirmed,
+    /// Live DRM plane read confirms GPU composition (e.g. portrait compositor FB).
+    GpuComposite { buffer: [u32; 2] },
+    /// Live DRM plane read confirms hardware direct scanout (e.g. rotated landscape FB on DPU).
+    HardwareDirect {
+        rotation_mask: u64,
+        buffer: [u32; 2],
+        destination: [u32; 2],
+    },
     Composited { frames: u8 },
     Partial { confirmed: u8, frames: u8 },
     Active { confirmed: u8, frames: u8 },
@@ -693,6 +703,228 @@ fn classify_drm_connectors<'a>(connectors: impl IntoIterator<Item = DrmConnector
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const DRM_MODE_ROTATE_0: u64 = 1;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const DRM_MODE_ROTATE_90: u64 = 2;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const DRM_MODE_ROTATE_270: u64 = 8;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const MAX_PLANES_JSON_BYTES: usize = 64 * 1024;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const MAX_PLANES_RECORDS: usize = 256;
+
+/// Single plane record emitted by the read-only `libexec/odin3-planes` helper.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, serde::Deserialize)]
+struct OdinPlaneJson {
+    #[serde(rename = "type")]
+    kind: String,
+    crtc: u32,
+    fb: u32,
+    stable: bool,
+    rotation_mask: u64,
+    destination: [u32; 2],
+    #[serde(default)]
+    panel_crtc: u32,
+    #[serde(default)]
+    buffer: Option<[u32; 2]>,
+}
+
+/// Target-independent input to live DRM direct-scanout classification.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanoutProbeInput<'a> {
+    VirtualOutput,
+    Json(&'a [u8]),
+    TimedOut,
+    Unavailable,
+}
+
+/// Parse bounded NDJSON (or JSON array) output from `libexec/odin3-planes` into a
+/// read-only direct-scanout classification.
+///
+/// On Odin 3 under Sway Vulkan (`--lab-on`):
+/// - Hardware direct scanout: single stable primary plane on the internal portrait panel
+///   CRTC with quarter-turn DPU rotation (`rotation_mask` 8 = 270° or 2 = 90°),
+///   landscape client buffer `[1920, 1080]` scanned onto portrait destination `[1080, 1920]`,
+///   and no active overlay plane.
+/// - GPU composite: stable primary plane at `rotation_mask == 1` (`0°`) with matching
+///   `buffer == destination` (e.g. `[1080, 1920]`), or an active overlay plane on the CRTC.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_drm_scanout_json(raw: &[u8]) -> DirectScanoutStatus {
+    if raw.is_empty() || raw.len() > MAX_PLANES_JSON_BYTES {
+        return DirectScanoutStatus::Unavailable;
+    }
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return DirectScanoutStatus::Unavailable;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return DirectScanoutStatus::Unavailable;
+    }
+
+    let planes: Vec<OdinPlaneJson> = if trimmed.starts_with('[') {
+        let Ok(parsed) = serde_json::from_str::<Vec<OdinPlaneJson>>(trimmed) else {
+            return DirectScanoutStatus::Unavailable;
+        };
+        if parsed.len() > MAX_PLANES_RECORDS {
+            return DirectScanoutStatus::Unavailable;
+        }
+        parsed
+    } else {
+        let mut parsed = Vec::new();
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if parsed.len() >= MAX_PLANES_RECORDS {
+                return DirectScanoutStatus::Unavailable;
+            }
+            let Ok(record) = serde_json::from_str::<OdinPlaneJson>(line) else {
+                return DirectScanoutStatus::Unavailable;
+            };
+            parsed.push(record);
+        }
+        parsed
+    };
+
+    let active: Vec<&OdinPlaneJson> = planes.iter().filter(|p| p.crtc != 0 && p.fb != 0).collect();
+    if active.is_empty() {
+        return DirectScanoutStatus::Unavailable;
+    }
+
+    let mut panel_crtc: u32 = 0;
+    for plane in &active {
+        if plane.panel_crtc != 0 {
+            if panel_crtc != 0 && panel_crtc != plane.panel_crtc {
+                return DirectScanoutStatus::Unavailable;
+            }
+            panel_crtc = plane.panel_crtc;
+        }
+    }
+
+    let target_crtc = if panel_crtc != 0 {
+        panel_crtc
+    } else {
+        let first = active[0].crtc;
+        if active.iter().any(|p| p.crtc != first) {
+            return DirectScanoutStatus::Unconfirmed;
+        }
+        first
+    };
+
+    let mut primaries: Vec<&OdinPlaneJson> = Vec::new();
+    let mut has_overlay = false;
+    for plane in active.into_iter().filter(|p| p.crtc == target_crtc) {
+        match plane.kind.trim().to_ascii_lowercase().as_str() {
+            "primary" => primaries.push(plane),
+            "overlay" => has_overlay = true,
+            "cursor" => {}
+            _ => {}
+        }
+    }
+
+    if primaries.is_empty() {
+        return DirectScanoutStatus::Unavailable;
+    }
+    if primaries.len() > 1 {
+        return DirectScanoutStatus::Unconfirmed;
+    }
+
+    let primary = primaries[0];
+    if !primary.stable {
+        return DirectScanoutStatus::Unconfirmed;
+    }
+    let Some(buffer) = primary.buffer else {
+        return DirectScanoutStatus::Unconfirmed;
+    };
+    let [bw, bh] = buffer;
+    let [dw, dh] = primary.destination;
+    if bw == 0 || bh == 0 || dw == 0 || dh == 0 {
+        return DirectScanoutStatus::Unconfirmed;
+    }
+
+    let rotated_quarter_turn = matches!(primary.rotation_mask, DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270);
+    if !has_overlay && rotated_quarter_turn && bw == dh && bh == dw && bw != bh {
+        return DirectScanoutStatus::HardwareDirect {
+            rotation_mask: primary.rotation_mask,
+            buffer,
+            destination: primary.destination,
+        };
+    }
+
+    if has_overlay || (primary.rotation_mask == DRM_MODE_ROTATE_0 && buffer == primary.destination) {
+        return DirectScanoutStatus::GpuComposite { buffer };
+    }
+
+    DirectScanoutStatus::Unconfirmed
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn classify_drm_scanout_probe(input: ScanoutProbeInput<'_>) -> DirectScanoutStatus {
+    match input {
+        ScanoutProbeInput::VirtualOutput => DirectScanoutStatus::VirtualOutput,
+        ScanoutProbeInput::Json(raw) => parse_drm_scanout_json(raw),
+        ScanoutProbeInput::TimedOut | ScanoutProbeInput::Unavailable => {
+            DirectScanoutStatus::Unavailable
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn classify_live_planes_probe(
+    probe: &crate::odin_sway::drm_probe::LiveScanoutProbe,
+) -> DirectScanoutStatus {
+    use crate::odin_sway::drm_probe::LiveScanoutProbe;
+    match probe {
+        LiveScanoutProbe::VirtualOutput => classify_drm_scanout_probe(ScanoutProbeInput::VirtualOutput),
+        LiveScanoutProbe::Snapshot(raw) => classify_drm_scanout_probe(ScanoutProbeInput::Json(raw)),
+        LiveScanoutProbe::TimedOut => classify_drm_scanout_probe(ScanoutProbeInput::TimedOut),
+        LiveScanoutProbe::Unavailable => classify_drm_scanout_probe(ScanoutProbeInput::Unavailable),
+    }
+}
+
+/// Reconcile live read-only DRM plane status with Sway feedback and display topology.
+/// Virtual sessions always report virtual output and never claim hardware direct scanout.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn merge_scanout_status(
+    drm: DirectScanoutStatus,
+    sway: Option<DirectScanoutStatus>,
+    topology: &DisplayTopology,
+) -> DirectScanoutStatus {
+    if matches!(topology, DisplayTopology::Virtual)
+        || matches!(drm, DirectScanoutStatus::VirtualOutput)
+    {
+        return match sway {
+            Some(DirectScanoutStatus::Virtual(frames)) => DirectScanoutStatus::Virtual(frames),
+            _ => DirectScanoutStatus::VirtualOutput,
+        };
+    }
+    if let Some(DirectScanoutStatus::Virtual(frames)) = sway {
+        return DirectScanoutStatus::Virtual(frames);
+    }
+    match drm {
+        DirectScanoutStatus::HardwareDirect { .. } => drm,
+        DirectScanoutStatus::GpuComposite { .. } => match sway {
+            // While QAM is open as an overlay, live DRM sees the composited frame;
+            // keep Sway's pre-menu direct-scanout proof if present, else report GPU composite.
+            Some(s @ (DirectScanoutStatus::Active { .. } | DirectScanoutStatus::Partial { .. })) => s,
+            _ => drm,
+        },
+        DirectScanoutStatus::Unconfirmed => match sway {
+            Some(
+                s @ (DirectScanoutStatus::Active { .. }
+                | DirectScanoutStatus::Partial { .. }
+                | DirectScanoutStatus::Composited { .. }),
+            ) => s,
+            _ => drm,
+        },
+        _ => sway.unwrap_or(drm),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn scanout_from_counts(frames: u8, confirmed: u8) -> DirectScanoutStatus {
     if frames == 0 {
         DirectScanoutStatus::NoRecentFrames
@@ -941,9 +1173,33 @@ pub(super) fn compositor_label(kind: CompositorKind) -> &'static str {
     }
 }
 
-pub(super) fn format_compositor_summary(compositor: CompositorKind, scanout: DirectScanoutStatus) -> String {
-    let comp = compositor_label(compositor);
-    let scan = match scanout {
+fn rotation_degrees_label(rotation_mask: u64) -> Option<&'static str> {
+    match rotation_mask {
+        1 => Some("0°"),
+        2 => Some("90°"),
+        4 => Some("180°"),
+        8 => Some("270°"),
+        _ => None,
+    }
+}
+
+pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
+    match scanout {
+        DirectScanoutStatus::HardwareDirect {
+            rotation_mask,
+            buffer: [bw, bh],
+            destination: [dw, dh],
+        } => {
+            let label = t!("Hardware direct scanout");
+            match rotation_degrees_label(rotation_mask) {
+                Some(deg) => format!("{label} · {bw}×{bh} → {dw}×{dh} ({deg})"),
+                None => format!("{label} · {bw}×{bh} → {dw}×{dh}"),
+            }
+        }
+        DirectScanoutStatus::GpuComposite { buffer: [bw, bh] } => {
+            format!("{} · {bw}×{bh}", t!("GPU composite"))
+        }
+        DirectScanoutStatus::VirtualOutput => t!("Virtual output").to_owned(),
         DirectScanoutStatus::Active { confirmed, frames } => {
             t!("Direct scanout ({confirmed}/{frames})", confirmed = confirmed, frames = frames)
         }
@@ -957,7 +1213,13 @@ pub(super) fn format_compositor_summary(compositor: CompositorKind, scanout: Dir
         DirectScanoutStatus::NoRecentFrames => t!("No recent frames").to_owned(),
         DirectScanoutStatus::Virtual(frames) => t!("Virtual ({frames} frames)", frames = frames),
         DirectScanoutStatus::Unavailable => t!("Scanout unavailable").to_owned(),
-    };
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn format_compositor_summary(compositor: CompositorKind, scanout: DirectScanoutStatus) -> String {
+    let comp = compositor_label(compositor);
+    let scan = format_scanout_summary(scanout);
     format!("{comp} · {scan}")
 }
 
@@ -1246,9 +1508,16 @@ impl Panel {
         self.abort_pending();
         let (tx, rx) = oneshot::channel();
         let task = frame.app._rt.spawn(async move {
-            let snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated))
+            #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
+            let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated))
                 .await
                 .unwrap_or_default();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !isolated {
+                let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
+                let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
+                snap.scanout = classify_live_planes_probe(&probe);
+            }
             if tx.send(snap).is_ok() {
                 ctx.request_repaint();
             }
@@ -1292,6 +1561,7 @@ impl Panel {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            let mut sway_scanout = None;
             if let Some(summary) = live.sway_summary {
                 view.display = merge_sway_display(
                     view.display,
@@ -1303,16 +1573,17 @@ impl Panel {
                     summary.hdr,
                 );
                 if let Some(sv) = summary.view {
-                    view.scanout = match sv {
+                    sway_scanout = Some(match sv {
                         crate::odin_sway::feedback::View::NoFrames => DirectScanoutStatus::NoRecentFrames,
                         crate::odin_sway::feedback::View::Virtual(n) => DirectScanoutStatus::Virtual(n),
                         crate::odin_sway::feedback::View::Incomplete => DirectScanoutStatus::Unconfirmed,
                         crate::odin_sway::feedback::View::Output { frames, confirmed } => {
                             scanout_from_counts(frames, confirmed)
                         }
-                    };
+                    });
                 }
             }
+            view.scanout = merge_scanout_status(view.scanout, sway_scanout, &view.display.topology);
             if let Some(report) = live.color_report {
                 view.display = merge_hdr_capability(view.display, report.hdr_metadata_property);
             }
@@ -1324,14 +1595,16 @@ impl Panel {
         let battery_text = format_battery_summary(&view.battery);
         let thermal_text = format_thermals_summary(&view.thermals);
         let display_text = format_display_summary(&view.display);
-        let compositor_text = format_compositor_summary(view.compositor, view.scanout);
+        let compositor_text = compositor_label(view.compositor);
+        let scanout_text = format_scanout_summary(view.scanout);
         let decky_text = format_decky_summary(view.decky);
 
         let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
         status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), &battery_text, battery_warn);
         status_row(rows, "perf-thermals", icons::FIRE, t!("Thermals"), &thermal_text, false);
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
-        status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), &compositor_text, false);
+        status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
+        status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
 
         let refresh_badge = if self.lifecycle == Lifecycle::Refreshing {
@@ -2213,6 +2486,168 @@ POWER_SUPPLY_HEALTH=Good";
         assert_eq!(
             panel.next_repaint_delay(now, false, true, true),
             None
+        );
+    }
+
+    #[test]
+    fn drm_scanout_json_distinguishes_odin3_direct_scanout_and_gpu_composite() {
+        // Real Odin 3 Sway Vulkan --lab-on direct scanout snapshot (rotation_mask 8 = 270°, 1920x1080 -> 1080x1920).
+        let direct_ndjson = br#"{"t_ns":123456,"plane":42,"type":"primary","crtc":118,"fb":201,"stable":true,"rotation_mask":8,"source_xywh":[0.0,0.0,1920.0,1080.0],"destination":[1080,1920],"origin":[0,0],"panel_crtc":118,"zpos":0,"alpha":65535,"pixel_blend_mode":0,"buffer":[1920,1080],"fourcc":"XR24","modifier":"0x0","qcom_compressed":false}"#;
+        let direct = classify_drm_scanout_probe(ScanoutProbeInput::Json(direct_ndjson));
+        assert_eq!(
+            direct,
+            DirectScanoutStatus::HardwareDirect {
+                rotation_mask: 8,
+                buffer: [1920, 1080],
+                destination: [1080, 1920],
+            }
+        );
+        let formatted = format_scanout_summary(direct);
+        assert!(formatted.contains(t!("Hardware direct scanout")), "{formatted}");
+        assert!(formatted.contains("1920×1080"), "{formatted}");
+        assert!(formatted.contains("1080×1920"), "{formatted}");
+        assert!(formatted.contains("270°"), "{formatted}");
+
+        // --reverse panel orientation (rotation_mask 2 = 90°) also classifies as hardware direct scanout.
+        let reverse_ndjson = br#"{"plane":42,"type":"primary","crtc":118,"fb":202,"stable":true,"rotation_mask":2,"destination":[1080,1920],"panel_crtc":118,"buffer":[1920,1080]}"#;
+        let reverse = parse_drm_scanout_json(reverse_ndjson);
+        assert_eq!(
+            reverse,
+            DirectScanoutStatus::HardwareDirect {
+                rotation_mask: 2,
+                buffer: [1920, 1080],
+                destination: [1080, 1920],
+            }
+        );
+        assert!(format_scanout_summary(reverse).contains("90°"));
+
+        // GPU composition snapshot (rotation_mask 1 = 0°, portrait 1080x1920 compositor framebuffer).
+        let composite_ndjson = br#"{"t_ns":123457,"plane":42,"type":"primary","crtc":118,"fb":205,"stable":true,"rotation_mask":1,"destination":[1080,1920],"panel_crtc":118,"buffer":[1080,1920],"fourcc":"XR24","qcom_compressed":true}"#;
+        let composite = classify_drm_scanout_probe(ScanoutProbeInput::Json(composite_ndjson));
+        assert_eq!(composite, DirectScanoutStatus::GpuComposite { buffer: [1080, 1920] });
+        let formatted = format_scanout_summary(composite);
+        assert!(formatted.contains(t!("GPU composite")), "{formatted}");
+        assert!(formatted.contains("1080×1920"), "{formatted}");
+
+        // Active overlay plane on the same CRTC downgrades from single-plane direct scanout to GPU composite.
+        let with_overlay = concat!(
+            r#"{"plane":42,"type":"primary","crtc":118,"fb":201,"stable":true,"rotation_mask":8,"destination":[1080,1920],"panel_crtc":118,"buffer":[1920,1080]}"#,
+            "\n",
+            r#"{"plane":48,"type":"overlay","crtc":118,"fb":210,"stable":true,"rotation_mask":1,"destination":[360,1920],"panel_crtc":118,"buffer":[360,1920]}"#,
+        );
+        assert_eq!(
+            parse_drm_scanout_json(with_overlay.as_bytes()),
+            DirectScanoutStatus::GpuComposite { buffer: [1920, 1080] }
+        );
+
+        // Multi-CRTC dual display: panel_crtc filters out external CRTC planes cleanly.
+        let dual_crtc = concat!(
+            r#"{"plane":42,"type":"primary","crtc":118,"fb":201,"stable":true,"rotation_mask":8,"destination":[1080,1920],"panel_crtc":118,"buffer":[1920,1080]}"#,
+            "\n",
+            r#"{"plane":60,"type":"primary","crtc":122,"fb":300,"stable":true,"rotation_mask":1,"destination":[3840,2160],"panel_crtc":118,"buffer":[3840,2160]}"#,
+        );
+        assert_eq!(
+            parse_drm_scanout_json(dual_crtc.as_bytes()),
+            DirectScanoutStatus::HardwareDirect {
+                rotation_mask: 8,
+                buffer: [1920, 1080],
+                destination: [1080, 1920],
+            }
+        );
+
+        // JSON array format is also accepted.
+        let json_array = br#"[{"plane":42,"type":"primary","crtc":118,"fb":201,"stable":true,"rotation_mask":1,"destination":[1080,1920],"panel_crtc":118,"buffer":[1080,1920]}]"#;
+        assert_eq!(
+            parse_drm_scanout_json(json_array),
+            DirectScanoutStatus::GpuComposite { buffer: [1080, 1920] }
+        );
+    }
+
+    #[test]
+    fn drm_scanout_json_handles_unstable_virtual_malformed_oversized_and_timeouts() {
+        // Unstable plane read or null buffer reports Unconfirmed, never direct scanout.
+        let unstable = br#"{"plane":42,"type":"primary","crtc":118,"fb":201,"stable":false,"rotation_mask":8,"destination":[1080,1920],"panel_crtc":118,"buffer":null}"#;
+        assert_eq!(parse_drm_scanout_json(unstable), DirectScanoutStatus::Unconfirmed);
+
+        let null_buf = br#"{"plane":42,"type":"primary","crtc":118,"fb":201,"stable":true,"rotation_mask":8,"destination":[1080,1920],"panel_crtc":118,"buffer":null}"#;
+        assert_eq!(parse_drm_scanout_json(null_buf), DirectScanoutStatus::Unconfirmed);
+
+        // Virtual output, timeout, and unavailable probe outcomes stay distinct and fail safe.
+        assert_eq!(
+            classify_drm_scanout_probe(ScanoutProbeInput::VirtualOutput),
+            DirectScanoutStatus::VirtualOutput
+        );
+        assert_eq!(format_scanout_summary(DirectScanoutStatus::VirtualOutput), t!("Virtual output"));
+        assert_eq!(
+            classify_drm_scanout_probe(ScanoutProbeInput::TimedOut),
+            DirectScanoutStatus::Unavailable
+        );
+        assert_eq!(
+            classify_drm_scanout_probe(ScanoutProbeInput::Unavailable),
+            DirectScanoutStatus::Unavailable
+        );
+
+        // Malformed, truncated, empty, non-UTF-8, conflicting panel_crtc, and oversized payloads fail closed.
+        for bad in [
+            b"".as_slice(),
+            b"   \n\t ",
+            b"{truncated",
+            b"{\"plane\":42,\"type\":\"primary\"}",
+            b"\xff\xfe\x00",
+            b"{\"plane\":42,\"type\":\"primary\",\"crtc\":118,\"fb\":201,\"stable\":true,\"rotation_mask\":8,\"destination\":[1080,1920],\"panel_crtc\":118,\"buffer\":[1920,1080]}\n{\"plane\":43,\"type\":\"overlay\",\"crtc\":118,\"fb\":202,\"stable\":true,\"rotation_mask\":1,\"destination\":[1080,1920],\"panel_crtc\":119,\"buffer\":[1080,1920]}",
+        ] {
+            assert_eq!(parse_drm_scanout_json(bad), DirectScanoutStatus::Unavailable);
+        }
+
+        let oversized = vec![b' '; MAX_PLANES_JSON_BYTES + 1];
+        assert_eq!(parse_drm_scanout_json(&oversized), DirectScanoutStatus::Unavailable);
+    }
+
+    #[test]
+    fn merge_scanout_status_reconciles_drm_sway_and_virtual_outputs() {
+        let hw = DirectScanoutStatus::HardwareDirect {
+            rotation_mask: 8,
+            buffer: [1920, 1080],
+            destination: [1080, 1920],
+        };
+        let gpu = DirectScanoutStatus::GpuComposite { buffer: [1080, 1920] };
+        let sway_active = DirectScanoutStatus::Active { confirmed: 60, frames: 60 };
+        let internal = DisplayTopology::Internal { refresh_mhz: Some(120_000) };
+
+        // Virtual topology never falsely reports hardware direct scanout.
+        assert_eq!(
+            merge_scanout_status(hw, None, &DisplayTopology::Virtual),
+            DirectScanoutStatus::VirtualOutput
+        );
+        assert_eq!(
+            merge_scanout_status(hw, Some(DirectScanoutStatus::Virtual(30)), &DisplayTopology::Virtual),
+            DirectScanoutStatus::Virtual(30)
+        );
+        assert_eq!(
+            merge_scanout_status(DirectScanoutStatus::VirtualOutput, None, &internal),
+            DirectScanoutStatus::VirtualOutput
+        );
+
+        // Live hardware direct scanout takes priority on a physical panel.
+        assert_eq!(merge_scanout_status(hw, Some(sway_active), &internal), hw);
+
+        // Live GPU composite is shown when Sway has no active direct-scanout proof,
+        // while preserving pre-menu Sway direct-scanout proof while QAM is open.
+        assert_eq!(merge_scanout_status(gpu, None, &internal), gpu);
+        assert_eq!(
+            merge_scanout_status(gpu, Some(DirectScanoutStatus::NoRecentFrames), &internal),
+            gpu
+        );
+        assert_eq!(merge_scanout_status(gpu, Some(sway_active), &internal), sway_active);
+
+        // Unavailable DRM probe falls back cleanly to Sway feedback or Unavailable.
+        assert_eq!(
+            merge_scanout_status(DirectScanoutStatus::Unavailable, Some(sway_active), &internal),
+            sway_active
+        );
+        assert_eq!(
+            merge_scanout_status(DirectScanoutStatus::Unavailable, None, &internal),
+            DirectScanoutStatus::Unavailable
         );
     }
 }
