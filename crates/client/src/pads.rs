@@ -27,6 +27,7 @@ pub mod action_layers;
 pub mod emulation;
 pub mod reorder;
 pub mod templates;
+pub mod chords;
 
 use model::AppId;
 use std::collections::BTreeMap;
