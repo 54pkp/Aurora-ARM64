@@ -231,6 +231,143 @@ mod tests {
         drop(send);
         assert_eq!(receipt.status(), Status::Unconfirmed);
     }
+
+    #[test]
+    fn may_invite_and_friend_list_enforce_block_and_ignore_boundaries() {
+        use model::Relationship;
+        assert!(may_invite(10, 10, 20, Some(Relationship::Friend)));
+        for rel in [
+            None,
+            Some(Relationship::Blocked),
+            Some(Relationship::Ignored),
+            Some(Relationship::RequestRecipient),
+            Some(Relationship::RequestInitiator),
+        ] {
+            assert!(!may_invite(10, 10, 20, rel));
+        }
+        assert!(!may_invite(10, 10, 10, Some(Relationship::Friend)));
+        assert!(!may_invite(10, 99, 20, Some(Relationship::Friend)));
+        assert!(!may_invite(0, 0, 20, Some(Relationship::Friend)));
+
+        let mut state = crate::State::default();
+        state.steam_id = 10;
+        state.friends.insert(20, Relationship::Friend);
+        state.friends.insert(21, Relationship::Blocked);
+        state.friends.insert(22, Relationship::Ignored);
+        state.friends.insert(23, Relationship::RequestRecipient);
+        let ids: Vec<u64> = state.friend_list().into_iter().map(|p| p.steam_id).collect();
+        assert_eq!(ids, vec![20]);
+    }
+
+    #[test]
+    fn direct_chat_ordering_unread_count_and_reconnect_dedup() {
+        let mut state = crate::State::default();
+        state.steam_id = 10;
+        let msg = |from: u64, time: u64, text: &str| model::ChatMessage {
+            friend: 20,
+            from,
+            time,
+            text: text.into(),
+            invite: None,
+            group_invite: None,
+            media: Vec::new(),
+        };
+
+        // Out-of-order incoming messages sort chronologically and count unread once each.
+        state.apply(&Event::Message(msg(20, 200, "second")));
+        state.apply(&Event::Message(msg(20, 100, "first")));
+        // Own message does not increment unread.
+        state.apply(&Event::Message(msg(10, 250, "reply")));
+        // Exact duplicate replay on reconnect does not duplicate or inflate unread.
+        state.apply(&Event::Message(msg(20, 200, "second")));
+        assert_eq!(state.unread.get(&20).copied(), Some(2));
+        let texts: Vec<&str> = state.chats.get(&20).unwrap().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["first", "second", "reply"]);
+
+        // Reconnect history replay overlaps with existing messages and preserves newer live tail.
+        state.apply(&Event::Message(msg(20, 300, "live-after-history")));
+        assert_eq!(state.unread.get(&20).copied(), Some(3));
+        state.apply(&Event::History {
+            friend: 20,
+            messages: vec![msg(20, 100, "first"), msg(20, 200, "second"), msg(10, 250, "reply")],
+        });
+        let texts: Vec<&str> = state.chats.get(&20).unwrap().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["first", "second", "reply", "live-after-history"]);
+        assert_eq!(state.unread.get(&20).copied(), Some(3));
+    }
+
+    #[test]
+    fn group_chat_reconnect_dedup_and_mute_unread_boundary() {
+        let mut state = crate::State::default();
+        state.steam_id = 10;
+        state.apply(&Event::ChatGroups(vec![model::ChatGroup {
+            id: 50,
+            rooms: vec![
+                model::ChatRoomChannel { id: 1, time_last_ack: 90, unread_muted: false, ..Default::default() },
+                model::ChatRoomChannel { id: 2, time_last_ack: 90, unread_muted: true, ..Default::default() },
+            ],
+            ..Default::default()
+        }]));
+        let gmsg = |chat_id: u64, from: u64, time: u64, ordinal: u32, text: &str| model::GroupMessage {
+            group_id: 50,
+            chat_id,
+            from,
+            text: text.into(),
+            time,
+            ordinal,
+            invite: None,
+            group_invite: None,
+            deleted: false,
+            server_msg: None,
+            reactions: Vec::new(),
+            mentioned_me: false,
+            media: Vec::new(),
+        };
+
+        // Unmuted room counts distinct ordinals and suppresses reconnect duplicates.
+        state.apply(&Event::GroupMessage(gmsg(1, 20, 100, 2, "b")));
+        state.apply(&Event::GroupMessage(gmsg(1, 20, 100, 1, "a")));
+        state.apply(&Event::GroupMessage(gmsg(1, 20, 100, 2, "b")));
+        // Muted room suppresses unread count while still storing messages.
+        state.apply(&Event::GroupMessage(gmsg(2, 20, 100, 1, "muted")));
+
+        let ordered: Vec<&str> = state.group_messages.get(&(50, 1)).unwrap().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(ordered, vec!["a", "b"]);
+        assert_eq!(state.chat_groups.get(&50).unwrap().channel(1).unwrap().unread, 2);
+        assert_eq!(state.chat_groups.get(&50).unwrap().channel(2).unwrap().unread, 0);
+        assert_eq!(state.total_unread(), 2);
+
+        // Reconnect history replay keeps unique messages in ordinal order.
+        state.apply(&Event::GroupHistory {
+            group_id: 50,
+            chat_id: 1,
+            prepend: false,
+            more: false,
+            messages: vec![gmsg(1, 20, 100, 1, "a"), gmsg(1, 20, 100, 2, "b")],
+        });
+        assert_eq!(state.group_messages.get(&(50, 1)).unwrap().len(), 2);
+
+        // Marking channel read clears unread count and returns ack timestamp.
+        assert_eq!(state.mark_group_read(50, 1), Some(100));
+        assert_eq!(state.total_unread(), 0);
+    }
+
+    #[test]
+    fn closed_queue_and_offline_tracked_send_report_failure_without_hanging() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let closed = Client::from_sender(tx);
+        assert!(!closed.queue_chat_text(10, Command::SendMessage { to: 20, text: "hi".into() }));
+        assert!(!closed.queue_chat_text(0, Command::SendMessage { to: 20, text: "hi".into() }));
+
+        let woke = Arc::new(AtomicU8::new(0));
+        let woke_flag = woke.clone();
+        let receipt = closed.send_chat_tracked(10, Command::SendMessage { to: 20, text: "hi".into() }, move || {
+            woke_flag.fetch_add(1, Ordering::AcqRel);
+        });
+        assert_eq!(receipt.status(), Status::Unconfirmed);
+        assert_eq!(woke.load(Ordering::Acquire), 1);
+    }
 }
 
 #[test]

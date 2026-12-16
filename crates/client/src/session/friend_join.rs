@@ -128,5 +128,28 @@ mod tests {
             7,
             p.connect.as_deref().unwrap()
         ));
+        p.state = PersonaState::Invisible;
+        assert!(!valid_presence(
+            Some(&p),
+            31,
+            7,
+            p.connect.as_deref().unwrap()
+        ));
+        // Busy (DND) friend who is actively advertising a valid join target remains joinable when explicitly requested.
+        p.state = PersonaState::Busy;
+        assert!(valid_presence(
+            Some(&p),
+            31,
+            7,
+            p.connect.as_deref().unwrap()
+        ));
+        // Unsafe connect string with shell/extra flag injection is rejected.
+        p.connect = Some("+connect 1.2.3.4;rm -rf /".into());
+        assert!(!valid_presence(
+            Some(&p),
+            31,
+            7,
+            p.connect.as_deref().unwrap()
+        ));
     }
 }

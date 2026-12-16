@@ -22,7 +22,7 @@ impl Reads {
         *last = language.to_owned();
         // A poll without new unlocks produces no list. Don't cancel an open page for it.
         if !watch {
-            *floor.lock().unwrap() = ticket;
+            *floor.lock().unwrap_or_else(|e| e.into_inner()) = ticket;
         }
         let floor = floor.clone();
         let output = output.clone();
@@ -32,7 +32,7 @@ impl Reads {
                 _ => return,
             }
             // Serialize the decision with enqueue. No lock is held across a network call.
-            let mut latest = floor.lock().unwrap();
+            let mut latest = floor.lock().unwrap_or_else(|e| e.into_inner());
             if ticket >= *latest {
                 *latest = ticket;
                 output(event);
@@ -65,5 +65,52 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(reads.language(7).as_deref(), Some("schinese"));
         assert!(reads.language(9).is_none());
+    }
+
+    #[test]
+    fn cached_achievements_survive_offline_refresh_error_and_zero_list_is_safe() {
+        let mut state = crate::State::default();
+        let rows = vec![
+            model::Achievement {
+                name: "First".into(),
+                description: "Done".into(),
+                unlocked: true,
+                hidden: false,
+                ..Default::default()
+            },
+            model::Achievement {
+                name: "Secret".into(),
+                description: "Spoiler".into(),
+                unlocked: false,
+                hidden: true,
+                ..Default::default()
+            },
+        ];
+        state.apply(&Event::Achievements {
+            app_id: 570,
+            language: "english".into(),
+            result: Ok(rows.clone()),
+        });
+        assert_eq!(state.achievements.get(&570), Some(&(1, 2)));
+        assert!(!state.achievement_refresh_failed.contains(&570));
+
+        // Offline/network refresh failure keeps the cached achievement list readable.
+        state.apply(&Event::Achievements {
+            app_id: 570,
+            language: "english".into(),
+            result: Err("offline".into()),
+        });
+        assert!(state.achievement_refresh_failed.contains(&570));
+        assert_eq!(state.achievements.get(&570), Some(&(1, 2)));
+        assert!(matches!(state.achievement_list.get(&570), Some(Ok(list)) if list.len() == 2));
+
+        // Zero-achievement game records (0, 0) cleanly without errors.
+        state.apply(&Event::Achievements {
+            app_id: 730,
+            language: "english".into(),
+            result: Ok(Vec::new()),
+        });
+        assert_eq!(state.achievements.get(&730), Some(&(0, 0)));
+        assert!(matches!(state.achievement_list.get(&730), Some(Ok(list)) if list.is_empty()));
     }
 }
