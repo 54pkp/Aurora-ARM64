@@ -84,6 +84,7 @@ struct NewsSession {
     stale_wait: bool,
     post_anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
     pending_return_focus: Option<(SteamId, Id)>,
+    auto_started: Option<(SteamId, AppId)>,
 }
 
 impl NewsSession {
@@ -250,9 +251,13 @@ fn body(blocks: &[Block], reveal: bool) -> (String, bool) {
 
 fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
     let mut seen = std::collections::HashSet::new();
+    // Steam republishes one announcement under several feeds with distinct
+    // gids; show it once (same title and timestamp).
+    let mut same = std::collections::HashSet::new();
     list.iter().filter_map(move |news| {
         let gid = news.id.parse::<u64>().ok()?;
-        (gid != 0 && seen.insert(gid)).then_some((gid, news))
+        (gid != 0 && seen.insert(gid) && same.insert((news.title.trim().to_owned(), news.time)))
+            .then_some((gid, news))
     })
 }
 
@@ -344,6 +349,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
     }
     let first = y;
+    // Opening a game's headlines directly (game page "News") starts the read
+    // once on entry instead of showing a load failure before any request.
+    if let View::Headlines(app) = &view
+        && online
+        && session.in_flight.is_none()
+        && session.auto_started != Some((owner, *app))
+        && !f.app.state.hub.news.contains_key(app)
+    {
+        session.auto_started = Some((owner, *app));
+        session.start_request(owner, *app);
+        if !request(f, owner, *app) {
+            session.finish_request(owner, *app);
+        }
+    }
     // A pending read gets a single timeout wake only when it belongs to this
     // active (owner, app) and online session. Drawing the list never starts a read.
     let wait = if let View::Headlines(app) = &view

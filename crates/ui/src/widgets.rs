@@ -399,11 +399,6 @@ fn paint_contain_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture,
     egui::Image::from_texture(texture).paint_at(ui, target);
 }
 
-#[cfg(test)]
-fn decode_test_gif(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
-    decode_animation(bytes, |_, _| {})
-}
-
 // ---------- animated pictures (avatars, avatar frames) ----------
 
 /// Decoded APNG frames: Steam's animated avatar frames are APNGs, which

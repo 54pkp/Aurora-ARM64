@@ -2214,6 +2214,16 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     {
         bp.open(Page::Media(id), f.now);
     }
+    // Per-game news (Steam Deck's game page "News" entry) reuses the
+    // community news headline reader so offline/cache/error states match.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo
+        && id != 0
+        && let Some(owner) = super::identity::viewer(&f.app.state)
+        && place_btn(bp, ui, f, Id::unique(("bp-game-news", id)), icons::NOTE, t!("News"), Kind::Secondary, &mut x, &mut y)
+    {
+        bp.open(Page::CommunityNews(owner, community_news::View::Headlines(id)), f.now);
+    }
     y += 72.0 * s + 44.0 * s;
 
     if !f.app.demo {

@@ -83,6 +83,9 @@ pub fn calendar_date(unix: u64) -> (i64, u32, u32) {
 /// A unix time as a short date, e.g. "7 Oct 2026" (UTC, month names translated).
 pub fn date(unix: u64) -> String {
     let (y, m, d) = calendar_date(unix);
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        return format!("{y}年{m}月{d}日");
+    }
     let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"), t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
     format!("{d} {} {y}", months[(m - 1) as usize])
 }
