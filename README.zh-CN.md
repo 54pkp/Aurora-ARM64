@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-16 09:20（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-16 10:25（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》和《TUNIC》已在奥丁 3 上进入菜单，玩家确认两款游戏的手柄输入有效。**《讨鬼传 2》经授权交给官方 Steam 启动后卡在标题画面之前。现阶段建议保留原有启动入口。
 
@@ -22,11 +22,11 @@
 
 [构建 `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) 的 ARM64 测试有 1469 项通过，3 项忽略。新版在 120 Hz 内屏启动时，自动登录早于网络就绪而失败。手动重试一次后，Aurora 识别到 SD 卡 109 条安装记录、机身 13 条。卡上有一张原声带，游戏库的「已安装」显示 121 款游戏。
 
-**本轮实机结果**　首轮已冻结 86 个独立场景（58 通过、17 失败、8 受阻、3 观察）。第二轮在 Odin 3 真实 120 Hz 内屏上（独立 Sway 1.12，零 Gamescope、零 Steam、零 DSI 报错，基于 `7b2d13f`）对 17 项失败场景逐一复测，**目前已通过 13/17 项**（`A04`、`B03`、`C05`、`D02`、`D04`、`E02`、`E03`、`F02`、`H09`、`I02`、`K06`、`K07`、`P04`）。剩余 4 项待清零后进入完整回归：`L12`（原声带 `steamapps/music` 识别）、`K09`（Wine Cellar 0.1.7 默认启用已校验本机桥）、`D07`（退出云同步保护与重连旧请求失效）及 `D05`（《讨鬼传 2》标题画面，需用户单次明确确认官方 Steam 交接）。下表的 118 项按完整流程独立计数，不与局部复测混算。
+**本轮实机结果**　首轮已冻结 86 个独立场景（58 通过、17 失败、8 受阻、3 观察）。第二轮在 Odin 3 真实 120 Hz 内屏上（独立 Sway 1.12，零 Gamescope、零 Steam、零 DSI 报错）对 17 项失败场景逐一复测，**目前已通过 15/17 项**（`A04`、`B03`、`C05`、`D02`、`D04`、`E02`、`E03`、`F02`、`H09`、`I02`、`K06`、`K07`、`K09`、`L12`、`P04`），仅剩 `D07`（退出云同步保护与重连旧请求失效，修复已合入待交接流程复核）和 `D05`（《讨鬼传 2》标题画面，待用户单次明确确认官方 Steam 交接）。另在真实 120 Hz 内屏上（`fce6153` / `dfa2251`）：**机身 Windows x64 游戏《TUNIC》** 经 Proton 11.0 CachyOS (ARM64) + FEX 零官方 Steam/零 Gamescope 启动，顺利进入简体中文交互标题画面并干净退出返回详情页（聚焦「开始游戏」、零残留进程）；全新 QAM 性能与显示状态页（修复高通 `qcom-battmgr` 65.5 W 溢出错报后准确显示 `0.8 W`、CPU/GPU 实时温度、`120 Hz · SDR`、`Sway GLES2` 合成器识别、9 个本机 Decky 插件）、单游戏兼容层属性页（列出 Proton 10/11/ARM64 及 Wine Cellar `GE-Proton11-7-aarch64`）、QAM 音频输出/音量快控及 `F04` InputPlumber 只读陀螺仪诊断（`Active target: deck-uhid, xb360`）均已在实机验证。下表的 118 项按完整流程独立计数，不与局部复测混算。
 
-**开发构建**　[构建 `ed3ce74`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49651026859) 已双绿灯通过 `Linux ARM64`（6 分 19 秒）与 `Odin Sway rotation experiment` 工作流，整合 `L12` 原声带分离、`K09` Wine Cellar 默认本机桥、`D07` 重连云同步退出保护、`A04` 冷启动 DNS 自动重试、`A05` wlroots KMS 平面旋转重置与零警告 ARM64 编译。当前第二批整合进一步以零 ARM64 编译警告合入 13 项功能模块：独立 KWin Wayland 游戏模式与 `odin3-scanout-ab-v1` A/B 对照（`odin_kwin.rs`、`tools/odin3-kwin-ab.py`）、Sway A/B 报告排序器、《TUNIC》Proton/FEX 启动加固与可选 `AURORA_ARM_GUEST_STEAMCLIENT=1` PE 校验、Steam 家庭共享借用徽章与副本占用提示、Decky 分阶段安装/升级/回退、Decky 插件快捷方式桥、Wine Cellar 写入校验与活跃工具保护、带 SSH 保护的音频/亮度/无线快捷控制、跨插件包装器排序与自动 HDR 环境保护、更新器与 `launch-aurora` 回退加固、离线拼音与游戏内键盘边界修复，以及好友/直播/创意工坊/支持页重连清理。掌机上继续保留首轮基线 `7bc2aea`、官方游戏模式及原启动入口作为回退路径。
+**开发构建**　[构建 `733b39b`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49695756508) 已绿灯通过 `Linux ARM64` 工作流（9 分 15 秒，零编译警告）。最新推送 `dfa2251`（CI `49700737320` 运行中，本机交叉编译 0 警告并已部署实机验证）合入 `P05` 休眠唤醒零 DPMS 恢复、云存档冲突审核与覆盖前备份 UI、冷启动/唤醒后 NTP 未就绪前 TLS 时钟偏差有界重试、双盘移动/安装预检与下载重试 UX、手柄布局与 InputPlumber 诊断、Odin 3 `perf_status` 实机修复（`SWAYSOCK` 优先于 `XDG_SESSION_DESKTOP` 及 `qcom-battmgr` 功耗校正）与 13 组加固/单测。掌机上继续保留首轮基线 `7bc2aea`、官方游戏模式及原启动入口作为回退路径。
 
-**当前限制**　`L12`、`K09` 与 `D07` 尚待本地构建在掌机内屏复核确认，`D05` 需待用户明确同意单次官方 Steam 交接。Sway Vulkan 与 KWin Wayland 实体屏 A/B 对照、真实游戏直接扫描输出、《TUNIC》Steamworks 兼容、成就、联机及云存档冲突处理仍待清零后在完整回归中验收。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
+**当前限制**　`D05` 待用户单次明确确认官方 Steam 交接，`D07` 将在同次交接流程中复核。实机新观察到两处体验细节：《TUNIC》干净退出后出现误报窗口校验 toast（XWayland 标题为 `Secret Legend`）及顶部细条 Wine 标题栏。Sway Vulkan 与 KWin Wayland 实体屏 A/B 对照、真实游戏直接扫描输出、《TUNIC》Steamworks 兼容、成就、联机及云存档冲突处理仍待清零后在完整回归中验收。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
 
 <!-- odin3-progress:begin -->
 
@@ -60,16 +60,16 @@
 | [显示与原生直出](docs/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测) | 当前重点测试 Sway Vulkan。内屏硬件旋转实验中，普通横屏测试缓冲在菜单前 149/149 帧直出，打开时 0/105，关闭后恢复到 213/213 | 补齐 KWin 实体屏对照、真实游戏帧时间和功耗，再决定最终合成器 |
 | [自动 HDR 与补帧](docs/odin3-hdr.zh-CN.md) | Sway Vulkan 与 KWin 的虚拟输出均声明 PQ 输入支持。两者在 LSFG 与 SGSR 同时启用时均可打开插件并归还测试窗口焦点 | 同帧核对内屏 HDR 色彩、实际补帧和直接扫描输出 |
 | [账号与中文](docs/odin3-keyboard-research.zh-CN.md) | 早期构建已完成扫码登录。实机库内离线拼音输入 `nihao` 可选「你好」，能双向翻页，取消后续拼音会保留已提交文字 | 核对开机网络延迟下的自动登录和游戏输入 |
-| [游戏库与存储](docs/odin3-library.zh-CN.md) | 第二轮实体屏已验证存储页完整可用空间（`B03`：SD 卡 `145.7 GB` / 机身 `47.2 GB`）及机身 Btrfs 子卷可选（`I02`）。原声带 `steamapps/music` 识别（`L12`）已并入本批 | 在实体屏复核 `L12` 原声带计数与「浏览文件」行为 |
-| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 第二轮实体屏已验证《VVVVVV》经 FEX 原生 Wayland 独占 `1920×1080` 全屏且 Aurora 自动停放（`E02`），退出后自动回到详情并聚焦「开始游戏」、零残留进程（`E03`）；1×1 空窗口不再抢全屏黑屏（`D04`） | 验证《TUNIC》Proton 11 ARM64 + Steamworks 兼容及真实游戏直出 |
+| [游戏库与存储](docs/odin3-library.zh-CN.md) | 第二轮实体屏已验证存储页完整可用空间（`B03`：SD 卡 `145.7 GB` / 机身 `47.2 GB`）、机身 Btrfs 子卷可选（`I02`）及原声带 `steamapps/music` 识别（`L12`：SD 卡 `108 款游戏 · 1 个原声音轨`，已安装 `121`，《还愿》原声带详情仅显示「浏览文件」及真实音乐路径） | 验证双盘游戏移动及下载队列取消/续传 |
+| [游戏启动与兼容](docs/odin3-launch-check.zh-CN.md) | 第二轮实体屏已验证《VVVVVV》（SD 卡 FEX 原生 Wayland，`E02`/`E03`）与《TUNIC》（机身 Proton 11.0 CachyOS ARM64 + FEX，零官方 Steam）均进入可交互标题并干净退出、零残留进程；单游戏兼容页列出 Proton 10/11/ARM64 及 Wine Cellar `GE-Proton11-7-aarch64` | 修复《TUNIC》退出误报窗口校验 toast，并验证真实游戏直出 |
 | [官方 Steam 启动](crates/client/src/launch/steam_watch.rs) | 第二轮已验证交接确认框明确说明可能打开官方窗口与云同步、默认焦点在取消、单次有效（`D02`）；重连后旧退出请求失效保护（`D07`）已并入 | 实机复核 `D07` 退出保护，获单次确认后再测 `D05`《讨鬼传 2》 |
 | [Windows 游戏兼容组件](crates/steamclient/src/lib.rs) | Aurora 自研的 32 位和 64 位 Windows 组件在较早版本中各通过 33 项离线测试，常规 ARM64 包未包含这两份 DLL。新增[离线工具](tools/odin3-guest-pair.py)比对配对文件、架构与来源记录 | 核对宿主与逐游戏选择，再验证 Proton 下实际加载 |
-| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 第二轮实体屏已验证随附标准手柄模板中文标题（`F02`），并保留 InputPlumber 在《VVVVVV》与《TUNIC》中的手柄输入 | 热插拔、重映射、陀螺仪、触控、震动和焦点归还 |
-| [系统与休眠](docs/odin3-resume.zh-CN.md) | 第二轮实体屏已验证 `模式 · Odin 3 游戏模式`（`H09`）及「系统电源」菜单（`P04`：后退、睡眠、重新启动、关机，默认取消确认并如实说明锁定不可用原因） | 实机核对休眠唤醒与内屏 DSI 稳定性 |
+| [手柄与输入](docs/odin3-pad-progress.zh-CN.md) | 第二轮实体屏已验证随附标准手柄模板中文标题（`F02`）及 InputPlumber 只读陀螺仪诊断（`F04`：`Virtual target (Xbox 360) has no motion sensor · Active target: deck-uhid, xb360`），并保留《VVVVVV》与《TUNIC》手柄输入 | 热插拔、重映射、触控、震动和焦点归还 |
+| [系统与休眠](docs/odin3-resume.zh-CN.md) | 第二轮实体屏已验证 `模式 · Odin 3 游戏模式`（`H09`）、「系统电源」菜单（`P04`）、QAM 音频/音量快控及 QAM 性能与显示页（`0.8 W`、CPU/GPU 温度、`120 Hz · SDR`、`Sway GLES2`）；`P05` 零 DPMS 休眠恢复已合入 | 实机核对休眠唤醒与内屏 DSI 稳定性 |
 | [云存档](docs/odin3-cloud-chat.zh-CN.md) | 更换 SD 卡后，即使新卡同名存档与云端一致，也会复核原待传版本。查看待传列表不会启动上传 | 用两个库的隔离样本检查冲突处理和取消 |
 | [商店与社区](docs/odin3-core-coverage.zh-CN.md) | 第二轮实体屏已验证商店免费价格中文化（`C05`：显示「免费」、付费 DLC 金额与「已在库中」），以及多段拼音搜索与焦点恢复。好友、新闻和直播列表均可加载 | 核对断线重连、通知与完整聊天流程 |
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | 第二轮实体屏已验证拒绝后抑制重复弹窗与单次返回退出（`K06`），以及 `LSFG-VK + SGSR` 默认拒绝、`始终允许` 复用与「已保存的权限」逐项撤销后再次询问（`K07`）。`Odin3 NPU Power 0.1.1` 保持全程只读 | 验证插件安装/升级生命周期及未知第三方插件隔离 |
-| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | NPU Power 原界面只读显示动态温度和功耗；LSFG 获明确授权后渲染 `120.13 Hz` 实时面板。Wine Cellar 0.1.7 已校验本机桥（`K09`）已在本批改为默认启用（保留 `=0` 关闭开关） | 在实体屏复核 Wine Cellar 真实兼容工具状态（`K09`） |
+| [插件兼容性](docs/odin3-decky-compat.zh-CN.md) | 第二轮实体屏已验证 Wine Cellar 0.1.7（`K09`）：默认启用校验本机桥，默认拒绝，授权后实时列出 FEX 后端 4 个真实兼容层（`GE-Proton11-7-aarch64`、`GE-Proton9-10`、`GE-Proton10-34`、`Armada Proton 11.0`）并禁用写入；NPU Power 保持只读，LSFG 渲染 `120.13 Hz` | 验证其余 Armada 插件及未知第三方插件隔离 |
 
 更新[验收清单](docs/odin3-game-mode.zh-CN.md)后运行 `python tools/odin3-progress.py`，可同步生成中英文进度表。加上 `--check` 只检查两份表格，不修改文件。
 
