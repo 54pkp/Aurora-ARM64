@@ -26,6 +26,7 @@ mod inspection;
 pub mod action_layers;
 pub mod emulation;
 pub mod reorder;
+pub mod templates;
 
 use model::AppId;
 use std::collections::BTreeMap;

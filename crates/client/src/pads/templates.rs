@@ -1,0 +1,1455 @@
+//! Steam Deck Game Mode built-in controller templates and per-game local layout
+//! snapshots.
+//!
+//! Design invariants:
+//! - All 7 built-in templates provide complete `en` and `zh-CN` names,
+//!   descriptions, and structured input bindings.
+//! - Per-game template selections and customizations (`GameControllerLayout`)
+//!   are stored strictly in Aurora's own local metadata directory
+//!   (`controller_layouts.json`), never mutating Steam's `.vdf` files or
+//!   `userdata` directories.
+//! - Unknown or missing template identifiers safely fall back to
+//!   [`ControllerTemplateId::GamepadWithJoystickTrackpad`], while structurally
+//!   corrupt or out-of-range JSON payloads are rejected cleanly.
+
+use model::AppId;
+use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const LAYOUTS_FILENAME: &str = "controller_layouts.json";
+pub const MAX_LAYOUT_JSON_BYTES: usize = 512 * 1024;
+pub const MAX_CUSTOM_BINDINGS: usize = 64;
+pub const MAX_CUSTOM_NAME_CHARS: usize = 128;
+pub const MIN_SENSITIVITY_PERCENT: u16 = 10;
+pub const MAX_SENSITIVITY_PERCENT: u16 = 400;
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+fn is_zh_locale(locale: &str) -> bool {
+    let lower = locale.trim().to_ascii_lowercase();
+    lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_")
+}
+
+/// Steam Deck Game Mode built-in controller templates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerTemplateId {
+    #[default]
+    GamepadWithJoystickTrackpad,
+    GamepadWithMouseTrackpad,
+    GamepadWithCameraControls,
+    KeyboardWasdAndMouse,
+    WebBrowser,
+    NintendoFaceLayout,
+    OfficialGameDefault,
+}
+
+impl ControllerTemplateId {
+    pub const ALL: [Self; 7] = [
+        Self::GamepadWithJoystickTrackpad,
+        Self::GamepadWithMouseTrackpad,
+        Self::GamepadWithCameraControls,
+        Self::KeyboardWasdAndMouse,
+        Self::WebBrowser,
+        Self::NintendoFaceLayout,
+        Self::OfficialGameDefault,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GamepadWithJoystickTrackpad => "gamepad_with_joystick_trackpad",
+            Self::GamepadWithMouseTrackpad => "gamepad_with_mouse_trackpad",
+            Self::GamepadWithCameraControls => "gamepad_with_camera_controls",
+            Self::KeyboardWasdAndMouse => "keyboard_wasd_and_mouse",
+            Self::WebBrowser => "web_browser",
+            Self::NintendoFaceLayout => "nintendo_face_layout",
+            Self::OfficialGameDefault => "official_game_default",
+        }
+    }
+
+    /// Parse a template identifier from either its canonical `snake_case` name
+    /// or its Rust `PascalCase` variant name.
+    pub fn parse_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gamepad_with_joystick_trackpad" | "gamepadwithjoysticktrackpad" => {
+                Some(Self::GamepadWithJoystickTrackpad)
+            }
+            "gamepad_with_mouse_trackpad" | "gamepadwithmousetrackpad" => {
+                Some(Self::GamepadWithMouseTrackpad)
+            }
+            "gamepad_with_camera_controls" | "gamepadwithcameracontrols" => {
+                Some(Self::GamepadWithCameraControls)
+            }
+            "keyboard_wasd_and_mouse" | "keyboardwasdandmouse" => Some(Self::KeyboardWasdAndMouse),
+            "web_browser" | "webbrowser" => Some(Self::WebBrowser),
+            "nintendo_face_layout" | "nintendofacelayout" => Some(Self::NintendoFaceLayout),
+            "official_game_default" | "officialgamedefault" => Some(Self::OfficialGameDefault),
+            _ => None,
+        }
+    }
+
+    /// Parse a template identifier, safely falling back to
+    /// [`Self::GamepadWithJoystickTrackpad`] when the input is empty or unknown.
+    pub fn from_id_or_default(raw: &str) -> Self {
+        Self::parse_id(raw).unwrap_or(Self::GamepadWithJoystickTrackpad)
+    }
+
+    pub const fn name_en(self) -> &'static str {
+        match self {
+            Self::GamepadWithJoystickTrackpad => "Gamepad With Joystick Trackpad",
+            Self::GamepadWithMouseTrackpad => "Gamepad With Mouse Trackpad",
+            Self::GamepadWithCameraControls => "Gamepad With Camera Controls",
+            Self::KeyboardWasdAndMouse => "Keyboard (WASD) and Mouse",
+            Self::WebBrowser => "Web Browser",
+            Self::NintendoFaceLayout => "Nintendo Face Layout",
+            Self::OfficialGameDefault => "Official Game Default",
+        }
+    }
+
+    pub const fn name_zh_cn(self) -> &'static str {
+        match self {
+            Self::GamepadWithJoystickTrackpad => "带有摇杆触控板的游戏手柄",
+            Self::GamepadWithMouseTrackpad => "带有鼠标触控板的游戏手柄",
+            Self::GamepadWithCameraControls => "带有视角控制的游戏手柄",
+            Self::KeyboardWasdAndMouse => "键盘（WASD）与鼠标",
+            Self::WebBrowser => "网页浏览器",
+            Self::NintendoFaceLayout => "任天堂按键布局",
+            Self::OfficialGameDefault => "游戏官方默认布局",
+        }
+    }
+
+    pub fn name(self, locale: &str) -> &'static str {
+        if is_zh_locale(locale) {
+            self.name_zh_cn()
+        } else {
+            self.name_en()
+        }
+    }
+
+    pub const fn description_en(self) -> &'static str {
+        match self {
+            Self::GamepadWithJoystickTrackpad => {
+                "Standard dual-stick gamepad layout with the right trackpad acting as a virtual right joystick for camera control."
+            }
+            Self::GamepadWithMouseTrackpad => {
+                "Standard gamepad controls paired with a high-precision mouse trackpad and gyro fine aim for shooters and cursor-driven games."
+            }
+            Self::GamepadWithCameraControls => {
+                "Gamepad layout tuned for third-person and action games with right-stick and trackpad camera look plus gyro fine aim."
+            }
+            Self::KeyboardWasdAndMouse => {
+                "Maps the left stick to WASD movement, the right trackpad and stick to mouse look, and triggers to mouse clicks for PC-first games."
+            }
+            Self::WebBrowser => {
+                "Cursor navigation, smooth scrolling, and quick page shortcuts for browsing web pages and launcher overlays."
+            }
+            Self::NintendoFaceLayout => {
+                "Standard gamepad layout with A/B and X/Y face buttons swapped to match Nintendo Switch Pro and handheld button labels."
+            }
+            Self::OfficialGameDefault => {
+                "Defers to the game's native or developer-recommended controller bindings without applying Aurora template overrides."
+            }
+        }
+    }
+
+    pub const fn description_zh_cn(self) -> &'static str {
+        match self {
+            Self::GamepadWithJoystickTrackpad => {
+                "标准双摇杆手柄布局，右侧触控板模拟右摇杆用于视角控制。"
+            }
+            Self::GamepadWithMouseTrackpad => {
+                "标准手柄按键搭配高精度鼠标触控板与陀螺仪微调，适合射击及需要指针操作的游戏。"
+            }
+            Self::GamepadWithCameraControls => {
+                "面向第三人称与动作游戏优化的手柄布局，结合右摇杆与触控板视角控制及陀螺仪微调。"
+            }
+            Self::KeyboardWasdAndMouse => {
+                "将左摇杆映射为 WASD 移动、右触控板与右摇杆映射为鼠标视角、扳机映射为鼠标点击，适配键鼠优先的 PC 游戏。"
+            }
+            Self::WebBrowser => {
+                "提供指针导航、平滑滚轮与常用翻页快捷键，适合浏览网页与启动器内置界面。"
+            }
+            Self::NintendoFaceLayout => {
+                "标准手柄布局，并互换 A/B 与 X/Y 面板按键，以匹配任天堂 Switch Pro 与掌机按键习惯。"
+            }
+            Self::OfficialGameDefault => {
+                "遵循游戏原生或开发者推荐的默认手柄映射，不施加 Aurora 模板覆盖。"
+            }
+        }
+    }
+
+    pub fn description(self, locale: &str) -> &'static str {
+        if is_zh_locale(locale) {
+            self.description_zh_cn()
+        } else {
+            self.description_en()
+        }
+    }
+
+    /// Build the full built-in template definition including structured input bindings.
+    pub fn template(self) -> ControllerTemplate {
+        let bindings = match self {
+            Self::GamepadWithJoystickTrackpad => vec![
+                InputBinding::simple(InputSource::LeftStick, BindingMode::JoystickMove),
+                InputBinding::simple(InputSource::RightStick, BindingMode::JoystickCamera),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::DirectionalPad),
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::JoystickCamera,
+                    Some("right_stick_click"),
+                    Some(100),
+                ),
+                InputBinding::simple(InputSource::Dpad, BindingMode::DirectionalPad),
+                InputBinding::simple(InputSource::FaceButtons, BindingMode::StandardFaceButtons),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::ShoulderButtons),
+                InputBinding::simple(InputSource::Triggers, BindingMode::AnalogTriggers),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::GripModifiers),
+                InputBinding::simple(InputSource::Gyro, BindingMode::Disabled),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+            Self::GamepadWithMouseTrackpad => vec![
+                InputBinding::simple(InputSource::LeftStick, BindingMode::JoystickMove),
+                InputBinding::simple(InputSource::RightStick, BindingMode::JoystickCamera),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::ScrollWheel),
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::AsMouse,
+                    Some("mouse_left"),
+                    Some(120),
+                ),
+                InputBinding::simple(InputSource::Dpad, BindingMode::DirectionalPad),
+                InputBinding::simple(InputSource::FaceButtons, BindingMode::StandardFaceButtons),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::ShoulderButtons),
+                InputBinding::simple(InputSource::Triggers, BindingMode::AnalogTriggers),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::GripModifiers),
+                InputBinding::new(InputSource::Gyro, BindingMode::GyroAsMouse, None, Some(100)),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+            Self::GamepadWithCameraControls => vec![
+                InputBinding::simple(InputSource::LeftStick, BindingMode::JoystickMove),
+                InputBinding::new(
+                    InputSource::RightStick,
+                    BindingMode::JoystickCamera,
+                    Some("camera_reset"),
+                    Some(110),
+                ),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::DirectionalPad),
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::JoystickCamera,
+                    Some("camera_reset"),
+                    Some(115),
+                ),
+                InputBinding::simple(InputSource::Dpad, BindingMode::DirectionalPad),
+                InputBinding::simple(InputSource::FaceButtons, BindingMode::StandardFaceButtons),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::ShoulderButtons),
+                InputBinding::simple(InputSource::Triggers, BindingMode::AnalogTriggers),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::GripModifiers),
+                InputBinding::new(InputSource::Gyro, BindingMode::GyroAsJoystick, None, Some(90)),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+            Self::KeyboardWasdAndMouse => vec![
+                InputBinding::new(
+                    InputSource::LeftStick,
+                    BindingMode::WasdKeys,
+                    Some("left_shift"),
+                    None,
+                ),
+                InputBinding::new(InputSource::RightStick, BindingMode::AsMouse, None, Some(100)),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::ScrollWheel),
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::AsMouse,
+                    Some("mouse_left"),
+                    Some(125),
+                ),
+                InputBinding::simple(InputSource::Dpad, BindingMode::ArrowKeys),
+                InputBinding::new(
+                    InputSource::FaceButtons,
+                    BindingMode::KeyboardActions,
+                    Some("space_enter_esc_tab"),
+                    None,
+                ),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::MouseClicks),
+                InputBinding::simple(InputSource::Triggers, BindingMode::MouseClicks),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::GripModifiers),
+                InputBinding::simple(InputSource::Gyro, BindingMode::Disabled),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+            Self::WebBrowser => vec![
+                InputBinding::simple(InputSource::LeftStick, BindingMode::ScrollWheel),
+                InputBinding::new(InputSource::RightStick, BindingMode::AsMouse, None, Some(95)),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::ScrollWheel),
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::AsMouse,
+                    Some("mouse_left"),
+                    Some(110),
+                ),
+                InputBinding::simple(InputSource::Dpad, BindingMode::ArrowKeys),
+                InputBinding::new(
+                    InputSource::FaceButtons,
+                    BindingMode::BrowserShortcuts,
+                    Some("enter_back_tab_refresh"),
+                    None,
+                ),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::BrowserNavigation),
+                InputBinding::simple(InputSource::Triggers, BindingMode::MouseClicks),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::Disabled),
+                InputBinding::simple(InputSource::Gyro, BindingMode::Disabled),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+            Self::NintendoFaceLayout => vec![
+                InputBinding::simple(InputSource::LeftStick, BindingMode::JoystickMove),
+                InputBinding::simple(InputSource::RightStick, BindingMode::JoystickCamera),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::DirectionalPad),
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::JoystickCamera,
+                    Some("right_stick_click"),
+                    Some(100),
+                ),
+                InputBinding::simple(InputSource::Dpad, BindingMode::DirectionalPad),
+                InputBinding::simple(
+                    InputSource::FaceButtons,
+                    BindingMode::NintendoSwappedFaceButtons,
+                ),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::ShoulderButtons),
+                InputBinding::simple(InputSource::Triggers, BindingMode::AnalogTriggers),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::GripModifiers),
+                InputBinding::simple(InputSource::Gyro, BindingMode::Disabled),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+            Self::OfficialGameDefault => vec![
+                InputBinding::simple(InputSource::LeftStick, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::RightStick, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::LeftTrackpad, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::RightTrackpad, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::Dpad, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::FaceButtons, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::Bumpers, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::Triggers, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::BackGrip, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::Gyro, BindingMode::GameNativeDefault),
+                InputBinding::simple(InputSource::MenuButtons, BindingMode::SystemMenu),
+            ],
+        };
+
+        ControllerTemplate {
+            id: self,
+            name_en: self.name_en(),
+            name_zh_cn: self.name_zh_cn(),
+            description_en: self.description_en(),
+            description_zh_cn: self.description_zh_cn(),
+            nintendo_face_swap: matches!(self, Self::NintendoFaceLayout),
+            gyro_enabled: matches!(
+                self,
+                Self::GamepadWithMouseTrackpad | Self::GamepadWithCameraControls
+            ),
+            bindings,
+        }
+    }
+}
+
+/// Return all 7 built-in Steam Game Mode controller templates in canonical UI order.
+pub fn builtin_templates() -> Vec<ControllerTemplate> {
+    ControllerTemplateId::ALL.into_iter().map(ControllerTemplateId::template).collect()
+}
+
+/// Physical controller input groups modeled by Game Mode templates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    LeftStick,
+    RightStick,
+    LeftTrackpad,
+    RightTrackpad,
+    Dpad,
+    FaceButtons,
+    Bumpers,
+    Triggers,
+    BackGrip,
+    Gyro,
+    MenuButtons,
+}
+
+impl InputSource {
+    pub const ALL: [Self; 11] = [
+        Self::LeftStick,
+        Self::RightStick,
+        Self::LeftTrackpad,
+        Self::RightTrackpad,
+        Self::Dpad,
+        Self::FaceButtons,
+        Self::Bumpers,
+        Self::Triggers,
+        Self::BackGrip,
+        Self::Gyro,
+        Self::MenuButtons,
+    ];
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::LeftStick => "Left Stick",
+            Self::RightStick => "Right Stick",
+            Self::LeftTrackpad => "Left Trackpad",
+            Self::RightTrackpad => "Right Trackpad",
+            Self::Dpad => "D-Pad",
+            Self::FaceButtons => "Face Buttons",
+            Self::Bumpers => "Bumpers (L1/R1)",
+            Self::Triggers => "Triggers (L2/R2)",
+            Self::BackGrip => "Back Grip Buttons",
+            Self::Gyro => "Gyroscope",
+            Self::MenuButtons => "Menu & View Buttons",
+        }
+    }
+
+    pub const fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::LeftStick => "左摇杆",
+            Self::RightStick => "右摇杆",
+            Self::LeftTrackpad => "左触控板",
+            Self::RightTrackpad => "右触控板",
+            Self::Dpad => "十字键",
+            Self::FaceButtons => "面板按键",
+            Self::Bumpers => "肩键（L1/R1）",
+            Self::Triggers => "扳机键（L2/R2）",
+            Self::BackGrip => "背键",
+            Self::Gyro => "陀螺仪",
+            Self::MenuButtons => "菜单与视图键",
+        }
+    }
+
+    pub fn label(self, locale: &str) -> &'static str {
+        if is_zh_locale(locale) {
+            self.label_zh_cn()
+        } else {
+            self.label_en()
+        }
+    }
+}
+
+/// Logical behavior assigned to an [`InputSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingMode {
+    JoystickMove,
+    JoystickCamera,
+    AsMouse,
+    DirectionalPad,
+    WasdKeys,
+    ArrowKeys,
+    StandardFaceButtons,
+    NintendoSwappedFaceButtons,
+    KeyboardActions,
+    BrowserShortcuts,
+    BrowserNavigation,
+    MouseClicks,
+    ScrollWheel,
+    AnalogTriggers,
+    ShoulderButtons,
+    GripModifiers,
+    GyroAsMouse,
+    GyroAsJoystick,
+    SystemMenu,
+    GameNativeDefault,
+    Disabled,
+}
+
+/// One structured binding rule within a controller template or per-game override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputBinding {
+    pub source: InputSource,
+    pub mode: BindingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity_percent: Option<u16>,
+}
+
+impl InputBinding {
+    pub fn simple(source: InputSource, mode: BindingMode) -> Self {
+        Self {
+            source,
+            mode,
+            click_action: None,
+            sensitivity_percent: None,
+        }
+    }
+
+    pub fn new(
+        source: InputSource,
+        mode: BindingMode,
+        click_action: Option<&str>,
+        sensitivity_percent: Option<u16>,
+    ) -> Self {
+        Self {
+            source,
+            mode,
+            click_action: click_action.map(str::to_owned),
+            sensitivity_percent: sensitivity_percent.map(clamp_sensitivity),
+        }
+    }
+}
+
+/// Complete descriptor of a built-in Game Mode controller template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerTemplate {
+    pub id: ControllerTemplateId,
+    pub name_en: &'static str,
+    pub name_zh_cn: &'static str,
+    pub description_en: &'static str,
+    pub description_zh_cn: &'static str,
+    pub nintendo_face_swap: bool,
+    pub gyro_enabled: bool,
+    pub bindings: Vec<InputBinding>,
+}
+
+impl ControllerTemplate {
+    pub fn name(&self, locale: &str) -> &'static str {
+        if is_zh_locale(locale) {
+            self.name_zh_cn
+        } else {
+            self.name_en
+        }
+    }
+
+    pub fn description(&self, locale: &str) -> &'static str {
+        if is_zh_locale(locale) {
+            self.description_zh_cn
+        } else {
+            self.description_en
+        }
+    }
+
+    pub fn binding_for(&self, source: InputSource) -> Option<&InputBinding> {
+        self.bindings.iter().find(|binding| binding.source == source)
+    }
+}
+
+fn clamp_sensitivity(value: u16) -> u16 {
+    value.clamp(MIN_SENSITIVITY_PERCENT, MAX_SENSITIVITY_PERCENT)
+}
+
+fn validate_sensitivity(field: &'static str, value: Option<u16>) -> Result<(), LayoutIoError> {
+    if let Some(v) = value
+        && !(MIN_SENSITIVITY_PERCENT..=MAX_SENSITIVITY_PERCENT).contains(&v)
+    {
+        return Err(LayoutIoError::InvalidSensitivity { field, value: v });
+    }
+    Ok(())
+}
+
+fn sanitize_optional_label(raw: Option<String>) -> Option<String> {
+    raw.and_then(|text| {
+        let cleaned: String = text
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CUSTOM_NAME_CHARS)
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    })
+}
+
+fn deserialize_template_id_with_fallback<'de, D>(
+    deserializer: D,
+) -> Result<ControllerTemplateId, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct TemplateIdVisitor;
+
+    impl<'de> Visitor<'de> for TemplateIdVisitor {
+        type Value = ControllerTemplateId;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a controller template identifier string or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(ControllerTemplateId::GamepadWithJoystickTrackpad)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(ControllerTemplateId::GamepadWithJoystickTrackpad)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(ControllerTemplateId::from_id_or_default(value))
+        }
+    }
+
+    deserializer.deserialize_any(TemplateIdVisitor)
+}
+
+/// Errors returned during controller layout validation, JSON import/export, or local I/O.
+#[derive(Debug, thiserror::Error)]
+pub enum LayoutIoError {
+    #[error("controller layout payload too large ({size} bytes, max {max} bytes)")]
+    PayloadTooLarge { size: usize, max: usize },
+    #[error("invalid controller layout JSON: {0}")]
+    InvalidJson(String),
+    #[error("unsupported controller layout schema version {found} (max supported: {max_supported})")]
+    UnsupportedSchemaVersion { found: u32, max_supported: u32 },
+    #[error("controller layout requires a non-zero app_id")]
+    InvalidAppId,
+    #[error("too many binding overrides ({count}, max {max})")]
+    TooManyOverrides { count: usize, max: usize },
+    #[error("binding override source mismatch: key is {key:?} but binding specifies {binding_source:?}")]
+    MismatchedOverrideSource {
+        key: InputSource,
+        binding_source: InputSource,
+    },
+    #[error("sensitivity for `{field}` out of range ({value}, expected 10..=400)")]
+    InvalidSensitivity { field: &'static str, value: u16 },
+    #[error("map key app_id {key} does not match embedded layout app_id {embedded}")]
+    MismatchedAppId { key: AppId, embedded: AppId },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Per-game controller template selection and customization snapshot.
+///
+/// Stored strictly in Aurora's local metadata (`controller_layouts.json`) so
+/// Steam's own `.vdf` controller configurations are never mutated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameControllerLayout {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub app_id: AppId,
+    /// Selected built-in template. Unknown or missing template strings safely
+    /// fall back to [`ControllerTemplateId::GamepadWithJoystickTrackpad`].
+    #[serde(default, deserialize_with = "deserialize_template_id_with_fallback")]
+    pub template_id: ControllerTemplateId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub binding_overrides: BTreeMap<InputSource, InputBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nintendo_face_swap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gyro_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gyro_sensitivity_percent: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_sensitivity_percent: Option<u16>,
+}
+
+impl GameControllerLayout {
+    pub fn for_app(app_id: AppId, template_id: ControllerTemplateId) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            app_id,
+            template_id,
+            custom_name: None,
+            binding_overrides: BTreeMap::new(),
+            nintendo_face_swap: None,
+            gyro_enabled: None,
+            gyro_sensitivity_percent: None,
+            trackpad_sensitivity_percent: None,
+        }
+    }
+
+    /// Validate structural invariants for export/import.
+    pub fn validate(&self) -> Result<(), LayoutIoError> {
+        if self.schema_version == 0 || self.schema_version > SCHEMA_VERSION {
+            return Err(LayoutIoError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                max_supported: SCHEMA_VERSION,
+            });
+        }
+        if self.app_id == 0 {
+            return Err(LayoutIoError::InvalidAppId);
+        }
+        if self.binding_overrides.len() > MAX_CUSTOM_BINDINGS {
+            return Err(LayoutIoError::TooManyOverrides {
+                count: self.binding_overrides.len(),
+                max: MAX_CUSTOM_BINDINGS,
+            });
+        }
+        for (key, binding) in &self.binding_overrides {
+            if binding.source != *key {
+                return Err(LayoutIoError::MismatchedOverrideSource {
+                    key: *key,
+                    binding_source: binding.source,
+                });
+            }
+            validate_sensitivity("binding.sensitivity_percent", binding.sensitivity_percent)?;
+        }
+        validate_sensitivity("gyro_sensitivity_percent", self.gyro_sensitivity_percent)?;
+        validate_sensitivity("trackpad_sensitivity_percent", self.trackpad_sensitivity_percent)?;
+        Ok(())
+    }
+
+    /// Normalize user-editable text fields and clamp sensitivity values in place.
+    pub fn sanitize(&mut self) {
+        self.schema_version = SCHEMA_VERSION;
+        self.custom_name = sanitize_optional_label(self.custom_name.take());
+        self.gyro_sensitivity_percent = self.gyro_sensitivity_percent.map(clamp_sensitivity);
+        self.trackpad_sensitivity_percent =
+            self.trackpad_sensitivity_percent.map(clamp_sensitivity);
+        self.binding_overrides.retain(|key, binding| binding.source == *key);
+        for binding in self.binding_overrides.values_mut() {
+            binding.click_action = sanitize_optional_label(binding.click_action.take());
+            binding.sensitivity_percent = binding.sensitivity_percent.map(clamp_sensitivity);
+        }
+    }
+
+    /// Set or replace a per-source binding override on this game's layout.
+    pub fn set_binding_override(&mut self, mut binding: InputBinding) {
+        binding.click_action = sanitize_optional_label(binding.click_action.take());
+        binding.sensitivity_percent = binding.sensitivity_percent.map(clamp_sensitivity);
+        self.binding_overrides.insert(binding.source, binding);
+    }
+
+    /// Clear a per-source override so the base template binding takes effect again.
+    pub fn clear_binding_override(&mut self, source: InputSource) -> bool {
+        self.binding_overrides.remove(&source).is_some()
+    }
+
+    /// Clear all per-game customizations while keeping `app_id` and `template_id`.
+    pub fn reset_customizations(&mut self) {
+        self.custom_name = None;
+        self.binding_overrides.clear();
+        self.nintendo_face_swap = None;
+        self.gyro_enabled = None;
+        self.gyro_sensitivity_percent = None;
+        self.trackpad_sensitivity_percent = None;
+    }
+
+    /// Resolve effective bindings by merging `binding_overrides` onto the selected built-in template.
+    pub fn effective_bindings(&self) -> Vec<InputBinding> {
+        let mut resolved = self.template_id.template().bindings;
+        for (source, override_binding) in &self.binding_overrides {
+            if let Some(existing) = resolved.iter_mut().find(|b| b.source == *source) {
+                *existing = override_binding.clone();
+            } else {
+                resolved.push(override_binding.clone());
+            }
+        }
+        resolved
+    }
+
+    pub fn effective_nintendo_face_swap(&self) -> bool {
+        self.nintendo_face_swap
+            .unwrap_or_else(|| self.template_id.template().nintendo_face_swap)
+    }
+
+    pub fn effective_gyro_enabled(&self) -> bool {
+        self.gyro_enabled.unwrap_or_else(|| self.template_id.template().gyro_enabled)
+    }
+
+    /// Export this game's layout snapshot to validated pretty-printed JSON.
+    pub fn export_json(&self) -> Result<String, LayoutIoError> {
+        self.validate()?;
+        let mut clean = self.clone();
+        clean.sanitize();
+        serde_json::to_string_pretty(&clean)
+            .map_err(|err| LayoutIoError::InvalidJson(err.to_string()))
+    }
+
+    /// Import and validate a single-game layout snapshot from JSON.
+    ///
+    /// Unknown or missing `template_id` strings safely fall back to
+    /// [`ControllerTemplateId::GamepadWithJoystickTrackpad`]. Corrupt JSON,
+    /// invalid schema versions, `app_id == 0`, mismatched override keys, or
+    /// out-of-range sensitivities are rejected.
+    pub fn import_json(raw: &str) -> Result<Self, LayoutIoError> {
+        if raw.len() > MAX_LAYOUT_JSON_BYTES {
+            return Err(LayoutIoError::PayloadTooLarge {
+                size: raw.len(),
+                max: MAX_LAYOUT_JSON_BYTES,
+            });
+        }
+        let mut layout: Self = serde_json::from_str(raw)
+            .map_err(|err| LayoutIoError::InvalidJson(err.to_string()))?;
+        layout.validate()?;
+        layout.sanitize();
+        Ok(layout)
+    }
+
+    /// Import a layout JSON snapshot and bind it to `target_app_id`.
+    pub fn import_json_for_app(raw: &str, target_app_id: AppId) -> Result<Self, LayoutIoError> {
+        if target_app_id == 0 {
+            return Err(LayoutIoError::InvalidAppId);
+        }
+        let mut layout = Self::import_json(raw)?;
+        layout.app_id = target_app_id;
+        Ok(layout)
+    }
+}
+
+/// Local metadata store mapping each `AppId` to its isolated [`GameControllerLayout`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameControllerLayoutStore {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub games: BTreeMap<AppId, GameControllerLayout>,
+}
+
+impl Default for GameControllerLayoutStore {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            games: BTreeMap::new(),
+        }
+    }
+}
+
+impl GameControllerLayoutStore {
+    /// Return the stored layout for `app_id`, or a fresh default layout using
+    /// [`ControllerTemplateId::GamepadWithJoystickTrackpad`].
+    pub fn layout_for(&self, app_id: AppId) -> GameControllerLayout {
+        if app_id != 0
+            && let Some(existing) = self.games.get(&app_id)
+        {
+            return existing.clone();
+        }
+        GameControllerLayout::for_app(app_id, ControllerTemplateId::GamepadWithJoystickTrackpad)
+    }
+
+    pub fn get(&self, app_id: AppId) -> Option<&GameControllerLayout> {
+        (app_id != 0).then(|| self.games.get(&app_id)).flatten()
+    }
+
+    /// Insert or replace the layout for `layout.app_id`, isolated from all other games.
+    pub fn set_layout(&mut self, mut layout: GameControllerLayout) -> Result<(), LayoutIoError> {
+        layout.validate()?;
+        layout.sanitize();
+        self.games.insert(layout.app_id, layout);
+        Ok(())
+    }
+
+    /// Select a built-in template for `app_id`, resetting any previous template's
+    /// binding overrides so only the new template applies for this game.
+    pub fn select_template(
+        &mut self,
+        app_id: AppId,
+        template_id: ControllerTemplateId,
+    ) -> Result<&GameControllerLayout, LayoutIoError> {
+        if app_id == 0 {
+            return Err(LayoutIoError::InvalidAppId);
+        }
+        let layout = GameControllerLayout::for_app(app_id, template_id);
+        self.games.insert(app_id, layout);
+        Ok(self.games.get(&app_id).expect("just inserted"))
+    }
+
+    /// Apply a per-source binding override strictly to `app_id`.
+    pub fn set_binding_override(
+        &mut self,
+        app_id: AppId,
+        binding: InputBinding,
+    ) -> Result<(), LayoutIoError> {
+        if app_id == 0 {
+            return Err(LayoutIoError::InvalidAppId);
+        }
+        validate_sensitivity("binding.sensitivity_percent", binding.sensitivity_percent)?;
+        let entry = self.games.entry(app_id).or_insert_with(|| {
+            GameControllerLayout::for_app(app_id, ControllerTemplateId::GamepadWithJoystickTrackpad)
+        });
+        entry.set_binding_override(binding);
+        Ok(())
+    }
+
+    /// Remove a per-source binding override for `app_id`.
+    pub fn clear_binding_override(&mut self, app_id: AppId, source: InputSource) -> bool {
+        self.games
+            .get_mut(&app_id)
+            .is_some_and(|layout| layout.clear_binding_override(source))
+    }
+
+    /// Remove all saved template metadata for `app_id`, reverting it to the default template.
+    pub fn remove_layout(&mut self, app_id: AppId) -> Option<GameControllerLayout> {
+        self.games.remove(&app_id)
+    }
+
+    pub fn validate(&self) -> Result<(), LayoutIoError> {
+        if self.schema_version == 0 || self.schema_version > SCHEMA_VERSION {
+            return Err(LayoutIoError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                max_supported: SCHEMA_VERSION,
+            });
+        }
+        for (key, layout) in &self.games {
+            if *key == 0 {
+                return Err(LayoutIoError::InvalidAppId);
+            }
+            if layout.app_id != *key {
+                return Err(LayoutIoError::MismatchedAppId {
+                    key: *key,
+                    embedded: layout.app_id,
+                });
+            }
+            layout.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn sanitize(&mut self) {
+        self.schema_version = SCHEMA_VERSION;
+        self.games.retain(|app_id, layout| *app_id != 0 && layout.app_id == *app_id);
+        for layout in self.games.values_mut() {
+            layout.sanitize();
+        }
+    }
+
+    pub fn export_json(&self) -> Result<String, LayoutIoError> {
+        self.validate()?;
+        let mut clean = self.clone();
+        clean.sanitize();
+        serde_json::to_string_pretty(&clean)
+            .map_err(|err| LayoutIoError::InvalidJson(err.to_string()))
+    }
+
+    pub fn import_json(raw: &str) -> Result<Self, LayoutIoError> {
+        if raw.len() > MAX_LAYOUT_JSON_BYTES {
+            return Err(LayoutIoError::PayloadTooLarge {
+                size: raw.len(),
+                max: MAX_LAYOUT_JSON_BYTES,
+            });
+        }
+        let mut store: Self = serde_json::from_str(raw)
+            .map_err(|err| LayoutIoError::InvalidJson(err.to_string()))?;
+        store.validate()?;
+        store.sanitize();
+        Ok(store)
+    }
+}
+
+/// Outcome of loading [`GameControllerLayoutStore`] from Aurora's local metadata file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutLoadStatus {
+    Loaded,
+    Missing,
+    CorruptFallback,
+}
+
+/// Path to Aurora's local controller layout metadata file (never inside Steam's directories).
+pub fn default_store_path() -> PathBuf {
+    crate::store::config_dir().join(LAYOUTS_FILENAME)
+}
+
+/// Load the layout store from `path`, falling back cleanly to an empty default store on
+/// missing, symlinked, oversized, or corrupt files.
+pub fn load_store_from_path(path: &Path) -> (GameControllerLayoutStore, LayoutLoadStatus) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (GameControllerLayoutStore::default(), LayoutLoadStatus::Missing);
+        }
+        Err(err) => {
+            tracing::warn!("could not stat controller layouts at {}: {err}", path.display());
+            return (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback);
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            "refusing non-regular controller layouts file at {}, falling back to defaults",
+            path.display()
+        );
+        return (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!("could not open controller layouts at {}: {err}", path.display());
+            return (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback);
+        }
+    };
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    if let Err(err) = file.take((MAX_LAYOUT_JSON_BYTES as u64) + 1).read_to_end(&mut bytes) {
+        tracing::warn!("could not read controller layouts at {}: {err}", path.display());
+        return (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback);
+    }
+    if bytes.len() > MAX_LAYOUT_JSON_BYTES {
+        tracing::warn!(
+            "controller layouts at {} exceeded size limit, falling back to defaults",
+            path.display()
+        );
+        return (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback);
+    }
+    let raw = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(
+                "non-UTF-8 controller layouts at {} ({err}), falling back to defaults",
+                path.display()
+            );
+            return (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback);
+        }
+    };
+    match GameControllerLayoutStore::import_json(raw) {
+        Ok(store) => (store, LayoutLoadStatus::Loaded),
+        Err(err) => {
+            tracing::warn!(
+                "corrupt controller layouts at {} ({err}), falling back to defaults",
+                path.display()
+            );
+            (GameControllerLayoutStore::default(), LayoutLoadStatus::CorruptFallback)
+        }
+    }
+}
+
+fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{base_name}.{pid}-{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary file for controller layouts",
+    ))
+}
+
+/// Atomically persist `store` to `path` (unique temp file -> write -> fsync -> rename),
+/// refusing symlinks and never touching Steam VDF files.
+pub fn save_store_to_path(path: &Path, store: &GameControllerLayoutStore) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink controller layouts file",
+        ));
+    }
+
+    let mut payload = store
+        .export_json()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?
+        .into_bytes();
+    payload.push(b'\n');
+
+    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(LAYOUTS_FILENAME);
+    let (mut file, tmp) = open_unique_temp(dir, base_name)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn load_store() -> (GameControllerLayoutStore, LayoutLoadStatus) {
+    load_store_from_path(&default_store_path())
+}
+
+pub fn save_store(store: &GameControllerLayoutStore) -> std::io::Result<()> {
+    save_store_to_path(&default_store_path(), store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn all_seven_builtin_templates_are_defined_and_distinct() {
+        let templates = builtin_templates();
+        assert_eq!(templates.len(), 7);
+        assert_eq!(ControllerTemplateId::ALL.len(), 7);
+
+        let ids: BTreeSet<ControllerTemplateId> = templates.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 7);
+        assert!(ids.contains(&ControllerTemplateId::GamepadWithJoystickTrackpad));
+        assert!(ids.contains(&ControllerTemplateId::GamepadWithMouseTrackpad));
+        assert!(ids.contains(&ControllerTemplateId::GamepadWithCameraControls));
+        assert!(ids.contains(&ControllerTemplateId::KeyboardWasdAndMouse));
+        assert!(ids.contains(&ControllerTemplateId::WebBrowser));
+        assert!(ids.contains(&ControllerTemplateId::NintendoFaceLayout));
+        assert!(ids.contains(&ControllerTemplateId::OfficialGameDefault));
+
+        for template in &templates {
+            assert_eq!(
+                ControllerTemplateId::parse_id(template.id.as_str()),
+                Some(template.id),
+                "round-trip parse_id failed for {:?}",
+                template.id
+            );
+            assert!(
+                !template.bindings.is_empty(),
+                "template {:?} must define structured input bindings",
+                template.id
+            );
+            let sources: BTreeSet<InputSource> = template.bindings.iter().map(|b| b.source).collect();
+            assert_eq!(
+                sources.len(),
+                InputSource::ALL.len(),
+                "template {:?} must cover every InputSource without duplicates",
+                template.id
+            );
+            assert_eq!(sources.len(), template.bindings.len());
+        }
+
+        // Verify distinguishing characteristics of key templates.
+        let mouse_pad = ControllerTemplateId::GamepadWithMouseTrackpad.template();
+        assert_eq!(
+            mouse_pad.binding_for(InputSource::RightTrackpad).map(|b| b.mode),
+            Some(BindingMode::AsMouse)
+        );
+        assert!(mouse_pad.gyro_enabled);
+
+        let wasd = ControllerTemplateId::KeyboardWasdAndMouse.template();
+        assert_eq!(
+            wasd.binding_for(InputSource::LeftStick).map(|b| b.mode),
+            Some(BindingMode::WasdKeys)
+        );
+
+        let nintendo = ControllerTemplateId::NintendoFaceLayout.template();
+        assert!(nintendo.nintendo_face_swap);
+        assert_eq!(
+            nintendo.binding_for(InputSource::FaceButtons).map(|b| b.mode),
+            Some(BindingMode::NintendoSwappedFaceButtons)
+        );
+
+        let official = ControllerTemplateId::OfficialGameDefault.template();
+        assert_eq!(
+            official.binding_for(InputSource::LeftStick).map(|b| b.mode),
+            Some(BindingMode::GameNativeDefault)
+        );
+    }
+
+    #[test]
+    fn zh_cn_and_en_localization_is_complete_and_distinct() {
+        let mut en_names = BTreeSet::new();
+        let mut zh_names = BTreeSet::new();
+
+        for id in ControllerTemplateId::ALL {
+            let en_name = id.name("en-US");
+            let zh_name = id.name("zh-CN");
+            let en_desc = id.description("en");
+            let zh_desc = id.description("zh_CN");
+
+            assert!(!en_name.trim().is_empty(), "{id:?} missing en name");
+            assert!(!zh_name.trim().is_empty(), "{id:?} missing zh-CN name");
+            assert!(!en_desc.trim().is_empty(), "{id:?} missing en description");
+            assert!(!zh_desc.trim().is_empty(), "{id:?} missing zh-CN description");
+            assert_ne!(en_name, zh_name, "{id:?} zh-CN name must be localized");
+            assert_ne!(en_desc, zh_desc, "{id:?} zh-CN description must be localized");
+            assert!(
+                zh_name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{id:?} zh-CN name should contain Chinese characters: {zh_name}"
+            );
+            assert!(
+                zh_desc.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{id:?} zh-CN description should contain Chinese characters: {zh_desc}"
+            );
+
+            assert!(en_names.insert(en_name), "duplicate en template name: {en_name}");
+            assert!(zh_names.insert(zh_name), "duplicate zh-CN template name: {zh_name}");
+
+            let template = id.template();
+            assert_eq!(template.name("en"), en_name);
+            assert_eq!(template.name("zh-Hans"), zh_name);
+            assert_eq!(template.description("en"), en_desc);
+            assert_eq!(template.description("zh"), zh_desc);
+        }
+
+        for source in InputSource::ALL {
+            assert!(!source.label("en").trim().is_empty());
+            assert!(!source.label("zh-CN").trim().is_empty());
+            assert_ne!(source.label("en"), source.label("zh-CN"));
+        }
+    }
+
+    #[test]
+    fn per_game_override_isolation_prevents_cross_game_leakage() {
+        let mut store = GameControllerLayoutStore::default();
+        let game_a: AppId = 730;
+        let game_b: AppId = 1245620;
+        let game_c: AppId = 1091500;
+
+        store
+            .select_template(game_a, ControllerTemplateId::GamepadWithMouseTrackpad)
+            .expect("select template for game A");
+        store
+            .set_binding_override(
+                game_a,
+                InputBinding::new(
+                    InputSource::RightTrackpad,
+                    BindingMode::AsMouse,
+                    Some("mouse_right"),
+                    Some(180),
+                ),
+            )
+            .expect("override right trackpad for game A");
+
+        store
+            .select_template(game_b, ControllerTemplateId::NintendoFaceLayout)
+            .expect("select template for game B");
+
+        // Game A retains its template and custom override.
+        let layout_a = store.layout_for(game_a);
+        assert_eq!(layout_a.template_id, ControllerTemplateId::GamepadWithMouseTrackpad);
+        assert_eq!(
+            layout_a
+                .effective_bindings()
+                .into_iter()
+                .find(|b| b.source == InputSource::RightTrackpad)
+                .and_then(|b| b.sensitivity_percent),
+            Some(180)
+        );
+        assert!(!layout_a.effective_nintendo_face_swap());
+
+        // Game B is completely unaffected by Game A's overrides.
+        let layout_b = store.layout_for(game_b);
+        assert_eq!(layout_b.template_id, ControllerTemplateId::NintendoFaceLayout);
+        assert!(layout_b.binding_overrides.is_empty());
+        assert!(layout_b.effective_nintendo_face_swap());
+
+        // Game C (unconfigured) falls back cleanly to GamepadWithJoystickTrackpad.
+        let layout_c = store.layout_for(game_c);
+        assert_eq!(layout_c.app_id, game_c);
+        assert_eq!(layout_c.template_id, ControllerTemplateId::GamepadWithJoystickTrackpad);
+        assert!(layout_c.binding_overrides.is_empty());
+
+        // Removing Game A does not touch Game B.
+        assert!(store.remove_layout(game_a).is_some());
+        assert_eq!(
+            store.layout_for(game_a).template_id,
+            ControllerTemplateId::GamepadWithJoystickTrackpad
+        );
+        assert_eq!(
+            store.layout_for(game_b).template_id,
+            ControllerTemplateId::NintendoFaceLayout
+        );
+    }
+
+    #[test]
+    fn json_export_import_round_trip_and_fallback_behavior() {
+        let mut layout = GameControllerLayout::for_app(570, ControllerTemplateId::WebBrowser);
+        layout.custom_name = Some("  Desktop Browsing\n".to_owned());
+        layout.gyro_enabled = Some(true);
+        layout.gyro_sensitivity_percent = Some(135);
+        layout.trackpad_sensitivity_percent = Some(150);
+        layout.set_binding_override(InputBinding::new(
+            InputSource::LeftTrackpad,
+            BindingMode::DirectionalPad,
+            Some("middle_click"),
+            Some(110),
+        ));
+
+        let exported = layout.export_json().expect("export valid layout");
+        let imported = GameControllerLayout::import_json(&exported).expect("import valid layout");
+        assert_eq!(imported.app_id, 570);
+        assert_eq!(imported.template_id, ControllerTemplateId::WebBrowser);
+        assert_eq!(imported.custom_name.as_deref(), Some("Desktop Browsing"));
+        assert_eq!(imported.gyro_enabled, Some(true));
+        assert_eq!(imported.gyro_sensitivity_percent, Some(135));
+        assert_eq!(imported.trackpad_sensitivity_percent, Some(150));
+        assert_eq!(imported.binding_overrides.len(), 1);
+
+        // Re-binding imported layout onto another game keeps all customizations.
+        let rebound =
+            GameControllerLayout::import_json_for_app(&exported, 440).expect("rebind to app 440");
+        assert_eq!(rebound.app_id, 440);
+        assert_eq!(rebound.template_id, ControllerTemplateId::WebBrowser);
+        assert_eq!(rebound.binding_overrides, imported.binding_overrides);
+
+        // Unknown or missing template_id safely falls back to GamepadWithJoystickTrackpad.
+        let unknown_template_json = r#"{
+            "schema_version": 1,
+            "app_id": 620,
+            "template_id": "future_removed_template_v9"
+        }"#;
+        let fallback_unknown = GameControllerLayout::import_json(unknown_template_json)
+            .expect("unknown template id should fall back");
+        assert_eq!(
+            fallback_unknown.template_id,
+            ControllerTemplateId::GamepadWithJoystickTrackpad
+        );
+
+        let missing_template_json = r#"{
+            "schema_version": 1,
+            "app_id": 620
+        }"#;
+        let fallback_missing = GameControllerLayout::import_json(missing_template_json)
+            .expect("missing template id should fall back");
+        assert_eq!(
+            fallback_missing.template_id,
+            ControllerTemplateId::GamepadWithJoystickTrackpad
+        );
+
+        let null_template_json = r#"{
+            "schema_version": 1,
+            "app_id": 620,
+            "template_id": null
+        }"#;
+        let fallback_null = GameControllerLayout::import_json(null_template_json)
+            .expect("null template id should fall back");
+        assert_eq!(
+            fallback_null.template_id,
+            ControllerTemplateId::GamepadWithJoystickTrackpad
+        );
+    }
+
+    #[test]
+    fn json_import_rejects_corrupt_or_invalid_payloads() {
+        // Malformed / truncated JSON.
+        assert!(matches!(
+            GameControllerLayout::import_json("{not valid json"),
+            Err(LayoutIoError::InvalidJson(_))
+        ));
+
+        // Wrong JSON type for template_id (array/number instead of string/null).
+        assert!(matches!(
+            GameControllerLayout::import_json(r#"{"schema_version":1,"app_id":570,"template_id":123}"#),
+            Err(LayoutIoError::InvalidJson(_))
+        ));
+
+        // Zero AppId rejected.
+        assert!(matches!(
+            GameControllerLayout::import_json(r#"{"schema_version":1,"app_id":0,"template_id":"web_browser"}"#),
+            Err(LayoutIoError::InvalidAppId)
+        ));
+
+        // Unsupported future or zero schema version rejected.
+        assert!(matches!(
+            GameControllerLayout::import_json(r#"{"schema_version":99,"app_id":570,"template_id":"web_browser"}"#),
+            Err(LayoutIoError::UnsupportedSchemaVersion { found: 99, .. })
+        ));
+        assert!(matches!(
+            GameControllerLayout::import_json(r#"{"schema_version":0,"app_id":570,"template_id":"web_browser"}"#),
+            Err(LayoutIoError::UnsupportedSchemaVersion { found: 0, .. })
+        ));
+
+        // Mismatched override map key vs binding.source rejected.
+        let mismatched_source = r#"{
+            "schema_version": 1,
+            "app_id": 570,
+            "template_id": "web_browser",
+            "binding_overrides": {
+                "left_stick": {
+                    "source": "right_stick",
+                    "mode": "as_mouse"
+                }
+            }
+        }"#;
+        assert!(matches!(
+            GameControllerLayout::import_json(mismatched_source),
+            Err(LayoutIoError::MismatchedOverrideSource {
+                key: InputSource::LeftStick,
+                binding_source: InputSource::RightStick
+            })
+        ));
+
+        // Out-of-range sensitivity rejected.
+        let bad_sensitivity = r#"{
+            "schema_version": 1,
+            "app_id": 570,
+            "template_id": "web_browser",
+            "gyro_sensitivity_percent": 999
+        }"#;
+        assert!(matches!(
+            GameControllerLayout::import_json(bad_sensitivity),
+            Err(LayoutIoError::InvalidSensitivity { value: 999, .. })
+        ));
+
+        // Oversized payload rejected before JSON parsing.
+        let oversized = " ".repeat(MAX_LAYOUT_JSON_BYTES + 1);
+        assert!(matches!(
+            GameControllerLayout::import_json(&oversized),
+            Err(LayoutIoError::PayloadTooLarge { .. })
+        ));
+
+        // Store with mismatched map key vs embedded layout app_id rejected.
+        let bad_store = r#"{
+            "schema_version": 1,
+            "games": {
+                "570": {
+                    "schema_version": 1,
+                    "app_id": 730,
+                    "template_id": "web_browser"
+                }
+            }
+        }"#;
+        assert!(matches!(
+            GameControllerLayoutStore::import_json(bad_store),
+            Err(LayoutIoError::MismatchedAppId { key: 570, embedded: 730 })
+        ));
+    }
+
+    #[test]
+    fn local_store_persistence_round_trip_and_corrupt_file_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(LAYOUTS_FILENAME);
+
+        // Missing file returns empty store + Missing status.
+        let (empty, status) = load_store_from_path(&path);
+        assert_eq!(status, LayoutLoadStatus::Missing);
+        assert!(empty.games.is_empty());
+
+        // Save and reload round-trip.
+        let mut store = GameControllerLayoutStore::default();
+        store
+            .select_template(1091500, ControllerTemplateId::GamepadWithCameraControls)
+            .expect("select template");
+        save_store_to_path(&path, &store).expect("save store");
+
+        let (loaded, status) = load_store_from_path(&path);
+        assert_eq!(status, LayoutLoadStatus::Loaded);
+        assert_eq!(loaded, store);
+
+        // Corrupt file on disk falls back safely without panicking.
+        std::fs::write(&path, b"{corrupt truncated").expect("write corrupt file");
+        let (fallback, status) = load_store_from_path(&path);
+        assert_eq!(status, LayoutLoadStatus::CorruptFallback);
+        assert!(fallback.games.is_empty());
+    }
+}
