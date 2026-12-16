@@ -30,6 +30,7 @@ pub(crate) mod remote_play;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
+pub(crate) mod osk_layouts;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
 mod paint;
