@@ -1,14 +1,456 @@
 //! A native Wayland viewport is required in the dedicated session. Merely
 //! having WAYLAND_DISPLAY in the environment doesn't prove which backend won.
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+//!
+//! All checks in this module are strictly zero-wait and O(1): no sleeps,
+//! no subprocess spawns, and no blocking socket or DRM I/O on the critical
+//! path to first frame.
 
+use eframe::glow::HasContext as _;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::{OsStr, OsString};
+
+const ODIN_SESSION_ENV: &str = "AURORA_ODIN_SESSION";
+const WAYLAND_DISPLAY_ENV: &str = "WAYLAND_DISPLAY";
+const COMPOSITOR_ENV: &str = "AURORA_COMPOSITOR";
+const WAYLAND_SESSION_ENV: &str = "AURORA_WAYLAND_SESSION";
+const SWAY_RENDERER_ENV: &str = "AURORA_SWAY_RENDERER";
+const WLR_RENDERER_ENV: &str = "WLR_RENDERER";
+
+const NATIVE_WAYLAND_REQUIRED_ERR: &str = "Aurora requires a native Wayland window in this session";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowBackend {
+    Wayland,
+    Xlib,
+    Xcb,
+    Win32,
+    Other(&'static str),
+    Unavailable(String),
+}
+
+impl WindowBackend {
+    fn label(&self) -> &str {
+        match self {
+            Self::Wayland => "wayland",
+            Self::Xlib => "xlib",
+            Self::Xcb => "xcb",
+            Self::Win32 => "win32",
+            Self::Other(name) => name,
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+
+    fn error_detail(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable(detail) => Some(detail.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompositorKind {
+    Sway,
+    SwayVulkan,
+    Kwin,
+    Other(String),
+    Unknown,
+}
+
+impl CompositorKind {
+    fn from_env(compositor: Option<&str>, sway_renderer: Option<&str>, wlr_renderer: Option<&str>) -> Self {
+        match compositor.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) if c.eq_ignore_ascii_case("sway-vk") => Self::SwayVulkan,
+            Some(c) if c.eq_ignore_ascii_case("sway") => {
+                if is_vulkan_renderer(sway_renderer) || is_vulkan_renderer(wlr_renderer) {
+                    Self::SwayVulkan
+                } else {
+                    Self::Sway
+                }
+            }
+            Some(c) if c.eq_ignore_ascii_case("kwin") => Self::Kwin,
+            Some(other) => Self::Other(other.to_owned()),
+            None => Self::Unknown,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Sway => "sway",
+            Self::SwayVulkan => "sway-vk",
+            Self::Kwin => "kwin",
+            Self::Other(name) => name.as_str(),
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RendererHealth {
+    Hardware(String),
+    VulkanBacked(String),
+    SoftwareFallback(String),
+    Unavailable,
+}
+
+impl RendererHealth {
+    fn summary(&self) -> &str {
+        match self {
+            Self::Hardware(name) | Self::VulkanBacked(name) | Self::SoftwareFallback(name) => name.as_str(),
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SessionEnv {
+    odin_session: Option<OsString>,
+    wayland_display: Option<OsString>,
+    compositor: Option<String>,
+    wayland_session_mode: Option<String>,
+    sway_renderer: Option<String>,
+    wlr_renderer: Option<String>,
+}
+
+impl SessionEnv {
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    fn is_active_env() -> bool {
+        std::env::var_os(ODIN_SESSION_ENV).as_deref() == Some(OsStr::new("1"))
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    fn from_env() -> Self {
+        Self {
+            odin_session: std::env::var_os(ODIN_SESSION_ENV),
+            wayland_display: std::env::var_os(WAYLAND_DISPLAY_ENV),
+            compositor: std::env::var(COMPOSITOR_ENV).ok(),
+            wayland_session_mode: std::env::var(WAYLAND_SESSION_ENV).ok(),
+            sway_renderer: std::env::var(SWAY_RENDERER_ENV).ok(),
+            wlr_renderer: std::env::var(WLR_RENDERER_ENV).ok(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.odin_session.as_deref() == Some(OsStr::new("1"))
+    }
+
+    fn is_probe_mode(&self) -> bool {
+        self.wayland_session_mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("probe"))
+    }
+
+    fn wayland_display_label(&self) -> Option<&str> {
+        self.wayland_display
+            .as_deref()
+            .and_then(OsStr::to_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionProbeReport {
+    active: bool,
+    compositor: CompositorKind,
+    wayland_display: Option<String>,
+    session_mode: String,
+    vulkan_expected: bool,
+    renderer: RendererHealth,
+    warnings: Vec<String>,
+}
+
+fn is_vulkan_renderer(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("vulkan"))
+}
+
+fn classify_window_handle(
+    handle: Result<RawWindowHandle, raw_window_handle::HandleError>,
+) -> WindowBackend {
+    match handle {
+        Ok(RawWindowHandle::Wayland(_)) => WindowBackend::Wayland,
+        Ok(RawWindowHandle::Xlib(_)) => WindowBackend::Xlib,
+        Ok(RawWindowHandle::Xcb(_)) => WindowBackend::Xcb,
+        Ok(RawWindowHandle::Win32(_)) => WindowBackend::Win32,
+        Ok(_) => WindowBackend::Other("non-wayland"),
+        Err(err) => WindowBackend::Unavailable(err.to_string()),
+    }
+}
+
+fn classify_gl_renderer(renderer: Option<&str>) -> RendererHealth {
+    let Some(name) = renderer.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RendererHealth::Unavailable;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("llvmpipe")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("swiftshader")
+    {
+        return RendererHealth::SoftwareFallback(name.to_owned());
+    }
+    if lower.contains("zink") || lower.contains("vulkan") || lower.contains("turnip") {
+        return RendererHealth::VulkanBacked(name.to_owned());
+    }
+    RendererHealth::Hardware(name.to_owned())
+}
+
+fn evaluate_session(
+    env: &SessionEnv,
+    backend: WindowBackend,
+    gl_renderer: Option<&str>,
+) -> Result<SessionProbeReport, std::io::Error> {
+    if !env.is_active() {
+        return Ok(SessionProbeReport {
+            active: false,
+            compositor: CompositorKind::Unknown,
+            wayland_display: None,
+            session_mode: String::new(),
+            vulkan_expected: false,
+            renderer: RendererHealth::Unavailable,
+            warnings: Vec::new(),
+        });
+    }
+
+    if backend != WindowBackend::Wayland {
+        return Err(std::io::Error::other(NATIVE_WAYLAND_REQUIRED_ERR));
+    }
+
+    let compositor = CompositorKind::from_env(
+        env.compositor.as_deref(),
+        env.sway_renderer.as_deref(),
+        env.wlr_renderer.as_deref(),
+    );
+    let vulkan_expected = matches!(compositor, CompositorKind::SwayVulkan)
+        || is_vulkan_renderer(env.sway_renderer.as_deref())
+        || is_vulkan_renderer(env.wlr_renderer.as_deref());
+    let wayland_display = env.wayland_display_label().map(str::to_owned);
+    let session_mode = env
+        .wayland_session_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    let renderer = classify_gl_renderer(gl_renderer);
+
+    let mut warnings = Vec::new();
+    if wayland_display.is_none() {
+        warnings.push("WAYLAND_DISPLAY is unset despite active Wayland window handle".to_owned());
+    }
+    if matches!(renderer, RendererHealth::SoftwareFallback(_)) && !env.is_probe_mode() {
+        warnings.push(format!(
+            "software GL renderer detected in dedicated session ({})",
+            renderer.summary()
+        ));
+    }
+    if vulkan_expected && matches!(renderer, RendererHealth::SoftwareFallback(_)) {
+        warnings.push("compositor Vulkan renderer active while client fell back to software GL".to_owned());
+    }
+
+    Ok(SessionProbeReport {
+        active: true,
+        compositor,
+        wayland_display,
+        session_mode,
+        vulkan_expected,
+        renderer,
+        warnings,
+    })
+}
+
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std::io::Error> {
-    if std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !SessionEnv::is_active_env() {
         return Ok(());
     }
-    if !matches!(cc.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
-        return Err(std::io::Error::other("Aurora requires a native Wayland window in this session"));
+
+    let backend = classify_window_handle(cc.window_handle().map(|h| h.as_raw()));
+    let backend_label = backend.label().to_owned();
+    let backend_detail = backend.error_detail().map(str::to_owned);
+    let gl_renderer = cc.gl.as_deref().map(|gl| {
+        // SAFETY: `cc.gl` is the current GL context initialized by eframe on this thread.
+        unsafe { gl.get_parameter_string(eframe::glow::RENDERER) }
+    });
+    let env = SessionEnv::from_env();
+
+    let report = match evaluate_session(&env, backend, gl_renderer.as_deref()) {
+        Ok(report) => report,
+        Err(err) => {
+            tracing::error!(
+                backend = %backend_label,
+                backend_detail = ?backend_detail,
+                wayland_display = ?env.wayland_display_label(),
+                compositor = ?env.compositor,
+                "Odin session viewport verification failed: {err}"
+            );
+            return Err(err);
+        }
+    };
+
+    if report.active {
+        tracing::info!(
+            compositor = report.compositor.as_str(),
+            session_mode = %report.session_mode,
+            wayland_display = report.wayland_display.as_deref().unwrap_or("<unset>"),
+            vulkan_expected = report.vulkan_expected,
+            gl_renderer = report.renderer.summary(),
+            "Odin native Wayland viewport confirmed"
+        );
+        for warning in &report.warnings {
+            tracing::warn!(compositor = report.compositor.as_str(), "Odin session probe: {warning}");
+        }
+        eprintln!("Aurora: native Wayland viewport confirmed");
     }
-    eprintln!("Aurora: native Wayland viewport confirmed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raw_window_handle::{WaylandWindowHandle, XlibWindowHandle};
+    use std::ptr::NonNull;
+
+    fn wayland_raw_handle() -> RawWindowHandle {
+        RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::<std::ffi::c_void>::dangling()))
+    }
+
+    fn xlib_raw_handle() -> RawWindowHandle {
+        RawWindowHandle::Xlib(XlibWindowHandle::new(1))
+    }
+
+    fn active_env() -> SessionEnv {
+        SessionEnv {
+            odin_session: Some(OsString::from("1")),
+            wayland_display: Some(OsString::from("wayland-0")),
+            compositor: Some("sway-vk".to_owned()),
+            wayland_session_mode: Some("drm".to_owned()),
+            sway_renderer: Some("vulkan".to_owned()),
+            wlr_renderer: Some("vulkan".to_owned()),
+        }
+    }
+
+    #[test]
+    fn inactive_session_skips_verification_without_error() {
+        let env = SessionEnv::default();
+        let report = evaluate_session(&env, WindowBackend::Xlib, None).expect("inactive session passes");
+        assert!(!report.active);
+        assert!(report.warnings.is_empty());
+
+        let env_zero = SessionEnv {
+            odin_session: Some(OsString::from("0")),
+            ..SessionEnv::default()
+        };
+        let report_zero = evaluate_session(&env_zero, WindowBackend::Xlib, None).expect("non-1 session passes");
+        assert!(!report_zero.active);
+    }
+
+    #[test]
+    fn active_session_rejects_non_wayland_backends() {
+        let env = active_env();
+        let xlib_backend = classify_window_handle(Ok(xlib_raw_handle()));
+        assert_eq!(xlib_backend, WindowBackend::Xlib);
+
+        let err = evaluate_session(&env, xlib_backend, Some("FD750")).unwrap_err();
+        assert_eq!(err.to_string(), NATIVE_WAYLAND_REQUIRED_ERR);
+
+        let unavail_backend = WindowBackend::Unavailable("handle unavailable".to_owned());
+        assert_eq!(unavail_backend.label(), "unavailable");
+        assert_eq!(unavail_backend.error_detail(), Some("handle unavailable"));
+        let unavail_err = evaluate_session(&env, unavail_backend, Some("FD750")).unwrap_err();
+        assert_eq!(unavail_err.to_string(), NATIVE_WAYLAND_REQUIRED_ERR);
+    }
+
+    #[test]
+    fn active_session_confirms_wayland_and_vulkan_compositor() {
+        let env = active_env();
+        let backend = classify_window_handle(Ok(wayland_raw_handle()));
+        assert_eq!(backend, WindowBackend::Wayland);
+
+        let report = evaluate_session(&env, backend, Some("zink Vulkan 1.3(Turnip Adreno (TM) 750)"))
+            .expect("native wayland succeeds");
+        assert!(report.active);
+        assert_eq!(report.compositor, CompositorKind::SwayVulkan);
+        assert!(report.vulkan_expected);
+        assert_eq!(report.wayland_display.as_deref(), Some("wayland-0"));
+        assert_eq!(report.session_mode, "drm");
+        assert!(matches!(report.renderer, RendererHealth::VulkanBacked(_)));
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn kwin_and_hardware_gl_produce_clean_report() {
+        let env = SessionEnv {
+            odin_session: Some(OsString::from("1")),
+            wayland_display: Some(OsString::from("aurora-kwin-0")),
+            compositor: Some("kwin".to_owned()),
+            wayland_session_mode: Some("drm".to_owned()),
+            sway_renderer: None,
+            wlr_renderer: None,
+        };
+        let report = evaluate_session(&env, WindowBackend::Wayland, Some("FD750"))
+            .expect("kwin wayland succeeds");
+        assert_eq!(report.compositor, CompositorKind::Kwin);
+        assert!(!report.vulkan_expected);
+        assert!(matches!(report.renderer, RendererHealth::Hardware(_)));
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn software_renderer_warns_in_drm_mode_but_stays_quiet_in_probe_mode() {
+        let drm_env = active_env();
+        let drm_report = evaluate_session(&drm_env, WindowBackend::Wayland, Some("llvmpipe (LLVM 19.1)"))
+            .expect("drm session with wayland still passes with diagnostic warning");
+        assert!(matches!(drm_report.renderer, RendererHealth::SoftwareFallback(_)));
+        assert!(drm_report.warnings.iter().any(|w| w.contains("software GL renderer")));
+        assert!(drm_report.warnings.iter().any(|w| w.contains("compositor Vulkan renderer")));
+
+        let probe_env = SessionEnv {
+            odin_session: Some(OsString::from("1")),
+            wayland_display: Some(OsString::from("wayland-1")),
+            compositor: Some("sway".to_owned()),
+            wayland_session_mode: Some("probe".to_owned()),
+            sway_renderer: Some("gles2".to_owned()),
+            wlr_renderer: None,
+        };
+        let probe_report = evaluate_session(&probe_env, WindowBackend::Wayland, Some("llvmpipe"))
+            .expect("probe session passes");
+        assert!(probe_report.warnings.is_empty());
+    }
+
+    #[test]
+    fn missing_wayland_display_emits_non_fatal_warning() {
+        let env = SessionEnv {
+            odin_session: Some(OsString::from("1")),
+            wayland_display: None,
+            compositor: Some("sway".to_owned()),
+            wayland_session_mode: Some("drm".to_owned()),
+            sway_renderer: Some("gles2".to_owned()),
+            wlr_renderer: None,
+        };
+        let report = evaluate_session(&env, WindowBackend::Wayland, Some("Freedreno")).unwrap();
+        assert_eq!(report.wayland_display, None);
+        assert!(report.warnings.iter().any(|w| w.contains("WAYLAND_DISPLAY")));
+    }
+
+    #[test]
+    fn classify_gl_renderer_handles_edge_cases() {
+        assert_eq!(classify_gl_renderer(None), RendererHealth::Unavailable);
+        assert_eq!(classify_gl_renderer(Some("   ")), RendererHealth::Unavailable);
+        assert!(matches!(
+            classify_gl_renderer(Some("SwiftShader")),
+            RendererHealth::SoftwareFallback(_)
+        ));
+        assert!(matches!(
+            classify_gl_renderer(Some("Turnip Adreno")),
+            RendererHealth::VulkanBacked(_)
+        ));
+        assert!(matches!(
+            classify_gl_renderer(Some("Adreno 750")),
+            RendererHealth::Hardware(_)
+        ));
+    }
 }

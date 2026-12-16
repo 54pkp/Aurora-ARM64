@@ -21,7 +21,7 @@ mod odin_controller;
 mod odin_layer;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_resume;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(all(test, any(target_os = "linux", windows)), all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_session;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_kwin;
@@ -42,42 +42,48 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
+    // Read process arguments once so normal GUI launches avoid repeated OS argv
+    // scans and UTF-8 panics on the critical path to first frame.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if client::odin_uri::handle_invocation(std::env::args_os().skip(1), |notice| {
-        let _ = links::forward_to_running(notice, None);
-    }) {
-        return Ok(());
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--odin-menu-guard")) {
-        if let Err(e) = bigpicture::odin::guard() {
-            eprintln!("aurora-menu-input: {e}");
-            std::process::exit(1);
+    if let Some(first) = raw_args.first().map(std::ffi::OsString::as_os_str) {
+        if first.to_str().is_some_and(|s| s.starts_with("--odin-")) {
+            if client::odin_uri::handle_invocation(raw_args.iter().cloned(), |notice| {
+                let _ = links::forward_to_running(notice, None);
+            }) {
+                return Ok(());
+            }
+            if first == std::ffi::OsStr::new("--odin-menu-guard") {
+                if let Err(e) = bigpicture::odin::guard() {
+                    eprintln!("aurora-menu-input: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if let Some(result) = odin_sway::entrypoint() {
+                if let Err(e) = result {
+                    eprintln!("aurora-sway: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if let Some(result) = odin_kwin::entrypoint() {
+                if let Err(e) = result {
+                    eprintln!("aurora-kwin: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if first == std::ffi::OsStr::new("--odin-controller-guard") {
+                odin_controller::run();
+                return Ok(());
+            }
         }
-        return Ok(());
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(result) = odin_sway::entrypoint() {
-        if let Err(e) = result {
-            eprintln!("aurora-sway: {e}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(result) = odin_kwin::entrypoint() {
-        if let Err(e) = result {
-            eprintln!("aurora-kwin: {e}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--odin-controller-guard")) {
-        odin_controller::run();
-        return Ok(());
-    }
-    if std::env::args().any(|arg| arg == "--adwaita-helper") {
+
+    let flags = StartupFlags::parse(&raw_args);
+    if flags.adwaita_helper {
         if let Err(error) = themes::adwaita::run_adwaita_helper() {
             eprintln!("Native Adwaita helper: {error}");
             std::process::exit(1);
@@ -86,28 +92,30 @@ fn main() -> eframe::Result {
     }
     tune_malloc();
     // Hold the private directory through GUI shutdown, including eframe's own saves.
-    let preview = client::store::begin_demo_preview(std::env::args_os().skip(1))
+    let preview = client::store::begin_demo_preview(&raw_args)
         .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
         .map(PreviewCleanup::new);
     if preview.is_some() {
         store::disable_for_preview().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     }
-    // A `steam://` link (or a plain second launch) goes to the running copy.
-    let link = std::env::args().skip(1).find(|a| preview.is_none() && a.starts_with("steam://"));
     // `--separate` runs a second copy (for previews and testing).
-    let separate = preview.is_some() || std::env::args().any(|a| a == "--separate");
-    #[cfg(target_os = "linux")]
-    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
-    #[cfg(not(target_os = "linux"))]
-    let activation_token: Option<String> = None;
-    let request = link.as_deref().or_else(|| links::big_picture_request(std::env::args().skip(1))).unwrap_or("show");
-    if !separate && links::forward_to_running(request, activation_token.as_deref()) {
-        return Ok(());
+    let separate = preview.is_some() || flags.separate;
+    if !separate {
+        // A `steam://` link (or a plain second launch) goes to the running copy.
+        #[cfg(target_os = "linux")]
+        let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+        #[cfg(not(target_os = "linux"))]
+        let activation_token: Option<String> = None;
+        let request = flags.forward_request(preview.is_some());
+        if links::forward_to_running(request, activation_token.as_deref()) {
+            return Ok(());
+        }
+        // An update downloaded last time installs now, before the app opens.
+        if updater::apply_pending_on_start() {
+            return Ok(());
+        }
     }
-    // An update downloaded last time installs now, before the app opens.
-    if !separate && updater::apply_pending_on_start() {
-        return Ok(());
-    }
+    let link = if preview.is_some() { None } else { flags.steam_link };
 
     init_logging();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -123,15 +131,24 @@ fn main() -> eframe::Result {
         None
     };
 
+    let odin_session_env = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && std::env::var_os("AURORA_ODIN_SESSION").is_some();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(i18n::BRAND)
+        // Starts at sign-in size; the app resizes itself after sign-in.
+        .with_inner_size([560.0, 400.0])
+        // Our own title bar (see chrome.rs) instead of the Windows one.
+        .with_decorations(false)
+        .with_transparent(!odin_session_env);
+    // Dedicated Odin Wayland sessions run fullscreen without a desktop titlebar
+    // or taskbar icon (and winit's Wayland backend ignores window icons), so
+    // skip synchronous 256x256 SVG rasterization on the critical path to first frame.
+    if !odin_session_env {
+        viewport = viewport.with_icon(std::sync::Arc::new(ui::brand::window_icon(256)));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(i18n::BRAND)
-            // Starts at sign-in size; the app resizes itself after sign-in.
-            .with_inner_size([560.0, 400.0])
-            // Our own title bar (see chrome.rs) instead of the Windows one.
-            .with_decorations(false)
-            .with_transparent(!cfg!(all(target_os = "linux", target_arch = "aarch64")) || std::env::var_os("AURORA_ODIN_SESSION").is_none())
-            .with_icon(std::sync::Arc::new(ui::brand::window_icon(256))),
+        viewport,
         // The app keeps the main window's geometry itself (app.rs): eframe's
         // copy would reopen the small sign-in window at the main size.
         persist_window: false,
@@ -145,6 +162,41 @@ fn main() -> eframe::Result {
         odin_session::verify_window(cc)?;
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StartupFlags {
+    adwaita_helper: bool,
+    separate: bool,
+    steam_link: Option<String>,
+    big_picture_request: Option<&'static str>,
+}
+
+impl StartupFlags {
+    fn parse(args: &[std::ffi::OsString]) -> Self {
+        let mut flags = Self::default();
+        if args.is_empty() {
+            return flags;
+        }
+        for arg in args {
+            let Some(s) = arg.to_str() else { continue };
+            match s {
+                "--adwaita-helper" => flags.adwaita_helper = true,
+                "--separate" => flags.separate = true,
+                _ if flags.steam_link.is_none() && s.starts_with("steam://") => {
+                    flags.steam_link = Some(s.to_owned());
+                }
+                _ => {}
+            }
+        }
+        flags.big_picture_request = links::big_picture_request(args.iter().filter_map(|a| a.to_str()));
+        flags
+    }
+
+    fn forward_request<'a>(&'a self, preview_active: bool) -> &'a str {
+        let link = (!preview_active).then_some(self.steam_link.as_deref()).flatten();
+        link.or(self.big_picture_request).unwrap_or("show")
+    }
 }
 
 /// Keeps the offline preview directory alive until GUI shutdown and removes it
@@ -304,14 +356,22 @@ fn open_log_file(dir: &std::path::Path) -> Option<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        let mut b = std::fs::DirBuilder::new();
-        b.recursive(true).mode(0o700);
-        b.create(dir).ok()?;
-        let dm = std::fs::symlink_metadata(dir).ok()?;
+        let dm = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut b = std::fs::DirBuilder::new();
+                b.recursive(true).mode(0o700);
+                b.create(dir).ok()?;
+                std::fs::symlink_metadata(dir).ok()?
+            }
+            Err(_) => return None,
+        };
         if dm.file_type().is_symlink() || !dm.is_dir() {
             return None;
         }
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if dm.permissions().mode() & 0o777 != 0o700 {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         let path = dir.join("aurora.log");
         let old = dir.join("aurora.old.log");
         if std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -331,7 +391,14 @@ fn open_log_file(dir: &std::path::Path) -> Option<std::fs::File> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(dir).ok()?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir).ok()?;
+            }
+            Err(_) => return None,
+        }
         let path = dir.join("aurora.log");
         let old = dir.join("aurora.old.log");
         if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
@@ -346,11 +413,20 @@ fn open_log_file(dir: &std::path::Path) -> Option<std::fs::File> {
 /// console, so the file is the only log a player can send.
 fn init_logging() {
     use tracing_subscriber::prelude::*;
-    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,eframe=warn,egui_glow=warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,eframe=warn,egui_glow=warn".into());
     let dir = client::store::config_dir();
     let file = open_log_file(&dir);
-    let to_file = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f)).with_filter(filter()));
-    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter())).with(to_file).init();
+    let to_file = file.map(|f| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(to_file)
+        .init();
 }
 
 #[cfg(all(test, unix))]
@@ -398,5 +474,81 @@ mod preview_cleanup_tests {
 
         drop(guard);
         assert!(!path.exists(), "preview dir should be removed on drop");
+    }
+}
+
+#[cfg(test)]
+mod startup_flag_tests {
+    use super::{StartupFlags, links, open_log_file};
+    use std::ffi::OsString;
+    use std::io::Write;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn empty_args_produce_default_show_request() {
+        let flags = StartupFlags::parse(&[]);
+        assert_eq!(flags, StartupFlags::default());
+        assert_eq!(flags.forward_request(false), "show");
+        assert_eq!(flags.forward_request(true), "show");
+    }
+
+    #[test]
+    fn steam_link_takes_priority_unless_preview_is_active() {
+        let flags = StartupFlags::parse(&os_args(&[
+            "--bigpicture",
+            "steam://rungameid/570",
+            "steam://rungameid/730",
+        ]));
+        assert_eq!(flags.steam_link.as_deref(), Some("steam://rungameid/570"));
+        assert_eq!(flags.big_picture_request, Some(links::BIG_PICTURE));
+        assert_eq!(flags.forward_request(false), "steam://rungameid/570");
+        assert_eq!(flags.forward_request(true), links::BIG_PICTURE);
+    }
+
+    #[test]
+    fn parses_separate_adwaita_and_deck_window_flags() {
+        let flags = StartupFlags::parse(&os_args(&[
+            "--separate",
+            "--adwaita-helper",
+            "--steam-deck=window",
+        ]));
+        assert!(flags.separate);
+        assert!(flags.adwaita_helper);
+        assert_eq!(flags.steam_link, None);
+        assert_eq!(flags.big_picture_request, Some(links::DECK_PREVIEW_WINDOW));
+        assert_eq!(flags.forward_request(false), links::DECK_PREVIEW_WINDOW);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_args_are_ignored_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = vec![
+            OsString::from_vec(vec![0xFF, 0xFE]),
+            OsString::from("--separate"),
+            OsString::from("steam://open/downloads"),
+        ];
+        let flags = StartupFlags::parse(&args);
+        assert!(flags.separate);
+        assert_eq!(flags.steam_link.as_deref(), Some("steam://open/downloads"));
+    }
+
+    #[test]
+    fn open_log_file_rotates_on_existing_directory() {
+        let temp = tempfile::Builder::new().prefix("aurora-log-rotate-").tempdir().unwrap();
+        let dir = temp.path().join("cfg");
+        {
+            let mut first = open_log_file(&dir).expect("creates initial aurora.log");
+            first.write_all(b"run-1\n").unwrap();
+        }
+        {
+            let mut second = open_log_file(&dir).expect("rotates existing aurora.log");
+            second.write_all(b"run-2\n").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("aurora.old.log")).unwrap(), "run-1\n");
+        assert_eq!(std::fs::read_to_string(dir.join("aurora.log")).unwrap(), "run-2\n");
     }
 }
