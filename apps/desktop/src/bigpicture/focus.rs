@@ -51,6 +51,9 @@ pub struct Focus {
     /// When this focus scope was first used.
     opened: f64,
     last_pointer: Option<egui::Pos2>,
+    /// True after `pause_frame()` so the next `begin_frame()` keeps `last`
+    /// intact instead of overwriting it with the cleared `items` buffer.
+    paused: bool,
 }
 
 pub struct Hit {
@@ -92,7 +95,13 @@ impl Focus {
         if self.opened == 0.0 {
             self.opened = ui.input(|i| i.time).max(0.001);
         }
-        self.last = std::mem::take(&mut self.items);
+        if self.paused {
+            self.paused = false;
+            self.items.clear();
+        } else {
+            std::mem::swap(&mut self.last, &mut self.items);
+            self.items.clear();
+        }
         self.press = press;
         self.moved = false;
         self.last_dir = dir;
@@ -126,7 +135,11 @@ impl Focus {
     /// Freeze focus state while an overlay drawer owns input: clears transient
     /// input and the current frame's item buffer without discarding `current` or `last`.
     pub fn pause_frame(&mut self) {
-        self.items.clear();
+        if !self.items.is_empty() {
+            std::mem::swap(&mut self.last, &mut self.items);
+            self.items.clear();
+        }
+        self.paused = true;
         self.press = false;
         self.moved = false;
         self.last_dir = None;
@@ -147,7 +160,7 @@ impl Focus {
             self.moved = self.current.is_some();
             return;
         };
-        match nearest(&self.last, from.rect, dir) {
+        match nearest(&self.last, from, dir) {
             Some(id) => {
                 self.current = Some(id);
                 self.moved = true;
@@ -162,13 +175,15 @@ impl Focus {
     pub(super) fn demo_direction(&self, target: Id) -> Option<Dir> {
         use std::collections::{HashSet, VecDeque};
         let from = self.current?;
-        let mut seen = HashSet::from([from]);
-        let mut queue = VecDeque::from([(from, None)]);
+        let mut seen = HashSet::with_capacity(self.items.len());
+        seen.insert(from);
+        let mut queue = VecDeque::with_capacity(self.items.len());
+        queue.push_back((from, None));
         while let Some((id, first)) = queue.pop_front() {
             if id == target { return first; }
-            let rect = self.items.iter().find(|i| i.id == id)?.rect;
+            let item = self.items.iter().find(|i| i.id == id).copied()?;
             for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
-                if let Some(next) = nearest(&self.items, rect, dir) && seen.insert(next) {
+                if let Some(next) = nearest(&self.items, item, dir) && seen.insert(next) {
                     queue.push_back((next, first.or(Some(dir))));
                 }
             }
@@ -225,17 +240,26 @@ impl Focus {
         self.items.iter().any(|i| i.id == id)
     }
 
-    /// End a frame: if the focused thing is gone, focus the first of
-    /// `first` that exists, else the first page item, else `last`, else
-    /// anything. Returns true if focus was newly assigned (so callers can reveal it).
+    /// End a frame: if the focused thing is gone, smoothly snap to the nearest
+    /// surviving neighbor in the same scene, else focus the first of `first`
+    /// that exists, else nearest same-place fallback, else the first page item,
+    /// else `last`, else anything. Returns true if focus was newly assigned (so
+    /// callers can reveal it).
     pub fn end(&mut self, first: &[Id], last: Id) -> bool {
         if self.current.is_some_and(|c| self.exists(c)) {
             return false;
         }
-        let next = first
-            .iter()
-            .copied()
-            .find(|f| self.exists(*f))
+        let prev = self.current.and_then(|c| self.last.iter().find(|i| i.id == c).copied());
+        let same_scene = prev.is_some_and(|p| {
+            self.items
+                .iter()
+                .any(|it| it.place == p.place && self.last.iter().any(|old| old.id == it.id))
+        });
+        let next = same_scene
+            .then(|| prev.and_then(|p| nearest_neighbor(&self.items, p)))
+            .flatten()
+            .or_else(|| first.iter().copied().find(|f| self.exists(*f)))
+            .or_else(|| prev.and_then(|p| nearest_neighbor(&self.items, p)))
             .or_else(|| self.items.iter().find(|i| i.place == Place::Page).map(|i| i.id))
             .or_else(|| Some(last).filter(|l| self.exists(*l)))
             .or_else(|| self.items.first().map(|i| i.id));
@@ -312,23 +336,56 @@ fn drawer_neighbor(mut items: impl Iterator<Item = Id>, current: Option<Id>, wra
     }
 }
 
-/// The best item in `dir` from `from`: close along the way, and lined up
-/// across it (items in the same row or column win over diagonal ones).
-fn nearest(items: &[Item], from: Rect, dir: Dir) -> Option<Id> {
-    let c = from.center();
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
+/// Nearest item in `items` sharing `from.place` by squared center distance.
+fn nearest_neighbor(items: &[Item], from: Item) -> Option<Id> {
+    if !rect_is_finite(from.rect) {
+        return None;
+    }
+    let pc = from.rect.center();
     let mut best: Option<(f32, Id)> = None;
     for it in items {
+        if it.place != from.place || !rect_is_finite(it.rect) {
+            continue;
+        }
+        let rc = it.rect.center();
+        let dx = rc.x - pc.x;
+        let dy = rc.y - pc.y;
+        let dist_sq = dx * dx + dy * dy;
+        if best.is_none_or(|(b, _)| dist_sq < b) {
+            best = Some((dist_sq, it.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// The best item in `dir` from `from`: close along the way, and lined up
+/// across it (items in the same row or column win over diagonal ones).
+fn nearest(items: &[Item], from: Item, dir: Dir) -> Option<Id> {
+    if !rect_is_finite(from.rect) {
+        return None;
+    }
+    let from_rect = from.rect;
+    let c = from_rect.center();
+    let mut best: Option<(f32, Id)> = None;
+    for it in items {
+        if it.id == from.id {
+            continue;
+        }
         let r = it.rect;
-        if r == from {
+        if !rect_is_finite(r) || !r.is_positive() {
             continue;
         }
         let rc = r.center();
         // Gap along the move, and how far off-line across it.
         let (ahead, gap, off, off_center) = match dir {
-            Dir::Down => (rc.y > c.y + 1.0 && r.bottom() > from.bottom() - 1.0, r.top() - from.bottom(), span_gap(from.x_range(), r.x_range()), (rc.x - c.x).abs()),
-            Dir::Up => (rc.y < c.y - 1.0 && r.top() < from.top() + 1.0, from.top() - r.bottom(), span_gap(from.x_range(), r.x_range()), (rc.x - c.x).abs()),
-            Dir::Right => (rc.x > c.x + 1.0 && r.right() > from.right() - 1.0, r.left() - from.right(), span_gap(from.y_range(), r.y_range()), (rc.y - c.y).abs()),
-            Dir::Left => (rc.x < c.x - 1.0 && r.left() < from.left() + 1.0, from.left() - r.right(), span_gap(from.y_range(), r.y_range()), (rc.y - c.y).abs()),
+            Dir::Down => (rc.y > c.y + 1.0 && r.bottom() > from_rect.bottom() - 1.0, r.top() - from_rect.bottom(), span_gap(from_rect.x_range(), r.x_range()), (rc.x - c.x).abs()),
+            Dir::Up => (rc.y < c.y - 1.0 && r.top() < from_rect.top() + 1.0, from_rect.top() - r.bottom(), span_gap(from_rect.x_range(), r.x_range()), (rc.x - c.x).abs()),
+            Dir::Right => (rc.x > c.x + 1.0 && r.right() > from_rect.right() - 1.0, r.left() - from_rect.right(), span_gap(from_rect.y_range(), r.y_range()), (rc.y - c.y).abs()),
+            Dir::Left => (rc.x < c.x - 1.0 && r.left() < from_rect.left() + 1.0, from_rect.left() - r.right(), span_gap(from_rect.y_range(), r.y_range()), (rc.y - c.y).abs()),
         };
         // Sideways moves stay in the row: the end of a shelf stops there
         // instead of jumping to a shelf above or below.
@@ -381,23 +438,53 @@ impl Scroller {
     }
 
     /// Bring `start..end` (content coordinates) into a view of `view` length,
-    /// keeping `margin` of room around it.
+    /// keeping `margin` of room around it. Tall items (`end - start > view`)
+    /// align their top to the viewport so they are never clipped behind a header.
     pub fn reveal(&mut self, start: f32, end: f32, view: f32, margin: f32) {
-        let margin = margin.min(((view - (end - start)) / 2.0).max(0.0));
+        if !start.is_finite() || !end.is_finite() || !view.is_finite() || view <= 0.0 {
+            return;
+        }
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let visible_end = end.min(start + view);
+        let max_margin = ((view - (visible_end - start)) * 0.5).max(0.0);
+        let margin = if margin.is_finite() { margin.max(0.0) } else { 0.0 }.min(max_margin);
+        if !self.target.is_finite() {
+            self.target = 0.0;
+        }
         if start - margin < self.target {
-            self.target = start - margin;
-        } else if end + margin > self.target + view {
-            self.target = end + margin - view;
+            self.target = (start - margin).max(0.0);
+        } else if visible_end + margin > self.target + view {
+            self.target = (visible_end + margin - view).max(0.0);
         }
     }
 
     pub fn clamp(&mut self, content: f32, view: f32) {
-        self.target = self.target.clamp(0.0, (content - view).max(0.0));
+        let max_scroll = if content.is_finite() && view.is_finite() {
+            (content - view.max(0.0)).max(0.0)
+        } else {
+            0.0
+        };
+        if !self.target.is_finite() {
+            self.target = 0.0;
+        }
+        self.target = self.target.clamp(0.0, max_scroll);
+        if !self.pos.is_finite() {
+            self.pos = self.target;
+        } else {
+            self.pos = self.pos.clamp(0.0, max_scroll);
+        }
     }
 
     /// Move toward the target; true while still moving.
     pub fn step(&mut self, ui: &Ui) -> bool {
-        let dt = ui.input(|i| i.stable_dt.min(0.1));
+        if !self.target.is_finite() {
+            self.target = 0.0;
+        }
+        if !self.pos.is_finite() {
+            self.pos = self.target;
+        }
+        let raw_dt = ui.input(|i| i.stable_dt);
+        let dt = if raw_dt.is_finite() { raw_dt.clamp(0.0, 0.1) } else { 0.0 };
         let k = 1.0 - (-dt * 12.0).exp();
         self.pos += (self.target - self.pos) * k;
         if (self.target - self.pos).abs() < 0.5 {
@@ -697,6 +784,251 @@ mod tests {
         }).collect();
         assert_eq!(ring_rects.len(), 6);
         assert_eq!(ring_rects.last().unwrap().center(), page_rect.center());
+    }
+
+    #[test]
+    fn stale_focus_snaps_to_nearest_surviving_neighbor_in_same_scene() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 400.0));
+        let tab = Id::unique("tab-downloads");
+        let row0 = Id::unique("dl-row-0");
+        let row1 = Id::unique("dl-row-1");
+        let row2 = Id::unique("dl-row-2");
+        let tab_rect = Rect::from_min_size(egui::pos2(20.0, 10.0), egui::vec2(100.0, 30.0));
+        let r0 = Rect::from_min_size(egui::pos2(20.0, 80.0), egui::vec2(300.0, 50.0));
+        let r1 = Rect::from_min_size(egui::pos2(20.0, 150.0), egui::vec2(300.0, 50.0));
+        let r2 = Rect::from_min_size(egui::pos2(20.0, 220.0), egui::vec2(300.0, 50.0));
+        let mut focus = Focus { current: Some(row1), by_pointer: true, ..Default::default() };
+
+        // Frame 1: user is focused on `row1`.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, tab, tab_rect, screen, Place::Bar);
+            focus.item(ui, row0, r0, screen, Place::Page);
+            focus.item(ui, row1, r1, screen, Place::Page);
+            focus.item(ui, row2, r2, screen, Place::Page);
+            assert!(!focus.end(&[row0], tab));
+        });
+        out.textures_delta.clear();
+
+        // Frame 2: `row1` disappears and `row2` slides into `r1`'s slot.
+        // Focus should snap to `row2` rather than jumping back to `row0`.
+        let mut assigned = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, tab, tab_rect, screen, Place::Bar);
+            focus.item(ui, row0, r0, screen, Place::Page);
+            focus.item(ui, row2, r1, screen, Place::Page);
+            assigned = focus.end(&[row0], tab);
+        });
+        out.textures_delta.clear();
+        assert!(assigned);
+        assert_eq!(focus.current, Some(row2));
+        assert!(!focus.by_pointer);
+
+        // Frame 3: `row2` (last row) also finishes; focus snaps to `row0`.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, tab, tab_rect, screen, Place::Bar);
+            focus.item(ui, row0, r0, screen, Place::Page);
+            assigned = focus.end(&[row0], tab);
+        });
+        out.textures_delta.clear();
+        assert!(assigned);
+        assert_eq!(focus.current, Some(row0));
+    }
+
+    #[test]
+    fn stale_focus_after_pause_frame_preserves_last_and_snaps_to_neighbor() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 400.0));
+        let tab = Id::unique("tab-lib");
+        let row0 = Id::unique("card-0");
+        let row1 = Id::unique("card-1");
+        let row2 = Id::unique("card-2");
+        let r0 = Rect::from_min_size(egui::pos2(20.0, 80.0), egui::vec2(200.0, 50.0));
+        let r1 = Rect::from_min_size(egui::pos2(20.0, 150.0), egui::vec2(200.0, 50.0));
+        let r2 = Rect::from_min_size(egui::pos2(20.0, 220.0), egui::vec2(200.0, 50.0));
+        let mut focus = Focus { current: Some(row1), ..Default::default() };
+
+        // Frame 1: populate items.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, row0, r0, screen, Place::Page);
+            focus.item(ui, row1, r1, screen, Place::Page);
+            focus.item(ui, row2, r2, screen, Place::Page);
+            focus.end(&[row0], tab);
+        });
+        out.textures_delta.clear();
+
+        // Frame 2: modal opens and pauses background focus (even without begin()).
+        focus.pause_frame();
+
+        // Frame 3: modal closes; `row1` was removed while paused. `last` was preserved so focus snaps to `row2`.
+        let mut assigned = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, row0, r0, screen, Place::Page);
+            focus.item(ui, row2, r1, screen, Place::Page);
+            assigned = focus.end(&[row0], tab);
+        });
+        out.textures_delta.clear();
+        assert!(assigned);
+        assert_eq!(focus.current, Some(row2));
+    }
+
+    #[test]
+    fn stale_focus_falls_back_to_scene_default_when_scene_changes() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 400.0));
+        let tab = Id::unique("tab-home");
+        let old0 = Id::unique("old-0");
+        let old1 = Id::unique("old-1");
+        let new0 = Id::unique("new-0");
+        let new1 = Id::unique("new-1");
+        let r0 = Rect::from_min_size(egui::pos2(20.0, 80.0), egui::vec2(200.0, 50.0));
+        let r1 = Rect::from_min_size(egui::pos2(20.0, 150.0), egui::vec2(200.0, 50.0));
+        let mut focus = Focus { current: Some(old1), ..Default::default() };
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, old0, r0, screen, Place::Page);
+            focus.item(ui, old1, r1, screen, Place::Page);
+            focus.end(&[old0], tab);
+        });
+        out.textures_delta.clear();
+
+        // Completely disjoint page items: scene default `new0` takes precedence.
+        let mut assigned = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, new0, r0, screen, Place::Page);
+            focus.item(ui, new1, r1, screen, Place::Page);
+            assigned = focus.end(&[new0], tab);
+        });
+        out.textures_delta.clear();
+        assert!(assigned);
+        assert_eq!(focus.current, Some(new0));
+    }
+
+    #[test]
+    fn directional_boundary_clamping_holds_focus_and_sets_bump() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let tl = Id::unique("grid-tl");
+        let tr = Id::unique("grid-tr");
+        let bl = Id::unique("grid-bl");
+        let br = Id::unique("grid-br");
+        let grid = [
+            (tl, Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 60.0))),
+            (tr, Rect::from_min_size(egui::pos2(160.0, 20.0), egui::vec2(100.0, 60.0))),
+            (bl, Rect::from_min_size(egui::pos2(20.0, 120.0), egui::vec2(100.0, 60.0))),
+            (br, Rect::from_min_size(egui::pos2(160.0, 120.0), egui::vec2(100.0, 60.0))),
+        ];
+        let mut focus = Focus { current: Some(tl), ..Default::default() };
+
+        let run = |focus: &mut Focus, dir: Option<Dir>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+                focus.begin(ui, dir, false);
+                for (id, rect) in grid {
+                    focus.item(ui, id, rect, screen, Place::Page);
+                }
+            });
+            out.textures_delta.clear();
+        };
+
+        run(&mut focus, None);
+        // Top-left boundary: Up and Left clamp without moving.
+        run(&mut focus, Some(Dir::Up));
+        assert_eq!(focus.current, Some(tl));
+        assert!(!focus.moved);
+        assert!(focus.bump.is_some());
+
+        focus.bump = None;
+        run(&mut focus, Some(Dir::Left));
+        assert_eq!(focus.current, Some(tl));
+        assert!(!focus.moved);
+        assert!(focus.bump.is_some());
+
+        // Move to top-right, then clamp Right (must not jump to bottom-left).
+        run(&mut focus, Some(Dir::Right));
+        assert_eq!(focus.current, Some(tr));
+        assert!(focus.moved);
+
+        focus.bump = None;
+        run(&mut focus, Some(Dir::Right));
+        assert_eq!(focus.current, Some(tr));
+        assert!(!focus.moved);
+        assert!(focus.bump.is_some());
+
+        // Move to bottom-right, then clamp Down.
+        run(&mut focus, Some(Dir::Down));
+        assert_eq!(focus.current, Some(br));
+        assert!(focus.moved);
+
+        focus.bump = None;
+        run(&mut focus, Some(Dir::Down));
+        assert_eq!(focus.current, Some(br));
+        assert!(!focus.moved);
+        assert!(focus.bump.is_some());
+    }
+
+    #[test]
+    fn zero_item_empty_list_is_safe_for_navigation_and_end() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let mut focus = Focus { current: Some(Id::unique("gone")), ..Default::default() };
+
+        let mut assigned = true;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, Some(Dir::Down), true);
+            assigned = focus.end(&[Id::unique("missing")], Id::unique("tab"));
+            focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
+        });
+        out.textures_delta.clear();
+        assert!(!assigned);
+        assert_eq!(focus.current, None);
+        assert!(!focus.moved);
+        assert_eq!(focus.focused(), None);
+        assert_eq!(focus.current_place(), None);
+        assert!(out.shapes.is_empty());
+
+        // Drawer mode with zero items also stays safe and clears stale IDs.
+        focus.current = Some(Id::unique("gone-drawer"));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, Some(Dir::Up), false, |_| false, true);
+            assigned = focus.end(&[], Id::unique("fallback"));
+        });
+        out.textures_delta.clear();
+        assert!(!assigned);
+        assert_eq!(focus.current, None);
+        assert!(!focus.moved);
+    }
+
+    #[test]
+    fn scroller_reveal_and_clamp_keep_tall_and_shrinking_content_visible() {
+        let mut sc = Scroller::default();
+        // Tall item (> view height) aligns top to viewport so it is never clipped behind the header.
+        sc.reveal(100.0, 420.0, 200.0, 20.0);
+        assert_eq!(sc.target, 100.0);
+
+        // Item near top never scrolls negative even with large margin.
+        sc.target = 50.0;
+        sc.reveal(8.0, 48.0, 200.0, 24.0);
+        assert_eq!(sc.target, 0.0);
+
+        // Non-finite or zero-height viewport is a safe no-op.
+        sc.target = 42.0;
+        sc.reveal(10.0, 50.0, 0.0, 12.0);
+        sc.reveal(f32::NAN, 50.0, 200.0, 12.0);
+        assert_eq!(sc.target, 42.0);
+
+        // Shrinking content clamps both `target` and `pos` immediately into bounds.
+        sc.pos = 1200.0;
+        sc.target = 1200.0;
+        sc.clamp(120.0, 400.0);
+        assert_eq!(sc.target, 0.0);
+        assert_eq!(sc.pos, 0.0);
     }
 }
 
