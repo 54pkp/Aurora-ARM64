@@ -1978,14 +1978,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let temp_idx = DISPLAY_TEMP_STEPS_K
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, &t)| t.abs_diff(temp_k))
+                .min_by_key(|&(_, &t)| t.abs_diff(temp_k))
                 .map(|(i, _)| i)
                 .unwrap_or(7);
             let night_cfg = bp.settings.night_mode;
             let night_temp_idx = NIGHT_MODE_TEMP_STEPS_K
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
+                .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
                 .map(|(i, _)| i)
                 .unwrap_or(2);
             let hdr_guard_notice = if color_output.bypassed_for_hdr {
@@ -2091,7 +2091,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         let idx = DISPLAY_TEMP_STEPS_K
                             .iter()
                             .enumerate()
-                            .min_by_key(|(_, &t)| t.abs_diff(cur))
+                            .min_by_key(|&(_, &t)| t.abs_diff(cur))
                             .map(|(i, _)| i)
                             .unwrap_or(7);
                         let next = DISPLAY_TEMP_STEPS_K
@@ -2138,7 +2138,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         let idx = NIGHT_MODE_TEMP_STEPS_K
                             .iter()
                             .enumerate()
-                            .min_by_key(|(_, &t)| t.abs_diff(cur))
+                            .min_by_key(|&(_, &t)| t.abs_diff(cur))
                             .map(|(i, _)| i)
                             .unwrap_or(2);
                         let next = NIGHT_MODE_TEMP_STEPS_K
@@ -2198,14 +2198,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let mic_gain_idx = AUDIO_GAIN_STEPS_PCT
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, &g)| g.abs_diff(mic_gain))
+                .min_by_key(|&(_, &g)| g.abs_diff(mic_gain))
                 .map(|(i, _)| i)
                 .unwrap_or(10);
             let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
             let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, &v)| v.abs_diff(safe_ceil))
+                .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
                 .map(|(i, _)| i)
                 .unwrap_or(5);
             vec![
@@ -2252,7 +2252,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         let idx = AUDIO_GAIN_STEPS_PCT
                             .iter()
                             .enumerate()
-                            .min_by_key(|(_, &g)| g.abs_diff(cur))
+                            .min_by_key(|&(_, &g)| g.abs_diff(cur))
                             .map(|(i, _)| i)
                             .unwrap_or(10);
                         let next = AUDIO_GAIN_STEPS_PCT
@@ -2289,7 +2289,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         let idx = SAFE_VOLUME_STEPS_PCT
                             .iter()
                             .enumerate()
-                            .min_by_key(|(_, &v)| v.abs_diff(cur))
+                            .min_by_key(|&(_, &v)| v.abs_diff(cur))
                             .map(|(i, _)| i)
                             .unwrap_or(5);
                         let next = SAFE_VOLUME_STEPS_PCT
