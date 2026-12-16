@@ -48,7 +48,31 @@ impl Error {
 #[allow(dead_code)]
 pub(super) mod presentation {
     use super::Error;
-    use egui::{Color32, ColorImage, Rect, pos2, vec2};
+    use egui::{Color32, ColorImage, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+
+    /// Steam Game Mode QAM surface tokens (`sp.css`): `#23262e` elevated surface,
+    /// `#0e141b` recessed canvas, `#ffffff` crisp focus border, `#1a9fff` active accent.
+    pub(super) const STEAM_SURFACE_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+    pub(super) const STEAM_CANVAS_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+    pub(super) const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+    pub(super) const STEAM_FOCUS_BORDER: Color32 = Color32::WHITE;
+    pub(super) const STEAM_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+
+    /// Paint the isolated Decky plugin viewport backdrop and crisp focus border
+    /// when `ActiveSkin::SteamGameMode` is active (zero Aurora rounded pill bleed).
+    pub(super) fn paint_panel_surface(painter: &Painter, rect: Rect, steam_skin: bool, focused: bool) {
+        if !steam_skin {
+            return;
+        }
+        let radius = CornerRadius::same(2);
+        painter.rect_filled(rect, radius, STEAM_CANVAS_BG);
+        let border = if focused {
+            Stroke::new(2.0_f32, STEAM_FOCUS_BORDER)
+        } else {
+            Stroke::new(1.0_f32, STEAM_BORDER)
+        };
+        painter.rect_stroke(rect, radius, border, StrokeKind::Outside);
+    }
 
     pub(super) const MIN_BRIDGE_WIDTH: usize = 260;
     pub(super) const MAX_BRIDGE_WIDTH: usize = 1920;
@@ -150,7 +174,7 @@ pub(super) mod presentation {
     pub(super) struct ViewPresentation {
         phase: RenderPhase,
         fallback: Option<ColorImage>,
-        fallback_key: Option<(RenderPhase, [usize; 2])>,
+        fallback_key: Option<(RenderPhase, [usize; 2], bool)>,
     }
 
     impl ViewPresentation {
@@ -195,6 +219,12 @@ pub(super) mod presentation {
         /// Returns a cached fallback image while loading or failed, or `None`
         /// once the live plugin surface is ready.
         pub(super) fn fallback_image(&mut self, size: [usize; 2]) -> Option<&ColorImage> {
+            self.fallback_image_for_skin(size, false)
+        }
+
+        /// Skin-aware fallback surface (`#23262e` / `#0e141b` / `#ffffff` border
+        /// when `steam_skin` is active).
+        pub(super) fn fallback_image_for_skin(&mut self, size: [usize; 2], steam_skin: bool) -> Option<&ColorImage> {
             if self.phase == RenderPhase::Ready {
                 return None;
             }
@@ -202,12 +232,12 @@ pub(super) mod presentation {
                 size[0].clamp(MIN_BRIDGE_WIDTH, MAX_BRIDGE_WIDTH),
                 size[1].clamp(MIN_BRIDGE_HEIGHT, MAX_BRIDGE_HEIGHT),
             ];
-            let key = (self.phase, clamped);
+            let key = (self.phase, clamped, steam_skin);
             if self.fallback_key == Some(key) {
                 return self.fallback.as_ref();
             }
-            let bg = Color32::from_rgb(20, 24, 33);
-            let border = Color32::from_rgb(46, 54, 70);
+            let bg = if steam_skin { STEAM_CANVAS_BG } else { Color32::from_rgb(20, 24, 33) };
+            let border = if steam_skin { STEAM_FOCUS_BORDER } else { Color32::from_rgb(46, 54, 70) };
             let image = match &mut self.fallback {
                 Some(existing) if existing.size == clamped => {
                     existing.pixels.fill(bg);
@@ -226,8 +256,10 @@ pub(super) mod presentation {
             }
             match self.phase {
                 RenderPhase::Loading { mounted, step } => {
-                    let track = Color32::from_rgb(38, 46, 62);
-                    let accent = if mounted {
+                    let track = if steam_skin { STEAM_SURFACE_BG } else { Color32::from_rgb(38, 46, 62) };
+                    let accent = if steam_skin {
+                        STEAM_ACCENT
+                    } else if mounted {
                         Color32::from_rgb(108, 174, 255)
                     } else {
                         Color32::from_rgb(82, 134, 214)
@@ -545,7 +577,21 @@ mod codec {
                 let count = meta["bytes"].as_u64().filter(|n| (1..=MAX_PNG as u64).contains(n));
                 Ok(Header::Frame(count.ok_or(Error::Protocol)? as usize))
             }
-            Some("call" | "cancel" | "service" | "back" | "close" | "keyboard" | "mounted" | "error" | "warning" | "bridge_open" | "bridge_send" | "bridge_close") => {
+            Some(
+                "call"
+                    | "cancel"
+                    | "service"
+                    | "storage_sync"
+                    | "back"
+                    | "close"
+                    | "keyboard"
+                    | "mounted"
+                    | "error"
+                    | "warning"
+                    | "bridge_open"
+                    | "bridge_send"
+                    | "bridge_close",
+            ) => {
                 Ok(Header::Message(meta))
             }
             _ => Err(Error::Protocol),

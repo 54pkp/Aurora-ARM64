@@ -95,6 +95,26 @@ pub(in super::super) struct Plan {
     change: Change,
 }
 
+/// Accepts Decky Loader v3.3.1+ on major version 3 (e.g. `"v3.3.1"`, `"3.3.2"`,
+/// `"v3.4.0"`, `"3.4.1-pre1"`), while rejecting v2.x, v4.x, older v3.3.0, or
+/// malformed version strings.
+pub(in super::super) fn is_supported_loader_version(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(pat), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (maj.parse::<u32>(), min.parse::<u32>(), pat.parse::<u32>()) else {
+        return false;
+    };
+    major == 3 && (minor > 3 || (minor == 3 && patch >= 1))
+}
+
 impl Snapshot {
     pub(in super::super) fn loader_version(&self) -> &str {
         &self.version
@@ -110,7 +130,7 @@ impl Snapshot {
     }
 
     fn plan(&self, change: Change) -> Result<Plan, Failure> {
-        if !matches!(self.version.as_str(), "v3.3.1" | "3.3.1") {
+        if !is_supported_loader_version(&self.version) {
             return Err(Failure::Version);
         }
         // A change must never leave behind a list we cannot read back.
@@ -602,3 +622,18 @@ impl Wire<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_compat_tests {
+    use super::*;
+
+    #[test]
+    fn loader_version_accepts_v3_3_1_plus_and_rejects_older_or_other_majors() {
+        for accepted in ["v3.3.1", "3.3.1", "v3.3.2", "3.3.9", "v3.4.0", "3.4.0", "v3.10.0-beta.1"] {
+            assert!(is_supported_loader_version(accepted), "expected {accepted} to be accepted");
+        }
+        for rejected in ["v2.9.0", "2.9.0", "v3.3.0", "3.2.9", "v4.0.0", "3.3", "invalid", ""] {
+            assert!(!is_supported_loader_version(rejected), "expected {rejected} to be rejected");
+        }
+    }
+}

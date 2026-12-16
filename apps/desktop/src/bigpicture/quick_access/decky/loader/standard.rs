@@ -28,9 +28,7 @@ const NPU: &str = "Odin3 NPU Power";
 
 /// Maximum serialized byte size for reviewable RPC arguments (64 KiB).
 /// Replaces the legacy 512-char hard rejection while keeping previews bounded.
-#[allow(dead_code)]
 pub(in super::super) const MAX_REVIEWABLE_ARGS_BYTES: usize = 64 * 1024;
-#[allow(dead_code)]
 pub(in super::super) const REVIEW_PREVIEW_CHARS: usize = 512;
 
 /// Single consolidated host safety policy for Decky plugin RPCs and host paths.
@@ -59,7 +57,6 @@ impl HostSafetyPolicy {
         "set_npu_profile",
         "set_vela_service_enabled",
     ];
-    #[allow(dead_code)]
     const FORBIDDEN_WRITE_PATH_PREFIXES: &'static [&'static str] = &["/run/vela-npu/power"];
     #[allow(dead_code)]
     const FORBIDDEN_STEAM_VDF_NAMES: &'static [&'static str] = &[
@@ -68,7 +65,6 @@ impl HostSafetyPolicy {
         "config.vdf",
         "shortcuts.vdf",
     ];
-    #[allow(dead_code)]
     const SENSITIVE_METHOD_TOKENS: &'static [&'static str] = &[
         "uninstall",
         "delete",
@@ -111,10 +107,48 @@ impl HostSafetyPolicy {
         Self::FORBIDDEN_STEAM_VDF_NAMES.contains(&file_name)
     }
 
+    /// True if any string argument recursively references a forbidden NPU power
+    /// control path (`/run/vela-npu/power`).
+    pub(in super::super) fn has_forbidden_npu_path_arg(args: &[Value]) -> bool {
+        fn walk(v: &Value, depth: usize) -> bool {
+            if depth == 0 {
+                return false;
+            }
+            match v {
+                Value::String(s) => {
+                    let normalized = s.replace('\\', "/").to_ascii_lowercase();
+                    HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES
+                        .iter()
+                        .any(|prefix| normalized.contains(prefix))
+                }
+                Value::Array(items) => items.iter().any(|item| walk(item, depth - 1)),
+                Value::Object(map) => map.iter().any(|(k, val)| {
+                    let k_norm = k.replace('\\', "/").to_ascii_lowercase();
+                    HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES
+                        .iter()
+                        .any(|prefix| k_norm.contains(prefix))
+                        || walk(val, depth - 1)
+                }),
+                _ => false,
+            }
+        }
+        args.iter().any(|arg| walk(arg, 16))
+    }
+
+    /// True if `method` or `args` attempts a forbidden NPU hardware write
+    /// (`set_npu_power_mode`, `set_npu_profile`, `set_vela_service_enabled`, or
+    /// any `/run/vela-npu/power/` path argument). Benign Vela read methods such
+    /// as `npu_update_status` and `check_npu_update` return `false`.
+    pub(in super::super) fn is_forbidden_npu_write(method: &str, args: &[Value]) -> bool {
+        Self::NPU_FORBIDDEN_WRITE_METHODS
+            .iter()
+            .any(|forbidden| forbidden.eq_ignore_ascii_case(method))
+            || Self::has_forbidden_npu_path_arg(args)
+    }
+
     /// Sensitive destructive, privileged lifecycle, update/upgrade, or outbound
     /// report methods that must ALWAYS remain confirmation-gated even when a
     /// plugin session is trusted.
-    #[allow(dead_code)]
     pub(in super::super) fn is_sensitive_method(method: &str) -> bool {
         if super::super::redaction::is_outbound_report_method(method)
             || super::super::redaction::is_update_or_upgrade_method(method)
@@ -139,7 +173,7 @@ impl HostSafetyPolicy {
                 Access::Denied
             };
         }
-        if Self::NPU_FORBIDDEN_WRITE_METHODS.contains(&method) {
+        if Self::is_forbidden_npu_write(method, args) {
             return Access::Denied;
         }
         Access::Confirm
@@ -149,7 +183,6 @@ impl HostSafetyPolicy {
     /// plugin for the current session (or version). Eliminates per-call consent
     /// fatigue for normal reads/state calls while keeping NPU redlines and
     /// sensitive destructive/outbound/upgrade methods gated.
-    #[allow(dead_code)]
     pub(in super::super) fn session_access(
         plugin_name: &str,
         method: &str,
@@ -165,22 +198,12 @@ impl HostSafetyPolicy {
         }
         Access::Confirm
     }
-
-    /// Known side-effecting getters that must not be silently promoted through
-    /// the static reviewed-reads table without explicit session trust.
-    fn is_non_readonly_getter(plugin_name: &str, method: &str) -> bool {
-        matches!(
-            (plugin_name, method),
-            ("LSFG-VK + SGSR", "get_panel_state") | ("Armada Control", "get_initial_config")
-        )
-    }
 }
 
 /// Format RPC arguments for native review with a 64 KiB cap (replacing the
 /// legacy 512-char hard rejection). Bidi and zero-width characters are still
 /// rejected; payloads longer than 512 chars are truncated cleanly with their
 /// exact byte length appended.
-#[allow(dead_code)]
 pub(in super::super) fn format_reviewable_args(args: &[Value]) -> Option<String> {
     let text = serde_json::to_string(args).ok()?;
     if text.len() > MAX_REVIEWABLE_ARGS_BYTES
@@ -435,7 +458,6 @@ impl Session {
             && args.is_empty()
             && !super::super::redaction::is_outbound_report_method(method)
             && !super::super::redaction::is_update_or_upgrade_method(method)
-            && !HostSafetyPolicy::is_non_readonly_getter(&plugin.name, method)
             && self
                 .reads
                 .iter()
@@ -449,7 +471,6 @@ impl Session {
     /// Evaluate access for a session that the user has explicitly trusted
     /// (eliminating per-call consent fatigue for non-sensitive reads/calls
     /// while preserving NPU read-only and sensitive-method confirmation gates).
-    #[allow(dead_code)]
     pub(in super::super) fn access_with_trust(&self, method: &str, args: &[Value], session_trusted: bool) -> Access {
         let base = self.access(method, args);
         if base != Access::Confirm {
@@ -1153,5 +1174,58 @@ mod resilience_tests {
         );
         assert_eq!(r2, Ok(json!({"ok": 2})));
         session.close().await;
+    }
+
+    #[test]
+    fn host_safety_policy_preserves_npu_redline_and_allows_benign_reads_and_large_args() {
+        // Odin3 NPU Power stays strictly read-only on get_npu_status with empty args.
+        assert_eq!(
+            HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[]),
+            Access::ReadOnly
+        );
+        assert_eq!(
+            HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[json!(1)]),
+            Access::Denied
+        );
+        assert_eq!(
+            HostSafetyPolicy::base_access("Odin3 NPU Power", "set_npu_power_mode", &[json!("high")]),
+            Access::Denied
+        );
+        assert_eq!(
+            HostSafetyPolicy::session_access("Odin3 NPU Power", "set_npu_profile", &[json!("perf")], true),
+            Access::Denied
+        );
+
+        // Non-NPU-Power plugins can call benign Vela read methods like npu_update_status,
+        // while explicit NPU writes and /run/vela-npu/power/ path args stay Denied.
+        assert!(!HostSafetyPolicy::is_forbidden_npu_write("npu_update_status", &[]));
+        assert!(!HostSafetyPolicy::is_forbidden_npu_write("check_npu_update", &[]));
+        assert_eq!(
+            HostSafetyPolicy::base_access("Vela", "npu_update_status", &[]),
+            Access::Confirm
+        );
+        assert_eq!(
+            HostSafetyPolicy::session_access("Vela", "npu_update_status", &[], true),
+            Access::ReadOnly
+        );
+        assert!(HostSafetyPolicy::is_forbidden_npu_write("set_npu_power_mode", &[]));
+        assert!(HostSafetyPolicy::is_forbidden_npu_write("set_npu_profile", &[]));
+        assert!(HostSafetyPolicy::is_forbidden_npu_write("set_vela_service_enabled", &[]));
+        assert!(HostSafetyPolicy::is_forbidden_npu_write(
+            "write_file",
+            &[json!({"path": "/run/vela-npu/power/mode"})]
+        ));
+        assert_eq!(
+            HostSafetyPolicy::base_access("Vela", "write_file", &[json!("/run/vela-npu/power/profile")]),
+            Access::Denied
+        );
+
+        // 2 KiB JSON args pass format_reviewable_args with bounded preview; >64 KiB & bidi rejected.
+        let payload_2k = vec![json!({"config": "a".repeat(2048)})];
+        let formatted = format_reviewable_args(&payload_2k).expect("2 KiB payload must be reviewable");
+        assert!(formatted.contains("bytes)"));
+        assert!(formatted.chars().count() < 600);
+        assert!(format_reviewable_args(&[json!("x".repeat(MAX_REVIEWABLE_ARGS_BYTES + 1))]).is_none());
+        assert!(format_reviewable_args(&[json!("\u{202e}spoof")]).is_none());
     }
 }

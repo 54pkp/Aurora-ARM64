@@ -26,7 +26,7 @@ mod wine_cellar;
 
 pub(super) use declaration::REVIEW_ID;
 pub(super) use manager::{
-    BridgeCommand, BridgeOutput, BridgeStatus, Prepared, prepare, start,
+    BridgeCommand, BridgeOutput, BridgeStatus, Prepared, prepare, start, verify_plugin_loopback,
 };
 
 use std::fs;
@@ -127,7 +127,11 @@ pub(super) fn parse_loopback_target(raw: &str) -> Result<LoopbackTarget, Loopbac
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') || path.contains("..") {
+    if authority.is_empty()
+        || authority.contains('@')
+        || path.contains("..")
+        || path.replace('\\', "/").to_ascii_lowercase().contains("/run/vela-npu/power")
+    {
         return Err(LoopbackVerifyError::InvalidUrl);
     }
     let (host, port_str) = if let Some(ipv6_rest) = authority.strip_prefix('[') {
@@ -370,14 +374,33 @@ pub(super) fn verify_loopback_listener_in_proc(
 
 /// Convenience wrapper verifying against the real `/proc` filesystem and
 /// current effective UID.
-#[allow(dead_code)]
 pub(super) fn verify_loopback_listener(
     target: &LoopbackTarget,
     policy: &LoopbackPolicy,
 ) -> Result<VerifiedLoopbackListener, LoopbackVerifyError> {
-    // SAFETY: geteuid has no preconditions and never fails on Linux.
-    let uid = unsafe { libc::geteuid() };
-    verify_loopback_listener_in_proc(Path::new("/proc"), target, uid, policy)
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid has no preconditions and never fails on Linux.
+        let uid = unsafe { libc::geteuid() };
+        verify_loopback_listener_in_proc(Path::new("/proc"), target, uid, policy)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, policy);
+        Err(LoopbackVerifyError::UnreadableProcfs)
+    }
+}
+
+/// Parse, validate, and procfs-verify a loopback target URL against `policy`.
+/// Strictly blocks port `1337`, privileged ports `< 1024`, non-loopback hosts,
+/// path traversal, and `/run/vela-npu/power/` paths.
+pub(super) fn verify_loopback_target(
+    raw_url: &str,
+    policy: &LoopbackPolicy,
+) -> Result<(LoopbackTarget, VerifiedLoopbackListener), LoopbackVerifyError> {
+    let target = parse_loopback_target(raw_url)?;
+    let listener = verify_loopback_listener(&target, policy)?;
+    Ok((target, listener))
 }
 
 #[cfg(test)]
@@ -425,8 +448,13 @@ mod generic_proxy_tests {
             parse_loopback_target("http://127.0.0.1:9090/../secret"),
             Err(LoopbackVerifyError::InvalidUrl)
         );
+        assert_eq!(
+            parse_loopback_target("http://127.0.0.1:9090/run/vela-npu/power/mode"),
+            Err(LoopbackVerifyError::InvalidUrl)
+        );
     }
 
+    #[cfg(unix)]
     #[test]
     fn procfs_verifies_plugin_owned_and_user_approved_daemons_without_version_pins() {
         let root = tempfile::tempdir().unwrap();

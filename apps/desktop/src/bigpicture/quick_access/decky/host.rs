@@ -133,6 +133,7 @@ fn key(press: Press) -> Option<&'static str> {
         Press::Lb => "lb",
         Press::Rb => "rb",
         Press::Start => "start",
+        Press::Select => "select",
         _ => return None,
     })
 }
@@ -246,8 +247,79 @@ impl Host {
             frames: frames.clone(),
             ctx: rows.ui.ctx().clone(),
         };
+        let plugin_for_hooks = plugin.name.clone();
+        let hooks = runtime::RuntimeHooks {
+            service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
+                match super::services::parse_host_action(method, args) {
+                    Ok(super::services::HostServiceAction::FetchNoCors(req)) => Some(Box::pin(async move {
+                        let resp = super::services::execute_fetch_no_cors(&req)
+                            .await
+                            .map_err(|_| t!("Aurora service unavailable"))?;
+                        Ok(json!({
+                            "status": resp.status,
+                            "headers": resp.headers,
+                            "body": resp.body,
+                        }))
+                    })),
+                    Ok(_) => Some(Box::pin(async { Err(t!("Permission denied")) })),
+                    Err(super::services::ServiceError::ForbiddenTarget) => {
+                        Some(Box::pin(async { Err(t!("Permission denied")) }))
+                    }
+                    Err(super::services::ServiceError::InvalidArgs) => {
+                        Some(Box::pin(async { Err(t!("Cannot review this request")) }))
+                    }
+                    Err(super::services::ServiceError::Unavailable) if method == "loopback_fetch" => {
+                        let raw_url = args.get("url").and_then(Value::as_str).map(str::to_owned);
+                        let approved_port = args
+                            .get("approved_port")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u16::try_from(p).ok());
+                        let plugin_name = plugin_for_hooks.clone();
+                        Some(Box::pin(async move {
+                            let Some(url) = raw_url else {
+                                return Err(t!("Cannot review this request"));
+                            };
+                            let (target, _) = tokio::task::spawn_blocking(move || {
+                                super::local_bridge::verify_plugin_loopback(&plugin_name, &url, approved_port)
+                            })
+                            .await
+                            .map_err(|_| t!("Aurora service unavailable"))?
+                            .map_err(|_| t!("Permission denied"))?;
+                            if target.scheme != super::local_bridge::LoopbackScheme::Http {
+                                return Err(t!("Permission denied"));
+                            }
+                            let Some(http) = super::local_bridge::loopback_http_client() else {
+                                return Err(t!("Aurora service unavailable"));
+                            };
+                            let host = if target.host == "::1" { "[::1]" } else { target.host.as_str() };
+                            let endpoint = format!("http://{host}:{}{}", target.port, target.path);
+                            let resp = http
+                                .get(&endpoint)
+                                .send()
+                                .await
+                                .map_err(|_| t!("Aurora service unavailable"))?;
+                            let status = resp.status().as_u16();
+                            let body = resp.text().await.map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({"status": status, "body": body}))
+                        }))
+                    }
+                    Err(_) => None,
+                }
+            })),
+            on_fault: Some(Arc::new(|plugin_name: &str, is_timeout: bool| {
+                if is_timeout {
+                    let _ = super::management::record_runtime_rpc_timeout(plugin_name);
+                } else {
+                    let _ = super::management::record_runtime_crash(plugin_name);
+                }
+            })),
+        };
         f.app._rt.spawn(async move {
-            if let Err(fault) = runtime::run(plugin, info, preview, fixture, bridge_ok, size, recv, &client, owner).await {
+            if let Err(fault) = runtime::run_with_hooks(
+                plugin, info, preview, fixture, bridge_ok, size, recv, &client, owner, hooks,
+            )
+            .await
+            {
                 let _ = client.post(Notice::Failure(fault));
             }
             client.ctx.request_repaint();
@@ -796,6 +868,14 @@ impl Host {
         let size = vec2(self.size[0] as f32, self.size[1] as f32);
         let fit = (rows.span.span() / size.x).min(space / size.y);
         let rect = Rect::from_min_size(pos2(rows.span.center() - size.x * fit * 0.5, rows.y), size * fit);
+        let steam_skin = rows
+            .ui
+            .ctx()
+            .data(|d| {
+                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
+            })
+            .is_some_and(|skin| skin.is_steam_game_mode());
+        super::renderer::presentation::paint_panel_surface(rows.ui.painter(), rect, steam_skin, rows.active);
         rows.ui.painter().image(
             image.id(),
             rect,
@@ -1035,6 +1115,8 @@ mod tests {
         assert_eq!(key(Press::B), Some("back"));
         assert_eq!(key(Press::A), Some("accept"));
         assert_eq!(key(Press::Rb), Some("rb"));
+        assert_eq!(key(Press::Start), Some("start"));
+        assert_eq!(key(Press::Select), Some("select"));
         assert_eq!(key(Press::Move(Dir::Down)), Some("down"));
         assert_eq!(key(Press::QuickAccess), None);
         assert_eq!(key(Press::Guide), None);
