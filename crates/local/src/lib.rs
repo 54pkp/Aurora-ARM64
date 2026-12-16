@@ -12,7 +12,9 @@ pub mod odin_verify;
 pub mod servers;
 
 pub mod compat;
+pub mod soundtrack;
 pub mod steam_settings;
+pub mod storage_breakdown;
 
 use model::{AppId, InstallState, InstalledGame, LocalAccount};
 use std::collections::HashMap;
