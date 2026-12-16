@@ -821,8 +821,8 @@ pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
     let columns: usize = if max_modal_w >= 540.0 { 2 } else { 1 };
     let rows: usize = GUIDE_CHORDS.len().div_ceil(columns);
 
-    let desired_w = if columns == 2 { 760.0 } else { 420.0 };
-    let desired_h = if columns == 2 { 410.0 } else { 480.0 };
+    let desired_w: f32 = if columns == 2 { 760.0 } else { 420.0 };
+    let desired_h: f32 = if columns == 2 { 410.0 } else { 480.0 };
 
     let modal_w = desired_w.min(max_modal_w);
     let modal_h = desired_h.min(max_modal_h);
