@@ -87,3 +87,7 @@ python3 tools/odin3-compat-test.py "$testdir" proton x11 --tool "$arm64_ge" --vu
 python3 tools/odin3-compat-test.py "$testdir" proton x11 --tool "$arm64_proton" --vulkan --focus-probe
 python3 tools/odin3-compat-test.py "$testdir" proton wayland --tool "$arm64_ge" --vulkan --focus-probe
 ```
+
+## 2026-12-17 内屏补测（c009c82）
+
+**W11、G06**　离线副本被强制结束后原 Aurora 自动全屏获焦，游戏休眠恢复后关闭窗口也返回详情。这两种成功路径都未覆盖请求注意标记阻止恢复、Xwayland 手动切焦后半屏的失败条件。两项仍在待复测队列。 详见[测试记录与待复测清单](odin3-game-mode.zh-CN.md#待测清单与执行顺序)。
