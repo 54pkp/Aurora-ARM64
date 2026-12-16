@@ -54,6 +54,7 @@ pub(crate) mod steam_skin_switch;
 pub(crate) mod steam_skin_views;
 pub(crate) mod steam_skin_widgets;
 pub(crate) mod steam_skin_overlay;
+pub(crate) mod steam_skin_settings;
 pub(crate) mod system;
 pub(crate) mod theme_tokens;
 pub(crate) mod ui_feedback;
