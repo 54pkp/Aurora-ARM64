@@ -9,6 +9,7 @@ mod host;
 mod inventory;
 mod loader;
 mod local_bridge;
+mod lsfg;
 mod management;
 mod redaction;
 mod renderer;

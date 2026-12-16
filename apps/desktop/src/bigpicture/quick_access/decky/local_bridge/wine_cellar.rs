@@ -362,6 +362,60 @@ pub(super) struct LocalizedToolError {
     pub message: String,
 }
 
+#[allow(dead_code)]
+impl LocalizedToolError {
+    /// Explicit actionable warning guiding the user to switch to a detected
+    /// fallback tool or reinstall in Wine Cellar, without mutating Steam VDF.
+    pub(super) fn actionable_warning_for(&self, lang: i18n::Lang) -> String {
+        let safe_tool = sanitize_tool_label(&self.requested);
+        let safe_fallback = self.fallback_tool.as_deref().map(sanitize_tool_label);
+        match (lang, safe_fallback) {
+            (i18n::Lang::SimplifiedChinese, Some(fallback)) => format!(
+                "兼容工具“{safe_tool}”已缺失或被移除，请改选“{fallback}”或在 Wine Cellar 中重新安装。原有 Steam 设置未被修改。"
+            ),
+            (i18n::Lang::SimplifiedChinese, None) => format!(
+                "兼容工具“{safe_tool}”已缺失或被移除，且未检测到可用回退工具，请在 Wine Cellar 中安装 Proton/Wine 工具。原有 Steam 设置未被修改。"
+            ),
+            (_, Some(fallback)) => format!(
+                "Compatibility tool '{safe_tool}' is missing or was removed. Switch to '{fallback}' or reinstall it in Wine Cellar. Original Steam settings were not changed."
+            ),
+            (_, None) => format!(
+                "Compatibility tool '{safe_tool}' is missing or was removed and no fallback tool is installed. Install a Proton/Wine tool in Wine Cellar. Original Steam settings were not changed."
+            ),
+        }
+    }
+
+    pub(super) fn actionable_warning(&self) -> String {
+        self.actionable_warning_for(i18n::language())
+    }
+}
+
+/// Source from which the global default compatibility tool was detected read-only (`P05b.06`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GlobalDefaultSource {
+    /// Explicit Aurora global override (`client::proton_override()`).
+    AuroraOverride,
+    /// Steam `config/config.vdf` `CompatToolMapping["0"]`, read strictly read-only.
+    SteamConfigVdf,
+    /// Automatic fallback chosen from installed tools when no explicit default is set.
+    AutomaticFallback,
+    /// No global default is configured and no installed compatibility tool was found.
+    None,
+}
+
+/// Result of read-only global default compatibility tool detection (`P05b.06`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GlobalDefaultDetection {
+    pub source: GlobalDefaultSource,
+    pub configured_name: Option<String>,
+    pub effective_tool: Option<String>,
+    pub display_name: Option<String>,
+    pub is_missing: bool,
+    pub warning: Option<LocalizedToolError>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskParseError {
     Oversize,
@@ -1024,6 +1078,117 @@ pub(super) fn can_remove_compat_tool(
     })
 }
 
+/// Render a deterministic localized protection notice for a blocked tool
+/// removal (`P05b.05`) for the requested UI language without mutating global
+/// locale state.
+#[allow(dead_code)]
+pub(super) fn removal_protection_notice_for(
+    blocked: &CompatToolRemovalBlocked,
+    lang: i18n::Lang,
+) -> String {
+    if lang != i18n::Lang::SimplifiedChinese {
+        return blocked.message.clone();
+    }
+    let tool = sanitize_tool_label(&blocked.tool);
+    match blocked.reason {
+        RemovalBlockReason::InUseByRunningGame => {
+            format!("兼容工具“{tool}”正被运行中的游戏使用，无法卸载。")
+        }
+        RemovalBlockReason::AmbiguousActiveSession => {
+            format!("无法核实当前活动游戏会话，暂不允许卸载兼容工具“{tool}”。")
+        }
+        RemovalBlockReason::PinnedAsActive { .. } => {
+            format!("兼容工具“{tool}”已被固定为当前启用版本，无法卸载。")
+        }
+        RemovalBlockReason::ProtectedSystemTool => {
+            format!("无法卸载由系统或 Valve 管理的兼容工具“{tool}”。")
+        }
+        RemovalBlockReason::InvalidOrMissing => {
+            format!("兼容工具“{tool}”缺失或无效。原有 Steam 设置未被修改。")
+        }
+    }
+}
+
+/// Detect the effective global default compatibility tool strictly read-only
+/// (`P05b.06`), checking Aurora's override first, then Steam `config/config.vdf`
+/// `CompatToolMapping["0"]`, and finally the automatic installed fallback.
+///
+/// Never mutates Steam `config.vdf` or `compatibilitytools.d`.
+#[allow(dead_code)]
+pub(super) fn detect_global_default_tool(
+    steam_root: Option<&Path>,
+    aurora_override: Option<&str>,
+    installed: &[CompatToolEntry],
+) -> GlobalDefaultDetection {
+    let normalized_aurora = aurora_override
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != client::DEFAULT_PROTON && *name != client::NATIVE);
+
+    let (source, configured) = if let Some(name) = normalized_aurora {
+        (GlobalDefaultSource::AuroraOverride, Some(name.to_owned()))
+    } else if let Some(steam_name) = steam_root
+        .and_then(|root| local::compat::mapped_tool(root, 0))
+        .map(|(name, _)| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
+        (GlobalDefaultSource::SteamConfigVdf, Some(steam_name))
+    } else {
+        (GlobalDefaultSource::AutomaticFallback, None)
+    };
+
+    if let Some(configured_name) = configured {
+        match validate_tool_selection_localized(installed, &configured_name) {
+            Ok(canonical) => {
+                let display_name = find_installed_tool(installed, &canonical)
+                    .map(|entry| entry.display.clone());
+                return GlobalDefaultDetection {
+                    source,
+                    configured_name: Some(configured_name),
+                    effective_tool: Some(canonical),
+                    display_name,
+                    is_missing: false,
+                    warning: None,
+                };
+            }
+            Err(err) => {
+                let fallback_display = err
+                    .fallback_tool
+                    .as_deref()
+                    .and_then(|name| find_installed_tool(installed, name))
+                    .map(|entry| entry.display.clone());
+                return GlobalDefaultDetection {
+                    source,
+                    configured_name: Some(configured_name),
+                    effective_tool: err.fallback_tool.clone(),
+                    display_name: fallback_display,
+                    is_missing: true,
+                    warning: Some(err),
+                };
+            }
+        }
+    }
+
+    if let Some(fallback) = pick_fallback_tool(installed, None) {
+        GlobalDefaultDetection {
+            source: GlobalDefaultSource::AutomaticFallback,
+            configured_name: None,
+            effective_tool: Some(fallback.name.clone()),
+            display_name: Some(fallback.display.clone()),
+            is_missing: false,
+            warning: None,
+        }
+    } else {
+        GlobalDefaultDetection {
+            source: GlobalDefaultSource::None,
+            configured_name: None,
+            effective_tool: None,
+            display_name: None,
+            is_missing: false,
+            warning: None,
+        }
+    }
+}
+
 /// Validate a compatibility tool selection read-only and return a clear
 /// localized error when missing or invalid, without mutating Steam VDF files.
 #[allow(dead_code)]
@@ -1071,7 +1236,28 @@ pub(super) fn validate_task(
         ));
     }
     let action = parse_task(data).map_err(TaskValidationError::Parse)?;
-    let plan = plan_compat_write(ctx, action).map_err(TaskValidationError::Policy)?;
+    let plan = match plan_compat_write(ctx, action.clone()) {
+        Ok(plan) => plan,
+        Err(CompatWriteError::ActiveToolInUse { tool, reason }) => {
+            if let CompatWriteAction::RemoveTool {
+                tool_name,
+                dir_name,
+            } = &action
+                && let Err(blocked) = can_remove_compat_tool(ctx, tool_name, dir_name)
+            {
+                return Err(TaskValidationError::Policy(
+                    CompatWriteError::ActiveToolInUse {
+                        tool: blocked.tool,
+                        reason: blocked.message,
+                    },
+                ));
+            }
+            return Err(TaskValidationError::Policy(
+                CompatWriteError::ActiveToolInUse { tool, reason },
+            ));
+        }
+        Err(err) => return Err(TaskValidationError::Policy(err)),
+    };
     if let CompatWriteAction::RemoveTool {
         tool_name,
         dir_name,
@@ -1911,5 +2097,177 @@ mod tests {
 
         // Steam config.vdf is never mutated.
         assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
+    }
+
+    #[test]
+    fn p05b_05_in_use_tool_removal_returns_clear_chinese_protection_notice() {
+        let (_tmp, root, compat) = setup_root();
+        let mut active = ActiveSession::idle();
+        active.add_active_app(1091500);
+        active.add_active_tool_name("GE-Proton10-34");
+        let ctx = test_ctx(root.clone(), WritePolicy::PermissionGated, active);
+
+        let blocked = can_remove_compat_tool(&ctx, "GE-Proton10-34", "GE-Proton10-34")
+            .expect_err("running game tool must be blocked from uninstall");
+        assert_eq!(blocked.reason, RemovalBlockReason::InUseByRunningGame);
+        let zh_notice = removal_protection_notice_for(&blocked, i18n::Lang::SimplifiedChinese);
+        assert!(zh_notice.contains("GE-Proton10-34"), "{zh_notice}");
+        assert!(zh_notice.contains("正被运行中的游戏使用"), "{zh_notice}");
+        assert!(zh_notice.contains("无法卸载"), "{zh_notice}");
+        assert!(notification_envelope(&zh_notice).is_some());
+
+        // Bridge task validation must also surface the localized protection message
+        // rather than a raw internal string, and leave the tool folder intact.
+        let remove_json = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "tool_name": "GE-Proton10-34",
+                    "directory_name": "GE-Proton10-34"
+                }
+            }
+        })
+        .to_string();
+        match validate_task(&ctx, &remove_json) {
+            Err(TaskValidationError::Policy(CompatWriteError::ActiveToolInUse { tool, reason })) => {
+                assert_eq!(tool, "GE-Proton10-34");
+                assert_eq!(reason, blocked.message);
+                assert!(notification_envelope(&reason).is_some());
+            }
+            other => panic!("expected ActiveToolInUse protection block, got {other:?}"),
+        }
+        assert!(compat.join("GE-Proton10-34").is_dir());
+    }
+
+    #[test]
+    fn p05b_06_global_default_tool_detection_is_accurate_and_read_only() {
+        let (_tmp, root, _compat) = setup_root();
+        let ctx = test_ctx(root.clone(), WritePolicy::ReadOnly, ActiveSession::idle());
+        let cfg_dir = root.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+        let original_cfg = br#""InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"CompatToolMapping"
+				{
+					"0"
+					{
+						"name"		"GE-Proton10-34"
+						"config"	""
+						"priority"	"75"
+					}
+				}
+			}
+		}
+	}
+}
+"#;
+        fs::write(&cfg_path, original_cfg).unwrap();
+
+        // 1. Steam config.vdf CompatToolMapping["0"] is detected read-only when no Aurora override is set.
+        let from_steam = detect_global_default_tool(Some(&root), None, &ctx.installed);
+        assert_eq!(from_steam.source, GlobalDefaultSource::SteamConfigVdf);
+        assert_eq!(from_steam.configured_name.as_deref(), Some("GE-Proton10-34"));
+        assert_eq!(from_steam.effective_tool.as_deref(), Some("GE-Proton10-34"));
+        assert_eq!(from_steam.display_name.as_deref(), Some("GE-Proton 10-34"));
+        assert!(!from_steam.is_missing);
+        assert!(from_steam.warning.is_none());
+
+        // Sentinel values (@proton / @native / blank) fall through to Steam config.vdf.
+        let from_sentinel =
+            detect_global_default_tool(Some(&root), Some(client::DEFAULT_PROTON), &ctx.installed);
+        assert_eq!(from_sentinel.source, GlobalDefaultSource::SteamConfigVdf);
+        assert_eq!(from_sentinel.effective_tool.as_deref(), Some("GE-Proton10-34"));
+
+        // 2. Explicit Aurora override takes precedence over Steam config.vdf.
+        let from_aurora = detect_global_default_tool(
+            Some(&root),
+            Some("proton-experimental-arm64"),
+            &ctx.installed,
+        );
+        assert_eq!(from_aurora.source, GlobalDefaultSource::AuroraOverride);
+        assert_eq!(
+            from_aurora.effective_tool.as_deref(),
+            Some("proton-experimental-arm64")
+        );
+        assert!(!from_aurora.is_missing);
+
+        // 3. Missing global default is flagged with fallback tool and warning.
+        let missing_override =
+            detect_global_default_tool(Some(&root), Some("Removed-GE-Proton"), &ctx.installed);
+        assert_eq!(missing_override.source, GlobalDefaultSource::AuroraOverride);
+        assert_eq!(
+            missing_override.configured_name.as_deref(),
+            Some("Removed-GE-Proton")
+        );
+        assert!(missing_override.is_missing);
+        assert_eq!(
+            missing_override.effective_tool.as_deref(),
+            Some("proton-experimental-arm64")
+        );
+        assert!(missing_override.warning.is_some());
+
+        // 4. Without Steam config.vdf or Aurora override, falls back automatically to best installed tool.
+        let auto_fallback = detect_global_default_tool(None, None, &ctx.installed);
+        assert_eq!(auto_fallback.source, GlobalDefaultSource::AutomaticFallback);
+        assert_eq!(
+            auto_fallback.effective_tool.as_deref(),
+            Some("proton-experimental-arm64")
+        );
+        assert!(!auto_fallback.is_missing);
+
+        // 5. Empty installed catalog reports GlobalDefaultSource::None.
+        let none_detected = detect_global_default_tool(None, None, &[]);
+        assert_eq!(none_detected.source, GlobalDefaultSource::None);
+        assert!(none_detected.effective_tool.is_none());
+
+        // Steam config.vdf bytes remain 100% untouched.
+        assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
+    }
+
+    #[test]
+    fn p05b_07_stale_or_missing_tool_selection_produces_actionable_chinese_warning() {
+        let (_tmp, root, _compat) = setup_root();
+        let ctx = test_ctx(root, WritePolicy::ReadOnly, ActiveSession::idle());
+
+        // With an installed fallback tool available:
+        let err_with_fallback =
+            validate_tool_selection_localized(&ctx.installed, "GE-Proton9-99-Removed")
+                .expect_err("removed tool selection must fail");
+        assert_eq!(
+            err_with_fallback.fallback_tool.as_deref(),
+            Some("proton-experimental-arm64")
+        );
+        let zh_with_fallback =
+            err_with_fallback.actionable_warning_for(i18n::Lang::SimplifiedChinese);
+        assert!(zh_with_fallback.contains("GE-Proton9-99-Removed"), "{zh_with_fallback}");
+        assert!(zh_with_fallback.contains("proton-experimental-arm64"), "{zh_with_fallback}");
+        assert!(zh_with_fallback.contains("Wine Cellar"), "{zh_with_fallback}");
+        assert!(zh_with_fallback.contains("原有 Steam 设置未被修改"), "{zh_with_fallback}");
+        assert!(notification_envelope(&zh_with_fallback).is_some());
+
+        // With no installed fallback tools available:
+        let err_no_fallback = validate_tool_selection_localized(&[], "GE-Proton9-99-Removed")
+            .expect_err("removed tool with no fallback must fail");
+        assert!(err_no_fallback.fallback_tool.is_none());
+        let zh_no_fallback =
+            err_no_fallback.actionable_warning_for(i18n::Lang::SimplifiedChinese);
+        assert!(zh_no_fallback.contains("GE-Proton9-99-Removed"), "{zh_no_fallback}");
+        assert!(zh_no_fallback.contains("未检测到可用回退工具"), "{zh_no_fallback}");
+        assert!(zh_no_fallback.contains("Wine Cellar"), "{zh_no_fallback}");
+        assert!(notification_envelope(&zh_no_fallback).is_some());
+
+        // Control characters in stale tool names are sanitized before formatting.
+        let err_control = validate_tool_selection_localized(&ctx.installed, "bad\u{0007}\ntool")
+            .expect_err("invalid tool name must fail");
+        let zh_control = err_control.actionable_warning_for(i18n::Lang::SimplifiedChinese);
+        assert!(notification_envelope(&zh_control).is_some());
     }
 }
