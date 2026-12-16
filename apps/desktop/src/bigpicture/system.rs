@@ -42,6 +42,7 @@ pub(crate) mod perf_profile;
 pub(crate) mod family_pin;
 pub(crate) mod wifi_clock;
 pub(crate) mod personalization;
+pub(crate) mod notif_rules;
 
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
