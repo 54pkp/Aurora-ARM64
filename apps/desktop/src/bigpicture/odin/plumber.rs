@@ -1,6 +1,13 @@
 //! InputPlumber v0.83.0. Only enter from the dedicated game child. Never
 //! edit a profile file, start the service or replace a custom controller map.
-use super::gate::{Gate, Step};
+use super::{
+    controller_target::{
+        ARMADA_CONTROLLER_CONF_PATH, ArmadaControllerTarget, DEFAULT_COMPOSITE_DEVICE_PATH,
+        TargetSwitchGuard, build_set_target_devices_argv, build_set_target_devices_argv_from_slice,
+        read_previous_target_or_default,
+    },
+    gate::{Gate, Step},
+};
 use futures_util::{
     StreamExt,
     future::{try_join, try_join_all},
@@ -524,6 +531,107 @@ fn plan_intercept_transition(
     Ok(InterceptAction::Write(desired))
 }
 
+const RESTORE_MAX_ROUNDS: usize = 12;
+const RESTORE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestorePollDecision {
+    Converged,
+    RetryAfterPoll,
+    ModeUnconfirmed,
+}
+
+fn evaluate_original_map_convergence(
+    current_mode: u32,
+    original_mode: u32,
+    round: usize,
+    max_rounds: usize,
+) -> RestorePollDecision {
+    if current_mode == original_mode {
+        RestorePollDecision::Converged
+    } else if round + 1 < max_rounds {
+        RestorePollDecision::RetryAfterPoll
+    } else {
+        RestorePollDecision::ModeUnconfirmed
+    }
+}
+
+#[allow(dead_code)]
+fn spawn_busctl_argv(argv: Vec<String>) {
+    let Some((program, args)) = argv.split_first() else {
+        return;
+    };
+    if program != "busctl" || args.is_empty() {
+        return;
+    }
+    let program = program.clone();
+    let args = args.to_vec();
+    if let Err(err) = std::thread::Builder::new()
+        .name("odin-ip-target".into())
+        .spawn(move || {
+            match std::process::Command::new(&program)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    eprintln!("aurora-menu-input: SetTargetDevices busctl exited with {status}");
+                }
+                Err(err) => {
+                    eprintln!("aurora-menu-input: SetTargetDevices busctl failed: {err}");
+                }
+            }
+        })
+    {
+        eprintln!("aurora-menu-input: failed to spawn SetTargetDevices thread: {err}");
+    }
+}
+
+/// Apply an InputPlumber v0.83.0 virtual controller target via a custom
+/// dispatcher and return an RAII [`TargetSwitchGuard`] that restores the
+/// previous target (read strictly read-only from `conf_path`) on drop.
+#[allow(dead_code)]
+pub(crate) fn apply_virtual_controller_target_with<F>(
+    composite_path: &str,
+    conf_path: &std::path::Path,
+    target: ArmadaControllerTarget,
+    mut dispatch: F,
+) -> TargetSwitchGuard
+where
+    F: FnMut(Vec<String>) + Send + 'static,
+{
+    let previous = read_previous_target_or_default(conf_path);
+    let switch_argv = build_set_target_devices_argv(composite_path, target);
+    dispatch(switch_argv);
+    TargetSwitchGuard::from_previous_target(
+        composite_path,
+        previous,
+        target,
+        move |path, prev_targets| {
+            let restore_argv = build_set_target_devices_argv_from_slice(path, prev_targets);
+            dispatch(restore_argv);
+        },
+    )
+}
+
+/// Apply an InputPlumber v0.83.0 virtual controller target via background
+/// `busctl` without blocking UI threads, returning an RAII [`TargetSwitchGuard`]
+/// that restores the previous `/etc/armada/controller.conf` target on drop.
+#[allow(dead_code)]
+pub(crate) fn apply_virtual_controller_target(
+    target: ArmadaControllerTarget,
+) -> TargetSwitchGuard {
+    apply_virtual_controller_target_with(
+        DEFAULT_COMPOSITE_DEVICE_PATH,
+        std::path::Path::new(ARMADA_CONTROLLER_CONF_PATH),
+        target,
+        spawn_busctl_argv,
+    )
+}
+
 pub(super) struct Lease {
     bus: Connection,
     unique: String,
@@ -663,9 +771,9 @@ impl Lease {
             return Ok(());
         }
         let mut requested = false;
-        for round in 0..12 {
+        for round in 0..RESTORE_MAX_ROUNDS {
             if round != 0 {
-                sleep(Duration::from_millis(60)).await;
+                sleep(RESTORE_POLL_INTERVAL).await;
             }
             // The session guard may have removed its xb360 target first.
             // Neither the stock profile nor our copy declares target_devices.
@@ -675,19 +783,27 @@ impl Lease {
             if self.original_map(&s) {
                 // The profile can settle before the interception mode. Our
                 // tag is gone, so touching that mode would risk taking over
-                // another frontend. Verify convergence without any write.
-                if s.mode != self.original.mode {
-                    if round < 11 {
-                        continue;
+                // another frontend. Verify convergence without any write, and
+                // return immediately on round 0 once mode has already converged.
+                match evaluate_original_map_convergence(
+                    s.mode,
+                    self.original.mode,
+                    round,
+                    RESTORE_MAX_ROUNDS,
+                ) {
+                    RestorePollDecision::Converged => {
+                        self.owns_mode = false;
+                        self.attempted = false;
+                        return Ok(());
                     }
-                    return Err("original profile restored, input interception release unconfirmed".into());
+                    RestorePollDecision::RetryAfterPoll => continue,
+                    RestorePollDecision::ModeUnconfirmed => {
+                        return Err(
+                            "original profile restored, input interception release unconfirmed"
+                                .into(),
+                        );
+                    }
                 }
-                if round < 2 && !requested {
-                    continue;
-                }
-                self.owns_mode = false;
-                self.attempted = false;
-                return Ok(());
             }
             if !self.owns(&s) {
                 // The service updates the two profile properties asynchronously.
@@ -999,6 +1115,105 @@ fn motion_capable_target_helper_matches_odin3_inputplumber_targets() {
         );
         assert!(!profile.motion.is_motion_capable());
     }
+}
+
+#[test]
+fn restore_round_zero_converged_intercept_mode_performs_zero_sleeps() {
+    // Round 0 already converged: must complete immediately with 0 sleeps.
+    assert_eq!(
+        evaluate_original_map_convergence(0, 0, 0, RESTORE_MAX_ROUNDS),
+        RestorePollDecision::Converged
+    );
+    // Unconverged on early rounds: polls briefly until converged.
+    assert_eq!(
+        evaluate_original_map_convergence(ON, 0, 0, RESTORE_MAX_ROUNDS),
+        RestorePollDecision::RetryAfterPoll
+    );
+    assert_eq!(
+        evaluate_original_map_convergence(ON, 0, RESTORE_MAX_ROUNDS - 2, RESTORE_MAX_ROUNDS),
+        RestorePollDecision::RetryAfterPoll
+    );
+    // Still unconverged on final round: reports unconfirmed error.
+    assert_eq!(
+        evaluate_original_map_convergence(ON, 0, RESTORE_MAX_ROUNDS - 1, RESTORE_MAX_ROUNDS),
+        RestorePollDecision::ModeUnconfirmed
+    );
+}
+
+#[test]
+fn set_target_devices_raii_restore_emits_original_target_on_drop() {
+    use std::sync::{Arc, Mutex};
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let conf_path = std::env::temp_dir().join(format!(
+        "aurora-armada-controller-{}-{unique}.conf",
+        std::process::id()
+    ));
+    std::fs::write(&conf_path, "# Armada controller config\ncontroller_type=xb360\n").unwrap();
+
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let calls_ref = Arc::clone(&calls);
+        let guard = apply_virtual_controller_target_with(
+            DEFAULT_COMPOSITE_DEVICE_PATH,
+            &conf_path,
+            ArmadaControllerTarget::Ds5,
+            move |argv| {
+                calls_ref.lock().unwrap().push(argv);
+            },
+        );
+        assert_eq!(guard.game_target(), ArmadaControllerTarget::Ds5);
+        assert_eq!(
+            guard.previous_targets(),
+            &["xb360", "keyboard", "mouse", "touchpad"]
+        );
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            vec![
+                "busctl",
+                "--system",
+                "call",
+                "org.shadowblip.InputPlumber",
+                DEFAULT_COMPOSITE_DEVICE_PATH,
+                "org.shadowblip.Input.CompositeDevice",
+                "SetTargetDevices",
+                "as",
+                "3",
+                "ds5",
+                "keyboard",
+                "mouse",
+            ]
+        );
+    }
+
+    // Dropping the RAII guard must emit the original target read from controller.conf.
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1],
+        vec![
+            "busctl",
+            "--system",
+            "call",
+            "org.shadowblip.InputPlumber",
+            DEFAULT_COMPOSITE_DEVICE_PATH,
+            "org.shadowblip.Input.CompositeDevice",
+            "SetTargetDevices",
+            "as",
+            "4",
+            "xb360",
+            "keyboard",
+            "mouse",
+            "touchpad",
+        ]
+    );
+
+    let _ = std::fs::remove_file(&conf_path);
 }
 
 #[cfg(test)]

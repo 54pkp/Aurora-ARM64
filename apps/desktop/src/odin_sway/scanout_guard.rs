@@ -15,8 +15,6 @@
 //!    classifies real `msm_dpu` / MIPI DSI / DRM / vblank-timeout / underrun
 //!    kernel errors while ignoring benign initialization and status lines.
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 
 /// Bounded exponential backoff schedule (in milliseconds) for consecutive
@@ -44,14 +42,18 @@ pub(crate) enum PresentOutcome {
     /// Frame presented successfully with the measured presentation time in ms.
     Ok { present_ms: f32 },
     /// Swapchain is usable but no longer matches the surface properties exactly.
+    #[allow(dead_code)]
     Suboptimal,
     /// Swapchain is incompatible with the surface and must be recreated.
+    #[allow(dead_code)]
     OutOfDate,
     /// Presentation or acquire timed out waiting for the compositor / vblank.
     Timeout,
     /// Vulkan logical device was lost.
+    #[allow(dead_code)]
     DeviceLost,
     /// Compositor or capture probe detected a blank / unpresented frame.
+    #[allow(dead_code)]
     BlankFrameDetected,
 }
 
@@ -115,6 +117,7 @@ impl Default for WatchdogConfig {
 }
 
 /// Snapshot of rolling presentation health and recovery counters.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PresentationHealthSummary {
     pub health: PresentationHealth,
@@ -372,6 +375,7 @@ impl ScanoutWatchdog {
     }
 
     /// Clears the 60Hz safe-refresh latch after an explicit mode restoration.
+    #[allow(dead_code)]
     pub(crate) fn clear_safe_refresh_fallback(&mut self) {
         self.safe_refresh_60hz_active = self.config.target_refresh_hz <= 60;
     }
@@ -387,6 +391,7 @@ impl ScanoutWatchdog {
 
 /// Classification of a real Odin 3 display / `msm_dpu` / MIPI DSI / DRM kernel
 /// error detected in `dmesg`.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DpuFaultKind {
     /// Display Pipeline Unit hardware underrun.
@@ -404,6 +409,7 @@ pub(crate) enum DpuFaultKind {
 }
 
 /// Single classified kernel log finding produced by [`PanelDpuLogAudit`].
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DpuLogFinding {
     pub line_number: usize,
@@ -413,12 +419,14 @@ pub(crate) struct DpuLogFinding {
 
 /// Aggregate result of auditing a kernel `dmesg` buffer against the
 /// `ZERO_PANEL_DPU_ERRORS` verification contract.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PanelDpuAuditReport {
     pub lines_scanned: usize,
     pub findings: Vec<DpuLogFinding>,
 }
 
+#[allow(dead_code)]
 impl PanelDpuAuditReport {
     /// Returns `true` iff zero real panel/DPU/DSI/DRM kernel errors were found.
     pub(crate) fn zero_panel_dpu_errors(&self) -> bool {
@@ -428,8 +436,10 @@ impl PanelDpuAuditReport {
 
 /// Kernel `dmesg` auditor enforcing the `ZERO_PANEL_DPU_ERRORS` verification
 /// contract on Odin 3 `msm_dpu`.
+#[allow(dead_code)]
 pub(crate) struct PanelDpuLogAudit;
 
+#[allow(dead_code)]
 impl PanelDpuLogAudit {
     /// Classifies a single kernel `dmesg` line.
     ///
@@ -511,10 +521,12 @@ impl PanelDpuLogAudit {
 }
 
 /// Convenience wrapper for [`PanelDpuLogAudit::classify_kernel_dmesg_line`].
+#[allow(dead_code)]
 pub(crate) fn classify_kernel_dmesg_line(line: &str) -> Option<DpuFaultKind> {
     PanelDpuLogAudit::classify_kernel_dmesg_line(line)
 }
 
+#[allow(dead_code)]
 fn is_display_subsystem_line(lower: &str) -> bool {
     const MARKERS: &[&str] = &[
         "msm_dpu",
@@ -548,6 +560,7 @@ fn is_display_subsystem_line(lower: &str) -> bool {
         || contains_word(lower, "panel")
 }
 
+#[allow(dead_code)]
 fn is_benign_zero_error_status(lower: &str) -> bool {
     const ZERO_STATUS: &[&str] = &[
         "0 errors",
@@ -565,10 +578,12 @@ fn is_benign_zero_error_status(lower: &str) -> bool {
     ZERO_STATUS.iter().any(|s| lower.contains(s))
 }
 
+#[allow(dead_code)]
 fn has_timeout_indicator(lower: &str) -> bool {
     lower.contains("timed out") || contains_word(lower, "timeout")
 }
 
+#[allow(dead_code)]
 fn has_generic_fault_indicator(lower: &str, has_drm_error_tag: bool) -> bool {
     has_drm_error_tag
         || has_timeout_indicator(lower)
@@ -586,6 +601,7 @@ fn has_generic_fault_indicator(lower: &str, has_drm_error_tag: bool) -> bool {
         || lower.contains("warn_on")
 }
 
+#[allow(dead_code)]
 fn is_vblank_timeout(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_vblank_related = lower.contains("vblank")
         || lower.contains("flip_done")
@@ -600,6 +616,7 @@ fn is_vblank_timeout(lower: &str, has_drm_error_tag: bool) -> bool {
         || (lower.contains("vblank") && (contains_word(lower, "failed") || contains_word(lower, "error")))
 }
 
+#[allow(dead_code)]
 fn is_dpu_underrun(lower: &str, has_drm_error_tag: bool) -> bool {
     if !lower.contains("underrun") {
         return false;
@@ -614,6 +631,7 @@ fn is_dpu_underrun(lower: &str, has_drm_error_tag: bool) -> bool {
     true
 }
 
+#[allow(dead_code)]
 fn is_dsi_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_dsi = lower.contains("msm_dsi")
         || lower.contains("dsi_")
@@ -636,6 +654,7 @@ fn is_dsi_error(lower: &str, has_drm_error_tag: bool) -> bool {
         || contains_word(lower, "nak")
 }
 
+#[allow(dead_code)]
 fn is_panel_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_panel = lower.contains("panel-")
         || lower.contains("panel:")
@@ -652,6 +671,7 @@ fn is_panel_error(lower: &str, has_drm_error_tag: bool) -> bool {
         || contains_word(lower, "dead")
 }
 
+#[allow(dead_code)]
 fn is_drm_atomic_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_drm_atomic = lower.contains("[drm")
         || lower.contains("drm_")
@@ -672,6 +692,7 @@ fn is_drm_atomic_error(lower: &str, has_drm_error_tag: bool) -> bool {
     has_atomic_context && has_generic_fault_indicator(lower, has_drm_error_tag)
 }
 
+#[allow(dead_code)]
 fn is_general_dpu_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_dpu = lower.contains("msm_dpu")
         || lower.contains("dpu_")
@@ -690,6 +711,7 @@ fn is_general_dpu_error(lower: &str, has_drm_error_tag: bool) -> bool {
 /// Checks whether `word` occurs in `haystack` bounded by non-alphanumeric
 /// ASCII characters (or string edges), avoiding substring false positives like
 /// `"change"` matching `"hang"` or `"default"` matching `"fault"`.
+#[allow(dead_code)]
 fn contains_word(haystack: &str, word: &str) -> bool {
     if word.is_empty() || word.len() > haystack.len() {
         return false;
