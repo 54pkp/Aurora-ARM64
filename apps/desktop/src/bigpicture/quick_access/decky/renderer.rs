@@ -24,6 +24,351 @@ pub(super) enum Error {
     Cancelled,
 }
 
+#[allow(dead_code)]
+impl Error {
+    /// Whether retrying the isolated plugin renderer is actionable for this failure.
+    pub(super) const fn is_retryable(self) -> bool {
+        match self {
+            #[cfg(not(target_os = "linux"))]
+            Self::Unsupported => false,
+            Self::Cancelled => false,
+            Self::Unavailable
+            | Self::Command
+            | Self::Protocol
+            | Self::Frame
+            | Self::Timeout
+            | Self::Exited
+            | Self::Bridge(_) => true,
+        }
+    }
+}
+
+/// Visual fallback state, handheld 1080p@150% layout bounds, focus ergonomics,
+/// and smooth scroll clamping for the isolated Decky plugin viewport.
+#[allow(dead_code)]
+pub(super) mod presentation {
+    use super::Error;
+    use egui::{Color32, ColorImage, Rect, pos2, vec2};
+
+    pub(super) const MIN_BRIDGE_WIDTH: usize = 260;
+    pub(super) const MAX_BRIDGE_WIDTH: usize = 1920;
+    pub(super) const MIN_BRIDGE_HEIGHT: usize = 200;
+    pub(super) const MAX_BRIDGE_HEIGHT: usize = 1200;
+
+    pub(super) const QAM_MIN_WIDTH: f32 = 325.0;
+    pub(super) const QAM_MAX_WIDTH: f32 = 768.0;
+    pub(super) const QAM_MIN_HEIGHT: f32 = 200.0;
+    pub(super) const QAM_MAX_HEIGHT: f32 = 1120.0;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) struct FocusMetrics {
+        pub(super) padding: f32,
+        pub(super) bottom_margin: f32,
+        pub(super) min_target_height: f32,
+        pub(super) focus_ring_width: f32,
+        pub(super) focus_ring_outset: f32,
+        pub(super) scroll_focus_margin: f32,
+    }
+
+    impl FocusMetrics {
+        pub(super) fn for_scale(scale: f32) -> Self {
+            let s = if scale.is_finite() { scale.clamp(0.5, 3.0) } else { 1.0 };
+            Self {
+                padding: 12.0 * s,
+                bottom_margin: 16.0 * s,
+                min_target_height: 44.0 * s,
+                focus_ring_width: (2.5 * s).clamp(2.0, 4.0),
+                focus_ring_outset: (2.0 * s).clamp(2.0, 4.0),
+                scroll_focus_margin: (24.0 * s).clamp(16.0, 48.0),
+            }
+        }
+
+        pub(super) fn focus_inset(self) -> f32 {
+            self.focus_ring_outset + self.focus_ring_width
+        }
+    }
+
+    pub(super) fn clamp_bridge_size(width: f32, height: f32) -> [usize; 2] {
+        let w = if width.is_finite() {
+            width.clamp(MIN_BRIDGE_WIDTH as f32, MAX_BRIDGE_WIDTH as f32).round() as usize
+        } else {
+            MIN_BRIDGE_WIDTH
+        };
+        let h = if height.is_finite() {
+            height.clamp(MIN_BRIDGE_HEIGHT as f32, MAX_BRIDGE_HEIGHT as f32).round() as usize
+        } else {
+            MIN_BRIDGE_HEIGHT
+        };
+        [w, h]
+    }
+
+    pub(super) fn qam_surface_size(available_width: f32, available_height: f32) -> [usize; 2] {
+        let w = if available_width.is_finite() {
+            available_width.clamp(QAM_MIN_WIDTH, QAM_MAX_WIDTH).round() as usize
+        } else {
+            QAM_MIN_WIDTH as usize
+        };
+        let h = if available_height.is_finite() {
+            available_height.clamp(QAM_MIN_HEIGHT, QAM_MAX_HEIGHT).round() as usize
+        } else {
+            QAM_MIN_HEIGHT as usize
+        };
+        [w, h]
+    }
+
+    /// Fits `surface` inside the QAM drawer `clip` rect starting at `start_y`
+    /// while preserving aspect ratio and reserving focus-ring inset & bottom
+    /// padding so interactive plugin elements never clip at 1080p@150%.
+    pub(super) fn fit_in_drawer(clip: Rect, start_y: f32, surface: [usize; 2], scale: f32) -> Rect {
+        let m = FocusMetrics::for_scale(scale);
+        let inset = m.focus_inset();
+        let avail_w = (clip.width() - inset * 2.0).max(1.0);
+        let top = if start_y.is_finite() {
+            start_y.max(clip.top() + inset)
+        } else {
+            clip.top() + inset
+        };
+        let avail_h = (clip.bottom() - top - m.bottom_margin).max(1.0);
+        let sw = surface[0].max(1) as f32;
+        let sh = surface[1].max(1) as f32;
+        let fit = (avail_w / sw).min(avail_h / sh).max(0.0);
+        let fitted = vec2(sw * fit, sh * fit);
+        let left = clip.center().x - fitted.x * 0.5;
+        Rect::from_min_size(pos2(left, top), fitted)
+    }
+
+    #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+    pub(super) enum RenderPhase {
+        Loading { mounted: bool, step: u8 },
+        Ready,
+        Failed { error: Error, retryable: bool },
+    }
+
+    /// Immediate visual loading/error fallback surface cache. Reuses the
+    /// underlying pixel buffer across loading steps and releases it once the
+    /// first live plugin frame paints.
+    pub(super) struct ViewPresentation {
+        phase: RenderPhase,
+        fallback: Option<ColorImage>,
+        fallback_key: Option<(RenderPhase, [usize; 2])>,
+    }
+
+    impl ViewPresentation {
+        pub(super) const fn new() -> Self {
+            Self {
+                phase: RenderPhase::Loading { mounted: false, step: 0 },
+                fallback: None,
+                fallback_key: None,
+            }
+        }
+
+        pub(super) const fn phase(&self) -> RenderPhase {
+            self.phase
+        }
+
+        pub(super) fn on_mounted(&mut self) {
+            if let RenderPhase::Loading { mounted, .. } = &mut self.phase {
+                *mounted = true;
+            }
+        }
+
+        pub(super) fn on_frame(&mut self) {
+            self.phase = RenderPhase::Ready;
+            self.fallback = None;
+            self.fallback_key = None;
+        }
+
+        pub(super) fn on_error(&mut self, error: Error) {
+            self.phase = RenderPhase::Failed { error, retryable: error.is_retryable() };
+        }
+
+        pub(super) fn on_retry(&mut self) {
+            self.phase = RenderPhase::Loading { mounted: false, step: 0 };
+        }
+
+        pub(super) fn advance_loading(&mut self) {
+            if let RenderPhase::Loading { step, .. } = &mut self.phase {
+                *step = step.wrapping_add(1) % 8;
+            }
+        }
+
+        /// Returns a cached fallback image while loading or failed, or `None`
+        /// once the live plugin surface is ready.
+        pub(super) fn fallback_image(&mut self, size: [usize; 2]) -> Option<&ColorImage> {
+            if self.phase == RenderPhase::Ready {
+                return None;
+            }
+            let clamped = [
+                size[0].clamp(MIN_BRIDGE_WIDTH, MAX_BRIDGE_WIDTH),
+                size[1].clamp(MIN_BRIDGE_HEIGHT, MAX_BRIDGE_HEIGHT),
+            ];
+            let key = (self.phase, clamped);
+            if self.fallback_key == Some(key) {
+                return self.fallback.as_ref();
+            }
+            let bg = Color32::from_rgb(20, 24, 33);
+            let border = Color32::from_rgb(46, 54, 70);
+            let image = match &mut self.fallback {
+                Some(existing) if existing.size == clamped => {
+                    existing.pixels.fill(bg);
+                    existing
+                }
+                slot => slot.insert(ColorImage::filled(clamped, bg)),
+            };
+            let [w, h] = clamped;
+            // Subtle 2 px card frame so the loading/error surface never reads as a blank hole.
+            for y in 0..h {
+                for x in 0..w {
+                    if x < 2 || x + 2 >= w || y < 2 || y + 2 >= h {
+                        image.pixels[y * w + x] = border;
+                    }
+                }
+            }
+            match self.phase {
+                RenderPhase::Loading { mounted, step } => {
+                    let track = Color32::from_rgb(38, 46, 62);
+                    let accent = if mounted {
+                        Color32::from_rgb(108, 174, 255)
+                    } else {
+                        Color32::from_rgb(82, 134, 214)
+                    };
+                    let bar_y0 = (h / 2).saturating_sub(3);
+                    let bar_y1 = (bar_y0 + 6).min(h.saturating_sub(4));
+                    let bar_x0 = w / 6;
+                    let bar_x1 = w.saturating_sub(bar_x0);
+                    let bar_w = bar_x1.saturating_sub(bar_x0).max(1);
+                    let seg_w = (bar_w / 3).max(8);
+                    let travel = bar_w.saturating_sub(seg_w);
+                    let seg_x0 = bar_x0 + (travel * usize::from(step)) / 7;
+                    let seg_x1 = (seg_x0 + seg_w).min(bar_x1);
+                    for y in bar_y0..bar_y1 {
+                        for x in bar_x0..bar_x1 {
+                            image.pixels[y * w + x] = if x >= seg_x0 && x < seg_x1 { accent } else { track };
+                        }
+                    }
+                }
+                RenderPhase::Failed { retryable, .. } => {
+                    let accent = if retryable {
+                        Color32::from_rgb(229, 107, 111)
+                    } else {
+                        Color32::from_rgb(140, 150, 166)
+                    };
+                    let bar_h = 6.min(h.saturating_sub(4));
+                    for y in 2..(2 + bar_h) {
+                        for x in 2..w.saturating_sub(2) {
+                            image.pixels[y * w + x] = accent;
+                        }
+                    }
+                    if retryable {
+                        let pill_y0 = (h / 2).saturating_sub(14);
+                        let pill_y1 = (pill_y0 + 28).min(h.saturating_sub(6));
+                        let pill_x0 = w / 4;
+                        let pill_x1 = w.saturating_sub(pill_x0);
+                        let pill = Color32::from_rgb(56, 70, 96);
+                        for y in pill_y0..pill_y1 {
+                            for x in pill_x0..pill_x1 {
+                                image.pixels[y * w + x] = pill;
+                            }
+                        }
+                    }
+                }
+                RenderPhase::Ready => {}
+            }
+            self.fallback_key = Some(key);
+            self.fallback.as_ref()
+        }
+    }
+
+    /// Clamped, smooth scroll-into-view state for gamepad navigation inside the QAM drawer.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) struct ScrollViewport {
+        offset_y: f32,
+        target_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+        focus_margin: f32,
+    }
+
+    impl ScrollViewport {
+        pub(super) fn new(viewport_height: f32, content_height: f32, scale: f32) -> Self {
+            let mut this = Self {
+                offset_y: 0.0,
+                target_y: 0.0,
+                content_height: 0.0,
+                viewport_height: 0.0,
+                focus_margin: FocusMetrics::for_scale(scale).scroll_focus_margin,
+            };
+            this.set_bounds(viewport_height, content_height);
+            this
+        }
+
+        pub(super) fn set_bounds(&mut self, viewport_height: f32, content_height: f32) {
+            self.viewport_height = if viewport_height.is_finite() { viewport_height.max(0.0) } else { 0.0 };
+            self.content_height = if content_height.is_finite() { content_height.max(0.0) } else { 0.0 };
+            let max = self.max_offset();
+            self.offset_y = self.offset_y.clamp(0.0, max);
+            self.target_y = self.target_y.clamp(0.0, max);
+        }
+
+        pub(super) fn max_offset(&self) -> f32 {
+            (self.content_height - self.viewport_height).max(0.0)
+        }
+
+        pub(super) const fn offset(&self) -> f32 {
+            self.offset_y
+        }
+
+        pub(super) const fn target(&self) -> f32 {
+            self.target_y
+        }
+
+        pub(super) fn scroll_by(&mut self, delta: f32) {
+            if !delta.is_finite() {
+                return;
+            }
+            self.target_y = (self.target_y + delta).clamp(0.0, self.max_offset());
+        }
+
+        /// Adjusts `target_y` so `[item_top, item_bottom]` plus focus margin is
+        /// comfortably visible without clipping inside the viewport.
+        pub(super) fn ensure_visible(&mut self, item_top: f32, item_bottom: f32) {
+            if !item_top.is_finite() || !item_bottom.is_finite() {
+                return;
+            }
+            let top = item_top.min(item_bottom);
+            let bottom = item_top.max(item_bottom);
+            let padded_top = (top - self.focus_margin).max(0.0);
+            let padded_bottom = bottom + self.focus_margin;
+            let max = self.max_offset();
+            if padded_bottom - padded_top >= self.viewport_height {
+                self.target_y = padded_top.clamp(0.0, max);
+            } else if padded_top < self.target_y {
+                self.target_y = padded_top.clamp(0.0, max);
+            } else if padded_bottom > self.target_y + self.viewport_height {
+                self.target_y = (padded_bottom - self.viewport_height).clamp(0.0, max);
+            }
+        }
+
+        /// Advances smooth scrolling toward `target_y`. Returns `true` while
+        /// still animating and `false` once settled.
+        pub(super) fn step(&mut self, dt_secs: f32) -> bool {
+            let max = self.max_offset();
+            self.target_y = self.target_y.clamp(0.0, max);
+            if !dt_secs.is_finite() || dt_secs <= 0.0 {
+                return (self.target_y - self.offset_y).abs() > 0.5;
+            }
+            let alpha = 1.0 - (-18.0 * dt_secs.min(0.1)).exp();
+            self.offset_y = (self.offset_y + (self.target_y - self.offset_y) * alpha).clamp(0.0, max);
+            if (self.target_y - self.offset_y).abs() <= 0.5 {
+                self.offset_y = self.target_y;
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
 // Fixed for every installed client. The stand-alone synthetic controller
 // supplies its own renderer module when running under CPU emulation.
 pub(super) const fn mount_timeout() -> std::time::Duration {
@@ -68,11 +413,11 @@ mod codec {
         Ok([w.ok_or(Error::Command)? as usize, h.ok_or(Error::Command)? as usize])
     }
 
-    pub(super) fn line(value: &Value) -> Result<Vec<u8>, Error> {
+    pub(super) fn write_line(value: &Value, out: &mut Vec<u8>) -> Result<(), Error> {
         // Bound the escaped representation while serializing. Checking the
         // original string length doesn't constrain JSON expansion.
-        struct Buffer(Vec<u8>);
-        impl io::Write for Buffer {
+        struct Buffer<'a>(&'a mut Vec<u8>);
+        impl io::Write for Buffer<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if bytes.len() >= MAX_LINE - self.0.len() {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -84,10 +429,86 @@ mod codec {
                 Ok(())
             }
         }
-        let mut buf = Buffer(Vec::new());
+        out.clear();
+        let mut buf = Buffer(out);
         serde_json::to_writer(&mut buf, value).map_err(|_| Error::Command)?;
-        buf.0.push(b'\n');
-        Ok(buf.0)
+        out.push(b'\n');
+        Ok(())
+    }
+
+    pub(super) fn line(value: &Value) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        write_line(value, &mut out)?;
+        Ok(out)
+    }
+
+    #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+    pub(super) struct FrameSignature {
+        len: usize,
+        hash_a: u64,
+        hash_b: u64,
+    }
+
+    impl FrameSignature {
+        pub(super) fn of(bytes: &[u8]) -> Self {
+            const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+            const FNV_PRIME_A: u64 = 0x0000_0100_0000_01b3;
+            const FNV_OFFSET_B: u64 = 0x9e37_79b9_7f4a_7c15;
+            const FNV_PRIME_B: u64 = 0xbf58_476d_1ce4_e5b9;
+            let mut hash_a = FNV_OFFSET_A;
+            let mut hash_b = FNV_OFFSET_B;
+            for &byte in bytes {
+                hash_a ^= u64::from(byte);
+                hash_a = hash_a.wrapping_mul(FNV_PRIME_A);
+                hash_b = hash_b.rotate_left(7) ^ u64::from(byte);
+                hash_b = hash_b.wrapping_mul(FNV_PRIME_B);
+            }
+            Self { len: bytes.len(), hash_a, hash_b }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct FrameDeduplicator {
+        last: Option<([usize; 2], FrameSignature)>,
+    }
+
+    impl FrameDeduplicator {
+        pub(super) const fn new() -> Self {
+            Self { last: None }
+        }
+
+        /// Returns `None` when `png` matches the last successfully decoded
+        /// frame for `size`, avoiding redundant PNG decodes and GPU uploads.
+        pub(super) fn check(&self, size: [usize; 2], png: &[u8]) -> Option<FrameSignature> {
+            let sig = FrameSignature::of(png);
+            if self.last == Some((size, sig)) { None } else { Some(sig) }
+        }
+
+        pub(super) fn record(&mut self, size: [usize; 2], sig: FrameSignature) {
+            self.last = Some((size, sig));
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct DecodeBuffers {
+        pub(super) png: Vec<u8>,
+        pub(super) pixels: Vec<u8>,
+    }
+
+    impl DecodeBuffers {
+        const MAX_RETAINED_PNG: usize = 1024 * 1024;
+        const MAX_RETAINED_PIXELS: usize = 4 * 1024 * 1024;
+
+        pub(super) fn trim(&mut self) {
+            if self.png.capacity() > Self::MAX_RETAINED_PNG {
+                self.png.clear();
+                self.png.shrink_to(Self::MAX_RETAINED_PNG);
+            }
+            if self.pixels.capacity() > Self::MAX_RETAINED_PIXELS {
+                self.pixels.clear();
+                self.pixels.shrink_to(Self::MAX_RETAINED_PIXELS);
+            }
+        }
     }
 
     pub(super) enum Header {
@@ -172,7 +593,7 @@ mod codec {
         Err(Error::Frame)
     }
 
-    pub(super) fn decode(png: &[u8], size: [usize; 2]) -> Result<egui::ColorImage, Error> {
+    pub(super) fn decode_into(png: &[u8], size: [usize; 2], scratch: &mut Vec<u8>) -> Result<egui::ColorImage, Error> {
         check_png(png, size)?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(1920);
@@ -183,13 +604,20 @@ mod codec {
         if decoder.dimensions() != (size[0] as u32, size[1] as u32) || !matches!(color, ColorType::Rgb8 | ColorType::Rgba8) {
             return Err(Error::Frame);
         }
-        let mut data = vec![0; decoder.total_bytes() as usize];
-        decoder.read_image(&mut data).map_err(|_| Error::Frame)?;
+        let total = decoder.total_bytes() as usize;
+        scratch.resize(total, 0);
+        decoder.read_image(scratch).map_err(|_| Error::Frame)?;
         Ok(if color == ColorType::Rgb8 {
-            egui::ColorImage::from_rgb(size, &data)
+            egui::ColorImage::from_rgb(size, scratch)
         } else {
-            egui::ColorImage::from_rgba_unmultiplied(size, &data)
+            egui::ColorImage::from_rgba_unmultiplied(size, scratch)
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn decode(png: &[u8], size: [usize; 2]) -> Result<egui::ColorImage, Error> {
+        let mut scratch = Vec::new();
+        decode_into(png, size, &mut scratch)
     }
 }
 
@@ -295,13 +723,16 @@ mod linux {
         mut input: Receiver<Value>,
         output: &Sender<Event>,
     ) -> Result<(), Error> {
-        async fn send(writer: &mut ChildStdin, bytes: Vec<u8>) -> Result<(), Error> {
-            timeout(IO, writer.write_all(&bytes))
+        const MAX_RETAINED_CMD: usize = 64 * 1024;
+        async fn send(writer: &mut ChildStdin, bytes: &[u8]) -> Result<(), Error> {
+            timeout(IO, writer.write_all(bytes))
                 .await
                 .map_err(|_| Error::Timeout)?
                 .map_err(|_| Error::Exited)
         }
-        send(writer, initial).await?;
+        send(writer, &initial).await?;
+        drop(initial);
+        let mut cmd_buf = Vec::with_capacity(256);
         loop {
             let cmd = tokio::select! {
                 biased;
@@ -314,7 +745,12 @@ mod linux {
             match cmd["action"].as_str() {
                 Some("dispose") => return Ok(()),
                 Some("reply" | "emit" | "visible" | "key" | "pointer" | "input" | "update" | "bridge") => {
-                    send(writer, codec::line(&cmd)?).await?
+                    codec::write_line(&cmd, &mut cmd_buf)?;
+                    send(writer, &cmd_buf).await?;
+                    if cmd_buf.capacity() > MAX_RETAINED_CMD {
+                        cmd_buf.clear();
+                        cmd_buf.shrink_to(MAX_RETAINED_CMD);
+                    }
                 }
                 _ => return Err(Error::Command),
             }
@@ -348,7 +784,13 @@ mod linux {
         }
     }
 
-    async fn packet<R: AsyncBufRead + Unpin>(reader: &mut R, line: &mut Vec<u8>, size: [usize; 2]) -> Result<Event, Error> {
+    async fn packet<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        line: &mut Vec<u8>,
+        buffers: &mut codec::DecodeBuffers,
+        dedup: &mut codec::FrameDeduplicator,
+        size: [usize; 2],
+    ) -> Result<Option<Event>, Error> {
         // Time out partial packets, never a quiet already-rendered page.
         if reader.fill_buf().await.map_err(|_| Error::Exited)?.is_empty() {
             return Err(Error::Exited);
@@ -358,16 +800,28 @@ mod linux {
             let mut capped = (&mut *reader).take(codec::MAX_HEADER as u64 + 1);
             capped.read_until(b'\n', line).await.map_err(|_| Error::Protocol)?;
             match codec::header(line)? {
-                codec::Header::Message(value) => Ok(Event::Message(value)),
+                codec::Header::Message(value) => Ok(Some(Event::Message(value))),
                 codec::Header::Frame(n) => {
-                    let mut png = vec![0; n];
-                    reader.read_exact(&mut png).await.map_err(|_| Error::Protocol)?;
+                    buffers.png.resize(n, 0);
+                    reader.read_exact(&mut buffers.png).await.map_err(|_| Error::Protocol)?;
+                    let Some(sig) = dedup.check(size, &buffers.png) else {
+                        buffers.trim();
+                        return Ok(None);
+                    };
                     // One outstanding decode per renderer. Even on a
                     // current-thread runtime no UI thread decodes pixels.
-                    let pixels = spawn_blocking(move || codec::decode(&png, size))
-                        .await
-                        .map_err(|_| Error::Frame)??;
-                    Ok(Event::Frame(pixels))
+                    let mut owned = std::mem::take(buffers);
+                    let (owned, decoded) = spawn_blocking(move || {
+                        let res = codec::decode_into(&owned.png, size, &mut owned.pixels);
+                        (owned, res)
+                    })
+                    .await
+                    .map_err(|_| Error::Frame)?;
+                    *buffers = owned;
+                    buffers.trim();
+                    let pixels = decoded?;
+                    dedup.record(size, sig);
+                    Ok(Some(Event::Frame(pixels)))
                 }
             }
         })
@@ -376,12 +830,15 @@ mod linux {
     }
 
     async fn receive<R: AsyncBufRead + Unpin>(reader: &mut R, size: [usize; 2], output: &Sender<Event>) -> Result<(), Error> {
+        const MAX_RETAINED_LINE: usize = 64 * 1024;
         let first_frame = Instant::now() + STARTUP;
         let mut ready = false;
         let mut line = Vec::with_capacity(512);
+        let mut buffers = codec::DecodeBuffers::default();
+        let mut dedup = codec::FrameDeduplicator::new();
         let (mut since, mut messages, mut frames, mut bytes) = (Instant::now(), 0, 0, 0);
         loop {
-            let next = packet(reader, &mut line, size);
+            let next = packet(reader, &mut line, &mut buffers, &mut dedup, size);
             let event = if ready {
                 next.await?
             } else {
@@ -391,13 +848,20 @@ mod linux {
                 (since, messages, frames, bytes) = (Instant::now(), 0, 0, 0);
             }
             match &event {
-                Event::Frame(_) => {
+                Some(Event::Frame(_)) => {
                     ready = true;
                     frames += 1;
                 }
-                Event::Message(_) => {
+                Some(Event::Message(_)) => {
                     messages += 1;
                     bytes += line.len();
+                    if line.capacity() > MAX_RETAINED_LINE {
+                        line.clear();
+                        line.shrink_to(4096);
+                    }
+                }
+                None => {
+                    frames += 1;
                 }
             }
             // Well above the bridge's 30 Hz dirty-page coalescing, while
@@ -405,6 +869,9 @@ mod linux {
             if frames > 64 || messages > 512 || bytes > 8 * 1024 * 1024 {
                 return Err(Error::Protocol);
             }
+            let Some(event) = event else {
+                continue;
+            };
             if timeout(IO, output.send(event)).await.map_err(|_| Error::Timeout)?.is_err() {
                 // The writer notices output.closed() between complete
                 // commands. Drain while any in-flight write finishes.
@@ -525,6 +992,181 @@ mod tests {
                 assert_eq!(codec::decode(&corrupt, SIZE).err(), Some(Error::Frame));
             }
         }
+    }
+
+    #[test]
+    fn frame_deduplication_and_reusable_buffers_avoid_redundant_work() {
+        let rgb = png(false);
+        let rgba = png(true);
+        let mut dedup = codec::FrameDeduplicator::new();
+
+        // First frame must decode; once recorded, an identical frame is skipped.
+        let sig_rgb = dedup.check(SIZE, &rgb).expect("first frame must decode");
+        assert!(dedup.check(SIZE, &rgb).is_some(), "unrecorded frame must not deduplicate");
+        dedup.record(SIZE, sig_rgb);
+        assert_eq!(dedup.check(SIZE, &rgb), None, "identical consecutive frame must be skipped");
+
+        // A changed frame decodes, and reverting to the previous frame also decodes.
+        let sig_rgba = dedup.check(SIZE, &rgba).expect("changed frame must decode");
+        assert_ne!(sig_rgb, sig_rgba);
+        dedup.record(SIZE, sig_rgba);
+        assert_eq!(dedup.check(SIZE, &rgba), None);
+        assert_eq!(dedup.check(SIZE, &rgb), Some(sig_rgb));
+
+        // Reusable decode scratch and command buffers retain capacity across calls.
+        let mut scratch = Vec::new();
+        let first = codec::decode_into(&rgba, SIZE, &mut scratch).unwrap();
+        let cap_after_first = scratch.capacity();
+        assert!(cap_after_first >= SIZE[0] * SIZE[1] * 4);
+        let second = codec::decode_into(&rgba, SIZE, &mut scratch).unwrap();
+        assert_eq!(first.pixels[0], second.pixels[0]);
+        assert_eq!(scratch.capacity(), cap_after_first);
+
+        let mut cmd_buf = Vec::with_capacity(256);
+        let cmd_cap = cmd_buf.capacity();
+        codec::write_line(&json!({"action":"key","data":"down"}), &mut cmd_buf).unwrap();
+        assert_eq!(cmd_buf.capacity(), cmd_cap);
+        assert_eq!(cmd_buf.last(), Some(&b'\n'));
+        codec::write_line(&json!({"action":"key","data":"accept"}), &mut cmd_buf).unwrap();
+        assert_eq!(cmd_buf.capacity(), cmd_cap);
+
+        // Oversized decode buffers shrink back to retention ceilings.
+        let mut buffers = codec::DecodeBuffers {
+            png: Vec::with_capacity(2 * 1024 * 1024),
+            pixels: Vec::with_capacity(6 * 1024 * 1024),
+        };
+        buffers.trim();
+        assert!(buffers.png.capacity() <= 1024 * 1024);
+        assert!(buffers.pixels.capacity() <= 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn layout_bounds_and_handheld_1080p_150pct_ergonomics() {
+        use presentation::{FocusMetrics, clamp_bridge_size, fit_in_drawer, qam_surface_size};
+
+        assert_eq!(clamp_bridge_size(100.0, 50.0), [260, 200]);
+        assert_eq!(clamp_bridge_size(4000.0, 2500.0), [1920, 1200]);
+        assert_eq!(clamp_bridge_size(f32::NAN, f32::INFINITY), [260, 200]);
+
+        // 1080p@150% handheld QAM drawer: logical 380x620 fits within bridge & QAM bounds.
+        let surface = qam_surface_size(380.0, 620.0);
+        assert_eq!(surface, [380, 620]);
+        assert_eq!(qam_surface_size(120.0, 100.0), [325, 200]);
+        assert_eq!(qam_surface_size(1280.0, 1500.0), [768, 1120]);
+
+        let metrics = FocusMetrics::for_scale(1.5);
+        assert!(metrics.padding >= 16.0);
+        assert!(metrics.min_target_height >= 64.0);
+        assert!((2.0..=4.0).contains(&metrics.focus_ring_width));
+        assert!((2.0..=4.0).contains(&metrics.focus_ring_outset));
+        assert!(metrics.scroll_focus_margin >= 24.0);
+
+        let clip = egui::Rect::from_min_size(egui::pos2(900.0, 0.0), egui::vec2(380.0, 720.0));
+        let fitted = fit_in_drawer(clip, 72.0, surface, 1.5);
+        let inset = metrics.focus_inset();
+        assert!(fitted.left() >= clip.left() + inset - 0.01);
+        assert!(fitted.right() <= clip.right() - inset + 0.01);
+        assert!(fitted.top() >= clip.top() + inset - 0.01);
+        assert!(fitted.bottom() <= clip.bottom() - metrics.bottom_margin + 0.01);
+        let aspect_in = surface[0] as f32 / surface[1] as f32;
+        let aspect_out = fitted.width() / fitted.height();
+        assert!((aspect_in - aspect_out).abs() < 0.01);
+    }
+
+    #[test]
+    fn loading_error_and_retry_fallback_rendering_state() {
+        use presentation::{RenderPhase, ViewPresentation};
+
+        let mut view = ViewPresentation::new();
+        assert_eq!(view.phase(), RenderPhase::Loading { mounted: false, step: 0 });
+
+        // Immediate clean visual loading state (non-blank, distinct accent pixels).
+        let img = view.fallback_image(SIZE).expect("loading phase must render fallback");
+        assert_eq!(img.size, SIZE);
+        assert!(img.pixels.iter().any(|p| *p != img.pixels[0]), "loading surface must not be blank");
+        let ptr_before = img.pixels.as_ptr();
+
+        // Repeated request in the same phase/size hits cache without reallocating.
+        let cached = view.fallback_image(SIZE).unwrap();
+        assert_eq!(cached.pixels.as_ptr(), ptr_before);
+
+        // Advancing loading step & mounted flag updates pixels in-place.
+        view.on_mounted();
+        view.advance_loading();
+        assert_eq!(view.phase(), RenderPhase::Loading { mounted: true, step: 1 });
+        let updated = view.fallback_image(SIZE).unwrap();
+        assert_eq!(updated.pixels.as_ptr(), ptr_before);
+
+        // First live frame transitions to Ready and drops fallback memory.
+        view.on_frame();
+        assert_eq!(view.phase(), RenderPhase::Ready);
+        assert!(view.fallback_image(SIZE).is_none());
+
+        // Error state classifies retryability and paints a crisp fallback surface.
+        view.on_error(Error::Timeout);
+        assert_eq!(view.phase(), RenderPhase::Failed { error: Error::Timeout, retryable: true });
+        let err_img = view.fallback_image([100, 50]).expect("error phase must render fallback");
+        assert_eq!(err_img.size, [260, 200], "fallback dimensions must clamp to bridge bounds");
+        assert!(err_img.pixels.iter().any(|p| *p != err_img.pixels[0]));
+
+        assert!(!Error::Cancelled.is_retryable());
+        assert!(Error::Frame.is_retryable());
+        assert!(Error::Bridge(74).is_retryable());
+        #[cfg(not(target_os = "linux"))]
+        assert!(!Error::Unsupported.is_retryable());
+
+        // Retry resets cleanly back to Loading.
+        view.on_retry();
+        assert_eq!(view.phase(), RenderPhase::Loading { mounted: false, step: 0 });
+    }
+
+    #[test]
+    fn scroll_clamping_and_smooth_scroll_into_view() {
+        use presentation::ScrollViewport;
+
+        // Content shorter than viewport clamps to 0.
+        let mut short = ScrollViewport::new(600.0, 320.0, 1.5);
+        assert_eq!(short.max_offset(), 0.0);
+        short.scroll_by(120.0);
+        assert_eq!(short.target(), 0.0);
+
+        // Clamping lower, upper, and non-finite deltas.
+        let mut scroll = ScrollViewport::new(500.0, 1200.0, 1.5);
+        assert_eq!(scroll.max_offset(), 700.0);
+        scroll.scroll_by(-80.0);
+        assert_eq!(scroll.target(), 0.0);
+        scroll.scroll_by(2000.0);
+        assert_eq!(scroll.target(), 700.0);
+        scroll.scroll_by(f32::NAN);
+        scroll.scroll_by(f32::INFINITY);
+        assert_eq!(scroll.target(), 700.0);
+
+        // Scroll-into-view keeps focus margin clear of top/bottom clip edges.
+        scroll.scroll_by(-700.0);
+        scroll.ensure_visible(620.0, 680.0);
+        assert!(scroll.target() > 180.0 && scroll.target() <= scroll.max_offset());
+        // Smooth step converges and settles to target without endless repaints.
+        let mut animating = true;
+        for _ in 0..120 {
+            animating = scroll.step(1.0 / 60.0);
+            if !animating {
+                break;
+            }
+        }
+        assert!(!animating, "scroll animation must settle cleanly");
+        assert_eq!(scroll.offset(), scroll.target());
+
+        // Scrolling back up for an item near top leaves top focus margin visible.
+        scroll.ensure_visible(40.0, 96.0);
+        assert!(scroll.target() <= 40.0);
+
+        // Shrinking content height immediately re-clamps offset & target.
+        scroll.scroll_by(700.0);
+        let _ = scroll.step(0.1);
+        scroll.set_bounds(500.0, 600.0);
+        assert_eq!(scroll.max_offset(), 100.0);
+        assert!(scroll.offset() <= 100.0);
+        assert!(scroll.target() <= 100.0);
     }
 
     #[cfg(not(target_os = "linux"))]
