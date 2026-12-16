@@ -520,6 +520,7 @@ pub(super) fn edit_physical_segment(
     }
     let mut pairs = pairs.into_iter().peekable();
     let mut position = 0;
+    let composing = state.composing();
     ctx.input_mut(|input| input.events.retain(|event| {
         if tab != 0 {
             return true;
@@ -552,6 +553,16 @@ pub(super) fn edit_physical_segment(
                         navigating = true;
                         return true;
                     }
+                    Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight if arrows_navigate => {
+                        navigating = true;
+                        // Unmodified arrows navigate OSK keys/candidates via drain_pad_and_keys -> OskInput;
+                        // modified arrows are consumed so they never leak to background widgets.
+                        return modifiers.is_none();
+                    }
+                    Key::ArrowUp | Key::ArrowDown if composing => {
+                        navigating = true;
+                        return false;
+                    }
                     Key::Backspace => {
                         edits.push(PhysicalEdit::Backspace(modifiers.ctrl || modifiers.mac_cmd || modifiers.alt));
                         return false;
@@ -561,6 +572,10 @@ pub(super) fn edit_physical_segment(
                     Key::End => OverlayAction::End,
                     Key::ArrowLeft if !arrows_navigate && modifiers.is_none() => OverlayAction::CaretLeft,
                     Key::ArrowRight if !arrows_navigate && modifiers.is_none() => OverlayAction::CaretRight,
+                    Key::ArrowLeft | Key::ArrowRight if composing => {
+                        navigating = true;
+                        return false;
+                    }
                     Key::A if modifiers.command => OverlayAction::SelectAll,
                     _ => return true,
                 };
@@ -618,6 +633,20 @@ pub(super) fn edit_physical_segment(
                 } else {
                     state.reset_preedit_keys();
                     state.erase_preedit();
+                }
+                ctx.request_repaint();
+                continue;
+            }
+            if matches!(&edit, PhysicalEdit::Action(OverlayAction::CaretLeft)) {
+                if state.pinyin.prev_page() {
+                    state.discard_presses();
+                }
+                ctx.request_repaint();
+                continue;
+            }
+            if matches!(&edit, PhysicalEdit::Action(OverlayAction::CaretRight)) {
+                if state.pinyin.next_page() {
+                    state.discard_presses();
                 }
                 ctx.request_repaint();
                 continue;
@@ -1260,11 +1289,35 @@ pub fn draw_overlay(
     screen: Rect,
     now: f64,
     go_label: &str,
-    input: OskInput,
+    mut input: OskInput,
 ) -> Vec<OverlayAction> {
     if !state.accepts_input(ui.ctx()) {
         return Vec::new();
     }
+    // Consume any lingering physical arrow key events while the OSK is open
+    // so they navigate the OSK and never leak to background widgets.
+    ui.ctx().input_mut(|i| {
+        i.events.retain(|event| match event {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let arrow = match key {
+                    egui::Key::ArrowUp => Some(Dir::Up),
+                    egui::Key::ArrowDown => Some(Dir::Down),
+                    egui::Key::ArrowLeft => Some(Dir::Left),
+                    egui::Key::ArrowRight => Some(Dir::Right),
+                    _ => None,
+                };
+                if let Some(dir) = arrow {
+                    if modifiers.is_none() && input.dir.is_none() {
+                        input.dir = Some(dir);
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        });
+    });
     if input.toggle {
         state.reset_focus();
         return vec![OverlayAction::Hide];
@@ -3775,5 +3828,108 @@ mod tests {
         assert!(state.cyrillic && !state.pinyin_enabled);
         state.allow_pinyin(false);
         assert!(state.cyrillic && !state.pinyin_enabled && !state.composing());
+    }
+
+    #[test]
+    fn physical_arrows_during_pinyin_composition_never_dismiss_or_leak() {
+        use egui::{Event, Key, Modifiers};
+        let key_event = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // 1. With OSK open (arrows_navigate = true) and active Pinyin composition:
+        //    - Unmodified arrow stays for OSK navigation and blocks same-frame candidate commit.
+        //    - Modified arrow is consumed so it never leaks to background widgets.
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::new();
+        preedit(&mut state, "shi");
+        ctx.input_mut(|i| {
+            i.events.extend([
+                key_event(Key::ArrowRight, Modifiers::NONE),
+                key_event(Key::Num2, Modifiers::NONE),
+                Event::Text("2".into()),
+            ]);
+        });
+        assert!(!edit_physical(&mut state, &mut text, &ctx, true, false, true));
+        assert!(state.composing());
+        assert_eq!(state.pinyin.preedit(), "shi");
+        assert!(text.is_empty());
+        assert!(ctx.input(|i| i.key_pressed(Key::ArrowRight)));
+
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.push(key_event(Key::ArrowUp, Modifiers::SHIFT));
+            i.events.push(key_event(Key::ArrowLeft, Modifiers::CTRL));
+        });
+        assert!(!edit_physical(&mut state, &mut text, &ctx, true, false, true));
+        assert!(state.composing());
+        assert!(ctx.input(|i| i.events.is_empty()));
+
+        // 2. With arrows_navigate = false and active Pinyin composition:
+        //    - Left/Right page candidates without cancelling composition or moving caret.
+        //    - Up/Down are consumed so they never leak to background screen navigation.
+        let mut text = String::from("甲乙");
+        state.caret = 1;
+        assert_eq!(state.pinyin.page(), 1);
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.push(key_event(Key::ArrowRight, Modifiers::NONE));
+        });
+        assert!(!edit_physical(&mut state, &mut text, &ctx, false, false, true));
+        assert!(state.composing());
+        assert_eq!(state.pinyin.page(), 2);
+        assert_eq!(state.caret, 1);
+
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.push(key_event(Key::ArrowLeft, Modifiers::NONE));
+        });
+        assert!(!edit_physical(&mut state, &mut text, &ctx, false, false, true));
+        assert!(state.composing());
+        assert_eq!(state.pinyin.page(), 1);
+        assert_eq!(state.caret, 1);
+
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.push(key_event(Key::ArrowUp, Modifiers::NONE));
+            i.events.push(key_event(Key::ArrowDown, Modifiers::NONE));
+        });
+        assert!(!edit_physical(&mut state, &mut text, &ctx, false, false, true));
+        assert!(state.composing());
+        assert!(ctx.input(|i| i.events.is_empty()));
+
+        // 3. draw_overlay consumes lingering physical arrow keys, navigates OSK focus,
+        //    keeps Pinyin composition active, and never emits Hide/Escape.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        preedit(&mut state, "shi");
+        let run = |state: &mut OskState, events: Vec<Event>, now: f64| {
+            let mut out = Vec::new();
+            let mut pending = Some(OskInput::default());
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| {
+                    if let Some(input) = pending.take() {
+                        out = draw_overlay(state, ui, &Theme::default(), 0.72, screen, now, "Search", input);
+                    }
+                },
+            )
+            .textures_delta
+            .clear();
+            out
+        };
+        assert!(run(&mut state, Vec::new(), 1.0).is_empty());
+        let before = state.focus.current;
+        let actions = run(&mut state, vec![key_event(Key::ArrowRight, Modifiers::NONE)], 1.1);
+        assert!(actions.is_empty());
+        assert!(state.composing());
+        assert_ne!(state.focus.current, before);
+        assert!(ctx.input(|i| i.events.is_empty()));
     }
 }

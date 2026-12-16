@@ -368,6 +368,30 @@ impl Panel {
         }
     }
 
+    pub(super) fn in_subpage(&self) -> bool {
+        self.management.is_open() || self.detail.is_some()
+    }
+
+    pub(super) fn subpage_default_focus(&self) -> Option<Id> {
+        if self.management.is_open() {
+            Some(self.management.default_focus())
+        } else if self.detail.is_some() {
+            Some(qa_id("decky-back"))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter_manage_for_test(&mut self, section: &mut SectionState) {
+        self.management.open(section);
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter_grants_for_test(&mut self, owner: u64, section: &mut SectionState) {
+        self.management.enter_grants_for_test(owner, section);
+    }
+
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
             Navigation::Manage => {
@@ -389,11 +413,13 @@ impl Panel {
                 let expected = self.snapshot.as_ref().and_then(|s| s.local.plugins.get(i)).map(plugin_id);
                 self.detail = Some((i, expected, std::mem::take(section)));
                 section.focus.current = Some(qa_id("decky-back"));
+                section.focus.by_pointer = false;
             }
             Navigation::Focus(key) => {
                 self.management.remember_list(section);
                 *section = SectionState::default();
                 section.focus.current = Some(qa_id(key));
+                section.focus.by_pointer = false;
             }
             Navigation::Back => {
                 self.back(section);
