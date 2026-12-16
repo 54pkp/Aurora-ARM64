@@ -10,11 +10,15 @@ pub(crate) struct DynamicCollection {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) games: Vec<AppId>,
+    /// Preserved read-only filter rule expression/spec when known, so Aurora
+    /// discloses dynamic-collection limitations instead of silently dropping rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rule_spec: Option<String>,
 }
 
 impl From<&model::SteamCollection> for DynamicCollection {
     fn from(col: &model::SteamCollection) -> Self {
-        Self { id: col.id.clone(), name: col.name.clone(), games: col.games.clone() }
+        Self { id: col.id.clone(), name: col.name.clone(), games: col.games.clone(), rule_spec: None }
     }
 }
 
@@ -29,7 +33,10 @@ impl DynamicCollection {
     }
 
     pub(crate) fn limit_summary(&self) -> String {
-        format!("{} · {} ({})", self.title(), t!("Unsupported"), self.games.len())
+        match self.rule_spec.as_deref().map(visible_name).filter(|s| !s.is_empty()) {
+            Some(rule) => format!("{} · {} ({}) · {rule}", self.title(), t!("Unsupported"), self.games.len()),
+            None => format!("{} · {} ({})", self.title(), t!("Unsupported"), self.games.len()),
+        }
     }
 }
 
@@ -60,6 +67,9 @@ pub(super) struct Device {
     snapshots: Vec<Profile>,
     // Conflicting owner evidence is private. Never expose it device-wide.
     isolated: Vec<(Option<SteamId>, Option<SteamId>, Profile)>,
+    // Active per-account dynamic collections (read-only disclosures, never synced to Steam).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    account_dynamic: BTreeMap<SteamId, Vec<DynamicCollection>>,
     #[serde(skip)]
     view: Arc<Vec<Group>>,
     #[serde(skip)]
@@ -117,12 +127,48 @@ impl Group {
     }
 }
 
+fn dynamic_key(id: &str, name: &str) -> String {
+    let id = id.trim();
+    if !id.is_empty() {
+        format!("id:{}", id.to_lowercase())
+    } else {
+        format!("name:{}", canonical_name_key(name))
+    }
+}
+
+fn merge_dynamic_records<'a>(items: impl IntoIterator<Item = &'a DynamicCollection>) -> Vec<DynamicCollection> {
+    let mut dynamic: BTreeMap<String, (String, String, BTreeSet<AppId>, Option<String>)> = BTreeMap::new();
+    for d in items {
+        let id = d.id.trim();
+        let name = d.name.trim();
+        let key = dynamic_key(id, name);
+        let entry = dynamic
+            .entry(key)
+            .or_insert_with(|| (id.to_owned(), name.to_owned(), BTreeSet::new(), None));
+        if entry.1.is_empty() && !name.is_empty() {
+            entry.1 = name.to_owned();
+        }
+        entry.2.extend(d.games.iter().copied());
+        if entry.3.is_none() {
+            entry.3 = d.rule_spec.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        }
+    }
+    dynamic
+        .into_values()
+        .map(|(id, name, games, rule_spec)| DynamicCollection {
+            id,
+            name,
+            games: games.into_iter().collect(),
+            rule_spec,
+        })
+        .collect()
+}
+
 impl Device {
     fn rebuild(&mut self) {
         let mut favorites = BTreeSet::new();
         let mut hidden = BTreeSet::new();
         let mut names: BTreeMap<String, (String, BTreeSet<AppId>)> = BTreeMap::new();
-        let mut dynamic: BTreeMap<String, (String, String, BTreeSet<AppId>)> = BTreeMap::new();
         for source in &self.snapshots {
             favorites.extend(source.favorites.iter().copied());
             hidden.extend(source.hidden.iter().copied());
@@ -130,22 +176,6 @@ impl Device {
                 let name = c.name.trim();
                 let (_, items) = names.entry(name.to_lowercase()).or_insert_with(|| (name.to_owned(), BTreeSet::new()));
                 items.extend(c.games.iter().copied());
-            }
-            for d in &source.dynamic {
-                let id = d.id.trim();
-                let name = d.name.trim();
-                let key = if !id.is_empty() {
-                    format!("id:{}", id.to_lowercase())
-                } else {
-                    format!("name:{}", canonical_name_key(name))
-                };
-                let entry = dynamic
-                    .entry(key)
-                    .or_insert_with(|| (id.to_owned(), name.to_owned(), BTreeSet::new()));
-                if entry.1.is_empty() && !name.is_empty() {
-                    entry.1 = name.to_owned();
-                }
-                entry.2.extend(d.games.iter().copied());
             }
         }
         let mut rows = vec![];
@@ -155,10 +185,7 @@ impl Device {
         for (name, items) in names.into_values() {
             rows.push(Group { label: Label::Named(name), games: items.into_iter().collect() });
         }
-        let dynamic_rows: Vec<DynamicCollection> = dynamic
-            .into_values()
-            .map(|(id, name, games)| DynamicCollection { id, name, games: games.into_iter().collect() })
-            .collect();
+        let dynamic_rows = merge_dynamic_records(self.snapshots.iter().flat_map(|source| source.dynamic.iter()));
         self.unique_games = rows
             .iter()
             .flat_map(|g| g.games.iter().copied())
@@ -226,12 +253,17 @@ impl Library {
         let demo = std::mem::take(&mut self.collection_demo);
         let owner = self.collection_owner.take();
         let base_owner = self.collections_base.as_ref().map(|(id, _)| *id);
+        let dynamic = if !demo {
+            owner.and_then(|id| self.device_collections.account_dynamic.remove(&id)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let profile = Profile {
             favorites: std::mem::take(&mut self.favorites),
             hidden: std::mem::take(&mut self.hidden),
             collections: std::mem::take(&mut self.collections),
             base: self.collections_base.take().map(|(_, base)| base),
-            dynamic: Vec::new(),
+            dynamic,
         };
         match (owner, base_owner) {
             (None, None) if demo => {}
@@ -257,15 +289,145 @@ impl Library {
             self.hidden = profile.hidden;
             self.collections = profile.collections;
             self.collections_base = profile.base.map(|base| (id, base));
+            if !profile.dynamic.is_empty() {
+                self.device_collections.account_dynamic.insert(id, profile.dynamic);
+            } else {
+                self.device_collections.account_dynamic.remove(&id);
+            }
             self.collection_owner = Some(id);
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_local_collection(&mut self, raw_name: &str, games: &[AppId]) -> Result<usize, &'static str> {
+        if self.collection_demo {
+            return Err("demo");
+        }
+        if !valid_collection_name(raw_name) {
+            return Err("invalid");
+        }
+        let key = canonical_name_key(raw_name);
+        if self.collections.iter().any(|c| canonical_name_key(&c.name) == key) {
+            return Err("duplicate");
+        }
+        self.collections.push(Collection {
+            name: raw_name.trim().to_owned(),
+            games: games.iter().copied().collect(),
+            steam_id: Some(client::collections::new_id()),
+        });
+        Ok(self.collections.len() - 1)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rename_local_collection(&mut self, index: usize, raw_name: &str) -> Result<(), &'static str> {
+        if self.collection_demo {
+            return Err("demo");
+        }
+        if index >= self.collections.len() {
+            return Err("missing");
+        }
+        if !valid_collection_name(raw_name) {
+            return Err("invalid");
+        }
+        let key = canonical_name_key(raw_name);
+        if self.collections.iter().enumerate().any(|(i, c)| i != index && canonical_name_key(&c.name) == key) {
+            return Err("duplicate");
+        }
+        self.collections[index].name = raw_name.trim().to_owned();
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn delete_local_collection(&mut self, index: usize) -> bool {
+        if self.collection_demo || index >= self.collections.len() {
+            return false;
+        }
+        self.delete_collection(index);
+        true
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_dynamic_collections(&mut self, owner: SteamId, list: &[model::SteamCollection]) {
+        if self.collection_demo || owner == 0 || self.collection_owner != Some(owner) || self.account != Some(owner) {
+            return;
+        }
+        let existing_rules: BTreeMap<String, String> = self.device_collections.account_dynamic
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                let rule = d.rule_spec.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                Some((dynamic_key(&d.id, &d.name), rule.to_owned()))
+            })
+            .collect();
+        let incoming: Vec<DynamicCollection> = list
+            .iter()
+            .filter(|c| c.dynamic)
+            .map(|c| {
+                let mut rec = DynamicCollection::from(c);
+                rec.rule_spec = existing_rules.get(&dynamic_key(&rec.id, &rec.name)).cloned();
+                rec
+            })
+            .collect();
+        let merged = merge_dynamic_records(incoming.iter());
+        if merged.is_empty() {
+            self.device_collections.account_dynamic.remove(&owner);
+        } else {
+            self.device_collections.account_dynamic.insert(owner, merged);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_dynamic_rule(
+        &mut self,
+        owner: SteamId,
+        id: &str,
+        name: &str,
+        games: &[AppId],
+        rule_spec: Option<&str>,
+    ) {
+        if self.collection_demo || owner == 0 || self.collection_owner != Some(owner) || self.account != Some(owner) {
+            return;
+        }
+        let mut combined = self.device_collections.account_dynamic.remove(&owner).unwrap_or_default();
+        combined.push(DynamicCollection {
+            id: id.trim().to_owned(),
+            name: name.trim().to_owned(),
+            games: games.to_vec(),
+            rule_spec: rule_spec.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        });
+        let merged = merge_dynamic_records(combined.iter());
+        if !merged.is_empty() {
+            self.device_collections.account_dynamic.insert(owner, merged);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn account_dynamic_collections(&self, state: &client::State) -> &[DynamicCollection] {
+        if state.phase != client::state::Phase::LoggedIn
+            || state.steam_id == 0
+            || state.account == "demo"
+            || self.collection_demo
+            || self.collection_owner != Some(state.steam_id)
+            || self.account != Some(state.steam_id)
+        {
+            return &[];
+        }
+        self.device_collections.account_dynamic.get(&state.steam_id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn visible_dynamic_collections(&self, owner: SteamId) -> Vec<DynamicCollection> {
+        let acct = self.device_collections.account_dynamic.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
+        merge_dynamic_records(self.device_collections.dynamic_view.iter().chain(acct.iter()))
     }
 
     pub(crate) fn device_groups(&self, state: &client::State) -> Option<Arc<Vec<Group>>> {
         (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo"
             && self.collection_owner == Some(state.steam_id) && self.account == Some(state.steam_id)
             && !self.collection_demo && !self.hide_collections
-            && (!self.device_collections.view.is_empty() || !self.device_collections.dynamic_view.is_empty()))
+            && (!self.device_collections.view.is_empty()
+                || !self.device_collections.dynamic_view.is_empty()
+                || self.device_collections.account_dynamic.get(&state.steam_id).is_some_and(|v| !v.is_empty())))
             .then(|| self.device_collections.view.clone())
     }
 
@@ -289,13 +451,14 @@ impl Library {
             summary.push('\n');
             summary.push_str(t!("View only · Unknown owner · Separate from your account's collection with the same name."));
         }
-        if !self.device_collections.dynamic_view.is_empty() {
-            let names = self.device_collections.dynamic_view.iter()
+        let dynamic = self.visible_dynamic_collections(state.steam_id);
+        if !dynamic.is_empty() {
+            let names = dynamic.iter()
                 .map(DynamicCollection::limit_summary)
                 .collect::<Vec<_>>()
                 .join(" · ");
             summary.push('\n');
-            summary.push_str(&format!("{} ({}): {names}", t!("Unsupported"), self.device_collections.dynamic_view.len()));
+            summary.push_str(&format!("{} ({}): {names}", t!("Unsupported"), dynamic.len()));
         }
         Some((groups, summary))
     }
@@ -310,6 +473,7 @@ impl Library {
             self.collections_view = Some(CollectionsView::Device(None));
         }
         let owner = ctx.state.steam_id;
+        let dynamic = self.visible_dynamic_collections(owner);
         egui::ScrollArea::vertical().id_salt(("device-collections", owner, active.map(Group::ui_scope_id))).show(ui, |ui| {
             ui.add_space(20.0);
             w::centered(ui, 1200.0, 24.0, |ui| {
@@ -337,10 +501,10 @@ impl Library {
                             }
                         });
                     }
-                    if !self.device_collections.dynamic_view.is_empty() {
+                    if !dynamic.is_empty() {
                         ui.add_space(12.0);
-                        ui.label(w::text_semibold(format!("{} ({})", t!("Unsupported"), self.device_collections.dynamic_view.len()), 15.0, t.text_dim));
-                        for row in self.device_collections.dynamic_view.iter() {
+                        ui.label(w::text_semibold(format!("{} ({})", t!("Unsupported"), dynamic.len()), 15.0, t.text_dim));
+                        for row in &dynamic {
                             ui.push_id(("device-dynamic", owner, row.id.as_str(), row.name.as_str()), |ui| {
                                 ui.add(egui::Label::new(w::text(row.limit_summary(), 14.0, t.text_dim)).wrap());
                             });
@@ -550,37 +714,6 @@ mod tests {
         let cloud_hash = Sha256::digest(&cloud_bytes).to_vec();
         let shared_hash = Sha256::digest(&shared_bytes).to_vec();
 
-        // Helper mimicking atomic per-account create/rename with empty & duplicate rejection.
-        let create_local = |v: &mut Library, raw: &str, games: &[AppId]| -> Result<usize, &'static str> {
-            if !valid_collection_name(raw) {
-                return Err("invalid");
-            }
-            let key = canonical_name_key(raw);
-            if v.collections.iter().any(|c| canonical_name_key(&c.name) == key) {
-                return Err("duplicate");
-            }
-            v.collections.push(Collection {
-                name: raw.trim().to_owned(),
-                games: games.iter().copied().collect(),
-                steam_id: Some(client::collections::new_id()),
-            });
-            Ok(v.collections.len() - 1)
-        };
-        let rename_local = |v: &mut Library, index: usize, raw: &str| -> Result<(), &'static str> {
-            if index >= v.collections.len() {
-                return Err("missing");
-            }
-            if !valid_collection_name(raw) {
-                return Err("invalid");
-            }
-            let key = canonical_name_key(raw);
-            if v.collections.iter().enumerate().any(|(i, c)| i != index && canonical_name_key(&c.name) == key) {
-                return Err("duplicate");
-            }
-            v.collections[index].name = raw.trim().to_owned();
-            Ok(())
-        };
-
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
         let local = local::LocalState { steam_root, ..Default::default() };
@@ -594,22 +727,31 @@ mod tests {
         let mut v = Library::default();
         login(&mut v, 7);
 
-        // Create, reject duplicates/empty, rename, and delete collections.
-        let idx_a = create_local(&mut v, "  周末游戏  ", &[100, 200]).unwrap();
-        let idx_b = create_local(&mut v, "RPG", &[300]).unwrap();
-        assert_eq!(create_local(&mut v, "   ", &[1]), Err("invalid"));
-        assert_eq!(create_local(&mut v, "周末游戏", &[1]), Err("duplicate"));
-        assert_eq!(create_local(&mut v, "r\u{200e}pg", &[1]), Err("duplicate"));
+        // Demo mode rejects local collection mutations.
+        v.collection_demo = true;
+        assert_eq!(v.create_local_collection("Demo", &[1]), Err("demo"));
+        assert_eq!(v.rename_local_collection(0, "Demo2"), Err("demo"));
+        assert!(!v.delete_local_collection(0));
+        v.collection_demo = false;
 
-        assert_eq!(rename_local(&mut v, idx_a, "   "), Err("invalid"));
-        assert_eq!(rename_local(&mut v, idx_a, "rpg"), Err("duplicate"));
-        assert_eq!(rename_local(&mut v, idx_a, "  空之轨迹合集  "), Ok(()));
+        // Create, reject duplicates/empty, rename, and delete collections via hardened Library APIs.
+        let idx_a = v.create_local_collection("  周末游戏  ", &[100, 200]).unwrap();
+        let idx_b = v.create_local_collection("RPG", &[300]).unwrap();
+        assert_eq!(v.create_local_collection("   ", &[1]), Err("invalid"));
+        assert_eq!(v.create_local_collection("周末游戏", &[1]), Err("duplicate"));
+        assert_eq!(v.create_local_collection("r\u{200e}pg", &[1]), Err("duplicate"));
+
+        assert_eq!(v.rename_local_collection(idx_a, "   "), Err("invalid"));
+        assert_eq!(v.rename_local_collection(idx_a, "rpg"), Err("duplicate"));
+        assert_eq!(v.rename_local_collection(99, "Valid"), Err("missing"));
+        assert_eq!(v.rename_local_collection(idx_a, "  空之轨迹合集  "), Ok(()));
         assert_eq!(v.collections[idx_a].name, "空之轨迹合集");
         assert_eq!(v.collections[idx_a].games, [100, 200].into_iter().collect());
 
         v.filter = Filter::Collection(idx_b);
         v.collections_view = Some(CollectionsView::Detail(idx_b));
-        v.delete_collection(idx_a);
+        assert!(!v.delete_local_collection(99));
+        assert!(v.delete_local_collection(idx_a));
         assert_eq!(v.collections.len(), 1);
         assert_eq!(v.collections[0].name, "RPG");
         assert!(v.filter == Filter::Collection(0));
@@ -634,7 +776,7 @@ mod tests {
         // Switch to account 8: account 7's collections/favorites/hidden do not leak.
         login(&mut v, 8);
         assert!(v.collections.is_empty() && v.favorites.is_empty() && v.hidden.is_empty());
-        create_local(&mut v, "Account 8 Only", &[808]).unwrap();
+        v.create_local_collection("Account 8 Only", &[808]).unwrap();
         v.favorites.insert(808);
 
         // Atomic write (tmp -> rename) and reload per account.
@@ -681,7 +823,12 @@ mod tests {
         let dyn_only = Profile { dynamic: dynamic_records.clone(), ..Default::default() };
         assert!(dyn_only.populated());
         let mut duplicate_dyn = Profile {
-            dynamic: vec![DynamicCollection { id: "uc-dyn-1".into(), name: String::new(), games: vec![102, 104] }],
+            dynamic: vec![DynamicCollection {
+                id: "uc-dyn-1".into(),
+                name: String::new(),
+                games: vec![102, 104],
+                rule_spec: Some("tag:Action && installed".into()),
+            }],
             ..Default::default()
         };
         duplicate_dyn.collections.push(named("历史静态", &[55]));
@@ -772,5 +919,86 @@ mod tests {
         assert!(!filtered.contains_key("uc-blank"));
         assert!(filtered.contains_key("uc-ok"));
         assert!(filtered.contains_key("uc-in-base"));
+    }
+
+    #[test]
+    fn per_account_dynamic_rules_persist_across_switches_and_restarts_without_leaking_or_uploading() {
+        let mut v = Library::default();
+        let mut state_a = client::State::default();
+        state_a.phase = client::state::Phase::LoggedIn;
+        state_a.steam_id = 7;
+        let mut state_b = client::State::default();
+        state_b.phase = client::state::Phase::LoggedIn;
+        state_b.steam_id = 8;
+
+        login(&mut v, 7);
+        v.create_local_collection("手选清单", &[10]).unwrap();
+        v.record_dynamic_rule(7, "uc-dyn-rpg", "动态 · 角色扮演", &[201, 202], Some("tag:JRPG && controller:full"));
+        // Wrong owner or demo writes are ignored fail-closed.
+        v.record_dynamic_rule(8, "uc-dyn-wrong", "Wrong Owner", &[999], Some("tag:Wrong"));
+        assert_eq!(v.account_dynamic_collections(&state_a).len(), 1);
+        assert_eq!(v.account_dynamic_collections(&state_a)[0].rule_spec.as_deref(), Some("tag:JRPG && controller:full"));
+        assert!(v.account_dynamic_collections(&state_b).is_empty());
+
+        // Dynamic limitation and rule spec are explicitly surfaced in device_overview for Account A.
+        let (groups_a, summary_a) = v.device_overview(&state_a, None).unwrap();
+        assert!(groups_a.is_empty());
+        assert!(summary_a.contains(t!("Unsupported")));
+        assert!(summary_a.contains("动态 · 角色扮演"));
+        assert!(summary_a.contains("tag:JRPG && controller:full"));
+
+        // Re-recording from SteamCollection list (which omits rule_spec) preserves the captured rule_spec.
+        let steam_list = vec![
+            model::SteamCollection { id: "uc-static".into(), name: "Steam 静态".into(), games: vec![11], dynamic: false },
+            model::SteamCollection { id: "uc-dyn-rpg".into(), name: "动态 · 角色扮演".into(), games: vec![201, 202, 203], dynamic: true },
+        ];
+        v.merge_steam_collections(&steam_list);
+        v.record_dynamic_collections(7, &steam_list);
+        assert_eq!(v.account_dynamic_collections(&state_a).len(), 1);
+        assert_eq!(v.account_dynamic_collections(&state_a)[0].games, [201, 202, 203]);
+        assert_eq!(v.account_dynamic_collections(&state_a)[0].rule_spec.as_deref(), Some("tag:JRPG && controller:full"));
+        // Dynamic collections never enter editable collections or Steam upload deltas.
+        assert!(!v.collections.iter().any(|c| c.steam_id.as_deref() == Some("uc-dyn-rpg")));
+        let active = v.collections_local();
+        let base = &v.collections_base.as_ref().unwrap().1;
+        assert!(!base.contains_key("uc-dyn-rpg"));
+        let (save, delete) = client::collections::diff(base, &account_delta_source(active, base));
+        assert!(!save.iter().any(|(id, _)| id == "uc-dyn-rpg"));
+        assert!(!delete.iter().any(|id| id == "uc-dyn-rpg"));
+
+        // Switch Account A -> Account B: Account A's dynamic rules stay isolated and do not leak to B.
+        login(&mut v, 8);
+        assert!(v.account_dynamic_collections(&state_b).is_empty());
+        assert!(v.device_overview(&state_b, None).is_none());
+        v.record_dynamic_rule(8, "uc-dyn-b", "动态 · B 账号", &[808], Some("installed:true"));
+        assert_eq!(v.account_dynamic_collections(&state_b).len(), 1);
+        assert!(v.device_overview(&state_b, None).unwrap().1.contains("installed:true"));
+
+        // Switch back to Account A: Account A's dynamic rules were parked, not silently dropped.
+        login(&mut v, 7);
+        assert_eq!(v.account_dynamic_collections(&state_a).len(), 1);
+        assert_eq!(v.account_dynamic_collections(&state_a)[0].rule_spec.as_deref(), Some("tag:JRPG && controller:full"));
+        assert!(!v.device_overview(&state_a, None).unwrap().1.contains("动态 · B 账号"));
+
+        // Atomic save -> reload round-trip preserves both accounts' dynamic rules cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let save_path = tmp.path().join("library.json");
+        let tmp_path = tmp.path().join("library.json.tmp");
+        std::fs::write(&tmp_path, v.save().unwrap()).unwrap();
+        std::fs::rename(&tmp_path, &save_path).unwrap();
+
+        let mut restored = Library::default();
+        restored.load(&std::fs::read_to_string(&save_path).unwrap());
+        assert!(restored.account_dynamic_collections(&state_a).is_empty());
+
+        login(&mut restored, 7);
+        assert_eq!(restored.account_dynamic_collections(&state_a).len(), 1);
+        assert_eq!(restored.account_dynamic_collections(&state_a)[0].id, "uc-dyn-rpg");
+        assert_eq!(restored.account_dynamic_collections(&state_a)[0].rule_spec.as_deref(), Some("tag:JRPG && controller:full"));
+
+        login(&mut restored, 8);
+        assert_eq!(restored.account_dynamic_collections(&state_b).len(), 1);
+        assert_eq!(restored.account_dynamic_collections(&state_b)[0].id, "uc-dyn-b");
+        assert_eq!(restored.account_dynamic_collections(&state_b)[0].rule_spec.as_deref(), Some("installed:true"));
     }
 }
