@@ -73,6 +73,20 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    fn steam_reserved(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| matches!(s.runtime, Err(Failure::Steam)))
+    }
+
+    #[allow(dead_code)]
+    fn loader_condition(&self) -> Option<loader::standard::LoaderCondition> {
+        let snapshot = self.snapshot.as_ref()?;
+        let err = snapshot.runtime.err()?;
+        let presence = loader::standard::LocalPresence::from_inventory(&snapshot.local);
+        Some(loader::standard::classify_failure(err, presence))
+    }
+
     pub(super) fn plugin_counts(&self) -> super::perf_status::DeckyPluginsStatus {
         let Some(snapshot) = &self.snapshot else {
             return super::perf_status::DeckyPluginsStatus::Unavailable;
@@ -311,6 +325,7 @@ impl Panel {
         }
         if dedicated_session()
             && !self.fixture
+            && !self.steam_reserved()
             && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
             && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), "", false)
             && !returning
@@ -399,6 +414,7 @@ impl Panel {
                     && self.host.is_none()
                     && self.pending.is_none()
                     && !self.fixture
+                    && !self.steam_reserved()
                     && dedicated_session()
                     && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
                 {
@@ -630,5 +646,65 @@ mod tests {
         panel.navigate(Navigation::Open(0), &mut section);
         panel.cancel();
         assert!(panel.detail.is_none());
+    }
+
+    #[test]
+    fn steam_running_keeps_panel_in_safe_read_only_deferred_state() {
+        let mut section = SectionState::default();
+        let mut panel = Panel::default();
+        panel.snapshot = Some(Snapshot {
+            local: Inventory {
+                loader_installed: true,
+                plugins: vec![loaded_plugin("Vela")],
+                ..Default::default()
+            },
+            runtime: Err(Failure::Steam),
+        });
+        assert!(panel.steam_reserved());
+        assert_eq!(
+            panel.loader_condition(),
+            Some(loader::standard::LoaderCondition::OfficialSteamRunning)
+        );
+        assert!(matches!(
+            panel.plugin_counts(),
+            super::super::perf_status::DeckyPluginsStatus::InstalledLocal { installed: 1 }
+        ));
+        panel.navigate(Navigation::Manage, &mut section);
+        assert!(!panel.management.is_open());
+        assert!(panel.host.is_none());
+        assert!(error_text(Failure::Steam).contains("Steam"));
+    }
+
+    #[test]
+    fn panel_classifies_all_d02_fault_states_from_passive_snapshot() {
+        use loader::standard::LoaderCondition;
+
+        let check = |loader_installed: bool, runtime: Result<(), Failure>| {
+            let panel = Panel {
+                snapshot: Some(Snapshot {
+                    local: Inventory {
+                        loader_installed,
+                        ..Default::default()
+                    },
+                    runtime,
+                }),
+                ..Default::default()
+            };
+            panel.loader_condition()
+        };
+
+        assert_eq!(check(false, Err(Failure::NoLoader)), Some(LoaderCondition::NotInstalled));
+        assert_eq!(check(true, Err(Failure::NoLoader)), Some(LoaderCondition::Stopped));
+        assert_eq!(check(false, Err(Failure::Unreachable)), Some(LoaderCondition::NotInstalled));
+        assert_eq!(check(true, Err(Failure::Unreachable)), Some(LoaderCondition::Unreachable));
+        assert_eq!(check(true, Err(Failure::Busy)), Some(LoaderCondition::Busy));
+        assert_eq!(check(true, Err(Failure::Auth)), Some(LoaderCondition::AuthFailed));
+        assert_eq!(check(true, Err(Failure::Timeout)), Some(LoaderCondition::Timeout));
+        assert_eq!(check(true, Err(Failure::Interrupted)), Some(LoaderCondition::Disconnected));
+        assert_eq!(
+            check(true, Err(Failure::Steam)),
+            Some(LoaderCondition::OfficialSteamRunning)
+        );
+        assert_eq!(check(true, Ok(())), None);
     }
 }

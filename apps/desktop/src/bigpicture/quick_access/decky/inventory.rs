@@ -32,6 +32,7 @@ pub(super) struct Plugin {
 #[derive(Default)]
 pub(super) struct Inventory {
     pub version: Option<String>,
+    pub loader_installed: bool,
     pub plugins: Vec<Plugin>,
     // Display only. Never use a manifest's author for identity or permissions.
     pub(super) authors: std::collections::HashMap<String, String>,
@@ -136,13 +137,20 @@ impl Inventory {
                 ..Default::default()
             };
         };
-        let root = home.home_dir().join("homebrew");
+        Self::scan_at(home.home_dir())
+    }
+
+    pub(super) fn scan_at(home: &Path) -> Self {
+        let root = home.join("homebrew");
         let version = metadata(&root.join("services/.loader.version"))
             .and_then(|b| String::from_utf8(b).ok())
             .map(|s| s.trim().to_owned())
             .filter(|v| valid_label(v));
+        let loader_installed = version.is_some()
+            || fs::symlink_metadata(root.join("services/PluginLoader")).is_ok_and(|m| m.is_file());
         let mut result = Self {
             version,
+            loader_installed,
             ..Default::default()
         };
         let Ok(entries) = fs::read_dir(root.join("plugins")) else {
