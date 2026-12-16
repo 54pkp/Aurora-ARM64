@@ -289,14 +289,14 @@ static STICK_LEVEL: AtomicU8 = AtomicU8::new(1);
 
 /// Physical A/B legends must use the same mapping as the pad reader.
 pub(super) fn swapped_ab() -> bool {
-    SWAP_AB.load(Ordering::Relaxed)
+    SWAP_AB.load(Ordering::Acquire)
 }
 
 /// Apply the controller settings.
 pub fn tune(swap_ab: bool, repeat: u8, stick: u8) {
-    SWAP_AB.store(swap_ab, Ordering::Relaxed);
-    REPEAT_LEVEL.store(repeat, Ordering::Relaxed);
-    STICK_LEVEL.store(stick, Ordering::Relaxed);
+    SWAP_AB.store(swap_ab, Ordering::Release);
+    REPEAT_LEVEL.store(repeat, Ordering::Release);
+    STICK_LEVEL.store(stick, Ordering::Release);
 }
 
 /// A held direction repeats like a held key: once, then after a pause,
@@ -566,6 +566,10 @@ impl HeldDirections {
     }
 
     fn update_sample(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
+        self.update_sample_with_swap(sample, out, swapped_ab());
+    }
+
+    fn update_sample_with_swap(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>, swap: bool) {
         let start = out.len();
         // Button edges (Guide processed first so Guide+A / Guide+X chording works in one frame).
         let changed = self.prev_buttons ^ sample.buttons;
@@ -573,7 +577,7 @@ impl HeldDirections {
             for bit in TRACKED_BUTTONS {
                 if changed & bit != 0 {
                     let pressed = sample.buttons & bit != 0;
-                    if let Some(p) = self.update_button(bit, pressed) {
+                    if let Some(p) = self.update_button(bit, pressed, swap) {
                         out.push(p);
                     }
                 }
@@ -628,8 +632,7 @@ impl HeldDirections {
         }
     }
 
-    fn update_button(&mut self, bit: u16, pressed: bool) -> Option<Press> {
-        let swap = SWAP_AB.load(Ordering::Relaxed);
+    fn update_button(&mut self, bit: u16, pressed: bool, swap: bool) -> Option<Press> {
         if bit == BTN_GUIDE {
             if pressed {
                 self.guide_down = true;
@@ -648,7 +651,7 @@ impl HeldDirections {
             let physical_quick = cfg!(all(target_os = "linux", target_arch = "aarch64")) && bit == BTN_A;
             if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) {
                 if pressed {
-                    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && self.guide_chorded {
+                    if self.guide_chorded {
                         return None;
                     }
                     self.guide_chorded = true;
@@ -932,7 +935,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         }
                         break;
                     }
-                    let bit = if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { BTN_A };
+                    let bit = if swapped_ab() { BTN_B } else { BTN_A };
                     let transition = confirm.update(&frame.pads, bit, &mut presses, Instant::now());
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     navigation.resolve(&mut held, &presses);
@@ -1744,6 +1747,81 @@ mod tests {
         held.insert(1, pad);
         assert_eq!(next_repeat(&held, now), Some(Duration::from_millis(380)));
         assert_eq!(next_repeat(&held, now + Duration::from_secs(2)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn ab_swap_logic_and_glyph_hints_stay_in_lockstep_and_dedupe_guide_chords() {
+        for (swap, confirm_bit, cancel_bit, confirm_glyph, cancel_glyph) in [
+            (false, BTN_A, BTN_B, "A", "B"),
+            (true, BTN_B, BTN_A, "B", "A"),
+        ] {
+            // Confirm and Cancel button logic must match on-screen controller hint glyphs in lockstep.
+            assert_eq!(button_press(confirm_bit, swap), Some(Press::A));
+            assert_eq!(button_press(cancel_bit, swap), Some(Press::B));
+            assert_eq!(super::super::glyph_for(Press::A, true, swap), (confirm_glyph, true));
+            assert_eq!(super::super::glyph_for(Press::B, true, swap), (cancel_glyph, true));
+            assert_eq!(super::super::glyph_for(Press::A, false, swap), ("Enter", false));
+            assert_eq!(super::super::glyph_for(Press::B, false, swap), ("Esc", false));
+
+            // Sample-level confirm/cancel translation follows the same swap flag immediately.
+            let mut held = HeldDirections::default();
+            let mut out = Vec::new();
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: confirm_bit, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: cancel_bit, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            assert_eq!(out, [Press::A, Press::B]);
+            out.clear();
+
+            // Repeated confirm or X taps during a single Guide hold emit only one chord and no trailing Guide.
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | confirm_bit, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | confirm_bit, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | BTN_X, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            assert_eq!(out, [Press::QuickAccess]);
+        }
     }
 }
 

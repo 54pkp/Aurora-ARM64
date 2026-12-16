@@ -1107,6 +1107,17 @@ impl BigPicture {
         }
     }
 
+    pub(crate) fn sync_input_tuning(&mut self, swap_ab: bool, repeat: u8, stick: u8) -> bool {
+        let tune_key = (swap_ab, repeat, stick);
+        if self.last_tuned != Some(tune_key) {
+            input::tune(tune_key.0, tune_key.1, tune_key.2);
+            self.last_tuned = Some(tune_key);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn open_settings_at(&mut self, section: usize, now: f64) {
         self.settings.open_at(section);
         self.open(Page::Settings, now);
@@ -1125,11 +1136,11 @@ fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
 
 /// Drain controller events even when the root window has no frame to draw.
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
-    let tune_key = (app.prefs.bigpicture_swap_ab, app.prefs.bigpicture_repeat, app.prefs.bigpicture_stick);
-    if app.bigpicture.last_tuned != Some(tune_key) {
-        input::tune(tune_key.0, tune_key.1, tune_key.2);
-        app.bigpicture.last_tuned = Some(tune_key);
-    }
+    app.bigpicture.sync_input_tuning(
+        app.prefs.bigpicture_swap_ab,
+        app.prefs.bigpicture_repeat,
+        app.prefs.bigpicture_stick,
+    );
     let signed_in = app.state.phase == client::state::Phase::LoggedIn;
     let focused = visible && ctx.input(|i| {
         let viewport = i.viewport();
@@ -1830,6 +1841,15 @@ impl BigPicture {
         self.background(ui, &f);
         self.osk.field_rect = None;
         let height = screens::draw(self, &mut content, &mut f, pos);
+        // If Settings toggled A/B swap (or repeat/stick tuning) during this frame,
+        // propagate immediately before hint_bar / OSK render so labels stay in lockstep.
+        if self.sync_input_tuning(
+            f.app.prefs.bigpicture_swap_ab,
+            f.app.prefs.bigpicture_repeat,
+            f.app.prefs.bigpicture_stick,
+        ) {
+            ctx.request_repaint();
+        }
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         if !drawer_open {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
@@ -2734,6 +2754,16 @@ mod guide_tests {
             assert_eq!(glyph_for(Press::B, false, swap), ("Esc", false));
             assert_eq!(glyph_for(Press::X, true, swap), ("X", true));
         }
+    }
+
+    #[test]
+    fn sync_input_tuning_tracks_changes_immediately_without_stale_cache() {
+        let mut bp = BigPicture::default();
+        assert!(bp.sync_input_tuning(false, 1, 1));
+        assert!(!bp.sync_input_tuning(false, 1, 1));
+        assert!(bp.sync_input_tuning(false, 2, 1));
+        assert!(!bp.sync_input_tuning(false, 2, 1));
+        assert_eq!(bp.last_tuned, Some((false, 2, 1)));
     }
 
     #[test]
