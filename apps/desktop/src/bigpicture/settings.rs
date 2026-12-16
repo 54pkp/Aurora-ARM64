@@ -1547,6 +1547,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     act(|_, f, _| f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus),
                 ),
                 toggle(
+                    "gen-nav-sounds",
+                    t!("UI navigation sounds"),
+                    t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
+                    f.app.prefs.ui_nav_sounds,
+                    act(|_, f, _| f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds),
+                ),
+                toggle(
                     "gen-fullscreen",
                     t!("Fullscreen"),
                     t!("Press F11 to switch at any time in Big Picture."),

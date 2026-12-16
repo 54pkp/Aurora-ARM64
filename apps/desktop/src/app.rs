@@ -154,6 +154,9 @@ pub struct Prefs {
     /// Subtle haptic ticks on Steam Deck touchpads when crossing OSK keys (click feedback is always on).
     #[serde(default = "yes")]
     pub osk_touchpad_haptics: bool,
+    /// Subtle UI navigation sound effects in Big Picture (focus move, confirm, back, tab switch).
+    #[serde(default = "yes")]
+    pub ui_nav_sounds: bool,
 }
 
 fn yes() -> bool {
@@ -251,6 +254,7 @@ impl Default for Prefs {
             bigpicture_stick: 1,
             bigpicture_hints: crate::bigpicture::ButtonHintMode::Auto,
             osk_touchpad_haptics: true,
+            ui_nav_sounds: true,
         }
     }
 }
