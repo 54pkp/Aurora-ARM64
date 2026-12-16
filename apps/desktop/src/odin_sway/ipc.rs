@@ -7,6 +7,7 @@ use super::{
         Process, Reason, View, Watch,
         split::{Lease, Plan, RESTORE_WAIT},
     },
+    scanout_guard::{PresentOutcome, PresentationHealth, ScanoutWatchdog, SwapchainRecoveryAction},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -31,6 +32,11 @@ const DEBOUNCE: Duration = Duration::from_millis(85);
 #[cfg(test)]
 const RESTORE_DELAY: Duration = Duration::from_millis(20);
 const ACTION_TIMEOUT: Duration = Duration::from_millis(800);
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
+#[cfg(any(test, target_os = "linux"))]
+const RECONNECT_BACKOFF_MS: [u64; 5] = [100, 250, 500, 1000, 2000];
+#[cfg(target_os = "linux")]
+const MAX_RECONNECT_ATTEMPTS: usize = 30;
 #[cfg(target_os = "linux")]
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(test)]
@@ -178,12 +184,120 @@ pub(super) async fn window_tree<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) ->
 pub(super) struct Events<S> {
     stream: S,
     commands: S,
+    #[cfg(target_os = "linux")]
+    reconnect: Option<(String, u32)>,
 }
 
 #[cfg(test)]
 impl<S> Events<S> {
     pub(super) fn mock_connection(stream: S, commands: S) -> Self {
-        Self { stream, commands }
+        Self {
+            stream,
+            commands,
+            #[cfg(target_os = "linux")]
+            reconnect: None,
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn reconnect_backoff(attempt: usize) -> Duration {
+    let idx = attempt.min(RECONNECT_BACKOFF_MS.len() - 1);
+    Duration::from_millis(RECONNECT_BACKOFF_MS[idx])
+}
+
+fn is_transient_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let msg = err.to_string();
+    msg.contains("timed out") || msg.contains("deadline has elapsed")
+}
+
+fn log_watchdog_action(context: &str, action: SwapchainRecoveryAction, watchdog: &ScanoutWatchdog) {
+    let summary = watchdog.health_summary();
+    let health = match summary.health {
+        PresentationHealth::Healthy => "healthy",
+        PresentationHealth::Degraded => "degraded",
+        PresentationHealth::Critical => "critical",
+    };
+    match action {
+        SwapchainRecoveryAction::None => {}
+        SwapchainRecoveryAction::RecreateNow => {
+            eprintln!("aurora-sway: scanout watchdog ({context}, {health}): recreate requested");
+        }
+        SwapchainRecoveryAction::BackoffMs(ms) => {
+            eprintln!(
+                "aurora-sway: scanout watchdog ({context}, {health}): backing off {ms}ms (timeouts={}, recreates={})",
+                summary.consecutive_timeouts, summary.consecutive_recreate_events
+            );
+        }
+        SwapchainRecoveryAction::RequestCompositorRepaint => {
+            eprintln!(
+                "aurora-sway: scanout watchdog ({context}, {health}): blank-frame deadline tripped (recoveries={})",
+                summary.blank_frame_recoveries
+            );
+        }
+        SwapchainRecoveryAction::FallbackSafeRefresh60Hz => {
+            eprintln!(
+                "aurora-sway: scanout watchdog ({context}, {health}): recommending safe 60Hz fallback"
+            );
+        }
+    }
+}
+
+enum BoundedAction<T> {
+    Ok(T),
+    TransientTimeout,
+}
+
+async fn run_bounded_action<T, Fut>(
+    fut: Fut,
+    context: &str,
+    consecutive_timeouts: &mut u32,
+    watchdog: &mut ScanoutWatchdog,
+    started: Instant,
+) -> Result<BoundedAction<T>>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let call_started = Instant::now();
+    let timed = tokio::time::timeout(ACTION_TIMEOUT, fut).await;
+    let now_ms = started.elapsed().as_millis() as u64;
+    match timed {
+        Ok(Ok(val)) => {
+            *consecutive_timeouts = 0;
+            let present_ms = call_started.elapsed().as_secs_f32() * 1000.0_f32;
+            let recovery = watchdog.record_present(PresentOutcome::Ok { present_ms }, now_ms);
+            log_watchdog_action(context, recovery, watchdog);
+            Ok(BoundedAction::Ok(val))
+        }
+        Ok(Err(err)) if is_transient_timeout_error(err.as_ref()) => {
+            *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+            let recovery = watchdog.record_present(PresentOutcome::Timeout, now_ms);
+            log_watchdog_action(context, recovery, watchdog);
+            if *consecutive_timeouts <= MAX_CONSECUTIVE_TIMEOUTS {
+                eprintln!(
+                    "aurora-sway: transient IPC timeout during {context} ({}/{MAX_CONSECUTIVE_TIMEOUTS}): {err}",
+                    *consecutive_timeouts
+                );
+                Ok(BoundedAction::TransientTimeout)
+            } else {
+                Err(err)
+            }
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => {
+            *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+            let recovery = watchdog.record_present(PresentOutcome::Timeout, now_ms);
+            log_watchdog_action(context, recovery, watchdog);
+            if *consecutive_timeouts <= MAX_CONSECUTIVE_TIMEOUTS {
+                eprintln!(
+                    "aurora-sway: transient ACTION_TIMEOUT during {context} ({}/{MAX_CONSECUTIVE_TIMEOUTS})",
+                    *consecutive_timeouts
+                );
+                Ok(BoundedAction::TransientTimeout)
+            } else {
+                Err(format!("Sway IPC {context} timed out consecutively").into())
+            }
+        }
     }
 }
 
@@ -206,19 +320,113 @@ impl Events<UnixStream> {
         if request(&mut stream, SUBSCRIBE, r#"["window","workspace","output"]"#).await?["success"] != true {
             return Err("window event subscription failed".into());
         }
-        Ok(Self { stream, commands })
+        Ok(Self {
+            stream,
+            commands,
+            reconnect: Some((path.to_owned(), pid)),
+        })
     }
 
-    pub(super) async fn follow(mut self, pid: u32, headless: bool) {
+    pub(super) async fn follow(self, pid: u32, headless: bool) {
         let enabled = std::env::var_os("AURORA_GAME_FOCUS").as_deref() != Some(std::ffi::OsStr::new("0"));
-        let watch = Watch::new(pid, move |p| if enabled { super::focus::process(p, pid) } else { None });
-        if let Err(e) = self.run(pid, watch, headless).await {
-            // An unavailable window manager interface must never kill games.
-            eprintln!("aurora-sway: window events stopped: {e}");
-        }
+        let reconnect_target = self.reconnect.clone();
+        follow_with_reconnect(
+            self,
+            pid,
+            headless,
+            move |p| if enabled { super::focus::process(p, pid) } else { None },
+            move || {
+                let target = reconnect_target.clone();
+                async move {
+                    let Some((path, sway_pid)) = target else {
+                        return Err("missing Sway IPC reconnect target".into());
+                    };
+                    Events::connect(&path, sway_pid).await
+                }
+            },
+            MAX_RECONNECT_ATTEMPTS,
+            None,
+        )
+        .await;
         std::future::pending::<()>().await
     }
+}
 
+#[cfg(any(test, target_os = "linux"))]
+async fn follow_with_reconnect<S, Conn, Fut, F>(
+    mut events: Events<S>,
+    pid: u32,
+    headless: bool,
+    identify: F,
+    mut reconnect_fn: Conn,
+    max_attempts: usize,
+    backoff_override: Option<Duration>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    Conn: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Events<S>>>,
+    F: Fn(u32) -> Option<Process> + Clone,
+{
+    let mut attempts = 0usize;
+    loop {
+        let watch = Watch::new(pid, identify.clone());
+        let launcher = watch.launcher_app_id();
+        match events.run(pid, watch, headless).await {
+            Ok(()) => {
+                eprintln!("aurora-sway: window event stream closed; attempting reconnect");
+            }
+            Err(e) => {
+                // An unavailable window manager interface must never kill games.
+                eprintln!("aurora-sway: window events interrupted: {e}");
+            }
+        }
+        loop {
+            if attempts >= max_attempts {
+                eprintln!(
+                    "aurora-sway: window events stopped after {attempts} failed reconnect attempt(s)"
+                );
+                return;
+            }
+            let delay = backoff_override.unwrap_or_else(|| reconnect_backoff(attempts));
+            attempts += 1;
+            tokio::time::sleep(delay).await;
+            match reconnect_fn().await {
+                Ok(mut reconnected) => {
+                    attempts = 0;
+                    match tokio::time::timeout(
+                        ACTION_TIMEOUT,
+                        reconcile_orphaned_parked_launcher(&mut reconnected.commands, pid, launcher),
+                    )
+                    .await
+                    {
+                        Ok(Ok(true)) => {
+                            eprintln!(
+                                "aurora-sway: recovered orphaned launcher from workspace 9001 after IPC reconnect"
+                            );
+                        }
+                        Ok(Ok(false)) => {}
+                        Ok(Err(err)) => {
+                            eprintln!(
+                                "aurora-sway: workspace 9001 reconciliation failed after reconnect: {err}"
+                            );
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "aurora-sway: workspace 9001 reconciliation timed out after reconnect"
+                            );
+                        }
+                    }
+                    events = reconnected;
+                    break;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "aurora-sway: IPC reconnect attempt {attempts}/{max_attempts} failed: {err}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn park_split_enabled(headless: bool, value: Option<&std::ffi::OsStr>) -> bool {
@@ -252,7 +460,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
         let mut restore: Option<Restore> = None;
         let mut launcher_dedupe = RefocusDedupe::default();
         let mut launcher_restore_pending = false;
+        let mut consecutive_timeouts: u32 = 0;
+        let started = Instant::now();
+        let mut watchdog = ScanoutWatchdog::default();
         loop {
+            let deadline_action = watchdog.poll_deadline(started.elapsed().as_millis() as u64);
+            log_watchdog_action("transition-deadline", deadline_action, &watchdog);
             // recv_event() uses read_exact. Keep the partially read frame across
             // timer firings instead of losing bytes to select cancellation.
             let packet = recv_event(&mut self.stream);
@@ -292,26 +505,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                                 }
                             }
                         };
-                        // The scope wait happens before this timeout, so a
-                        // restore action is only a few local requests. A
-                        // timeout here is a real IPC failure: stop tracking
-                        // rather than risk reading a desynchronised reply.
-                        let outcome = tokio::time::timeout(ACTION_TIMEOUT, action).await??;
-                        match outcome {
-                            Some(Outcome::Parked(lease)) => {
+                        // Tolerate bounded transient ACTION_TIMEOUT spikes (e.g.
+                        // during Vulkan shader compilation) without parking the
+                        // event loop forever; escalate after consecutive failures.
+                        match run_bounded_action(
+                            action,
+                            "scheduled-action",
+                            &mut consecutive_timeouts,
+                            &mut watchdog,
+                            started,
+                        )
+                        .await?
+                        {
+                            BoundedAction::Ok(Some(Outcome::Parked(lease))) => {
                                 parked = Some(lease);
                                 restore = None;
+                                watchdog.begin_game_launch(started.elapsed().as_millis() as u64);
                             }
-                            Some(Outcome::Restore(RestoreFlow::Release)) => {
+                            BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Release))) => {
                                 parked = None;
                                 restore = None;
                             }
-                            Some(Outcome::Restore(RestoreFlow::Wait)) | None => {}
+                            BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Wait)) | None) => {}
+                            BoundedAction::TransientTimeout => {
+                                if matches!(reason, Action::Restore) && parked.is_some() {
+                                    pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::Restore));
+                                }
+                            }
                         }
                     }
                 }
             };
             if kind != WINDOW {
+                if kind == OUTPUT {
+                    watchdog.begin_display_transition(started.elapsed().as_millis() as u64);
+                }
                 if let Some(lease) = parked.as_ref() {
                     // Focus and output changes are not interruptions. Keep the
                     // lease; only re-check whether it is now safe to restore.
@@ -332,6 +560,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         // A parked game may have exited while suspended; restore
                         // the launcher once the output returns and the scope is empty.
                         restore = Some(Restore { since: Instant::now() });
+                        watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
                         pending = Some((tokio::time::Instant::now(), Action::Restore));
                     }
                     continue;
@@ -342,8 +571,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     }
                 }
                 if kind == OUTPUT && pending.is_none() {
-                    let restored = tokio::time::timeout(
-                        ACTION_TIMEOUT,
+                    if let BoundedAction::Ok(restored) = run_bounded_action(
                         restore_launcher_if_needed(
                             &mut self.commands,
                             pid,
@@ -352,10 +580,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                             Instant::now(),
                             "aurora-sway: launcher no longer eligible after output wake",
                         ),
+                        "output-wake-restore",
+                        &mut consecutive_timeouts,
+                        &mut watchdog,
+                        started,
                     )
-                    .await
-                    .map_err(|_| "Sway IPC launcher restore timed out")??;
-                    if restored {
+                    .await?
+                        && restored
+                    {
                         launcher_restore_pending = false;
                     }
                 }
@@ -395,6 +627,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                     #[cfg(test)]
                     let delay = delay.min(RESTORE_DELAY);
                     restore = Some(Restore { since: Instant::now() });
+                    watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
                     pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
                 }
                 continue;
@@ -442,8 +675,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                 pending = Some((tokio::time::Instant::now() + DEBOUNCE, reason));
             }
             if close {
-                let restored = tokio::time::timeout(
-                    ACTION_TIMEOUT,
+                match run_bounded_action(
                     restore_launcher_if_needed(
                         &mut self.commands,
                         pid,
@@ -452,21 +684,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         now,
                         "aurora-sway: launcher no longer eligible",
                     ),
+                    "close-launcher-restore",
+                    &mut consecutive_timeouts,
+                    &mut watchdog,
+                    started,
                 )
-                .await
-                .map_err(|_| "Sway IPC launcher restore timed out")??;
-                if restored {
-                    launcher_restore_pending = false;
-                } else if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
-                    launcher_restore_pending = true;
+                .await?
+                {
+                    BoundedAction::Ok(true) => {
+                        launcher_restore_pending = false;
+                    }
+                    BoundedAction::Ok(false) | BoundedAction::TransientTimeout => {
+                        if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
+                            launcher_restore_pending = true;
+                        }
+                    }
                 }
             } else if launcher_restore_pending
                 && view.is_some_and(|v| v.pid == pid)
                 && event["change"] == "focus"
                 && event["container"]["fullscreen_mode"] == 0
             {
-                let restored = tokio::time::timeout(
-                    ACTION_TIMEOUT,
+                if let BoundedAction::Ok(true) = run_bounded_action(
                     restore_launcher_if_needed(
                         &mut self.commands,
                         pid,
@@ -475,10 +714,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         now,
                         "aurora-sway: launcher no longer eligible after focus return",
                     ),
+                    "focus-return-restore",
+                    &mut consecutive_timeouts,
+                    &mut watchdog,
+                    started,
                 )
-                .await
-                .map_err(|_| "Sway IPC launcher restore timed out")??;
-                if restored {
+                .await?
+                {
                     launcher_restore_pending = false;
                 }
             }
@@ -625,6 +867,71 @@ async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
         eprintln!("{ineligible_msg}");
         Ok(false)
     }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn find_orphaned_parked_launcher(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
+    fn collect<'a>(
+        node: &'a Value,
+        workspace: Option<&'a str>,
+        out: &mut Vec<(Option<&'a str>, &'a Value)>,
+    ) {
+        let ws = if node["type"] == "workspace" {
+            node["name"].as_str()
+        } else {
+            workspace
+        };
+        if node["pid"].is_u64() || node["shell"].is_string() {
+            out.push((ws, node));
+        }
+        for list in ["nodes", "floating_nodes"] {
+            for child in node[list].as_array().into_iter().flatten() {
+                collect(child, ws, out);
+            }
+        }
+    }
+    let mut views = Vec::new();
+    collect(tree, None, &mut views);
+    let mut parked_launcher: Option<u64> = None;
+    for (ws, v) in views {
+        if v["pid"].as_u64() != Some(u64::from(pid)) {
+            return None;
+        }
+        if ws == Some("9001")
+            && v["app_id"] == launcher
+            && v["type"] == "con"
+            && v["shell"] == "xdg_shell"
+        {
+            let id = v["id"]
+                .as_u64()
+                .filter(|&id| id > 0 && id <= i32::MAX as u64)?;
+            if parked_launcher.replace(id).is_some() {
+                return None;
+            }
+        }
+    }
+    parked_launcher
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn reconcile_orphaned_parked_launcher<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S,
+    pid: u32,
+    launcher: &str,
+) -> Result<bool> {
+    let tree = window_tree(commands).await?;
+    let Some(id) = find_orphaned_parked_launcher(&tree, pid, launcher) else {
+        return Ok(false);
+    };
+    let move_cmd = format!(
+        r#"[con_id={id} pid={pid} app_id="^{launcher}$" workspace="^9001$" tiling] move container to workspace 1"#
+    );
+    let reply = run_command(commands, &move_cmd).await?;
+    if reply[0]["success"] != true {
+        return Ok(false);
+    }
+    let _ = fullscreen(commands, View { id, pid }).await?;
+    Ok(true)
 }
 
 fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<u64> {
@@ -958,5 +1265,198 @@ mod tests {
             state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
             done = tokio::time::timeout(Duration::from_secs(2), scenario) => done.unwrap(),
         }
+    }
+
+    #[test]
+    fn reconnect_backoff_scales_and_caps_at_2s() {
+        assert_eq!(reconnect_backoff(0), Duration::from_millis(100));
+        assert_eq!(reconnect_backoff(1), Duration::from_millis(250));
+        assert_eq!(reconnect_backoff(2), Duration::from_millis(500));
+        assert_eq!(reconnect_backoff(3), Duration::from_millis(1000));
+        assert_eq!(reconnect_backoff(4), Duration::from_millis(2000));
+        assert_eq!(reconnect_backoff(12), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn orphaned_parked_launcher_requires_no_mapped_games() {
+        const APP: u32 = 57;
+        let orphaned = json!({
+            "type": "root",
+            "nodes": [{
+                "type": "output",
+                "name": "DSI-1",
+                "nodes": [
+                    {"type": "workspace", "name": "1", "nodes": [], "floating_nodes": []},
+                    {"type": "workspace", "name": "9001", "nodes": [{
+                        "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                        "app_id": "SteamInRust", "focused": false, "fullscreen_mode": 0
+                    }], "floating_nodes": []}
+                ]
+            }]
+        });
+        assert_eq!(find_orphaned_parked_launcher(&orphaned, APP, "SteamInRust"), Some(7));
+
+        let with_game = json!({
+            "type": "root",
+            "nodes": [{
+                "type": "output",
+                "name": "DSI-1",
+                "nodes": [
+                    {"type": "workspace", "name": "1", "nodes": [{
+                        "pid": 201, "id": 216, "type": "con", "shell": "xwayland",
+                        "focused": true, "fullscreen_mode": 1
+                    }], "floating_nodes": []},
+                    {"type": "workspace", "name": "9001", "nodes": [{
+                        "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                        "app_id": "SteamInRust", "focused": false, "fullscreen_mode": 0
+                    }], "floating_nodes": []}
+                ]
+            }]
+        });
+        assert_eq!(find_orphaned_parked_launcher(&with_game, APP, "SteamInRust"), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transient_timeout_continues_event_loop_without_parking() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(APP, |_| None);
+
+        let focused_tree = json!({
+            "type": "workspace",
+            "nodes": [{
+                "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": true, "fullscreen_mode": 0
+            }]
+        });
+
+        let scenario = async {
+            // 1. Game closes, triggering GET_TREE. Read the request header and
+            // intentionally do not reply so IPC_READ_TIMEOUT fires transiently.
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"close","container":{"id":216,"pid":201,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            let mut stalled_hdr = [0u8; 14];
+            tokio::time::timeout(Duration::from_secs(2), control.read_exact(&mut stalled_hdr))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&stalled_hdr[..6], MAGIC);
+            assert_eq!(u32::from_ne_bytes(stalled_hdr[10..14].try_into().unwrap()), GET_TREE);
+
+            // Wait slightly past IPC_READ_TIMEOUT so the transient timeout is
+            // absorbed and launcher_restore_pending is armed.
+            tokio::time::sleep(IPC_READ_TIMEOUT + Duration::from_millis(60)).await;
+
+            // 2. Subsequent launcher focus event must still be processed cleanly
+            // (event loop did NOT park or terminate on the single timeout).
+            compositor
+                .write_all(&ipc_packet(
+                    WINDOW,
+                    &json!({"change":"focus","container":{"id":7,"pid":APP,"fullscreen_mode":0}}),
+                ))
+                .await
+                .unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &focused_tree).await;
+            ipc_exchange(
+                &mut control,
+                RUN_COMMAND,
+                "[con_id=7 pid=57 tiling] fullscreen enable",
+                &json!([{"success":true}]),
+            )
+            .await;
+        };
+
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended early on transient timeout: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnect_triggers_reconnect_and_reconciles_orphaned_workspace_9001() {
+        const APP: u32 = 57;
+        let (compositor1, stream1) = tokio::io::duplex(4096);
+        let (_control1, commands1) = tokio::io::duplex(4096);
+        let initial = Events::mock_connection(stream1, commands1);
+
+        let (mut compositor2, stream2) = tokio::io::duplex(64 * 1024);
+        let (mut control2, commands2) = tokio::io::duplex(64 * 1024);
+        let mut second = Some(Events::mock_connection(stream2, commands2));
+
+        let orphaned_tree = json!({
+            "type": "root",
+            "nodes": [{
+                "type": "output",
+                "name": "DSI-1",
+                "nodes": [
+                    {"type": "workspace", "name": "1", "nodes": [], "floating_nodes": []},
+                    {"type": "workspace", "name": "9001", "nodes": [{
+                        "pid": APP, "id": 7, "type": "con", "shell": "xdg_shell",
+                        "app_id": "SteamInRust", "focused": false, "fullscreen_mode": 0
+                    }], "floating_nodes": []}
+                ]
+            }]
+        });
+
+        let reconnect_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = std::sync::Arc::clone(&reconnect_attempts);
+
+        let runner = follow_with_reconnect(
+            initial,
+            APP,
+            false,
+            |_| None,
+            move || {
+                attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let next = second.take();
+                async move {
+                    next.ok_or_else(|| Box::<dyn std::error::Error>::from("test reconnect finished"))
+                }
+            },
+            1,
+            Some(Duration::from_millis(5)),
+        );
+
+        let scenario = async {
+            // Drop first compositor stream to trigger EOF disconnect.
+            drop(compositor1);
+
+            // Reconnect must query GET_TREE and move orphaned Aurora from 9001 -> 1 + fullscreen.
+            ipc_exchange(&mut control2, GET_TREE, "", &orphaned_tree).await;
+            ipc_exchange(
+                &mut control2,
+                RUN_COMMAND,
+                r#"[con_id=7 pid=57 app_id="^SteamInRust$" workspace="^9001$" tiling] move container to workspace 1"#,
+                &json!([{"success":true}]),
+            )
+            .await;
+            ipc_exchange(
+                &mut control2,
+                RUN_COMMAND,
+                "[con_id=7 pid=57 tiling] fullscreen enable",
+                &json!([{"success":true}]),
+            )
+            .await;
+
+            // Close the reconnected stream so follow_with_reconnect exits cleanly.
+            compositor2.shutdown().await.unwrap();
+        };
+
+        let (_, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(runner, scenario)
+        })
+        .await
+        .unwrap();
+        assert!(
+            reconnect_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "expected at least one reconnect attempt"
+        );
     }
 }

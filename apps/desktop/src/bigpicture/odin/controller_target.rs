@@ -384,6 +384,14 @@ pub fn read_default_armada_controller_conf() -> Result<ArmadaControllerConfig, C
     read_armada_controller_conf(Path::new(ARMADA_CONTROLLER_CONF_PATH))
 }
 
+/// Strictly read-only loader returning the configured target from `path`, or
+/// falling back to [`ArmadaControllerTarget::DeckUhid`] if unavailable.
+pub fn read_previous_target_or_default(path: &Path) -> ArmadaControllerTarget {
+    read_armada_controller_conf(path)
+        .map(|cfg| cfg.controller_type)
+        .unwrap_or(ArmadaControllerTarget::DeckUhid)
+}
+
 /// Lifecycle state of a [`TargetSwitchGuard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetSwitchState {

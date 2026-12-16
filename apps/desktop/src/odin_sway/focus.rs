@@ -451,7 +451,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             return None;
         }
         let mut views = Vec::new();
-        scene(root, None, &mut views)?;
+        scene_all(root, None, &mut views)?;
         if views.len() != 2 {
             return None;
         }
@@ -481,7 +481,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     return None;
                 }
                 launcher = true;
-            } else if key == game && target.is_none() && eligible(view) {
+            } else if key == game && target.is_none() && (eligible(view) || eligible_xwayland_game(view)) {
                 target = Some(view);
             } else {
                 return None;
@@ -545,7 +545,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             || focused != Some(game)
             || target["fullscreen_mode"] != 0
             || is_placeholder_surface(target)
-            || !is_full_output_surface(target)
+            || !is_promotable_game_surface(target)
         {
             return None;
         }
@@ -691,6 +691,16 @@ fn is_full_output_surface(v: &Value) -> bool {
     ["geometry", "rect"]
         .iter()
         .any(|field| size(&v[field]).is_some_and(|(w, h)| w == 1920 && (1000..=1080).contains(&h)))
+}
+
+fn is_promotable_game_surface(v: &Value) -> bool {
+    if is_full_output_surface(v) {
+        return true;
+    }
+    // Accept standard landscape game window sizes (e.g. 1280x720, 1280x800,
+    // 1600x900) while continuing to reject small launchers, dialogs, and splashes.
+    let candidate = size(&v["geometry"]).or_else(|| size(&v["rect"]));
+    candidate.is_some_and(|(w, h)| w >= 960 && h >= 540 && w >= h)
 }
 
 fn is_steam_handoff_class(v: &Value) -> bool {
@@ -858,5 +868,103 @@ mod robustness_tests {
         // Closing clears handoff state so a fresh launch can promote again.
         assert_eq!(watch.event(&handoff_event("close", 0), now), None);
         assert_eq!(watch.event(&handoff_event("new", 0), now), Some(reason));
+    }
+
+    #[test]
+    fn xwayland_720p_and_800p_floating_games_promote_while_placeholders_dialogs_and_splashes_reject() {
+        let now = Instant::now();
+        let launcher_node = json!({
+            "pid": APP, "id": LAUNCHER.id, "type": "con", "app_id": "SteamInRust",
+            "shell": "xdg_shell", "focused": false, "visible": true, "fullscreen_mode": 0
+        });
+        let make_tree = |rect: (u32, u32), geom: (u32, u32), window_type: &str| {
+            json!({
+                "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+                "nodes": [launcher_node.clone()],
+                "floating_nodes": [{
+                    "pid": GAME.pid, "id": GAME.id, "type": "floating_con",
+                    "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
+                    "window_properties": {
+                        "class": "steam_app_553420",
+                        "instance": "steam_app_553420",
+                        "transient_for": null,
+                        "window_role": "",
+                        "window_type": window_type
+                    },
+                    "rect": {"width": rect.0, "height": rect.1},
+                    "geometry": {"width": geom.0, "height": geom.1}
+                }]
+            })
+        };
+
+        let mut watch = Watch::new(APP, game_process);
+        let new_xw = json!({
+            "change": "new",
+            "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 0}
+        });
+        let why = watch.event(&new_xw, now).unwrap();
+        assert_eq!(why, Reason::XwaylandGame { game: GAME });
+
+        // Standard landscape Proton game resolutions promote cleanly.
+        for (w, h) in [(1280, 720), (1280, 800), (1600, 900), (1920, 1080)] {
+            let t = make_tree((w, h), (w, h), "normal");
+            assert_eq!(watch.select(&t, why, now), Some(GAME), "expected {w}x{h} to promote");
+        }
+
+        // 1x1 placeholder, 400x300 dialog, and 640x400 splash remain rejected.
+        assert_eq!(watch.select(&make_tree((1, 1), (1, 1), "normal"), why, now), None);
+        assert_eq!(watch.select(&make_tree((400, 300), (400, 300), "dialog"), why, now), None);
+        assert_eq!(watch.select(&make_tree((400, 300), (400, 300), "normal"), why, now), None);
+        assert_eq!(watch.select(&make_tree((640, 400), (640, 400), "normal"), why, now), None);
+        assert_eq!(watch.select(&make_tree((1280, 720), (1280, 720), "splash"), why, now), None);
+    }
+
+    #[test]
+    fn select_refocus_game_succeeds_for_floating_xwayland_game() {
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, game_process);
+
+        let new_fs = json!({
+            "change": "new",
+            "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 1}
+        });
+        assert_eq!(watch.event(&new_fs, now), None);
+
+        // User opens Aurora -> launcher gets focus, game drops out of fullscreen.
+        let focus_launcher = json!({
+            "change": "focus",
+            "container": {"id": LAUNCHER.id, "pid": LAUNCHER.pid, "fullscreen_mode": 0}
+        });
+        assert_eq!(watch.event(&focus_launcher, now), None);
+
+        // User returns focus to the floating XWayland game.
+        let focus_game = json!({
+            "change": "focus",
+            "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 0}
+        });
+        let why = watch.event(&focus_game, now).unwrap();
+        assert_eq!(why, Reason::RefocusGame { game: GAME });
+
+        let floating_tree = json!({
+            "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+            "nodes": [{
+                "pid": APP, "id": LAUNCHER.id, "type": "con", "app_id": "SteamInRust",
+                "shell": "xdg_shell", "focused": false, "visible": true, "fullscreen_mode": 0
+            }],
+            "floating_nodes": [{
+                "pid": GAME.pid, "id": GAME.id, "type": "floating_con",
+                "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
+                "window_properties": {
+                    "class": "steam_app_553420",
+                    "instance": "steam_app_553420",
+                    "transient_for": null,
+                    "window_role": "",
+                    "window_type": "normal"
+                },
+                "rect": {"width": 1280, "height": 720},
+                "geometry": {"width": 1280, "height": 720}
+            }]
+        });
+        assert_eq!(watch.select(&floating_tree, why, now), Some(GAME));
     }
 }
