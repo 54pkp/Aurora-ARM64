@@ -14,7 +14,7 @@ use super::super::{
 use super::{Action, Notice, Review, ReviewKind, shortcuts};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::{Future, poll_fn},
     pin::Pin,
     sync::{
@@ -193,6 +193,9 @@ impl Queue {
         let fresh = (now < wait.until).then_some((wait.until, wait.persistent, wait.basis));
         Some((wait.req, fresh))
     }
+    fn clear_pending(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending).into_keys().collect()
+    }
 }
 
 // Confirmation tokens are also dispatch tickets. A token is reserved when the
@@ -266,6 +269,14 @@ impl Approvals {
             self.by_id.remove(id);
         }
         found.into_iter().map(|(_, id)| id).collect()
+    }
+    fn cancel_all(&mut self) -> Vec<u64> {
+        for slot in self.slots.values_mut() {
+            if !matches!(slot, ApprovalSlot::Failed) {
+                *slot = ApprovalSlot::Failed;
+            }
+        }
+        std::mem::take(&mut self.by_id).into_keys().collect()
     }
     fn take_ready(&mut self) -> Option<(Request, Approval)> {
         loop {
@@ -643,6 +654,131 @@ async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> grant
         .unwrap_or(grants::RevokeOutcome::Failed)
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Snapshot-derived game boundary for the active plugin view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GameTarget {
+    running_appid: Option<u64>,
+    viewed_appid: Option<u64>,
+    running: Option<bool>,
+}
+
+impl GameTarget {
+    fn from_snapshot(info: &Value) -> Self {
+        Self {
+            running_appid: info.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64),
+            viewed_appid: info.get("viewedAppId").and_then(Value::as_u64),
+            running: info.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool),
+        }
+    }
+
+    fn overlay_update(&self, data: &serde_json::Map<String, Value>) -> Option<Self> {
+        let has_game = data.contains_key("game");
+        let has_viewed = data.contains_key("viewedAppId");
+        let has_runtime = data.contains_key("runtime");
+        if !has_game && !has_viewed && !has_runtime {
+            return None;
+        }
+        let next = Self {
+            running_appid: if has_game {
+                data.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64)
+            } else {
+                self.running_appid
+            },
+            viewed_appid: if has_viewed {
+                data.get("viewedAppId").and_then(Value::as_u64)
+            } else {
+                self.viewed_appid
+            },
+            running: if has_runtime {
+                data.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool)
+            } else {
+                self.running
+            },
+        };
+        (next != *self).then_some(next)
+    }
+}
+
+/// Tracks the active D03 game-context generation and open page subscriptions.
+/// Changing the selected detail-page game, changing the running game, or
+/// closing the plugin immediately advances the generation and drops all
+/// active subscriptions so a slow reply or event from game A can never write
+/// or display against game B.
+struct ContextFence {
+    target: GameTarget,
+    generation: u64,
+    closed: bool,
+    subscriptions: BTreeSet<u64>,
+}
+
+impl ContextFence {
+    fn new(info: &Value) -> Self {
+        Self {
+            target: GameTarget::from_snapshot(info),
+            generation: 1,
+            closed: false,
+            subscriptions: BTreeSet::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn is_live(&self, generation: u64) -> bool {
+        !self.closed && self.generation == generation
+    }
+
+    fn accept_reply<T>(&self, generation: u64, reply: T) -> Option<T> {
+        self.is_live(generation).then_some(reply)
+    }
+
+    fn subscribe(&mut self, id: u64) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        self.subscriptions.insert(id);
+        Some(self.generation)
+    }
+
+    fn unsubscribe(&mut self, id: u64) -> bool {
+        self.subscriptions.remove(&id)
+    }
+
+    fn has_subscription(&self, id: u64) -> bool {
+        !self.closed && self.subscriptions.contains(&id)
+    }
+
+    /// Inspect an outbound `Action::Page` payload. When it changes the active
+    /// running game or detail-page game, bump the generation and return all
+    /// dropped subscription IDs. Language-only caption refreshes return `None`.
+    fn apply_page_action(&mut self, action: &Value) -> Option<Vec<u64>> {
+        if action.get("action").and_then(Value::as_str) != Some("update") {
+            return None;
+        }
+        let data = action.get("data").and_then(Value::as_object)?;
+        let next = self.target.overlay_update(data)?;
+        self.target = next;
+        self.generation = self.generation.saturating_add(1);
+        let dropped = std::mem::take(&mut self.subscriptions).into_iter().collect();
+        Some(dropped)
+    }
+
+    fn close(&mut self) -> Vec<u64> {
+        self.closed = true;
+        self.generation = self.generation.saturating_add(1);
+        std::mem::take(&mut self.subscriptions).into_iter().collect()
+    }
+}
+
 fn runtime_bridge_ok(
     caller_bridge_ok: bool,
     fixture: bool,
@@ -754,7 +890,7 @@ pub(super) async fn run(
     let result = tokio::select! {
         biased;
         _=client.events.closed()=>Ok(()),
-        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive, grants, bridge, shortcut_ctx)=>result,
+        result=serve(session.as_ref(), info, client, &mut actions, &write, &mut receive, grants, bridge, shortcut_ctx)=>result,
     };
     drop(write);
     drop(receive);
@@ -771,7 +907,7 @@ pub(super) async fn run(
 #[allow(clippy::too_many_arguments)]
 async fn serve<'a>(
     session: Option<&'a Session>,
-    info: &Value,
+    mut info: Value,
     client: &Client,
     actions: &mut mpsc::Receiver<Action>,
     write: &mpsc::Sender<Value>,
@@ -788,7 +924,7 @@ async fn serve<'a>(
             let (cmd_tx, cmd_rx) = mpsc::channel(32);
             let (out_tx, out_rx) = mpsc::channel(32);
             let task = local_bridge::start(config, client.events.clone(), cmd_rx, out_tx);
-            (Some(cmd_tx), Some(out_rx), Some(task))
+            (Some(cmd_tx), Some(out_rx), Some(AbortOnDrop(task)))
         }
         Prepared::Unavailable => {
             let _ = client.post(Notice::Bridge(BridgeStatus::Unavailable));
@@ -799,8 +935,10 @@ async fn serve<'a>(
     let mut bridge_alive = bridge_out.is_some();
     let mut bridge_status: Option<BridgeStatus> = None;
     let view_gen = ViewGen::new();
+    let mut fence = ContextFence::new(&info);
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut call_gens: BTreeMap<u64, u64> = BTreeMap::new();
     let mut next_call = 0_u64;
     let mut approvals = Approvals::default();
     let mut grant_ops: BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>> = BTreeMap::new();
@@ -813,6 +951,7 @@ async fn serve<'a>(
     let mut warnings = 0_u8;
     loop {
         if client.events.is_closed() {
+            let _ = fence.close();
             return Ok(());
         }
         // Dispatch confirmed approvals strictly in decision order. A later
@@ -826,6 +965,7 @@ async fn serve<'a>(
                     if let Some(s) = session {
                         next_call += 1;
                         call_ids.insert(req.id, next_call);
+                        call_gens.insert(next_call, fence.generation());
                         calls.insert(next_call, rpc(s, req, approval));
                     } else {
                         reply(write, req.id, Err("Not approved")).await?;
@@ -835,6 +975,7 @@ async fn serve<'a>(
                     if let Some(ctx) = shortcut_ctx.clone() {
                         next_call += 1;
                         call_ids.insert(req.id, next_call);
+                        call_gens.insert(next_call, fence.generation());
                         calls.insert(next_call, run_shortcut_op(ctx, req.id, op));
                     } else {
                         reply(write, req.id, Err("Aurora service unavailable")).await?;
@@ -848,23 +989,15 @@ async fn serve<'a>(
         // polling a newly approved RPC for the first time.
         let can_dispatch = receive.is_empty();
         tokio::select! {
-            _=client.events.closed()=>return Ok(()),
-            out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_alive => {
-                match out {
-                    Some(BridgeOutput::Page(data)) => send(write, json!({"action":"bridge","data":data})).await?,
-                    Some(BridgeOutput::Status(status)) => {
-                        if bridge_status != Some(status) {
-                            bridge_status = Some(status);
-                            client.post(Notice::Bridge(status))?;
-                        }
-                    }
-                    Some(BridgeOutput::Ask(review)) => client.post(Notice::Ask(review))?,
-                    Some(BridgeOutput::Expired(id)) => client.post(Notice::Expired(id))?,
-                    Some(BridgeOutput::SaveFailed) => client.post(Notice::SaveFailed(local_bridge::REVIEW_ID))?,
-                    None => bridge_alive = false,
-                }
+            biased;
+            _=client.events.closed()=>{
+                let _ = fence.close();
+                return Ok(());
             }
-            _=sleep_until(start.into()), if !mounted||!painted=>return Err(Fault::Renderer),
+            _=sleep_until(start.into()), if !mounted||!painted=>{
+                let _ = fence.close();
+                return Err(Fault::Renderer);
+            }
             _=sleep_until(deadline.into()), if first.is_some()=>{
                 if let Some((id,_))=first{
                     requests.pending.remove(&id);
@@ -874,8 +1007,63 @@ async fn serve<'a>(
             }
             action=actions.recv()=>{
                 match action{
-                    None=>return Ok(()),
-                    Some(Action::Page(value))=>send(write,value).await?,
+                    None=>{
+                        let _ = fence.close();
+                        return Ok(());
+                    }
+                    Some(Action::Page(value))=>{
+                        if let Some(dropped_subs) = fence.apply_page_action(&value) {
+                            // D03: running game or detail-page game changed.
+                            // Immediately drop stale subscriptions, pending
+                            // reviews, queued approvals, grant ops, and
+                            // in-flight RPC futures before forwarding the
+                            // updated game context to the page.
+                            view_gen.advance();
+                            if let (Some(dst), Some(src)) =
+                                (info.as_object_mut(), value.get("data").and_then(Value::as_object))
+                            {
+                                for key in ["game", "viewedAppId", "runtime"] {
+                                    if let Some(val) = src.get(key) {
+                                        dst.insert(key.to_owned(), val.clone());
+                                    }
+                                }
+                            }
+                            for sub_id in dropped_subs {
+                                if let Some(tx) = &bridge_cmd {
+                                    let _ = tx.try_send(BridgeCommand::Close { id: sub_id });
+                                }
+                                send(
+                                    write,
+                                    json!({"action":"bridge","data":{"id":sub_id,"event":"close","code":1000,"clean":true}}),
+                                )
+                                .await?;
+                            }
+                            let mut invalidated_ids: Vec<u64> = std::mem::take(&mut call_ids).into_keys().collect();
+                            calls.clear();
+                            call_gens.clear();
+                            let expired_reviews = requests.clear_pending();
+                            for rev_id in &expired_reviews {
+                                client.post(Notice::Expired(*rev_id))?;
+                            }
+                            invalidated_ids.extend(expired_reviews);
+                            invalidated_ids.extend(approvals.cancel_all());
+                            for (op_id, (_, _, cancelled)) in std::mem::take(&mut grant_meta) {
+                                cancelled.store(true, Ordering::Release);
+                                invalidated_ids.push(op_id);
+                            }
+                            grant_ops.clear();
+                            invalidated_ids.sort_unstable();
+                            invalidated_ids.dedup();
+                            for req_id in invalidated_ids {
+                                if client.events.is_closed() {
+                                    let _ = fence.close();
+                                    return Ok(());
+                                }
+                                reply(write, req_id, Err("Context changed")).await?;
+                            }
+                        }
+                        send(write,value).await?;
+                    }
                     Some(Action::Decide(id,allow))=>{
                         if client.events.is_closed(){return Ok(())}
                         if id == local_bridge::REVIEW_ID {
@@ -1008,8 +1196,244 @@ async fn serve<'a>(
                     }
                 }
             }
+            event=receive.recv()=>{
+                let mut msg=match event.ok_or(Fault::Renderer)?{
+                    renderer::Event::Frame(frame)=>{
+                        *client.frames.lock().map_err(|_|Fault::Renderer)?=Some(frame);
+                        painted=true;
+                        client.ctx.request_repaint();
+                        continue;
+                    }
+                    renderer::Event::Message(value)=>value,
+                };
+                match msg["type"].as_str(){
+                    Some("mounted") if !mounted=>mounted=true,
+                    Some("back"|"close")=>{
+                        let _ = fence.close();
+                        client.post(Notice::Back)?;
+                        return Ok(())
+                    }
+                    Some("warning")=>{
+                        let socket=msg["code"]=="socket_unavailable";
+                        let flag=if socket{1}else{2};
+                        if warnings & flag==0{
+                            warnings|=flag;
+                            client.post(Notice::Warning(socket))?;
+                        }
+                    }
+                    Some("keyboard")=>client.post(Notice::Keyboard(msg))?,
+                    Some("bridge_open")=>{
+                        let id=msg["id"].as_u64().filter(|id| *id>0 && *id<=MAX_ID);
+                        let url=msg["url"].as_str().filter(|url| !url.is_empty() && url.len()<=256).map(str::to_owned);
+                        if let (Some(id),Some(url))=(id,url){
+                            let sent=bridge_cmd.as_ref().is_some_and(|tx| tx.try_send(BridgeCommand::Open{id,url}).is_ok());
+                            if sent{
+                                let _ = fence.subscribe(id);
+                            }else{
+                                send(write,json!({"action":"bridge","data":{"id":id,"event":"close","code":1006,"clean":false}})).await?;
+                            }
+                        }
+                    }
+                    Some("bridge_send")=>{
+                        if let (Some(id),Some(data))=(msg["id"].as_u64(),msg["data"].as_str()){
+                            if fence.has_subscription(id) {
+                                if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Send{id,data:data.to_owned()});}
+                            }
+                        }
+                    }
+                    Some("bridge_close")=>{
+                        if let Some(id)=msg["id"].as_u64(){
+                            fence.unsubscribe(id);
+                            if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Close{id});}
+                        }
+                    }
+                    Some("cancel")=>{
+                        let id=requests.cancel(&msg)?;
+                        if let Some(seq)=call_ids.remove(&id){
+                            calls.remove(&seq);
+                            call_gens.remove(&seq);
+                        }
+                        if let Some((_,_,cancelled))=grant_meta.remove(&id){
+                            cancelled.store(true,Ordering::Release);
+                        }
+                        grant_ops.remove(&id);
+                        approvals.cancel_id(id);
+                        client.post(Notice::Expired(id))?;
+                    }
+                    Some("service")=>{
+                        let id=requests.id(&msg)?;
+                        let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
+                        if let Some(value)=services::answer(&info,method,&msg["args"]){
+                            if client.events.is_closed(){return Ok(())}
+                            reply(write,id,Ok(value)).await?;
+                            continue;
+                        }
+                        if !shortcuts::is_shortcut_method(method,&msg["args"]){
+                            if client.events.is_closed(){return Ok(())}
+                            reply(write,id,Err("Aurora service unavailable")).await?;
+                            continue;
+                        }
+                        let Some(ctx)=shortcut_ctx.as_ref() else{
+                            if client.events.is_closed(){return Ok(())}
+                            reply(write,id,Err("Aurora service unavailable")).await?;
+                            continue;
+                        };
+                        let op=match shortcuts::parse_request(method,&msg["args"]){
+                            Ok(op)=>op,
+                            Err(err)=>{
+                                if client.events.is_closed(){return Ok(())}
+                                reply(write,id,Err(err.client_message())).await?;
+                                continue;
+                            }
+                        };
+                        if !op.is_mutating(){
+                            if calls.len()>=PENDING{
+                                reply(write,id,Err("Too many outstanding calls")).await?;
+                                continue;
+                            }
+                            next_call+=1;
+                            call_ids.insert(id,next_call);
+                            call_gens.insert(next_call,fence.generation());
+                            calls.insert(next_call,run_shortcut_op(ctx.clone(),id,op));
+                            continue;
+                        }
+                        let req=Request{
+                            id,
+                            method:op.grant_method().to_owned(),
+                            args:op.canonical_args(),
+                            target:RequestTarget::Shortcut(op),
+                        };
+                        if requests.is_denied(&req.method,&req.args){
+                            reply(write,id,Err("Not approved")).await?;
+                            continue;
+                        }
+                        let Some(pretty)=reviewable(&req.args) else{
+                            reply(write,id,Err("Cannot review this request")).await?;
+                            continue;
+                        };
+                        if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
+                            reply(write,id,Err("Cannot review this request")).await?;
+                            continue;
+                        }
+                        let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
+                        if let Some(grant)=grantable{
+                            let cancelled=Arc::new(AtomicBool::new(false));
+                            grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
+                            grant_ops.insert(id,check_grant(
+                                grant,
+                                req,
+                                pretty,
+                                view_gen.active(),
+                                cancelled,
+                                client.events.clone(),
+                                view_gen.shared(),
+                            ));
+                        }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false,None){
+                            if !mounted && !entry_waited {
+                                start=Instant::now()+ENTRY_MAX;
+                                entry_waited=true;
+                            }
+                            client.post(Notice::Ask(review))?;
+                        }else{
+                            reply(write,id,Err("Cannot review this request")).await?;
+                        }
+                    }
+                    Some("call")=>{
+                        let id=requests.id(&msg)?;
+                        let method=msg["method"].as_str().ok_or(Fault::Renderer)?.to_owned();
+                        let Value::Array(args)=msg["args"].take() else{return Err(Fault::Renderer)};
+                        let Some(s)=session else{
+                            reply(write,id,Err("Isolated preview")).await?;
+                            continue;
+                        };
+                        if calls.len()>=PENDING{
+                            reply(write,id,Err("Too many outstanding calls")).await?;
+                            continue;
+                        }
+                        let req=Request{id,method,args,target:RequestTarget::Loader};
+                        match s.access(&req.method,&req.args){
+                            Access::Denied=>reply(write,id,Err("Permission denied")).await?,
+                            Access::ReadOnly=>{
+                                next_call+=1;
+                                call_ids.insert(id,next_call);
+                                call_gens.insert(next_call,fence.generation());
+                                calls.insert(next_call,rpc(s,req,Approval::Automatic));
+                            },
+                            Access::Confirm=>{
+                                if requests.is_denied(&req.method,&req.args){
+                                    reply(write,id,Err("Not approved")).await?;
+                                    continue;
+                                }
+                                let Some(pretty)=reviewable(&req.args) else{
+                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    continue;
+                                };
+                                if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
+                                    reply(write,id,Err("Cannot review this request")).await?;
+                                    continue;
+                                }
+                                let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
+                                if let Some(grant)=grantable{
+                                    let cancelled=Arc::new(AtomicBool::new(false));
+                                    grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
+                                    grant_ops.insert(id,check_grant(
+                                        grant,
+                                        req,
+                                        pretty,
+                                        view_gen.active(),
+                                        cancelled,
+                                        client.events.clone(),
+                                        view_gen.shared(),
+                                    ));
+                                }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false,None){
+                                    // An async plugin may await a reviewed call in its entry point.
+                                    // Allow a single extension, bounded by the JS RPC deadline.
+                                    if !mounted && !entry_waited {
+                                        start=Instant::now()+ENTRY_MAX;
+                                        entry_waited=true;
+                                    }
+                                    client.post(Notice::Ask(review))?;
+                                }else{
+                                    reply(write,id,Err("Cannot review this request")).await?;
+                                }
+                            }
+                        }
+                    }
+                    _=>return Err(Fault::Renderer),
+                }
+            }
+            out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_alive => {
+                match out {
+                    Some(BridgeOutput::Page(data)) => {
+                        if client.events.is_closed() || fence.closed {
+                            return Ok(());
+                        }
+                        if let Some(id) = data.get("id").and_then(Value::as_u64) {
+                            if data.get("event").and_then(Value::as_str) == Some("close") {
+                                fence.unsubscribe(id);
+                            } else if !fence.has_subscription(id) {
+                                continue;
+                            }
+                        }
+                        send(write, json!({"action":"bridge","data":data})).await?;
+                    }
+                    Some(BridgeOutput::Status(status)) => {
+                        if bridge_status != Some(status) {
+                            bridge_status = Some(status);
+                            client.post(Notice::Bridge(status))?;
+                        }
+                    }
+                    Some(BridgeOutput::Ask(review)) => client.post(Notice::Ask(review))?,
+                    Some(BridgeOutput::Expired(id)) => client.post(Notice::Expired(id))?,
+                    Some(BridgeOutput::SaveFailed) => client.post(Notice::SaveFailed(local_bridge::REVIEW_ID))?,
+                    None => bridge_alive = false,
+                }
+            }
             event=next(session)=>{
                 let event=event.map_err(Fault::Loader)?;
+                if client.events.is_closed() || fence.closed {
+                    return Ok(());
+                }
                 send(write,json!({"action":"emit","data":event})).await?;
             }
             (id,op)=completed(&mut grant_ops), if can_dispatch && !grant_ops.is_empty()=>{
@@ -1129,6 +1553,14 @@ async fn serve<'a>(
             (seq,(id,answer))=completed(&mut calls), if can_dispatch && !calls.is_empty()=>{
                 calls.remove(&seq);
                 call_ids.remove(&id);
+                let issued = call_gens.remove(&seq).unwrap_or(0);
+                if client.events.is_closed() {
+                    let _ = fence.close();
+                    return Ok(());
+                }
+                let Some(answer) = fence.accept_reply(issued, answer) else {
+                    continue;
+                };
                 let result=match answer{
                     Ok(v)=>Ok(v),
                     Err(CallError::Loader(loader::Failure::Timeout))=>Err("Plugin timed out. Check the result before retrying."),
@@ -1136,201 +1568,6 @@ async fn serve<'a>(
                     Err(CallError::Service(msg))=>Err(msg),
                 };
                 reply(write,id,result).await?;
-            }
-            event=receive.recv()=>{
-                let mut msg=match event.ok_or(Fault::Renderer)?{
-                    renderer::Event::Frame(frame)=>{
-                        *client.frames.lock().map_err(|_|Fault::Renderer)?=Some(frame);
-                        painted=true;
-                        client.ctx.request_repaint();
-                        continue;
-                    }
-                    renderer::Event::Message(value)=>value,
-                };
-                match msg["type"].as_str(){
-                    Some("mounted") if !mounted=>mounted=true,
-                    Some("back"|"close")=>{
-                        client.post(Notice::Back)?;
-                        return Ok(())
-                    }
-                    Some("warning")=>{
-                        let socket=msg["code"]=="socket_unavailable";
-                        let flag=if socket{1}else{2};
-                        if warnings & flag==0{
-                            warnings|=flag;
-                            client.post(Notice::Warning(socket))?;
-                        }
-                    }
-                    Some("keyboard")=>client.post(Notice::Keyboard(msg))?,
-                    Some("bridge_open")=>{
-                        let id=msg["id"].as_u64().filter(|id| *id>0 && *id<=MAX_ID);
-                        let url=msg["url"].as_str().filter(|url| !url.is_empty() && url.len()<=256).map(str::to_owned);
-                        if let (Some(id),Some(url))=(id,url){
-                            let sent=bridge_cmd.as_ref().is_some_and(|tx| tx.try_send(BridgeCommand::Open{id,url}).is_ok());
-                            if !sent{
-                                send(write,json!({"action":"bridge","data":{"id":id,"event":"close","code":1006,"clean":false}})).await?;
-                            }
-                        }
-                    }
-                    Some("bridge_send")=>{
-                        if let (Some(id),Some(data))=(msg["id"].as_u64(),msg["data"].as_str()){
-                            if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Send{id,data:data.to_owned()});}
-                        }
-                    }
-                    Some("bridge_close")=>{
-                        if let Some(id)=msg["id"].as_u64(){
-                            if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Close{id});}
-                        }
-                    }
-                    Some("cancel")=>{
-                        let id=requests.cancel(&msg)?;
-                        if let Some(seq)=call_ids.remove(&id){calls.remove(&seq);}
-                        if let Some((_,_,cancelled))=grant_meta.remove(&id){
-                            cancelled.store(true,Ordering::Release);
-                        }
-                        grant_ops.remove(&id);
-                        approvals.cancel_id(id);
-                        client.post(Notice::Expired(id))?;
-                    }
-                    Some("service")=>{
-                        let id=requests.id(&msg)?;
-                        let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
-                        if let Some(value)=services::answer(info,method,&msg["args"]){
-                            if client.events.is_closed(){return Ok(())}
-                            reply(write,id,Ok(value)).await?;
-                            continue;
-                        }
-                        if !shortcuts::is_shortcut_method(method,&msg["args"]){
-                            if client.events.is_closed(){return Ok(())}
-                            reply(write,id,Err("Aurora service unavailable")).await?;
-                            continue;
-                        }
-                        let Some(ctx)=shortcut_ctx.as_ref() else{
-                            if client.events.is_closed(){return Ok(())}
-                            reply(write,id,Err("Aurora service unavailable")).await?;
-                            continue;
-                        };
-                        let op=match shortcuts::parse_request(method,&msg["args"]){
-                            Ok(op)=>op,
-                            Err(err)=>{
-                                if client.events.is_closed(){return Ok(())}
-                                reply(write,id,Err(err.client_message())).await?;
-                                continue;
-                            }
-                        };
-                        if !op.is_mutating(){
-                            if calls.len()>=PENDING{
-                                reply(write,id,Err("Too many outstanding calls")).await?;
-                                continue;
-                            }
-                            next_call+=1;
-                            call_ids.insert(id,next_call);
-                            calls.insert(next_call,run_shortcut_op(ctx.clone(),id,op));
-                            continue;
-                        }
-                        let req=Request{
-                            id,
-                            method:op.grant_method().to_owned(),
-                            args:op.canonical_args(),
-                            target:RequestTarget::Shortcut(op),
-                        };
-                        if requests.is_denied(&req.method,&req.args){
-                            reply(write,id,Err("Not approved")).await?;
-                            continue;
-                        }
-                        let Some(pretty)=reviewable(&req.args) else{
-                            reply(write,id,Err("Cannot review this request")).await?;
-                            continue;
-                        };
-                        if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
-                            reply(write,id,Err("Cannot review this request")).await?;
-                            continue;
-                        }
-                        let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
-                        if let Some(grant)=grantable{
-                            let cancelled=Arc::new(AtomicBool::new(false));
-                            grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
-                            grant_ops.insert(id,check_grant(
-                                grant,
-                                req,
-                                pretty,
-                                view_gen.active(),
-                                cancelled,
-                                client.events.clone(),
-                                view_gen.shared(),
-                            ));
-                        }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false,None){
-                            if !mounted && !entry_waited {
-                                start=Instant::now()+ENTRY_MAX;
-                                entry_waited=true;
-                            }
-                            client.post(Notice::Ask(review))?;
-                        }else{
-                            reply(write,id,Err("Cannot review this request")).await?;
-                        }
-                    }
-                    Some("call")=>{
-                        let id=requests.id(&msg)?;
-                        let method=msg["method"].as_str().ok_or(Fault::Renderer)?.to_owned();
-                        let Value::Array(args)=msg["args"].take() else{return Err(Fault::Renderer)};
-                        let Some(s)=session else{
-                            reply(write,id,Err("Isolated preview")).await?;
-                            continue;
-                        };
-                        if calls.len()>=PENDING{
-                            reply(write,id,Err("Too many outstanding calls")).await?;
-                            continue;
-                        }
-                        let req=Request{id,method,args,target:RequestTarget::Loader};
-                        match s.access(&req.method,&req.args){
-                            Access::Denied=>reply(write,id,Err("Permission denied")).await?,
-                            Access::ReadOnly=>{
-                                next_call+=1;
-                                call_ids.insert(id,next_call);
-                                calls.insert(next_call,rpc(s,req,Approval::Automatic));
-                            },
-                            Access::Confirm=>{
-                                if requests.is_denied(&req.method,&req.args){
-                                    reply(write,id,Err("Not approved")).await?;
-                                    continue;
-                                }
-                                let Some(pretty)=reviewable(&req.args) else{
-                                    reply(write,id,Err("Cannot review this request")).await?;
-                                    continue;
-                                };
-                                if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
-                                    reply(write,id,Err("Cannot review this request")).await?;
-                                    continue;
-                                }
-                                let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
-                                if let Some(grant)=grantable{
-                                    let cancelled=Arc::new(AtomicBool::new(false));
-                                    grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
-                                    grant_ops.insert(id,check_grant(
-                                        grant,
-                                        req,
-                                        pretty,
-                                        view_gen.active(),
-                                        cancelled,
-                                        client.events.clone(),
-                                        view_gen.shared(),
-                                    ));
-                                }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false,None){
-                                    // An async plugin may await a reviewed call in its entry point.
-                                    // Allow a single extension, bounded by the JS RPC deadline.
-                                    if !mounted && !entry_waited {
-                                        start=Instant::now()+ENTRY_MAX;
-                                        entry_waited=true;
-                                    }
-                                    client.post(Notice::Ask(review))?;
-                                }else{
-                                    reply(write,id,Err("Cannot review this request")).await?;
-                                }
-                            }
-                        }
-                    }
-                    _=>return Err(Fault::Renderer),
-                }
             }
         }
     }
@@ -1759,5 +1996,143 @@ mod tests {
         assert!(approval.is_none());
         assert!(q.deny(&denied.method, &denied.args).is_empty());
         assert!(q.is_denied(&denied.method, &denied.args));
+    }
+
+    #[test]
+    fn game_switch_fence_invalidates_stale_rpcs_subscriptions_and_ignores_language_refresh() {
+        let info = json!({
+            "game": {"appid": 10},
+            "viewedAppId": 10,
+            "runtime": {"running": true},
+            "language": "schinese"
+        });
+        let mut fence = ContextFence::new(&info);
+        let gen_a = fence.generation();
+        assert_eq!(fence.subscribe(101), Some(gen_a));
+        assert_eq!(fence.subscribe(102), Some(gen_a));
+        assert!(fence.has_subscription(101));
+
+        // Language caption refresh must NOT drop subscriptions or bump generation.
+        assert_eq!(
+            fence.apply_page_action(&json!({"action": "update", "data": {"language": "english"}})),
+            None
+        );
+        assert_eq!(fence.generation(), gen_a);
+        assert!(fence.has_subscription(101));
+        assert_eq!(fence.accept_reply(gen_a, "ok-a"), Some("ok-a"));
+
+        // Switching selected detail-page game from 10 -> 20 drops subscriptions
+        // and invalidates gen_a immediately.
+        let dropped = fence
+            .apply_page_action(&json!({"action": "update", "data": {"viewedAppId": 20}}))
+            .unwrap();
+        assert_eq!(dropped, vec![101, 102]);
+        let gen_b = fence.generation();
+        assert!(gen_b > gen_a);
+        assert!(!fence.has_subscription(101));
+        assert_eq!(fence.accept_reply(gen_a, "slow-a"), None);
+        assert_eq!(fence.accept_reply(gen_b, "fresh-b"), Some("fresh-b"));
+
+        // Switching running game from 10 -> 30 and then to Idle invalidates again.
+        assert_eq!(fence.subscribe(201), Some(gen_b));
+        let dropped = fence
+            .apply_page_action(&json!({
+                "action": "update",
+                "data": {"game": {"appid": 30}, "runtime": {"running": true}}
+            }))
+            .unwrap();
+        assert_eq!(dropped, vec![201]);
+        let gen_c = fence.generation();
+        assert!(gen_c > gen_b);
+        assert_eq!(fence.accept_reply(gen_b, "slow-b"), None);
+
+        assert_eq!(fence.subscribe(301), Some(gen_c));
+        let dropped = fence
+            .apply_page_action(&json!({
+                "action": "update",
+                "data": {"game": null, "runtime": {"running": false}}
+            }))
+            .unwrap();
+        assert_eq!(dropped, vec![301]);
+        let gen_idle = fence.generation();
+        assert!(gen_idle > gen_c);
+        assert_eq!(fence.accept_reply(gen_c, "slow-c"), None);
+
+        // Plugin close drops all remaining subscriptions and permanently rejects replies.
+        assert_eq!(fence.subscribe(401), Some(gen_idle));
+        assert_eq!(fence.close(), vec![401]);
+        assert!(!fence.has_subscription(401));
+        assert_eq!(fence.accept_reply(gen_idle, "late-after-close"), None);
+        assert_eq!(fence.subscribe(402), None);
+    }
+
+    #[test]
+    fn game_switch_clears_pending_reviews_and_queued_approvals_without_reusing_ids() {
+        let mut q = Queue::default();
+        let mut approvals = Approvals::default();
+        let now = Instant::now();
+        for id in 1..=3 {
+            assert_eq!(q.id(&json!({"id": id})).unwrap(), id);
+            q.ask(req(id), now).unwrap();
+        }
+        let (req1, Some(Approval::Confirmed(seq1))) = q.decide(1, true, now).unwrap() else {
+            panic!("expected confirmed approval");
+        };
+        approvals.start(req1.id, seq1, req1, Approval::Confirmed(seq1));
+        let (seq2, _) = q.next_approval();
+        approvals.reserve(2, seq2);
+
+        // Game switch clears pending reviews and cancels all queued approvals,
+        // while keeping request IDs and approval sequences strictly monotonic.
+        let cleared_reviews = q.clear_pending();
+        assert_eq!(cleared_reviews, vec![2, 3]);
+        let mut cancelled_approvals = approvals.cancel_all();
+        cancelled_approvals.sort_unstable();
+        assert_eq!(cancelled_approvals, vec![1, 2]);
+        assert!(approvals.take_ready().is_none());
+        assert_eq!(approvals.pending_len(), 0);
+        assert!(q.id(&json!({"id": 3})).is_err());
+
+        // New approval for game B dispatches cleanly after skipped slots.
+        assert_eq!(q.id(&json!({"id": 4})).unwrap(), 4);
+        q.ask(req(4), now).unwrap();
+        let (req4, Some(Approval::Confirmed(seq3))) = q.decide(4, true, now).unwrap() else {
+            panic!("expected fresh approval");
+        };
+        approvals.start(req4.id, seq3, req4, Approval::Confirmed(seq3));
+        let (dispatched, _) = approvals.take_ready().unwrap();
+        assert_eq!(dispatched.id, 4);
+    }
+
+    #[tokio::test]
+    async fn slow_game_a_rpc_dropped_on_game_switch_never_reaches_game_b() {
+        let mut fence = ContextFence::new(&json!({"game": {"appid": 10}, "viewedAppId": 10, "runtime": {"running": true}}));
+        let gen_a = fence.generation();
+        let (tx_a, rx_a) = tokio::sync::oneshot::channel::<Value>();
+        let mut calls: BTreeMap<u64, Pin<Box<tokio::sync::oneshot::Receiver<Value>>>> = BTreeMap::new();
+        let mut call_gens: BTreeMap<u64, u64> = BTreeMap::new();
+        calls.insert(1, Box::pin(rx_a));
+        call_gens.insert(1, gen_a);
+
+        // Switching to Game B drops Game A's in-flight call immediately.
+        assert!(
+            fence
+                .apply_page_action(&json!({"action": "update", "data": {"game": {"appid": 20}}}))
+                .is_some()
+        );
+        calls.clear();
+        call_gens.clear();
+        assert!(tx_a.is_closed());
+        assert_eq!(fence.accept_reply(gen_a, json!({"from": "game-a"})), None);
+
+        // Game B issues a fresh RPC under the new generation and receives its own reply.
+        let gen_b = fence.generation();
+        let (tx_b, rx_b) = tokio::sync::oneshot::channel::<Value>();
+        calls.insert(2, Box::pin(rx_b));
+        call_gens.insert(2, gen_b);
+        tx_b.send(json!({"from": "game-b"})).unwrap();
+        let (seq, answer) = completed(&mut calls).await;
+        let issued = call_gens.remove(&seq).unwrap();
+        assert_eq!(fence.accept_reply(issued, answer.unwrap()), Some(json!({"from": "game-b"})));
     }
 }

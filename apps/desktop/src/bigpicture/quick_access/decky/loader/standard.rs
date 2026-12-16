@@ -10,10 +10,10 @@ use super::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::{
-    Arc,
+    Arc, Mutex as StdMutex,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -23,7 +23,179 @@ use tracing::instrument::WithSubscriber;
 const OPEN_TIME: Duration = Duration::from_secs(3);
 const CALL_TIME: Duration = Duration::from_secs(10);
 const CLOSE_TIME: Duration = Duration::from_millis(300);
+const BACKOFF_BASE: Duration = Duration::from_millis(500);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const BACKOFF_MAX_SHIFT: u32 = 8;
 const NPU: &str = "Odin3 NPU Power";
+
+static OPEN_BACKOFF: StdMutex<ReconnectBackoff> = StdMutex::new(ReconnectBackoff::new());
+
+/// Passive local installation facts observed without network, process, or
+/// socket side-effect probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by host diagnostics and D02 resilience tests.
+pub(in super::super) struct LocalPresence {
+    pub loader_installed: bool,
+    pub plugins_dir_present: bool,
+}
+
+/// Side-effect-free D02 classification of Decky Loader runtime state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by host diagnostics and D02 resilience tests.
+pub(in super::super) enum LoaderCondition {
+    NotInstalled,
+    Stopped,
+    Busy,
+    AuthFailed,
+    Timeout,
+    Disconnected,
+    OfficialSteamRunning,
+    Other(Failure),
+}
+
+impl LoaderCondition {
+    /// Official Steam running and uninstalled Loader states must never trigger
+    /// a connection or frontend-slot probe.
+    #[allow(dead_code)]
+    pub(in super::super) const fn may_connect(self) -> bool {
+        !matches!(self, Self::OfficialSteamRunning | Self::NotInstalled)
+    }
+
+    #[allow(dead_code)]
+    pub(in super::super) const fn is_transient(self) -> bool {
+        matches!(self, Self::Stopped | Self::Busy | Self::Timeout | Self::Disconnected)
+    }
+
+    #[allow(dead_code)]
+    pub(in super::super) const fn to_failure(self) -> Failure {
+        match self {
+            Self::NotInstalled | Self::Stopped => Failure::NoLoader,
+            Self::Busy => Failure::Busy,
+            Self::AuthFailed => Failure::Auth,
+            Self::Timeout => Failure::Timeout,
+            Self::Disconnected => Failure::Interrupted,
+            Self::OfficialSteamRunning => Failure::Steam,
+            Self::Other(failure) => failure,
+        }
+    }
+}
+
+/// Classify a Loader failure using only passive local presence metadata
+/// (never performs network, process, or socket probes).
+#[allow(dead_code)]
+pub(in super::super) const fn classify_failure(failure: Failure, presence: LocalPresence) -> LoaderCondition {
+    match failure {
+        Failure::Steam => LoaderCondition::OfficialSteamRunning,
+        Failure::NoLoader | Failure::Unreachable => {
+            if presence.loader_installed {
+                LoaderCondition::Stopped
+            } else {
+                LoaderCondition::NotInstalled
+            }
+        }
+        Failure::Busy => LoaderCondition::Busy,
+        Failure::Auth => LoaderCondition::AuthFailed,
+        Failure::Timeout => LoaderCondition::Timeout,
+        Failure::Interrupted => LoaderCondition::Disconnected,
+        other => LoaderCondition::Other(other),
+    }
+}
+
+/// Bounded exponential backoff preventing reconnect storms and avoiding
+/// repeated probes while Loader is unavailable or official Steam is running.
+#[derive(Clone, Copy, Debug)]
+struct ReconnectBackoff {
+    failures: u32,
+    blocked_until: Option<StdInstant>,
+    last_failure: Option<Failure>,
+}
+
+impl ReconnectBackoff {
+    const fn new() -> Self {
+        Self {
+            failures: 0,
+            blocked_until: None,
+            last_failure: None,
+        }
+    }
+
+    fn delay_for(failures: u32) -> Duration {
+        if failures == 0 {
+            return Duration::ZERO;
+        }
+        let shift = failures.saturating_sub(1).min(BACKOFF_MAX_SHIFT);
+        let factor = 1u32 << shift;
+        BACKOFF_BASE.saturating_mul(factor).min(BACKOFF_MAX)
+    }
+
+    fn check(&self, now: StdInstant) -> Result<(), Failure> {
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return Err(match self.last_failure {
+                Some(Failure::Steam) => Failure::Steam,
+                _ => Failure::Busy,
+            });
+        }
+        Ok(())
+    }
+
+    fn should_backoff(failure: Failure) -> bool {
+        matches!(
+            failure,
+            Failure::Steam
+                | Failure::NoLoader
+                | Failure::Unreachable
+                | Failure::Busy
+                | Failure::Auth
+                | Failure::Timeout
+                | Failure::Interrupted
+                | Failure::Session
+        )
+    }
+
+    fn record_failure(&mut self, failure: Failure, now: StdInstant) -> Duration {
+        if !Self::should_backoff(failure) {
+            return Duration::ZERO;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let delay = Self::delay_for(self.failures);
+        self.blocked_until = now.checked_add(delay);
+        self.last_failure = Some(failure);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.blocked_until = None;
+        self.last_failure = None;
+    }
+
+    #[cfg(test)]
+    fn remaining(&self, now: StdInstant) -> Duration {
+        self.blocked_until
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+    }
+}
+
+fn check_open_backoff(now: StdInstant) -> Result<(), Failure> {
+    match OPEN_BACKOFF.lock() {
+        Ok(guard) => guard.check(now),
+        Err(_) => Err(Failure::Busy),
+    }
+}
+
+fn finish_open_attempt(result: &Result<Session, Failure>, view_closed: bool, now: StdInstant) {
+    let mut guard = match OPEN_BACKOFF.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match result {
+        Ok(_) => guard.record_success(),
+        Err(failure) if !view_closed => {
+            let _ = guard.record_failure(*failure, now);
+        }
+        Err(_) => {}
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Access {
@@ -247,18 +419,26 @@ impl Drop for Session {
 // Each Host owns one fresh receiver. Its closure permanently revokes this
 // generation, even before the renderer task drops its pending RPC futures.
 pub(in super::super) async fn open<T: Send + 'static>(plugin: &Plugin, view: mpsc::Sender<T>) -> Result<Session, Failure> {
+    if view.is_closed() {
+        return Err(Failure::Interrupted);
+    }
     let identity = Identity::from_plugin(plugin)?;
+    check_open_backoff(StdInstant::now())?;
     let lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
+    let view_probe = view.clone();
     let opening = async {
         let socket = connect().await?;
         start(identity, socket, lease, check_session, async move { view.closed().await }).await
     };
-    timeout(
+    let result = timeout(
         OPEN_TIME,
         opening.with_subscriber(tracing::subscriber::NoSubscriber::default()),
     )
     .await
-    .map_err(|_| Failure::Timeout)?
+    .map_err(|_| Failure::Timeout)
+    .and_then(|inner| inner);
+    finish_open_attempt(&result, view_probe.is_closed(), StdInstant::now());
+    result
 }
 
 // Exactly one task owns the socket, including during idle event delivery.
@@ -290,6 +470,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         let _lease = lease;
         loop {
             tokio::select! {
+                biased;
                 _ = &mut revoked => break,
                 _ = wire.events.closed() => break,
                 frame = wire.socket.next() => {
@@ -463,3 +644,164 @@ impl Wire {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod resilience_tests {
+    use super::*;
+
+    #[test]
+    fn classify_failure_distinguishes_all_d02_loader_states_without_probes() {
+        let absent = LocalPresence {
+            loader_installed: false,
+            plugins_dir_present: false,
+        };
+        let plugins_only = LocalPresence {
+            loader_installed: false,
+            plugins_dir_present: true,
+        };
+        let installed = LocalPresence {
+            loader_installed: true,
+            plugins_dir_present: true,
+        };
+
+        assert_eq!(classify_failure(Failure::NoLoader, absent), LoaderCondition::NotInstalled);
+        assert_eq!(classify_failure(Failure::NoLoader, plugins_only), LoaderCondition::NotInstalled);
+        assert_eq!(classify_failure(Failure::Unreachable, absent), LoaderCondition::NotInstalled);
+        assert_eq!(classify_failure(Failure::NoLoader, installed), LoaderCondition::Stopped);
+        assert_eq!(classify_failure(Failure::Unreachable, installed), LoaderCondition::Stopped);
+        assert_eq!(classify_failure(Failure::Busy, installed), LoaderCondition::Busy);
+        assert_eq!(classify_failure(Failure::Auth, installed), LoaderCondition::AuthFailed);
+        assert_eq!(classify_failure(Failure::Timeout, installed), LoaderCondition::Timeout);
+        assert_eq!(classify_failure(Failure::Interrupted, installed), LoaderCondition::Disconnected);
+        assert_eq!(
+            classify_failure(Failure::Steam, absent),
+            LoaderCondition::OfficialSteamRunning
+        );
+        assert_eq!(
+            classify_failure(Failure::Steam, installed),
+            LoaderCondition::OfficialSteamRunning
+        );
+        assert_eq!(
+            classify_failure(Failure::Version, installed),
+            LoaderCondition::Other(Failure::Version)
+        );
+
+        assert!(!LoaderCondition::OfficialSteamRunning.may_connect());
+        assert!(!LoaderCondition::NotInstalled.may_connect());
+        assert!(LoaderCondition::Stopped.may_connect());
+        assert!(LoaderCondition::Busy.may_connect());
+        assert!(LoaderCondition::Timeout.is_transient());
+        assert!(LoaderCondition::Disconnected.is_transient());
+        assert!(!LoaderCondition::AuthFailed.is_transient());
+        assert!(!LoaderCondition::OfficialSteamRunning.is_transient());
+        assert_eq!(LoaderCondition::OfficialSteamRunning.to_failure(), Failure::Steam);
+        assert_eq!(LoaderCondition::AuthFailed.to_failure(), Failure::Auth);
+        assert_eq!(LoaderCondition::Disconnected.to_failure(), Failure::Interrupted);
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_exponentially_caps_and_resets_on_success() {
+        let mut backoff = ReconnectBackoff::new();
+        let t0 = StdInstant::now();
+        assert_eq!(backoff.check(t0), Ok(()));
+
+        let expected = [
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            BACKOFF_MAX,
+            BACKOFF_MAX,
+        ];
+        let mut now = t0;
+        for (step, want) in expected.into_iter().enumerate() {
+            let delay = backoff.record_failure(Failure::Timeout, now);
+            assert_eq!(delay, want, "step {step}");
+            assert_eq!(backoff.check(now), Err(Failure::Busy));
+            assert_eq!(backoff.check(now + delay - Duration::from_millis(1)), Err(Failure::Busy));
+            assert_eq!(backoff.remaining(now), delay);
+            assert_eq!(backoff.check(now + delay), Ok(()));
+            now += delay;
+        }
+
+        // Saturates safely under a storm of 100 consecutive disconnects.
+        for _ in 0..100 {
+            assert_eq!(backoff.record_failure(Failure::Interrupted, now), BACKOFF_MAX);
+        }
+        assert_eq!(backoff.check(now + BACKOFF_MAX - Duration::from_millis(1)), Err(Failure::Busy));
+
+        // A single successful connection clears all accumulated backoff.
+        backoff.record_success();
+        assert_eq!(backoff.failures, 0);
+        assert_eq!(backoff.check(now), Ok(()));
+        assert_eq!(backoff.remaining(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn official_steam_backoff_preserves_steam_failure_and_ignores_plugin_errors() {
+        let mut backoff = ReconnectBackoff::new();
+        let now = StdInstant::now();
+
+        // Plugin-specific verification failures do not trigger transport backoff.
+        for err in [Failure::Version, Failure::Unavailable, Failure::Invalid, Failure::Rejected] {
+            assert_eq!(backoff.record_failure(err, now), Duration::ZERO);
+            assert_eq!(backoff.check(now), Ok(()));
+        }
+
+        // Official Steam running triggers backoff and preserves Failure::Steam
+        // throughout cooldown so callers never re-probe or hijack its frontend.
+        let delay = backoff.record_failure(Failure::Steam, now);
+        assert_eq!(delay, BACKOFF_BASE);
+        assert_eq!(backoff.check(now), Err(Failure::Steam));
+        assert_eq!(backoff.check(now + delay), Ok(()));
+
+        // Remote slot Busy (another frontend owns port 1337) also backs off.
+        let delay2 = backoff.record_failure(Failure::Busy, now + delay);
+        assert_eq!(delay2, Duration::from_secs(1));
+        assert_eq!(backoff.check(now + delay), Err(Failure::Busy));
+    }
+
+    #[tokio::test]
+    async fn open_short_circuits_for_already_closed_view_without_probing() {
+        let plugin = Plugin {
+            name: "Sample".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let (tx, rx) = mpsc::channel::<()>(1);
+        drop(rx);
+        let result = open(&plugin, tx).await;
+        assert!(matches!(result, Err(Failure::Interrupted)));
+    }
+
+    #[test]
+    fn npu_0_1_1_remains_strictly_read_only() {
+        let mut plugin = Plugin {
+            name: NPU.into(),
+            version: Some("0.1.1".into()),
+            api_version: Some(1),
+            root: true,
+            status: Status::Loaded,
+            loaded_version: Some("0.1.1".into()),
+        };
+        let id = Identity::from_plugin(&plugin).unwrap();
+        assert_eq!(id.access("get_npu_status", &[]), Access::ReadOnly);
+        assert_eq!(id.access("get_npu_status", &[json!(1)]), Access::Denied);
+        for forbidden in [
+            "set_npu_power_mode",
+            "set_npu_profile",
+            "set_vela_service_enabled",
+            "get_profile",
+        ] {
+            assert_eq!(id.access(forbidden, &[]), Access::Denied, "{forbidden}");
+        }
+        plugin.version = Some("0.1.2".into());
+        plugin.loaded_version = Some("0.1.2".into());
+        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    }
+}

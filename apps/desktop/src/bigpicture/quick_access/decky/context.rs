@@ -2,10 +2,10 @@
 //! probes, subscriptions, or user configuration writes are made here.
 use crate::bigpicture::{Frame, Playback, screens};
 use crate::builtin::library::Library;
-use model::{AppId, InstallState};
+use model::{AppId, InstallState, SteamId};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_BYTES: usize = 2 * 1024 * 1024;
 // EProtoAppType in crates/proto/protos/enums.proto.
@@ -272,6 +272,154 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
         )
     })
     .unwrap_or_else(|| build(None, playback, detail, screen(content, scale, None), MAX_BYTES))
+}
+
+/// Canonical identity for the active D03 game-switch boundary: running
+/// playback target, selected detail-page game, and signed-in account state.
+/// Any change invalidates active subscriptions and in-flight RPC generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by D03 game-switch isolation guards and unit tests.
+pub(super) struct GameScope {
+    pub playback: Playback,
+    pub detail: Option<AppId>,
+    pub steam_id: SteamId,
+    pub logged_in: bool,
+}
+
+#[allow(dead_code)]
+impl GameScope {
+    pub(super) fn from_state(playback: Playback, detail: Option<AppId>, state: &client::State) -> Self {
+        let logged_in = state.steam_id != 0 && matches!(state.phase, client::state::Phase::LoggedIn);
+        Self {
+            playback,
+            detail: detail.filter(|&id| id != 0),
+            steam_id: if logged_in { state.steam_id } else { 0 },
+            logged_in,
+        }
+    }
+
+    /// Verify that a serialized snapshot belongs to this game-switch boundary
+    /// and never leaks metadata from another running game, detail page, or
+    /// signed-in account.
+    pub(super) fn matches_snapshot(&self, snapshot: &Value) -> bool {
+        let expected_running = match self.playback {
+            Playback::Steam(id) => Some(Some(id)),
+            Playback::Shortcut { profile: Some(id), .. } => Some(Some(id)),
+            Playback::Idle => Some(None),
+            Playback::Shortcut { profile: None, .. } | Playback::Multiple => None,
+        };
+        let snap_game = snapshot.get("game").and_then(|g| g.get("appid")).and_then(Value::as_u64);
+        let snap_viewed = snapshot.get("viewedAppId").and_then(Value::as_u64);
+        let snap_running = snapshot.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool);
+
+        if !self.logged_in {
+            return snap_game.is_none() && snap_viewed.is_none();
+        }
+        if let Some(viewed) = snap_viewed
+            && self.detail.map(u64::from) != Some(viewed)
+        {
+            return false;
+        }
+        match expected_running {
+            Some(Some(id)) => match snap_game {
+                Some(g) => g == u64::from(id) && snap_running == Some(true),
+                None => snap_running.is_none(),
+            },
+            Some(None) => snap_game.is_none() && snap_running == Some(false),
+            None => snap_game.is_none() && snap_running.is_none(),
+        }
+    }
+}
+
+/// Epoch-bound handle for a plugin subscription tied to a single `GameScope`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct SubscriptionToken {
+    pub id: u64,
+    pub epoch: u64,
+}
+
+/// Enforces D03 game-switch isolation: any transition in running game,
+/// selected detail-page game, signed-in account, or plugin close immediately
+/// advances the epoch and drops all active subscriptions so slow replies from
+/// game A can never write or display against game B.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(super) struct ContextTracker {
+    epoch: u64,
+    scope: Option<GameScope>,
+    subscriptions: BTreeSet<u64>,
+    next_sub: u64,
+}
+
+#[allow(dead_code)]
+impl ContextTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            epoch: 1,
+            scope: None,
+            subscriptions: BTreeSet::new(),
+            next_sub: 0,
+        }
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(super) fn scope(&self) -> Option<GameScope> {
+        self.scope
+    }
+
+    pub(super) fn active_subscriptions(&self) -> usize {
+        self.subscriptions.len()
+    }
+
+    /// Bind or transition the active game scope. Returns `true` when the scope
+    /// changed and all prior subscriptions and pending RPC epochs were dropped.
+    pub(super) fn sync(&mut self, next: GameScope) -> bool {
+        if self.scope == Some(next) {
+            return false;
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        self.subscriptions.clear();
+        self.scope = Some(next);
+        true
+    }
+
+    /// Close the plugin view, immediately dropping all subscriptions and
+    /// invalidating every pending RPC epoch.
+    pub(super) fn close(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.subscriptions.clear();
+        self.scope = None;
+    }
+
+    pub(super) fn subscribe(&mut self) -> Option<SubscriptionToken> {
+        self.scope?;
+        self.next_sub = self.next_sub.saturating_add(1);
+        let id = self.next_sub;
+        self.subscriptions.insert(id);
+        Some(SubscriptionToken { id, epoch: self.epoch })
+    }
+
+    pub(super) fn unsubscribe(&mut self, token: SubscriptionToken) -> bool {
+        token.epoch == self.epoch && self.subscriptions.remove(&token.id)
+    }
+
+    pub(super) fn is_current(&self, epoch: u64) -> bool {
+        self.scope.is_some() && epoch == self.epoch
+    }
+
+    pub(super) fn is_subscription_active(&self, token: SubscriptionToken) -> bool {
+        self.is_current(token.epoch) && self.subscriptions.contains(&token.id)
+    }
+
+    /// Accept an asynchronous RPC reply only when its issued epoch still
+    /// matches the currently active game scope.
+    pub(super) fn accept_reply<T>(&self, issued_epoch: u64, value: T) -> Option<T> {
+        self.is_current(issued_epoch).then_some(value)
+    }
 }
 
 #[cfg(test)]
@@ -555,5 +703,127 @@ mod tests {
         let capped = context(&huge, MAX_BYTES);
         assert!(capped.get("apps").is_none());
         assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_BYTES);
+    }
+
+    #[test]
+    fn detail_page_and_running_game_switches_invalidate_subscriptions_and_stale_replies() {
+        let mut state = client::State::default();
+        state.steam_id = 76561198000000001;
+        state.phase = client::state::Phase::LoggedIn;
+
+        let mut tracker = ContextTracker::new();
+        assert!(tracker.subscribe().is_none());
+
+        let scope_a = GameScope::from_state(Playback::Steam(10), Some(10), &state);
+        assert!(tracker.sync(scope_a));
+        assert!(!tracker.sync(scope_a));
+        let epoch_a = tracker.epoch();
+        let sub_a = tracker.subscribe().unwrap();
+        assert!(tracker.is_subscription_active(sub_a));
+        assert_eq!(tracker.active_subscriptions(), 1);
+        assert_eq!(tracker.accept_reply(epoch_a, "game-a-reply"), Some("game-a-reply"));
+
+        // Switching selected detail-page game immediately drops Game A's subscriptions
+        // and rejects any late reply issued under Game A.
+        let detail_b = GameScope::from_state(Playback::Steam(10), Some(20), &state);
+        assert!(tracker.sync(detail_b));
+        let epoch_detail_b = tracker.epoch();
+        assert!(epoch_detail_b > epoch_a);
+        assert_eq!(tracker.active_subscriptions(), 0);
+        assert!(!tracker.is_subscription_active(sub_a));
+        assert_eq!(tracker.accept_reply(epoch_a, "slow-game-a"), None);
+        assert_eq!(tracker.accept_reply(epoch_detail_b, "game-b"), Some("game-b"));
+
+        let sub_b = tracker.subscribe().unwrap();
+        assert!(tracker.is_subscription_active(sub_b));
+        assert!(!tracker.unsubscribe(sub_a));
+        assert!(tracker.is_subscription_active(sub_b));
+
+        // Switching running game (or exiting to Idle / launching a new shortcut
+        // serial) also drops subscriptions and invalidates previous epochs.
+        let running_c = GameScope::from_state(Playback::Steam(30), Some(20), &state);
+        assert!(tracker.sync(running_c));
+        assert!(!tracker.is_subscription_active(sub_b));
+        assert_eq!(tracker.accept_reply(epoch_detail_b, "stale-b"), None);
+
+        let shortcut_1 = GameScope::from_state(
+            Playback::Shortcut { serial: 1, profile: Some(0x9000_0123) },
+            Some(20),
+            &state,
+        );
+        let shortcut_2 = GameScope::from_state(
+            Playback::Shortcut { serial: 2, profile: Some(0x9000_0123) },
+            Some(20),
+            &state,
+        );
+        assert!(tracker.sync(shortcut_1));
+        let epoch_s1 = tracker.epoch();
+        let sub_s1 = tracker.subscribe().unwrap();
+        assert!(tracker.sync(shortcut_2));
+        assert!(!tracker.is_subscription_active(sub_s1));
+        assert_eq!(tracker.accept_reply(epoch_s1, "stale-shortcut-1"), None);
+
+        // Plugin close immediately drops all subscriptions and rejects all replies.
+        let sub_s2 = tracker.subscribe().unwrap();
+        let epoch_s2 = tracker.epoch();
+        tracker.close();
+        assert!(tracker.scope().is_none());
+        assert_eq!(tracker.active_subscriptions(), 0);
+        assert!(!tracker.is_subscription_active(sub_s2));
+        assert_eq!(tracker.accept_reply(epoch_s2, "late-after-close"), None);
+        assert!(tracker.subscribe().is_none());
+    }
+
+    #[test]
+    fn game_scope_rejects_mismatched_snapshots_across_game_switches() {
+        let rows = sample();
+        let mut state = client::State::default();
+        state.steam_id = 76561198000000001;
+        state.phase = client::state::Phase::LoggedIn;
+
+        let scope_a = GameScope::from_state(Playback::Steam(10), Some(10), &state);
+        let scope_detail_b = GameScope::from_state(Playback::Steam(10), Some(20), &state);
+        let scope_running_b = GameScope::from_state(Playback::Steam(20), Some(10), &state);
+        let scope_idle = GameScope::from_state(Playback::Idle, Some(10), &state);
+        let scope_multi = GameScope::from_state(Playback::Multiple, Some(10), &state);
+        let scope_shortcut = GameScope::from_state(
+            Playback::Shortcut { serial: 7, profile: Some(0x9000_0123) },
+            Some(10),
+            &state,
+        );
+
+        let snap_a = build(Some(&rows), Playback::Steam(10), Some(10), json!({}), MAX_BYTES);
+        let snap_idle = build(Some(&rows), Playback::Idle, Some(10), json!({}), MAX_BYTES);
+        let snap_shortcut = build(
+            Some(&rows),
+            Playback::Shortcut { serial: 7, profile: Some(0x9000_0123) },
+            Some(10),
+            json!({}),
+            MAX_BYTES,
+        );
+        let snap_multi = build(Some(&rows), Playback::Multiple, Some(10), json!({}), MAX_BYTES);
+
+        assert!(scope_a.matches_snapshot(&snap_a));
+        assert!(!scope_detail_b.matches_snapshot(&snap_a));
+        assert!(!scope_running_b.matches_snapshot(&snap_a));
+        assert!(!scope_idle.matches_snapshot(&snap_a));
+        assert!(!scope_multi.matches_snapshot(&snap_a));
+        assert!(!scope_shortcut.matches_snapshot(&snap_a));
+
+        assert!(scope_idle.matches_snapshot(&snap_idle));
+        assert!(!scope_a.matches_snapshot(&snap_idle));
+        assert!(!scope_running_b.matches_snapshot(&snap_idle));
+        assert!(scope_shortcut.matches_snapshot(&snap_shortcut));
+        assert!(!scope_a.matches_snapshot(&snap_shortcut));
+        assert!(scope_multi.matches_snapshot(&snap_multi));
+        assert!(!scope_idle.matches_snapshot(&snap_multi));
+
+        // Logged-out scope rejects any snapshot carrying game or detail metadata.
+        state.phase = client::state::Phase::LoggedOut;
+        let logged_out = GameScope::from_state(Playback::Idle, Some(10), &state);
+        assert!(!logged_out.matches_snapshot(&snap_a));
+        assert!(!logged_out.matches_snapshot(&snap_idle));
+        let snap_out = build(None, Playback::Idle, Some(10), json!({}), MAX_BYTES);
+        assert!(logged_out.matches_snapshot(&snap_out));
     }
 }

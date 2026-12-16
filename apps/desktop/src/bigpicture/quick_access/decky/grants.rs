@@ -159,6 +159,16 @@ pub(super) fn revoke_outcome(owner: u64, id: &str) -> RevokeOutcome {
     revoke_in_outcome(&client::store::config_dir(), owner, id)
 }
 
+/// Revoke every persisted grant for `(owner, plugin_name)` in one atomic write,
+/// bumping the persisted epoch and broadcasting each removed grant id.
+#[allow(dead_code)]
+pub(super) fn revoke_plugin_outcome(owner: u64, plugin_name: &str) -> RevokeOutcome {
+    if client::store::preview_root().is_some() {
+        return RevokeOutcome::Failed;
+    }
+    revoke_plugin_in_outcome(&client::store::config_dir(), owner, plugin_name)
+}
+
 fn is_owner_tainted(owner: u64) -> bool {
     match TAINTED_OWNERS.lock() {
         Ok(tainted) => tainted.contains(&owner),
@@ -216,7 +226,43 @@ impl Scope {
     /// Used to avoid offering "Always allow" for unbindable methods or
     /// arguments; the actual save revalidates everything under the lock.
     pub(super) fn bindable(&self, method: &str, args: &[serde_json::Value]) -> bool {
-        !self.preview_blocked() && self.record_id(method, args).is_some()
+        !self.preview_blocked() && !is_owner_tainted(self.owner) && self.record_id(method, args).is_some()
+    }
+
+    /// Re-verify live account, plugin identity, version, privilege level,
+    /// active status, non-NPU invariant, and content fingerprint against this
+    /// scope before replaying a persisted grant.
+    #[allow(dead_code)]
+    pub(super) fn matches_binding(&self, owner: u64, p: &Plugin, code: &str) -> bool {
+        owner != 0
+            && self.owner == owner
+            && self.valid_identity()
+            && !is_npu_plugin(&p.name)
+            && p.name == self.name
+            && p.version.as_deref() == Some(self.version.as_str())
+            && p.loaded_version
+                .as_deref()
+                .is_none_or(|v| displayable(v) && v == self.version.as_str())
+            && p.api_version == Some(self.api_version)
+            && p.root == self.root
+            && !matches!(p.status, Status::Disabled | Status::Missing)
+            && valid_hex64(code)
+            && ct_eq(&self.code, code)
+    }
+
+    /// Strict verification entry point combining live binding verification
+    /// (account + plugin id + version + content fingerprint) with persisted
+    /// exact-method + canonical-args lookup.
+    #[allow(dead_code)]
+    pub(super) fn allowed_verified(
+        &self,
+        owner: u64,
+        p: &Plugin,
+        code: &str,
+        method: &str,
+        args: &[serde_json::Value],
+    ) -> bool {
+        self.matches_binding(owner, p, code) && self.allowed(method, args)
     }
 
     /// Current revocation epoch. This bootstraps an empty per-owner store if it
@@ -241,13 +287,16 @@ impl Scope {
         basis: u64,
         valid: impl Fn() -> bool,
     ) -> Result<Saved, RememberError> {
-        if self.preview_blocked() {
+        if self.preview_blocked() || is_owner_tainted(self.owner) {
             return Err(RememberError::Failed);
         }
         let Some(id) = self.record_id(method, args) else {
             return Err(RememberError::Failed);
         };
         let _guard = STORE_LOCK.lock().map_err(|_| RememberError::Failed)?;
+        if is_owner_tainted(self.owner) {
+            return Err(RememberError::Failed);
+        }
         let locked = open_locked_dir(&self.config_root, true, true)
             .map_err(|_| RememberError::Failed)?
             .ok_or(RememberError::Failed)?;
@@ -335,18 +384,29 @@ impl Scope {
         self.check_preview && client::store::preview_root().is_some()
     }
 
+    fn valid_identity(&self) -> bool {
+        self.owner != 0
+            && self.api_version == 1
+            && valid_hex64(&self.code)
+            && displayable(&self.name)
+            && !is_npu_plugin(&self.name)
+            && displayable(&self.version)
+    }
+
     fn matches(&self, r: &StoredRecord, id: &str, method: &str) -> bool {
-        r.id == id
+        self.valid_identity()
+            && valid_method(method)
+            && ct_eq(&r.id, id)
             && r.name == self.name
             && r.version == self.version
             && r.api_version == self.api_version
             && r.root == self.root
-            && r.code == self.code
+            && ct_eq(&r.code, &self.code)
             && r.method == method
     }
 
     fn record_id(&self, method: &str, args: &[serde_json::Value]) -> Option<String> {
-        if !valid_method(method) {
+        if !self.valid_identity() || !valid_method(method) {
             return None;
         }
         compute_record_id(
@@ -364,7 +424,7 @@ impl Scope {
 
 fn scope_in(config_root: PathBuf, owner: u64, p: &Plugin, code: &str, check_preview: bool) -> Option<Scope> {
     let version = p.version.as_deref().filter(|v| displayable(v))?;
-    if owner == 0 || !valid_hex64(code) || !displayable(&p.name) || p.name == NPU || has_npu_token(&p.name) {
+    if owner == 0 || !valid_hex64(code) || !displayable(&p.name) || is_npu_plugin(&p.name) {
         return None;
     }
     if p.api_version != Some(1) {
@@ -529,13 +589,109 @@ fn revoke_in_outcome_locked(config_root: &Path, owner: u64, id: &str) -> RevokeO
     }
 }
 
+#[allow(dead_code)]
+fn revoke_plugin_in_outcome(config_root: &Path, owner: u64, plugin_name: &str) -> RevokeOutcome {
+    if owner == 0 || !displayable(plugin_name) {
+        return RevokeOutcome::Failed;
+    }
+    let Ok(_guard) = STORE_LOCK.lock() else {
+        mark_owner_tainted(owner);
+        return RevokeOutcome::Failed;
+    };
+    let outcome = revoke_plugin_in_outcome_locked(config_root, owner, plugin_name);
+    match outcome {
+        RevokeOutcome::Failed => mark_owner_tainted(owner),
+        RevokeOutcome::Removed | RevokeOutcome::NotFound => clear_owner_taint(owner),
+    }
+    outcome
+}
+
+#[allow(dead_code)]
+fn revoke_plugin_in_outcome_locked(config_root: &Path, owner: u64, plugin_name: &str) -> RevokeOutcome {
+    let Ok(Some(locked)) = open_locked_dir(config_root, true, true) else {
+        return RevokeOutcome::Failed;
+    };
+    let (mut file, removed_ids, existed) = match load_at(&locked.dir, owner) {
+        Ok(Some(mut file)) => {
+            let mut removed_ids = Vec::new();
+            file.records.retain(|r| {
+                if r.name == plugin_name {
+                    removed_ids.push(r.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            (file, removed_ids, true)
+        }
+        Ok(None) => {
+            let Some(epoch) = random_epoch() else {
+                return RevokeOutcome::Failed;
+            };
+            (
+                StoredFile {
+                    format: FORMAT_VERSION,
+                    owner_tag: owner_hash(owner),
+                    epoch,
+                    records: Vec::new(),
+                },
+                Vec::new(),
+                false,
+            )
+        }
+        Err(()) => return RevokeOutcome::Failed,
+    };
+    if existed {
+        let Some(epoch) = file.epoch.checked_add(1) else {
+            return RevokeOutcome::Failed;
+        };
+        file.epoch = epoch;
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_REVOKE.with(|flag| flag.replace(false)) {
+        return RevokeOutcome::Failed;
+    }
+    if save_at(&locked.dir, owner, &file, &|| true).is_err() {
+        return RevokeOutcome::Failed;
+    }
+    if !removed_ids.is_empty() {
+        let channel = revocation_channel();
+        for id in removed_ids {
+            let _ = channel.send(Revocation { owner, id });
+        }
+        RevokeOutcome::Removed
+    } else {
+        RevokeOutcome::NotFound
+    }
+}
+
 #[cfg(test)]
 fn revoke_in(config_root: &Path, owner: u64, id: &str) -> bool {
     matches!(revoke_in_outcome(config_root, owner, id), RevokeOutcome::Removed)
 }
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn valid_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_npu_plugin(name: &str) -> bool {
+    name.eq_ignore_ascii_case(NPU) || has_npu_token(name)
+}
+
+fn is_forbidden_npu_method(method: &str) -> bool {
+    has_npu_token(method) || method.eq_ignore_ascii_case("set_vela_service_enabled")
 }
 
 // Only the exact method accepted by the Loader session may be bound: an ASCII
@@ -545,7 +701,7 @@ fn valid_method(method: &str) -> bool {
     bytes.first().is_some_and(u8::is_ascii_alphabetic)
         && bytes.len() <= 96
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        && !has_npu_token(method)
+        && !is_forbidden_npu_method(method)
 }
 
 // Reject identifiers that could address the read-only NPU plugin or its
@@ -619,7 +775,8 @@ fn feed_json(h: &mut Sha256, val: &serde_json::Value, depth: usize, budget: &mut
         serde_json::Value::Null => feed_bytes(h, b"N", budget),
         serde_json::Value::Bool(b) => feed_bytes(h, if *b { b"T" } else { b"F" }, budget),
         serde_json::Value::Number(n) => {
-            let text = n.to_string();
+            let raw = n.to_string();
+            let text = if raw == "-0.0" { "0.0" } else { raw.as_str() };
             feed_bytes(h, b"#", budget)
                 && feed_bytes(h, &(text.len() as u64).to_le_bytes(), budget)
                 && feed_bytes(h, text.as_bytes(), budget)
@@ -850,7 +1007,7 @@ fn open_locked_dir(config_root: &Path, create: bool, exclusive: bool) -> Result<
 
 fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
     if file.format != FORMAT_VERSION
-        || file.owner_tag != owner_hash(owner)
+        || !ct_eq(&file.owner_tag, &owner_hash(owner))
         || file.records.len() > MAX_RECORDS
     {
         return Err(());
@@ -860,8 +1017,7 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
         if !valid_hex64(&r.id)
             || !ids.insert(r.id.as_str())
             || !displayable(&r.name)
-            || r.name == NPU
-            || has_npu_token(&r.name)
+            || is_npu_plugin(&r.name)
             || !valid_hex64(&r.code)
             || !valid_method(&r.method)
             || !displayable(&r.version)
@@ -1767,5 +1923,152 @@ mod tests {
                 Err(broadcast::error::TryRecvError::Closed) => break,
             }
         }
+    }
+
+    #[test]
+    fn strict_binding_verification_and_canonical_args_hardening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 9910u64;
+        let p = plugin("PowerTools", Some("1.5.0"), false);
+        let s = scope_at(&root, owner, &p, &code_a());
+        let basis = s.epoch().unwrap();
+
+        let nested_a = [json!({"z": {"b": 2, "a": 1}, "a": -0.0})];
+        let nested_b = [json!({"a": 0.0, "z": {"a": 1, "b": 2}})];
+        assert_eq!(s.remember("set_profile", &nested_a, basis, || true), Ok(Saved::Added));
+        assert!(s.allowed_verified(owner, &p, &code_a(), "set_profile", &nested_b));
+
+        // Type or element-order differences never collide.
+        assert!(!s.allowed_verified(owner, &p, &code_a(), "set_profile", &[json!({"a": 0, "z": {"a": 1, "b": 2}})]));
+        assert!(!s.allowed_verified(owner, &p, &code_a(), "set_profile", &[json!({"a": "0.0", "z": {"a": 1, "b": 2}})]));
+        assert!(!s.allowed_verified(owner, &p, &code_a(), "other_method", &nested_b));
+
+        // Any drift in account, plugin id, version, loaded_version, root flag,
+        // status, api_version, or content fingerprint fails closed.
+        assert!(!s.allowed_verified(owner + 1, &p, &code_a(), "set_profile", &nested_b));
+        assert!(!s.allowed_verified(0, &p, &code_a(), "set_profile", &nested_b));
+        assert!(!s.allowed_verified(owner, &p, &code_b(), "set_profile", &nested_b));
+        assert!(!s.allowed_verified(owner, &plugin("OtherPlugin", Some("1.5.0"), false), &code_a(), "set_profile", &nested_b));
+        assert!(!s.allowed_verified(owner, &plugin("PowerTools", Some("1.5.1"), false), &code_a(), "set_profile", &nested_b));
+        assert!(!s.allowed_verified(owner, &plugin("PowerTools", Some("1.5.0"), true), &code_a(), "set_profile", &nested_b));
+
+        let mut drifted = p.clone();
+        drifted.loaded_version = Some("1.4.9".into());
+        assert!(!s.allowed_verified(owner, &drifted, &code_a(), "set_profile", &nested_b));
+        drifted.loaded_version = p.version.clone();
+        drifted.status = Status::Disabled;
+        assert!(!s.allowed_verified(owner, &drifted, &code_a(), "set_profile", &nested_b));
+        drifted.status = Status::Missing;
+        assert!(!s.allowed_verified(owner, &drifted, &code_a(), "set_profile", &nested_b));
+        drifted.status = Status::Loaded;
+        drifted.api_version = Some(2);
+        assert!(!s.allowed_verified(owner, &drifted, &code_a(), "set_profile", &nested_b));
+    }
+
+    #[test]
+    fn npu_0_1_1_and_vela_service_controls_remain_strictly_unbindable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 9911u64;
+
+        // Odin3 NPU Power 0.1.1 (root or non-root, any casing) can never obtain
+        // a persistent grant scope.
+        for (name, root_flag) in [
+            ("Odin3 NPU Power", true),
+            ("Odin3 NPU Power", false),
+            ("odin3 npu power", true),
+            ("ODIN3 NPU POWER", false),
+        ] {
+            let npu = plugin(name, Some("0.1.1"), root_flag);
+            assert!(scope_in(root.clone(), owner, &npu, &code_a(), false).is_none(), "{name}");
+        }
+
+        // Even non-NPU plugins (like Vela) cannot bind any NPU or Vela service
+        // control method.
+        let vela = plugin("Vela", Some("0.25.1"), false);
+        let s = scope_at(&root, owner, &vela, &code_a());
+        let basis = s.epoch().unwrap();
+        for forbidden in [
+            "get_npu_status",
+            "set_npu_power_mode",
+            "set_npu_profile",
+            "set_vela_service_enabled",
+            "SET_VELA_SERVICE_ENABLED",
+        ] {
+            assert!(!s.bindable(forbidden, &[]), "{forbidden}");
+            assert_eq!(s.remember(forbidden, &[], basis, || true), Err(RememberError::Failed), "{forbidden}");
+            assert!(!s.allowed(forbidden, &[]), "{forbidden}");
+        }
+
+        // A hand-tampered grant file containing set_vela_service_enabled fails closed.
+        let forged_id = "c".repeat(64);
+        let tampered = format!(
+            r#"{{"format":1,"owner_tag":"{}","epoch":{},"records":[{{"id":"{}","name":"Vela","version":"0.25.1","api_version":1,"root":false,"code":"{}","method":"set_vela_service_enabled"}}]}}"#,
+            owner_hash(owner),
+            basis,
+            forged_id,
+            code_a()
+        );
+        fs::write(owner_path(&root, owner), tampered.as_bytes()).unwrap();
+        assert!(list_in(&root, owner).is_none());
+        assert!(!s.allowed("set_vela_service_enabled", &[]));
+    }
+
+    #[test]
+    fn revoke_plugin_immediately_invalidates_matching_grants_and_taint_blocks_remember() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 9912u64;
+        let plugin_a = plugin("PluginA", Some("1.0.0"), false);
+        let plugin_b = plugin("PluginB", Some("1.0.0"), false);
+        let sa = scope_at(&root, owner, &plugin_a, &code_a());
+        let sb = scope_at(&root, owner, &plugin_b, &code_b());
+        let mut watch = watch_revocations();
+
+        let basis = sa.epoch().unwrap();
+        assert_eq!(sa.remember("set_tdp", &[json!(15)], basis, || true), Ok(Saved::Added));
+        assert_eq!(sa.remember("set_fan", &[json!(50)], basis, || true), Ok(Saved::Added));
+        assert_eq!(sb.remember("set_tdp", &[json!(15)], basis, || true), Ok(Saved::Added));
+        let id_tdp = sa.grant_id("set_tdp", &[json!(15)]).unwrap();
+        let id_fan = sa.grant_id("set_fan", &[json!(50)]).unwrap();
+
+        assert_eq!(revoke_plugin_in_outcome(&root, owner, "PluginA"), RevokeOutcome::Removed);
+        assert!(!sa.allowed("set_tdp", &[json!(15)]));
+        assert!(!sa.allowed("set_fan", &[json!(50)]));
+        assert!(sb.allowed("set_tdp", &[json!(15)]));
+
+        // Pre-revocation basis is immediately stale.
+        assert_eq!(sa.remember("set_tdp", &[json!(15)], basis, || true), Err(RememberError::Stale));
+
+        // Both removed PluginA grant IDs were broadcast immediately.
+        let mut seen = BTreeSet::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.len() < 2 && std::time::Instant::now() < until {
+            match watch.try_recv() {
+                Ok(event) if event.owner == owner && (event.id == id_tdp || event.id == id_fan) => {
+                    seen.insert(event.id);
+                }
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        assert!(seen.contains(&id_tdp) && seen.contains(&id_fan));
+
+        // A failed revoke taints the owner so neither allowed() nor remember() nor bindable() can succeed.
+        let fresh = sb.epoch().unwrap();
+        FAIL_NEXT_REVOKE.with(|flag| flag.set(true));
+        assert_eq!(revoke_plugin_in_outcome(&root, owner, "PluginB"), RevokeOutcome::Failed);
+        assert!(!sb.allowed("set_tdp", &[json!(15)]));
+        assert!(!sb.bindable("set_tdp", &[json!(20)]));
+        assert_eq!(sb.remember("set_tdp", &[json!(20)], fresh, || true), Err(RememberError::Failed));
+
+        // A clean revoke clears the taint and removes PluginB's grant.
+        assert_eq!(revoke_plugin_in_outcome(&root, owner, "PluginB"), RevokeOutcome::Removed);
+        assert!(!sb.allowed("set_tdp", &[json!(15)]));
+        assert!(sb.bindable("set_tdp", &[json!(20)]));
     }
 }

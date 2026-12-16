@@ -24,6 +24,7 @@ mod color;
 mod host_controls;
 #[cfg(target_os = "linux")]
 mod decky;
+pub(crate) mod perf_profile;
 mod perf_status;
 
 const OPEN_SECS: f32 = 0.24;
@@ -132,6 +133,7 @@ pub struct QuickAccess {
     panel_rate: PanelRate,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     controls: host_controls::Panel,
+    perf_profile: perf_profile::Panel,
     perf_status: perf_status::Panel,
     opened: f64,
     closing: Option<f64>,
@@ -153,6 +155,7 @@ impl QuickAccess {
     pub(super) fn revoke_decky(&mut self) -> bool {
         // Session changes reach both drawers here, even outside the plugin page.
         self.color.invalidate();
+        self.perf_profile.invalidate();
         self.perf_status.invalidate();
         if self.section != Section::Decky || !self.decky.revoke_view(&mut self.sections[Section::Decky.index()]) {
             return false;
@@ -178,6 +181,7 @@ impl QuickAccess {
             panel_rate: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             controls: host_controls::Panel::default(),
+            perf_profile: perf_profile::Panel::default(),
             perf_status: perf_status::Panel::default(),
             opened: now,
             closing: None,
@@ -552,6 +556,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             if color_visible && !f.app.demo {
                 panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
             }
+            drawer.perf_profile.show(&mut rows, f, playing, step);
             performance_rows(&mut rows, bp, f, step)
         }
         Section::Notifications => notification_rows(&mut rows, bp, f),
@@ -1429,6 +1434,29 @@ mod tests {
         drawer.input(&[(Press::B, false)], 4.0);
         assert!(drawer.closing.is_some());
         assert_eq!(drawer.perf_status.lifecycle(), perf_status::Lifecycle::Dormant);
+    }
+
+    #[test]
+    fn perf_profile_rows_step_horizontally_without_switching_tabs_or_trapping_focus() {
+        let mut drawer = QuickAccess::new(0.0, Section::Performance);
+        let fps_row = qa_id("perf-profile-fps-limit");
+        drawer.sections[Section::Performance.index()].focus.current = Some(fps_row);
+
+        // Left/Right on a Performance profile choice queues horizontal step and stays on Performance tab.
+        drawer.input(&[(Press::Move(Dir::Right), false)], 1.0);
+        assert_eq!(drawer.section, Section::Performance);
+        assert_eq!(drawer.pending.dir, Some(Dir::Right));
+        assert!(!drawer.pending.press);
+
+        // Game-switch observer resets cleanly when switching games or returning to Global.
+        assert!(drawer.perf_profile.observe_app(Some(570)));
+        assert!(!drawer.perf_profile.observe_app(Some(570)));
+        assert!(drawer.perf_profile.observe_app(Some(730)));
+        assert!(drawer.perf_profile.observe_app(None));
+
+        // B closes cleanly with zero focus traps.
+        drawer.input(&[(Press::B, false)], 2.0);
+        assert!(drawer.closing.is_some());
     }
 
     #[test]
