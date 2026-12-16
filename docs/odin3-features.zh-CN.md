@@ -190,7 +190,7 @@
 | C01.05 | 令牌确认 | 受阻 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 需本人确认 |
 | C01.06 | 二维码过期刷新 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C01.07 | 取消登录返回 | 通过 | [第十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第十二轮实体屏补测) |
-| C01.08 | 失败后重试 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C01.08 | 失败后重试 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | C01.09 | 敏感内容遮蔽 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 密码框输入实屏遮蔽为 `•••••` |
 | C02.01 | 取消勾选记住登录 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | C02.02 | 缓存账号恢复 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
@@ -260,7 +260,7 @@
 | C10.05 | 恢复沿用游戏语言 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | C10.06 | 切换界面语言后游戏独立选择保持 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · 界面切 `简中→Русский→简中`，游戏独立语言保持 `英语` |
 | C10.07 | 实装语言更新 | 受阻 | [C10](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 下载403 |
-| C10.08 | 更新后标题语言 | 未测 | [C10](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C10.08 | 更新后标题语言 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | C11.01 | 商店切换语言后封面刷新 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C11.02 | 隐藏成就提示本地化 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C11.03 | 新闻日期本地化 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
@@ -461,7 +461,7 @@
 | G09.02 | 逐游戏输入开关持久化 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | G09.03 | 本机布局映射预览 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | G09.04 | 游戏内切换输入 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G09.05 | 死区调节生效 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G09.05 | 死区调节生效 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | G09.06 | 自定义映射生效 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G09.07 | 震动到达目标设备 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G09.08 | 陀螺仪输出 | 受阻 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 虚拟手柄无传感器 |
@@ -482,14 +482,14 @@
 
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
 | --- | --- | --- | --- |
-| G12.01 | 原生Vulkan叠加 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.01 | 原生Vulkan叠加 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
 | G12.02 | Proton叠加 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G12.03 | 不支持叠加时提示 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G12.04 | 游戏内消息 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G12.05 | 游戏内成就面板 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.05 | 游戏内成就面板 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
 | G12.06 | 游戏内笔记 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G12.07 | 游戏内指南 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G12.08 | 游戏内好友 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.08 | 游戏内好友 | 失败 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · `c009c82` 游戏中未拉起叠加层（新构建已修） |
 | G12.09 | 游戏概览 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G12.10 | 置顶 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G12.11 | 透明度调节 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -592,8 +592,8 @@
 | S05.09 | 插帧输出计数 | 未测 | [S05](odin3-game-mode.zh-CN.md#系统与性能) |
 | S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S06.02 | 长时游玩无卡死 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
-| S06.03 | 持续内存增长检查 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
-| S06.04 | 重连无忙等 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
+| S06.03 | 持续内存增长检查 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
+| S06.04 | 重连无忙等 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | S06.05 | 着色器编译期间响应 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
 | S06.06 | 长时游玩后返回首页 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
 | S07.01 | 首页定时唤醒 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -742,7 +742,7 @@
 | D04.04 | 排序取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | D04.05 | 禁用取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | D04.06 | 重载取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
-| D04.07 | 排序持久化 | 未测 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D04.07 | 排序持久化 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | D04.08 | 真实启停 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
 | D04.09 | 真实重载 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
 | D04.10 | 升级 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
@@ -767,7 +767,7 @@
 | P01a.05 | Decky Clash ARM64 · 切换配置 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离代理配置 |
 | P01a.06 | Decky Clash ARM64 · 操作仪表板 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授权 |
 | P01a.07 | Decky Clash ARM64 · 外部访问开关 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离网络 |
-| P01a.08 | Decky Clash ARM64 · 日志脱敏 | 未测 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P01a.08 | Decky Clash ARM64 · 日志脱敏 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | P01b.01 | Decky Clash ARM64 · 订阅导入 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
 | P01b.02 | Decky Clash ARM64 · 编辑订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
 | P01b.03 | Decky Clash ARM64 · 复制订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
