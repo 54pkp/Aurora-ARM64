@@ -42,6 +42,7 @@ pub(crate) use screens::library_search::Query as LibraryQuery;
 pub(crate) mod search_rank;
 mod settings;
 mod shortcuts;
+pub(crate) mod steam_skin;
 pub(crate) mod steam_skin_chrome;
 pub(crate) mod steam_skin_modals;
 pub(crate) mod system;
