@@ -12,6 +12,7 @@ pub mod odin_verify;
 pub mod servers;
 
 pub mod compat;
+pub mod notes;
 pub mod soundtrack;
 pub mod steam_settings;
 pub mod storage_breakdown;
