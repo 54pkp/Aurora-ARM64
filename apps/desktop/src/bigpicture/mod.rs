@@ -56,6 +56,7 @@ pub(crate) mod steam_skin_widgets;
 pub(crate) mod steam_skin_overlay;
 pub(crate) mod system;
 pub(crate) mod theme_tokens;
+pub(crate) mod ui_feedback;
 
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
