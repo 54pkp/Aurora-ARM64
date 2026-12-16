@@ -157,8 +157,13 @@ impl OskState {
         self.reset_preedit_keys();
         if self.composing() {
             self.retire_word_focus();
-            self.pinyin.clear();
         }
+        self.pinyin.clear();
+    }
+
+    /// Unconditionally clear any active Pinyin composition string and candidate page state.
+    pub fn clear_composition(&mut self) {
+        self.cancel_preedit();
     }
 
     fn reset_edit_state(&mut self) {
@@ -830,16 +835,12 @@ pub fn apply_overlay_action(
         OverlayAction::Tab => {
             out.tab_dir = if state.shift { -1 } else { 1 };
             state.shift = false;
-            if state.composing() {
-                state.cancel_preedit();
-            }
+            state.cancel_preedit();
         }
         OverlayAction::BackTab => {
             out.tab_dir = -1;
             state.shift = false;
-            if state.composing() {
-                state.cancel_preedit();
-            }
+            state.cancel_preedit();
         }
         OverlayAction::Backspace => {
             let word = state.ctrl || state.alt;
@@ -886,9 +887,7 @@ pub fn apply_overlay_action(
         OverlayAction::Paste => out.request_paste = true,
         OverlayAction::Submit => out.submitted = true,
         OverlayAction::Hide | OverlayAction::Escape => {
-            if state.composing() {
-                state.cancel_preedit();
-            }
+            state.cancel_preedit();
             out.hide = true;
         }
         OverlayAction::FunctionKey(_) => {}
@@ -3931,5 +3930,149 @@ mod tests {
         assert!(state.composing());
         assert_ne!(state.focus.current, before);
         assert!(ctx.input(|i| i.events.is_empty()));
+    }
+
+    #[test]
+    fn ingame_osk_pinyin_submit_and_cancel_preserve_utf8_and_original_text() {
+        use client::ingame::{TextInputRequest, TextInputSession, copy_utf8_cstr};
+
+        // 1. Submit Pinyin-composed Chinese text -> emitted UTF-8 text + submitted = true.
+        let mut state = OskState::game_draft();
+        let mut session = TextInputSession::begin(TextInputRequest {
+            app_id: 730,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: "输入昵称".into(),
+            max_chars: Some(8),
+            original_text: "旧名".into(),
+        });
+        state.sync_target(Id::unique("ingame-name"), session.draft());
+        state.allow_pinyin(true);
+
+        // Select all & replace with Pinyin-composed "你好游戏".
+        let max_chars = session.max_chars();
+        let mut actions = Vec::new();
+        apply_overlay_action(&mut state, session.draft_mut(), OverlayAction::SelectAll, max_chars, false);
+        for ch in "nihao".chars() {
+            compose(&mut state, OverlayAction::Char(ch), &mut actions);
+        }
+        assert!(actions.is_empty());
+        compose(&mut state, OverlayAction::Char(' '), &mut actions);
+        for ch in "youxi".chars() {
+            compose(&mut state, OverlayAction::Char(ch), &mut actions);
+        }
+        compose(&mut state, OverlayAction::Submit, &mut actions);
+        compose(&mut state, OverlayAction::Submit, &mut actions);
+
+        let mut submitted_flag = false;
+        for action in actions.drain(..) {
+            let outcome = apply_overlay_action(&mut state, session.draft_mut(), action, max_chars, false);
+            submitted_flag |= outcome.submitted;
+        }
+        assert!(submitted_flag);
+        assert!(!state.composing());
+        let result = session.submit();
+        assert!(result.submitted);
+        assert_eq!(result.text, "你好游戏");
+        assert_eq!(result.utf8_len_with_nul(), 13);
+
+        // Multi-byte UTF-8 buffer boundary copy never splits Hanzi or panics.
+        let mut small = [0u8; 7];
+        let written = copy_utf8_cstr(&result.text, &mut small);
+        assert_eq!(written, 7);
+        assert_eq!(std::str::from_utf8(&small[..written - 1]).unwrap(), "你好");
+
+        // 2. Cancelling OSK (Esc / B / Hide) clears Pinyin and preserves the game's original text.
+        let mut state = OskState::game_draft();
+        let mut cancel_session = TextInputSession::begin(TextInputRequest {
+            app_id: 730,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: "聊天".into(),
+            max_chars: Some(16),
+            original_text: "原始玩家".into(),
+        });
+        let cancel_max_chars = cancel_session.max_chars();
+        state.sync_target(Id::unique("ingame-chat"), cancel_session.draft());
+        state.allow_pinyin(true);
+        preedit(&mut state, "nihao");
+        let outcome = apply_overlay_action(
+            &mut state,
+            cancel_session.draft_mut(),
+            OverlayAction::Escape,
+            cancel_max_chars,
+            false,
+        );
+        assert!(outcome.hide && !outcome.submitted);
+        assert_no_pending_input(&state);
+        let cancelled = cancel_session.cancel();
+        assert!(!cancelled.submitted);
+        assert_eq!(cancelled.text, "原始玩家");
+        assert_eq!(cancelled.utf8_len_with_nul(), 0);
+    }
+
+    #[test]
+    fn target_switch_and_osk_close_unconditionally_clear_pinyin_page_and_prevent_leak() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        let field_a = String::from("栏一");
+        let mut field_b = String::from("栏二");
+
+        // 1. Compose multi-page Pinyin ("shi"), turn to page 2, then switch bound target_id.
+        state.sync_target(Id::unique("c08-field-a"), &field_a);
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.page_count() >= 2);
+        assert!(state.pinyin.next_page());
+        assert_eq!(state.pinyin.page(), 2);
+
+        state.sync_target(Id::unique("c08-field-b"), &field_b);
+        assert_no_pending_input(&state);
+        assert_eq!(state.pinyin.preedit(), "");
+        assert_eq!(state.pinyin.page(), 0);
+        assert_eq!(state.pinyin.page_count(), 0);
+        assert!(state.pinyin.candidates().is_empty());
+
+        // Subsequent input in field_b starts fresh without leaking anything from field_a.
+        let mut actions = Vec::new();
+        compose(&mut state, OverlayAction::Char(' '), &mut actions);
+        for action in actions.drain(..) {
+            apply_overlay_action(&mut state, &mut field_b, action, None, false);
+        }
+        assert_eq!(field_b, "栏二 ");
+
+        // 2. Closing OSK via ToggleOsk while on candidate page 2 unconditionally clears composition.
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.next_page());
+        assert_eq!(state.pinyin.page(), 2);
+        let mut out = Vec::new();
+        let mut pending = Some(OskInput { toggle: true, ..Default::default() });
+        ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                if let Some(input) = pending.take() {
+                    out = draw_overlay(&mut state, ui, &Theme::default(), 0.72, screen, 1.0, "Search", input);
+                }
+            },
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(out, vec![OverlayAction::Hide]);
+        assert_no_pending_input(&state);
+
+        // 3. Explicit clear_composition() and reset_focus() clear paged composition state.
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.next_page());
+        assert_eq!(state.pinyin.page(), 2);
+        state.clear_composition();
+        assert_no_pending_input(&state);
+
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.next_page());
+        assert_eq!(state.pinyin.page(), 2);
+        state.reset_focus();
+        assert_no_pending_input(&state);
     }
 }

@@ -10,6 +10,8 @@ use std::time::Instant;
 /// Callback ids (k_iCallback values) used here.
 pub mod cb {
     pub const API_CALL_COMPLETED: i32 = 703;
+    pub const GAMEPAD_TEXT_INPUT_DISMISSED: i32 = 714;
+    pub const FLOATING_GAMEPAD_TEXT_INPUT_DISMISSED: i32 = 738;
     pub const USER_STATS_RECEIVED: i32 = 1101;
     pub const USER_STATS_STORED: i32 = 1102;
     pub const USER_ACHIEVEMENT_STORED: i32 = 1103;
@@ -119,6 +121,93 @@ impl StatsState {
     }
 }
 
+/// State for `ISteamUtils::ShowGamepadTextInput` / `ShowFloatingGamepadTextInput`.
+#[derive(Debug, Default, Clone)]
+pub struct GamepadTextInputState {
+    pub active: bool,
+    pub floating_active: bool,
+    pub input_mode: i32,
+    pub line_mode: i32,
+    pub description: String,
+    pub max_chars: u32,
+    /// Original text passed by the game; preserved untouched on cancel.
+    pub original_text: String,
+    /// Last confirmed UTF-8 text (only valid when `submitted` is true).
+    pub submitted_text: Option<String>,
+    pub submitted: bool,
+}
+
+impl GamepadTextInputState {
+    pub fn begin_modal(
+        &mut self,
+        input_mode: i32,
+        line_mode: i32,
+        description: String,
+        max_chars: u32,
+        original_text: String,
+    ) {
+        self.active = true;
+        self.input_mode = input_mode;
+        self.line_mode = line_mode;
+        self.description = description;
+        self.max_chars = max_chars;
+        self.original_text = original_text;
+        self.submitted = false;
+        self.submitted_text = None;
+    }
+
+    /// Finish the active modal text input session.
+    ///
+    /// On submit (`submitted = true`), clamps `entered` to `max_chars` Unicode
+    /// scalar values (when non-zero), strips interior NULs, and returns
+    /// `(true, utf8_byte_len_with_nul)`.
+    /// On cancel (`submitted = false`), preserves `original_text` untouched,
+    /// clears `submitted_text`, and returns `(false, 0)`.
+    pub fn complete_modal(&mut self, submitted: bool, entered: Option<&str>) -> (bool, u32) {
+        self.active = false;
+        if submitted {
+            let raw = entered.unwrap_or(&self.original_text);
+            let mut clean = String::with_capacity(raw.len());
+            let limit = if self.max_chars == 0 { usize::MAX } else { self.max_chars as usize };
+            for ch in raw.chars().filter(|&c| c != '\0').take(limit) {
+                clean.push(ch);
+            }
+            let len_with_nul = clean.len().saturating_add(1).min(u32::MAX as usize) as u32;
+            self.submitted_text = Some(clean);
+            self.submitted = true;
+            (true, len_with_nul)
+        } else {
+            self.submitted = false;
+            self.submitted_text = None;
+            (false, 0)
+        }
+    }
+
+    /// UTF-8 byte length including NUL terminator, or `0` when not submitted.
+    pub fn entered_text_len(&self) -> u32 {
+        if !self.submitted {
+            return 0;
+        }
+        self.submitted_text
+            .as_ref()
+            .map_or(0, |s| s.len().saturating_add(1).min(u32::MAX as usize) as u32)
+    }
+
+    pub fn entered_text(&self) -> Option<&str> {
+        self.submitted.then_some(()).and(self.submitted_text.as_deref())
+    }
+}
+
+/// `GamepadTextInputDismissed_t` (k_iCallback = 714):
+/// `bool m_bSubmitted` (0), 3 bytes pad, `uint32 m_unSubmittedText` (4), `AppId_t m_unAppID` (8).
+pub fn gamepad_text_input_dismissed(submitted: bool, submitted_len: u32, app_id: u32) -> Vec<u8> {
+    let mut b = Bytes::new(12);
+    b.u8(0, submitted as u8)
+        .u32(4, if submitted { submitted_len } else { 0 })
+        .u32(8, app_id);
+    b.0
+}
+
 pub struct Global {
     pub session: Option<Session>,
     pub hello_attempts: u8,
@@ -138,6 +227,7 @@ pub struct Global {
     /// Our auth tickets: handle -> CRC.
     pub tickets: HashMap<u32, u32>,
     pub encrypted_ticket: Option<Vec<u8>>,
+    pub gamepad_text: GamepadTextInputState,
 }
 
 static G: LazyLock<Mutex<Global>> = LazyLock::new(|| {
@@ -159,6 +249,7 @@ static G: LazyLock<Mutex<Global>> = LazyLock::new(|| {
         files: Vec::new(),
         tickets: HashMap::new(),
         encrypted_ticket: None,
+        gamepad_text: GamepadTextInputState::default(),
     })
 });
 
@@ -436,6 +527,7 @@ mod tests {
             files: Vec::new(),
             tickets: HashMap::new(),
             encrypted_ticket: None,
+            gamepad_text: GamepadTextInputState::default(),
         };
         let low = g.new_call();
         assert_eq!(low, 1);

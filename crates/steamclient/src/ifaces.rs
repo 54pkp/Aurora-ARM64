@@ -67,6 +67,12 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
         ("ISteamUtils", "GetAPICallFailureReason") => f!(ut_call_failure),
         ("ISteamUtils", "GetAPICallResult") => f!(ut_call_result),
         ("ISteamUtils", "GetSteamUILanguage") => f!(ut_ui_language),
+        ("ISteamUtils", "ShowGamepadTextInput") => f!(ut_show_gamepad_text_input),
+        ("ISteamUtils", "GetEnteredGamepadTextLength") => f!(ut_get_entered_gamepad_text_length),
+        ("ISteamUtils", "GetEnteredGamepadTextInput") => f!(ut_get_entered_gamepad_text_input),
+        ("ISteamUtils", "ShowFloatingGamepadTextInput") => f!(ut_show_floating_gamepad_text_input),
+        ("ISteamUtils", "DismissFloatingGamepadTextInput") => f!(ut_dismiss_floating_gamepad_text_input),
+        ("ISteamUtils", "DismissGamepadTextInput") => f!(ut_dismiss_gamepad_text_input),
         ("ISteamUtils", "InitFilterText") => f!(yes),
         ("ISteamUtils", "FilterText") => f!(ut_filter_text),
 
@@ -188,12 +194,22 @@ pub(crate) unsafe fn text(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
 }
 
-/// Copy `s` plus a NUL into `buf` (`len` bytes). Returns bytes written.
+/// Largest byte offset `<= max_bytes.min(s.len())` that lies on a UTF-8 char boundary.
+pub(crate) fn utf8_floor_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut n = s.len().min(max_bytes);
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+/// Copy `s` plus a NUL into `buf` (`len` bytes), truncating cleanly on a UTF-8
+/// character boundary so multi-byte sequences are never split. Returns bytes written.
 pub(crate) fn copy_out(s: &str, buf: *mut c_char, len: usize) -> usize {
     if buf.is_null() || len == 0 {
         return 0;
     }
-    let n = s.len().min(len - 1);
+    let n = utf8_floor_boundary(s, len - 1);
     unsafe {
         std::ptr::copy_nonoverlapping(s.as_ptr(), buf.cast::<u8>(), n);
         *buf.add(n) = 0;
@@ -982,6 +998,101 @@ extern "C" fn ut_ui_language(_t: This) -> *const c_char {
     let mut g = lock();
     let l = g.session.as_ref().map(|s| s.ui_language.clone()).unwrap_or_else(|| "english".into());
     g.intern(&l)
+}
+
+/// Complete an active `ShowGamepadTextInput` request and post `GamepadTextInputDismissed_t`.
+///
+/// When `submitted` is `true`, `entered` (UTF-8, e.g. Chinese Pinyin-composed text) is
+/// stored for `GetEnteredGamepadTextLength` / `GetEnteredGamepadTextInput`.
+/// When `submitted` is `false`, `original_text` is preserved untouched and `m_bSubmitted = false`.
+#[allow(dead_code)]
+pub(crate) fn finish_gamepad_text_input(submitted: bool, entered: Option<&str>) {
+    let mut g = lock();
+    let app_id = g.app_id();
+    let (ok, len) = g.gamepad_text.complete_modal(submitted, entered);
+    g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, app_id));
+}
+
+/// Dismiss an active `ShowFloatingGamepadTextInput` request and post `FloatingGamepadTextInputDismissed_t`.
+pub(crate) fn finish_floating_gamepad_text_input() -> bool {
+    let mut g = lock();
+    if !g.gamepad_text.floating_active {
+        return false;
+    }
+    g.gamepad_text.floating_active = false;
+    g.post(cb::FLOATING_GAMEPAD_TEXT_INPUT_DISMISSED, vec![0]);
+    true
+}
+
+extern "C" fn ut_show_gamepad_text_input(
+    _t: This,
+    input_mode: i32,
+    line_mode: i32,
+    description: *const c_char,
+    char_max: u32,
+    existing_text: *const c_char,
+) -> bool {
+    let desc = unsafe { text(description) };
+    let existing = unsafe { text(existing_text) };
+    {
+        let mut g = lock();
+        g.gamepad_text.begin_modal(input_mode, line_mode, desc, char_max, existing.clone());
+    }
+    if crate::ipc::target().is_some() {
+        overlay("gamepad_text_input".into(), existing);
+    }
+    true
+}
+
+extern "C" fn ut_get_entered_gamepad_text_length(_t: This) -> u32 {
+    lock().gamepad_text.entered_text_len()
+}
+
+extern "C" fn ut_get_entered_gamepad_text_input(_t: This, out: *mut c_char, len: u32) -> bool {
+    if out.is_null() || len == 0 {
+        return false;
+    }
+    let g = lock();
+    let Some(entered) = g.gamepad_text.entered_text() else {
+        return false;
+    };
+    copy_out(entered, out, len as usize) > 0
+}
+
+extern "C" fn ut_dismiss_gamepad_text_input(_t: This) -> bool {
+    let mut g = lock();
+    if !g.gamepad_text.active {
+        return false;
+    }
+    let app_id = g.app_id();
+    let (ok, len) = g.gamepad_text.complete_modal(false, None);
+    g.post(cb::GAMEPAD_TEXT_INPUT_DISMISSED, state::gamepad_text_input_dismissed(ok, len, app_id));
+    true
+}
+
+extern "C" fn ut_show_floating_gamepad_text_input(
+    _t: This,
+    keyboard_mode: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> bool {
+    {
+        let mut g = lock();
+        g.gamepad_text.floating_active = true;
+    }
+    if crate::ipc::target().is_some() {
+        overlay(
+            "floating_gamepad_text_input".into(),
+            format!("{keyboard_mode},{x},{y},{width},{height}"),
+        );
+    }
+    true
+}
+
+extern "C" fn ut_dismiss_floating_gamepad_text_input(_t: This) -> bool {
+    finish_floating_gamepad_text_input()
 }
 /// Newer FilterText(context, source, input, output, output size): no
 /// filtering, the text goes through unchanged.
@@ -1879,6 +1990,117 @@ mod tests {
         let mut buf = [1 as c_char; 4];
         assert_eq!(copy_out("hello", buf.as_mut_ptr(), 4), 4);
         assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "hel");
+    }
+
+    #[test]
+    fn copy_out_preserves_multibyte_utf8_boundaries() {
+        // "你好世界" = 12 UTF-8 bytes (3 bytes per Hanzi).
+        let text = "你好世界";
+        for (cap, expected, expected_written) in [
+            (1usize, "", 1usize),
+            (2, "", 1),
+            (3, "", 1),
+            (4, "你", 4),
+            (5, "你", 4),
+            (6, "你", 4),
+            (7, "你好", 7),
+            (13, "你好世界", 13),
+        ] {
+            let mut buf = vec![0x7f as c_char; cap];
+            assert_eq!(copy_out(text, buf.as_mut_ptr(), cap), expected_written);
+            assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), expected);
+        }
+        // 4-byte emoji boundary: "a😀b" = 1 + 4 + 1 = 6 bytes.
+        let mut emoji_buf = [0x7f as c_char; 5];
+        assert_eq!(copy_out("a😀b", emoji_buf.as_mut_ptr(), 5), 2);
+        assert_eq!(unsafe { CStr::from_ptr(emoji_buf.as_ptr()) }.to_str().unwrap(), "a");
+        assert_eq!(copy_out(text, std::ptr::null_mut(), 16), 0);
+        assert_eq!(copy_out(text, emoji_buf.as_mut_ptr(), 0), 0);
+    }
+
+    #[test]
+    fn gamepad_text_input_submit_cancel_utf8_and_floating_callbacks() {
+        use std::ffi::CString;
+        let this = std::ptr::null_mut();
+
+        // 1. Resolve all SteamUtils gamepad text input entry points.
+        for name in [
+            "ShowGamepadTextInput",
+            "GetEnteredGamepadTextLength",
+            "GetEnteredGamepadTextInput",
+            "ShowFloatingGamepadTextInput",
+            "DismissFloatingGamepadTextInput",
+            "DismissGamepadTextInput",
+        ] {
+            assert!(imp("ISteamUtils", name).is_some(), "missing ISteamUtils::{name}");
+        }
+
+        // 2. Submit Chinese Pinyin-composed UTF-8 text -> callback with submitted = true & UTF-8 byte length.
+        let desc = CString::new("角色名称").unwrap();
+        let original = CString::new("原始玩家").unwrap();
+        {
+            let mut g = lock();
+            g.queue.retain(|(k, _)| {
+                *k != cb::GAMEPAD_TEXT_INPUT_DISMISSED && *k != cb::FLOATING_GAMEPAD_TEXT_INPUT_DISMISSED
+            });
+            g.gamepad_text = state::GamepadTextInputState::default();
+        }
+        assert!(ut_show_gamepad_text_input(this, 0, 0, desc.as_ptr(), 8, original.as_ptr()));
+        assert_eq!(ut_get_entered_gamepad_text_length(this), 0);
+
+        finish_gamepad_text_input(true, Some("你好世界"));
+        // "你好世界" is 12 UTF-8 bytes + 1 NUL = 13.
+        assert_eq!(ut_get_entered_gamepad_text_length(this), 13);
+        let dismissed = {
+            let mut g = lock();
+            let pos = g.queue.iter().rposition(|(k, _)| *k == cb::GAMEPAD_TEXT_INPUT_DISMISSED).unwrap();
+            g.queue.remove(pos).unwrap().1
+        };
+        assert_eq!(dismissed.len(), 12);
+        assert_eq!(dismissed[0], 1); // m_bSubmitted = true
+        assert_eq!(u32::from_le_bytes(dismissed[4..8].try_into().unwrap()), 13);
+
+        // Full buffer receives exact UTF-8 string.
+        let mut full = [0 as c_char; 16];
+        assert!(ut_get_entered_gamepad_text_input(this, full.as_mut_ptr(), full.len() as u32));
+        assert_eq!(unsafe { CStr::from_ptr(full.as_ptr()) }.to_str().unwrap(), "你好世界");
+
+        // Tight mid-character buffer truncates cleanly without splitting UTF-8 or panicking.
+        let mut tight = [0 as c_char; 5];
+        assert!(ut_get_entered_gamepad_text_input(this, tight.as_mut_ptr(), tight.len() as u32));
+        assert_eq!(unsafe { CStr::from_ptr(tight.as_ptr()) }.to_str().unwrap(), "你");
+        assert!(!ut_get_entered_gamepad_text_input(this, std::ptr::null_mut(), 16));
+        assert!(!ut_get_entered_gamepad_text_input(this, tight.as_mut_ptr(), 0));
+
+        // 3. Cancel / Dismiss emits submitted = false and preserves original text without overwriting buffer.
+        assert!(ut_show_gamepad_text_input(this, 0, 0, desc.as_ptr(), 8, original.as_ptr()));
+        assert!(ut_dismiss_gamepad_text_input(this));
+        assert!(!ut_dismiss_gamepad_text_input(this));
+        assert_eq!(ut_get_entered_gamepad_text_length(this), 0);
+        let cancelled = {
+            let mut g = lock();
+            assert_eq!(g.gamepad_text.original_text, "原始玩家");
+            let pos = g.queue.iter().rposition(|(k, _)| *k == cb::GAMEPAD_TEXT_INPUT_DISMISSED).unwrap();
+            g.queue.remove(pos).unwrap().1
+        };
+        assert_eq!(cancelled[0], 0); // m_bSubmitted = false
+        assert_eq!(u32::from_le_bytes(cancelled[4..8].try_into().unwrap()), 0);
+
+        let mut game_buf = [0 as c_char; 32];
+        copy_out("原始玩家", game_buf.as_mut_ptr(), game_buf.len());
+        assert!(!ut_get_entered_gamepad_text_input(this, game_buf.as_mut_ptr(), game_buf.len() as u32));
+        assert_eq!(unsafe { CStr::from_ptr(game_buf.as_ptr()) }.to_str().unwrap(), "原始玩家");
+
+        // 4. Floating keyboard show & dismiss emits FloatingGamepadTextInputDismissed_t (738).
+        assert!(ut_show_floating_gamepad_text_input(this, 0, 100, 200, 320, 48));
+        assert!(ut_dismiss_floating_gamepad_text_input(this));
+        assert!(!ut_dismiss_floating_gamepad_text_input(this));
+        let has_floating_cb = {
+            let mut g = lock();
+            let pos = g.queue.iter().rposition(|(k, _)| *k == cb::FLOATING_GAMEPAD_TEXT_INPUT_DISMISSED);
+            pos.map(|i| g.queue.remove(i)).is_some()
+        };
+        assert!(has_floating_cb);
     }
 
     #[test]

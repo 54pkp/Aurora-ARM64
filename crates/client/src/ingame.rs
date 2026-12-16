@@ -596,6 +596,149 @@ pub fn delete_screenshot(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Request from a running game to open the in-game modal or floating keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputRequest {
+    pub app_id: AppId,
+    pub floating: bool,
+    pub password: bool,
+    pub multiline: bool,
+    pub description: String,
+    /// Optional Unicode character limit (`None` = unlimited).
+    pub max_chars: Option<usize>,
+    /// Text already in the game's field before opening the OSK.
+    pub original_text: String,
+}
+
+/// Completion event emitted back to the requesting game when the OSK closes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputResult {
+    pub app_id: AppId,
+    pub floating: bool,
+    pub submitted: bool,
+    /// Committed UTF-8 text when `submitted` is true; original text preserved when false.
+    pub text: String,
+}
+
+impl TextInputResult {
+    /// UTF-8 byte length including NUL terminator when submitted, or `0` when cancelled.
+    pub fn utf8_len_with_nul(&self) -> usize {
+        if self.submitted {
+            self.text.len().saturating_add(1)
+        } else {
+            0
+        }
+    }
+}
+
+/// Active in-game OSK editing session that keeps the original text separate from
+/// the mutable draft so cancelling (`Esc` / `B` / dismiss) never overwrites it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputSession {
+    app_id: AppId,
+    floating: bool,
+    password: bool,
+    multiline: bool,
+    description: String,
+    max_chars: Option<usize>,
+    original_text: String,
+    draft: String,
+}
+
+impl TextInputSession {
+    pub fn begin(req: TextInputRequest) -> Self {
+        let draft = req.original_text.clone();
+        Self {
+            app_id: req.app_id,
+            floating: req.floating,
+            password: req.password,
+            multiline: req.multiline,
+            description: req.description,
+            max_chars: req.max_chars,
+            original_text: req.original_text,
+            draft,
+        }
+    }
+
+    pub fn app_id(&self) -> AppId {
+        self.app_id
+    }
+
+    pub fn is_floating(&self) -> bool {
+        self.floating
+    }
+
+    pub fn is_password(&self) -> bool {
+        self.password
+    }
+
+    pub fn is_multiline(&self) -> bool {
+        self.multiline
+    }
+
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    pub fn max_chars(&self) -> Option<usize> {
+        self.max_chars
+    }
+
+    pub fn original_text(&self) -> &str {
+        &self.original_text
+    }
+
+    pub fn draft(&self) -> &str {
+        &self.draft
+    }
+
+    pub fn draft_mut(&mut self) -> &mut String {
+        &mut self.draft
+    }
+
+    /// Confirm the draft, stripping interior NULs and clamping safely to `max_chars`
+    /// Unicode scalar values without splitting multi-byte UTF-8 sequences.
+    pub fn submit(self) -> TextInputResult {
+        let limit = self.max_chars.unwrap_or(usize::MAX);
+        let mut clean = String::with_capacity(self.draft.len());
+        for ch in self.draft.chars().filter(|&c| c != '\0').take(limit) {
+            clean.push(ch);
+        }
+        TextInputResult {
+            app_id: self.app_id,
+            floating: self.floating,
+            submitted: true,
+            text: clean,
+        }
+    }
+
+    /// Cancel the session (`Esc` / `B` / dismiss), discarding all draft edits and
+    /// preserving the game's original text without overwriting.
+    pub fn cancel(self) -> TextInputResult {
+        TextInputResult {
+            app_id: self.app_id,
+            floating: self.floating,
+            submitted: false,
+            text: self.original_text,
+        }
+    }
+}
+
+/// Copy `text` into a NUL-terminated UTF-8 byte buffer without splitting multi-byte
+/// characters or panicking on small/empty buffers. Returns bytes written (including NUL).
+pub fn copy_utf8_cstr(text: &str, buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let mut n = text.len().min(buf.len() - 1);
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    buf[..n].copy_from_slice(&text.as_bytes()[..n]);
+    buf[n] = 0;
+    n + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +891,68 @@ mod tests {
             assert!(out.is_closed());
             assert!(out.recv().await.is_none());
         });
+    }
+
+    #[test]
+    fn text_input_session_submits_chinese_utf8_and_cancel_preserves_original() {
+        // Submit Pinyin-composed Chinese text with char limit clamping.
+        let mut session = TextInputSession::begin(TextInputRequest {
+            app_id: 570,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: "输入角色名".into(),
+            max_chars: Some(4),
+            original_text: "旧名字".into(),
+        });
+        session.draft_mut().clear();
+        session.draft_mut().push_str("你好\0世界啊");
+        let submitted = session.submit();
+        assert!(submitted.submitted);
+        assert!(!submitted.floating);
+        assert_eq!(submitted.app_id, 570);
+        assert_eq!(submitted.text, "你好世界");
+        assert_eq!(submitted.utf8_len_with_nul(), 13); // 12 UTF-8 bytes + NUL
+
+        // Cancel discards edits and preserves original text without overwriting.
+        let mut cancelled_session = TextInputSession::begin(TextInputRequest {
+            app_id: 570,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: "聊天".into(),
+            max_chars: Some(16),
+            original_text: "原始文本".into(),
+        });
+        cancelled_session.draft_mut().push_str("已修改但取消");
+        let cancelled = cancelled_session.cancel();
+        assert!(!cancelled.submitted);
+        assert!(cancelled.floating);
+        assert_eq!(cancelled.text, "原始文本");
+        assert_eq!(cancelled.utf8_len_with_nul(), 0);
+    }
+
+    #[test]
+    fn copy_utf8_cstr_handles_multibyte_boundaries_without_panics() {
+        let text = "中文🎮测试"; // 3 + 3 + 4 + 3 + 3 = 16 bytes
+        let mut empty = [];
+        assert_eq!(copy_utf8_cstr(text, &mut empty), 0);
+
+        for (cap, expected) in [
+            (1usize, ""),
+            (3, ""),
+            (4, "中"),
+            (6, "中"),
+            (7, "中文"),
+            (10, "中文"),
+            (11, "中文🎮"),
+            (17, "中文🎮测试"),
+        ] {
+            let mut buf = vec![0xAAu8; cap];
+            let written = copy_utf8_cstr(text, &mut buf);
+            assert_eq!(written, expected.len() + 1);
+            assert_eq!(buf[written - 1], 0);
+            assert_eq!(std::str::from_utf8(&buf[..written - 1]).unwrap(), expected);
+        }
     }
 }
