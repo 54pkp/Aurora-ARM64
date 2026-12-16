@@ -15,16 +15,19 @@
 use super::{DrawerRows, Frame, Step, choice, game_name, paint, qa_id, stepped, toggle_value};
 #[allow(unused_imports)]
 pub use client::perf_profile::{
-    FpsLimit, GameProfileEntry, LoadStatus, MANAGED_AURORA_PERF_KEYS, OverlayLevel, PROFILES_FILENAME,
-    PROTECTED_AUTO_HDR_VARS, PROTECTED_PLUGIN_VARS, PerformanceProfile, ProfileScope, ProfileStore, RefreshTarget,
-    SCHEMA_VERSION, ScalingFilter, apply_profile_to_command_with, apply_to_command, build_runtime_env,
-    default_profiles_path, is_protected_env_key, load_from_path, merge_runtime_env, save_to_path,
+    FpsLimit, GameProfileEntry, LoadStatus, MANAGED_AURORA_PERF_KEYS, MAX_SHARPNESS, MIN_SHARPNESS, OverlayLevel,
+    PROFILES_FILENAME, PROTECTED_AUTO_HDR_VARS, PROTECTED_PLUGIN_VARS, PerformanceProfile, ProfileScope, ProfileStore,
+    RefreshTarget, SCHEMA_VERSION, ScalingFilter, apply_profile_to_command_with, apply_to_command, build_runtime_env,
+    clamp_sharpness, clear_runtime_overrides, default_profiles_path, is_protected_env_key, load_from_path,
+    merge_runtime_env, save_to_path, transition_runtime_env,
 };
 use egui::{Align2, Id, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
 use ui::{icons, widgets as w};
+
+const SHARPNESS_LEVELS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 
 fn fps_limit_label(limit: FpsLimit) -> &'static str {
     match limit {
@@ -58,6 +61,7 @@ fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
     match filter {
         ScalingFilter::Linear => t!("Linear"),
         ScalingFilter::Nearest => t!("Nearest"),
+        ScalingFilter::Integer => t!("Integer"),
         ScalingFilter::Fsr => "FSR",
     }
 }
@@ -69,6 +73,8 @@ pub(super) struct Panel {
     loaded: bool,
     store: ProfileStore,
     last_app: Option<AppId>,
+    #[allow(dead_code)]
+    active_override_app: Option<AppId>,
     corrupt_fallback: bool,
     save_error: bool,
 }
@@ -78,18 +84,29 @@ impl Panel {
     pub(super) fn invalidate(&mut self) {
         self.loaded = false;
         self.last_app = None;
+        self.active_override_app = None;
         self.save_error = false;
     }
 
+    fn sync_active_override(&mut self, active_app: Option<AppId>) {
+        self.active_override_app = match self.store.active_scope(active_app) {
+            ProfileScope::PerGame(id) => Some(id),
+            ProfileScope::Global => None,
+        };
+    }
+
     /// Track active game transitions so switching games or exiting to the launcher
-    /// immediately resets transient status and rebinds strictly to `active_app`.
+    /// immediately resets transient status, clears the previous game's active
+    /// override, and rebinds strictly to `active_app`.
     pub(super) fn observe_app(&mut self, active_app: Option<AppId>) -> bool {
         let normalized = active_app.filter(|&id| id != 0);
         if self.last_app != normalized {
             self.last_app = normalized;
             self.save_error = false;
+            self.sync_active_override(normalized);
             true
         } else {
+            self.sync_active_override(normalized);
             false
         }
     }
@@ -229,6 +246,21 @@ impl Panel {
             changed |= self.store.update_active(active_app, |p| p.scaling_filter = next);
         }
 
+        let sharpness = clamp_sharpness(profile.sharpness);
+        let sharpness_label = format!("{sharpness}/{MAX_SHARPNESS}");
+        let sharpness_delta = choice(
+            rows,
+            step,
+            qa_id("perf-profile-sharpness"),
+            icons::SLIDERS,
+            t!("Sharpness"),
+            &sharpness_label,
+        );
+        if sharpness_delta != 0 {
+            let next = stepped(&SHARPNESS_LEVELS, sharpness, sharpness_delta);
+            changed |= self.store.update_active(active_app, |p| p.sharpness = next);
+        }
+
         let current_profile = self.store.active_profile(active_app);
         if current_profile != PerformanceProfile::default()
             && rows.button(
@@ -242,6 +274,8 @@ impl Panel {
         {
             changed |= self.store.reset_active(active_app);
         }
+
+        self.sync_active_override(active_app);
 
         if changed {
             self.persist(isolated);
@@ -519,6 +553,7 @@ mod tests {
             allow_tearing: true,
             overlay_level: OverlayLevel::Detailed,
             scaling_filter: ScalingFilter::Fsr,
+            sharpness: 3,
         };
         let overrides = build_runtime_env(&full, &baseline);
         assert_eq!(overrides.get("MANGOHUD").map(String::as_str), Some("1"));
@@ -528,6 +563,8 @@ mod tests {
         assert_eq!(overrides.get("MESA_VK_WSI_PRESENT_MODE").map(String::as_str), Some("immediate"));
         assert_eq!(overrides.get("AURORA_PERF_SCALING_FILTER").map(String::as_str), Some("fsr"));
         assert_eq!(overrides.get("WINE_FULLSCREEN_FSR").map(String::as_str), Some("1"));
+        assert_eq!(overrides.get("AURORA_PERF_SHARPNESS").map(String::as_str), Some("3"));
+        assert_eq!(overrides.get("WINE_FULLSCREEN_FSR_STRENGTH").map(String::as_str), Some("2"));
         let mh = overrides.get("MANGOHUD_CONFIG").unwrap();
         assert!(mh.contains("fps_limit=40") && mh.contains("cpu_stats") && mh.contains("battery_watt"), "{mh}");
         assert!(!mh.contains("no_display"), "{mh}");
@@ -566,6 +603,7 @@ mod tests {
             allow_tearing: true,
             overlay_level: OverlayLevel::Fps,
             scaling_filter: ScalingFilter::Fsr,
+            sharpness: 4,
         };
         let overrides = build_runtime_env(&profile, &lsfg_env);
         assert_eq!(overrides.get("MANGOHUD").map(String::as_str), Some("1"));
@@ -575,6 +613,7 @@ mod tests {
         );
         assert!(!overrides.contains_key("MESA_VK_WSI_PRESENT_MODE"));
         assert!(!overrides.contains_key("WINE_FULLSCREEN_FSR"));
+        assert!(!overrides.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"));
 
         // Vela active: also preserves Vela env and avoids conflicting scaling/tearing overrides.
         let mut vela_env = BTreeMap::new();
@@ -675,10 +714,143 @@ mod tests {
             allow_tearing: true,
             overlay_level: OverlayLevel::Detailed,
             scaling_filter: ScalingFilter::Fsr,
+            sharpness: 5,
         };
         let merged = merge_runtime_env(&profile, &baseline);
         for (k, v) in &baseline {
             assert_eq!(merged.get(k), Some(v), "NPU knob {k} must remain read-only");
         }
+    }
+
+    #[test]
+    fn s04_sharpness_and_integer_scaling_persist_clamp_export_and_reset() {
+        assert_eq!(
+            ScalingFilter::ALL,
+            [ScalingFilter::Linear, ScalingFilter::Nearest, ScalingFilter::Integer, ScalingFilter::Fsr]
+        );
+        for filter in ScalingFilter::ALL {
+            assert!(!scaling_filter_label(filter).trim().is_empty());
+        }
+        assert_eq!(clamp_sharpness(0), 0);
+        assert_eq!(clamp_sharpness(5), 5);
+        assert_eq!(clamp_sharpness(99), MAX_SHARPNESS);
+
+        let mut store = ProfileStore::default();
+        store.update_active(None, |p| {
+            p.scaling_filter = ScalingFilter::Integer;
+            p.sharpness = 42;
+        });
+        assert_eq!(store.global.scaling_filter, ScalingFilter::Integer);
+        assert_eq!(store.global.sharpness, MAX_SHARPNESS);
+
+        // Integer scaling exports integer filter + WINE_FULLSCREEN_INTEGER_SCALING, and sharpness.
+        let int_env = build_runtime_env(&store.global, &BTreeMap::new());
+        assert_eq!(int_env.get("AURORA_PERF_SCALING_FILTER").map(String::as_str), Some("integer"));
+        assert_eq!(int_env.get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str), Some("1"));
+        assert_eq!(int_env.get("AURORA_PERF_SHARPNESS").map(String::as_str), Some("5"));
+        assert!(!int_env.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"));
+
+        // Persist and reload round-trip, including clamping out-of-range JSON sharpness and serde alias.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+        save_to_path(&path, &store).unwrap();
+        let (reloaded, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(reloaded.global.scaling_filter, ScalingFilter::Integer);
+        assert_eq!(reloaded.global.sharpness, 5);
+
+        let raw_json = r#"{
+            "version": 1,
+            "global": {"scaling_filter": "integer", "sharpness": 12},
+            "per_game": {
+                "730": {
+                    "use_per_game_profile": true,
+                    "profile": {"scaling_filter": "fsr", "sharpness": 3}
+                }
+            }
+        }"#;
+        std::fs::write(&path, raw_json).unwrap();
+        let (sanitized, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(sanitized.global.sharpness, MAX_SHARPNESS);
+        assert_eq!(sanitized.global.scaling_filter, ScalingFilter::Integer);
+        assert!(sanitized.use_per_game_profile(Some(730)));
+        assert_eq!(sanitized.active_profile(Some(730)).scaling_filter, ScalingFilter::Fsr);
+        assert_eq!(sanitized.active_profile(Some(730)).sharpness, 3);
+
+        // Reset restores clean defaults including sharpness = 0 and Linear scaling.
+        let mut resettable = sanitized;
+        assert!(resettable.reset_active(Some(730)));
+        assert_eq!(resettable.active_profile(Some(730)), PerformanceProfile::default());
+        assert_eq!(resettable.active_profile(Some(730)).sharpness, 0);
+        assert_eq!(resettable.active_profile(Some(730)).scaling_filter, ScalingFilter::Linear);
+    }
+
+    #[test]
+    fn s04_per_game_fork_revert_and_game_switch_override_cleanup() {
+        let mut store = ProfileStore::default();
+        store.update_active(None, |p| {
+            p.fps_limit = FpsLimit::Fps60;
+            p.scaling_filter = ScalingFilter::Integer;
+            p.sharpness = 2;
+        });
+
+        // Enabling use_per_game_profile forks cleanly from current global defaults.
+        assert!(store.set_use_per_game_profile(1001, true));
+        assert!(store.use_per_game_profile(Some(1001)));
+        assert_eq!(store.active_profile(Some(1001)), store.global);
+
+        // Customize Game 1001 without affecting global.
+        assert!(store.update_active(Some(1001), |p| {
+            p.fps_limit = FpsLimit::Fps40;
+            p.scaling_filter = ScalingFilter::Fsr;
+            p.sharpness = 5;
+            p.allow_tearing = true;
+        }));
+        assert_eq!(store.global.fps_limit, FpsLimit::Fps60);
+        assert_eq!(store.global.sharpness, 2);
+
+        // Switching to Game 2002 (no per-game override) or Home (None) clears Game 1001's active override.
+        let mut panel = Panel::default();
+        panel.loaded = true;
+        panel.store = store.clone();
+        assert!(panel.observe_app(Some(1001)));
+        assert_eq!(panel.active_override_app, Some(1001));
+
+        let mut env_from_game_a = transition_runtime_env(
+            &panel.store,
+            Some(1001),
+            &BTreeMap::from([("DXVK_HDR".to_owned(), "1".to_owned())]),
+        );
+        assert_eq!(env_from_game_a.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("40"));
+        assert_eq!(env_from_game_a.get("AURORA_PERF_SHARPNESS").map(String::as_str), Some("5"));
+        assert_eq!(env_from_game_a.get("AURORA_PERF_ALLOW_TEARING").map(String::as_str), Some("1"));
+
+        // Transitioning to Game 2002 clears Game 1001's active override and applies Global cleanly.
+        assert!(panel.observe_app(Some(2002)));
+        assert_eq!(panel.active_override_app, None);
+        let env_game_b = transition_runtime_env(&panel.store, Some(2002), &env_from_game_a);
+        assert_eq!(env_game_b.get("DXVK_HDR").map(String::as_str), Some("1"));
+        assert_eq!(env_game_b.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("60"));
+        assert_eq!(env_game_b.get("AURORA_PERF_SCALING_FILTER").map(String::as_str), Some("integer"));
+        assert_eq!(env_game_b.get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str), Some("1"));
+        assert_eq!(env_game_b.get("AURORA_PERF_SHARPNESS").map(String::as_str), Some("2"));
+        assert!(!env_game_b.contains_key("AURORA_PERF_ALLOW_TEARING"));
+        assert!(!env_game_b.contains_key("MESA_VK_WSI_PRESENT_MODE"));
+        assert!(!env_game_b.contains_key("WINE_FULLSCREEN_FSR"));
+        assert!(!env_game_b.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"));
+
+        // Returning to Home (None) also clears any active override and preserves protected vars.
+        clear_runtime_overrides(&mut env_from_game_a);
+        assert_eq!(env_from_game_a.get("DXVK_HDR").map(String::as_str), Some("1"));
+        assert!(!env_from_game_a.keys().any(|k| k.starts_with("AURORA_PERF_")));
+
+        assert!(panel.observe_app(None));
+        assert_eq!(panel.active_override_app, None);
+
+        // Disabling per-game override on Game 1001 reverts immediately to Global.
+        assert!(panel.store.set_use_per_game_profile(1001, false));
+        assert!(!panel.store.use_per_game_profile(Some(1001)));
+        assert_eq!(panel.store.active_profile(Some(1001)), panel.store.global);
     }
 }

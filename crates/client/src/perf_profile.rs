@@ -24,7 +24,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const PROFILES_FILENAME: &str = "perf_profiles.json";
+pub const MIN_SHARPNESS: u8 = 0;
+pub const MAX_SHARPNESS: u8 = 5;
 const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
+
+pub const fn clamp_sharpness(value: u8) -> u8 {
+    if value > MAX_SHARPNESS { MAX_SHARPNESS } else { value }
+}
 
 /// `AURORA_PERF_*` keys owned by performance profile injection. Cleared on
 /// game commands whenever the active profile does not emit them so resetting
@@ -36,6 +42,7 @@ pub const MANAGED_AURORA_PERF_KEYS: &[&str] = &[
     "AURORA_PERF_OVERLAY",
     "AURORA_PERF_SCALING",
     "AURORA_PERF_SCALING_FILTER",
+    "AURORA_PERF_SHARPNESS",
 ];
 
 /// Auto-HDR and Wayland/display routing variables that performance profile export
@@ -179,11 +186,12 @@ pub enum ScalingFilter {
     #[default]
     Linear,
     Nearest,
+    Integer,
     Fsr,
 }
 
 impl ScalingFilter {
-    pub const ALL: [Self; 3] = [Self::Linear, Self::Nearest, Self::Fsr];
+    pub const ALL: [Self; 4] = [Self::Linear, Self::Nearest, Self::Integer, Self::Fsr];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,11 +202,19 @@ pub struct PerformanceProfile {
     pub allow_tearing: bool,
     pub overlay_level: OverlayLevel,
     pub scaling_filter: ScalingFilter,
+    pub sharpness: u8,
+}
+
+impl PerformanceProfile {
+    pub fn sanitize(&mut self) {
+        self.sharpness = clamp_sharpness(self.sharpness);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameProfileEntry {
+    #[serde(alias = "use_per_game_profile")]
     pub enabled: bool,
     pub profile: PerformanceProfile,
 }
@@ -240,12 +256,24 @@ impl ProfileStore {
         }
         // AppID 0 is invalid and must never store a per-game override.
         self.per_game.remove(&0);
+        self.global.sanitize();
+        for entry in self.per_game.values_mut() {
+            entry.profile.sanitize();
+        }
     }
 
     pub fn is_per_game_enabled(&self, app_id: Option<AppId>) -> bool {
         app_id
             .filter(|&id| id != 0)
             .is_some_and(|id| self.per_game.get(&id).is_some_and(|entry| entry.enabled))
+    }
+
+    pub fn use_per_game_profile(&self, app_id: Option<AppId>) -> bool {
+        self.is_per_game_enabled(app_id)
+    }
+
+    pub fn set_use_per_game_profile(&mut self, app_id: AppId, enabled: bool) -> bool {
+        self.set_per_game_enabled(app_id, enabled)
     }
 
     pub fn active_scope(&self, app_id: Option<AppId>) -> ProfileScope {
@@ -311,6 +339,7 @@ impl ProfileStore {
         };
         let before = *target;
         mutate(target);
+        target.sanitize();
         *target != before
     }
 
@@ -593,12 +622,22 @@ pub fn build_runtime_env(
         }
     }
 
-    // 4. Scaling filter (Linear is native default; FSR defers to LSFG-VK/Vela or explicit user vars).
+    // 4. Scaling filter (Linear is native default; Integer/Nearest/FSR defer to LSFG-VK/Vela or explicit user vars).
     match profile.scaling_filter {
         ScalingFilter::Linear => {}
         ScalingFilter::Nearest => {
             overrides.insert("AURORA_PERF_SCALING".to_owned(), "nearest".to_owned());
             overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "nearest".to_owned());
+            if !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
+                && !existing_env.contains_key("WINE_FULLSCREEN_FSR")
+                && !framegen_active
+            {
+                overrides.insert("WINE_FULLSCREEN_INTEGER_SCALING".to_owned(), "1".to_owned());
+            }
+        }
+        ScalingFilter::Integer => {
+            overrides.insert("AURORA_PERF_SCALING".to_owned(), "integer".to_owned());
+            overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "integer".to_owned());
             if !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
                 && !existing_env.contains_key("WINE_FULLSCREEN_FSR")
                 && !framegen_active
@@ -618,9 +657,41 @@ pub fn build_runtime_env(
         }
     }
 
+    // 5. Sharpness (0-5; 0 is off/default. For FSR, map 1..=5 to WINE_FULLSCREEN_FSR_STRENGTH 4..=0).
+    let sharpness = clamp_sharpness(profile.sharpness);
+    if sharpness > 0 {
+        overrides.insert("AURORA_PERF_SHARPNESS".to_owned(), sharpness.to_string());
+        if profile.scaling_filter == ScalingFilter::Fsr
+            && !existing_env.contains_key("WINE_FULLSCREEN_FSR_STRENGTH")
+            && !framegen_active
+        {
+            overrides.insert(
+                "WINE_FULLSCREEN_FSR_STRENGTH".to_owned(),
+                (MAX_SHARPNESS - sharpness).to_string(),
+            );
+        }
+    }
+
     // Defense-in-depth guard: never emit any protected Auto-HDR, plugin, or NPU power key.
     overrides.retain(|key, _| !is_protected_env_key(key));
     overrides
+}
+
+const RUNTIME_OVERRIDE_KEYS: &[&str] = &[
+    "WINE_FULLSCREEN_FSR",
+    "WINE_FULLSCREEN_FSR_STRENGTH",
+    "WINE_FULLSCREEN_INTEGER_SCALING",
+    "MESA_VK_WSI_PRESENT_MODE",
+];
+
+/// Remove any stale performance-profile overrides (`AURORA_PERF_*` and profile-managed
+/// scaling/tearing variables) from an environment map when switching games or returning
+/// to Home, while leaving Auto-HDR, plugin, and NPU power keys untouched.
+pub fn clear_runtime_overrides(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| {
+        is_protected_env_key(key)
+            || (!key.starts_with("AURORA_PERF_") && !RUNTIME_OVERRIDE_KEYS.contains(&key.as_str()))
+    });
 }
 
 /// Produce a clean launch environment by cloning `baseline` and applying only the
@@ -635,6 +706,20 @@ pub fn merge_runtime_env(
         merged.insert(key, value);
     }
     merged
+}
+
+/// Transition runtime overrides when switching to `next_app` (or returning to Home
+/// with `None`): strips any previous game's `AURORA_PERF_*` overrides from `baseline`
+/// and applies only `next_app`'s active profile (or Global when returning to Home).
+pub fn transition_runtime_env(
+    store: &ProfileStore,
+    next_app: Option<AppId>,
+    baseline: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut clean_base = baseline.clone();
+    clear_runtime_overrides(&mut clean_base);
+    let active = store.active_profile(next_app);
+    merge_runtime_env(&active, &clean_base)
 }
 
 // ---- Launch Command application & Linux MangoHud discovery ----
@@ -876,6 +961,7 @@ mod tests {
             allow_tearing: true,
             overlay_level: OverlayLevel::Fps,
             scaling_filter: ScalingFilter::Nearest,
+            sharpness: 0,
         };
         let mut cmd = Command::new("VVVVVV");
         let mut base = BTreeMap::new();
@@ -919,6 +1005,7 @@ mod tests {
             allow_tearing: false,
             overlay_level: OverlayLevel::Off,
             scaling_filter: ScalingFilter::Linear,
+            sharpness: 0,
         };
         store.set_per_game_enabled(70300, true);
         store.update_active(Some(70300), |p| {

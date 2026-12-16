@@ -3848,6 +3848,7 @@
 "Detailed" = "详细"
 "Linear" = "线性"
 "Nearest" = "邻近"
+"Integer" = "整数"
 "Performance profile" = "性能配置"
 "Active profile" = "当前配置"
 "Global profile" = "全局配置"

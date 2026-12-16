@@ -28,6 +28,9 @@ pub(crate) use power::PowerMonitor;
 /// P06c.04: Strict system-process protection guard for task termination and cleanup.
 pub(crate) mod process_guard;
 
+/// Hardware-reported display mode filtering and baseline exit/unplug restoration.
+pub(crate) mod display_mode;
+
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
